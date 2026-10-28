@@ -34,6 +34,7 @@ def encode(value: object, field: str = "value", max_bytes: int = MAX_JSON_BYTES)
 
 
 def _to_plain(value: object, path: str) -> JSON:
+    subject = value  # never narrowed, for the error message
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, enum.Enum):
@@ -61,7 +62,7 @@ def _to_plain(value: object, path: str) -> JSON:
         return str(value)
     if isinstance(value, (set, frozenset)):
         raise ValueProfileError(path, "sets have no stable order; pass a sorted list")
-    raise ValueProfileError(path, f"{_type_name(value)} is not supported by the JSON codec; use a pydantic model, a dataclass or plain JSON")
+    raise ValueProfileError(path, f"{_type_name(subject)} is not supported by the JSON codec; use a pydantic model, a dataclass or plain JSON")
 
 
 def _type_name(value: object) -> str:
