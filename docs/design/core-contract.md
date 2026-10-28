@@ -269,6 +269,8 @@ A schedule has a name (the rule for queue and task names) and a definition, a JS
 
 A schedule is `active`, `paused` (by an operator) or `quarantined` (by `tick`, when firing it raised: its `error` is `{"type": "maintenance_error", "job": "schedules", "sqlstate", "message"}`, and the others keep firing). Resuming a paused schedule starts it again from now: nothing that fell due while it was paused is created. Resuming a quarantined one goes on from where it stopped, as after downtime, so the missed-run policy decides. A new definition lifts a quarantine too, going on from where the schedule stopped unless its time spec changed. Pausing drops a waiting occurrence.
 
+"Now", for the calls that change a schedule (`put_schedule`, `reconcile_schedules`, `pause_schedule`, `resume_schedule`), is `ripresa.fence_now()` read after the call's last wait: the schedule's row lock, its queue's creation, a concurrent declaration of the same name. Every time they compute or record comes from it, never from the statement's start, so a call that waited for a lock never restarts a schedule in the past.
+
 ### Functions
 
 | Function | Returns |

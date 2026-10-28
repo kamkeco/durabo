@@ -15,12 +15,16 @@ $$;
 -- time_zone) restarts the schedule from now; a quarantined schedule whose definition changes is
 -- active again. Paused stays paused. The queue is created now if it doesn't exist, so tick never
 -- has to create one (and wait for a producer creating the same).
-create function ripresa.store_schedule(p_name text, p_def ripresa.schedules, p_now timestamptz)
+-- Every time it computes or records is read from ripresa.fence_now() after its last wait (the
+-- schedule's lock, the queue's creation, a concurrent creation of the same name), never from the
+-- statement's start: a call that waited must not restart a schedule in the past.
+create function ripresa.store_schedule(p_name text, p_def ripresa.schedules)
 returns text
 language plpgsql
 as $$
 declare
   v_old ripresa.schedules;
+  v_now timestamptz;
   v_next timestamptz;
   v_timing text[] := array['cron', 'every_ms', 'anchor', 'time_zone'];
   v_exists boolean;
@@ -31,14 +35,15 @@ begin
     perform ripresa.ensure_queue(p_def.queue);
   end if;
   if not v_exists then
-    v_next := ripresa.schedule_next(p_def, p_now);
+    v_now := ripresa.fence_now();
+    v_next := ripresa.schedule_next(p_def, v_now);
     insert into ripresa.schedules (
       name, owner, spec, cron, every_ms, anchor, time_zone, queue, task, payload, options, missed,
       catch_up_max, grace_ms, overlap, state, next_fire_at, due_at, created_at, updated_at)
     values (
       p_name, p_def.owner, p_def.spec, p_def.cron, p_def.every_ms, p_def.anchor, p_def.time_zone,
       p_def.queue, p_def.task, p_def.payload, p_def.options, p_def.missed, p_def.catch_up_max,
-      p_def.grace_ms, p_def.overlap, 'active', v_next, v_next, p_now, p_now)
+      p_def.grace_ms, p_def.overlap, 'active', v_next, v_next, v_now, v_now)
     on conflict (name) do nothing;
     if found then
       perform ripresa.audit('put_schedule', null, null,
@@ -54,9 +59,10 @@ begin
   if v_old.spec = p_def.spec then
     return 'unchanged';
   end if;
+  v_now := ripresa.fence_now();
   v_next := v_old.next_fire_at;
   if exists (select 1 from unnest(v_timing) as k where v_old.spec -> k is distinct from p_def.spec -> k) then
-    v_next := ripresa.schedule_next(p_def, p_now);
+    v_next := ripresa.schedule_next(p_def, v_now);
   end if;
   update ripresa.schedules as s set
     spec = p_def.spec, cron = p_def.cron, every_ms = p_def.every_ms, anchor = p_def.anchor,
@@ -66,8 +72,8 @@ begin
     state = case when s.state = 'quarantined' then 'active' else s.state end,
     error = case when s.state = 'quarantined' then null else s.error end,
     next_fire_at = v_next,
-    due_at = least(v_next, case when s.pending_fire_at is not null then p_now end),
-    updated_at = p_now
+    due_at = least(v_next, case when s.pending_fire_at is not null then v_now end),
+    updated_at = v_now
   where s.name = p_name;
   perform ripresa.audit('put_schedule', null, null, jsonb_build_object(
     'schedule', p_name, 'status', 'updated', 'owner', p_def.owner, 'from', v_old.spec, 'state', v_old.state));
@@ -92,7 +98,7 @@ begin
   if v_def.owner is not null then
     perform ripresa.lock_schedule_owner(v_def.owner);
   end if;
-  v_status := ripresa.store_schedule(p_name, v_def, ripresa.now());
+  v_status := ripresa.store_schedule(p_name, v_def);
   return query select s.name, v_status, s.next_fire_at from ripresa.schedules as s where s.name = p_name;
 end $$;
 
@@ -108,7 +114,6 @@ set timezone_abbreviations = 'Default'
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
   v_keys text[] := array_remove(ripresa.schedule_keys(), 'owner');
   v_defs ripresa.schedules[] := '{}';
   v_def ripresa.schedules;
@@ -149,7 +154,7 @@ begin
   order by s.name
   for update;
   for v_def in select * from unnest(v_defs) as d order by d.name loop
-    v_status := v_status || jsonb_build_object(v_def.name, ripresa.store_schedule(v_def.name, v_def, v_now));
+    v_status := v_status || jsonb_build_object(v_def.name, ripresa.store_schedule(v_def.name, v_def));
   end loop;
   for v_name in
     delete from ripresa.schedules as s where s.owner = p_owner and s.name <> all (v_names) returning s.name
@@ -201,7 +206,7 @@ begin
   end if;
   update ripresa.schedules as s set
     state = 'paused', pending_fire_at = null, pending_since = null,
-    overlapped = s.overlapped + (s.pending_fire_at is not null)::int, updated_at = ripresa.now()
+    overlapped = s.overlapped + (s.pending_fire_at is not null)::int, updated_at = ripresa.fence_now()
   where s.name = p_name;
   perform ripresa.audit('pause_schedule', null, v_opts.o_on_behalf_of,
     jsonb_build_object('schedule', p_name, 'from', v_s.state, 'reason', v_opts.o_reason));
@@ -220,7 +225,7 @@ set timezone_abbreviations = 'Default'
 as $$
 declare
   v_opts record := ripresa.admin_options(p_options);
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
   v_s ripresa.schedules;
   v_next timestamptz;
 begin
@@ -232,6 +237,8 @@ begin
   if v_s.state = 'active' then
     return 'already_active';
   end if;
+  -- Now is after the lock: a resume that waited for it starts from when it got it.
+  v_now := ripresa.fence_now();
   if v_s.state = 'paused' then
     v_next := ripresa.schedule_next(v_s, v_now);
     update ripresa.schedules as s set
