@@ -195,6 +195,10 @@ class Keeper:
             if lease.final or lease.running <= 0:
                 self._forget(lease)
 
+    def lingering(self) -> bool:
+        """True while user code of an attempt that may run again elsewhere is still running."""
+        return any(lease.running > 0 and not lease.final for lease in self.snapshot())
+
     def snapshot(self) -> list[Lease]:
         with self._lock:
             return list(self._leases.values())

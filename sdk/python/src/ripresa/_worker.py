@@ -17,10 +17,10 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
 import psycopg
 from psycopg.rows import dict_row
@@ -67,6 +67,47 @@ if TYPE_CHECKING:
 
 wlog = log.getChild("worker")
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
+P = ParamSpec("P")
+T = TypeVar("T")
+
+# The attempt whose user code is running in this context: set in a handler's first frame, and
+# inherited by the tasks it creates and the threads it hands work to.
+_attempt: contextvars.ContextVar[Lease | None] = contextvars.ContextVar("ripresa_attempt", default=None)
+
+
+def _counting_task_factory(previous: Any) -> Any:
+    """The worker loop's task factory: a task a handler creates counts as user code of the
+    handler's attempt until it ends, awaited or abandoned, so the watchdog fences it too."""
+
+    def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> Any:
+        task: asyncio.Future[Any] = (
+            previous(loop, coro, **kwargs) if previous is not None else asyncio.Task(coro, loop=loop, **kwargs)
+        )
+        lease = _attempt.get()
+        if lease is not None:
+            lease.enter()
+            task.add_done_callback(lambda _: lease.leave())
+        return task
+
+    return factory
+
+
+class _CountingExecutor(ThreadPoolExecutor):
+    """The worker loop's default executor: what a handler hands it (``asyncio.to_thread``,
+    ``loop.run_in_executor(None, ...)``) counts as user code of its attempt until it ends."""
+
+    def submit(self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
+        lease = _attempt.get()
+        if lease is None:
+            return super().submit(fn, *args, **kwargs)
+        lease.enter()
+        try:
+            future = super().submit(fn, *args, **kwargs)
+        except BaseException:
+            lease.leave()
+            raise
+        future.add_done_callback(lambda _: lease.leave())
+        return future
 
 
 @dataclass
@@ -178,6 +219,10 @@ class Worker:
         await self._pool.open(wait=True, timeout=30.0)
         signals: list[signal.Signals] = []
         ticker: asyncio.Task[None] | None = None
+        # Work a handler starts and doesn't await is user code of its attempt too.
+        previous_factory = loop.get_task_factory()
+        loop.set_task_factory(_counting_task_factory(previous_factory))
+        loop.set_default_executor(_CountingExecutor(thread_name_prefix="ripresa-default"))
         try:
             check_protocol((await self.fetch(PROTOCOL_RANGE, ()))[0])
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
@@ -205,6 +250,7 @@ class Worker:
             await self._shutdown(ticker)
             for sig in signals:
                 loop.remove_signal_handler(sig)
+            loop.set_task_factory(previous_factory)
 
     # -- database ------------------------------------------------------------------------------
 
@@ -360,9 +406,10 @@ class Worker:
                 final = await self._after(run, flow)
                 return
             except asyncio.CancelledError:
-                if lease.running > 0:
-                    # The worker itself is going away while user code still runs: releasing the
-                    # lease would let another worker in at once. It expires instead.
+                handler_ended = slot.handler is not None and slot.handler.done()
+                if not handler_ended and lease.running > 0:
+                    # The runner itself is cancelled (the worker is going away) while user code still
+                    # runs: releasing the lease would let another worker in at once. It expires instead.
                     wlog.error(
                         "task %s: stopped waiting for a handler that is still running; its lease will expire",
                         run.task_id,
@@ -414,6 +461,9 @@ class Worker:
             if flow.acknowledged or await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
                 wlog.info("task %s cancelled", tid)
                 return True
+        elif isinstance(flow, WorkerStopping) and run.lease.running > 0:
+            # Work the handler started still runs: releasing would let another worker in at once.
+            wlog.error("task %s: work its handler started is still running; its lease is not released", tid)
         elif isinstance(flow, WorkerStopping):
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
@@ -562,6 +612,12 @@ class Worker:
             wlog.debug("final heartbeat failed: %s", exc)
         if self._keeper is not None:
             await asyncio.get_running_loop().run_in_executor(None, self._keeper.stop)
+            if self._keeper.lingering():
+                # Not done as if it were safe: the work goes on, and the watchdog ends the process
+                # at its lease's local deadline if it hasn't ended by then.
+                wlog.error("work a handler started is still running; waiting for it before stopping")
+                while self._keeper.lingering():
+                    await asyncio.sleep(0.05)
         if self._pool is not None:
             await self._pool.close()
         if self._executor is not None:
@@ -577,6 +633,7 @@ class Worker:
 async def _enter_async(run: Run, fn: Callable[..., Awaitable[Any]], ctx: Context, payload: Any) -> Any:
     run.admit()
     run.lease.enter()
+    _attempt.set(run.lease)
     try:
         return await fn(ctx, payload)
     finally:
@@ -586,6 +643,7 @@ async def _enter_async(run: Run, fn: Callable[..., Awaitable[Any]], ctx: Context
 def _enter_sync(run: Run, fn: Callable[..., Any], ctx: SyncContext, payload: Any) -> Any:
     run.admit()
     run.lease.enter()
+    _attempt.set(run.lease)
     try:
         return fn(ctx, payload)
     finally:

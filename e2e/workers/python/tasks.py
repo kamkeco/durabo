@@ -423,6 +423,41 @@ async def swallow_once(ctx: Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+_background: set[Any] = set()
+
+
+def _beats(ctx: Context, secs: float) -> None:
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        time.sleep(0.2)
+        effect(ctx, "beat")
+
+
+@app.task("escaped", queue="stuck")
+async def escaped(ctx: Context, p: dict[str, Any]) -> int:
+    """Hands work to a task or a thread it never awaits, then waits and stops when cancelled: the
+    work it started goes on after the handler has ended."""
+    effect(ctx, "start")
+    if ctx.epoch == 1:
+        secs = float(p["secs"])
+        loop = asyncio.get_running_loop()
+        if p["via"] == "thread":
+            work: Any = loop.run_in_executor(None, _beats, ctx, secs)
+        else:
+
+            async def beats() -> None:
+                end = time.monotonic() + secs
+                while time.monotonic() < end:
+                    await asyncio.sleep(0.2)
+                    effect(ctx, "beat")
+
+            work = loop.create_task(beats())
+        _background.add(work)
+        await asyncio.sleep(secs)
+    effect(ctx, "end")
+    return ctx.epoch
+
+
 @app.task("once", queue="late")
 async def once(ctx: Context, p: dict[str, Any]) -> int:
     """An unguarded effect on the first line: a claim whose reply came too late never gets here."""

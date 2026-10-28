@@ -77,6 +77,57 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     });
   }
 
+  for (const via of ['task', 'thread'] as const) {
+    test(`work a handler started and never awaited (a ${via}) ends its process at the lease's local deadline`, { timeout: 90_000 }, async ({ db, fx, network, python }) => {
+      const proxy = await network.proxy({ name: 'worker-a' });
+      const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: proxy.url } });
+      const id = await enqueue(db, 'stuck', 'escaped', { secs: 15, via });
+      await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
+
+      proxy.blackhole();
+      const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+      const ahead = await dbClockAheadAtMost(db);
+      const b = await python.worker(ARGS, { name: 'worker-b' });
+
+      // The handler itself stops when cancelled; what it started doesn't, so the process ends.
+      const exit = await a.waitForExit({ timeoutMs: 10_000 });
+      const exitedBy = Date.now();
+      expect(exit.code).toBe(EXIT_STUCK_HANDLER);
+      expect(exitedBy + ahead).toBeLessThan(lease.expires_at.getTime());
+      expect(a.output()).toContain(`task ${id}: attempt 1 abandoned after losing its lease`);
+      expect(a.output()).toContain(`CRITICAL ripresa.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
+
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      const old = await expectFenced(fx, id, b.pid);
+      expect(old.map((e) => e.phase)).toContain('beat');
+    });
+  }
+
+  test('a worker stopped while work a handler started still runs keeps the lease and ends at its local deadline', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const a = await python.worker([...ARGS, '--grace', '0.5'], { name: 'worker-a' });
+    const id = await enqueue(db, 'stuck', 'escaped', { secs: 15, via: 'task' });
+    await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
+
+    // SIGTERM: the handler stops when cancelled after the grace period, the work it started doesn't.
+    const stopped = await a.terminate({ timeoutMs: 15_000 });
+    const exitedBy = Date.now();
+    expect(stopped).toMatchObject({ code: EXIT_STUCK_HANDLER, forced: false });
+    expect(a.output()).toContain(`task ${id}: work its handler started is still running; its lease is not released`);
+    expect(a.output()).toContain('work a handler started is still running; waiting for it before stopping');
+    const lease = await db.one<{ expires_at: Date; epoch: string }>(
+      'select l.expires_at, t.epoch from ripresa.tasks t join ripresa.leases l on l.task_id = t.id where t.id = $1',
+      [id],
+    );
+    expect(Number(lease.epoch)).toBe(1);
+    expect(exitedBy + (await dbClockAheadAtMost(db))).toBeLessThan(lease.expires_at.getTime());
+
+    // Never released: B gets the task once the lease has expired, which counts as a failure.
+    const b = await python.worker(ARGS, { name: 'worker-b' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: 2 });
+    await expectFenced(fx, id, b.pid);
+  });
+
   test('an async handler that swallows the first cancellation is stopped by the next one', { timeout: 90_000 }, async ({ db, fx, network, python }) => {
     const proxy = await network.proxy({ name: 'worker-a' });
     const url = new URL(proxy.url);

@@ -129,7 +129,10 @@ pool_size=None, threads=None, stuck_handler="exit")`:
   dropped without running and released, which the engine refuses if the lease is already gone.
 - **Handlers that don't stop are fenced by ending the process.** Some can't be stopped: a sync
   handler (a thread), an async handler that blocks the event loop, one that swallows every
-  `CancelledError`, a step abandoned by its `timeout`. If user code of an aborted attempt is still
+  `CancelledError`, a step abandoned by its `timeout`, and work a handler started without
+  awaiting it: tasks it created, and what it handed the loop's default executor
+  (`asyncio.to_thread`, `run_in_executor(None, ...)`). The worker counts all of it as user code
+  of the attempt (it installs a task factory and a default executor on its event loop). If user code of an aborted attempt is still
   running at the attempt's *local lease deadline* (the lease, measured from before the last
   successful claim or renew was sent, less 5 % of it, 0.1 s to 1 s), the watchdog logs CRITICAL
   and ends the process at once with `os._exit(ripresa.EXIT_STUCK_HANDLER)`, exit status **70**: no
@@ -147,8 +150,10 @@ pool_size=None, threads=None, stuck_handler="exit")`:
   profile (over 1 MiB, say) fails the task without a retry (spec issue OI-12).
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
   then aborts them and releases their leases without using up attempts. A second signal skips the
-  grace period. A handler still running 5 s after the abort keeps its lease unreleased: it is no
-  longer renewed, and the watchdog ends the process at its local deadline.
+  grace period. A handler still running 5 s after the abort, or one that ended while work it
+  started still runs, keeps its lease unreleased: it is no longer renewed, the worker doesn't
+  return from `run()` while that code runs, and the watchdog ends the process at the lease's local
+  deadline.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
   `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
   one dedicated connection in the renewal thread. The producer API has its own small pool (4).
@@ -169,9 +174,11 @@ a stderr handler at INFO. The connection pools log reconnections under `psycopg.
 - An async handler that blocks the event loop (or spins the CPU) can't be interrupted until it
   yields; its lease stays renewed while renewals succeed, and it delays every other handler on that
   worker. Without renewals, the process ends at the local lease deadline (see above).
-- A step abandoned by its `timeout` keeps running in its thread. The watchdog fences it like a
-  handler, but an outcome that frees the task before the local lease deadline (a failure retried
-  at once, a short sleep) doesn't wait for it.
+- Work that outlives its handler (a step abandoned by its `timeout`, a task or thread the handler
+  didn't await) is fenced like a handler at the lease's local deadline, and a shutdown doesn't
+  release its lease; but an outcome that frees the task earlier (a failure retried at once, a
+  short sleep) doesn't wait for it. Threads a handler starts itself (`threading.Thread`, its own
+  executors) aren't counted.
 - Behind a transaction-mode pooler: the timeouts travel in the `options` startup parameter, which
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
