@@ -1,0 +1,117 @@
+# The `ripresa_v1` SQL protocol, version 1 (reference)
+
+Status: draft, epic E02. A reference for SDK authors, derived from the core contract as revised on `ws/engine-core` (commit 93add9e) and checked against the function signatures in that commit's `sql/ripresa/`. The contract is normative: if the two disagree, the contract wins and this page has a bug. Points the contract leaves open are marked **Open** and listed at the end. Transitions are named as in [state-machine.md](state-machine.md) (T01–T22).
+
+## 1. Conventions
+
+- **Schemas.** The API is the schema `ripresa_v1`: `SECURITY DEFINER` functions with `search_path = pg_catalog, ripresa, pg_temp`. Tables live in `ripresa` and are not part of the protocol. `PUBLIC` has no privilege on either schema; until E20 adds roles, only the installing role can call the API (others get `42501`).
+- **One call, one transaction.** Each function is atomic. Called inside a client's transaction, its effects commit or roll back with that transaction; an `enqueue` in a rolled-back transaction never existed.
+- **Results are rows** with named columns; read columns by name. Statuses are lower-case `text`.
+- **Expected outcomes are statuses, not errors**: `lease_lost`, `exists`, `conflict`, `not_found` and the like. Exceptions mean invalid input or the environment (§2).
+- **Types.** IDs and lease tokens are `uuid`; `epoch` is `bigint`; durations are `*_ms` integers (`bigint` where they can exceed 2³¹); times are `timestamptz`; JSON is `jsonb`; options that may grow are `jsonb` objects validated strictly (an unknown key raises `22023`; a key whose value is JSON `null` counts as absent; a SQL `NULL` options object counts as `{}`).
+- **Time.** Every time the engine computes comes from `ripresa.now()` (ADR 0003). Callers send times only as user-requested absolutes (`run_at`, `wake_at`), as ISO 8601 with an offset or `Z` inside JSON.
+- **Lease-owned functions** take `(p_task_id uuid, p_epoch bigint, p_lease_token uuid)` and are fenced: under the task row lock they act only if the task is `running` at that epoch and token with an unexpired lease, and otherwise return `lease_lost` and change nothing (state-machine §5).
+
+## 2. Errors
+
+| SQLSTATE | Raised by | Meaning | Caller's response |
+|---|---|---|---|
+| `22023` | every function, before locking or writing anything | an argument or option is invalid or outside the value profile; message `<field>: <problem>`, e.g. `options.priority: must be an integer from -32768 to 32767`, `items[3].payload: …` | a bug in the caller; don't retry unchanged |
+| `RP001` | admission (E09) | queue full | back off, or fail the producer's request |
+| `RP002` | **Open** (OI-17) | protocol mismatch | — |
+| `42501` | PostgreSQL | the role may not call the API (E20) | configuration |
+| `08xxx`, `57P01`, socket errors | the connection | the outcome of the call is unknown if `COMMIT` may have been sent | retry reads and `put_checkpoint`; for other lease-owned calls see [OI-15](open-issues.md#oi-15--ambiguous-replies) |
+| `57014` | PostgreSQL | the caller's `statement_timeout` fired; the call rolled back | retry |
+| `40001`, `40P01` | PostgreSQL | not expected from single calls (rows are locked in `task_id` order, `claim` and `tick` never wait); possible inside a caller's larger transaction | retry the transaction |
+
+## 3. Value profile
+
+What the engine accepts, every conforming SDK can process (design rule 2, invariant I8).
+
+| Value | Rule |
+|---|---|
+| JSON (payload, result, checkpoint value, message) | valid `jsonb`; nesting depth ≤ 64 containers; ≤ 1 MiB as `jsonb` text; integers within ±(2⁵³−1), other numbers finite as doubles (`1e20` is stored as an integer and rejected). SQL `NULL` is stored as JSON `null` |
+| error | a JSON object with at least `type` and `message` strings; ≤ 64 KiB |
+| headers | a JSON object of string to string; ≤ 16 KiB |
+| queue and task names | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` |
+| step and wait names | UTF-8 without NUL, 1–255 bytes |
+| idempotency key | UTF-8 without NUL, 1–512 bytes |
+| timestamps | finite, `1970-01-01T00:00:00Z` to `9999-12-31T00:00:00Z` inclusive; computed times are clamped to the upper bound |
+| durations (`*_ms`) | integers 0 to 3,153,600,000,000 (100 years) |
+| lease (`p_lease_ms`, `default_lease_ms`) | 1,000 to 3,600,000 |
+| `max_attempts` | 1 to 1,000 |
+| `priority` | −32,768 to 32,767, higher first |
+| `handler_version` | 1 to 2,147,483,647 |
+| retry policy | `{"kind": "none"}`, `{"kind": "fixed", "delay_ms"}`, or `{"kind": "exponential", "base_ms", "factor" (1–10, default 2), "max_ms" (default 7 days), "jitter" (0–1, default 0)}`; delays ≤ 7 days; stored normalized |
+| batches | ≤ 1,000 items in `enqueue_many`, leases in `renew`, capabilities in `claim` and `register_worker`, and tasks per `claim` |
+
+Retry delay after the *n*-th failure: `fixed` waits `delay_ms`; `exponential` waits `min(max_ms, base_ms × factorⁿ⁻¹)` less a random fraction of up to `jitter` of it; `none` never retries. A zero delay makes the task `ready` at once; a retry due at or after the total deadline fails the task instead.
+
+## 4. Producers
+
+| Function | Returns | Statuses and notes |
+|---|---|---|
+| `protocol_range()` | `(min int, max int)` | `(1, 1)` |
+| `put_queue(p_name text, p_options jsonb default '{}')` | `(name, paused, retention_ms bigint, default_max_attempts int, default_retry jsonb, default_lease_ms int, created_at, updated_at)` | creates the queue or changes only the options given. Options (default): `paused` (false), `retention_ms` (604,800,000), `default_max_attempts` (5), `default_retry` (exponential: 1,000 ms base, factor 2, max 300,000 ms, jitter 0.1), `default_lease_ms` (30,000) |
+| `enqueue(p_queue text, p_task text, p_payload jsonb, p_options jsonb default '{}')` | `(task_id uuid, created boolean)` | T01. Options: `run_at` or `delay_ms` (not both; default now), `priority` (0), `max_attempts` and `retry` (the queue's), `handler_version` (1), `idempotency_key`, `headers`, `deadlines` (`start_ms`, `run_ms`, `total_ms`, `progress_ms`). Creates the queue on first use. With a live reservation for `(queue, idempotency_key)`, returns the original id with `created = false` and writes nothing |
+| `enqueue_many(p_items jsonb)` | `setof (idx int, task_id uuid, created boolean)` | items `[{"queue", "task", "payload", "options"?}]`, ≤ 1,000, results in request order from `idx` 0; all or nothing; a key repeated within the batch returns the first item's task |
+| `cancel(p_task_id uuid)` | `text` | T14/T15: `cancelled` (was `scheduled`, `ready`, `held`, `waiting` or `quarantined`), `cancel_requested` (was `running`), `already_finished`, `not_found`. Audited |
+| `task(p_task_id uuid)` | `(task_id, queue, task, state, result, error, epoch, failures, max_attempts, run_at, enqueued_at, finished_at, cancel_requested)` | no row if unknown or deleted by retention, even if an idempotent enqueue still returns its id |
+
+Idempotency: a key's reservation lives while the task exists and for the queue's `retention_ms` after retention deletes it (T22); resuming a task reserves its key again. A producer that retries an enqueue after an ambiguous failure must use a key, or risk a duplicate.
+
+## 5. Workers
+
+| Function | Returns | Statuses and notes |
+|---|---|---|
+| `register_worker(p_worker_id uuid, p_info jsonb)` | `void` | info, all optional: `queues`, `capabilities` (`[{"task", "version"}]`), `sdk`, `host` (1–255 bytes), `pid` (≥ 0). Replaces earlier info and clears `draining` |
+| `heartbeat_worker(p_worker_id uuid, p_draining boolean default false)` | `void` | an unknown worker is registered with empty info |
+| `claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)` | `setof (task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text, task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int, enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz)` | T03, in claim order (`priority` desc, `run_at`, `task_id`). Only `(task, handler_version)` pairs in `p_capabilities`; an empty array, a paused or unknown queue claims nothing; `p_limit` 1–1,000; `p_lease_ms` `NULL` means the queue's default. Skips rows other transactions hold, never waits, never returns a task past its start or total deadline. `deadline_at` is the earlier of the run and total deadlines |
+| `renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)` | `setof (task_id uuid, status text, lease_expires_at timestamptz)` | T04, in `task_id` order. Leases `[{"task_id", "epoch", "lease_token"}]`, each task once, ≤ 1,000; `p_lease_ms` required. `ok`; `cancel_requested` (renewed, but stop and acknowledge); `lost` (not renewed; abort the handler). `p_worker_id` is required but isn't part of the fence: the token is |
+| `complete(p_task_id, p_epoch, p_lease_token, p_result jsonb)` | `text` | T05: `ok` (even when cancellation was requested), `lease_lost` |
+| `fail(p_task_id, p_epoch, p_lease_token, p_error jsonb, p_retryable boolean default true)` | `(status text, retry_at timestamptz)` | T06/T07: `retry_scheduled` with `retry_at`, `failed`, `cancelled` (cancellation had been requested), `lease_lost` |
+| `release(p_task_id, p_epoch, p_lease_token)` | `text` | T08: `ok` (the task keeps its `run_at` and its place), `cancelled`, `lease_lost`. No failure counted |
+| `acknowledge_cancel(p_task_id, p_epoch, p_lease_token)` | `text` | T16: `cancelled` (requested or not), `lease_lost` |
+| `quarantine(p_task_id, p_epoch, p_lease_token, p_reason jsonb)` | `text` | T12: `quarantined`, `lease_lost`; `p_reason` is an error object, stored as the task's `error` |
+| `tick(p_worker_id uuid default null, p_max_ms int default 100)` | `(next_due_at timestamptz, report jsonb)` | T02, T13, T17, T18, T22. Jobs `promote`, `running` (expired leases; run, progress and total deadlines), `deadlines` (start and total deadlines of tasks not running), `retention`, each in batches of 100 for up to about `p_max_ms` (1–60,000), each under its own advisory lock so concurrent callers never run the same job. `next_due_at` is never before now, `NULL` when nothing is pending. `report` is an object with one key per job and `now`; its inner format is **Open** (contract §7) |
+
+Engine-written errors: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, `{"type": "maintenance_error", "job", "sqlstate", "message"}`.
+
+## 6. Durable operations
+
+Each durable operation of a run has a sequence number `seq` (0, 1, 2, …) assigned by the SDK in program order; its checkpoint stores `kind` and `name` beside the value, so a replay reaching `seq` with another kind or name has diverged. Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transaction`.
+
+| Function | Returns | Statuses and notes |
+|---|---|---|
+| `checkpoints(p_task_id uuid, p_after_seq int default -1, p_limit int default 1000)` | `setof (seq int, kind text, name text, value jsonb, created_at timestamptz)` | in `seq` order, `seq > p_after_seq`, `p_limit` 1–1,000. No lease needed, so workers prefetch in pages |
+| `put_checkpoint(p_task_id, p_epoch, p_lease_token, p_seq int, p_kind text, p_name text, p_value jsonb)` | `(status text, value jsonb)` | fenced. `stored`; `exists` with the stored value (same kind and name: first write wins); `conflict` with the stored value (another kind or name: nondeterminism, quarantine the task); `lease_lost`. `p_seq` 0–2,147,483,647 |
+| `sleep(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_wake_at timestamptz default null, p_delay_ms bigint default null)` | `(status text, wake_at timestamptz)` | T09. Exactly one of `p_wake_at`, `p_delay_ms` (measured from `ripresa.now()`). `suspended` (checkpoint `{"wake_at"}` of kind `sleep` written, task `scheduled` at `wake_at` or `ready` if past, lease released); `cancelled`; `conflict` (`p_seq` holds another kind or name; nothing changes, the lease is kept); `lease_lost`. When `p_seq` already holds this sleep, the stored `wake_at` wins |
+
+E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`, `transaction_*` and `patched` under these kinds. Their signatures are **Open**; [state-machine](state-machine.md) T10 and T11 and the models in [`specs/`](../../specs/) fix the locking rules they must follow.
+
+## 7. Administration
+
+| Function | Returns | Statuses and notes |
+|---|---|---|
+| `resume(p_task_id uuid, p_options jsonb default '{}')` | `text` | T19: `resumed`, `not_resumable` (not `quarantined`, `failed` or `cancelled`), `not_found`. The task becomes `ready` now with its checkpoints, `failures = 0`, no result, no start or total deadline and no cancellation request. Options: `on_behalf_of` (1–255 bytes), `reason` (1–1,000 bytes). Audited |
+
+`cancel` and `resume` write `ripresa.audit`: time, calling role (`session_user`), `on_behalf_of`, action, task and details.
+
+## 8. Guarantees a caller may rely on
+
+- A function that returned a status other than `lease_lost` made its writes atomically, under the fence, in the caller's transaction (I1, I2).
+- `lease_lost` and `lost` mean nothing was written. They also come back for a call that did commit if it is retried after an ambiguous failure ([OI-15](open-issues.md#oi-15--ambiguous-replies)).
+- A stored checkpoint never changes, so every replay of a `seq` sees the same value (I2, I3).
+- Nothing runs before its `run_at` or a sleep's `wake_at` by the database clock (I4); only failed attempts and lost leases use up `max_attempts` (I5).
+- External side effects are at least once ([failure model](failure-model.md)).
+
+## 9. Open points
+
+| Point | Where |
+|---|---|
+| No protocol-1 function receives the caller's protocol, so nothing can raise `RP002`; SDKs check `protocol_range()` themselves | [OI-17](open-issues.md#oi-17--nothing-raises-rp002) |
+| The inner format of `tick`'s report | contract §7, E05, E18 |
+| Signatures and statuses of the E06, E08, E09 and E11 functions, including what `wait` returns when cancellation is pending | E06, E08, E09, E11; OI-1 |
+| Retried lease-owned calls after an ambiguous reply | OI-15 |
+| `ripresa.fake_now` is honoured in any session | OI-8 |
+| Results and errors that don't fit the profile: SDK guidance | OI-12 |

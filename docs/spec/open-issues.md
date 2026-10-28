@@ -20,6 +20,7 @@ Status: open, epic E02. Each item is a gap or flaw in [`docs/design/core-contrac
 | OI-14 | a database outage or failover burns an attempt of every running task | availability | open |
 | OI-15 | a retried lease-owned call after an ambiguous reply returns `lease_lost` | API correctness | open |
 | OI-16 | `acknowledge_cancel` without a pending cancellation | gap | resolved as proposed |
+| OI-17 | nothing can raise `RP002` | gap | open |
 
 ## OI-1 · Exits from `running` while `cancel_requested`
 
@@ -99,3 +100,7 @@ If a connection drops after `COMMIT` reached the server, the SDK doesn't know wh
 ## OI-16 · `acknowledge_cancel` without a request
 
 The contract doesn't say what `acknowledge_cancel` does when `cancel_requested` is false. **Proposal:** it cancels the task anyway (the lease holder may give up its own task, as it may fail it non-retryably), and the attempt outcome is `cancelled`. The alternative, raising `22023`, turns a benign race into an error.
+
+## OI-17 · Nothing raises `RP002`
+
+The contract defines SQLSTATE `RP002`, "the caller speaks a protocol this schema doesn't", but no protocol-1 function receives the caller's protocol version, so the engine can never raise it; an SDK that skips the `protocol_range()` check gets no error at all. **Proposal:** either add `p_protocol int` to `register_worker` (raising `RP002` outside `protocol_range()`), or drop `RP002` from protocol 1 and say that checking `protocol_range()` is the SDK's job (contract §6 step 1).
