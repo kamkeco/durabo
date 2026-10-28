@@ -231,12 +231,14 @@ class Run:
         waited = False
         while lease.others(keep) > 0:
             if time.monotonic() >= lease.expires:
-                break  # stuck_handler='warn' (the watchdog ends the process otherwise): give up
+                # Only with stuck_handler='warn' (the watchdog ends the process otherwise): the
+                # outcome is given up, the lease expires and the task runs again elsewhere.
+                raise LeaseLost(f"task {self.task_id}: work its handler started still runs at the lease deadline")
             if not waited:
                 waited = True
                 wlog.info("task %s: waiting for work its handler started before ending the attempt", self.task_id)
             await asyncio.sleep(0.01)
-        if lease.state() in ("lost", "deadline"):
+        if lease.state() in ("lost", "deadline") or time.monotonic() > lease.deadline:
             raise LeaseLost(f"task {self.task_id}: the lease ran out while work its handler started still ran")
         await self.flush(propagated)
 

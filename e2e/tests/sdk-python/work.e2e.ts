@@ -81,3 +81,44 @@ test.describe('python sdk: tracked work', () => {
     expect(caught.attempt).toBe(1);
   });
 });
+
+test.describe('python sdk: the lease keeper', () => {
+  test('a keeper thread that dies ends the process at once with status 71', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    // The renewer logs its first connection; this log handler raises then, killing that thread.
+    const a = await python.worker([...WORKER, '--hostile-log', 'lease renewal connected'], { name: 'worker-a' });
+    const id = await enqueue(db, 'work', 'pause', { secs: 5 });
+    await waitForEffect(fx, id, 'pause', { phase: 'start', attempt: 1 });
+    const status = await a.waitForExit({ timeoutMs: 10_000 });
+    expect(status.code).toBe(71);
+    expect(a.output()).toMatch(/the lease keeper's ripresa-renewer thread failed \(RuntimeError: hostile log handler: lease renewal connected\); ending the process \(exit status 71\)/);
+  });
+
+  test('a log handler that raises on the watchdog\'s messages can\'t stop it from ending the process', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const a = await python.worker(['--queues', 'stuck', '--lease', '2', '--concurrency', '1', '--poll', '0.1', '--hostile-log', 'lease not renewed'], { name: 'worker-a' });
+    const id = await enqueue(db, 'stuck', 'stuck_swallow', { secs: 30 });
+    await waitForEffect(fx, id, 'work', { phase: 'start', attempt: 1 });
+    // Every renew blocks on the task's row: the watchdog must abort the handler, which swallows
+    // every cancellation, and end the process at the local deadline, logging or not.
+    const blocker = await db.session();
+    await blocker.query('begin');
+    await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const status = await a.waitForExit({ timeoutMs: 10_000 });
+    const exitedAt = Date.now();
+    await blocker.query('rollback');
+    expect(status.code).toBe(EXIT_STUCK_HANDLER);
+    expect(exitedAt).toBeLessThan((rows[0]?.expires_at.getTime() ?? 0) + 1_000);
+    expect(a.output()).toMatch(/still running at its local lease deadline/);
+  });
+
+  test("with stuck_handler='warn', a worker stopped while work a handler started runs on returns at the lease deadline", { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const a = await python.worker(['--queues', 'stuck', '--lease', '2', '--concurrency', '1', '--poll', '0.1', '--grace', '0.3', '--stuck-handler', 'warn'], { name: 'worker-a' });
+    const id = await enqueue(db, 'stuck', 'escaped', { secs: 30, via: 'task' });
+    await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
+    const stopped = await a.terminate({ timeoutMs: 15_000 });
+    expect(stopped).toMatchObject({ code: 0, forced: false });
+    expect(a.output()).toMatch(/its outcome isn't reported: .*work its handler started still runs at the lease deadline/);
+    expect(a.output()).toMatch(/user code of 1 attempts still runs at their local lease deadline; stopping without it \(stuck_handler='warn'\)/);
+    expect(a.output()).not.toMatch(/released for another worker/);
+  });
+});

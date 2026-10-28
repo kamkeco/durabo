@@ -110,3 +110,11 @@ async def linger_after_sleep(ctx: Context, p: dict[str, Any]) -> int:
         fx(ctx, "lingered", "done", fenced=False)
         raise
     return ctx.epoch
+
+
+@app.task("pause", queue="work")
+async def pause(ctx: Context, p: dict[str, Any]) -> int:
+    """Holds its lease for ``secs``."""
+    fx(ctx, "pause", "start", fenced=False)
+    await asyncio.sleep(float(p.get("secs", 3)))
+    return ctx.epoch
