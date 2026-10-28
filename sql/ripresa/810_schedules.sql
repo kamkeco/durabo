@@ -52,6 +52,26 @@ create table ripresa.schedules (
 create index schedules_due on ripresa.schedules (due_at, name) where state = 'active';
 create index schedules_owner on ripresa.schedules (owner, name) where owner is not null;
 
+-- One row per owner that has declared schedules, kept for good. Every change to an owner's set
+-- (reconcile_schedules, and put_schedule and delete_schedule on an owned schedule) locks and writes
+-- this row before it reads the set. So concurrent changes of one owner's set queue up, even while
+-- the owner has no schedules, and a REPEATABLE READ transaction whose snapshot predates another's
+-- change fails with 40001 instead of acting on the set it saw.
+create table ripresa.schedule_owners (
+  owner text primary key check (owner ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'),
+  -- How many changes have taken the row: what makes each one a write.
+  changes bigint not null
+);
+
+-- Locks and writes an owner's row (ripresa.schedule_owners): waits for a concurrent change of the
+-- same owner, and raises 40001 at REPEATABLE READ when one committed after the snapshot.
+create function ripresa.lock_schedule_owner(p_owner text) returns void
+language sql
+as $$
+  insert into ripresa.schedule_owners as o (owner, changes) values (p_owner, 1)
+  on conflict (owner) do update set changes = o.changes + 1
+$$;
+
 -- A JSON string option that must be one of p_choices; NULL when absent.
 create function ripresa.json_choice(p_field text, p_value jsonb, p_choices text[]) returns text
 language plpgsql immutable

@@ -88,6 +88,10 @@ declare
 begin
   perform ripresa.check_name('name', p_name);
   v_def := ripresa.schedule_definition('spec', p_spec, ripresa.schedule_keys(), false);
+  -- An owned definition changes its owner's set: the owner's row first, as reconcile takes it.
+  if v_def.owner is not null then
+    perform ripresa.lock_schedule_owner(v_def.owner);
+  end if;
   v_status := ripresa.store_schedule(p_name, v_def, ripresa.now());
   return query select s.name, v_status, s.next_fire_at from ripresa.schedules as s where s.name = p_name;
 end $$;
@@ -136,7 +140,10 @@ begin
     v_names := v_names || v_name;
   end loop;
 
-  -- Lock in name order, so concurrent reconciles of one owner queue up instead of deadlocking.
+  -- The owner's row first, locked and written before the owner's set is read: concurrent changes
+  -- of the set queue up here, and a stale REPEATABLE READ snapshot fails with 40001. Then the
+  -- schedules, in name order.
+  perform ripresa.lock_schedule_owner(p_owner);
   perform 1 from ripresa.schedules as s
   where s.owner = p_owner or s.name = any (v_names)
   order by s.name
@@ -253,10 +260,20 @@ declare
   v_owner text;
 begin
   perform ripresa.check_name('name', p_name);
-  delete from ripresa.schedules as s where s.name = p_name returning s.owner into v_owner;
-  if not found then
-    return 'not_found';
-  end if;
+  -- Deleting an owned schedule changes its owner's set: the owner's row first, as reconcile takes
+  -- it, then the schedule, if it still has that owner (deleted and declared again meanwhile, it is
+  -- looked up again).
+  loop
+    select s.owner into v_owner from ripresa.schedules as s where s.name = p_name;
+    if not found then
+      return 'not_found';
+    end if;
+    if v_owner is not null then
+      perform ripresa.lock_schedule_owner(v_owner);
+    end if;
+    delete from ripresa.schedules as s where s.name = p_name and s.owner is not distinct from v_owner;
+    exit when found;
+  end loop;
   perform ripresa.audit('delete_schedule', null, v_opts.o_on_behalf_of,
     jsonb_build_object('schedule', p_name, 'owner', v_owner, 'reason', v_opts.o_reason));
   return 'deleted';
