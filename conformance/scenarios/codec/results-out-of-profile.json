@@ -3,7 +3,7 @@
   "format": 1,
   "id": "codec/results-out-of-profile",
   "title": "a result, step value or error the value profile refuses fails the task as non-retryable, with the SDK's value_profile error",
-  "description": "OI-12 and the SDK error vocabulary (STATUS): the SDK refuses the value, or maps the engine's SQLSTATE class 22 to value_profile, and fails the task without retrying, whatever retry policy the queue has. Calls the engine refused leave no trace (normalization rule 10), so an SDK that refuses the value before sending it produces the same trace.",
+  "description": "OI-12 and the SDK error vocabulary (STATUS), for values the engine refuses (beyond 2^53 - 1, a NUL) and values the codec refuses before anything is sent (NaN, an infinity): the SDK refuses the value, or maps the engine's SQLSTATE class 22 to value_profile, and fails the task without retrying, whatever retry policy the queue has. Calls the engine refused leave no trace (normalization rule 10), so an SDK that refuses the value before sending it produces the same trace.",
   "guarantees": [
     "codec",
     "T17",
@@ -55,6 +55,29 @@
           "message": "declined\u0000here"
         }
       }
+    ],
+    "nan-result": [
+      {
+        "op": "complete",
+        "result": {
+          "ratio": {
+            "$float": "NaN"
+          }
+        }
+      }
+    ],
+    "infinite-step": [
+      {
+        "op": "step",
+        "name": "measure",
+        "returns": {
+          "$float": "Infinity"
+        }
+      },
+      {
+        "op": "complete",
+        "result": "unreachable"
+      }
     ]
   },
   "tasks": {
@@ -71,6 +94,16 @@
     "t-error": {
       "queue": "q",
       "task": "nul-error",
+      "payload": null
+    },
+    "t-nan-result": {
+      "queue": "q",
+      "task": "nan-result",
+      "payload": null
+    },
+    "t-infinite-step": {
+      "queue": "q",
+      "task": "infinite-step",
       "payload": null
     }
   },
@@ -104,6 +137,24 @@
     {
       "do": "await_state",
       "task": "t-error",
+      "state": "failed"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-nan-result"
+    },
+    {
+      "do": "await_state",
+      "task": "t-nan-result",
+      "state": "failed"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-infinite-step"
+    },
+    {
+      "do": "await_state",
+      "task": "t-infinite-step",
       "state": "failed"
     }
   ],
@@ -145,6 +196,33 @@
       "attempts": [
         "failed"
       ]
+    },
+    "t-nan-result": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "result": null,
+      "error": {
+        "type": "value_profile"
+      },
+      "attempts": [
+        "failed"
+      ]
+    },
+    "t-infinite-step": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "error": {
+        "type": "value_profile"
+      },
+      "attempts": [
+        "failed"
+      ],
+      "checkpoints": [],
+      "effects": {
+        "measure": 1
+      }
     }
   }
 }

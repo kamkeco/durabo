@@ -42,6 +42,13 @@ const defects: Record<string, new () => SqlRunner> = {
       return true;
     }
   },
+  /** Invokes every step's body twice, as an SDK that calls the user's callback again would; one checkpoint. */
+  'double-body': class extends SqlRunner {
+    override runStepBody(...args: Parameters<SqlRunner['runStepBody']>): ReturnType<SqlRunner['runStepBody']> {
+      super.runStepBody(...args);
+      return super.runStepBody(...args);
+    }
+  },
   /** Reports every value-profile refusal, of an enqueue or an operation, under another error type. */
   'wrong-rejection-type': class extends SqlRunner {
     constructor() {

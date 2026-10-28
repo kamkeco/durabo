@@ -374,14 +374,24 @@ export class SqlRunner {
               if (value.error === undefined) values.push([name!, replay.ok ?? 'null']);
             } else {
               await at('before_step', op, name);
-              outcome = this.runStepBody(ins, attempt);
-              this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name });
+              const ran = this.runStepBody(ins, attempt, lease, op); // reports its own effect
               await at('after_effect', op, name);
-              if ('ok' in outcome) {
+              if ('value' in ran) {
+                // The codec, apart from the body: a value the profile refuses fails the task (OI-12).
+                let text: string;
+                try {
+                  text = encodeTagged(ran.value, 'returns') ?? 'null';
+                } catch (error) {
+                  if (error instanceof ValueProfileError) throw profileError(error, op);
+                  throw error;
+                }
+                outcome = { ok: `{"ok":${text}}` };
                 const r = await this.putStep(lease, s, name!, outcome.ok, abort.signal, op);
                 if (r.status === 'exists') outcome = { ok: r.value }; // the first write wins
-                values.push([name!, r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : encodeTagged(ins.returns ?? null, 'returns') ?? 'null']);
+                values.push([name!, r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : text]);
                 await at('after_checkpoint', op, name);
+              } else {
+                outcome = ran;
               }
             }
             if ('error' in outcome) {
@@ -423,9 +433,16 @@ export class SqlRunner {
           case 'complete': {
             await flush();
             if (unreplayed()) return this.unreplayed(lease, seq, stored);
-            const result = ins.echo === 'payload' ? row.payload
-              : ins.echo === 'steps' ? `{${values.map(([n, v]) => `${JSON.stringify(n)}:${v}`).join(',')}}`
-              : (encodeTagged(ins.result, 'result') ?? 'null');
+            let result: string;
+            try {
+              result = ins.echo === 'payload' ? row.payload
+                : ins.echo === 'steps' ? `{${values.map(([n, v]) => `${JSON.stringify(n)}:${v}`).join(',')}}`
+                : (encodeTagged(ins.result, 'result') ?? 'null');
+            } catch (error) {
+              // A result the codec refuses (NaN, an infinity) fails the task as non-retryable (OI-12).
+              if (error instanceof ValueProfileError) throw profileError(error, op);
+              throw error;
+            }
             return await this.finish(lease, attempt, op, result, abort.signal);
           }
           case 'fail': {
@@ -497,13 +514,18 @@ export class SqlRunner {
     return this.handlers[task] ?? [];
   }
 
-  /** The step's body: the stand-in for user code. Returns the checkpoint value text, or the error. */
-  runStepBody(ins: Instruction, attempt: number): { ok: string } | { error: { type: string; message: string }; retryable: boolean } {
+  /**
+   * The step's body: the stand-in for user code, and the only place that reports its effect, so
+   * every invocation is counted (review F11). Returns the value it produced, still in the tagged
+   * encoding (the codec runs apart from it), or the error it raised.
+   */
+  runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number): { value: unknown } | { error: { type: string; message: string }; retryable: boolean } {
+    this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
     const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[] } | undefined;
     if (raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt))) {
       return { error: raises.error, retryable: raises.retryable !== false };
     }
-    return { ok: `{"ok":${encodeTagged(ins.returns ?? null, 'returns') ?? 'null'}}` };
+    return { value: ins.returns ?? null };
   }
 
   /**
