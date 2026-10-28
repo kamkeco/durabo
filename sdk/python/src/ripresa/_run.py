@@ -67,7 +67,7 @@ class Run:
         expires = claimed.lease_expires_at
         self.claimed_at = claimed.now or (expires - timedelta(seconds=lease.lease_s) if expires else None)
         self._checkpoints: dict[int, Checkpoint] = {}
-        self._failed: list[tuple[int, str, dict[str, JSON]]] = []  # step failures not checkpointed yet
+        self._failed: dict[int, tuple[str, dict[str, JSON]]] = {}  # survived step failures by seq, not written yet
         self._flushing = asyncio.Lock()
         self._loaded_through = -1
         self._more = True
@@ -167,7 +167,7 @@ class Run:
         or rebuilt) becomes a ``StepError`` now already, so the first run and every replay agree."""
         error = step_failure(exc)
         if rebuild(error) is not None:
-            self._failed.append((seq, name, error))
+            self._failed[seq] = (name, error)
             return exc
         original = f"{error.get('module')}.{error.get('type')}"
         substitute = StepError(original, str(error.get("message", "")))
@@ -176,17 +176,18 @@ class Run:
             " or rebuilt): the handler gets a StepError instead, now and on every replay",
             self.task_id, name, original,
         )  # fmt: skip
-        self._failed.append((seq, name, step_failure(substitute)))
+        self._failed[seq] = (name, step_failure(substitute))
         return substitute
 
     async def flush(self) -> None:
-        """Checkpoints the step failures the handler has survived so far, in order, once each
+        """Checkpoints the step failures the handler has survived so far, in seq order, once each
         however many operations start at the same time (``asyncio.gather``)."""
         async with self._flushing:
             while self._failed:
-                seq, name, error = self._failed[0]
+                seq = min(self._failed)
+                name, error = self._failed[seq]
                 await self.store(seq, "step", name, {"error": error})
-                del self._failed[0]
+                del self._failed[seq]
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins)."""
