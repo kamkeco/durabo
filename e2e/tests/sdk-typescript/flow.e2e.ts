@@ -93,6 +93,19 @@ test.describe('typescript sdk: control flow', () => {
     expect(await db.query('select seq from ripresa_v1.checkpoints($1)', [id])).toEqual([]);
   });
 
+  test('a handler that fails while a step still runs hands the task back only once the step is done', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'straggler', { ms: 1500 });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+
+    // Attempt 1 failed with a while b ran on; b finished and checkpointed before attempt 2 started.
+    expect(await taskRow(db, id)).toMatchObject({ result: ['a', 'b'], failures: 1 });
+    const order = (await taskEffects(fx, id)).map((e) => `${e.effect.slice(id.length + 1)}/${e.phase}@${e.attempt}`);
+    expect(order.slice(-2)).toEqual(['b/end@1', 'a/done@2']);
+    expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'b/start@1': 1, 'b/end@1': 1, 'a/done@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'failed' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
   test('step retries and timeouts run in-process and are logged', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     const worker = await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'retrying', {});

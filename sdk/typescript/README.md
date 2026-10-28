@@ -64,7 +64,10 @@ console.log(await ref.result(120_000));
   without running the step. `registerError(Class)` rebuilds registered classes on replay, so
   `instanceof` works; others replay as an `Error` with the same name, message and own properties. A
   failure that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
-- `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes.
+- `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
+  sleep hands the task back only once every step still in flight has finished and checkpointed.
+- Durable calls belong to the handler: `ctx.step` and `ctx.sleep` inside a step's function throw (a
+  replay returns the step's checkpoint without running its function).
 - `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
   fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
@@ -99,9 +102,13 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   when the thread's messages wait behind a blocked event loop.
 - **Before user code starts**, at least half the lease must remain (a late claim reply, a slow
   prefetch); otherwise the task is dropped unrun and the reaper retries it.
-- **Stuck handlers:** a handler can ignore its `AbortSignal`, and synchronous code can't be
-  preempted. If an aborted handler still runs at its local lease deadline, the lease thread kills the
-  process (`SIGKILL`), so none of its code runs once another worker can take over; `stuckHandler:
+- **The attempt's user code** is the handler and every step function it started, including attempts
+  a step gave up on (a timeout, an abort) and steps the handler didn't await: each counts as running
+  until its promise settles. The task isn't completed, failed or handed back while any runs, and its
+  lease slot isn't reused.
+- **Stuck handlers:** a handler or a step function can ignore its `AbortSignal`, and synchronous code
+  can't be preempted. If an aborted attempt's code still runs at its local lease deadline, the lease
+  thread kills the process (`SIGKILL`), so none of it runs once another worker can take over; `stuckHandler:
   'warn'` only logs it, at your risk. Short of that, after a takeover every durable call of the old
   attempt fails without running anything once it yields: external effects still need idempotency
   keys or the fencing token.

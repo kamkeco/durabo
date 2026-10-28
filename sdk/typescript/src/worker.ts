@@ -300,21 +300,23 @@ export class Worker implements Runtime {
       if (this.#late(run, 'the checkpoint prefetch finished')) return; // never start user code late
       this.logger.debug(`task ${run.taskId} (${claimed.task}) started, epoch ${claimed.epoch}`);
       const ctx = new Context(run);
-      run.lease.setRunning(true);
-      const work = Promise.resolve().then(() => handle.handler(ctx, payload));
-      const done = (): void => run.lease.setRunning(false);
-      work.then(done, done);
+      const work = run.invoke(() => handle.handler(ctx, payload), false);
       const outcome = await settle(work, run.controller.signal, this.abandonAfterMs);
-      if (outcome.abandoned) {
+      // Steps the handler didn't wait for: the attempt isn't over, and the task isn't handed back,
+      // until they are (their functions count as running for the lease thread, see Run.invoke).
+      let abandoned = outcome.abandoned;
+      while (!abandoned && !run.isQuiet) abandoned = (await settle(run.quiet(), run.controller.signal, this.abandonAfterMs)).abandoned;
+      if (abandoned) {
         this.logger.error(
-          `task ${run.taskId}: the handler ignored its AbortSignal for ${this.abandonAfterMs} ms; ` +
+          `task ${run.taskId}: ${outcome.abandoned ? 'the handler' : 'a step\'s function'} ignored its AbortSignal for ${this.abandonAfterMs} ms; ` +
             (this.stuckHandler === 'exit' ? 'the process will be killed if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),
           { taskId: run.taskId, epoch: claimed.epoch },
         );
       }
+      run.close();
       const flow = run.flow();
       if (flow !== null) {
-        await this.#after(run, flow, outcome.abandoned);
+        await this.#after(run, flow, abandoned);
       } else if (!outcome.ok) {
         await this.#fail(run, outcome.error);
       } else {
@@ -363,6 +365,9 @@ export class Worker implements Runtime {
     const id = run.taskId;
     if (flow instanceof Suspended) {
       this.logger.debug(`task ${id} suspended: ${flow.message}`);
+    } else if (flow instanceof Cancelled && abandoned && !acknowledged.has(flow)) {
+      // Acknowledged, it could be resumed and run elsewhere while this code still runs.
+      this.logger.error(`task ${id}: cancellation not acknowledged, its code still runs; its lease will run out`, { taskId: id });
     } else if (flow instanceof Cancelled) {
       if (acknowledged.has(flow) || (await this.#finish(run, ACKNOWLEDGE_CANCEL, [])) === 'cancelled') this.logger.info(`task ${id} cancelled`);
     } else if (flow instanceof WorkerStopping && abandoned) {

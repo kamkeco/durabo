@@ -7,7 +7,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { isControlFlow, NonRetryableError, StepTimeoutError, ValueProfileError } from './errors.ts';
+import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
 import { describe } from './log.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson } from './profile.ts';
 import type { Run } from './run.ts';
@@ -127,7 +127,12 @@ export class Context {
    * `fn`. The value goes through JSON (a Date comes back as text), on the first run too. A step
    * that fails for good throws StepFailedError, on replay as well once the handler has moved past it.
    */
-  async step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions = {}): Promise<T> {
+  step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions = {}): Promise<T> {
+    return this.#run.stepOp(() => this.#step(name, fn, options));
+  }
+
+  async #step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions): Promise<T> {
+    notInStep(this.#run, 'ctx.step');
     checkText('step name', name, 255);
     const retry = stepRetry(options.retry);
     if (options.timeoutMs !== undefined) checkInt('timeoutMs', options.timeoutMs, 1, 2_147_483_647);
@@ -183,7 +188,8 @@ export class Context {
         }, ms);
       }));
     }
-    // A lost lease, a cancellation or a stop ends the step at once, even if fn ignores its signal.
+    // A lost lease, a cancellation or a stop ends the step at once, even if fn ignores its signal;
+    // fn is still counted as running until it settles (Run.invoke).
     let onAbort: (() => void) | undefined;
     races.push(new Promise<never>((_, reject) => {
       onAbort = () => reject(this.signal.reason as unknown);
@@ -191,7 +197,7 @@ export class Context {
       else this.signal.addEventListener('abort', onAbort, { once: true });
     }));
     try {
-      const work = Promise.resolve().then(() => fn({ signal, attempt: o.attempt, idempotencyKey: o.key }));
+      const work = this.#run.invoke(() => fn({ signal, attempt: o.attempt, idempotencyKey: o.key }), true);
       return await Promise.race([work, ...races]);
     } finally {
       clearTimeout(timer);
@@ -211,6 +217,7 @@ export class Context {
   }
 
   async #sleep(name: string, wakeAt: string | null, delayMs: number | null): Promise<void> {
+    notInStep(this.#run, 'ctx.sleep');
     checkText('sleep name', name, 255);
     const run = this.#run;
     const { seq, found } = await run.begin('sleep', name);
@@ -220,7 +227,17 @@ export class Context {
       const wake = typeof stored === 'string' ? Date.parse(stored) : Number.NaN;
       if (!(wake > run.claimedAtMs)) return;
     }
+    // Steps still running (not awaited, or abandoned after a timeout) finish and checkpoint first:
+    // once the task sleeps, another worker may resume it.
+    await run.stepsSettled();
     await run.suspend(seq, name, wakeAt, delayMs);
+  }
+}
+
+/** Durable calls belong to the handler: inside a step's function they would break the replay. */
+function notInStep(run: Run, what: string): void {
+  if (currentStep.getStore()?.run === run) {
+    throw new RipresaError(`${what} can't be called inside a step's function: a replay returns the step's checkpoint without running it`);
   }
 }
 

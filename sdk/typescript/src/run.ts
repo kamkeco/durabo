@@ -45,6 +45,15 @@ export class Run {
   readonly #checkpoints = new Map<number, Checkpoint>();
   #loadedThrough = -1;
   #more = true;
+  /** User code of this run that started and hasn't settled: the handler and step functions. */
+  #live = 0;
+  /** Step functions among them, including attempts the step gave up on (a timeout, an abort). */
+  #bodies = 0;
+  /** Steps in flight, from their call to their checkpoint. */
+  #steps = 0;
+  readonly #waiters: Array<{ readonly ready: () => boolean; readonly resolve: () => void }> = [];
+  /** Set when the worker makes the run's final call: no durable call may start after that. */
+  #closed = false;
 
   constructor(rt: Runtime, claimed: ClaimedTask, lease: Lease, claimedAtMs: number) {
     this.rt = rt;
@@ -86,6 +95,105 @@ export class Run {
     if (this.halt === null) this.halt = flow;
     if (!this.controller.signal.aborted) this.controller.abort(this.halt);
     return this.halt;
+  }
+
+  /**
+   * Starts user code (the handler, a step's function) in a microtask of its own, right after a
+   * synchronous lease check, and counts it as running until it settles, even once the run gave up
+   * on it: while any runs, the lease thread kills the process at the lease deadline (unless
+   * stuckHandler is warn) and the lease slot, with its generation, isn't reused.
+   */
+  invoke<T>(fn: () => T | PromiseLike<T>, body: boolean): Promise<T> {
+    return Promise.resolve().then(() => {
+      this.check();
+      this.#live += 1;
+      if (body) this.#bodies += 1;
+      if (this.#live === 1) this.lease.setRunning(true);
+      const leave = (): void => {
+        this.#live -= 1;
+        if (body) this.#bodies -= 1;
+        if (this.#live === 0) this.lease.setRunning(false);
+        this.#notify();
+      };
+      let result: Promise<T>;
+      try {
+        result = Promise.resolve(fn());
+      } catch (err) {
+        leave();
+        throw err;
+      }
+      result.then(leave, leave);
+      return result;
+    });
+  }
+
+  /** Counts a step from its call to its checkpoint (see stepsSettled and quiet). */
+  stepOp<T>(op: () => Promise<T>): Promise<T> {
+    if (this.#closed) return Promise.reject(new RipresaError(`task ${this.taskId}: a durable call started after the handler returned; await every step inside the handler`));
+    this.#steps += 1;
+    const done = (): void => {
+      this.#steps -= 1;
+      this.#notify();
+    };
+    const result = op();
+    result.then(done, done);
+    return result;
+  }
+
+  /** User code of this run still running (the handler and step functions). */
+  get live(): number {
+    return this.#live;
+  }
+
+  /** No user code of this run runs and no step is in flight. */
+  get isQuiet(): boolean {
+    return this.#live === 0 && this.#steps === 0;
+  }
+
+  /** Resolves once isQuiet holds. */
+  quiet(): Promise<void> {
+    return this.#until(() => this.isQuiet);
+  }
+
+  /**
+   * Resolves once no step is in flight and no step function runs, or throws the run's control
+   * flow: a sleep hands the task back only then, so no step of this run can still run when another
+   * worker resumes it.
+   */
+  async stepsSettled(): Promise<void> {
+    const signal = this.controller.signal;
+    let onAbort: (() => void) | undefined;
+    const aborted = new Promise<void>((resolve) => {
+      onAbort = () => resolve();
+      if (signal.aborted) resolve();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([this.#until(() => this.#steps === 0 && this.#bodies === 0), aborted]);
+    } finally {
+      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
+    }
+    this.check();
+  }
+
+  /** The worker makes the final call: later durable calls fail. */
+  close(): void {
+    this.#closed = true;
+  }
+
+  #until(ready: () => boolean): Promise<void> {
+    if (ready()) return Promise.resolve();
+    return new Promise((resolve) => this.#waiters.push({ ready, resolve }));
+  }
+
+  #notify(): void {
+    for (let i = this.#waiters.length - 1; i >= 0; i -= 1) {
+      const waiter = this.#waiters[i] as { ready: () => boolean; resolve: () => void };
+      if (waiter.ready()) {
+        this.#waiters.splice(i, 1);
+        waiter.resolve();
+      }
+    }
   }
 
   /** Runs a call that ends the lease when it succeeds (see Lease.finishing). */
@@ -132,6 +240,7 @@ export class Run {
     const seq = this.seq;
     this.seq += 1;
     if (seq > this.#loadedThrough) await this.load(seq);
+    this.check(); // the lease may have gone during the round trips
     const found = this.#checkpoints.get(seq);
     this.#checkpoints.delete(seq); // replayed once: keep only what's still ahead
     if (found !== undefined && (found.kind !== kind || found.name !== name)) {

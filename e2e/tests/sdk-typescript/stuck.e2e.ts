@@ -40,6 +40,27 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     });
   }
 
+  test('a step function that ignores its signal after the handler unwound gets the process killed before a takeover', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(2000), { name: 'ts-escaped', env: { RIPRESA_DSN: proxy.url } });
+    const id = await enqueue(db, 'stuck', 'escaped', { waitMs: 20_000 });
+    await waitForEffect(fx, id, 'start', { attempt: 1 });
+
+    proxy.blackhole(); // renewals hang: the step and the handler give up, the step's function runs on
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit.signal).toBe('SIGKILL');
+    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; killing the process/);
+
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    const takeover = await waitForEffect(fx, id, 'takeover', { attempt: 2 });
+    const old = (await taskEffects(fx, id)).filter((e) => e.pid === a.pid);
+    expect(old.map((e) => e.effect.slice(id.length + 1))).toEqual(['start']); // never 'stale'
+    expect(old.every((e) => e.at.getTime() < takeover.at.getTime())).toBe(true);
+    expect((await attempts(db, id))[0]).toMatchObject({ epoch: 1, outcome: 'lost' });
+    proxy.pass();
+  });
+
   test('a claim reply held past the lease: the late worker runs nothing, another takes over', { timeout: 120_000 }, async ({ db, fx, network, sessions, typescript }) => {
     await db.query(`select ripresa_v1.put_queue('late', '{"paused": true}')`);
     const id = await enqueue(db, 'late', 'record', {});

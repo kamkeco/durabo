@@ -196,6 +196,37 @@ export const stubborn = app.task<{ spinMs?: number }, string>('stubborn', { queu
   }
 });
 
+/** A step whose function ignores its signal (epoch 1); a later attempt records the takeover. */
+export const escaped = app.task<{ waitMs?: number }, string>('escaped', { queue: 'stuck' }, async (ctx, p) => {
+  if (ctx.epoch > 1) {
+    await fx(ctx, 'takeover', 'done', { fenced: false });
+    return 'taken over';
+  }
+  return ctx.step('work', async () => {
+    await fx(ctx, 'start', 'done', { fenced: false });
+    await delay(p.waitMs ?? 20_000); // no signal: runs on after an abort
+    await fx(ctx, 'stale', 'done', { fenced: false });
+    return 'stale';
+  });
+});
+
+/** Promise.all rejects once step a fails (epoch 1), while step b still runs. */
+export const straggler = app.task<{ ms: number }, string[]>('straggler', { queue: 'flow' }, async (ctx, p) => {
+  return Promise.all([
+    ctx.step('a', async () => {
+      await fx(ctx, 'a', 'done', { fenced: false });
+      if (ctx.epoch === 1) throw new Error('a failed');
+      return 'a';
+    }),
+    ctx.step('b', async () => {
+      await fx(ctx, 'b', 'start', { fenced: false });
+      await delay(p.ms);
+      await fx(ctx, 'b', 'end', { fenced: false });
+      return 'b';
+    }),
+  ]);
+});
+
 /** More checkpoints than a page, so the replay prefetches several pages. */
 export const manySteps = app.task<{ n: number }, { total: number; last: number }>('many_steps', { queue: 'flow' }, async (ctx, p) => {
   let total = 0;
