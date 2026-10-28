@@ -186,6 +186,17 @@ test.describe('checkpoints', () => {
       }
     }
 
+    // The quarantining call is recorded with its arguments, its value included, which a repeat must
+    // equal as jsonb: numbers by value, whatever their scale.
+    const scaled = await claimedWith('step', 's', {});
+    const put = 'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, 0, $4, $5, $6::jsonb)';
+    const lease = [scaled.task_id, scaled.epoch, scaled.lease_token];
+    const quarantined = { status: 'quarantined', value: null };
+    expect(await e.one(put, [...lease, 'step', 's', '{"ok": {"n": [2.50, -0.0, 1.00e1], "s": "1.0"}}'])).toEqual(quarantined);
+    expect(await e.one(put, [...lease, 'step', 's', '{"ok": {"s": "1.0", "n": [2.5, 0, 10]}}'])).toEqual(quarantined);
+    expect(await e.one(put, [...lease, 'step', 's', '{"ok": {"s": "1", "n": [2.5, 0, 10]}}'])).toEqual({ status: 'lease_lost', value: null });
+    expect(await e.one(put, [...lease, 'step', 's', '{"ok": {"s": "1.0", "n": [2.5, 0, 10.5]}}'])).toEqual({ status: 'lease_lost', value: null });
+
     // Valid stored values are returned as before.
     const valid = await claimedWith('step', 's', { ok: 1 });
     expect(await e.putCheckpoint(valid, 0, 'step', 's', { ok: 2 })).toEqual({ status: 'exists', value: { ok: 1 } });
