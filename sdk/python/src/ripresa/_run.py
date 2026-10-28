@@ -9,7 +9,6 @@ quarantined with the difference.
 from __future__ import annotations
 
 import asyncio
-import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -135,9 +134,7 @@ class Run:
             await self.load(seq)
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
         if found is not None and (found.kind != kind or found.name != name):
-            await self.diverged(
-                seq, kind, name, {"kind": found.kind, "name": found.name, "value": _preview(found.value)}
-            )
+            await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
         return seq, found
 
     def step_failed(self, seq: int, name: str, exc: Exception) -> None:
@@ -166,7 +163,7 @@ class Run:
         if status == "exists":
             return row.get("value")
         if status == "conflict":
-            await self.diverged(seq, kind, name, {"value": _preview(row.get("value"))})
+            await self.diverged(seq, kind, name, {"note": "another operation holds this seq"})
         if status == "lease_lost":
             self.lose("put_checkpoint")
         raise RipresaError(f"put_checkpoint returned {status!r}")
@@ -219,7 +216,9 @@ class Run:
         raise exc
 
     async def diverged(self, seq: int, kind: str, name: str, recorded: dict[str, Any]) -> NoReturn:
-        """Nondeterminism: quarantine the task with the difference, then unwind."""
+        """Nondeterminism: quarantine the task with the difference, then unwind. Diagnostics name
+        the seq, kinds and names only: no checkpoint value, payload or result reaches the task's
+        error or the logs."""
         message = f"replay diverged at seq {seq}: the code ran {kind} {name!r}, the history has {recorded}"
         reason = {
             "type": "Nondeterminism",
@@ -234,7 +233,7 @@ class Run:
         """A checkpointed step failure whose exception class can't be imported (or instantiated):
         without it the replay can't take the branch the first run took, so this is nondeterminism."""
         err = cast("dict[str, Any]", error) if isinstance(error, dict) else {}
-        recorded = {key: _preview(err.get(key), 500) for key in ("module", "type", "message")}
+        recorded = {key: str(err.get(key))[:500] for key in ("module", "type")}  # the class, never the message
         message = (
             f"replay diverged at seq {seq}: step {name!r} failed with {recorded['module']}.{recorded['type']},"
             " which this code can't raise again (the class can't be imported)"
@@ -262,9 +261,3 @@ class Run:
             self.lose("quarantine")
         self.halt = flow
         raise flow
-
-
-def _preview(value: JSON, limit: int = 2000) -> JSON:
-    """A checkpoint value small enough to put in a quarantine reason."""
-    text = json.dumps(value, ensure_ascii=False, default=str)
-    return value if len(text) <= limit else text[:limit] + "…"

@@ -457,6 +457,12 @@ async def big_result(ctx: Context, p: dict[str, Any]) -> list[Any]:
     return [1e-300] * 4000 if p.get("floats") else ["x" * 1024] * 1100
 
 
+@app.task("receipt_in", queue="basic")
+async def receipt_in(ctx: Context, receipt: Receipt) -> int:
+    """A pydantic payload."""
+    return receipt.total
+
+
 @app.task("fails", queue="basic", max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))
 async def fails(ctx: Context, p: dict[str, Any]) -> None:
     fx(ctx, "fails", "done")

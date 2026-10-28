@@ -102,7 +102,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
         raise CodecError(f"{path}: matches no member of {tp}: {'; '.join(errors)}")
     if origin is typing.Literal:
         if value not in args:
-            raise CodecError(f"{path}: {value!r} is not one of {args}")
+            raise CodecError(f"{path}: not one of the literal values {args}")
         return value
     if origin is typing.Annotated:
         return decode(value, args[0], path)
@@ -135,14 +135,14 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
         try:
             return validate(value)
         except ValueError as exc:
-            raise CodecError(f"{path}: {exc}") from exc
+            raise CodecError(f"{path}: {_problems(exc)}") from exc
     if dataclasses.is_dataclass(tp):
         return _decode_dataclass(value, tp, path)
     if issubclass(tp, enum.Enum):
         try:
             return tp(value)
         except ValueError as exc:
-            raise CodecError(f"{path}: {exc}") from exc
+            raise CodecError(f"{path}: not a value of {tp.__name__}") from exc
     if tp is datetime or tp is date or tp is uuid.UUID:
         if not isinstance(value, str):
             raise CodecError(f"{path}: expected an ISO string, got {type(value).__name__}")
@@ -151,7 +151,9 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
                 return parse_datetime(value)
             return date.fromisoformat(value) if tp is date else uuid.UUID(value)
         except ValueError as exc:
-            raise CodecError(f"{path}: {exc}") from exc
+            raise CodecError(
+                f"{path}: not an ISO 8601 {tp.__name__}" if tp is not uuid.UUID else f"{path}: not a UUID"
+            ) from exc
     if tp is float and isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     if tp in (bool, int, str, float):
@@ -178,6 +180,21 @@ def parse_datetime(text: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def _problems(exc: Exception) -> str:
+    """What a pydantic ValidationError says, without the input values it quotes: diagnostics never
+    carry payloads, results or checkpoint values."""
+    errors = getattr(exc, "errors", None)
+    if callable(errors):
+        try:
+            items = cast("list[dict[str, Any]]", errors(include_url=False, include_context=False, include_input=False))
+            return "; ".join(
+                f"{'.'.join(str(part) for part in item.get('loc', ()))}: {item.get('msg')}" for item in items
+            )
+        except Exception:  # noqa: BLE001 - not pydantic's: say only what it is
+            return type(exc).__name__
+    return type(exc).__name__
+
+
 def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:
     if not isinstance(value, dict):
         raise CodecError(f"{path}: expected an object for {tp.__name__}, got {type(value).__name__}")
@@ -197,7 +214,7 @@ def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:
     try:
         return tp(**kwargs)
     except (TypeError, ValueError) as exc:
-        raise CodecError(f"{path}: {tp.__name__}: {exc}") from exc
+        raise CodecError(f"{path}: {tp.__name__}(...) raised {type(exc).__name__}") from exc
 
 
 def handler_types(fn: Any) -> tuple[Any, Any]:

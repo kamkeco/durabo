@@ -48,8 +48,11 @@ test.describe('python sdk: control flow', () => {
       type: 'Nondeterminism',
       seq: 0,
       replayed: { kind: 'step', name: 'b' },
-      recorded: { kind: 'step', name: 'a', value: { ok: 1 } },
+      recorded: { kind: 'step', name: 'a' },
     });
+    // The difference by seq, kind and name: the recorded value stays out of the error.
+    expect((await taskRow(db, id)).error).not.toHaveProperty('recorded.value');
+    expect((await taskRow(db, id)).error?.message).toBe("replay diverged at seq 0: the code ran step 'b', the history has {'kind': 'step', 'name': 'a'}");
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
     const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 order by epoch', [id]);
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
@@ -66,6 +69,17 @@ test.describe('python sdk: control flow', () => {
     expect((await taskRow(db, bad)).error).toMatchObject({ type: 'CodecError', message: expect.stringMatching(/payload.*missing field 'cents'/) });
     expect((await taskRow(db, good)).result).toMatchObject({ sum: 5 });
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: can't decode the payload/);
+  });
+
+  test('diagnostics name the field, never the value: no payload or checkpoint value in errors or logs', { timeout: 60_000 }, async ({ db, python }) => {
+    const worker = await python.worker(['--queues', 'basic', '--concurrency', '2', '--poll', '0.1']);
+    const dataclass = await enqueue(db, 'basic', 'typed', { order_id: 'o-1', cents: 'secret-4242', placed: 'secret-date' });
+    const pydantic = await enqueue(db, 'basic', 'receipt_in', { order_id: 'o-2', total: 'secret-7777', lines: [] });
+    for (const id of [dataclass, pydantic]) await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('quarantined');
+    expect((await taskRow(db, dataclass)).error?.message).toMatch(/payload\.(cents: expected int, got str|placed: not an ISO 8601 datetime)/);
+    expect((await taskRow(db, pydantic)).error?.message).toMatch(/payload: total: Input should be a valid integer/);
+    for (const id of [dataclass, pydantic]) expect(JSON.stringify((await taskRow(db, id)).error)).not.toContain('secret');
+    expect(worker.output()).not.toContain('secret');
   });
 
   test('a step retries in-process by its own policy, and its timeout fails an attempt', { timeout: 60_000 }, async ({ db, fx, python }) => {
