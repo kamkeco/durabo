@@ -9,6 +9,7 @@ import type { Lease } from './lease.ts';
 import { Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, Suspended, WorkerStopping } from './errors.ts';
 import type { Logger } from './log.ts';
 import { encodeJson, type JsonValue, MAX_ERROR_BYTES, utf8Bytes } from './profile.ts';
+import { cleanText, describeThrown, isError, messageOf, prop, textProp, truncate, typeOf } from './safe.ts';
 import { CHECKPOINTS, type ClaimedTask, fence, PUT_CHECKPOINT, QUARANTINE, SLEEP } from './sql.ts';
 
 /** What a run needs from its worker. */
@@ -384,8 +385,8 @@ export class Run {
 
   /** A payload or checkpoint this code can't decode: quarantine this task alone. */
   async undecodable(what: string, err: unknown): Promise<never> {
-    const message = truncate(`can't decode the ${what}: ${err instanceof Error ? err.message : String(err)}`, 4000);
-    return this.quarantine({ type: err instanceof Error ? err.name : 'DecodeError', message }, new Quarantined(this.taskId, message));
+    const message = truncate(`can't decode the ${what}: ${describeThrown(err, 2000)}`, 4000);
+    return this.quarantine({ type: isError(err) ? typeOf(err) : 'DecodeError', message }, new Quarantined(this.taskId, message));
   }
 
   async quarantine(reason: Record<string, unknown>, flow: Quarantined): Promise<never> {
@@ -407,24 +408,7 @@ export function preview(value: unknown, limit = 2000): unknown {
   return text.length <= limit ? value : `${text.slice(0, limit)}…`;
 }
 
-/** At most `maxBytes` of UTF-8, cut on a code point, with an ellipsis when cut. */
-export function truncate(text: string, maxBytes: number): string {
-  if (utf8Bytes(text) <= maxBytes) return text;
-  let out = '';
-  let bytes = 0;
-  for (const ch of text) {
-    const size = utf8Bytes(ch);
-    if (bytes + size > maxBytes - 3) break;
-    out += ch;
-    bytes += size;
-  }
-  return `${out}…`;
-}
-
-/** Strings PostgreSQL can store: NUL and lone surrogates replaced. */
-export function cleanText(text: string): string {
-  return text.replace(/\u0000/g, '\uFFFD').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
-}
+export { cleanText, truncate };
 
 function sanitize(value: Record<string, unknown>): Record<string, unknown> {
   return JSON.parse(JSON.stringify(value, (_k, v: unknown) => (typeof v === 'string' ? cleanText(v) : v))) as Record<string, unknown>;
@@ -432,22 +416,18 @@ function sanitize(value: Record<string, unknown>): Record<string, unknown> {
 
 /**
  * The engine's error object for anything thrown: `type`, `message`, and as much of the stack and
- * cause as fits in `limit` bytes, with every string made storable. Never throws.
+ * cause as fits in `limit` bytes, with every string made storable. Never throws, even for an error
+ * whose getters or proxy traps throw: each read is guarded and falls back to static text.
  */
 export function errorObject(err: unknown, limit = MAX_ERROR_BYTES - 4096): { [key: string]: JsonValue } {
-  const type = cleanText(err instanceof Error ? err.name : typeof err);
-  const message = truncate(cleanText(err instanceof Error ? err.message || err.name : String(err)), 8000);
-  const out: { [key: string]: JsonValue } = { type: truncate(type, 200), message };
-  const cause = err instanceof Error && err.cause !== undefined ? truncate(cleanText(describeCause(err.cause)), 2000) : undefined;
-  if (cause !== undefined) out.cause = cause;
-  const stack = err instanceof Error && typeof err.stack === 'string' ? cleanText(err.stack) : undefined;
+  const type = typeOf(err) || 'Error';
+  const out: { [key: string]: JsonValue } = { type, message: messageOf(err, 8000) || type };
+  const cause = prop(err, 'cause');
+  if (cause !== undefined) out.cause = describeThrown(cause, 2000);
+  const stack = textProp(err, 'stack');
   if (stack !== undefined) {
     const room = limit - utf8Bytes(JSON.stringify(out)) - 64;
-    if (room > 0) out.stack = truncate(stack, room);
+    if (room > 0) out.stack = truncate(cleanText(stack), room);
   }
   return out;
-}
-
-function describeCause(cause: unknown): string {
-  return cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
 }

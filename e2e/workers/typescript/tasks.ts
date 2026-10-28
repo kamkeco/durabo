@@ -414,5 +414,22 @@ export const badError = app.task<Record<string, never>, never>('bad_error', { qu
   throw new NonRetryableError(`nul\u0000here ${'😀'.repeat(40_000)}`);
 });
 
+/** Throws an error whose getter for `property` throws, or a Proxy whose every trap throws. */
+export const hostile = app.task<{ property: string }, never>('hostile', { queue: 'basic' }, async (_ctx, p) => {
+  const blowUp = (): never => {
+    throw new Error('trap');
+  };
+  if (p.property === 'proxy') {
+    throw new Proxy(new Error('proxied'), { get: blowUp, getPrototypeOf: blowUp, ownKeys: blowUp, getOwnPropertyDescriptor: blowUp, has: blowUp });
+  }
+  const err = new Error('hostile');
+  Object.defineProperty(err, p.property, {
+    get() {
+      throw new Error('getter blew up');
+    },
+  });
+  throw err;
+});
+
 /** A result over the value profile's 1 MiB: the task fails, without retry. */
 export const hugeResult = app.task<Record<string, never>, string>('huge_result', { queue: 'basic' }, async () => 'x'.repeat(1_100_000));

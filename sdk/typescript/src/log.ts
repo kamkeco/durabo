@@ -6,6 +6,8 @@
 // (wrap pino or winston in a few lines). The lease thread can't call it: its records travel to the
 // main thread as messages, except the last words before a stuck-handler kill, written to fd 2.
 
+import { describeThrown, isError } from './safe.ts';
+
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
 /** Structured context of a record: task id, epoch, queue... */
@@ -77,7 +79,7 @@ function envLevel(): LogLevel | undefined {
 function safeJson(fields: LogFields): string {
   try {
     return JSON.stringify(fields, (_key, value: unknown) => {
-      if (value instanceof Error) return `${value.name}: ${value.message}`;
+      if (isError(value)) return describeThrown(value);
       return typeof value === 'bigint' ? value.toString() : value;
     });
   } catch {
@@ -90,8 +92,7 @@ export function childLogger(logger: Logger, name: string): Logger {
   return logger instanceof ConsoleLogger ? logger.child(name) : logger;
 }
 
-/** The message of anything thrown, for log lines. */
+/** `type: message` of anything thrown, for log lines; never throws (see safe.ts). */
 export function describe(err: unknown): string {
-  if (err instanceof Error) return `${err.name}: ${err.message}`;
-  return String(err);
+  return describeThrown(err);
 }

@@ -17,7 +17,8 @@ import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
 import { childLogger, describe, type Logger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
-import { acknowledged, cleanText, errorObject, Run, type Runtime, truncate } from './run.ts';
+import { acknowledged, errorObject, Run, type Runtime } from './run.ts';
+import { guard, messageOf, prop, truncate, typeOf } from './safe.ts';
 import {
   ACKNOWLEDGE_CANCEL, CLAIM, claimedTask, COMPLETE, FAIL, fence, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER,
   RELEASE, TICK,
@@ -383,7 +384,7 @@ export class Worker implements Runtime {
   }
 
   async #fail(run: Run, error: unknown): Promise<void> {
-    const retryable = !(error instanceof NonRetryableError || error instanceof ValueProfileError);
+    const retryable = !guard(() => error instanceof NonRetryableError || error instanceof ValueProfileError, false);
     const id = run.taskId;
     const attempt = run.claimed.epoch;
     const report = (json: string): Promise<Array<{ status: string; retry_at: Date | null }>> =>
@@ -394,7 +395,7 @@ export class Worker implements Runtime {
         row = (await report(encodeJson('error', errorObject(error), MAX_ERROR_BYTES)))[0];
       } catch (err) {
         // An error report must never fail: if the engine rejects it, report the bare minimum.
-        if (!(err instanceof ValueProfileError) && (err as { code?: unknown }).code !== '22023') throw err;
+        if (!(err instanceof ValueProfileError) && prop(err, 'code') !== '22023') throw err;
         this.logger.warn(`task ${id}: the error report was rejected (${describe(err)}); reporting a minimal one`);
         row = (await report(minimalError(error)))[0];
       }
@@ -406,7 +407,7 @@ export class Worker implements Runtime {
     if (status === 'retry_scheduled') {
       this.logger.warn(`task ${id} failed on attempt ${attempt} (${describe(error)}); retry at ${row?.retry_at?.toISOString() ?? '?'}`, { taskId: id });
     } else if (status === 'failed') {
-      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${describe(error)}`, { taskId: id, stack: error instanceof Error ? error.stack : undefined });
+      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${describe(error)}`, { taskId: id });
     } else if (status === 'cancelled') {
       this.logger.info(`task ${id} failed on attempt ${attempt} and was cancelled (a cancellation was pending)`);
     } else {
@@ -467,9 +468,10 @@ export class Worker implements Runtime {
   }
 }
 
-/** The smallest error report the engine accepts: storable type and message only. */
+/** The smallest error report the engine accepts: storable type and message only, read safely. */
 function minimalError(error: unknown): string {
-  const type = truncate(cleanText(error instanceof Error ? error.name : typeof error), 100);
-  const message = truncate(cleanText(error instanceof Error ? error.message : String(error)), 1000);
-  return JSON.stringify({ type: type || 'Error', message: message || 'no message', truncated: true });
+  return guard(
+    () => JSON.stringify({ type: truncate(typeOf(error), 100) || 'Error', message: messageOf(error, 1000) || 'no message', truncated: true }),
+    '{"type":"Error","message":"the error could not be read","truncated":true}',
+  );
 }

@@ -90,6 +90,27 @@ test.describe('typescript sdk: workers', () => {
     expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2: Error: boom/);
   });
 
+  test('an error whose getters or proxy traps throw is still reported: the task fails with it, not lease_expired', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const worker = await typescript.worker(['--queues', 'basic', '--concurrency', '5']);
+    const expected: Record<string, { type: string; message: string }> = {
+      stack: { type: 'Error', message: 'hostile' },
+      message: { type: 'Error', message: 'Error' },
+      name: { type: 'Error', message: 'hostile' },
+      cause: { type: 'Error', message: 'hostile' },
+      proxy: { type: 'object', message: 'object' },
+    };
+    const ids: Record<string, string> = {};
+    for (const property of Object.keys(expected)) ids[property] = await enqueue(db, 'basic', 'hostile', { property }, { max_attempts: 1 });
+    for (const [property, id] of Object.entries(ids)) {
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
+      const row = await taskRow(db, id);
+      expect(row.error, property).toMatchObject(expected[property] as object);
+      expect((await attempts(db, id))[0]?.outcome, property).toBe('failed');
+    }
+    expect(worker.output()).not.toMatch(/reporting it failed too|getter blew up|trap/);
+    expect(worker.running).toBe(true);
+  });
+
   test('a worker whose slots are all busy still ticks: an expired lease is reaped', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     const busy = await enqueue(db, 'slots', 'hold', { ms: 30_000 });
     await typescript.worker(['--queues', 'slots', '--concurrency', '1']);
