@@ -93,7 +93,7 @@ Explain what changed and why, wrapped at about 72 characters.
 Signed-off-by: Your Name <you@example.com>
 ```
 
-- Types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `style` and `revert`.
+- Types: `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`, `chore`, `style`, `revert`, and `spec` for specification and TLA+ work.
 - The scope is optional and names the area: `engine`, `sdk-python`, `sdk-typescript`, `e2e`, `cli`, `docs`, `ci`.
 - A breaking change gets a `!` after the type or scope and a `BREAKING CHANGE:` footer. Before 1.0.0 that's allowed in any release; after 1.0.0, only in a new major version ([versioning policy](docs/versioning.md)).
 

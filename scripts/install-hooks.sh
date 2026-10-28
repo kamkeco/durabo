@@ -79,10 +79,11 @@ case $subject in
   'fixup! '* | 'squash! '* | 'amend! '*) exit 0 ;;   # folded into another commit before merging
   'Revert "'*) ;;                                    # written by git revert: only the sign-off counts
   *)
-    types='build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test'
+    # spec: the specification and the TLA+ models (docs/spec, specs/).
+    types='build|chore|ci|docs|feat|fix|perf|refactor|revert|spec|style|test'
     if ! printf '%s\n' "$subject" | grep -Eq "^($types)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]]"; then
       problem "the subject isn't a Conventional Commit, \"type(scope): description\", where the
-    type is one of build, chore, ci, docs, feat, fix, perf, refactor, revert, style or test"
+    type is one of build, chore, ci, docs, feat, fix, perf, refactor, revert, spec, style or test"
     fi
     ;;
 esac
