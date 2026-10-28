@@ -12,6 +12,7 @@ import json
 import os
 import threading
 import time
+from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -140,6 +141,49 @@ async def diverge(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.step("a" if ctx.epoch == 1 else "b", lambda: 1)
     await ctx.sleep(float(p.get("secs", 0.2)))
     return "unreachable after the change"
+
+
+@app.task("retrying", queue="flow")
+async def retrying(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """A step that fails twice before it works, and one that always outlives its timeout."""
+
+    async def flaky() -> int:
+        n = fx(ctx, "flaky", "exec")
+        if n < 3:
+            raise ConnectionError(f"attempt {n} failed")
+        return n
+
+    async def hangs() -> int:
+        fx(ctx, "hangs", "start")
+        await asyncio.sleep(5)
+        return 0
+
+    got = await ctx.step("flaky", flaky, max_attempts=3, retry=ripresa.RetryPolicy.fixed(0.1))
+    try:
+        await ctx.step("hangs", hangs, max_attempts=2, retry=ripresa.RetryPolicy.fixed(0), timeout=0.3)
+        timed_out = False
+    except ripresa.StepTimeout:
+        timed_out = True
+    return {"flaky": got, "timed_out": timed_out}
+
+
+@app.task("until", queue="flow")
+async def until(ctx: Context, p: dict[str, Any]) -> str:
+    await ctx.step("before", lambda: fx(ctx, "before", "exec"))
+    await ctx.sleep_until(datetime.fromisoformat(p["at"].replace("Z", "+00:00")))
+    await ctx.step("after", lambda: fx(ctx, "after", "exec"))
+    return "woke"
+
+
+@app.task("many_steps", queue="flow")
+async def many_steps(ctx: Context, p: dict[str, Any]) -> dict[str, int]:
+    """More checkpoints than a page, so the replay prefetches several pages."""
+    total = 0
+    for i in range(int(p["n"])):
+        total += await ctx.step(f"s{i}", lambda i=i: fx(ctx, "s", "exec") and i)
+    await ctx.sleep(0.2)
+    last = await ctx.step("last", lambda: fx(ctx, "last", "exec"))
+    return {"total": total, "last": last}
 
 
 @app.task("repeat", queue="flow")

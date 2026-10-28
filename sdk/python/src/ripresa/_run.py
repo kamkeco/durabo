@@ -79,13 +79,15 @@ class Run:
         """Loads checkpoint pages until ``upto`` is covered or there are no more."""
         page = self.rt.checkpoint_page
         while self._more and self._loaded_through < upto:
-            rows = await self.rt.fetch(CHECKPOINTS, (self.task_id, self._loaded_through, page))
+            after = self._loaded_through
+            rows = await self.rt.fetch(CHECKPOINTS, (self.task_id, after, page))
             for row in rows:
                 seq = int(row["seq"])
                 self._checkpoints[seq] = Checkpoint(seq, row["kind"], row["name"], row["value"])
                 self._loaded_through = max(self._loaded_through, seq)
             if len(rows) < page:
                 self._more = False
+            wlog.debug("task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
 
     async def begin(self, kind: str, name: str) -> tuple[int, Checkpoint | None]:
         """Takes the next sequence number; returns the checkpoint to replay, if there is one."""
@@ -94,7 +96,7 @@ class Run:
         self.seq += 1
         if seq > self._loaded_through:
             await self.load(seq)
-        found = self._checkpoints.get(seq)
+        found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
         if found is not None and (found.kind != kind or found.name != name):
             await self.diverged(
                 seq, kind, name, {"kind": found.kind, "name": found.name, "value": _preview(found.value)}

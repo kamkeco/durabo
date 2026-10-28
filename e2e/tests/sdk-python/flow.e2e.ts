@@ -57,6 +57,46 @@ test.describe('python sdk: control flow', () => {
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
   });
 
+  test('a step retries in-process by its own policy, and its timeout fails an attempt', { timeout: 60_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'retrying', {}, { max_attempts: 1 });
+
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: { flaky: 3, timed_out: true } });
+    expect(await fxSummary(db, id)).toEqual({ 'flaky/exec@1': 3, 'hangs/start@1': 2 });
+    expect(worker.output()).toMatch(/step 'flaky' failed \(attempt 1 of 3\): ConnectionError: attempt 1 failed; retrying in 0\.10 s/);
+    expect(worker.output()).toMatch(/step 'hangs' failed \(attempt 1 of 2\): StepTimeout/);
+  });
+
+  test('sleep_until wakes at the absolute time on the database clock', { timeout: 60_000 }, async ({ db, python }) => {
+    await createFx(db);
+    await python.worker(WORKER);
+    const { at } = await db.one<{ at: Date }>("select clock_timestamp() + interval '2 seconds' as at");
+    const id = await enqueue(db, 'flow', 'until', { at: at.toISOString() });
+
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    const after = (await fxRows(db, id)).find((r) => r.step === 'after');
+    expect(after?.t.getTime()).toBeGreaterThanOrEqual(at.getTime());
+    expect(await fxSummary(db, id)).toEqual({ 'before/exec@1': 1, 'after/exec@2': 1 });
+  });
+
+  test('a replay prefetches checkpoints in pages and runs none of them again', { timeout: 60_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const worker = await python.worker([...WORKER, '--page', '50', '--debug']);
+    const id = await enqueue(db, 'flow', 'many_steps', { n: 120 });
+
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: { total: 7140, last: 1 } });
+    expect(await fxSummary(db, id)).toEqual({ 's/exec@1': 120, 'last/exec@2': 1 });
+    // 121 checkpoints (120 steps and the sleep) replayed in pages of 50: 50, 50, 21.
+    const pages = [...worker.output().matchAll(new RegExp(`task ${id}: loaded (\\d+) checkpoints after seq (-?\\d+)`, 'g'))];
+    expect(pages.map((m) => `${m[1]}@${m[2]}`)).toEqual(['0@-1', '50@-1', '50@49', '21@99']);
+  });
+
   test('repeated step names get distinct identities, across a replay', { timeout: 60_000 }, async ({ db, python }) => {
     await createFx(db);
     await python.worker(WORKER);

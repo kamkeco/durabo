@@ -233,8 +233,10 @@ class Worker:
                 await self._wait(backoff)
                 continue
             start = (start + 1) % len(self.queues)
-            if claimed:
-                continue
+            if claimed >= free:
+                continue  # every slot taken: more may be waiting
+            # Every queue gave fewer than asked, so none has more ready now: tick, then wait for a
+            # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
 
     async def _claim(self, free: int, start: int) -> int:

@@ -22,6 +22,7 @@ def main() -> None:
     parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--grace", type=float, default=5.0)
     parser.add_argument("--pool", type=int, default=None)
+    parser.add_argument("--page", type=int, default=500, help="checkpoints per prefetch page")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
@@ -32,6 +33,7 @@ def main() -> None:
         poll_interval=args.poll,
         shutdown_grace=args.grace,
         pool_size=args.pool,
+        checkpoint_page=args.page,
     )
     worker.run_sync()
 
