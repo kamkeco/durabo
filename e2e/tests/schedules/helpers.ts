@@ -131,13 +131,16 @@ export class Scheduler {
   /**
    * Ticks until a call fires nothing and leaves nothing due, as workers ticking once a second do
    * (a schedule creates at most 10 occurrences a call), and returns how many occurrences it fired.
+   * Nothing due means the job's next_due_at is later than now: a schedule held by another
+   * transaction, or capped, is still due, and the job must come back to it.
    */
   async drain(): Promise<number> {
     let fired = 0;
     for (let i = 0; i < 1000; i += 1) {
       const { report } = await this.tick();
       fired += report.fired;
-      if (report.fired === 0 && !report.more) return fired;
+      const due = report.next_due_at !== null && Date.parse(report.next_due_at) <= this.now.getTime();
+      if (report.fired === 0 && !report.more && !due) return fired;
     }
     throw new Error('the schedules job still had work after 1000 ticks');
   }
