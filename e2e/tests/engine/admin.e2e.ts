@@ -1,7 +1,7 @@
 // Cancellation, idempotency keys, durable sleep, quarantine and administrative resume.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine, WORKER_A, WORKER_B, waitUntilBlocked } from './helpers.ts';
+import { Engine, WORKER_A, WORKER_B, snapshot, waitUntilBlocked } from './helpers.ts';
 
 test.describe('cancellation', () => {
   test('pending tasks cancel at once; a running one at its next renewal', async ({ db }) => {
@@ -230,17 +230,62 @@ test.describe('durable sleep', () => {
     await e.tick();
     const second = await e.claimOne();
     expect(second.epoch).toBe('2');
-    // The replay reaches the same sleep: the stored wake time, already past, wins.
-    expect(await e.sleep(second, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'suspended', wake_at: wake });
-    expect((await e.task(id)).state).toBe('ready');
+    // The replay reaches the same sleep at its stored wake time, which wins: the sleep is over,
+    // so it answers elapsed and the attempt goes on.
+    expect(await e.sleep(second, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'elapsed', wake_at: wake });
+    expect((await e.task(id)).state).toBe('running');
 
-    const third = await e.claimOne();
     const until = '2030-01-02T00:00:00.000Z';
-    expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
+    expect(await e.sleep(second, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
     // Repeated, as after a lost reply, it gets the same response; any other call is a lost lease.
-    expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
-    expect(await e.sleep(third, 2, 'later', { delayMs: 1 })).toMatchObject({ status: 'lease_lost' });
-    expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended', 'suspended']);
+    expect(await e.sleep(second, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
+    expect(await e.sleep(second, 2, 'later', { delayMs: 1 })).toMatchObject({ status: 'lease_lost' });
+    expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended']);
+  });
+
+  test('a replayed sleep answers elapsed from its stored wake time on, and suspends until it before; cancellation comes first', async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const first = await e.claimOne();
+    const wake = new Date(e.now.getTime() + 60_000);
+    expect(await e.sleep(first, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'suspended', wake_at: wake });
+
+    // An operator cancels the sleeping task 1 ms before it wakes, then resumes it. Its replay is
+    // before the stored wake time, so it suspends again until that same time, whatever it asks.
+    await e.advance(59_999);
+    expect(await e.cancel(id)).toBe('cancelled');
+    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    const resumed = await e.claimOne();
+    expect(await e.sleep(resumed, 0, 'nap', { delayMs: 1 })).toEqual({ status: 'suspended', wake_at: wake });
+    expect(await e.task(id)).toMatchObject({ state: 'scheduled', run_at: wake });
+
+    // At the wake time the task is due; its replay of the sleep answers elapsed, writes nothing,
+    // and the attempt keeps its lease, also when the call is repeated.
+    await e.advance(1);
+    await e.tick();
+    const woken = await e.claimOne();
+    const before = await snapshot(e, id);
+    for (let i = 0; i < 2; i++) {
+      expect(await e.sleep(woken, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'elapsed', wake_at: wake });
+    }
+    expect(await snapshot(e, id)).toEqual(before);
+    expect((await e.renew([woken]))[0]?.status).toBe('ok');
+    // Another name at that seq is still a conflict.
+    expect(await e.sleep(woken, 0, 'other', { delayMs: 1 })).toEqual({ status: 'conflict', wake_at: null });
+    expect(await e.complete(woken, 'done')).toBe('ok');
+    expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended', 'succeeded']);
+
+    // A requested cancellation is checked first: the replay cancels the task.
+    const other = await e.enqueue('q', 'job', {});
+    const sleeper = await e.claimOne();
+    expect(await e.sleep(sleeper, 0, 'nap', { delayMs: 0 })).toEqual({ status: 'suspended', wake_at: e.now });
+    const replaying = await e.claimOne();
+    expect(replaying.task_id).toBe(other);
+    expect(await e.cancel(other)).toBe('cancel_requested');
+    expect(await e.sleep(replaying, 0, 'nap', { delayMs: 0 })).toEqual({ status: 'cancelled', wake_at: null });
+    expect((await e.task(other)).state).toBe('cancelled');
   });
 
   test('a sleep on a seq that holds another operation is a conflict and changes nothing', async ({ db }) => {

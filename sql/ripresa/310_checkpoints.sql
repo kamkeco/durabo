@@ -183,9 +183,12 @@ end $$;
 -- Durable sleep: writes the checkpoint {"wake_at"} for p_seq, sets the task scheduled at wake_at
 -- (ready when that's already past) and releases the lease, in one transaction. Exactly one of
 -- p_wake_at and p_delay_ms; a delay counts from the fence clock read after the task's row lock.
--- When p_seq already holds this sleep, its stored wake_at wins. Status: suspended, cancelled (a
+-- When p_seq already holds this sleep (a replay), its stored wake_at wins: a replay before that
+-- time suspends until it, and one at or after it answers elapsed, with that wake_at, and changes
+-- nothing, so the handler goes on under its lease (T8). Status: suspended, elapsed, cancelled (a
 -- cancellation was pending), conflict (p_seq holds another operation; nothing changes),
 -- quarantined (p_seq holds this sleep, but its stored value is corrupt) or lease_lost.
+-- Cancellation and corruption are checked before elapsed.
 create function ripresa_v1.sleep(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
   p_wake_at timestamptz default null, p_delay_ms bigint default null)
@@ -200,6 +203,7 @@ declare
   v_wake timestamptz;
   v_task ripresa.tasks;
   v_stored ripresa.checkpoints;
+  v_replay boolean := false;
   v_corrupt jsonb;
   v_hash bytea;
   v_recorded record;
@@ -234,6 +238,7 @@ begin
           p_epoch, v_now)
   on conflict (task_id, seq) do nothing;
   if not found then
+    v_replay := true;
     select * into v_stored from ripresa.checkpoints as c where c.task_id = p_task_id and c.seq = p_seq;
     if v_stored.kind <> 'sleep' or v_stored.name <> p_name then
       status := 'conflict';
@@ -264,6 +269,14 @@ begin
       p_lease_token, 'sleep', v_hash, 'cancelled', null);
     perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
     status := 'cancelled';
+    return next;
+    return;
+  end if;
+  -- A replay at or after the stored wake time, by the clock read after the lock: the sleep is
+  -- over. Nothing is written and the attempt goes on, whatever time the SDK compared.
+  if v_replay and v_wake <= v_now then
+    status := 'elapsed';
+    wake_at := v_wake;
     return next;
     return;
   end if;
