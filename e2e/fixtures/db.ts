@@ -196,6 +196,8 @@ export interface CleanupOptions {
   readonly olderThanMs?: number;
   /** Only consider the databases this accepts (the harness test keeps to its own). */
   readonly only?: (name: string) => boolean;
+  /** Wait for a cleanup running elsewhere instead of skipping. */
+  readonly wait?: boolean;
 }
 
 /**
@@ -206,7 +208,10 @@ export async function cleanupStaleDatabases(options: CleanupOptions = {}): Promi
   const olderThanMs = options.olderThanMs ?? STALE_AFTER_MS;
   const current = templateName();
   return withAdmin(async (admin) => {
-    const lock = await admin.query<{ ok: boolean }>('select pg_try_advisory_lock(hashtext($1)) as ok', [CLEANUP_LOCK]);
+    const lock = await admin.query<{ ok: boolean }>(
+      options.wait === true ? 'select pg_advisory_lock(hashtext($1)), true as ok' : 'select pg_try_advisory_lock(hashtext($1)) as ok',
+      [CLEANUP_LOCK],
+    );
     if (lock.rows[0]?.ok !== true) return [];
     try {
       const { rows } = await admin.query<{ datname: string; note: string | null; busy: boolean }>(

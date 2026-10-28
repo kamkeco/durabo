@@ -1,0 +1,147 @@
+// The suite itself: a clear failure when PostgreSQL is unreachable, stale database cleanup,
+// RIPRESA_E2E_KEEP_DB, and the evidence a failing test carries.
+
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import pg from 'pg';
+
+import { ADMIN_URL, cleanupStaleDatabases, STALE_AFTER_MS } from '../../fixtures/db.ts';
+import { expect, test } from '../../fixtures/index.ts';
+import { runWithEvidence } from '../../support/evidence.ts';
+import { E2E_DIR, SCRIPTS_DIR } from '../../support/paths.ts';
+import { rejection } from '../../support/wait.ts';
+
+const PREFLIGHT = join(E2E_DIR, 'support', 'preflight.ts');
+const KEEP_DB = join(SCRIPTS_DIR, 'keep-db.ts');
+const TICKER = join(SCRIPTS_DIR, 'ticker.ts');
+
+function quote(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+async function withAdmin<T>(fn: (admin: pg.Client) => Promise<T>): Promise<T> {
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  try {
+    return await fn(admin);
+  } finally {
+    await admin.end();
+  }
+}
+
+async function existing(names: readonly string[]): Promise<string[]> {
+  return withAdmin(async (admin) => {
+    const { rows } = await admin.query<{ datname: string }>('select datname from pg_database where datname = any($1) order by 1', [names]);
+    return rows.map((row) => row.datname);
+  });
+}
+
+test('the preflight stops the run in one clear line when PostgreSQL is unreachable', async ({ network, procs }) => {
+  // A proxy in reset mode is a server that refuses every connection.
+  const refusing = await network.proxy({ url: ADMIN_URL, mode: 'reset' });
+  const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env: { RIPRESA_TEST_ADMIN_URL: refusing.url } });
+  expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 2, signal: null });
+  const message = preflight.output('err');
+  expect(message).toMatch(/^e2e: cannot reach the test PostgreSQL at postgresql:\/\/ripresa:\*\*\*@127\.0\.0\.1:\d+\/postgres: .+\. check RIPRESA_TEST_ADMIN_URL\.$/);
+  expect(message).not.toContain(':ripresa@');
+});
+
+test('the preflight names the server when it is reachable', async ({ procs }) => {
+  const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup']);
+  expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 0, signal: null });
+  expect(preflight.output('out')).toMatch(/^e2e: PostgreSQL \d+\.\d+.* at postgresql:\/\/.+$/);
+});
+
+test('stale test databases and unused templates are dropped; fresh, busy and current ones stay', async ({ db }) => {
+  const tag = randomBytes(4).toString('hex');
+  const old = Date.now() - STALE_AFTER_MS - 60_000;
+  const names = {
+    staleDb: `t_${old}_${tag}a1`,
+    busyDb: `t_${old}_${tag}a2`,
+    freshDb: `t_${Date.now()}_${tag}a3`,
+    staleTemplate: `ripresa_tpl_${tag}b1`,
+    freshTemplate: `ripresa_tpl_${tag}b2`,
+    unmarkedTemplate: `ripresa_tpl_${tag}b3`,
+  };
+  const all = Object.values(names);
+  const busy = new pg.Client({ connectionString: db.url.replace(`/${db.name}`, `/${names.busyDb}`) });
+  try {
+    await withAdmin(async (admin) => {
+      for (const name of all) await admin.query(`create database ${quote(name)}`);
+      for (const name of [names.staleTemplate, names.freshTemplate, names.unmarkedTemplate]) {
+        await admin.query(`alter database ${quote(name)} with is_template true allow_connections false`);
+      }
+      await admin.query(`comment on database ${quote(names.staleTemplate)} is 'ripresa e2e template; last used ${new Date(old).toISOString()}'`);
+      await admin.query(`comment on database ${quote(names.freshTemplate)} is 'ripresa e2e template; last used ${new Date().toISOString()}'`);
+    });
+    await busy.connect();
+
+    const dropped = await cleanupStaleDatabases({ only: (name) => name.includes(tag), wait: true });
+    expect(dropped.sort()).toEqual([names.staleTemplate, names.staleDb].sort());
+    expect((await existing(all)).sort()).toEqual([names.freshTemplate, names.unmarkedTemplate, names.busyDb, names.freshDb].sort());
+    // A template no run marked starts its clock now, so it goes only after a full stale period.
+    const note = await withAdmin(async (admin) => {
+      const { rows } = await admin.query<{ note: string }>("select shobj_description(oid, 'pg_database') as note from pg_database where datname = $1", [names.unmarkedTemplate]);
+      return rows[0]?.note ?? '';
+    });
+    expect(note).toMatch(/^ripresa e2e template; last used \d{4}-\d\d-\d\dT/);
+  } finally {
+    await busy.end().catch(() => {});
+    await withAdmin(async (admin) => {
+      for (const name of all) {
+        await admin.query(`alter database ${quote(name)} with is_template false`).catch(() => {});
+        await admin.query(`drop database if exists ${quote(name)} with (force)`);
+      }
+    });
+  }
+});
+
+test('RIPRESA_E2E_KEEP_DB=1 keeps the test database and prints its name', async ({ procs }) => {
+  const run = await procs.node('keep-db', KEEP_DB, [], { env: { RIPRESA_E2E_KEEP_DB: '1' } });
+  expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
+  const kept = /^kept test database (t_\d{13}_[0-9a-f]+) \(RIPRESA_E2E_KEEP_DB=1\): postgresql:\/\/\S+$/m.exec(run.output('out'))?.[1];
+  expect(kept).toBeDefined();
+  try {
+    expect(await existing([kept as string])).toEqual([kept]);
+  } finally {
+    await withAdmin((admin) => admin.query(`drop database if exists ${quote(kept as string)} with (force)`));
+  }
+});
+
+test("a failing test's error carries what every fixture saw", async (fixtures) => {
+  const { db, procs, network, sessions, clock, fx } = fixtures;
+  await procs.node('talker', TICKER, ['--interval', '20'], { ready: 'ready', env: { TICKER_GREETING: 'hello from talker' } });
+  const proxy = await network.proxy({ name: 'pg-a' });
+  proxy.blackhole();
+  await db.query('create table t (id int primary key)');
+  await db.query('insert into t values (1)');
+  const holder = await sessions.holding('holder', 'select * from t for update');
+  const waiter = await sessions.open('waiter');
+  void waiter.start('select * from t for update');
+  await waiter.expectBlocked({ by: holder });
+  await clock.set('2030-01-01T00:00:00Z');
+  await fx.record('charge:1');
+
+  const error = await rejection(
+    runWithEvidence(fixtures, async () => {
+      throw new Error('the scenario failed');
+    }),
+  );
+  const message = error.message;
+  expect(message).toMatch(/^the scenario failed\n\n── evidence ──\n/);
+  expect(message).toMatch(/process talker \(pid \d+, .*ticker\.ts --interval 20\): running/);
+  expect(message).toMatch(/out\| tick \d+ \d+/);
+  expect(message).toContain('proxy pg-a 127.0.0.1:');
+  expect(message).toContain(': blackhole, 0 open');
+  expect(message).toContain('session waiter (pid');
+  expect(message).toMatch(/now: active, waiting on Lock\/transactionid, blocked by \d+/);
+  expect(message).toContain('virtual clock: 2030-01-01T00:00:00.000Z');
+  expect(message).toContain('fx ledger: 1 entry');
+
+  // Logs too long for the message are in a file it names.
+  const dir = /full process logs: (\S+)/.exec(message)?.[1] as string;
+  expect(readFileSync(join(dir, 'talker.log'), 'utf8')).toContain('greeting hello from talker');
+  await holder.rollback();
+});
