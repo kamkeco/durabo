@@ -69,6 +69,26 @@ test.describe('typescript sdk: control flow', () => {
     expect(worker.output()).not.toContain('RV_SECRET_123'); // the step's value is in the history only
   });
 
+  test('a replay that returns before the end of its history is quarantined, also past the loaded pages', { timeout: 60_000 }, async ({ db, typescript }) => {
+    await typescript.worker(WORKER); // pages of 7 checkpoints
+    const none = await enqueue(db, 'flow', 'skip', { steps: 1, replay: 0 });
+    const paged = await enqueue(db, 'flow', 'skip', { steps: 9, replay: 7 });
+    for (const id of [none, paged]) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+
+    expect((await taskRow(db, none)).error).toEqual({
+      type: 'Nondeterminism',
+      message: 'replay diverged at seq 0: the handler returned, the history has step "s0" there and later',
+      seq: 0,
+      replayed: { kind: 'return' },
+      recorded: { kind: 'step', name: 's0' },
+    });
+    // Seqs 0-6 were replayed from the first page; seq 7 is on the next page, read ahead at the return.
+    expect((await taskRow(db, paged)).error).toMatchObject({ seq: 7, recorded: { kind: 'step', name: 's7' } });
+    for (const id of [none, paged]) {
+      expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'quarantined' }]);
+    }
+  });
+
   test('with debugValues, the quarantine reason previews the value the replay met', { timeout: 60_000 }, async ({ db, typescript }) => {
     await typescript.worker([...WORKER, '--debug-values']);
     const id = await enqueue(db, 'flow', 'diverge', { ms: 200, secret: 'RV_SECRET_123' });

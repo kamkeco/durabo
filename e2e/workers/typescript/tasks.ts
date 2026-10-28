@@ -101,6 +101,14 @@ export const diverge = app.task<{ ms?: number; secret?: string }, string>('diver
   return 'unreachable after the change';
 });
 
+/** Epoch 1 runs `steps` steps and sleeps; a later attempt replays only `replay` of them and returns. */
+export const skip = app.task<{ steps: number; replay: number }, string>('skip', { queue: 'flow' }, async (ctx, p) => {
+  const steps = ctx.epoch === 1 ? p.steps : p.replay;
+  for (let i = 0; i < steps; i += 1) await ctx.step(`s${i}`, () => i);
+  if (ctx.epoch === 1) await ctx.sleep(100);
+  return 'returned early';
+});
+
 /** The same step name three times, with a replay in the middle: 1, 2, 3 and distinct keys. */
 export const repeat = app.task<{ ms?: number }, number[]>('repeat', { queue: 'flow' }, async (ctx, p) => {
   const x = (): Promise<number> => ctx.step('x', () => fx(ctx, 'x', 'done', { detail: ctx.idempotencyKey('x') }));

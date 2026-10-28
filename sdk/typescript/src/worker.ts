@@ -336,6 +336,7 @@ export class Worker implements Runtime {
           await this.#fail(run, err);
           return;
         }
+        await run.checkReplayed(); // returning before the end of its history is nondeterminism
         await run.flushFailures(); // step failures the handler survived are part of its history
         if ((await this.#finish(run, COMPLETE, [result])) === 'ok') {
           this.logger.info(`task ${run.taskId} (${claimed.task}) succeeded, epoch ${claimed.epoch}`);

@@ -372,6 +372,22 @@ export class Run {
     throw this.stop(new LeaseLost(this.taskId, `task ${this.taskId}: the lease is lost (${where})`));
   }
 
+  /**
+   * Decision C: a handler that returns while recorded checkpoints remain unreplayed diverged from
+   * its history, so the task is quarantined instead of completed. Looks one page past the last seq
+   * the handler used, so a history longer than the pages loaded so far counts too.
+   */
+  async checkReplayed(): Promise<void> {
+    await this.load(this.seq);
+    let left: Checkpoint | undefined;
+    for (const c of this.#checkpoints.values()) if (left === undefined || c.seq < left.seq) left = c;
+    if (left === undefined) return;
+    const message = `replay diverged at seq ${left.seq}: the handler returned, the history has ${left.kind} ${JSON.stringify(left.name)} there and later`;
+    const recorded: Record<string, unknown> = { kind: left.kind, name: left.name };
+    if (this.rt.debugValues) recorded.value = preview(left.value);
+    await this.quarantine({ type: 'Nondeterminism', message, seq: left.seq, replayed: { kind: 'return' }, recorded }, new Nondeterminism(this.taskId, message));
+  }
+
   /** A recorded failure this code can't rebuild (its class isn't registered now): nondeterminism. */
   async cannotReplay(seq: number, kind: string, name: string, why: string): Promise<never> {
     const message = `replay diverged at seq ${seq}: can't rebuild the failure recorded for ${kind} ${JSON.stringify(name)}: ${why}`;

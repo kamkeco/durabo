@@ -78,8 +78,11 @@ console.log(await ref.result(120_000));
   fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
   holds by the local deadline: call it right before an external effect.
-- Durable operations are numbered in program order. A replay that meets another operation at a
-  number quarantines the task with the difference; so does an undecodable payload or checkpoint.
+- Durable operations are numbered in program order, at the call (calls started together with
+  `Promise.all` keep their order). A replay that meets another operation at a number quarantines the
+  task (nondeterminism), and so does a handler that returns while recorded history remains
+  unreplayed; an undecodable payload or checkpoint quarantines it too. `Promise.race` over durable
+  calls may pick another winner on replay, where every call resolves at once.
 
 ## Control flow
 
