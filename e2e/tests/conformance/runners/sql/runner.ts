@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
 import {
-  type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, PROTOCOL,
+  type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, operationName, PROTOCOL,
   Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
@@ -352,6 +352,13 @@ export class SqlRunner {
           case 'step': {
             const only = ins.on_attempts as number[] | undefined;
             if (only !== undefined && !only.includes(attempt)) break; // a nondeterministic handler
+            // Arguments are checked before the operation takes its number (conformance/runner-protocol.md).
+            try {
+              operationName(ins.name, 'name');
+            } catch (error) {
+              if (error instanceof ValueProfileError) throw profileError(error, op);
+              throw error;
+            }
             const s = seq++;
             await flush();
             let outcome: { ok: string } | { error: { type: string; message: string }; retryable: boolean };
@@ -562,6 +569,7 @@ export class SqlRunner {
   /** A sleep's wake time or delay, or the value-profile error that refuses it. */
   sleepArgs(ins: Instruction): { wakeAt: string | null; delay: number | null } | ValueProfileError {
     try {
+      operationName(ins.name, 'name');
       if (ins.until !== undefined) return { wakeAt: instant(ins.until, 'until'), delay: null };
       return { wakeAt: null, delay: durationMs(ins.delay_ms, 'delay_ms') };
     } catch (error) {

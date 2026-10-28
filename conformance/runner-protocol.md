@@ -52,6 +52,14 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 
 `attempt` is the claim's epoch. `op` is the instruction's index in its handler's list (from 0), not the durable sequence number. `handler_done`'s `outcome` is one of `completed`, `failed`, `suspended`, `lease_lost`, `cancelled`, `released`, `quarantined` and `aborted` (the runner itself failed).
 
+## Sequence numbers and refused operations
+
+The SDK numbers durable operations itself, in program order, and **validates an operation's arguments before the operation takes its number**: durations, absolute times, names, anything the value profile bounds, checked exactly as the engine would check them. An operation refused for its arguments takes no number, so the next operation gets the number it would have had, and a replay meets every operation at the same number. The runner reports the refusal as `op_rejected` when the instruction says `rejected`; otherwise the handler sees the SDK's `value_profile` error.
+
+An engine refusal (SQLSTATE class 22, or `22P02` and the other input codes of contract section 1) of an operation that already took its number leaves a gap no replay can reproduce. That is a bug in the SDK's validation, not a value-profile error to recover from: the SQL runner aborts the handler (`aborted`). A value the operation produces rather than takes, such as a step's result, can't be checked before numbering; the profile refusing it fails the task as non-retryable with `value_profile` (normalization.md, rule 3).
+
+Durations are integer milliseconds on the wire. NaN, the infinities, negatives and fractions are refused; an absent option, or JSON `null`, means no deadline. A scenario's `*_ms` goes to the SDK's millisecond API, which must refuse a fraction; an SDK API in other units rounds up to whole milliseconds instead.
+
 ## Kill points
 
 A runner reports each kill point it passes and **blocks that handler until the suite answers `continue` with the kill point's `id`**. Other work (renewals, claims, other handlers) goes on meanwhile. The suite answers at once unless a scenario waits for that point; then it holds the runner there, kills it, pauses it, cuts its network or moves the clock, and only then continues it (if it's still alive). That is how a kill lands exactly between, say, a step's effect and its checkpoint.

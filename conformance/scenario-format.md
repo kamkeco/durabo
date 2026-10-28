@@ -77,7 +77,9 @@ A handler is a list of instructions run in order; a runner maps each onto the SD
 | `block` | `on_attempts` | wait until the worker stops the handler: a cancellation, a lost lease, shutdown |
 | `wait`, `send`, `receive`, `spawn`, `transaction`, `patch` | reserved | E06, E08 and E11 define them |
 
-Attempts are claim numbers, that is epochs. The SDK assigns durable sequence numbers itself; scenarios never name them.
+Attempts are claim numbers, that is epochs. The SDK assigns durable sequence numbers itself; scenarios never name them. An operation refused for its arguments takes no number (runner-protocol.md, "Sequence numbers and refused operations").
+
+Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, mapped onto the SDK's millisecond API: integers from 0 to 100 years. NaN, the infinities, negatives and fractions are refused, and an absent option means no deadline.
 
 ## Script
 

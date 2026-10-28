@@ -211,6 +211,15 @@ export function durationMs(value: unknown, path: string): number {
   return n;
 }
 
+/** A step or wait name, checked before the operation takes a sequence number: UTF-8 without NUL, 1 to 255 bytes. */
+export function operationName(value: unknown, path: string): string {
+  const bytes = typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : 0;
+  if (typeof value !== 'string' || bytes < 1 || bytes > 255 || value.includes('\u0000') || !value.isWellFormed()) {
+    throw new ValueProfileError(`${path}: must be UTF-8 text without NUL, 1 to 255 bytes`);
+  }
+  return value;
+}
+
 /** An absolute time: ISO 8601 with Z or an offset, from 1970-01-01 to 9999-12-31 (contract section 4). */
 export function instant(value: unknown, path: string): string {
   const text = typeof value === 'string' ? value : '';

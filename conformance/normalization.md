@@ -18,7 +18,7 @@ A task whose row doesn't exist is `{"state": "absent"}`; one the script never en
 
 ## Values
 
-1. **Numbers compare by value.** `1.0`, `1`, `1e0` and `1.00` are the same number and are written in their shortest exact decimal form (`1`, `0.0000001`, `100`). Exactness is kept: parsing never goes through a double.
+1. **Numbers compare by value.** `1.0`, `1`, `1e0` and `1.00` are the same number and are written in their shortest exact decimal form (`1`, `0.0000001`, `100`). Exactness is kept: parsing never goes through a double. The engine doesn't promise to keep `1.0` and `1` apart (`jsonb` keeps the scale today, but nothing may rely on it), so an SDK may write either and a golden can't tell them apart.
 2. **Objects compare without key order:** golden lines sort keys by code point, except the first level of a trace entry, kept in a fixed order (`call`, `lease`, `args`, `result`) for reading.
 3. **Errors compare on their language-neutral fields:** `type`, `message`, `retryable`, and the engine's own `deadline`, `job` and `sqlstate`. SDKs add their own fields (module, arguments, a traceback) and rebuild them their own way on replay; those are dropped. `message` is kept only where every SDK must produce the same text: the error types the scenario declares in `error_types` (it chose the message) and the engine's (`lease_expired`, `deadline_exceeded`, `maintenance_error`, `recovery_budget_exhausted`, `corrupt_checkpoint`). The errors an SDK makes itself keep only their type, because each SDK words its diagnostics its own way; their types are one snake_case vocabulary that every SDK shares (STATUS), and scenarios may not declare them:
 
