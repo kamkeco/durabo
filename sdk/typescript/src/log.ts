@@ -2,8 +2,9 @@
 //
 // Every lost lease, retry, quarantine, permanent failure and reconnection is logged at warn or
 // error, so it reaches stderr with the default logger even when the application configures
-// nothing. Pass your own Logger (pino and winston loggers fit: (fields, message) or (message,
-// fields) are both accepted by the adapter below) to route records elsewhere.
+// nothing. Pass any object with debug/info/warn/error(message, fields?) to route records elsewhere
+// (wrap pino or winston in a few lines). The lease thread can't call it: its records travel to the
+// main thread as messages, except the last words before a stuck-handler kill, written to fd 2.
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
