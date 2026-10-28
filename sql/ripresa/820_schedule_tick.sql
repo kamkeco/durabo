@@ -16,7 +16,9 @@ create type ripresa.schedule_plan as (
   pending_fire_at timestamptz,
   pending_since timestamptz,
   due_at timestamptz,
-  last_fire_at timestamptz
+  last_fire_at timestamptz,
+  -- The schedule's watermark after this pass: the latest occurrence created, dropped or set waiting.
+  handled_through timestamptz
 );
 
 -- The last p_n fire times in [p_from, p_before), oldest first, where p_from is a fire time. It
@@ -123,6 +125,9 @@ begin
                                  then p_s.pending_since else p_now end;
   end if;
 
+  -- Every occurrence up to the latest this pass created, dropped or set waiting is handled.
+  v_plan.handled_through := greatest(p_s.handled_through, v_due[cardinality(v_due)], v_plan.missed_through);
+
   -- Recheck a waiting occurrence every tenth of the time it has waited, from 1 to 10 seconds.
   v_plan.due_at := v_plan.next_fire_at;
   if v_plan.pending_fire_at is not null then
@@ -198,6 +203,7 @@ begin
     pending_since = p.pending_since,
     due_at = p.due_at,
     last_fire_at = p.last_fire_at,
+    handled_through = p.handled_through,
     last_task_id = coalesce((v_made -> p.name ->> 'task')::uuid, s.last_task_id),
     fired = s.fired + coalesce((v_made -> p.name ->> 'created')::bigint, 0),
     overlapped = s.overlapped + p.overlapped,

@@ -35,6 +35,10 @@ create table ripresa.schedules (
   -- The latest occurrence handled (created or not), and the latest task created.
   last_fire_at timestamptz,
   last_task_id uuid,
+  -- The watermark: every fire time up to it has been handled (created, skipped, dropped, or set
+  -- waiting), and never fires again. Resume and timing edits restart after it, even when the clock
+  -- has gone back and retention has removed the occurrences and their keys. Only ever advances.
+  handled_through timestamptz,
   -- Occurrences created; due ones not created because an earlier one was unfinished (overlap) or
   -- a waiting one was dropped by pause; and the latest one dropped as missed.
   fired bigint not null default 0,

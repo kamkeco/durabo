@@ -271,6 +271,8 @@ A schedule is `active`, `paused` (by an operator) or `quarantined` (by `tick`, w
 
 "Now", for the calls that change a schedule (`put_schedule`, `reconcile_schedules`, `pause_schedule`, `resume_schedule`), is `ripresa.fence_now()` read after the call's last wait: the schedule's row lock, its queue's creation, a concurrent declaration of the same name. Every time they compute or record comes from it, never from the statement's start, so a call that waited for a lock never restarts a schedule in the past.
 
+Each schedule keeps a **handled-through watermark**, the latest fire time it has created, skipped, dropped or set waiting, which only advances. Resuming a paused schedule and changing its time spec restart it from the later of now and the watermark, so an occurrence handled once never fires again, even after the clock went back and retention removed its task and key. A schedule deleted and declared again is a new schedule, without the old one's watermark: it fires only for times after its creation, as the database's clock reads then, and the old occurrences' keys back it up only while their reservations live.
+
 ### Functions
 
 | Function | Returns |

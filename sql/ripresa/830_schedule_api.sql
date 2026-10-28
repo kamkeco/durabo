@@ -62,7 +62,8 @@ begin
   v_now := ripresa.fence_now();
   v_next := v_old.next_fire_at;
   if exists (select 1 from unnest(v_timing) as k where v_old.spec -> k is distinct from p_def.spec -> k) then
-    v_next := ripresa.schedule_next(p_def, v_now);
+    -- From now, but never at or before what the schedule has handled (a clock set back).
+    v_next := ripresa.schedule_next(p_def, greatest(v_now, v_old.handled_through));
   end if;
   update ripresa.schedules as s set
     spec = p_def.spec, cron = p_def.cron, every_ms = p_def.every_ms, anchor = p_def.anchor,
@@ -240,7 +241,8 @@ begin
   -- Now is after the lock: a resume that waited for it starts from when it got it.
   v_now := ripresa.fence_now();
   if v_s.state = 'paused' then
-    v_next := ripresa.schedule_next(v_s, v_now);
+    -- From now, but never at or before what the schedule has handled (a clock set back).
+    v_next := ripresa.schedule_next(v_s, greatest(v_now, v_s.handled_through));
     update ripresa.schedules as s set
       state = 'active', error = null, next_fire_at = v_next, due_at = v_next, updated_at = v_now
     where s.name = p_name;
