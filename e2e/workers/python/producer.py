@@ -11,10 +11,12 @@ producer.py migrate DSN install the engine when absent (exit 3 on a protocol mis
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import os
 import sys
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -89,6 +91,53 @@ async def profile() -> dict[str, Any]:
     return out
 
 
+def _refusal(state: str, exc: BaseException | None) -> Any:
+    if isinstance(exc, ripresa.ValueProfileError):
+        return {"field": exc.field, "sqlstate": str(exc).endswith(f"(SQLSTATE {state})")}
+    return None if exc is None else type(exc).__name__
+
+
+async def _refused(state: str, call: Awaitable[Any]) -> Any:
+    try:
+        await call
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        return _refusal(state, exc)
+    return None
+
+
+def _refused_sync(state: str, call: Callable[[], Any]) -> Any:
+    try:
+        call()
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        return _refusal(state, exc)
+    return None
+
+
+async def refused_by_trigger(dsn: str, out: dict[str, Any]) -> None:
+    """A BEFORE INSERT trigger raising 22021, then 22003, as the engine would on a value the SDK
+    misjudged: Task.enqueue raises ValueProfileError on the SDK's own connections and on the
+    caller's, async and sync."""
+    payload = {"a": 1, "b": 1}
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
+        for state in ("22021", "22003"):
+            await admin.execute(
+                "create or replace function public.refuse() returns trigger language plpgsql as $$ begin"
+                f" raise exception using errcode = '{state}', message = 'injected refusal'; end $$"
+            )
+            await admin.execute(
+                "create or replace trigger refuse before insert on ripresa.tasks execute function public.refuse()"
+            )
+            out[f"{state}/trigger/pool"] = await _refused(state, add_async.enqueue(payload, queue="nobody"))
+            async with await psycopg.AsyncConnection.connect(dsn) as conn:
+                caller = add_async.enqueue(payload, queue="nobody", conn=conn)
+                out[f"{state}/trigger/caller"] = await _refused(state, caller)
+            out[f"{state}/trigger/sync"] = _refused_sync(state, lambda: add_sync.sync.enqueue(payload, queue="nobody"))
+            with psycopg.connect(dsn) as sconn:
+                sync_caller = functools.partial(add_sync.sync.enqueue, payload, queue="nobody", conn=sconn)
+                out[f"{state}/trigger/sync-caller"] = _refused_sync(state, sync_caller)
+        await admin.execute("drop trigger refuse on ripresa.tasks")
+
+
 async def mapping() -> dict[str, Any]:
     """What the engine and PostgreSQL refuse, sent past the SDK's own checks (as a value the SDK
     misjudged would be): ValueProfileError on the SDK's pool and on the caller's connection. Then
@@ -101,6 +150,8 @@ async def mapping() -> dict[str, Any]:
             (json.dumps([1e-300] * 4000),),
         ),
         "22P02": ("select * from ripresa_v1.task(%s::uuid)", ("not-a-uuid",)),
+        "22021": ("select convert_from(%s::bytea, 'UTF8')", (b"\xff",)),
+        "22003": ("select %s::int", ("99999999999",)),
         "22007": ("select %s::timestamptz", ("not a time",)),
         "22008": ("select %s::timestamptz", ("2030-01-01 25:00:00",)),
     }
@@ -115,6 +166,7 @@ async def mapping() -> dict[str, Any]:
                     out[f"{state}/{where}"] = {"field": exc.field, "sqlstate": str(exc).endswith(f"(SQLSTATE {state})")}
                 if on is not None:
                     await conn.rollback()
+    await refused_by_trigger(dsn, out)
     seconds = timezone(timedelta(hours=1, seconds=30))
     ref = await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", run_at=datetime(2030, 1, 1, tzinfo=seconds))
     info = await ref.info()

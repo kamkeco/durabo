@@ -33,8 +33,16 @@ test.describe('python sdk: producers', () => {
       expect(out[`22P05/${where}`]).toEqual(mapped('value'));
       expect(out[`22023/${where}`]).toEqual(mapped('payload'));
       expect(out[`22P02/${where}`]).toEqual(mapped('value'));
+      expect(out[`22021/${where}`]).toEqual(mapped('value'));
+      expect(out[`22003/${where}`]).toEqual(mapped('value'));
       expect(out[`22007/${where}`]).toEqual(mapped('value'));
       expect(out[`22008/${where}`]).toEqual(mapped('value'));
+    }
+    // A trigger raising 22021 and 22003 under Task.enqueue: mapped on every kind of connection.
+    for (const state of ['22021', '22003']) {
+      for (const where of ['pool', 'caller', 'sync', 'sync-caller']) {
+        expect(out[`${state}/trigger/${where}`], `${state} on ${where}`).toEqual(mapped('value'));
+      }
     }
     // 2030-01-01T00:00:00+01:00:30, sent in UTC: the engine refuses offsets with seconds.
     expect(out.run_at).toBe('2029-12-31T22:59:30+00:00');

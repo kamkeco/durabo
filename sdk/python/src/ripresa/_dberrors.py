@@ -2,8 +2,9 @@
 
 * Invalid input raises ``ValueProfileError``: the engine's ``22023`` (with a message
   ``<field>: <problem>``), and the input-decoding errors PostgreSQL raises before a function body
-  runs: ``22P02`` (invalid text representation), ``22P05`` (``\\u0000`` in jsonb), ``22007`` and
-  ``22008`` (timestamps). The SDK checks values before sending them, so these are a second line.
+  runs: ``22P02`` (invalid text representation), ``22P05`` (``\\u0000`` in jsonb), ``22021`` (a NUL
+  byte or bytes that aren't UTF-8 in text), ``22003`` (a number beyond its type's range), ``22007``
+  and ``22008`` (timestamps). The SDK checks values before sending them, so these are a second line.
 * A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
   SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
@@ -24,7 +25,7 @@ from ._errors import ValueProfileError
 
 T = TypeVar("T")
 
-VALUE_PROFILE_SQLSTATES = frozenset({"22023", "22P02", "22P05", "22007", "22008"})
+VALUE_PROFILE_SQLSTATES = frozenset({"22023", "22P02", "22P05", "22021", "22003", "22007", "22008"})
 TRANSIENT_SQLSTATES = frozenset({"40001", "40P01"})
 TRANSIENT_RETRIES = 5
 
