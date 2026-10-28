@@ -3,12 +3,16 @@
 // The template is keyed by a hash of every file in sql/ripresa, so each branch and each edit gets
 // its own, and parallel runs from different worktrees never share one by accident. Cloning a
 // template takes tens of milliseconds, so every test can afford a clean database.
+//
+// RIPRESA_E2E_KEEP_DB=1 keeps each test's database after the test, for inspection; the stale
+// cleanup drops it after STALE_AFTER_MS.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -17,7 +21,11 @@ export const ADMIN_URL =
   process.env.RIPRESA_TEST_ADMIN_URL ?? 'postgresql://ripresa:ripresa@127.0.0.1:55440/postgres';
 
 const KEEP = process.env.RIPRESA_E2E_KEEP_DB === '1';
-const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
+/** A test database or template unused for this long is stale, and the cleanup drops it. */
+export const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
+const CONNECT_TIMEOUT_MS = 10_000;
+/** How often a process marks the template it uses as used (in its database comment). */
+const TOUCH_EVERY_MS = 60 * 60 * 1000;
 
 export interface EngineSql {
   readonly files: readonly { readonly name: string; readonly text: string }[];
@@ -47,21 +55,66 @@ function quoteIdent(name: string): string {
   return `"${name.replaceAll('"', '""')}"`;
 }
 
-async function withAdmin<T>(fn: (admin: pg.Client) => Promise<T>): Promise<T> {
-  const admin = new pg.Client({ connectionString: ADMIN_URL });
+/** `url` with its password hidden, for messages. */
+export function redactUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (parsed.password !== '') parsed.password = '***';
+    return parsed.toString();
+  } catch {
+    return '(an unparseable URL)';
+  }
+}
+
+function reasonOf(error: unknown): string {
+  const err = error as Error & { code?: string; errors?: Error[] };
+  if (err.message) return err.message;
+  // A dual-stack connect failure is an AggregateError with an empty message.
+  if (Array.isArray(err.errors) && err.errors.length > 0) return err.errors.map((e) => e.message).join('; ');
+  return err.code ?? String(error);
+}
+
+// Once the server has been found unreachable, every later test of this process fails at once with
+// the same message instead of waiting for its own connect timeout.
+let unreachable: Error | undefined;
+
+async function connectAdmin(): Promise<pg.Client> {
+  if (unreachable !== undefined) throw unreachable;
+  const admin = new pg.Client({
+    connectionString: ADMIN_URL,
+    connectionTimeoutMillis: CONNECT_TIMEOUT_MS,
+    application_name: 'ripresa-e2e',
+  });
+  admin.on('error', () => {});
   try {
     await admin.connect();
+    return admin;
   } catch (error) {
-    throw new Error(
-      `cannot reach the test PostgreSQL at ${ADMIN_URL}: ${(error as Error).message}. ` +
-        'Start it with scripts/dev-postgres.sh, or set RIPRESA_TEST_ADMIN_URL.',
-    );
+    const hint =
+      process.env.RIPRESA_TEST_ADMIN_URL === undefined
+        ? 'scripts/e2e.sh starts it with scripts/dev-postgres.sh, which needs Docker running; ' +
+          'or point RIPRESA_TEST_ADMIN_URL at another PostgreSQL 16+ server'
+        : 'check RIPRESA_TEST_ADMIN_URL';
+    unreachable = new Error(`cannot reach the test PostgreSQL at ${redactUrl(ADMIN_URL)}: ${reasonOf(error)}. ${hint}.`);
+    throw unreachable;
   }
+}
+
+async function withAdmin<T>(fn: (admin: pg.Client) => Promise<T>): Promise<T> {
+  const admin = await connectAdmin();
   try {
     return await fn(admin);
   } finally {
     await admin.end();
   }
+}
+
+/** Connects to the server and returns its version: fails fast, with a clear message, when it can't. */
+export async function checkServer(): Promise<{ version: string; url: string }> {
+  return withAdmin(async (admin) => {
+    const { rows } = await admin.query<{ version: string }>("select current_setting('server_version') as version");
+    return { version: rows[0]?.version ?? 'unknown', url: redactUrl(ADMIN_URL) };
+  });
 }
 
 /** Installs the engine into `database`, one file at a time, in one transaction. */
@@ -88,39 +141,144 @@ export async function installEngine(url: string, sql: EngineSql = engineSql()): 
   }
 }
 
-async function dropStaleTestDatabases(admin: pg.Client): Promise<void> {
-  const { rows } = await admin.query<{ datname: string }>(
-    "select datname from pg_database where datname like 't\\_%' and not datistemplate",
-  );
-  const now = Date.now();
-  for (const { datname } of rows) {
-    const stamp = /^t_(\d{13})_/.exec(datname)?.[1];
-    if (stamp && now - Number(stamp) > STALE_AFTER_MS) {
-      await admin.query(`drop database if exists ${quoteIdent(datname)} with (force)`).catch(() => {});
+// --- Stale databases ---------------------------------------------------------------------------
+//
+// Every worktree shares one server, so a crashed run's test databases and the templates of old
+// engine sources would pile up. A test database (t_<epoch ms>_<hex>) is stale once it is older
+// than STALE_AFTER_MS and nobody is connected to it: a long soak keeps its connections, so it is
+// never dropped under it. A template is stale once no run has used it for STALE_AFTER_MS; runs
+// mark use in the template's database comment.
+
+const TEST_DB = /^t_(\d{13})_[0-9a-f]+$/;
+const TEMPLATE_DB = /^ripresa_tpl_[0-9a-f]+$/;
+const CLEANUP_LOCK = 'ripresa-e2e-cleanup';
+
+export function templateName(sql: EngineSql = engineSql()): string {
+  return `ripresa_tpl_${sql.hash}`;
+}
+
+function lastUsed(note: string | null): number | undefined {
+  const stamp = /last used (\S+)$/.exec(note ?? '')?.[1];
+  const at = stamp === undefined ? Number.NaN : Date.parse(stamp);
+  return Number.isNaN(at) ? undefined : at;
+}
+
+async function touchTemplate(admin: pg.Client, name: string, at = new Date()): Promise<void> {
+  await admin.query(`comment on database ${quoteIdent(name)} is 'ripresa e2e template; last used ${at.toISOString()}'`);
+}
+
+async function dropTemplate(admin: pg.Client, name: string, olderThanMs: number): Promise<boolean> {
+  // The lock ensureTemplate holds while it checks and marks a template, so it can't be in use now.
+  const lock = await admin.query<{ ok: boolean }>('select pg_try_advisory_lock(hashtext($1)) as ok', [name]);
+  if (lock.rows[0]?.ok !== true) return false;
+  try {
+    const { rows } = await admin.query<{ note: string | null }>(
+      "select shobj_description(oid, 'pg_database') as note from pg_database where datname = $1",
+      [name],
+    );
+    const used = rows.length === 0 ? undefined : lastUsed(rows[0]?.note ?? null);
+    if (used === undefined || Date.now() - used <= olderThanMs) return false;
+    await admin.query(`alter database ${quoteIdent(name)} with is_template false`);
+    try {
+      await admin.query(`drop database ${quoteIdent(name)}`);
+      return true;
+    } catch {
+      await admin.query(`alter database ${quoteIdent(name)} with is_template true`).catch(() => {});
+      return false;
     }
+  } finally {
+    await admin.query('select pg_advisory_unlock(hashtext($1))', [name]).catch(() => {});
   }
 }
+
+export interface CleanupOptions {
+  /** Default STALE_AFTER_MS. */
+  readonly olderThanMs?: number;
+  /** Only consider the databases this accepts (the harness test keeps to its own). */
+  readonly only?: (name: string) => boolean;
+}
+
+/**
+ * Drops stale test databases and templates, never the current template, and never a database
+ * someone is connected to. Returns the names dropped. Skipped while another run is cleaning.
+ */
+export async function cleanupStaleDatabases(options: CleanupOptions = {}): Promise<string[]> {
+  const olderThanMs = options.olderThanMs ?? STALE_AFTER_MS;
+  const current = templateName();
+  return withAdmin(async (admin) => {
+    const lock = await admin.query<{ ok: boolean }>('select pg_try_advisory_lock(hashtext($1)) as ok', [CLEANUP_LOCK]);
+    if (lock.rows[0]?.ok !== true) return [];
+    try {
+      const { rows } = await admin.query<{ datname: string; note: string | null; busy: boolean }>(
+        `select d.datname, shobj_description(d.oid, 'pg_database') as note,
+                exists (select 1 from pg_stat_activity a where a.datid = d.oid) as busy
+           from pg_database d
+          where d.datname ~ '^(t_[0-9]{13}_[0-9a-f]+|ripresa_tpl_[0-9a-f]+)$'
+          order by d.datname`,
+      );
+      const dropped: string[] = [];
+      const now = Date.now();
+      for (const { datname, note, busy } of rows) {
+        if (options.only !== undefined && !options.only(datname)) continue;
+        const stamp = TEST_DB.exec(datname)?.[1];
+        if (stamp !== undefined) {
+          if (busy || now - Number(stamp) <= olderThanMs) continue;
+          // No FORCE: if someone connected meanwhile, the drop fails and the database stays.
+          const ok = await admin.query(`drop database if exists ${quoteIdent(datname)}`).then(
+            () => true,
+            () => false,
+          );
+          if (ok) dropped.push(datname);
+        } else if (TEMPLATE_DB.test(datname) && datname !== current) {
+          if (lastUsed(note) === undefined) {
+            // Made by a harness that didn't mark use: start its clock now.
+            await touchTemplate(admin, datname).catch(() => {});
+          } else if (await dropTemplate(admin, datname, olderThanMs)) {
+            dropped.push(datname);
+          }
+        }
+      }
+      return dropped;
+    } finally {
+      await admin.query('select pg_advisory_unlock(hashtext($1))', [CLEANUP_LOCK]).catch(() => {});
+    }
+  });
+}
+
+// --- Templates and test databases --------------------------------------------------------------
+
+const touched = new Map<string, number>();
 
 /** Returns the template database for the current engine source, building it if needed. */
 export async function ensureTemplate(): Promise<string> {
   const sql = engineSql();
-  const name = `ripresa_tpl_${sql.hash}`;
-  return withAdmin(async (admin) => {
+  const name = templateName(sql);
+  let built = false;
+  const template = await withAdmin(async (admin) => {
     await admin.query('select pg_advisory_lock(hashtext($1))', [name]);
     try {
       const ready = await admin.query('select 1 from pg_database where datname = $1 and datistemplate', [name]);
       if (ready.rowCount === 0) {
-        await dropStaleTestDatabases(admin);
         await admin.query(`drop database if exists ${quoteIdent(name)} with (force)`);
         await admin.query(`create database ${quoteIdent(name)}`);
         await installEngine(urlFor(name), sql);
         await admin.query(`alter database ${quoteIdent(name)} with is_template true allow_connections false`);
+        touched.delete(name);
+        built = true;
+      }
+      if (Date.now() - (touched.get(name) ?? 0) > TOUCH_EVERY_MS) {
+        await touchTemplate(admin, name);
+        touched.set(name, Date.now());
       }
       return name;
     } finally {
       await admin.query('select pg_advisory_unlock(hashtext($1))', [name]).catch(() => {});
     }
   });
+  // A new engine source just made the previous templates obsolete; scripts/e2e.sh also cleans up
+  // before every run.
+  if (built) await cleanupStaleDatabases().catch(() => []);
+  return template;
 }
 
 export interface TestDb {
@@ -148,6 +306,10 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   await withAdmin((admin) => admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template)}`));
   const url = urlFor(name);
   const pool = new pg.Pool({ connectionString: url, max: 8 });
+  // An idle connection whose backend dies (a fault test terminated it, a reset proxy) emits
+  // 'error', which would crash the e2e worker without a listener. The next query on it fails
+  // instead, where the test can see it.
+  pool.on('error', () => {});
   const sessions = new Set<pg.Client>();
 
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = []): Promise<R[]> =>
@@ -165,6 +327,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     },
     async session(): Promise<pg.Client> {
       const client = new pg.Client({ connectionString: url });
+      client.on('error', () => {});
       await client.connect();
       sessions.add(client);
       return client;
@@ -172,9 +335,27 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     async drop(): Promise<void> {
       await Promise.allSettled([...sessions].map((client) => client.end()));
       await pool.end().catch(() => {});
-      if (!KEEP) {
+      if (KEEP) {
+        console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(url)}`);
+      } else {
         await withAdmin((admin) => admin.query(`drop database if exists ${quoteIdent(name)} with (force)`));
       }
     },
   };
 }
+
+export interface DbFixture {
+  /** A fresh database with the engine installed, dropped after the test. */
+  db: TestDb;
+}
+
+export const dbFixture: FixtureDefinitions<TestFixtures, DbFixture> = {
+  db: async ({}, use) => {
+    const db = await createTestDb();
+    try {
+      await use(db);
+    } finally {
+      await db.drop();
+    }
+  },
+};
