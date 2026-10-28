@@ -11,6 +11,7 @@ import logging
 
 import ripresa
 
+import tasks_diag  # noqa: F401 - registers its tasks on the app
 import tasks_replay  # noqa: F401 - registers its tasks on the app
 from tasks import app
 
@@ -25,6 +26,7 @@ def main() -> None:
     parser.add_argument("--pool", type=int, default=None)
     parser.add_argument("--page", type=int, default=500, help="checkpoints per prefetch page")
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--debug-values", action="store_true", help="the worker's debug_values option")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
     worker = app.worker(
@@ -35,6 +37,7 @@ def main() -> None:
         shutdown_grace=args.grace,
         pool_size=args.pool,
         checkpoint_page=args.page,
+        debug_values=args.debug_values,
     )
     worker.run_sync()
 

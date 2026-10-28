@@ -24,7 +24,10 @@ import weakref
 from collections.abc import Mapping
 from typing import Any, NamedTuple, cast
 
+import psycopg
+
 from ._codec import JSON
+from ._dberrors import db_message
 from ._errors import StepError
 from ._failure import CUT, bounded, clean_text, traceback_of
 from ._profile import MAX_SAFE_INT
@@ -77,6 +80,8 @@ def survived(exc: Exception) -> tuple[dict[str, JSON], Exception]:
     except BaseException:  # noqa: BLE001, S110 - unreadable or not rebuilt alike: a StepError instead
         pass
     text = message if message is not None else "(the exception could not be read)"
+    if isinstance(exc, psycopg.Error):
+        text = db_message(exc)  # never its DETAIL, HINT, CONTEXT or statement
     if len(text) > STEP_ERROR_MESSAGE_CHARS:
         text = text[:STEP_ERROR_MESSAGE_CHARS] + CUT
     substitute = StepError(f"{module}.{qualname}", clean_text(text))
@@ -125,8 +130,7 @@ def _slot_names(cls: type) -> list[str]:
 
 
 def _traceback(exc: BaseException) -> str:
-    text = traceback_of(exc)
-    return text if len(text) <= _TRACEBACK_CHARS else CUT + text[-_TRACEBACK_CHARS:]
+    return traceback_of(exc, limit=_TRACEBACK_CHARS)
 
 
 def _record(seen: _Seen, traceback: str | None) -> dict[str, JSON]:

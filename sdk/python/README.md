@@ -60,9 +60,10 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
   Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
 - What the engine still refuses raises `ValueProfileError` too: its `22023`, and PostgreSQL's
-  input-decoding errors (`22P02`, `22P05`, `22007`, `22008`). A serialization failure (`40001`) or
-  deadlock (`40P01`) runs the SDK's own call again, up to 5 times with a jittered backoff; with
-  `conn=` the transaction is yours, so it is raised for you to retry.
+  input-decoding errors (`22P02`, `22P05`, `22021`, `22003`, `22007`, `22008`). A serialization
+  failure (`40001`) or deadlock (`40P01`) runs the SDK's own call again, up to 5 times with a
+  jittered backoff (`migrate()` runs the whole migration again); with `conn=` the transaction is
+  yours, so it is raised for you to retry.
 
 ## Durable API
 
@@ -130,7 +131,7 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 ## Workers
 
 `app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
-pool_size=None, threads=None, stuck_handler="exit")`:
+pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
@@ -189,6 +190,22 @@ Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripre
 leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
 so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
 a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
+
+What the logs say, by default:
+
+- A handler's error: its type, its message cut at 2,000 characters, and its traceback, causes and
+  contexts included. That text is your own code's, and the main thing to debug with. The task's
+  stored error keeps the whole message (within the engine's 64 KiB).
+- A database error (psycopg's), in the logs and in what a task stores: its primary message and
+  SQLSTATE only, never its DETAIL, HINT, CONTEXT or statement, which can quote the values sent; also
+  when it is the cause of another exception. A mapped `ValueProfileError` doesn't chain it.
+- Never payloads, results or checkpoint values. Messages the SDK makes (`ValueProfileError`,
+  `CodecError`, nondeterminism, quarantine reasons) name fields, JSON paths (cut at about 200
+  characters, since a path holds a payload's keys), seq numbers, kinds and names, never values; a
+  pydantic validation error is reported as each error's location and type (`int_parsing`,
+  `value_error`), because a custom validator's message can quote the rejected value.
+- `app.worker(..., debug_values=True)` shows what's otherwise held back: database errors in full
+  and validators' messages. For debugging only: they may carry payload values.
 
 ## Known limits of this slice
 

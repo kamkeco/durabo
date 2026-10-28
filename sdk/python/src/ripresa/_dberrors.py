@@ -76,7 +76,7 @@ async def call_async(op: Callable[[], Awaitable[T]], *, retry: bool = True) -> T
         except psycopg.Error as exc:
             mapped = value_profile_error(exc)
             if mapped is not None:
-                raise mapped from exc
+                raise mapped from None  # the database error can quote the values sent
             if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
                 raise
             attempt += 1
@@ -95,7 +95,7 @@ def call_sync(op: Callable[[], T], *, retry: bool = True) -> T:
         except psycopg.Error as exc:
             mapped = value_profile_error(exc)
             if mapped is not None:
-                raise mapped from exc
+                raise mapped from None  # the database error can quote the values sent
             if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
                 raise
             attempt += 1

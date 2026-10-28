@@ -11,11 +11,18 @@ import re
 import traceback
 from typing import cast
 
+import psycopg
+
 from ._codec import JSON
+from ._dberrors import db_message
 from ._profile import MAX_ERROR_BYTES, json_size
 
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
 CUT = "…"
+MESSAGE_CHARS = 2_000
+"""How much of an exception's message the SDK logs, by default."""
+TRACEBACK_CHARS = 8_000
+_CHAIN = 16
 
 
 def clean_text(text: str) -> str:
@@ -30,11 +37,58 @@ def message_of(exc: BaseException) -> str:
         return f"<{type(exc).__name__}: str() failed>"
 
 
-def traceback_of(exc: BaseException) -> str:
+def traceback_of(exc: BaseException, *, debug: bool = False, limit: int = TRACEBACK_CHARS) -> str:
+    """The traceback of ``exc`` with its causes and contexts, as Python prints it, except that each
+    exception is ``describe``d: a database error shows its primary message and SQLSTATE only. The
+    tail is kept when it is longer than ``limit``. Never raises."""
     try:
-        return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    except BaseException:  # noqa: BLE001 - as above
-        return ""
+        chain: list[tuple[BaseException, str]] = []
+        current: BaseException | None = exc
+        link = ""
+        while current is not None and len(chain) < _CHAIN and all(current is not seen for seen, _ in chain):
+            chain.append((current, link))
+            if current.__cause__ is not None:
+                current, link = (
+                    current.__cause__,
+                    "\nThe above exception was the direct cause of the following exception:\n\n",
+                )
+            elif current.__context__ is not None and not current.__suppress_context__:
+                current, link = (
+                    current.__context__,
+                    "\nDuring handling of the above exception, another exception occurred:\n\n",
+                )
+            else:
+                current = None
+        parts: list[str] = []
+        for i in range(len(chain) - 1, -1, -1):
+            item = chain[i][0]
+            frames = traceback.format_tb(item.__traceback__)
+            if frames:
+                parts.append("Traceback (most recent call last):\n" + "".join(frames))
+            parts.append(describe(item, debug=debug) + "\n")
+            if i > 0:
+                parts.append(chain[i][1])  # how chain[i - 1], printed next, led to this one
+        text = "".join(parts)
+    except BaseException:  # noqa: BLE001 - a report never fails
+        text = describe(exc, debug=debug)
+    return text if len(text) <= limit else CUT + text[len(text) - limit :]
+
+
+def describe(exc: BaseException, *, debug: bool = False, limit: int = MESSAGE_CHARS) -> str:
+    """``Type: message`` for logs and reports, the message cut at ``limit`` characters. A database
+    error (psycopg's) gives its primary message and SQLSTATE only, never its DETAIL, HINT, CONTEXT or
+    statement, which can quote values, unless ``debug``. Never raises."""
+    try:
+        name = type(exc).__qualname__
+        if isinstance(exc, psycopg.Error) and not debug:
+            text = db_message(exc, limit)
+        else:
+            text = message_of(exc)
+            if len(text) > limit:
+                text = text[:limit] + CUT
+        return f"{name}: {text}" if text else name
+    except BaseException:  # noqa: BLE001 - a report never fails
+        return "<an exception that could not be described>"
 
 
 def bounded(err: dict[str, JSON], limit: int = MAX_ERROR_BYTES) -> dict[str, JSON]:
@@ -79,9 +133,10 @@ def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dic
     """The error object a worker reports for an exception: its type, message and module, and as
     much of its traceback as fits in ``limit`` bytes of jsonb text."""
     cls = type(exc)
+    message = db_message(exc) if isinstance(exc, psycopg.Error) else message_of(exc)
     err: dict[str, JSON] = {
         "type": clean_text(cls.__qualname__),
-        "message": clean_text(message_of(exc) or cls.__name__),
+        "message": clean_text(message or cls.__name__),
         "module": clean_text(cls.__module__),
         "traceback": clean_text(traceback_of(exc)),
     }
@@ -90,7 +145,7 @@ def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dic
 
 def minimal_error(exc: BaseException, refused: BaseException) -> dict[str, JSON]:
     """What a worker reports when the engine refused an exception's full error object."""
-    why = clean_text(f"{type(refused).__name__}: {message_of(refused)}")
+    why = clean_text(describe(refused))
     return {
         "type": clean_text(type(exc).__qualname__)[:200] or "Error",
         "message": f"the engine refused this error's full report ({why[:1000]})",

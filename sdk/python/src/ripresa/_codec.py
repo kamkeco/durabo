@@ -11,6 +11,7 @@ are refused because their order changes between processes, which would make repl
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import enum
 import re
@@ -25,6 +26,8 @@ from ._errors import CodecError, ValueProfileError
 from ._profile import MAX_JSON_BYTES, check_json
 
 JSON = Any  # dict[str, JSON] | list[JSON] | str | int | float | bool | None
+debug_values: contextvars.ContextVar[bool] = contextvars.ContextVar("ripresa_debug_values", default=False)
+"""Set by a worker with ``debug_values=True``: decoding errors may then quote what validators said."""
 
 
 def encode(value: object, field: str = "value", max_bytes: int = MAX_JSON_BYTES) -> JSON:
@@ -61,7 +64,7 @@ def _to_plain(value: object, path: str) -> JSON:
         try:
             return value.astimezone(timezone.utc).isoformat()  # in UTC, like every timestamp sent
         except OverflowError:
-            raise ValueProfileError(path, f"{value.isoformat()} is out of range in UTC") from None
+            raise ValueProfileError(path, "is out of range in UTC") from None
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, uuid.UUID):
@@ -84,7 +87,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
         return value
     if tp is type(None) or tp is None:
         if value is not None:
-            raise CodecError(f"{path}: expected null, got {type(value).__name__}")
+            raise CodecError(f"{_short(path)}: expected null, got {type(value).__name__}")
         return None
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
@@ -99,30 +102,30 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
                 return decode(value, arg, path)
             except (CodecError, ValueError, TypeError) as exc:
                 errors.append(str(exc))
-        raise CodecError(f"{path}: matches no member of {tp}: {'; '.join(errors)}")
+        raise CodecError(f"{_short(path)}: matches no member of {tp}: {'; '.join(errors)}")
     if origin is typing.Literal:
         if value not in args:
-            raise CodecError(f"{path}: not one of the literal values {args}")
+            raise CodecError(f"{_short(path)}: not one of the literal values {args}")
         return value
     if origin is typing.Annotated:
         return decode(value, args[0], path)
     if origin in (list, Sequence, typing.List) or tp in (list, Sequence):  # noqa: UP006
         if not isinstance(value, list):
-            raise CodecError(f"{path}: expected an array, got {type(value).__name__}")
+            raise CodecError(f"{_short(path)}: expected an array, got {type(value).__name__}")
         item_tp = args[0] if args else Any
         return [decode(item, item_tp, f"{path}[{i}]") for i, item in enumerate(value)]  # pyright: ignore[reportUnknownVariableType, reportUnknownArgumentType]
     if origin is tuple or tp is tuple:
         if not isinstance(value, list):
-            raise CodecError(f"{path}: expected an array, got {type(value).__name__}")
+            raise CodecError(f"{_short(path)}: expected an array, got {type(value).__name__}")
         items: list[Any] = value  # pyright: ignore[reportUnknownVariableType]
         if len(args) == 2 and args[1] is Ellipsis:
             return tuple(decode(item, args[0], f"{path}[{i}]") for i, item in enumerate(items))
         if args and len(args) != len(items):
-            raise CodecError(f"{path}: expected {len(args)} items, got {len(items)}")
+            raise CodecError(f"{_short(path)}: expected {len(args)} items, got {len(items)}")
         return tuple(decode(item, args[i] if args else Any, f"{path}[{i}]") for i, item in enumerate(items))
     if origin in (dict, Mapping) or tp in (dict, Mapping):
         if not isinstance(value, dict):
-            raise CodecError(f"{path}: expected an object, got {type(value).__name__}")
+            raise CodecError(f"{_short(path)}: expected an object, got {type(value).__name__}")
         val_tp = args[1] if len(args) == 2 else Any
         mapping: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
         return {k: decode(v, val_tp, f"{path}.{k}") for k, v in mapping.items()}
@@ -135,17 +138,17 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
         try:
             return validate(value)
         except ValueError as exc:
-            raise CodecError(f"{path}: {_problems(exc)}") from exc
+            raise CodecError(f"{_short(path)}: {_problems(exc)}") from exc
     if dataclasses.is_dataclass(tp):
         return _decode_dataclass(value, tp, path)
     if issubclass(tp, enum.Enum):
         try:
             return tp(value)
         except ValueError as exc:
-            raise CodecError(f"{path}: not a value of {tp.__name__}") from exc
+            raise CodecError(f"{_short(path)}: not a value of {tp.__name__}") from exc
     if tp is datetime or tp is date or tp is uuid.UUID:
         if not isinstance(value, str):
-            raise CodecError(f"{path}: expected an ISO string, got {type(value).__name__}")
+            raise CodecError(f"{_short(path)}: expected an ISO string, got {type(value).__name__}")
         try:
             if tp is datetime:
                 return parse_datetime(value)
@@ -159,7 +162,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
     if tp in (bool, int, str, float):
         if isinstance(value, tp) and not (tp is int and isinstance(value, bool)):
             return value
-        raise CodecError(f"{path}: expected {tp.__name__}, got {type(value).__name__}")
+        raise CodecError(f"{_short(path)}: expected {tp.__name__}, got {type(value).__name__}")
     return value
 
 
@@ -180,15 +183,22 @@ def parse_datetime(text: str) -> datetime:
     return datetime.fromisoformat(value)
 
 
+def _short(path: str) -> str:
+    """A JSON path in a message: it can hold a payload's keys, so at most about 200 characters."""
+    return path if len(path) <= 200 else path[:200] + "…"
+
+
 def _problems(exc: Exception) -> str:
-    """What a pydantic ValidationError says, without the input values it quotes: diagnostics never
-    carry payloads, results or checkpoint values."""
+    """What a pydantic ValidationError says, without the values it may quote: each error's location
+    and type (``int_parsing``, ``value_error``). Its message, which a custom validator can fill with
+    the rejected value, only with ``debug_values``."""
     errors = getattr(exc, "errors", None)
     if callable(errors):
         try:
             items = cast("list[dict[str, Any]]", errors(include_url=False, include_context=False, include_input=False))
+            what = "msg" if debug_values.get() else "type"
             return "; ".join(
-                f"{'.'.join(str(part) for part in item.get('loc', ()))}: {item.get('msg')}" for item in items
+                f"{_short('.'.join(str(part) for part in item.get('loc', ())))}: {item.get(what)}" for item in items
             )
         except Exception:  # noqa: BLE001 - not pydantic's: say only what it is
             return type(exc).__name__
@@ -197,7 +207,7 @@ def _problems(exc: Exception) -> str:
 
 def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:
     if not isinstance(value, dict):
-        raise CodecError(f"{path}: expected an object for {tp.__name__}, got {type(value).__name__}")
+        raise CodecError(f"{_short(path)}: expected an object for {tp.__name__}, got {type(value).__name__}")
     data: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
     try:
         hints = typing.get_type_hints(tp)
@@ -210,11 +220,11 @@ def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:
         if field.name in data:
             kwargs[field.name] = decode(data[field.name], hints.get(field.name, Any), f"{path}.{field.name}")
         elif field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING:
-            raise CodecError(f"{path}: missing field {field.name!r} of {tp.__name__}")
+            raise CodecError(f"{_short(path)}: missing field {field.name!r} of {tp.__name__}")
     try:
         return tp(**kwargs)
     except (TypeError, ValueError) as exc:
-        raise CodecError(f"{path}: {tp.__name__}(...) raised {type(exc).__name__}") from exc
+        raise CodecError(f"{_short(path)}: {tp.__name__}(...) raised {type(exc).__name__}") from exc
 
 
 def handler_types(fn: Any) -> tuple[Any, Any]:

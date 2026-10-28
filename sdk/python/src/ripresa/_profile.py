@@ -36,7 +36,7 @@ MAX_BATCH = 1000  # enqueue_many items, renew leases, claim limit and capabiliti
 def check_name(field: str, value: object) -> str:
     """Queue and task names: ``^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$``."""
     if not isinstance(value, str) or _NAME.fullmatch(value) is None:
-        raise ValueProfileError(field, f"{value!r} is not a valid name (letters, digits, '.', '_', ':', '-'; 1-128)")
+        raise ValueProfileError(field, "is not a valid name (letters, digits, '.', '_', ':', '-'; 1-128)")
     return value
 
 
@@ -63,7 +63,7 @@ def check_int(field: str, value: object, lo: int, hi: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueProfileError(field, f"expected an integer, got {type(value).__name__}")
     if not lo <= value <= hi:
-        raise ValueProfileError(field, f"{value} is outside {lo}..{hi}")
+        raise ValueProfileError(field, f"must be from {lo} to {hi}")
     return value
 
 
@@ -95,7 +95,7 @@ def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS)
 def lease_ms(field: str, value: float | timedelta) -> int:
     ms = duration_ms(field, value)
     if not MIN_LEASE_MS <= ms <= MAX_LEASE_MS:
-        raise ValueProfileError(field, f"a lease must be 1 s to 1 h, got {ms} ms")
+        raise ValueProfileError(field, "a lease must be 1 s to 1 h")
     return ms
 
 
@@ -181,12 +181,12 @@ def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
             continue
         elif isinstance(item, int):
             if abs(item) > MAX_SAFE_INT:
-                raise ValueProfileError(field, f"number {item} is outside ±(2^53-1); send larger numbers as strings")
+                raise ValueProfileError(field, "a number is outside ±(2^53-1); send larger numbers as strings")
         elif isinstance(item, float):
             if not math.isfinite(item):
-                raise ValueProfileError(field, f"number {item} is not finite")
+                raise ValueProfileError(field, "a number is not finite")
             if abs(item) > MAX_SAFE_INT:
-                raise ValueProfileError(field, f"number {item!r} is outside ±(2^53-1); send larger numbers as strings")
+                raise ValueProfileError(field, "a number is outside ±(2^53-1); send larger numbers as strings")
             extra += _plain_extra(item)
         else:
             raise ValueProfileError(field, f"{type(item).__name__} is not a JSON value")

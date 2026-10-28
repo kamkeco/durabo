@@ -92,7 +92,7 @@ test.describe('python sdk: worker', () => {
     expect(await fxSummary(fx, fatal)).toEqual({ 'fails/done@1': 1 });
     expect((await taskRow(db, retried)).error).toMatchObject({ type: 'RuntimeError', message: 'boom' });
     expect((await taskRow(db, fatal)).error).toMatchObject({ type: 'NonRetryable' });
-    expect(worker.output()).toMatch(/WARNING ripresa\.worker: task \S+ failed on attempt 1 \(RuntimeError: boom\); retry at/);
+    expect(worker.output()).toMatch(/WARNING ripresa\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/);
     expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2/);
   });
 });

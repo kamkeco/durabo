@@ -24,6 +24,7 @@ from typing import Any, NamedTuple, TypeVar, cast, overload
 from ._codec import JSON, callable_result_type, decode, encode
 from ._conn import log
 from ._errors import CodecError, NonRetryable, RipresaError, StepTimeout, ValueProfileError, WorkerStopping
+from ._failure import describe
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
 from ._stepfail import rebuild
@@ -144,8 +145,8 @@ class _Base:
     def _retrying(self, name: str, attempt: int, max_attempts: int, exc: Exception, policy: RetryPolicy) -> float:
         delay = policy.delay_for(attempt, random.random())
         wlog.warning(
-            "task %s: step %r failed (attempt %d of %d): %s: %s; retrying in %.2f s",
-            self.task_id, name, attempt, max_attempts, type(exc).__name__, exc, delay,
+            "task %s: step %r failed (attempt %d of %d): %s; retrying in %.2f s",
+            self.task_id, name, attempt, max_attempts, describe(exc), delay,
         )  # fmt: skip
         return delay
 

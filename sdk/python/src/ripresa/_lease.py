@@ -32,6 +32,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ._conn import log
+from ._failure import describe
 from ._sql import RENEW
 
 Reason = Literal["lost", "deadline", "cancel_requested", "stopping"]
@@ -221,7 +222,7 @@ class Keeper:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
                 failures += 1
-                wlog.warning("lease renewal failed (attempt %d): %s; reconnecting", failures, exc or type(exc).__name__)
+                wlog.warning("lease renewal failed (attempt %d): %s; reconnecting", failures, describe(exc))
                 self._drop()
                 next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
                 continue
@@ -251,8 +252,8 @@ class Keeper:
         for row in rows:
             task_id = _uuid(row["task_id"])
             lease = by_id.get(task_id) if task_id is not None else None
-            if lease is None:
-                continue
+            if lease is None or not lease.held:
+                continue  # its attempt reported its outcome while the renewal was in flight
             status = row["status"]
             if status == "ok":
                 lease.renewed(sent)
@@ -285,7 +286,7 @@ class Keeper:
             try:
                 conn.close()
             except Exception as exc:  # noqa: BLE001 - the connection is already broken
-                wlog.debug("closing the broken renewal connection: %s", exc)
+                wlog.debug("closing the broken renewal connection: %s", describe(exc))
 
     # -- the watchdog --------------------------------------------------------------------------
 

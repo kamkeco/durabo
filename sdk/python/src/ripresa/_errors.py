@@ -25,6 +25,8 @@ class ValueProfileError(RipresaError, ValueError):
     """
 
     def __init__(self, field: str, message: str) -> None:
+        # A path into a payload can hold its keys: at most about 200 characters of it.
+        field = field if len(field) <= 200 else field[:200] + "…"
         super().__init__(f"{field}: {message}")
         self.field = field
 

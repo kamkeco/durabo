@@ -94,7 +94,8 @@ test.describe('python sdk: control flow', () => {
     const pydantic = await enqueue(db, 'basic', 'receipt_in', { order_id: 'o-2', total: 'secret-7777', lines: [] });
     for (const id of [dataclass, pydantic]) await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('quarantined');
     expect((await taskRow(db, dataclass)).error?.message).toMatch(/payload\.(cents: expected int, got str|placed: not an ISO 8601 datetime)/);
-    expect((await taskRow(db, pydantic)).error?.message).toMatch(/payload: total: Input should be a valid integer/);
+    // A validator's message can quote the payload: its location and error type only, by default.
+    expect((await taskRow(db, pydantic)).error?.message).toMatch(/payload: total: int_parsing/);
     for (const id of [dataclass, pydantic]) expect(JSON.stringify((await taskRow(db, id)).error)).not.toContain('secret');
     expect(worker.output()).not.toContain('secret');
   });

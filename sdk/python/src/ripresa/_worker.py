@@ -27,6 +27,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
+from ._codec import debug_values as codec_debug
 from ._codec import decode, encode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
 from ._context import Context, SyncContext
@@ -42,7 +43,7 @@ from ._errors import (
     ValueProfileError,
     WorkerStopping,
 )
-from ._failure import error_object, minimal_error
+from ._failure import describe, error_object, minimal_error, traceback_of
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._migrate import check_protocol
 from ._profile import MAX_BATCH, check_int, check_name, lease_ms
@@ -152,6 +153,7 @@ class Worker:
         handle_signals: bool = True,
         checkpoint_page: int = 500,
         stuck_handler: StuckHandler = "exit",
+        debug_values: bool = False,
     ) -> None:
         self.app = app
         names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
@@ -170,6 +172,7 @@ class Worker:
         if policy not in ("exit", "warn"):
             raise ValueError(f"stuck_handler must be 'exit' or 'warn', got {policy!r}")
         self.stuck_handler: StuckHandler = stuck_handler
+        self.debug_values = debug_values
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
         self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
@@ -254,6 +257,11 @@ class Worker:
 
     # -- database ------------------------------------------------------------------------------
 
+    def _describe(self, exc: BaseException) -> str:
+        """An error for the logs: type and bounded message; a database error's primary message and
+        SQLSTATE only, unless ``debug_values``."""
+        return describe(exc, debug=self.debug_values)
+
     async def fetch(self, sql: Any, params: tuple[Any, ...], retries: int = 3) -> list[dict[str, Any]]:
         """Runs one statement on the pool. Connection failures are logged and retried, which is
         safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
@@ -283,7 +291,9 @@ class Worker:
                 if attempt >= retries:
                     raise
                 attempt += 1
-                wlog.warning("database call failed (%s); reconnecting, retry %d of %d", exc, attempt, retries)
+                wlog.warning(
+                    "database call failed (%s); reconnecting, retry %d of %d", self._describe(exc), attempt, retries
+                )
                 await asyncio.sleep(0.2 * attempt)
 
     # -- claiming ------------------------------------------------------------------------------
@@ -302,7 +312,7 @@ class Worker:
                 backoff = 0.0
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                 backoff = min(max(0.1, backoff * 2), 5.0)
-                wlog.warning("claim failed: %s; retrying in %.1f s", exc, backoff)
+                wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), backoff)
                 await self._wait(backoff)
                 continue
             start = (start + 1) % len(self.queues)
@@ -349,7 +359,7 @@ class Worker:
         try:
             due_in = await self._tick()
         except Exception as exc:  # noqa: BLE001 - logged; the next poll retries
-            wlog.warning("tick failed: %s", exc)
+            wlog.warning("tick failed: %s", self._describe(exc))
             return self.poll_interval
         return self.poll_interval if due_in is None else min(self.poll_interval, max(0.01, due_in))
 
@@ -366,12 +376,13 @@ class Worker:
                     await self.fetch(HEARTBEAT_WORKER, (self.worker_id, self._stopping), retries=0)
             except Exception as exc:  # noqa: BLE001 - logged and retried next second
                 self._last_tick = time.monotonic()
-                wlog.warning("tick or heartbeat failed: %s", exc)
+                wlog.warning("tick or heartbeat failed: %s", self._describe(exc))
 
     # -- running a handler ---------------------------------------------------------------------
 
     async def _execute(self, slot: _Slot) -> None:
         claimed, lease = slot.claimed, slot.lease
+        codec_debug.set(self.debug_values)  # this task's context, and the handler's
         run = Run(self, claimed, lease)
         task = self.app.tasks.get(claimed.task)
         loop = asyncio.get_running_loop()
@@ -433,10 +444,12 @@ class Worker:
                 status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result))))[0])
             except (ValueProfileError, psycopg.DataError) as refused:
                 # The engine refused the result: no retry can change that (spec issue OI-12).
-                final = await self._fail(run, ValueProfileError("result", f"the engine refused it: {refused}"))
+                why = describe(refused)  # never the value, nor a database error's DETAIL
+                final = await self._fail(run, ValueProfileError("result", f"the engine refused it: {why}"))
                 return
             except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
-                wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, exc)
+                why = self._describe(exc)
+                wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, why)
                 status = None
             if status == "lease_lost":
                 wlog.warning(
@@ -487,24 +500,27 @@ class Worker:
             except (ValueProfileError, psycopg.DataError) as refused:
                 # Never expected (the error object is cleaned and bounded), never fatal either.
                 wlog.error(
-                    "task %s: the engine refused its error report (%s); reporting a minimal one", run.task_id, refused
-                )
+                    "task %s: the engine refused its error report (%s); reporting a minimal one",
+                    run.task_id, self._describe(refused),
+                )  # fmt: skip
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(minimal_error(exc, refused)), retryable))
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
             wlog.error(
-                "task %s failed (%s: %s) and reporting it failed too: %s", run.task_id, type(exc).__name__, exc, db_exc
-            )
+                "task %s failed and reporting it failed too (%s); the lease will expire:\n%s",
+                run.task_id, self._describe(db_exc), traceback_of(exc, debug=self.debug_values),
+            )  # fmt: skip
             return False
         row = rows[0] if rows else {}
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
         tid, attempt = run.task_id, run.claimed.epoch
         if status == "retry_scheduled":
             wlog.warning(
-                "task %s failed on attempt %d (%s: %s); retry at %s", tid, attempt, type(exc).__name__, exc, retry_at
-            )
+                "task %s failed on attempt %d; retry at %s:\n%s",
+                tid, attempt, retry_at, traceback_of(exc, debug=self.debug_values),
+            )  # fmt: skip
         elif status == "failed":
             wlog.error(
-                "task %s failed for good on attempt %d: %s: %s", tid, attempt, type(exc).__name__, exc, exc_info=exc
+                "task %s failed for good on attempt %d:\n%s", tid, attempt, traceback_of(exc, debug=self.debug_values)
             )
         elif status == "cancelled":
             wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
@@ -516,7 +532,8 @@ class Worker:
         try:
             status = first((await self.fetch(sql, (*run.claimed.fence, *extra)))[0])
         except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
-            wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, exc)
+            why = self._describe(exc)
+            wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, why)
             return None
         if status == "lease_lost":
             wlog.warning(
@@ -609,7 +626,7 @@ class Worker:
         try:
             await self.fetch(HEARTBEAT_WORKER, (self.worker_id, True), retries=0)
         except Exception as exc:  # noqa: BLE001 - best effort while stopping
-            wlog.debug("final heartbeat failed: %s", exc)
+            wlog.debug("final heartbeat failed: %s", self._describe(exc))
         if self._keeper is not None:
             await asyncio.get_running_loop().run_in_executor(None, self._keeper.stop)
             if self._keeper.lingering():
