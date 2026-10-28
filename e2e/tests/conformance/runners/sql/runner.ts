@@ -47,19 +47,30 @@ interface StoredCheckpoint {
   kind: string;
   name: string;
   value: string;
+  /** A step's value under "ok", as jsonb text, or null. */
+  ok: string | null;
 }
 
 /** Why a handler stopped early: the lease is gone, the task was cancelled, or the worker is stopping. */
+// (No constructor parameter properties here: Node runs this file with type stripping only.)
 class Stop extends Error {
-  constructor(readonly outcome: HandlerOutcome) {
+  readonly outcome: HandlerOutcome;
+  constructor(outcome: HandlerOutcome) {
     super(outcome);
+    this.outcome = outcome;
   }
 }
 
 /** A user error raised by a step or by the handler: what `fail` writes. */
 class UserError extends Error {
-  constructor(readonly error: { type: string; message: string }, readonly retryable: boolean, readonly op?: number) {
+  readonly error: { type: string; message: string };
+  readonly retryable: boolean;
+  readonly op: number | undefined;
+  constructor(error: { type: string; message: string }, retryable: boolean, op?: number) {
     super(error.message);
+    this.error = error;
+    this.retryable = retryable;
+    this.op = op;
   }
 }
 
@@ -250,6 +261,7 @@ export class SqlRunner {
       const stored = await this.loadCheckpoints(lease.taskId);
       const instructions = this.instructionsFor(row.task);
       let seq = 0;
+      const values: Array<[string, string]> = []; // each step's value, live or replayed, for "echo": "steps"
       let pending: { seq: number; op: number; name: string; error: { type: string; message: string } } | undefined;
       // A step failure the handler survived is checkpointed before the next durable operation or
       // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
@@ -276,6 +288,7 @@ export class SqlRunner {
               if (replay.kind !== 'step' || replay.name !== name) return this.diverged(lease, s, 'step', name!, replay);
               const value = JSON.parse(replay.value) as { error?: { type: string; message: string } };
               outcome = value.error !== undefined ? { error: value.error, retryable: true } : { ok: replay.value };
+              if (value.error === undefined) values.push([name!, replay.ok ?? 'null']);
             } else {
               await at('before_step', op, name);
               outcome = this.runStepBody(ins, attempt);
@@ -287,6 +300,7 @@ export class SqlRunner {
                   return this.diverged(lease, s, 'step', name!, (await this.loadCheckpoints(lease.taskId)).get(s)!);
                 }
                 if (r.status === 'exists') outcome = { ok: r.value }; // the first write wins
+                values.push([name!, r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : encodeTagged(ins.returns ?? null, 'returns') ?? 'null']);
                 await at('after_checkpoint', op, name);
               }
             }
@@ -317,7 +331,9 @@ export class SqlRunner {
           case 'complete': {
             await flush();
             if (unreplayed()) return this.unreplayed(lease, seq, stored);
-            const result = ins.echo === 'payload' ? row.payload : (encodeTagged(ins.result, 'result') ?? 'null');
+            const result = ins.echo === 'payload' ? row.payload
+              : ins.echo === 'steps' ? `{${values.map(([n, v]) => `${JSON.stringify(n)}:${v}`).join(',')}}`
+              : (encodeTagged(ins.result, 'result') ?? 'null');
             return await this.finish(lease, attempt, op, result, abort.signal);
           }
           case 'fail': {
@@ -326,6 +342,7 @@ export class SqlRunner {
             throw new UserError(ins.error as { type: string; message: string }, ins.retryable !== false, op);
           }
           case 'block': // until the worker stops the handler: a cancellation, a lost lease or shutdown
+            if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
             await new Promise<void>((resolve) => {
               if (abort.signal.aborted) resolve();
               else abort.signal.addEventListener('abort', () => resolve(), { once: true });
@@ -374,7 +391,7 @@ export class SqlRunner {
     const out = new Map<number, StoredCheckpoint>();
     for (let after = -1; ;) {
       const rows = await this.call<StoredCheckpoint & { seq: number }>(
-        'select seq, kind, name, value from ripresa_v1.checkpoints($1, $2, 1000)', [taskId, after]);
+        "select seq, kind, name, value, value -> 'ok' as ok from ripresa_v1.checkpoints($1, $2, 1000)", [taskId, after]);
       for (const row of rows) out.set(row.seq, row);
       if (rows.length < 1000) return out;
       after = rows.at(-1)!.seq;

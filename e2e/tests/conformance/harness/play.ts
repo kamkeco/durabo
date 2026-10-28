@@ -64,6 +64,27 @@ function num(value: Json | undefined): number | undefined {
   return value instanceof Num ? Number(value.text) : undefined;
 }
 
+/** T18: each state has its predicate. Rows returned are violations. */
+const STATE_PREDICATES = `
+  select 'finished_at is set exactly when the task is terminal' as rule, t.id from ripresa.tasks as t
+    where (t.state in ('succeeded', 'failed', 'cancelled')) <> (t.finished_at is not null)
+  union all
+  select 'a lease row exists exactly when the task is running', t.id from ripresa.tasks as t
+    where (t.state = 'running') <> exists (select 1 from ripresa.leases as l where l.task_id = t.id)
+  union all
+  select 'only a succeeded task has a result', t.id from ripresa.tasks as t where t.result is not null and t.state <> 'succeeded'
+  union all
+  select 'a running attempt at the current epoch exists exactly when the task is running', t.id from ripresa.tasks as t
+    where (t.state = 'running') <> exists (
+      select 1 from ripresa.attempts as a where a.task_id = t.id and a.outcome = 'running' and a.epoch = t.epoch)
+  union all
+  select 'attempts are numbered 1..epoch, one per claim', t.id from ripresa.tasks as t
+    where (select count(*) from ripresa.attempts as a where a.task_id = t.id) <> t.epoch
+       or exists (select 1 from ripresa.attempts as a where a.task_id = t.id and (a.epoch < 1 or a.epoch > t.epoch))
+  union all
+  select 'an attempt has ended exactly when its outcome is final', a.task_id from ripresa.attempts as a
+    where (a.outcome = 'running') = (a.ended_at is not null)`;
+
 export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOptions): Promise<PlayResult> {
   const { db, procs, network, clock } = fx;
   const awaitMs = options.awaitTimeoutMs ?? 30_000;
@@ -161,9 +182,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const expect = isObject(a.expect ?? null) ? (a.expect as JsonObject) : {};
       let reply: RunnerEvent;
       if (a.via === 'suite') {
+        // The suite's own producer call; with rollback, in a transaction that is then rolled back.
+        if (a.rollback === true) await session.query('begin');
         const { rows } = await session.query<{ task_id: string; created: boolean }>(
           'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
           [task.queue, task.task, canonical(untag(task.payload)), canonical(untag(task.options ?? {}))]);
+        if (a.rollback === true) await session.query('rollback');
         reply = { event: 'enqueued', task_id: rows[0]!.task_id, created: rows[0]!.created };
       } else {
         reply = await runnerFor(a.via).request({
@@ -180,7 +204,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (typeof expect.same_as === 'string' && reply.task_id !== ids.get(expect.same_as)) {
         throw new Error(`enqueue ${alias}: got another task than ${expect.same_as}`);
       }
-      if (!aliases.has(String(reply.task_id))) learn(alias, String(reply.task_id));
+      if (aliases.has(String(reply.task_id))) ids.set(alias, String(reply.task_id)); // the same task again
+      else learn(alias, String(reply.task_id));
     },
     cancel: async (a) => {
       const id = taskId(a.task);
@@ -257,6 +282,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   }
   const actual = obj([['scenario', scenario.id], ['tasks', obj(tasks)]]);
   problems.push(...checkExpectations(scenario, actual));
+  const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
+  for (const v of violations) problems.push(`state predicate broken (T18): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
   for (const [alias, trace] of traces) {
     if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${trace.map(canonical).join('; ')}`);
   }

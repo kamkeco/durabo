@@ -1,0 +1,37 @@
+{
+  "scenario": "lifecycle/two-steps",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"order":42},
+      "result": {"booked":true},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"attempt":1,"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},
+        {"attempt":1,"kind":"step","name":"charge","seq":1,"value":{"ok":4200}}
+      ],
+      "effects": [
+        {"attempt":1,"op":0,"step":"reserve"},
+        {"attempt":1,"op":1,"step":"charge"}
+      ],
+      "trace": [
+        {"args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"call":"enqueue","result":"created"},
+        {"args":{"queue":"q"},"call":"claim","result":"t1@1"},
+        {"call":"checkpoints"},
+        {"args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"call":"put_checkpoint","lease":"t1@1","result":"stored"},
+        {"args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"call":"put_checkpoint","lease":"t1@1","result":"stored"},
+        {"args":{"result":{"booked":true}},"call":"complete","lease":"t1@1","result":"ok"}
+      ]
+    }
+  }
+}

@@ -76,7 +76,7 @@ export async function readHistory(
   const entries: Array<[string, Json | undefined]> = [];
   const row = task.rows[0] === undefined ? undefined : parseJson(task.rows[0].row);
   if (!isObject(row)) {
-    entries.push(['state', 'deleted']);
+    entries.push(['state', 'absent']);
   } else {
     for (const field of TASK_FIELDS) {
       if (!(field in row)) continue;

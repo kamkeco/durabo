@@ -151,6 +151,12 @@ export function sameJson(a: Json, b: Json): boolean {
   return canonical(a) === canonical(b);
 }
 
+/** One golden line: a top-level object keeps the writer's key order (call before args); values inside are canonical. */
+export function canonicalLine(value: Json): string {
+  if (!isObject(value)) return canonical(value);
+  return `{${Object.keys(value).map((k) => `${JSON.stringify(k)}:${canonical(value[k]!)}`).join(',')}}`;
+}
+
 /**
  * Golden files: objects are expanded down to `expandDepth`; below it every value is one compact
  * canonical line, and arrays at any expanded level list one item per line. A reviewer sees one
@@ -160,7 +166,7 @@ export function formatGolden(value: Json, expandDepth = 3, indent = ''): string 
   const inner = `${indent}  `;
   if (Array.isArray(value)) {
     if (value.length === 0) return '[]';
-    return `[\n${value.map((v) => `${inner}${canonical(v)}`).join(',\n')}\n${indent}]`;
+    return `[\n${value.map((v) => `${inner}${canonicalLine(v)}`).join(',\n')}\n${indent}]`;
   }
   if (isObject(value) && expandDepth > 0) {
     const keys = Object.keys(value);

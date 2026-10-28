@@ -195,7 +195,7 @@
           "then": {
             "additionalProperties": false,
             "oneOf": [{ "required": ["result"] }, { "required": ["echo"] }],
-            "properties": { "op": true, "result": { "$ref": "#/$defs/value" }, "echo": { "const": "payload" } }
+            "properties": { "op": true, "result": { "$ref": "#/$defs/value" }, "echo": { "enum": ["payload", "steps"] } }
           }
         },
         {
@@ -213,7 +213,7 @@
         },
         {
           "if": { "properties": { "op": { "const": "block" } } },
-          "then": { "additionalProperties": false, "properties": { "op": true } }
+          "then": { "additionalProperties": false, "properties": { "op": true, "on_attempts": { "$ref": "#/$defs/attempts" } } }
         }
       ]
     },
@@ -244,6 +244,7 @@
         "mode": { "enum": ["pass", "blackhole", "reset"] },
         "task": { "$ref": "#/$defs/alias" },
         "via": { "description": "Which runner's producer API makes the call, or suite for a direct SQL call.", "type": "string" },
+        "rollback": { "description": "enqueue via suite: inside a transaction that is rolled back.", "type": "boolean" },
         "expect": {
           "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status.",
           "anyOf": [{ "type": "object" }, { "type": "string" }]
