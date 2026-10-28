@@ -13,7 +13,7 @@ from typing import Any
 
 import fx as ledger
 import ripresa
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, SerializerFunctionWrapHandler, model_serializer, model_validator
 from ripresa import Context
 
 from tasks import FX_URL, app, fx
@@ -139,3 +139,27 @@ class SlowToValidate(BaseModel):
 @app.task("slow_payload", queue="work")
 async def slow_payload(ctx: Context, p: SlowToValidate) -> str:
     return "decoded"
+
+
+class SlowToSerialize(BaseModel):
+    """Its serializer blocks the event loop past the lease, then records an unfenced effect."""
+
+    effect: str
+    secs: float
+
+    @model_serializer(mode="wrap")
+    def slow(self, handler: SerializerFunctionWrapHandler) -> Any:
+        ledger.record(FX_URL, self.effect, "started", attempt=0)
+        time.sleep(self.secs)  # blocks the loop, as a serializer calling out synchronously would
+        ledger.record(FX_URL, self.effect, "serialized", attempt=0)
+        return handler(self)
+
+
+@app.task("slow_result", queue="work")
+async def slow_result(ctx: Context, p: dict[str, Any]) -> SlowToSerialize:
+    return SlowToSerialize(effect=str(p["effect"]), secs=float(p["secs"]))
+
+
+@app.task("slow_result_sync", queue="work")
+def slow_result_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> SlowToSerialize:
+    return SlowToSerialize(effect=str(p["effect"]), secs=float(p["secs"]))

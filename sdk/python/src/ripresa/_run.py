@@ -22,7 +22,7 @@ from typing import Any, NoReturn, Protocol, TypeVar, cast
 
 from psycopg.types.json import Jsonb
 
-from ._codec import JSON, parse_datetime
+from ._codec import JSON, debug_values, encode, parse_datetime
 from ._conn import log
 from ._errors import (
     NONDETERMINISM,
@@ -38,7 +38,7 @@ from ._errors import (
     Suspended,
     WorkerStopping,
 )
-from ._failure import bounded, clean_json
+from ._failure import bounded, clean_json, error_object, traceback_of
 from ._lease import Lease, Work
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
 from ._stepfail import survived
@@ -64,6 +64,16 @@ class Checkpoint:
     value: JSON
 
 
+@dataclass(frozen=True)
+class Returned:
+    """What a handler's first frame hands the worker: its result already encoded, or the exception
+    encoding it raised. Encoding runs user code (``model_dump``, serializers), so it runs there,
+    while the handler is still tracked, and not once the worker reports the outcome."""
+
+    plain: JSON
+    error: Exception | None = None
+
+
 class Run:
     def __init__(self, rt: Runtime, claimed: ClaimedTask, lease: Lease) -> None:
         self.rt = rt
@@ -84,10 +94,33 @@ class Run:
         self._flushing = asyncio.Lock()
         self._loaded_through = -1
         self._more = True
+        self._report: tuple[BaseException, dict[str, JSON], str] | None = None
 
     @property
     def task_id(self) -> uuid.UUID:
         return self.claimed.task_id
+
+    def returning(self, value: object) -> Returned:
+        """Encodes the handler's result, in its first frame (see ``Returned``)."""
+        try:
+            return Returned(encode(value, "result"))
+        except Exception as exc:  # noqa: BLE001 - the worker reports it after checking the history
+            self.reporting(exc)
+            return Returned(None, exc)
+
+    def reporting(self, exc: BaseException) -> None:
+        """Describes the exception that ends the handler, in its first frame: ``__str__`` and the
+        traceback's objects are user code, which doesn't run once the worker reports the outcome."""
+        debug = debug_values.get()
+        self._report = (exc, error_object(exc), traceback_of(exc, debug=debug))
+
+    def report(self, exc: BaseException) -> tuple[dict[str, JSON], str]:
+        """The error object and the traceback to log for ``exc``: as described in the handler's
+        first frame when that is where it came from, described now otherwise (the SDK's own)."""
+        found = self._report
+        if found is not None and found[0] is exc:
+            return found[1], found[2]
+        return error_object(exc), traceback_of(exc, debug=debug_values.get())
 
     def check(self) -> None:
         """Raises the run's control flow, if any: after a suspension, a lost lease, a cancellation

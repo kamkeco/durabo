@@ -29,7 +29,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 
 from ._codec import debug_values as codec_debug
-from ._codec import decode, encode
+from ._codec import decode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
 from ._context import Context, SyncContext
 from ._dberrors import call_async
@@ -46,11 +46,11 @@ from ._errors import (
     ValueProfileError,
     WorkerStopping,
 )
-from ._failure import describe, error_object, minimal_error, traceback_of
+from ._failure import describe, minimal_error
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._migrate import check_protocol
 from ._profile import MAX_BATCH, check_int, check_name, lease_ms
-from ._run import Run
+from ._run import Returned, Run
 from ._sql import (
     ACKNOWLEDGE_CANCEL,
     CLAIM,
@@ -370,20 +370,22 @@ class Worker:
                 await run.load(0)
                 self._watch_hooks(loop)
                 wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
-                value: Any
+                returned: Returned
                 if task.is_async:
                     entry = _enter_async(run, task, Context(run), claimed.payload)
-                    handler: asyncio.Future[Any] = asyncio.ensure_future(entry)
+                    handler: asyncio.Future[Returned] = asyncio.ensure_future(entry)
                     slot.handler = handler
-                    value = await handler
+                    returned = await handler
                 else:
                     sync_ctx = SyncContext(run, loop)
                     entry_sync = functools.partial(_enter_sync, run, task, sync_ctx, claimed.payload)
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
-                    value = await loop.run_in_executor(self._executor, call)
+                    returned = await loop.run_in_executor(self._executor, call)
                 run.check()
                 await run.returned()  # no recorded operation left unreplayed
-                result = encode(value, "result")
+                if returned.error is not None:
+                    raise returned.error  # the result couldn't be encoded: that fails the task
+                result = returned.plain
                 # The handler has settled. What it started and still runs is abandoned: wait for
                 # it, then checkpoint the failures survived meanwhile, before the completion.
                 await run.quiesce(None)
@@ -492,9 +494,10 @@ class Worker:
             return False
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
         retryable = retryable and not (isinstance(exc, StepError) and exc.retryable is False)
+        report, trace = run.report(exc)  # described in the handler's frame: no user code runs now
         try:
             try:
-                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(error_object(exc)), retryable))
+                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable))
             except (ValueProfileError, psycopg.DataError) as refused:
                 # Never expected (the error object is cleaned and bounded), never fatal either.
                 wlog.error(
@@ -505,7 +508,7 @@ class Worker:
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
             wlog.error(
                 "task %s failed and reporting it failed too (%s); the lease will expire:\n%s",
-                run.task_id, self._describe(db_exc), traceback_of(exc, debug=self.debug_values),
+                run.task_id, self._describe(db_exc), trace,
             )  # fmt: skip
             return False
         row = rows[0] if rows else {}
@@ -514,12 +517,10 @@ class Worker:
         if status == "retry_scheduled":
             wlog.warning(
                 "task %s failed on attempt %d; retry at %s:\n%s",
-                tid, attempt, retry_at, traceback_of(exc, debug=self.debug_values),
+                tid, attempt, retry_at, trace,
             )  # fmt: skip
         elif status == "failed":
-            wlog.error(
-                "task %s failed for good on attempt %d:\n%s", tid, attempt, traceback_of(exc, debug=self.debug_values)
-            )
+            wlog.error("task %s failed for good on attempt %d:\n%s", tid, attempt, trace)
         elif status == "cancelled":
             wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
         else:
@@ -651,11 +652,12 @@ class Worker:
 
 # The first frames of a handler: from here until it ends, its user code is a piece of the attempt
 # (the root), which the watchdog fences; nothing runs once the attempt may no longer act (a sync
-# handler can wait in the executor's queue), and decoding the payload counts too (pydantic
-# validators, __post_init__).
+# handler can wait in the executor's queue). The user code the SDK calls around the handler counts
+# too: decoding the payload (pydantic validators, __post_init__), encoding the result (model_dump,
+# serializers) and describing the exception that ends it (__str__), all done here.
 
 
-async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -> Any:
+async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -> Returned:
     run.admit()
     work = begin(run.lease, None)
     try:
@@ -663,12 +665,15 @@ async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -
             payload = decode(raw, task.payload_type, "payload")
         except CodecError as exc:
             await run.undecodable("payload", exc)
-        return await task.fn(ctx, payload)
+        return run.returning(await task.fn(ctx, payload))
+    except Exception as exc:
+        run.reporting(exc)
+        raise
     finally:
         run.lease.end(work)
 
 
-def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> Any:
+def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> Returned:
     run.admit()
     work = begin(run.lease, None)
     try:
@@ -676,7 +681,10 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> A
             payload = decode(raw, task.payload_type, "payload")
         except CodecError as exc:
             ctx.undecodable_payload(exc)
-        return task.fn(ctx, payload)
+        return run.returning(task.fn(ctx, payload))
+    except Exception as exc:
+        run.reporting(exc)
+        raise
     finally:
         run.lease.end(work)
 

@@ -140,4 +140,22 @@ test.describe('python sdk: payload decoding', () => {
     expect(a.output()).toMatch(/still running at its local lease deadline/);
     expect((await fx.entries(effect, { phase: '*' })).map((e) => e.phase)).toEqual(['started']);
   });
+
+  for (const task of ['slow_result', 'slow_result_sync']) {
+    test(`a result serializer that blocks past the lease is the attempt's code: the process ends first (${task})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
+      const a = await python.worker(WORKER, { name: 'worker-a' });
+      const effect = `slow-serializer-${task}-${Date.now()}`;
+      const id = await enqueue(db, 'work', task, { effect, secs: 6 });
+      await waitUntil(async () => (await fx.entries(effect, { phase: 'started' }))[0], 'the serializer started', { timeoutMs: 10_000, intervalMs: 20 });
+      // Renewals now block on the task's row, as on a partitioned network.
+      const blocker = await db.session();
+      await blocker.query('begin');
+      await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      const status = await a.waitForExit({ timeoutMs: 15_000 });
+      await blocker.query('rollback');
+      expect(status.code).toBe(EXIT_STUCK_HANDLER);
+      expect(a.output()).toMatch(/still running at its local lease deadline/);
+      expect((await fx.entries(effect, { phase: '*' })).map((e) => e.phase)).toEqual(['started']);
+    });
+  }
 });
