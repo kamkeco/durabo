@@ -291,19 +291,69 @@ when (old.state is distinct from new.state
            or (new.parent_id is not null and new.state in ('succeeded', 'failed', 'cancelled'))))
 execute function ripresa.tasks_wait_trigger();
 
--- A final task whose open children the cascade hasn't cancelled yet is kept: retention (or any
--- delete) skips it until the cascade clears cascade_pending, so its children are never orphaned.
-create function ripresa.tasks_keep_until_cascaded() returns trigger
+-- Every child of a parent, whatever its state: whether a task still has children (retention).
+create index tasks_children on ripresa.tasks (parent_id) where parent_id is not null;
+
+-- Retention's rule (contract section 9): whether a finished task must be kept, because
+-- - the cascade hasn't passed it yet (cascade_pending), or it still has children: a task's
+--   children are deleted before it, so no descendant that isn't final ever loses an ancestor
+--   (its parent, its root);
+-- - or its parent isn't final and hasn't recorded it in a resolved wait (wait_results): the
+--   parent may still wait for it, and a missing child is an error, never a null result.
+-- Retention calls it for each candidate, holding the candidate's row lock; the delete guard below
+-- calls it again for any delete. The parent's state is read under a FOR SHARE lock taken SKIP
+-- LOCKED, held to commit: resume, registration and a child's final transition all write the
+-- parent, so none of them can change what this decided before the delete commits, and a parent
+-- another transaction holds keeps the task (never a wait). Under REPEATABLE READ or SERIALIZABLE
+-- a parent written after the snapshot raises 40001 instead.
+create function ripresa.retention_keeps(p_task_id uuid) returns boolean
+language plpgsql
+as $$
+declare
+  v_task ripresa.tasks;
+  v_parent_state text;
+begin
+  select * into v_task from ripresa.tasks as t where t.id = p_task_id;
+  if not found then
+    return false;
+  end if;
+  if v_task.cascade_pending
+     or exists (select 1 from ripresa.tasks as c where c.parent_id = p_task_id) then
+    return true;
+  end if;
+  if v_task.parent_id is null then
+    return false;
+  end if;
+  select p.state into v_parent_state from ripresa.tasks as p
+  where p.id = v_task.parent_id
+  for share skip locked;
+  if not found then
+    -- Held by another transaction (keep), or gone (nothing waits for this task any more).
+    return exists (select 1 from ripresa.tasks as p where p.id = v_task.parent_id);
+  end if;
+  return v_parent_state not in ('succeeded', 'failed', 'cancelled')
+    and not exists (select 1 from ripresa.wait_results as r
+                    where r.child_id = p_task_id and r.task_id = v_task.parent_id);
+end $$;
+
+-- The delete guard: any delete of a task retention_keeps says to keep is skipped, whoever
+-- issues it, so a caller that doesn't check first can't orphan a live descendant or drop a result
+-- a parent still needs. Retention should check first, so kept tasks don't fill its batches.
+create function ripresa.tasks_retention_guard() returns trigger
 language plpgsql
 as $$
 begin
-  return null;
+  if ripresa.retention_keeps(old.id) then
+    return null;
+  end if;
+  return old;
 end $$;
 
-create trigger tasks_keep_until_cascaded before delete on ripresa.tasks
+create trigger tasks_retention_guard before delete on ripresa.tasks
 for each row
-when (old.cascade_pending)
-execute function ripresa.tasks_keep_until_cascaded();
+when (old.cascade_pending or old.parent_id is not null
+      or old.state in ('succeeded', 'failed', 'cancelled'))
+execute function ripresa.tasks_retention_guard();
 
 -- The wait outcomes, as checkpoints store them.
 create function ripresa.outcome_value(p_value jsonb) returns jsonb
