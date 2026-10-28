@@ -2,10 +2,18 @@
 // code may run once another worker can take the task over. Effects here are unguarded (no
 // ensureLease) and recorded on a direct connection, the way an external system sees them.
 
+import { fileURLToPath } from 'node:url';
+
 import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
+import { attempts, dbNow, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
 
 const stuck = (lease: number): string[] => ['--queues', 'stuck', '--lease', String(lease), '--concurrency', '1', '--poll', '100', '--abandon', '500'];
+/** Makes the worker's lease thread throw an uncaught exception (see e2e/workers/typescript/crash-keeper.ts). */
+const crashKeeper = (when: 'lease' | 'start', ms: number): Record<string, string> => ({
+  NODE_OPTIONS: `--import=${fileURLToPath(new URL('../../workers/typescript/crash-keeper.ts', import.meta.url))}`,
+  CRASH_KEEPER: when,
+  CRASH_KEEPER_MS: String(ms),
+});
 const late = ['--queues', 'late', '--lease', '6000', '--concurrency', '1', '--poll', '100'];
 
 async function workerId(proc: { waitForLine(re: RegExp): Promise<{ match: RegExpMatchArray }> }): Promise<string> {
@@ -39,6 +47,32 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
       proxy.pass();
     });
   }
+
+  for (const kind of ['ignores its signal', 'blocks the event loop'] as const) {
+    test(`a crashed lease thread kills the process at once while a handler ${kind}`, { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+      const a = await typescript.worker(stuck(2000), { name: 'ts-crashing', env: crashKeeper('lease', 800) });
+      const id = await enqueue(db, 'stuck', 'stubborn', kind === 'blocks the event loop' ? { spinMs: 15_000 } : {});
+      await waitForEffect(fx, id, 'start', { attempt: 1 });
+      const exit = await a.waitForExit({ timeoutMs: 10_000 });
+      expect(exit.signal).toBe('SIGKILL');
+      expect(a.output()).toMatch(/the lease thread failed \(Error: injected lease thread crash\); killing the process/);
+      const gone = await dbNow(db);
+
+      await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+      await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+      const old = (await taskEffects(fx, id)).filter((e) => e.pid === a.pid);
+      expect(old.length).toBeGreaterThan(0);
+      expect(old.every((e) => e.at.getTime() <= gone.getTime())).toBe(true);
+      expect((await fxSummary(fx, id))['end/done@1']).toBeUndefined();
+    });
+  }
+
+  test('a crashed lease thread kills an idle worker too', { timeout: 60_000 }, async ({ typescript }) => {
+    const a = await typescript.worker(stuck(2000), { name: 'ts-crashing', env: crashKeeper('start', 300) });
+    const exit = await a.waitForExit({ timeoutMs: 10_000 });
+    expect(exit.signal).toBe('SIGKILL');
+    expect(a.output()).toMatch(/the lease thread failed \(Error: injected lease thread crash\); killing the process/);
+  });
 
   test('a step function that ignores its signal after the handler unwound gets the process killed before a takeover', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();

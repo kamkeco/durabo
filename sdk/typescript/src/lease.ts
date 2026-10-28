@@ -1,6 +1,7 @@
 // The main thread's side of the leases: slots in shared memory, the lease thread's lifecycle, and
 // the synchronous lease check every durable call makes.
 
+import { writeSync } from 'node:fs';
 import { Worker as Thread } from 'node:worker_threads';
 
 import type pg from 'pg';
@@ -100,6 +101,7 @@ export class Leases {
   #thread: Thread | undefined;
   #stopped: Promise<void> | undefined;
   #onStopped: (() => void) | undefined;
+  #stopRequested = false;
 
   constructor(options: LeasesOptions) {
     this.#options = options;
@@ -126,9 +128,10 @@ export class Leases {
       this.#onStopped = resolve;
     });
     thread.on('message', (message: FromKeeper) => this.#receive(message));
-    thread.on('error', (err) => this.#options.logger.error(`the lease thread failed: ${describe(err)}; leases are no longer renewed`));
+    // Fatal unless stop() asked for it; the thread usually kills the process itself first.
+    thread.on('error', (err) => fatal(`the lease thread failed (${describe(err)})`));
     thread.on('exit', (code) => {
-      if (this.#thread === thread && code !== 0) this.#options.logger.error(`the lease thread exited with code ${code}`);
+      if (!this.#stopRequested) fatal(`the lease thread exited with code ${code}`);
       this.#onStopped?.();
     });
     this.#thread = thread;
@@ -178,6 +181,7 @@ export class Leases {
   async stop(timeoutMs = 2_000): Promise<void> {
     const thread = this.#thread;
     if (thread === undefined) return;
+    this.#stopRequested = true;
     this.#post({ t: 'stop' });
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([this.#stopped, new Promise<void>((resolve) => (timer = setTimeout(resolve, timeoutMs)))]);
@@ -210,6 +214,15 @@ export class Leases {
         this.#onStopped?.();
         break;
     }
+  }
+}
+
+/** Without the lease thread no lease is renewed or watched: the process must go, at once. */
+function fatal(what: string): void {
+  try {
+    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${what}; killing the process: without it no lease is renewed or watched\n`);
+  } finally {
+    process.kill(process.pid, 'SIGKILL');
   }
 }
 

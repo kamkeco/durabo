@@ -12,6 +12,12 @@
 // The main thread learns of lost leases, cancellation requests and deadlines from the shared
 // words (synchronously, before every durable call) and from 'abort' messages (to fire the
 // handler's AbortSignal once its event loop runs).
+//
+// This thread failing is fatal to the process: nothing else renews leases or kills a stuck
+// handler, so a handler could run on after another worker took its task over. An uncaught
+// exception, an unhandled rejection or an exit that `stop` didn't ask for kills the process from
+// here at once, even while a synchronous handler blocks the main thread (which also kills it when
+// it sees the thread go, in case this thread couldn't).
 
 import { writeSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -22,6 +28,7 @@ import {
   CANCEL_REQUESTED, DEADLINE, type FromKeeper, genOf, type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases,
   stateOf, type ToKeeper, transition, watched,
 } from './lease-shared.ts';
+import { describeThrown } from './safe.ts';
 import { RENEW } from './sql.ts';
 
 interface Held {
@@ -49,6 +56,20 @@ let client: pg.Client | undefined;
 let dropped = false;
 let stopping = false;
 let wake: (() => void) | undefined;
+
+function fatal(what: string): void {
+  try {
+    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: the lease thread failed (${what}); killing the process: without it no lease is renewed or watched\n`);
+  } finally {
+    process.kill(process.pid, 'SIGKILL');
+  }
+}
+
+process.on('uncaughtException', (err) => fatal(describeThrown(err)));
+process.on('unhandledRejection', (err) => fatal(describeThrown(err)));
+process.on('exit', () => {
+  if (!stopping) fatal('it exited without being asked to');
+});
 
 function post(message: FromKeeper): void {
   port?.postMessage(message);
@@ -241,7 +262,11 @@ async function renewLoop(): Promise<void> {
   }
 }
 
-await renewLoop();
+try {
+  await renewLoop();
+} catch (err) {
+  fatal(describeThrown(err));
+}
 clearInterval(watchdog);
 const last = client;
 client = undefined;

@@ -108,7 +108,9 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   the lease (measured from when the last renew or the claim was *sent*), even while `renew` hangs; a
   renew without an answer after `0.9 × lease / 3` has its socket destroyed. Lease states live in a
   `SharedArrayBuffer`, so the main thread checks them synchronously before every durable call, even
-  when the thread's messages wait behind a blocked event loop.
+  when the thread's messages wait behind a blocked event loop. The thread failing (an uncaught
+  exception, an exit nobody asked for) kills the process at once, from the thread itself if the
+  main thread is blocked: nothing else would renew leases or kill a stuck handler.
 - **Before user code starts**, at least half the lease must remain (a late claim reply, a slow
   prefetch); otherwise the task is dropped unrun and the reaper retries it.
 - **The attempt's user code** is the handler and every step function it started, including attempts
