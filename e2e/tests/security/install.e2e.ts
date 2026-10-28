@@ -54,6 +54,22 @@ test('fake_now is ignored outside test installs, which a non-superuser owner can
     const tick = await s.query<{ promoted: number }>("select (report -> 'promote' ->> 'promoted')::int as promoted from ripresa_v1.tick()");
     expect(tick.rows[0]?.promoted).toBe(0);
     expect(row.rows[0]?.state).toBe('scheduled');
+
+    // The fence clock inherits the gate (OI-8): a lease taken, and a cancellation recorded, under
+    // a faked clock still follow the real one.
+    for (const value of [FUTURE, '1999-12-31T23:59:59Z']) {
+      await s.query("select set_config('ripresa.fake_now', $1, false)", [value]);
+      const fence = await s.query<{ fence: Date }>('select ripresa.fence_now() as fence');
+      expect(Math.abs((fence.rows[0]?.fence.getTime() ?? 0) - Date.now())).toBeLessThanOrEqual(60_000);
+    }
+    await s.query("select task_id from ripresa_v1.enqueue('now', 'job', '{}')");
+    const lease = await s.query<{ task_id: string; lease_expires_at: Date }>(
+      `select task_id, lease_expires_at from ripresa_v1.claim(gen_random_uuid(), 'now', '[{"task": "job", "version": 1}]', 1, 60000)`,
+    );
+    expect(Math.abs((lease.rows[0]?.lease_expires_at.getTime() ?? 0) - (Date.now() + 60_000))).toBeLessThanOrEqual(60_000);
+    await s.query('select ripresa_v1.cancel($1)', [task.rows[0]?.task_id]);
+    const cancelled = await s.query<{ finished_at: Date }>('select finished_at from ripresa_v1.task($1)', [task.rows[0]?.task_id]);
+    expect(Math.abs((cancelled.rows[0]?.finished_at.getTime() ?? 0) - Date.now())).toBeLessThanOrEqual(60_000);
   });
 });
 

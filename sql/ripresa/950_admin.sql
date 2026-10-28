@@ -138,7 +138,7 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
   v_opts jsonb;
   v jsonb;
   v_on_behalf_of text;
@@ -162,6 +162,8 @@ begin
   if not found then
     return 'not_found';
   end if;
+  -- The time of the transition: the fence clock, read once the row is locked (section 1).
+  v_now := ripresa.fence_now();
   if v_task.state in ('succeeded', 'failed', 'cancelled') then
     return 'already_finished';
   end if;
@@ -188,7 +190,7 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
   v_opts jsonb;
   v jsonb;
   v_on_behalf_of text;
@@ -215,6 +217,8 @@ begin
   if v_task.state not in ('quarantined', 'failed', 'cancelled') then
     return 'not_resumable';
   end if;
+  -- Ready from the fence clock, read once the row is locked (section 1).
+  v_now := ripresa.fence_now();
   update ripresa.tasks as t set
     state = 'ready', run_at = v_now, failures = 0, cancel_requested = false, result = null,
     finished_at = null, start_deadline_at = null, total_deadline_at = null
