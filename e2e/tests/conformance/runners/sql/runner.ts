@@ -275,7 +275,10 @@ export class SqlRunner {
   }
 
   // Step 4: renew every held lease in one call every lease_ms / 3, on its own connection.
-  // Step 5: abort a handler whose lease hasn't been renewed for 2 × lease_ms / 3.
+  // Step 5: abort a handler whose lease hasn't been renewed for 2 × lease_ms / 3. An SDK also exits
+  // the process if an aborted handler is still running at its lease deadline (STATUS, SDK lease
+  // safety); this runner may skip that, by the coordinator's decision: it runs no user code, and its
+  // handlers stop as soon as they are aborted.
   async renewLoop(): Promise<void> {
     const every = Math.floor(this.options.lease_ms / 3);
     while (!this.stopping || this.running.size > 0) {

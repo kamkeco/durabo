@@ -14,6 +14,8 @@ Read from the database after the script, once every runner process is dead:
 | `checkpoints` | `ripresa.checkpoints` by `seq` | `{"seq", "kind", "name", "value", "attempt"}`: `attempt` is the epoch that wrote it |
 | `effects` | the runners' `effect` events | `{"step", "op", "attempt"}`, sorted by attempt then op |
 
+The transitions come from the suite's own trigger, not from the engine: the engine keeps no history of state changes yet. The coordinator decided that goldens may rely on that trigger until E18 provides an engine-side history; then `transitions` will be read from it, and goldens regenerated only if it records something the trigger didn't.
+
 A task whose row doesn't exist is `{"state": "absent"}`; one the script never enqueued (because the enqueue was refused) is `{"state": "never enqueued"}`; one that an idempotent enqueue resolved to another alias's task is `{"same_task_as": "t1"}`. No ids, no wall-clock times: `created_at`, `finished_at` and the like are left out, and only times inside values (a sleep's `wake_at`) remain, which come from the virtual clock and are the same on every run.
 
 ## Values
