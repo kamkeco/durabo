@@ -92,7 +92,7 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
 ## Workers
 
 `app.worker({ queues, concurrency = 10, leaseMs = 30_000, pollIntervalMs = 1000, shutdownGraceMs =
-30_000, abandonAfterMs = 5000, poolSize, stuckHandler = 'exit', checkpointPage = 500 })`, then
+30_000, abandonAfterMs = 5000, poolSize, stuckHandler = 'exit', checkpointPage = 500, debugValues = false })`, then
 `await worker.run()`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at once,
@@ -133,6 +133,12 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
 A `Logger` (`debug`, `info`, `warn`, `error`, each `(message, fields?)`); the default `ConsoleLogger`
 writes one line per record to stderr at `RIPRESA_LOG_LEVEL` (default `info`). Lost leases, retries,
 permanent failures, quarantines, reconnections and stuck handlers are warnings or errors.
+
+Diagnostics carry no values by default: logs, nondeterminism errors and quarantine reasons name the
+task, seq, kind, step name and error type, never checkpoint values, payloads, results or error
+messages (which often quote them; the task's stored error keeps the message). The worker option
+`debugValues: true` adds error and decoder messages to logs and reasons, and a preview of the
+checkpoint a diverging replay met.
 
 ## Known limits of this slice
 

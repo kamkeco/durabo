@@ -52,6 +52,12 @@ export interface WorkerOptions {
    * logs it, at your risk: external effects then need idempotency keys or fencing tokens.
    */
   readonly stuckHandler?: StuckHandler;
+  /**
+   * Lets diagnostics carry values: a nondeterminism quarantine records a preview of the checkpoint
+   * it met, and logs and quarantine reasons quote error and decoder messages. Off by default, since
+   * those may hold payload data: diagnostics then name the task, seq, kind, step name and error type.
+   */
+  readonly debugValues?: boolean;
   readonly logger?: Logger;
 }
 
@@ -72,6 +78,7 @@ export class Worker implements Runtime {
   readonly workerId: string;
   readonly checkpointPage: number;
   readonly stuckHandler: StuckHandler;
+  readonly debugValues: boolean;
   readonly logger: Logger;
   readonly #handleSignals: boolean;
   readonly #caps: Array<{ task: string; version: number }>;
@@ -101,6 +108,7 @@ export class Worker implements Runtime {
     this.checkpointPage = checkInt('checkpointPage', options.checkpointPage ?? 500, 1, MAX_BATCH);
     this.stuckHandler = options.stuckHandler ?? 'exit';
     if (this.stuckHandler !== 'exit' && this.stuckHandler !== 'warn') throw new ValueProfileError('stuckHandler', 'must be exit or warn');
+    this.debugValues = options.debugValues === true;
     this.logger = childLogger(options.logger ?? app.logger, 'worker');
     this.#handleSignals = options.handleSignals ?? true;
     this.#caps = [...app.tasks.values()].map((t) => ({ task: t.name, version: t.version }));
@@ -400,19 +408,24 @@ export class Worker implements Runtime {
         row = (await report(minimalError(error)))[0];
       }
     } catch (dbErr) {
-      this.logger.error(`task ${id} failed (${describe(error)}) and reporting it failed too: ${describe(dbErr)}; its lease will expire`);
+      this.logger.error(`task ${id} failed (${this.#describe(error)}) and reporting it failed too: ${describe(dbErr)}; its lease will expire`);
       return;
     }
     const status = row?.status;
     if (status === 'retry_scheduled') {
-      this.logger.warn(`task ${id} failed on attempt ${attempt} (${describe(error)}); retry at ${row?.retry_at?.toISOString() ?? '?'}`, { taskId: id });
+      this.logger.warn(`task ${id} failed on attempt ${attempt} (${this.#describe(error)}); retry at ${row?.retry_at?.toISOString() ?? '?'}`, { taskId: id });
     } else if (status === 'failed') {
-      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${describe(error)}`, { taskId: id });
+      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${this.#describe(error)}`, { taskId: id });
     } else if (status === 'cancelled') {
       this.logger.info(`task ${id} failed on attempt ${attempt} and was cancelled (a cancellation was pending)`);
     } else {
       this.logger.warn(`task ${id} failed on attempt ${attempt} but the lease was already lost (${String(status)})`, { taskId: id });
     }
+  }
+
+  /** A handler's error in a log line: its type, and its message only with debugValues. */
+  #describe(error: unknown): string {
+    return this.debugValues ? describe(error) : typeOf(error);
   }
 
   /** A final lease-owned call; returns its status, or null when it couldn't be made. */

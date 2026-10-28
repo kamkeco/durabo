@@ -28,8 +28,8 @@ test.describe('typescript sdk: producers', () => {
     const by = Object.fromEntries(out.map((r) => [r.case, `${r.name}: ${r.message}`]));
     expect(out.every((r) => r.name === 'ValueProfileError')).toBe(true);
     expect(by.bigint).toMatch(/payload\.n: is a BigInt/);
-    expect(by['unsafe integer']).toMatch(/payload\.n: is 9007199254740992: numbers must be within ±\(2\^53 − 1\)/);
-    expect(by['huge fraction']).toMatch(/payload\.n: is 1e\+300/);
+    expect(by['unsafe integer']).toMatch(/payload\.n: is too large: numbers must be within ±\(2\^53 − 1\)/);
+    expect(by['huge fraction']).toMatch(/payload\.n: is too large/); // the value itself stays out of the message
     expect(by.NaN).toMatch(/payload\.n: is NaN: numbers must be finite/);
     expect(by.Infinity).toMatch(/payload\[0\]: is Infinity/);
     expect(by.NUL).toMatch(/payload\.s: .*NUL/);

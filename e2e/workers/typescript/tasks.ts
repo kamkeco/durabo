@@ -95,8 +95,8 @@ export const swallow = app.task<{ ms?: number; mode?: 'swallow' | 'convert' | 'r
 });
 
 /** Code that changed between attempts: the replay meets step b where the history has a. */
-export const diverge = app.task<{ ms?: number }, string>('diverge', { queue: 'flow' }, async (ctx, p) => {
-  await ctx.step(ctx.epoch === 1 ? 'a' : 'b', () => 1);
+export const diverge = app.task<{ ms?: number; secret?: string }, string>('diverge', { queue: 'flow' }, async (ctx, p) => {
+  await ctx.step(ctx.epoch === 1 ? 'a' : 'b', () => (p.secret === undefined ? 1 : { secret: p.secret }));
   await ctx.sleep(p.ms ?? 200);
   return 'unreachable after the change';
 });

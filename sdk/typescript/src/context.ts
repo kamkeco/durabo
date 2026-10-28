@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson } from './profile.ts';
 import type { Run } from './run.ts';
-import { describeThrown, guard } from './safe.ts';
+import { describeThrown, guard, typeOf } from './safe.ts';
 import { rebuildFailure, recordFailure, Unrebuildable } from './step-errors.ts';
 
 /** In-process retries of a step: `maxAttempts` in all, with growing delays in between. */
@@ -154,7 +154,7 @@ export class Context {
         if (guard(() => err instanceof NonRetryableError, false) || attempt >= retry.maxAttempts) throw this.#failed(seq, name, err);
         const delay = retry.delay(attempt);
         run.rt.logger.warn(
-          `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${describeThrown(err)}; retrying in ${delay} ms`,
+          `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${run.rt.debugValues ? describeThrown(err) : typeOf(err)}; retrying in ${delay} ms`,
           { taskId: this.taskId, step: name },
         );
         await abortable(delay, this.signal);

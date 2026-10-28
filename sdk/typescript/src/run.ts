@@ -16,6 +16,8 @@ import { CHECKPOINTS, type ClaimedTask, fence, PUT_CHECKPOINT, QUARANTINE, SLEEP
 export interface Runtime {
   readonly checkpointPage: number;
   readonly logger: Logger;
+  /** Diagnostics may carry checkpoint values and error messages (WorkerOptions.debugValues). */
+  readonly debugValues: boolean;
   fetch<T extends Record<string, unknown>>(sql: string, params: unknown[]): Promise<T[]>;
 }
 
@@ -278,7 +280,7 @@ export class Run {
     const found = this.#checkpoints.get(seq);
     this.#checkpoints.delete(seq); // replayed once: keep only what's still ahead
     if (found !== undefined && (found.kind !== kind || found.name !== name)) {
-      await this.diverged(seq, kind, name, { kind: found.kind, name: found.name, value: preview(found.value) });
+      await this.diverged(seq, kind, name, { kind: found.kind, name: found.name }, found.value);
     }
     return { seq, found };
   }
@@ -325,7 +327,7 @@ export class Run {
       case 'exists':
         return row.value ?? null;
       case 'conflict':
-        return this.diverged(seq, kind, name, { value: preview(row.value) });
+        return this.diverged(seq, kind, name, null, row.value);
       case 'lease_lost':
         return this.lose('put_checkpoint');
       default:
@@ -356,7 +358,7 @@ export class Run {
       }
       case 'conflict':
         this.lease.restore(previous);
-        return this.diverged(seq, 'sleep', name, { note: 'another operation holds this seq' });
+        return this.diverged(seq, 'sleep', name, null);
       case 'lease_lost':
         return this.lose('sleep');
       default:
@@ -376,16 +378,23 @@ export class Run {
     return this.quarantine({ type: 'Nondeterminism', message, seq, replayed: { kind, name } }, new Nondeterminism(this.taskId, message));
   }
 
-  /** Nondeterminism: quarantine the task with the difference, then unwind. */
-  async diverged(seq: number, kind: string, name: string, recorded: Record<string, unknown>): Promise<never> {
-    const message = truncate(`replay diverged at seq ${seq}: the code ran ${kind} ${JSON.stringify(name)}, the history has ${JSON.stringify(recorded)}`, 4000);
-    const reason = { type: 'Nondeterminism', message, seq, replayed: { kind, name }, recorded };
+  /**
+   * Nondeterminism: quarantine the task with the difference, then unwind. The reason and the log
+   * name seq, kind and name only (decision B); `debugValues` adds a preview of the recorded value.
+   */
+  async diverged(seq: number, kind: string, name: string, recorded: { kind: string; name: string } | null, value?: unknown): Promise<never> {
+    const history = recorded === null ? 'another operation there' : `${recorded.kind} ${JSON.stringify(recorded.name)}`;
+    const message = truncate(`replay diverged at seq ${seq}: the code ran ${kind} ${JSON.stringify(name)}, the history has ${history}`, 4000);
+    const reason: Record<string, unknown> = { type: 'Nondeterminism', message, seq, replayed: { kind, name } };
+    if (recorded !== null) reason.recorded = { ...recorded };
+    if (this.rt.debugValues && value !== undefined) reason.recorded = { ...(recorded ?? {}), value: preview(value) };
     return this.quarantine(reason, new Nondeterminism(this.taskId, message));
   }
 
   /** A payload or checkpoint this code can't decode: quarantine this task alone. */
   async undecodable(what: string, err: unknown): Promise<never> {
-    const message = truncate(`can't decode the ${what}: ${describeThrown(err, 2000)}`, 4000);
+    // The decoder's message may quote the payload: only with debugValues.
+    const message = truncate(`can't decode the ${what}: ${this.rt.debugValues ? describeThrown(err, 2000) : typeOf(err)}`, 4000);
     return this.quarantine({ type: isError(err) ? typeOf(err) : 'DecodeError', message }, new Quarantined(this.taskId, message));
   }
 

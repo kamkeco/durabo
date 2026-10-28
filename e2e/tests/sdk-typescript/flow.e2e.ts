@@ -51,21 +51,29 @@ test.describe('typescript sdk: control flow', () => {
     ]);
   });
 
-  test('a replay that meets another step at a seq quarantines the task with the difference', { timeout: 60_000 }, async ({ db, typescript }) => {
+  test('a replay that meets another step at a seq quarantines the task naming seq, kind and name, never values', { timeout: 60_000 }, async ({ db, typescript }) => {
     const worker = await typescript.worker(WORKER);
-    const id = await enqueue(db, 'flow', 'diverge', { ms: 200 });
+    const id = await enqueue(db, 'flow', 'diverge', { ms: 200, secret: 'RV_SECRET_123' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
 
     const row = await taskRow(db, id);
-    expect(row.error).toMatchObject({
+    expect(row.error).toEqual({
       type: 'Nondeterminism',
+      message: 'replay diverged at seq 0: the code ran step "b", the history has step "a"',
       seq: 0,
       replayed: { kind: 'step', name: 'b' },
-      recorded: { kind: 'step', name: 'a', value: { ok: 1 } },
+      recorded: { kind: 'step', name: 'a' },
     });
-    expect(row.error?.message).toMatch(/replay diverged at seq 0/);
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'quarantined' }]);
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
+    expect(worker.output()).not.toContain('RV_SECRET_123'); // the step's value is in the history only
+  });
+
+  test('with debugValues, the quarantine reason previews the value the replay met', { timeout: 60_000 }, async ({ db, typescript }) => {
+    await typescript.worker([...WORKER, '--debug-values']);
+    const id = await enqueue(db, 'flow', 'diverge', { ms: 200, secret: 'RV_SECRET_123' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ recorded: { kind: 'step', name: 'a', value: { ok: { secret: 'RV_SECRET_123' } } } });
   });
 
   test('a step failure the handler moved past replays as the same error, without running the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
@@ -209,7 +217,7 @@ test.describe('typescript sdk: control flow', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: { flaky: 3, timedOut: true }, failures: 0 });
     expect(await fxSummary(fx, id)).toEqual({ 'flaky/done@1': 3, 'hangs/start@1': 2 });
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error: attempt 1 failed; retrying in 100 ms/);
+    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error; retrying in 100 ms/);
     expect(worker.output()).toMatch(/step "hangs" failed \(attempt 1 of 2\): StepTimeoutError/);
   });
 

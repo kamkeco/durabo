@@ -195,7 +195,7 @@ function write(path: string, value: unknown, level: number, state: WriteState, k
 function writeNumber(path: string, value: number, state: WriteState): string {
   if (!Number.isFinite(value)) throw new ValueProfileError(path, `is ${value}: numbers must be finite`);
   if (Math.abs(value) > Number.MAX_SAFE_INTEGER) {
-    throw new ValueProfileError(path, `is ${value}: numbers must be within ±(2^53 − 1), 9007199254740991; encode larger ones as strings`);
+    throw new ValueProfileError(path, 'is too large: numbers must be within ±(2^53 − 1), 9007199254740991; encode larger ones as strings');
   }
   const text = JSON.stringify(value);
   // PostgreSQL writes numbers out in full: 1.5e-7 is stored and shown as 0.00000015.
