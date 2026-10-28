@@ -2,6 +2,62 @@
 -- child first, then parent: these functions lock only the caller's row and read children without
 -- locking them, and a child reaching a final state locks its parent (500_waits.sql).
 
+-- spawn's options, validated before anything is locked, whether or not the seq is already stored,
+-- with the engine's value-profile checks and the rules enqueue_one applies (it checks them again
+-- when it creates the child). Returns them, queue included.
+create function ripresa.check_spawn_options(p_options jsonb) returns jsonb
+language plpgsql stable
+as $$
+declare
+  v_opts jsonb;
+  v_deadlines jsonb;
+  v_key text;
+begin
+  v_opts := ripresa.check_options('options', p_options, array[
+    'queue', 'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
+    'idempotency_key', 'headers', 'deadlines']);
+  if ripresa.opt(v_opts, 'queue') is not null then
+    perform ripresa.json_name('options.queue', v_opts -> 'queue');
+  end if;
+  if ripresa.opt(v_opts, 'run_at') is not null and ripresa.opt(v_opts, 'delay_ms') is not null then
+    perform ripresa.invalid('options', 'set run_at or delay_ms, not both');
+  end if;
+  if ripresa.opt(v_opts, 'run_at') is not null then
+    perform ripresa.json_timestamp('options.run_at', v_opts -> 'run_at');
+  end if;
+  if ripresa.opt(v_opts, 'delay_ms') is not null then
+    perform ripresa.json_int('options.delay_ms', v_opts -> 'delay_ms', 0, ripresa.max_duration_ms());
+  end if;
+  if ripresa.opt(v_opts, 'priority') is not null then
+    perform ripresa.json_int('options.priority', v_opts -> 'priority', -32768, 32767);
+  end if;
+  if ripresa.opt(v_opts, 'max_attempts') is not null then
+    perform ripresa.json_int('options.max_attempts', v_opts -> 'max_attempts', 1, 1000);
+  end if;
+  if ripresa.opt(v_opts, 'retry') is not null then
+    perform ripresa.check_retry('options.retry', v_opts -> 'retry');
+  end if;
+  if ripresa.opt(v_opts, 'handler_version') is not null then
+    perform ripresa.json_int('options.handler_version', v_opts -> 'handler_version', 1, 2147483647);
+  end if;
+  if ripresa.opt(v_opts, 'idempotency_key') is not null then
+    perform ripresa.json_text('options.idempotency_key', v_opts -> 'idempotency_key', 512);
+  end if;
+  if ripresa.opt(v_opts, 'headers') is not null then
+    perform ripresa.check_headers('options.headers', v_opts -> 'headers');
+  end if;
+  if ripresa.opt(v_opts, 'deadlines') is not null then
+    v_deadlines := ripresa.check_options('options.deadlines', v_opts -> 'deadlines',
+      array['start_ms', 'run_ms', 'total_ms', 'progress_ms']);
+    foreach v_key in array array['start_ms', 'run_ms', 'total_ms', 'progress_ms'] loop
+      if ripresa.opt(v_deadlines, v_key) is not null then
+        perform ripresa.json_int('options.deadlines.' || v_key, v_deadlines -> v_key, 0, ripresa.max_duration_ms());
+      end if;
+    end loop;
+  end if;
+  return v_opts;
+end $$;
+
 -- Starts a child workflow as durable operation p_seq (kind spawn): creates the child and stores
 -- {"task_id", "created"} as the checkpoint in one transaction, so a replay finds the same child.
 -- p_options: what enqueue accepts, plus queue (default: the caller's queue, so children may run
@@ -30,9 +86,7 @@ begin
   perform ripresa.check_text('name', p_name, 255);
   perform ripresa.check_name('task', p_task);
   perform ripresa.check_json('payload', p_payload);
-  v_opts := ripresa.check_options('options', p_options, array[
-    'queue', 'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines']);
+  v_opts := ripresa.check_spawn_options(p_options);
   if ripresa.opt(v_opts, 'queue') is not null then
     v_queue := ripresa.json_name('options.queue', v_opts -> 'queue');
   end if;
@@ -101,7 +155,8 @@ begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   perform ripresa.check_seq(p_seq);
   perform ripresa.check_text('name', p_name, 255);
-  if p_children is null or cardinality(p_children) not between 1 and 1000
+  if p_children is null or array_ndims(p_children) is distinct from 1
+     or cardinality(p_children) not between 1 and 1000
      or array_position(p_children, null) is not null then
     perform ripresa.invalid('children', 'must hold 1 to 1000 task ids');
   end if;
