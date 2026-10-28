@@ -25,6 +25,28 @@ test.describe('late claims', () => {
     expect(task).toMatchObject({ state: 'failed', error: { type: 'deadline_exceeded', deadline: 'start' } });
   });
 
+  // Hot-path review, F10: on a production install, ripresa.now() ignores ripresa.fake_now (the
+  // security stream's test-install gate), and the clock a claim decides with after its lock must
+  // never branch on that caller-set setting. Here the test's own database gets such a now().
+  test('a caller-set ripresa.fake_now that a production clock ignores never makes a late claim judge by its statement start', async ({
+    db,
+  }) => {
+    const s = await db.session();
+    await s.query(`create or replace function ripresa.now() returns timestamptz
+                   language sql stable as $$ select statement_timestamp() $$`);
+    await s.query("set ripresa.fake_now = 'anything'");
+    const { rows } = await s.query<{ task_id: string }>(
+      `select task_id from ripresa_v1.enqueue('q', 'job', '{}', '{"deadlines": {"start_ms": 1000, "total_ms": 1000}}')`,
+    );
+    const claimed = await s.query(LATE_CLAIM, [WORKER_A, CAPS, 30_000]);
+    expect(claimed.rows).toEqual([]);
+    const task = await db.one<{ state: string; error: { deadline: string } }>(
+      'select state, error from ripresa.tasks where id = $1',
+      [rows[0]?.task_id],
+    );
+    expect(task).toMatchObject({ state: 'failed', error: { type: 'deadline_exceeded' } });
+  });
+
   test('a late claim mints a lease that runs from when it took the task', async ({ db }) => {
     await db.query("select ripresa_v1.enqueue('q', 'job', '{}')");
     const [c] = await db.query<{ task_id: string; epoch: string; lease_token: string; lease_expires_at: Date; now: Date }>(LATE_CLAIM, [

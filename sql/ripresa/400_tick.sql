@@ -175,7 +175,7 @@ begin
     v_oldest := coalesce(v_oldest, (v_items[1]).due);
     v_after_due := (v_items[v_n]).due;
     v_after_id := (v_items[v_n]).id;
-    v_at := ripresa.post_lock_now();
+    v_at := ripresa.fence_now();
 
     -- One statement for the whole batch; halves, down to single rows, only when it raises.
     v_todo := array[1, v_n];

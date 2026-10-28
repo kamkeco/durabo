@@ -116,7 +116,7 @@ begin
       v_skipped := v_skipped + v_n - cardinality(v_ids);
       v_n := cardinality(v_ids);
       continue when v_n = 0;
-      v_at := ripresa.post_lock_now();
+      v_at := ripresa.fence_now();
 
       v_todo := array[1, v_n];
       while cardinality(v_todo) > 0 loop

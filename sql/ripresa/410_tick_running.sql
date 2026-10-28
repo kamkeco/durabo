@@ -181,7 +181,7 @@ begin
     v_ids := array(select i.id from unnest(v_items) as i);
     v_oldest := least(v_oldest, (select min(i.due) from unnest(v_items) as i));
     v_after_id := (v_items[v_n]).id;
-    v_at := ripresa.post_lock_now();
+    v_at := ripresa.fence_now();
 
     v_todo := array[1, v_n];
     while cardinality(v_todo) > 0 loop

@@ -38,17 +38,6 @@ begin
   return v_caps;
 end $$;
 
--- The database time after taking a row lock: the fake clock on a test session, the wall clock
--- otherwise, never the statement's start. A claim or a tick batch that runs late judges deadlines
--- and stamps its transitions with it. Becomes ripresa.fence_now() (005_clock.sql, engine core)
--- when that's merged: change the body to call it.
-create function ripresa.post_lock_now() returns timestamptz
-language sql volatile
-as $$
-  select case when coalesce(current_setting('ripresa.fake_now', true), '') <> '' then ripresa.now()
-              else clock_timestamp() end
-$$;
-
 -- Claims up to p_limit ready tasks of p_queue whose (task, handler_version) is in p_capabilities,
 -- in claim order: claim_rank, then run_at, then id. p_lease_ms defaults to the queue's
 -- default_lease_ms. A paused or unknown queue returns nothing. A head past its start or total
@@ -178,9 +167,8 @@ begin
     if found then
       -- The database time now, after the lock: a claim that runs late (it waited, or an earlier
       -- part of the calling statement took time) judges deadlines and mints the lease from the
-      -- time it takes the task, never from the statement's start. One assignment, so it becomes
-      -- ripresa.fence_now() when the engine core's 005_clock.sql arrives.
-      v_at := ripresa.post_lock_now();
+      -- time it takes the task, never from the statement's start: the fence clock (005_clock.sql).
+      v_at := ripresa.fence_now();
     end if;
 
     if found and (v_start_deadline <= v_at or v_total_deadline <= v_at) then
