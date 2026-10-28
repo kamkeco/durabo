@@ -12,7 +12,7 @@ Ripresa's guarantees hold under these assumptions; the sections below say what h
 
 - **A1.** PostgreSQL is durable: `fsync = on`, `synchronous_commit = on` (or `remote_apply`/`on` with synchronous standbys for failover). A committed transaction survives a crash.
 - **A2.** Transactions are atomic and row locks are exclusive as documented, under READ COMMITTED.
-- **A3.** The database server's clock moves forward at roughly real rate. Timing guarantees are stated in that clock; safety (fencing, exactly-once records) doesn't depend on it at all ([`specs/LeaseFencing.tla`](../../specs/LeaseFencing.tla) lets the fence's clock test go either way once a lease has expired).
+- **A3.** The database server's clock is monotonic and moves at roughly real rate. Timing guarantees (I4, lease expiry, expired authority never reviving) and the timestamp checks of I2 and I4 are stated in that clock and need it to be monotonic; fencing and exactly-once records don't depend on it at all ([`specs/LeaseFencing.tla`](../../specs/LeaseFencing.tla) checks fencing with backward jumps allowed). See [clock jumps](#clock-jumps) for what a jump breaks.
 - **A4.** Workers follow the SDK rules of contract §6: renew every `lease_ms / 3`, abort a handler whose lease hasn't been renewed for `2 × lease_ms / 3` by a monotonic clock measured from when the last successful renewal was *sent*, and keep socket, keepalive and statement timeouts below `lease_ms / 3`.
 - **A5.** Some worker keeps calling `claim` and `tick`.
 
@@ -83,8 +83,11 @@ Push wake-ups (E07) are hints. A notification carries no state, and every worker
 
 Only the database server's clock matters (design rule 5); a worker's clock never reaches the engine except as a `sleep_until` the user asked for, and the SDK's local deadline uses a monotonic clock.
 
-- **Forward jump by *d*.** Leases expire up to *d* early, so `tick` may reap live leases: the attempt counts as a failure and a second worker may run the task while the first still does (effects overlap, writes stay fenced). Scheduled tasks, sleeps, deadlines and wait timeouts fire up to *d* early in elapsed time, though on time by the clock.
-- **Backward jump by *d*.** Everything due fires up to *d* late, and dead workers' leases are reaped up to *d* late. I4 holds by the clock's reading, but a check that compares `created_at` across the jump (invariants I2 and I4 SQL checks) can report false violations.
+- **Forward jump by *d*.** Leases expire up to *d* early, so `tick` may reap live leases: the attempt is lost (today that counts as a failure) and a second worker may run the task while the first still does (effects overlap, writes stay fenced). Scheduled tasks, sleeps, deadlines, wait timeouts and forced cancellations fire up to *d* early in elapsed time, though on time by the clock.
+- **Backward jump by *d*.** Everything due fires up to *d* late, and dead workers' leases are reaped up to *d* late. Three guarantees that are stated on a monotonic clock break:
+  - *Expired authority can revive.* A lease that expired less than *d* before the jump and hasn't been reaped is live again by the clock, so its holder's calls succeed again. Fencing still holds: no other epoch can have claimed the task, because a takeover needs a reap, which ends the attempt.
+  - *I4 by the clock's reading.* A task that became `ready` before the jump can be claimed at a reading up to *d* before its `run_at` (a claim doesn't test `run_at` again), though not early in elapsed time; operations after a sleep can likewise be stamped before its `wake_at`.
+  - *Timestamp order.* Timestamps taken after the jump can sort before earlier ones on the same task, so the I2 and I4 SQL checks can report rows that were written correctly.
 - **Mitigation.** Run the database host's NTP in slew mode, not step mode. Fencing (G1) and exactly-once records hold through any jump.
 
 ## Database crash and failover

@@ -9,7 +9,7 @@ Table and column names follow the engine's schema at that commit (`sql/ripresa/0
 | Actor | Who | Authority |
 |---|---|---|
 | producer | any client calling `enqueue`, `enqueue_many`, `cancel` | creates tasks; requests cancellation |
-| lease holder | the worker holding the task's current `(epoch, lease_token)` whose lease has not expired by `ripresa.now()` | the only actor that may move a `running` task, other than `tick` and cancellation |
+| lease holder | the worker holding the task's current `(epoch, lease_token)` whose lease has not expired by `ripresa.fence_now()` | the only actor that may move a `running` task, other than `tick` and cancellation |
 | `tick` | `ripresa_v1.tick`, called by any worker; each job runs under its own `pg_try_advisory_xact_lock(ripresa.lock_space(), job)` | promotes due tasks, reaps expired leases, enforces deadlines, applies retention, quarantines rows it cannot process |
 | administrator | until E20, the installing role, calling `resume` or `cancel` | resumes `quarantined`, `failed` and `cancelled` tasks; every action is audited in `ripresa.audit` |
 | waker (E06, provisional) | the transaction that writes a wake source: `send`, a child's terminal transition, or `tick` for a wait deadline | resolves a wait and moves the waiting task on |
@@ -45,7 +45,7 @@ Attempts live in `ripresa.attempts`, keyed by `(task_id, epoch)` (§7). Checkpoi
 | State | Meaning (contract §2) | State predicate the engine maintains |
 |---|---|---|
 | `scheduled` | not due yet | no lease; `cancel_requested = false`; `finished_at` null |
-| `ready` | due, waiting for a worker | `run_at <= ripresa.now()`; no lease; `cancel_requested = false`; `failures < max_attempts` |
+| `ready` | due, waiting for a worker | `run_at` was `<= ripresa.fence_now()` when it became ready (so, on a monotonic clock, it still is); no lease; `cancel_requested = false`; `failures < max_attempts` |
 | `held` (E09) | due, blocked by flow control | no lease; `cancel_requested = false` |
 | `running` | an attempt holds the lease | `lease_token` and `worker_id` set; one `ripresa.leases` row; exactly one attempt row with `epoch = tasks.epoch` and outcome `running` |
 | `waiting` (E06) | suspended on a wait | no lease; exactly one open wait |
@@ -58,7 +58,7 @@ Attempts live in `ripresa.attempts`, keyed by `(task_id, epoch)` (§7). Checkpoi
 
 ## 4. Transitions
 
-Each transition is one transaction. The "Pre" column lists what must hold under the task row lock, beyond the from-state; if it fails, nothing is written and the function returns the status in the last column. "Clear lease" means: null `lease_token` and `worker_id`, delete the `ripresa.leases` row.
+Each transition is one transaction. The "Pre" column lists what must hold under the task row lock, beyond the from-state; if it fails, nothing is written and the function returns the status in the last column. "Clear lease" means: null `lease_token` and `worker_id`, delete the `ripresa.leases` row. In this table `now` is `ripresa.fence_now()`, sampled after the row lock is taken (§5); every timestamp a transition records, and every time it computes, is that sample.
 
 | # | Transition | From → to | Actor | Pre (under the row lock) | Effects | Attempt row | Returns |
 |---|---|---|---|---|---|---|---|
@@ -109,13 +109,15 @@ T18 by deadline (contract §2): **start** (from the first `run_at` until the fir
 The fence is contract §3. Every lease-owned function (T04–T10, T12, T16, `put_checkpoint`) does, in one transaction:
 
 1. `SELECT … FROM ripresa.tasks WHERE id = p_task_id FOR NO KEY UPDATE`;
-2. evaluate `Fence ≡ state = 'running' ∧ epoch = p_epoch ∧ lease_token = p_lease_token ∧ leases.expires_at > ripresa.now()` on the row it locked;
+2. sample `ripresa.fence_now()` and evaluate `Fence ≡ state = 'running' ∧ epoch = p_epoch ∧ lease_token = p_lease_token ∧ leases.expires_at > fence_now` on the row it locked;
 3. if `Fence` is false, write nothing and return `lease_lost` (`lost` in `renew`);
 4. otherwise make every write (checkpoint, task, lease, attempt) and commit.
 
-**The lock fences, the clock arbitrates.** `ripresa.now()` is `statement_timestamp()`, fixed when the client's statement began, so a call that waited for the row lock checks expiry against the time it started waiting. That is safe: a lease can only be taken over through T17 or T18, which need the same row lock and commit the change out of `running` before the waiting call reads the row; the waiting call then sees `state ≠ 'running'` or a new epoch and fails the fence. The clock only decides who wins between the holder and `tick` when both arrive near the end of the lease; it never lets two epochs write. [`specs/LeaseFencing.tla`](../../specs/LeaseFencing.tla) checks this with the clock test left free once the lease has expired.
+**Two clocks.** `ripresa.now()` is `statement_timestamp()`, fixed when the client's statement began, before any lock wait; the engine uses it only to *select* work (which rows a claim or a `tick` job looks at) and to *report* (`next_due_at`, the tick report). `ripresa.fence_now()` is the current database time, sampled after the function has locked the task's row. Every expiry check, every eligibility check, every newly computed lease expiry or due time, and every timestamp recorded for a transition (an attempt's `started_at` and `ended_at`, a checkpoint's `created_at`, `finished_at`, a `run_at` set to now) comes from `fence_now()`. So a call that waited for the lock checks expiry when it got the lock, not when it began waiting: a renewal that waited past its lease's expiry fails instead of reviving the lease, and a claim never hands out a lease that expired while it waited. Transactions on one task take its row lock one at a time, so on a clock that doesn't run backwards their samples increase in commit order, which is what I2's and I4's timestamp checks rely on.
 
-An expired lease is lost even before T17 runs: a fenced call at `now >= expires_at` returns `lease_lost`. The task stays `running` with a dead lease until `tick` reaps it, and nobody can write to it meanwhile; the window is bounded by the tick interval (contract §6 step 3).
+**The lock fences, the clock arbitrates.** A lease can only be taken over through T17 or T18, which need the same row lock and commit the change out of `running` before a waiting call reads the row; the waiting call then sees `state ≠ 'running'` or a new epoch and fails the fence. The clock only decides who wins between the holder and `tick` near the end of the lease; it never lets two epochs write, whatever it does. [`specs/LeaseFencing.tla`](../../specs/LeaseFencing.tla) checks fencing with backward clock jumps allowed, and expiry and timing on a monotonic clock.
+
+An expired lease is lost even before T17 runs: a fenced call at `fence_now() >= expires_at` returns `lease_lost`, and no renewal extends the lease again. The task stays `running` with a dead lease until a `tick` pass reaps it, and nobody can write to it meanwhile. That is the first pass after the expiry that can lock the row: one that finds it held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the window is about one tick interval only while nothing holds the row, and a pass's time budget can leave rows to the next pass (contract §6 step 3; invariant I6).
 
 ## 6. Pending cancellation
 

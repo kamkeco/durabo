@@ -30,12 +30,13 @@ Table and column names follow the engine's schema on `ws/engine-core` (commit 93
 **Statement.** For every task, at every commit:
 
 1. at most one attempt has outcome `running`, and one does exactly when the task is `running`; its epoch is the task's `epoch`;
-2. every transition that requires the lease (state-machine §5) commits only if, under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`ripresa.leases.expires_at`) is later than `ripresa.now()`;
-3. a takeover (a claim at epoch `e + 1`) is only possible after a transition out of `running` for epoch `e` has committed.
+2. every transition that requires the lease (state-machine §5) commits only if, under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`ripresa.leases.expires_at`) is later than `ripresa.fence_now()`, the database time sampled after that lock was taken;
+3. a takeover (a claim at epoch `e + 1`) is only possible after a transition out of `running` for epoch `e` has committed;
+4. on a database clock that doesn't run backwards, expired authority never revives: once `fence_now()` has passed a lease's expiry, no renewal extends it, so every lease-owned call whose statement starts after the expiry returns `lease_lost`.
 
 Several workers may *run* the same task at once: a worker cut off by a partition keeps executing after its lease has gone (see [failure-model](failure-model.md)). I1 says only one of them can *change* the task; the others' calls return `lease_lost` and write nothing.
 
-**Kind.** (1) state; (2) and (3) step.
+**Kind.** (1) state; (2), (3) and (4) step.
 
 **SQL check** (1):
 
@@ -162,7 +163,9 @@ pgtask's protection against lost wake-ups is an undocumented foreign-key lock, a
 
 ## I4 · Nothing runs before its time
 
-**Statement.** A task is claimed only from `ready`, and it becomes `ready` only when `run_at <= ripresa.now()` (T01, T02), so no attempt starts before the `run_at` in force by the database clock. After a durable sleep, no durable operation after the sleep's `seq`, and no completion, commits before the stored `wake_at`. Worker clocks play no part (design rule 5).
+**Statement.** A task is claimed only from `ready`; it becomes `ready` only when `run_at <= ripresa.fence_now()`, sampled under its row lock (T01, T02, T06, T08, T09, T11a, T11b, T21); and a claim samples its attempt's `started_at` the same way, after locking the row. So, on a database clock that doesn't run backwards, no attempt starts before the `run_at` in force. After a durable sleep, no durable operation after the sleep's `seq`, and no completion, commits before the stored `wake_at`. Worker clocks play no part (design rule 5).
+
+A backward jump of the database clock breaks this as the clock reads, though not in elapsed time: a task that became `ready` before a jump of *d* can be claimed at a reading up to *d* before its `run_at`, because a claim doesn't test `run_at` again, and the checks below then report it (failure-model, clock jumps).
 
 **Kind.** State; history for sleeps.
 
@@ -189,7 +192,7 @@ WHERE s.kind = 'sleep' AND t.state = 'succeeded'
   AND t.finished_at < (s.value->>'wake_at')::timestamptz;
 ```
 
-The sleep checks assume sequential code: an SDK that runs durable operations concurrently can start a later `seq` beside a sleep. It also assumes the server clock doesn't jump backwards; a backward jump of *d* lets work run up to *d* early (see failure-model).
+All three timestamp checks compare `fence_now()` samples taken under the task's row lock, so they hold on a monotonic database clock and can report false violations after a backward jump. The sleep checks also assume sequential code: an SDK that runs durable operations concurrently can start a later `seq` beside a sleep.
 
 ## I5 · Epochs only increase; suspensions are free
 

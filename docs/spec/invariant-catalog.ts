@@ -9,7 +9,9 @@
 //   - checks that compare with the checking session's clock (a `ready` task's run_at), which give
 //     false alarms when the scenario runs on virtual time (ripresa.fake_now) and the checker doesn't;
 //   - I3 and I7, whose tables E06 and E09 haven't designed yet.
-// Timestamp comparisons assume every session in a scenario uses the same clock.
+// Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
+// lock, so they hold on a database clock that doesn't run backwards, with every session of a
+// scenario on the same clock; a backward jump can make them report rows that were written correctly.
 //
 // Keep this file and the SQL in docs/spec/invariants.md in step: the ids and queries are the same.
 

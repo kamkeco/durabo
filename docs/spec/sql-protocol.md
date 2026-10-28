@@ -9,7 +9,7 @@ Status: draft, epic E02. A reference for SDK authors, derived from the core cont
 - **Results are rows** with named columns; read columns by name. Statuses are lower-case `text`.
 - **Expected outcomes are statuses, not errors**: `lease_lost`, `exists`, `conflict`, `not_found` and the like. Exceptions mean invalid input or the environment (§2).
 - **Types.** IDs and lease tokens are `uuid`; `epoch` is `bigint`; durations are `*_ms` integers (`bigint` where they can exceed 2³¹); times are `timestamptz`; JSON is `jsonb`; options that may grow are `jsonb` objects validated strictly (an unknown key raises `22023`; a key whose value is JSON `null` counts as absent; a SQL `NULL` options object counts as `{}`).
-- **Time.** Every time the engine computes comes from `ripresa.now()` (ADR 0003). Callers send times only as user-requested absolutes (`run_at`, `wake_at`), as ISO 8601 with an offset or `Z` inside JSON.
+- **Time.** Every time the engine checks, computes or records comes from `ripresa.fence_now()`, the database time sampled after the task's row lock is taken; `ripresa.now()`, the statement's start, only selects work and appears in reports (ADR 0003, state-machine §5). Callers send times only as user-requested absolutes (`run_at`, `wake_at`), as ISO 8601 with an offset or `Z` inside JSON.
 - **Lease-owned functions** take `(p_task_id uuid, p_epoch bigint, p_lease_token uuid)` and are fenced: under the task row lock they act only if the task is `running` at that epoch and token with an unexpired lease, and otherwise return `lease_lost` and change nothing (state-machine §5).
 
 ## 2. Errors
