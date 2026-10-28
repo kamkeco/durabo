@@ -2,11 +2,14 @@
 // every fire time in 24 time zones with croner, an independent cron implementation on Node's
 // time-zone data, reconciled with Ripresa's daylight-saving rules (oracle.ts explains how): over
 // 2024–2025 by default, and over ten years (2016–2025) with RIPRESA_E2E_HEAVY=1, which takes a few
-// minutes. Random expressions are seeded: RIPRESA_E2E_SEED replays them.
+// minutes. Random expressions are seeded: RIPRESA_E2E_SEED replays them. Only expressions that fire
+// and mean the same in every cron implementation are compared (cron-gen.ts); cron-days.e2e.ts checks
+// that the others are refused.
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { resolveSeed, Rng, SEED_ENV } from '../../support/random.ts';
+import { drawCron, randomCron } from './cron-gen.ts';
 import { DAY, HOUR, MINUTE } from './helpers.ts';
 import { cronerFires, isFixedTime, localTime, offsetMs, reconcile, type Transition, transitions } from './oracle.ts';
 
@@ -59,7 +62,11 @@ async function sqlFires(db: TestDb, expr: string, zone: string, from: number, to
   const fires: number[] = [];
   let after = iso(from);
   for (;;) {
-    const rows = await db.query<{ fire_at: Date }>('select fire_at from ripresa_v1.preview_schedule($1, 1000, $2)', [spec, after]);
+    const rows = await db
+      .query<{ fire_at: Date }>('select fire_at from ripresa_v1.preview_schedule($1, 1000, $2)', [spec, after])
+      .catch((error: Error) => {
+        throw new Error(`${zone} "${expr}": ${error.message}`);
+      });
     for (const row of rows) {
       if (row.fire_at.getTime() >= to) return fires;
       fires.push(row.fire_at.getTime());
@@ -103,59 +110,20 @@ async function sameZoneData(db: TestDb, zone: string, zoneTransitions: Transitio
   return null;
 }
 
-/** A random cron field of values from `min` to `max`; `count` is how many values it allows. */
-function randomTimeField(rng: Rng, min: number, max: number, near: number[]): { text: string; count: number } {
-  const value = () => (near.length > 0 && rng.bool(0.6) ? rng.pick(near) : rng.int(min, max));
-  const kind = rng.weighted([['one', 6], ['two', 3], ['step', 1]] as const);
-  if (kind === 'one') return { text: String(value()), count: 1 };
-  if (kind === 'two') {
-    const a = value();
-    const b = value();
-    return a === b ? { text: String(a), count: 1 } : { text: `${Math.min(a, b)},${Math.max(a, b)}`, count: 2 };
-  }
-  const lo = rng.int(min, max - 1);
-  const step = rng.int(Math.ceil((max - lo) / 2), max - lo);
-  return { text: `${lo}-${max}/${step}`, count: Math.floor((max - lo) / step) + 1 };
-}
-
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-
 /**
- * A random expression with lists, ranges, steps, names and the day-of-month/day-of-week rule, at
- * most two fire times a day, its hours drawn mostly from those zones change at.
+ * Compares every fire time in `range`, in every zone (or `only.zones`), of `fixed` and of `randoms`
+ * random expressions a zone, from the run's seed (or `only.seed`). Returns the failures and how many
+ * fire times agreed.
  */
-function randomCron(rng: Rng): string {
-  for (;;) {
-    const seconds = rng.bool(0.3) ? randomTimeField(rng, 0, 59, [0, 30, 59]) : null;
-    const minute = randomTimeField(rng, 0, 59, [0, 15, 30, 45, 59]);
-    const hour = randomTimeField(rng, 0, 23, [0, 1, 2, 3, 23]);
-    if ((seconds?.count ?? 1) * minute.count * hour.count > 2) continue;
-    const dom = rng.weighted([
-      ['*', 6], [String(rng.int(1, 31)), 1], [`${rng.int(1, 10)}-${rng.int(11, 31)}`, 1], [`*/${rng.int(2, 10)}`, 1],
-      [`1,15,${rng.int(28, 31)}`, 1],
-    ] as const);
-    const month = rng.weighted([
-      ['*', 6], [`${rng.pick(MONTHS.slice(0, 6))},${rng.pick(MONTHS.slice(6))}`, 2], ['MAR-NOV', 1], [`${rng.int(1, 4)}-12/3`, 1],
-    ] as const);
-    const dow = rng.weighted([
-      ['*', 6], ['MON-FRI', 1], [rng.pick(['0', '7', 'sun', 'SAT', '5']), 1], [`${rng.pick(DAYS)},${rng.pick(DAYS)}`, 1], ['*/2', 1],
-    ] as const);
-    return [seconds?.text, minute.text, hour.text, dom, month, dow].filter((part) => part !== undefined).join(' ');
-  }
-}
-
-/**
- * Compares every fire time in `range`, in every zone, of `fixed` and of `randoms` random expressions
- * a zone. Returns the failures and how many fire times agreed.
- */
-async function compareRange(db: TestDb, range: Range, fixed: string[], randoms: number): Promise<{ failures: string[]; compared: number }> {
-  const { seed } = resolveSeed();
+async function compareRange(
+  db: TestDb, range: Range, fixed: string[], randoms: number, only: { seed?: number; zones?: string[] } = {},
+): Promise<{ failures: string[]; compared: number }> {
+  const seed = only.seed ?? resolveSeed().seed;
   const rng = new Rng(seed);
   console.log(`fire-time property test: seed ${seed}; replay with ${SEED_ENV}=${seed}`);
   const failures: string[] = [];
   let compared = 0;
-  for (const zone of ZONES) {
+  for (const zone of only.zones ?? ZONES) {
     const zoneTransitions = changesOf(zone);
     const dataProblem = await sameZoneData(db, zone, zoneTransitions, range);
     if (dataProblem !== null) throw new Error(`the time-zone databases disagree, so the comparison would test the data: ${dataProblem}`);
@@ -237,6 +205,15 @@ test.describe('fire times', () => {
     const { failures, compared } = await compareRange(db, RECENT, ['30 2 * * *'], 1);
     expect(failures).toEqual([]);
     expect(compared).toBeGreaterThan(24 * 730);
+  });
+
+  test('seed 3730992790, which once drew an impossible expression for Antarctica/Troll, compares cleanly', { timeout: 120_000 }, async ({ db }) => {
+    // Its first draw for the zone never fires (no 31st in February or September): the engine
+    // refuses it, so the generator draws again rather than failing the comparison.
+    expect(drawCron(new Rng(3730992790).fork('Antarctica/Troll'))).toBe('20 3 31 feb,sep *');
+    const { failures, compared } = await compareRange(db, RECENT, [], 1, { seed: 3730992790, zones: ['Antarctica/Troll'] });
+    expect(failures).toEqual([]);
+    expect(compared).toBeGreaterThan(0);
   });
 
   test('agree with croner around every clock change of 2024 and 2025, minute by minute', { timeout: 120_000 }, async ({ db }) => {
