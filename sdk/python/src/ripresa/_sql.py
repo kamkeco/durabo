@@ -135,6 +135,7 @@ class ClaimedTask:
     parent_id: uuid.UUID | None
     root_id: uuid.UUID | None
     deadline_at: datetime | None
+    now: datetime | None  # the database's time at the claim, once the engine returns it
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ClaimedTask:

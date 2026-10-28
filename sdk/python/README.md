@@ -79,7 +79,9 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   replay (one defined inside a function, say) quarantines the task as nondeterministic. A failure
   that ends the handler isn't checkpointed: a retry runs the step again.
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
-  clock decides when the task wakes, on any worker.
+  clock decides when the task wakes, on any worker. Nothing after a sleep runs before its wake
+  time: a replay that meets the sleep earlier (a task cancelled while asleep and resumed, say),
+  judged by the database's time at the claim, suspends again until that same time.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
 - `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An
   external system that keeps the highest epoch it has seen per task id and refuses older ones

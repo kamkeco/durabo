@@ -13,15 +13,16 @@ import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, NoReturn, Protocol, cast
 
 from psycopg.types.json import Jsonb
 
-from ._codec import JSON
+from ._codec import JSON, parse_datetime
 from ._conn import log
 from ._errors import (
     Cancelled,
+    CodecError,
     ControlFlow,
     LeaseLost,
     Nondeterminism,
@@ -61,6 +62,10 @@ class Run:
         self.seq = 0
         self.halt: ControlFlow | None = None
         self.dropped = False  # admit() refused to start the handler
+        # The database's time at the claim: from the claim itself once the engine returns it,
+        # until then the lease's expiry less the lease this worker asked for.
+        expires = claimed.lease_expires_at
+        self.claimed_at = claimed.now or (expires - timedelta(seconds=lease.lease_s) if expires else None)
         self._checkpoints: dict[int, Checkpoint] = {}
         self._failed: list[tuple[int, str, dict[str, JSON]]] = []  # step failures not checkpointed yet
         self._flushing = asyncio.Lock()
@@ -186,6 +191,25 @@ class Run:
         if status == "lease_lost":
             self.lose("sleep")
         raise RipresaError(f"sleep returned {status!r}")
+
+    async def resleep(self, seq: int, name: str, found: Checkpoint) -> None:
+        """A replayed sleep returns once its wake time has passed by the database's clock at the
+        claim. Before that (a task resumed early, say), the run suspends again until that same
+        time: nothing after a durable sleep runs before its wake time (spec guarantee T8)."""
+        value = found.value
+        raw = cast("dict[str, Any]", value).get("wake_at") if isinstance(value, dict) else None
+        try:
+            wake = parse_datetime(raw) if isinstance(raw, str) else None
+        except ValueError:
+            wake = None
+        if wake is None or wake.utcoffset() is None:
+            await self.undecodable(f"checkpoint {seq} (sleep {name!r})", CodecError("no valid wake_at"))
+        if self.claimed_at is None or wake <= self.claimed_at:
+            return
+        wlog.info(
+            "task %s: sleep %r wakes at %s, after this claim: sleeping again until then", self.task_id, name, wake
+        )
+        await self.suspend(seq, name, wake, None)
 
     def lose(self, where: str) -> NoReturn:
         self.lease.mark("lost")

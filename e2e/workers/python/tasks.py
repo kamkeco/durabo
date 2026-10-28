@@ -281,6 +281,15 @@ async def uncaught(ctx: Context, p: dict[str, Any]) -> str:
     return await ctx.step("flaky", lambda: _flaky(ctx))
 
 
+@app.task("nap", queue="flow")
+async def nap(ctx: Context, p: dict[str, Any]) -> str:
+    """A step, a long durable sleep, a step: nothing after the sleep may run before it ends."""
+    await ctx.step("before", lambda: fx(ctx, "before", "done"))
+    await ctx.sleep(float(p.get("secs", 3600)))
+    await ctx.step("after", lambda: fx(ctx, "after", "done"))
+    return "woke"
+
+
 @app.task("until", queue="flow")
 async def until(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.step("before", lambda: fx(ctx, "before", "done"))

@@ -237,6 +237,8 @@ class Context(_Base):
         seq, found = await self._run.begin("sleep", name)
         if found is None:
             await self._run.suspend(seq, name, wake_at, delay_ms)
+        else:
+            await self._run.resleep(seq, name, found)
 
 
 async def _invoke(run: Run, fn: Callable[[], Any], timeout: float | None) -> Any:
@@ -352,6 +354,8 @@ class SyncContext(_Base):
         seq, found = self._call(self._run.begin("sleep", name))
         if found is None:
             self._call(self._run.suspend(seq, name, wake_at, delay_ms))
+        else:
+            self._call(self._run.resleep(seq, name, found))
 
 
 _helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-step")
