@@ -43,11 +43,13 @@ begin
   -- The budget is real elapsed time: it bounds tick's own work, and no task logic depends on it.
   v_end := clock_timestamp() + p_max_ms * interval '1 millisecond';
 
-  -- The jobs, in order, one line each. A new job adds its line here (contract section 8).
-  v_report := ripresa.tick_add(v_report, 'promote',
-    ripresa.tick_promote(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  -- The jobs, one line each; a new job adds its line here (contract section 8). A job runs after
+  -- every job that can give it work, so its report's next_due_at is final: running schedules
+  -- retries for promote, and every job can finish tasks for retention.
   v_report := ripresa.tick_add(v_report, 'running',
     ripresa.tick_running(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'promote',
+    ripresa.tick_promote(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'deadlines',
     ripresa.tick_deadlines(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',

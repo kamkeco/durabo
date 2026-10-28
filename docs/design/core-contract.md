@@ -202,7 +202,7 @@ Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transactio
 
 ## 8. `tick` and its jobs (E05)
 
-`ripresa_v1.tick` runs each job once, in the order of its calls, within one transaction. Concurrent callers share the work: each job runs under its own transaction-scoped advisory lock, and a caller that can't take a job's lock skips the job and lists it in its report.
+`ripresa_v1.tick` runs each job once, in the order of its calls, within one transaction: `running`, `promote`, `deadlines`, `retention`. A job runs after every job that can give it work (`running` schedules retries for `promote`; any job can finish tasks for `retention`), so each job's `next_due_at` is final when `tick` takes the earliest. Concurrent callers share the work: each job runs under its own transaction-scoped advisory lock, and a caller that can't take a job's lock skips the job and lists it in its report.
 
 ### Adding a job
 
