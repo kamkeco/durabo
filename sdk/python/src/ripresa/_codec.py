@@ -59,10 +59,13 @@ def _to_plain(value: object, path: str) -> JSON:
         return value.isoformat()
     if isinstance(value, uuid.UUID):
         return str(value)
-    kind: str = value.__class__.__name__
     if isinstance(value, (set, frozenset)):
         raise ValueProfileError(path, "sets have no stable order; pass a sorted list")
-    raise ValueProfileError(path, f"{kind} is not supported by the JSON codec; use a pydantic model, a dataclass or plain JSON")
+    raise ValueProfileError(path, f"{_type_name(value)} is not supported by the JSON codec; use a pydantic model, a dataclass or plain JSON")
+
+
+def _type_name(value: object) -> str:
+    return type(value).__name__
 
 
 def decode(value: JSON, tp: Any, path: str = "value") -> Any:
