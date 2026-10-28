@@ -33,6 +33,8 @@ export interface Checkpoint {
 interface PendingFailure {
   readonly name: string;
   readonly value: string;
+  /** What the handler got: a failure the handler throws on isn't one it survived. */
+  readonly thrown: unknown;
   /** The checkpoint write, once a durable call or the completion asked for it. */
   stored?: Promise<void> | undefined;
 }
@@ -237,6 +239,11 @@ export class Run {
     this.check();
   }
 
+  /** No step is in flight and no step function runs. */
+  get stepsIdle(): boolean {
+    return this.#steps === 0 && this.#bodies === 0;
+  }
+
   /** The worker makes the final call: later durable calls fail. */
   close(): void {
     this.#closed = true;
@@ -324,23 +331,30 @@ export class Run {
   }
 
   /** A step failed for good: kept, by seq, until the handler survives it (see flushFailures). */
-  failed(seq: number, name: string, value: string): void {
-    this.#failures.set(seq, { name, value });
+  failed(seq: number, name: string, value: string, thrown: unknown): void {
+    this.#failures.set(seq, { name, value, thrown });
+  }
+
+  /** True once no step failure waits to be checkpointed. */
+  get flushed(): boolean {
+    return this.#failures.size === 0;
   }
 
   /**
    * Checkpoints every step failure recorded so far, in seq order, one write at a time: called
-   * synchronously by the next durable call and before completion, so the handler survived them. A
-   * failure that propagates out of the handler is never checkpointed, so a retry of the task runs
-   * the step again.
+   * synchronously by the next durable call, and before the sleep, completion, failure, release or
+   * acknowledged cancellation is written, so the handler survived them. A failure that propagates
+   * out of the handler (`except`, what it threw) is never checkpointed, so a retry of the task runs
+   * the step again. `halted`: the run was cancelled or is stopping, and its lease still holds.
    */
-  async flushFailures(): Promise<void> {
+  async flushFailures(options: { except?: unknown; halted?: boolean } = {}): Promise<void> {
     const writes: Array<Promise<void>> = [];
     for (const seq of [...this.#failures.keys()].sort((a, b) => a - b)) {
       const failure = this.#failures.get(seq) as PendingFailure;
+      if (Object.hasOwn(options, 'except') && failure.thrown === options.except) continue;
       if (failure.stored === undefined) {
         const write = this.#flushing.catch(() => undefined).then(async () => {
-          await this.store(seq, 'step', failure.name, failure.value);
+          await this.store(seq, 'step', failure.name, failure.value, options.halted === true);
           this.#failures.delete(seq);
         });
         failure.stored = write;
@@ -354,9 +368,13 @@ export class Run {
     await Promise.all(writes);
   }
 
-  /** Writes the checkpoint for `seq` (JSON text); returns the value that won (the first write wins). */
-  async store(seq: number, kind: string, name: string, json: string): Promise<unknown> {
-    this.check();
+  /**
+   * Writes the checkpoint for `seq` (JSON text); returns the value that won (the first write wins).
+   * `halted`: also after a cancellation or a stop, while the lease still holds (see flushFailures).
+   */
+  async store(seq: number, kind: string, name: string, json: string, halted = false): Promise<unknown> {
+    if (!halted || !(this.halt instanceof Cancelled || this.halt instanceof WorkerStopping)) this.check();
+    else if (this.lease.state() === 'lost' || this.lease.state() === 'deadline' || this.lease.state() === 'done') throw this.halt;
     const rows = await this.rt.fetch<{ status: string; value: unknown }>(PUT_CHECKPOINT, [...fence(this.claimed), seq, kind, name, json]);
     const row = rows[0];
     switch (row?.status) {

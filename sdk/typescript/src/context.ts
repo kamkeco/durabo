@@ -191,7 +191,7 @@ export class Context {
         { taskId: this.taskId, step: name, seq },
       );
     }
-    this.#run.failed(seq, name, failure.json);
+    this.#run.failed(seq, name, failure.json, failure.thrown);
     return failure.thrown;
   }
 
@@ -285,9 +285,13 @@ export class Context {
       const wake = typeof stored === 'string' ? Date.parse(stored) : Number.NaN;
       if (!(wake > run.claimedAtMs)) return;
     }
-    // Steps still running (not awaited, or abandoned after a timeout) finish and checkpoint first:
-    // once the task sleeps, another worker may resume it.
-    await run.stepsSettled();
+    // Steps still running (not awaited, or abandoned after a timeout) finish and checkpoint first,
+    // failures included, those that came while waiting too: once the task sleeps, another worker
+    // may resume it, and the replay must see what this run saw.
+    do {
+      await run.stepsSettled();
+      await run.flushFailures();
+    } while (!run.flushed || !run.stepsIdle);
     await run.suspend(seq, name, wakeAt, delayMs);
   }
 }

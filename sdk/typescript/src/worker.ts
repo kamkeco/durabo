@@ -344,6 +344,7 @@ export class Worker implements Runtime {
       if (flow !== null) {
         await this.#after(run, flow, abandoned);
       } else if (!outcome.ok) {
+        await run.flushFailures({ except: outcome.error }); // the failures it survived, not the one it threw
         await this.#fail(run, outcome.error);
       } else {
         let result: string;
@@ -396,6 +397,24 @@ export class Worker implements Runtime {
     return true;
   }
 
+  /**
+   * Before a cancellation is acknowledged or the task released, the step failures the handler
+   * survived are checkpointed, so a resumed run replays them. False if the lease went meanwhile.
+   */
+  async #flushHalted(run: Run): Promise<boolean> {
+    try {
+      await run.flushFailures({ halted: true });
+      return true;
+    } catch (err) {
+      if (isControlFlow(err)) {
+        this.logger.warn(`task ${run.taskId}: the lease went before its step failures were checkpointed (${err.message})`, { taskId: run.taskId });
+        return false;
+      }
+      this.logger.warn(`task ${run.taskId}: checkpointing its step failures failed (${describe(err)}); handing it back without them`, { taskId: run.taskId });
+      return true;
+    }
+  }
+
   async #after(run: Run, flow: ControlFlow, abandoned = false): Promise<void> {
     const id = run.taskId;
     if (flow instanceof Suspended) {
@@ -404,11 +423,16 @@ export class Worker implements Runtime {
       // Acknowledged, it could be resumed and run elsewhere while this code still runs.
       this.logger.error(`task ${id}: cancellation not acknowledged, its code still runs; its lease will run out`, { taskId: id });
     } else if (flow instanceof Cancelled) {
-      if (acknowledged.has(flow) || (await this.#finish(run, ACKNOWLEDGE_CANCEL, [])) === 'cancelled') this.logger.info(`task ${id} cancelled`);
+      if (acknowledged.has(flow)) {
+        this.logger.info(`task ${id} cancelled`);
+      } else if ((await this.#flushHalted(run)) && (await this.#finish(run, ACKNOWLEDGE_CANCEL, [])) === 'cancelled') {
+        this.logger.info(`task ${id} cancelled`);
+      }
     } else if (flow instanceof WorkerStopping && abandoned) {
       // Released, it could start elsewhere while this handler still runs: let the lease run out.
       this.logger.error(`task ${id}: not released, its handler still runs; its lease will run out`, { taskId: id });
     } else if (flow instanceof WorkerStopping) {
+      if (!(await this.#flushHalted(run))) return;
       const status = await this.#finish(run, RELEASE, []);
       if (status === 'ok') this.logger.info(`task ${id} released for another worker (shutdown)`);
       else if (status === 'cancelled') this.logger.info(`task ${id} cancelled while shutting down (a cancellation was pending)`);

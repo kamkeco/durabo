@@ -157,6 +157,34 @@ test.describe('typescript sdk: control flow', () => {
     expect(row.error?.message).toMatch(/can't rebuild the failure recorded for step "fails": its class Gone isn't registered/);
   });
 
+  test('a step failure the handler survived is checkpointed before the handler fails, the one it throws is not', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'survive_then_fail', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: 'a failed', failures: 1 });
+    expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'survived/done@1': 1 }); // replayed, not run again
+    const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+    expect(history.map((c) => [c.seq, c.name, Object.keys(c.value)])).toEqual([[0, 'a', ['error']]]);
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'failed' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test('a step failure the handler survived is checkpointed before its task is released at shutdown', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker([...WORKER, '--grace', '0'], { name: 'ts-stopping' });
+    const id = await enqueue(db, 'flow', 'survive_then_fail', { wait: true });
+    await waitForEffect(fx, id, 'survived', { attempt: 1 });
+    a.signal('SIGTERM');
+    expect((await a.waitForExit({ timeoutMs: 15_000 })).code).toBe(0);
+    expect(a.output()).toMatch(/released for another worker \(shutdown\)/);
+
+    await typescript.worker(WORKER, { name: 'ts-next' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 'a failed', failures: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'survived/done@1': 1 });
+    const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+    expect(history.map((c) => [c.seq, c.name, Object.keys(c.value)])).toEqual([[0, 'a', ['error']]]);
+  });
+
   test('a step failure that propagates is not checkpointed: the retry runs the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(['--queues', 'basic', '--lease', '2000', '--poll', '100']);
     const id = await enqueue(db, 'basic', 'fails', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
@@ -196,9 +224,9 @@ test.describe('typescript sdk: control flow', () => {
     expect(await taskRow(db, awaited)).toMatchObject({ result: 'caught' });
     expect(await taskRow(db, never)).toMatchObject({ result: 'done' });
     for (const id of [awaited, never]) {
-      // The step ran out before the run suspended, and once more on the replay (its failure wasn't
-      // checkpointed: the sleep was called before it failed); the completion checkpoints it.
-      expect(await fxSummary(fx, id)).toEqual({ 'long/start@1': 1, 'long/start@2': 1 });
+      // The step failed while the sleep waited for it: its failure was checkpointed before the sleep,
+      // so the replay throws it again without running the step (re-review R3).
+      expect(await fxSummary(fx, id)).toEqual({ 'long/start@1': 1 });
       const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
       expect(history.map((c) => [c.seq, c.name, Object.keys(c.value)])).toEqual([[0, 'long', ['error']], [1, 'sleep', ['wake_at']]]);
     }

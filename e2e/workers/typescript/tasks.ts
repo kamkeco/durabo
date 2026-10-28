@@ -355,6 +355,29 @@ export const leftBehind = app.task<{ awaitIt?: boolean }, string>('left_behind',
   return 'done';
 });
 
+/**
+ * Survives a step's failure, then fails, or with `wait` waits on its signal for 10 s, with no durable
+ * call in between (epoch 1); later attempts return what the step threw.
+ */
+export const surviveThenFail = app.task<{ wait?: boolean }, string>('survive_then_fail', { queue: 'flow' }, async (ctx, p) => {
+  let seen = 'nothing';
+  try {
+    await ctx.step('a', async () => {
+      await fx(ctx, 'a', 'done', { fenced: false });
+      throw new Error('a failed');
+    });
+  } catch (err) {
+    rethrowControlFlow(err);
+    seen = (err as Error).message;
+  }
+  if (ctx.epoch === 1) {
+    await fx(ctx, 'survived', 'done', { fenced: false });
+    if (p.wait === true) await delay(10_000, undefined, { signal: ctx.signal });
+    throw new Error('the handler failed');
+  }
+  return seen;
+});
+
 /** Promise.race of a slow and a fast step, then a sleep. */
 export const race = app.task<Record<string, never>, string>('race', { queue: 'flow' }, async (ctx) => {
   await Promise.race([
