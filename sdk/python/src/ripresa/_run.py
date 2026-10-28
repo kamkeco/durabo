@@ -241,6 +241,14 @@ class Run:
             exc.acknowledged = True
             self.halt = exc
             raise exc
+        if status == "quarantined":
+            # The engine found this sleep's stored checkpoint corrupt and has already ended the
+            # attempt quarantined: stop like any quarantine, with nothing left to report.
+            message = f"task {self.task_id}: quarantined by the engine: the checkpoint of sleep {name!r} at seq {seq} is corrupt"
+            wlog.error("%s", message)
+            exc = Quarantined(message)
+            self.halt = exc
+            raise exc
         if status == "conflict":
             await self.diverged(seq, "sleep", name, {"note": "another operation holds this seq"})
         if status == "lease_lost":

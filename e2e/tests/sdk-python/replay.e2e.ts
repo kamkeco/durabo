@@ -4,7 +4,7 @@
 
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
-import { enqueue, fxSummary, taskRow, taskState } from './support.ts';
+import { enqueue, fxSummary, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'flow', '--lease', '5', '--concurrency', '2', '--poll', '0.1'];
 
@@ -134,5 +134,25 @@ test.describe('python sdk: exact step failures', () => {
     expect(rows[4]?.value).toMatchObject({ error: { type: 'StepError', module: 'ripresa._errors', args: ['tasks_replay.BrokenArgs', '(the exception could not be read)'] } });
     expect(rows[2]?.value).toMatchObject({ error: { type: 'FileNotFoundError', slots: expect.arrayContaining([['filename', '/nonexistent/ripresa-e2e']]) } });
     expect(rows[3]?.value).toMatchObject({ error: { type: 'ValueError', cause: { type: 'KeyError', args: ['missing'] }, suppress_context: true } });
+  });
+});
+
+test.describe('python sdk: engine answers', () => {
+  test("a sleep the engine answers 'quarantined' stops the handler like any quarantine", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'sleep_corrupt', { hold: 1.5 });
+    await waitForEffect(fx, id, 'started');
+    // The sleep's seq (0) now holds a sleep whose stored value is corrupt.
+    await db.query(
+      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       values ($1, 0, 'sleep', 'sleep', '{"wake_at": "not a time"}', 1, now())`,
+      [id],
+    );
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ type: 'corrupt_checkpoint', seq: 0, kind: 'sleep' });
+    await worker.waitForLine(/quarantined by the engine: the checkpoint of sleep 'sleep' at seq 0 is corrupt/);
+    // The handler caught nothing: the step after the sleep never ran, not even its unfenced effect.
+    expect(await fxSummary(fx, id)).toEqual({ 'started/done@1': 1 });
+    expect(worker.output()).not.toMatch(/unexpected control flow|sleep returned/);
   });
 });

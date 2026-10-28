@@ -230,3 +230,18 @@ async def exact_failures(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     first = await ctx.step("seen", lambda: seen)
     await ctx.sleep(float(p.get("secs", 0.2)))
     return {"first": first, "replay": seen}
+
+
+@app.task("sleep_corrupt", queue="flow")
+async def sleep_corrupt(ctx: Context, p: dict[str, Any]) -> str:
+    """Holds until the test has written a corrupt checkpoint at its sleep's seq: the engine
+    quarantines the task and answers the sleep 'quarantined'. Catching Exception around the sleep
+    can't run the next step, whose effect isn't fenced."""
+    fx(ctx, "started", "done")
+    await asyncio.sleep(float(p.get("hold", 1.0)))
+    try:
+        await ctx.sleep(0.1)
+    except Exception as exc:  # noqa: BLE001 - what the test checks can't happen
+        await ctx.step("after", lambda: fx(ctx, "after", "done", fenced=False))
+        return f"caught {type(exc).__name__}"
+    return "slept"
