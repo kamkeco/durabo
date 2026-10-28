@@ -4,6 +4,7 @@
 // suspension ends the process a second later.
 
 import { expect, test } from '../../fixtures/index.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
@@ -120,5 +121,23 @@ test.describe('python sdk: the lease keeper', () => {
     expect(a.output()).toMatch(/its outcome isn't reported: .*work its handler started still runs at the lease deadline/);
     expect(a.output()).toMatch(/user code of 1 attempts still runs at their local lease deadline; stopping without it \(stuck_handler='warn'\)/);
     expect(a.output()).not.toMatch(/released for another worker/);
+  });
+});
+
+test.describe('python sdk: payload decoding', () => {
+  test("a payload validator that blocks past the lease is the attempt's code: the process ends first", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const a = await python.worker(WORKER, { name: 'worker-a' });
+    const effect = `slow-validator-${Date.now()}`;
+    const id = await enqueue(db, 'work', 'slow_payload', { effect, secs: 6 });
+    await waitUntil(async () => (await fx.entries(effect, { phase: 'started' }))[0], 'the validator started', { timeoutMs: 10_000, intervalMs: 20 });
+    // Renewals now block on the task's row, as on a partitioned network.
+    const blocker = await db.session();
+    await blocker.query('begin');
+    await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    const status = await a.waitForExit({ timeoutMs: 15_000 });
+    await blocker.query('rollback');
+    expect(status.code).toBe(EXIT_STUCK_HANDLER);
+    expect(a.output()).toMatch(/still running at its local lease deadline/);
+    expect((await fx.entries(effect, { phase: '*' })).map((e) => e.phase)).toEqual(['started']);
   });
 });

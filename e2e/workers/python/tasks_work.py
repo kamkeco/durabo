@@ -11,10 +11,12 @@ import contextvars
 import time
 from typing import Any
 
+import fx as ledger
 import ripresa
+from pydantic import BaseModel, model_validator
 from ripresa import Context
 
-from tasks import app, fx
+from tasks import FX_URL, app, fx
 
 _background: set[Any] = set()
 
@@ -118,3 +120,22 @@ async def pause(ctx: Context, p: dict[str, Any]) -> int:
     fx(ctx, "pause", "start", fenced=False)
     await asyncio.sleep(float(p.get("secs", 3)))
     return ctx.epoch
+
+
+class SlowToValidate(BaseModel):
+    """Its validator blocks the event loop past the lease, then records an unfenced effect."""
+
+    effect: str
+    secs: float
+
+    @model_validator(mode="after")
+    def slow(self) -> SlowToValidate:
+        ledger.record(FX_URL, self.effect, "started", attempt=0)
+        time.sleep(self.secs)  # blocks the loop, as a validator calling out synchronously would
+        ledger.record(FX_URL, self.effect, "validated", attempt=0)
+        return self
+
+
+@app.task("slow_payload", queue="work")
+async def slow_payload(ctx: Context, p: SlowToValidate) -> str:
+    return "decoded"
