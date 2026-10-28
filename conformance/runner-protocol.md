@@ -76,6 +76,34 @@ A runner reports each kill point it passes and **blocks that handler until the s
 
 Rules: report `effect` before `after_effect`, so an effect is never lost with a killed process; report nothing for replayed operations, including a replayed sleep that calls `sleep` again because its wake time hasn't come; after a kill point, check whether the handler was stopped meanwhile (a lost lease, a cancellation) before doing anything else. `after_*` points that follow a call ending the lease (`after_sleep`, `after_complete`, `after_fail`) are reported once that call returned.
 
+## The SDK testing observer
+
+A runner for an SDK reports kill points from an optional observer the SDK offers its users for testing (coordinator's decision on review F7). The step body is the runner's own code, so `before_step`, `effect` and `after_effect` come from inside it; every other point comes from the observer. Wrapping the handler can't stand in for it: an SDK flushes caught failures, checks unread history, completes and fails after the handler returned, out of a wrapper's sight.
+
+```
+boundary(point, info, signal) -> awaitable
+```
+
+- **Optional, free when absent.** Set on the worker (Python and TypeScript alike, in their own idiom). With no observer, the SDK awaits nothing and allocates nothing for it.
+- **Awaited where it is called,** on the attempt's own path only: renewal, claiming, `tick` and other handlers never wait for it. A slow observer delays its own attempt and nothing else, so it can let the lease expire, which is the point of a kill-point hold.
+- **`signal` aborts** when the attempt's lease is lost (a renewal said `lost`, a call answered `lease_lost`, or the local deadline passed), when the task's cancellation reaches the worker, and when the worker stops. The observer then returns or raises at once, and the SDK carries on with its stop handling (acknowledge, release, or nothing after a lost lease), never with the operation that came next.
+- **`info`** carries `task_id`, `epoch`, and where they apply `seq`, `kind`, `name`, `replayed` (true for a replayed operation that still calls the engine, such as a sleep before its wake time) and `outcome`. Never a payload, a value, a result, an error's content or a lease token.
+- **Errors from the observer** are the test's, not the task's: the SDK logs them and treats the attempt as if the signal had aborted it.
+
+The points, in the order an attempt passes them; each says what has committed when it is reached:
+
+| Point | When | Committed |
+|---|---|---|
+| `worker_ready` | once per worker, after `register_worker`, before the first claim; `info` has no task | the registration |
+| `after_claim` | the claim returned the task, before its checkpoints are read | the claim: a new epoch and lease |
+| `after_checkpoint` | each `put_checkpoint` answered `stored` or `exists`: a step's value, or a caught failure flushed before the next operation or completion | that checkpoint |
+| `before_sleep`, `after_sleep` | around the `sleep` call; `after_sleep` once it answered, with `outcome` (`suspended`, `cancelled`, `quarantined`, `elapsed`) | after: the sleep's checkpoint and the task's new state |
+| `before_complete`, `after_complete` | before: the handler returned, caught failures are flushed, unread history is checked, the result is encoded; after: `complete` answered | after: the task's result |
+| `before_fail`, `after_fail` | the same around `fail`, the error already sanitized and encoded | after: the failure and its retry decision |
+| `attempt_ended` | last, once per attempt, whatever ended it, with `outcome` (`completed`, `failed`, `suspended`, `lease_lost`, `cancelled`, `released`, `quarantined`, `aborted`) | every call of the attempt has been answered or abandoned; the SDK sends nothing more for it |
+
+A runner maps these onto the kill points above, `attempt_ended` onto `handler_done`, and reports nothing for points with `replayed: true`. Until both SDKs offer the observer (E14's next slice), only the SQL reference runner can pass the suite.
+
 ## Versioning
 
 `start.protocol` is the protocol version, now 1. A runner that gets another version answers `fatal`. New commands, events and fields may be added within version 1; runners ignore what they don't know.
