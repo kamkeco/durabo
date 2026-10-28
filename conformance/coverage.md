@@ -11,12 +11,12 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 | T5 | A message is consumed by at most one wait | waits for E06: instructions `send`, `receive` |
 | T6 | A parent waiting for its children is woken exactly once, with every child's result | waits for E06: instruction `spawn` and a child wait |
 | T7 | Cancelling a task cancels every descendant, level by level | waits for E06: instruction `spawn` |
-| T8 | No task runs before its run_at, nor after a durable sleep before its wake time | `codec/timestamps`, `lifecycle/delayed-enqueue`, `lifecycle/run-at-in-the-past`, `recovery/kill-after-sleep`, `sleep/durable-sleep`, `sleep/sleep-until`, `timeouts/enqueue-delay`, `timeouts/sleep-durations` |
+| T8 | No task runs before its run_at, nor after a durable sleep before its wake time | `codec/timestamps`, `lifecycle/delayed-enqueue`, `lifecycle/run-at-in-the-past`, `recovery/kill-after-sleep`, `sleep/durable-sleep`, `sleep/resumed-before-wake-time`, `sleep/sleep-until`, `timeouts/enqueue-delay`, `timeouts/sleep-durations`; pending: `sleep/wake-time-passes-during-replay` |
 | T9 | Epochs only increase; attempts are numbered 1..epoch; an attempt's outcome is written once | `fencing/clock-jumps-forward`, `fencing/lost-reply-replayed`, `fencing/paused-past-lease`, `lifecycle/two-steps`, `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-effect`, `recovery/kill-before-complete`, `recovery/kill-before-step`, `retries/retryable-then-success`, `sleep/durable-sleep` |
-| T10 | Only failed attempts and lost leases use up max_attempts; suspending or releasing never does | `recovery/kill-after-sleep`, `retries/attempts-exhausted`, `retries/retryable-then-success`, `shutdown/release-running-task`, `sleep/durable-sleep`, `timeouts/sleep-durations`; pending: `recovery/lost-lease-uses-recovery-budget` |
+| T10 | Only failed attempts and lost leases use up max_attempts; suspending or releasing never does | `recovery/kill-after-sleep`, `retries/attempts-exhausted`, `retries/retryable-then-success`, `shutdown/release-running-task`, `sleep/durable-sleep`, `sleep/resumed-before-wake-time`, `timeouts/sleep-durations`; pending: `recovery/lost-lease-uses-recovery-budget`, `sleep/wake-time-passes-during-replay` |
 | T11 | A committed task is never lost: every task finishes, even when every worker crashes | `cancel/requested-then-lease-expires`, `fencing/lost-reply-replayed`, `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-complete`, `recovery/kill-after-effect`, `recovery/kill-after-sleep`, `recovery/kill-before-complete`, `recovery/kill-before-step`, `shutdown/idle-worker`, `shutdown/release-running-task`; pending: `recovery/lost-lease-uses-recovery-budget` |
 | T12 | A rolled-back enqueue never becomes visible and leaves its idempotency key free | `enqueue/rolled-back` |
-| T13 | Terminal states are stable, except for an administrator's resume and retention | `cancel/finished-task`, `cancel/scheduled-task`, `lifecycle/two-steps`, `recovery/kill-after-complete`, `retries/attempts-exhausted`, `retries/non-retryable` |
+| T13 | Terminal states are stable, except for an administrator's resume and retention | `cancel/finished-task`, `cancel/scheduled-task`, `lifecycle/two-steps`, `recovery/kill-after-complete`, `retries/attempts-exhausted`, `retries/non-retryable`, `sleep/resumed-before-wake-time` |
 | T14 | Flow-control slots are never over-allocated | waits for E09 (flow control): slot refill and held tasks |
 | T15 | Slots are freed with the attempt, and a dead holder's slot by the first reaper pass | waits for E09 |
 | T16 | A task held by flow control is eventually admitted | waits for E09 |
@@ -30,7 +30,7 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 | codec | Codec round trips: Unicode and escapes, integers at ±(2^53 − 1) and beyond, nesting at the depth limit, null versus absent, timestamps | `codec/fractions-beyond-safe-range`, `codec/integers-out-of-range`, `codec/integers`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/timestamp-values`, `codec/timestamps`, `codec/unicode` |
 | timeouts | Durations of zero, negative, NaN, infinite and huge, in enqueue delays, deadlines and sleeps | `codec/timestamps`, `sleep/sleep-until`, `timeouts/deadlines`, `timeouts/enqueue-delay`, `timeouts/sleep-durations` |
 | retries | Retries, retry delays, exhausted attempts, non-retryable errors, caught and uncaught step failures | `retries/attempts-exhausted`, `retries/caught-step-failure`, `retries/non-retryable`, `retries/retryable-then-success`, `retries/uncaught-step-failure-reruns` |
-| cancellation | Cancelling scheduled, running and finished tasks, on every exit path | `cancel/finished-task`, `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`; pending: `cancel/forced-one-lease-after-request` |
+| cancellation | Cancelling scheduled, running and finished tasks, on every exit path | `cancel/finished-task`, `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`, `sleep/resumed-before-wake-time`; pending: `cancel/forced-one-lease-after-request` |
 | shutdown | Graceful shutdown releases running tasks without using an attempt | `cancel/requested-then-shutdown`, `shutdown/idle-worker`, `shutdown/release-running-task` |
 | recovery | Crash recovery and the recovery budget for lost leases | `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-complete`, `recovery/kill-after-effect`, `recovery/kill-after-sleep`, `recovery/kill-before-complete`, `recovery/kill-before-step`; pending: `recovery/lost-lease-uses-recovery-budget` |
 
@@ -42,6 +42,7 @@ Written to the coordinator's decisions, which the engine on this branch doesn't 
 |---|---|
 | `cancel/forced-one-lease-after-request` | forced cancellation (OI-7), from ws/hot-path |
 | `recovery/lost-lease-uses-recovery-budget` | the recovery budget (STATUS, revised OI-14): losses and max_losses |
+| `sleep/wake-time-passes-during-replay` | the engine's elapsed answer to a sleep repeated at or after its stored wake time (decided by the coordinator, not built yet) |
 
 ## Fields left out of goldens
 

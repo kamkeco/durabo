@@ -20,6 +20,10 @@ const cases = [
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
   { defect: 'always-retryable', what: 'reports non-retryable errors as retryable', scenario: 'retries/non-retryable', reads: /is scheduled, not failed/ },
   { defect: 'no-release', what: 'keeps running tasks claimed on shutdown', scenario: 'shutdown/release-running-task', reads: /is running, not ready/ },
+  {
+    defect: 'sleep-always-over', what: 'replays a stored sleep as over before its wake time', scenario: 'sleep/resumed-before-wake-time',
+    reads: /t1: attempts is \["suspended","succeeded"\], expected \["suspended","suspended","succeeded"\]/,
+  },
 ];
 
 for (const c of cases) {

@@ -34,6 +34,9 @@ interface Claimed {
   lease_token: string;
   task: string;
   payload: string;
+  /** ISO 8601, as jsonb writes it: the post-lock time the lease was computed from (ws/hot-path), or null. */
+  now: string | null;
+  lease_expires_at: string;
 }
 
 interface Running {
@@ -106,6 +109,32 @@ function retriable(error: unknown): boolean {
 /** The SQLSTATE of an error the server sent; undefined for anything else (a socket's ECONNRESET). */
 function sqlstate(error: unknown): string | undefined {
   return error instanceof pg.DatabaseError ? error.code : undefined;
+}
+
+/**
+ * Microseconds since 1970 of an ISO 8601 time with Z or an offset, as ripresa.iso() and jsonb write
+ * them. Exact: a stored wake time has microseconds, which a JavaScript Date would drop.
+ */
+export function micros(text: string): bigint | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2}):(\d{2})(?::(\d{2}))?)$/.exec(text);
+  if (m === null) return undefined;
+  const day = new Date(0);
+  day.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  day.setUTCHours(Number(m[4]), Number(m[5]), Number(m[6]), 0);
+  const offset = m[8] === undefined ? 0 : (m[8] === '-' ? -1 : 1) * (Number(m[9]) * 3600 + Number(m[10]) * 60 + Number(m[11] ?? 0));
+  return (BigInt(day.getTime()) - BigInt(offset) * 1000n) * 1000n + BigInt((m[7] ?? '').padEnd(6, '0'));
+}
+
+/** A step checkpoint's envelope, exactly one of {"ok"} and {"error": {type, message}}; undefined if it isn't one. */
+function stepEnvelope(text: string): { ok?: unknown; error?: { type: string; message: string } } | undefined {
+  const value = JSON.parse(text) as unknown;
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const keys = Object.keys(value);
+  if (keys.length !== 1) return undefined;
+  if (keys[0] === 'ok') return value;
+  const error = (value as { error?: { type?: unknown; message?: unknown } }).error;
+  if (keys[0] !== 'error' || error === null || typeof error !== 'object') return undefined;
+  return typeof error.type === 'string' && typeof error.message === 'string' ? value as { error: { type: string; message: string } } : undefined;
 }
 
 export class SqlRunner {
@@ -213,8 +242,12 @@ export class SqlRunner {
       if (free <= 0) return this.options.poll_ms;
       const queue = this.options.queues[turn++ % this.options.queues.length]!;
       const sent = Date.now();
+      // `now` and `lease_expires_at` go through to_jsonb, which writes ISO 8601 whatever the
+      // session's DateStyle, and gives null for `now` until the engine returns that column.
       const { rows } = await this.pool.query<Claimed>(
-        'select task_id, epoch::text, lease_token, task, payload from ripresa_v1.claim($1, $2, $3, $4, $5)',
+        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.task, c.payload, j ->> 'now' as now,
+                j ->> 'lease_expires_at' as lease_expires_at
+           from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
       // A claim reply that took more than half the lease to arrive is given back without running
       // the task (STATUS, SDK lease safety); so is one that arrives once the worker is stopping.
@@ -286,6 +319,7 @@ export class SqlRunner {
       this.checkpointGate(point, lease, attempt, abort.signal, op, name);
     try {
       if (abort.signal.aborted) throw abort.signal.reason as Error;
+      const claimedAt = this.claimTime(row);
       await at('after_claim');
       const stored = await this.loadCheckpoints(lease.taskId);
       const instructions = this.instructionsFor(row.task);
@@ -315,7 +349,8 @@ export class SqlRunner {
             const replay = stored.get(s);
             if (replay !== undefined) {
               if (replay.kind !== 'step' || replay.name !== name) return this.diverged(lease, s, 'step', name!, replay);
-              const value = JSON.parse(replay.value) as { error?: { type: string; message: string } };
+              const value = stepEnvelope(replay.value);
+              if (value === undefined) return this.undecodable(lease, s, replay);
               outcome = value.error !== undefined ? { error: value.error, retryable: true } : { ok: replay.value };
               if (value.error === undefined) values.push([name!, replay.ok ?? 'null']);
             } else {
@@ -351,11 +386,17 @@ export class SqlRunner {
             const replay = stored.get(seq);
             if (replay !== undefined) {
               if (replay.kind !== 'sleep' || replay.name !== name) return this.diverged(lease, seq, 'sleep', name!, replay);
-              seq++;
-              break; // the engine woke the task, so the sleep is over
+              // T8: a replayed sleep is over once its stored wake time is at or before the claim's
+              // database time. Otherwise it is called again: the engine keeps the stored wake time
+              // and suspends the task until then (or answers elapsed if that time has passed since).
+              const over = this.sleepOver(replay, claimedAt);
+              if (over === undefined) return this.undecodable(lease, seq, replay);
+              if (over) {
+                seq++;
+                break;
+              }
             }
-            // An operation the value profile refuses takes no sequence number (conformance/README.md).
-            const outcome = await this.sleep(lease, seq, ins, args, op, attempt, abort.signal);
+            const outcome = await this.sleep(lease, seq, ins, args, op, attempt, abort.signal, replay !== undefined);
             seq++;
             if (outcome !== undefined) return outcome;
             break;
@@ -468,6 +509,32 @@ export class SqlRunner {
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
+  /**
+   * The claim's database time, which decides whether a replayed sleep is over (T8): the claim's
+   * `now` column, the post-lock time its lease was computed from, once the engine returns it
+   * (ws/hot-path); until then the lease's expiry less the lease the claim asked for.
+   */
+  claimTime(row: Claimed): bigint {
+    const at = row.now !== null ? micros(row.now) : micros(row.lease_expires_at);
+    if (at === undefined) throw new Error(`claim of ${row.task_id}: unreadable time ${row.now ?? row.lease_expires_at}`);
+    return row.now !== null ? at : at - BigInt(this.options.lease_ms) * 1000n;
+  }
+
+  /** Whether a stored sleep is over at the claim's time: its wake time is at or before it. Undefined: undecodable. */
+  sleepOver(stored: StoredCheckpoint, claimedAt: bigint): boolean | undefined {
+    const value = JSON.parse(stored.value) as { wake_at?: unknown };
+    const keys = value !== null && typeof value === 'object' ? Object.keys(value) : [];
+    const wake = keys.length === 1 && typeof value.wake_at === 'string' ? micros(value.wake_at) : undefined;
+    return wake === undefined ? undefined : wake <= claimedAt;
+  }
+
+  /** Step 6: a checkpoint the runner can't decode quarantines the task, naming the operation, never the value. */
+  async undecodable(lease: Lease, seq: number, stored: StoredCheckpoint): Promise<HandlerOutcome> {
+    const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): its stored value can't be decoded` };
+    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+  }
+
   /** The handler returned before replaying everything recorded: quarantine, naming no values. */
   async unreplayed(lease: Lease, seq: number, stored: Map<number, StoredCheckpoint>): Promise<HandlerOutcome> {
     const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
@@ -488,22 +555,32 @@ export class SqlRunner {
     }
   }
 
-  /** A durable sleep: one call writes the checkpoint, schedules the task and ends the lease. */
+  /**
+   * A durable sleep: one call writes the checkpoint, schedules the task and ends the lease. A
+   * replayed sleep that isn't over yet calls it again (no kill points: it is a replay), and the
+   * engine keeps the stored wake time. Returns undefined when the sleep is over and the handler goes on.
+   */
   async sleep(lease: Lease, seq: number, ins: Instruction, args: { wakeAt: string | null; delay: number | null }, op: number, attempt: number,
-    signal: AbortSignal): Promise<HandlerOutcome | undefined> {
+    signal: AbortSignal, replayed = false): Promise<HandlerOutcome | undefined> {
     const name = ins.name as string;
-    await this.checkpointGate('before_sleep', lease, attempt, signal, op, name);
+    if (replayed) {
+      if (signal.aborted) throw signal.reason as Error;
+    } else {
+      await this.checkpointGate('before_sleep', lease, attempt, signal, op, name);
+    }
     const [row] = (await this.call<{ status: string; wake_at: string | null }>(
       'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, args.wakeAt, args.delay])) as [{ status: string; wake_at: string | null }];
     if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
     if (row.status === 'conflict') throw new Conflict(seq, 'sleep', name); // nothing changed; the lease is kept
     if (row.status === 'lease_lost') return 'lease_lost';
+    // The stored wake time passed after the claim (decided, not built yet): the lease is kept, go on.
+    if (row.status === 'elapsed') return undefined;
     // Every other answer ended the lease: suspended, cancelled (a cancellation was pending) or
     // quarantined (the stored sleep at this seq is corrupt; the engine quarantined the task).
     if (!['suspended', 'cancelled', 'quarantined'].includes(row.status)) throw new Error(`sleep answered ${row.status}`);
     this.running.delete(lease.taskId);
     if (row.status !== 'suspended') return row.status as HandlerOutcome;
-    await this.protocol.killPoint('after_sleep', { task_id: lease.taskId, attempt, op, name });
+    if (!replayed) await this.protocol.killPoint('after_sleep', { task_id: lease.taskId, attempt, op, name });
     return 'suspended';
   }
 

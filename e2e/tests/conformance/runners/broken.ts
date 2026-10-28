@@ -36,6 +36,12 @@ const defects: Record<string, new () => SqlRunner> = {
       return super.fail(...args);
     }
   },
+  /** Treats every stored sleep as over when replaying it, whatever its wake time (T8). */
+  'sleep-always-over': class extends SqlRunner {
+    override sleepOver(): boolean {
+      return true;
+    }
+  },
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
