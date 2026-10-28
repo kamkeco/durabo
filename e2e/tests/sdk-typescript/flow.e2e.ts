@@ -250,6 +250,31 @@ test.describe('typescript sdk: control flow', () => {
     expect(await fxSummary(fx, id)).toEqual({ 's/done@1': 25, 'last/done@2': 1 });
   });
 
+  test('a sleep replayed before its wake time suspends again until that same time (cancelled while asleep, then resumed)', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'repeat', { ms: 4000 }); // x, x, sleep 4 s, x
+    await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
+    const wake = async (): Promise<string> => (await db.one<{ w: string }>("select value->>'wake_at' as w from ripresa_v1.checkpoints($1) where kind = 'sleep'", [id])).w;
+    const wakeAt = await wake();
+
+    // An administrator cancels the sleeping task, then resumes it: it runs again at once.
+    expect((await db.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).s).toBe('cancelled');
+    expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    await expect.poll(async () => (await attempts(db, id)).map((a) => a.outcome), { timeout: 10_000 }).toEqual(['suspended', 'suspended']);
+    // Asleep again until the recorded wake time, not for another 4 s from the replay.
+    const again = await db.one<{ state: string; run_at: Date }>('select state, run_at from ripresa.tasks where id = $1', [id]);
+    expect(again.state).toBe('scheduled');
+    expect(again.run_at.getTime()).toBe(Date.parse(wakeAt));
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await wake()).toBe(wakeAt);
+    expect(await taskRow(db, id)).toMatchObject({ result: [1, 2, 3] });
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@3': 1 });
+    const last = (await taskEffects(fx, id)).at(-1);
+    expect(last?.at.getTime()).toBeGreaterThanOrEqual(Date.parse(wakeAt));
+    expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended', 'succeeded']);
+  });
+
   test('sleepUntil wakes at an absolute time on the database clock', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const at = (await db.one<{ at: string }>("select ripresa.iso(clock_timestamp() + interval '2 seconds') as at")).at;
