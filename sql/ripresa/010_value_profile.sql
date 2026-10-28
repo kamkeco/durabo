@@ -228,6 +228,21 @@ begin
   return ripresa.check_timestamp(p_field, v_ts);
 end $$;
 
+create function ripresa.json_uuid(p_field text, p_value jsonb) returns uuid
+language plpgsql stable parallel safe
+as $$
+begin
+  if jsonb_typeof(p_value) is distinct from 'string' then
+    perform ripresa.invalid(p_field, 'must be a UUID string');
+  end if;
+  begin
+    return (p_value #>> '{}')::uuid;
+  exception when invalid_text_representation then
+    perform ripresa.invalid(p_field, 'must be a UUID string');
+  end;
+  return null;
+end $$;
+
 -- Durations in milliseconds: 0 to 100 years.
 create function ripresa.max_duration_ms() returns bigint
 language sql immutable parallel safe
