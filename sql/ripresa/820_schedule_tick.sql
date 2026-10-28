@@ -75,7 +75,8 @@ begin
     if v_f < v_on_time then
       -- Missed: due more than grace_ms ago. skip keeps none, latest keeps the latest unless one is
       -- on time, catch_up keeps the latest catch_up_max.
-      v_first := ripresa.schedule_next(p_s, v_on_time - interval '1 microsecond');
+      v_first := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone,
+        v_on_time - interval '1 microsecond');
       v_keep := case p_s.missed when 'skip' then 0
                                 when 'latest' then case when v_first <= p_now then 0 else 1 end
                                 else p_s.catch_up_max end;
@@ -90,7 +91,7 @@ begin
     -- On time: every occurrence up to now.
     while v_f is not null and v_f <= p_now and cardinality(v_due) < 10 loop
       v_due := v_due || v_f;
-      v_f := ripresa.schedule_next(p_s, v_f);
+      v_f := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_f);
     end loop;
     -- At most 10 a pass: the rest stay due for the next one.
     if cardinality(v_due) > 10 then
