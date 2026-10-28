@@ -1,5 +1,6 @@
-// Helpers for the engine's tests: a dedicated session on a virtual clock (ripresa.fake_now) with
-// typed calls to the ripresa_v1 functions, and a way to catch SQL errors.
+// Helpers for the engine's tests: a dedicated session on a virtual clock (ripresa.fake_now) or on
+// the database's real clock, with typed calls to the ripresa_v1 functions, and a way to catch SQL
+// errors.
 
 import type pg from 'pg';
 
@@ -84,6 +85,14 @@ export class Engine {
   static async open(db: TestDb, start: string = T0): Promise<Engine> {
     const engine = new Engine(await db.session(), start);
     await engine.setNow(start);
+    return engine;
+  }
+
+  /** A dedicated session on the database's real clock: ripresa.fake_now is unset. */
+  static async openRealClock(db: TestDb): Promise<Engine> {
+    const engine = new Engine(await db.session(), T0);
+    await engine.client.query("select set_config('ripresa.fake_now', '', false)");
+    engine.nowMs = Number.NaN;
     return engine;
   }
 
@@ -240,6 +249,134 @@ export class Engine {
       [taskId],
     );
   }
+}
+
+export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The seed of a generative test: RIPRESA_E2E_SEED when it's set, so a failure replays, else random. */
+export function seedFromEnv(): number {
+  const fromEnv = process.env.RIPRESA_E2E_SEED;
+  return fromEnv ? Number(fromEnv) >>> 0 : Math.floor(Math.random() * 2 ** 32);
+}
+
+/** A small seeded random generator (mulberry32): the same seed gives the same run. */
+export class Rng {
+  private state: number;
+
+  constructor(readonly seed: number) {
+    this.state = seed >>> 0;
+  }
+
+  /** A number in [0, 1). */
+  next(): number {
+    this.state = (this.state + 0x6d2b79f5) >>> 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  /** An integer from lo to hi, both included. */
+  int(lo: number, hi: number): number {
+    return lo + Math.floor(this.next() * (hi - lo + 1));
+  }
+
+  pick<T>(items: readonly T[]): T {
+    return items[this.int(0, items.length - 1)] as T;
+  }
+
+  chance(p: number): boolean {
+    return this.next() < p;
+  }
+}
+
+/** What an SDK in JavaScript makes of a JSON text it decodes and encodes again. */
+export function javascriptRoundTrip(text: string): string {
+  return JSON.stringify(JSON.parse(text));
+}
+
+/**
+ * What Python's json.loads then json.dumps make of a JSON text: a number without a fraction or
+ * exponent is an exact int, any other becomes a float printed by repr (shortest digits, an
+ * exponent below 1e-4 or from 1e16, ".0" on integral values).
+ */
+export function pythonRoundTrip(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i] as string;
+    if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      const token = (/^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i)) as RegExpExecArray)[0];
+      out += pythonNumber(token);
+      i += token.length;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
+function pythonNumber(token: string): string {
+  if (/^-?\d+$/.test(token)) return BigInt(token).toString();
+  const x = Number(token);
+  if (x === 0) return Object.is(x, -0) ? '-0.0' : '0.0';
+  const [mantissa, exponent] = x.toExponential().split('e') as [string, string];
+  const exp = Number(exponent);
+  const digits = mantissa.replace('-', '').replace('.', '');
+  const sign = x < 0 ? '-' : '';
+  if (exp < -4 || exp >= 16) {
+    const m = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits;
+    return `${sign}${m}e${exp < 0 ? '-' : '+'}${String(Math.abs(exp)).padStart(2, '0')}`;
+  }
+  if (exp >= digits.length - 1) return `${sign}${digits}${'0'.repeat(exp - digits.length + 1)}.0`;
+  if (exp >= 0) return `${sign}${digits.slice(0, exp + 1)}.${digits.slice(exp + 1)}`;
+  return `${sign}0.${'0'.repeat(-exp - 1)}${digits}`;
+}
+
+/** Every lease-owned function, with what it returns for a lost lease (`lost(name)`). */
+export const LEASE_OWNED: [string, (e: Engine, lease: Lease) => Promise<string>][] = [
+  ['renew', async (e, l) => (await e.renew([l]))[0]?.status ?? 'none'],
+  ['complete', (e, l) => e.complete(l, 'stale')],
+  ['fail', async (e, l) => (await e.fail(l)).status],
+  ['release', (e, l) => e.release(l)],
+  ['acknowledge_cancel', (e, l) => e.acknowledgeCancel(l)],
+  ['quarantine', (e, l) => e.quarantine(l)],
+  ['put_checkpoint', async (e, l) => (await e.putCheckpoint(l, 0, 'step', 's', { ok: 'stale' })).status],
+  ['sleep', async (e, l) => (await e.sleep(l, 0, 'nap', { delayMs: 60_000 })).status],
+];
+
+export const lost = (name: string) => (name === 'renew' ? 'lost' : 'lease_lost');
+
+/** Everything the engine stores about a task. */
+export async function snapshot(e: Engine, id: string) {
+  return e.one(
+    `select (select to_jsonb(t) from ripresa.tasks t where t.id = $1) as task,
+            (select jsonb_agg(to_jsonb(a) order by a.epoch) from ripresa.attempts a where a.task_id = $1) as attempts,
+            (select jsonb_agg(to_jsonb(c) order by c.seq) from ripresa.checkpoints c where c.task_id = $1) as checkpoints,
+            (select to_jsonb(l) from ripresa.leases l where l.task_id = $1) as lease`,
+    [id],
+  );
+}
+
+/** Waits until the database clock has passed a task's lease expiry, as `session` sees the lease. */
+export async function waitUntilLeaseExpired(
+  session: { query<R extends pg.QueryResultRow>(text: string, params?: unknown[]): Promise<R[]> },
+  taskId: string,
+): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    const rows = await session.query<{ past: boolean }>(
+      'select clock_timestamp() > l.expires_at as past from ripresa.leases as l where l.task_id = $1',
+      [taskId],
+    );
+    if (rows[0]?.past) return;
+    await pause(20);
+  }
+  throw new Error(`the lease of ${taskId} never expired`);
 }
 
 /** Waits until a backend is blocked on a lock. */

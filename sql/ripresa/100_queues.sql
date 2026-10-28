@@ -56,31 +56,36 @@ end $$;
 -- The delay before the retry that follows failure number p_failures (1 for the first), or NULL
 -- when the policy never retries. It reads a policy that ripresa.check_retry normalized; anything
 -- else raises, which tick turns into a quarantine.
+--
+-- The policy's numbers are exact decimals, and check_retry accepts any jitter from 0 to 1, such
+-- as 1e-1000, which no double holds, or 1e-323, whose product with random() underflows one. So the
+-- policy is read and the jitter applied in numeric; only the bounded backoff curve uses doubles,
+-- and only the final delay, bounded to 7 days, becomes an integer.
 create function ripresa.retry_delay_ms(p_retry jsonb, p_failures int) returns bigint
 language plpgsql volatile
 as $$
 declare
   v_kind text := p_retry ->> 'kind';
-  v_base float8;
-  v_factor float8;
-  v_max float8;
-  v_jitter float8;
+  v_base numeric;
+  v_factor numeric;
+  v_max numeric;
+  v_jitter numeric;
   v_exp float8;
-  v_delay float8;
+  v_delay numeric;
 begin
   if v_kind = 'none' then
     return null;
   elsif v_kind = 'fixed' then
-    v_delay := (p_retry ->> 'delay_ms')::float8;
+    v_delay := (p_retry ->> 'delay_ms')::numeric;
     if v_delay is null or v_delay < 0 or v_delay > ripresa.max_retry_delay_ms() then
       raise exception 'corrupt retry policy: %', p_retry;
     end if;
-    return v_delay::bigint;
+    return floor(v_delay)::bigint;
   elsif v_kind = 'exponential' then
-    v_base := (p_retry ->> 'base_ms')::float8;
-    v_factor := (p_retry ->> 'factor')::float8;
-    v_max := (p_retry ->> 'max_ms')::float8;
-    v_jitter := (p_retry ->> 'jitter')::float8;
+    v_base := (p_retry ->> 'base_ms')::numeric;
+    v_factor := (p_retry ->> 'factor')::numeric;
+    v_max := (p_retry ->> 'max_ms')::numeric;
+    v_jitter := (p_retry ->> 'jitter')::numeric;
     if v_base is null or v_base < 0 or v_base > ripresa.max_retry_delay_ms()
        or v_factor is null or v_factor < 1 or v_factor > 10
        or v_max is null or v_max < 0 or v_max > ripresa.max_retry_delay_ms()
@@ -91,14 +96,15 @@ begin
       v_delay := 0;
     else
       -- Compare logarithms, so factor^(failures − 1) is never computed when it would pass max_ms.
-      v_exp := greatest(p_failures - 1, 0) * ln(v_factor);
-      if v_exp >= ln(v_max / v_base) then
+      -- Base and max are at most 7 days and factor from 1 to 10, so these doubles stay in range.
+      v_exp := greatest(p_failures - 1, 0) * ln(v_factor::float8);
+      if v_exp >= ln(v_max::float8 / v_base::float8) then
         v_delay := v_max;
       else
-        v_delay := v_base * exp(v_exp);
+        v_delay := (v_base::float8 * exp(v_exp))::numeric;
       end if;
     end if;
-    v_delay := v_delay * (1 - v_jitter * random());
+    v_delay := v_delay * (1 - v_jitter * random()::numeric);
     return least(greatest(floor(v_delay), 0), ripresa.max_retry_delay_ms())::bigint;
   end if;
   raise exception 'corrupt retry policy: %', p_retry;
