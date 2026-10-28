@@ -177,7 +177,7 @@ export const INVARIANTS: readonly Invariant[] = [
                            WHERE s.task_id = a.task_id AND s.outcome = 'succeeded' AND s.epoch > a.epoch)`,
     ],
     requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.checkpoints', 'ripresa.audit', 'ripresa.waits', 'ripresa.messages'],
-    source: `${spec}#i3--waits-resolve-exactly-once-e06-provisional`,
+    source: `${spec}#i3--waits-resolve-at-most-once-e06-provisional`,
   },
   {
     // The JSON rules are common to every JSON value: depth <= 64 containers; every number, integer

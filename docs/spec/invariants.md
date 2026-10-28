@@ -15,9 +15,9 @@ Table and column names follow the engine's schema on `ws/engine-core` (commit 93
 
 | # | Invariant | Kind | SQL check | TLA+ property |
 |---|---|---|---|---|
-| I1 | at most one live lease per task; only the current epoch changes a running task | state + step | yes | `LeaseFencing!AtMostOneLiveLease`, `LeaseFencing!OnlyCurrentEpochWrites` |
-| I2 | a checkpoint is written either by the lease holder through the fence, or by a wait's resolver for exactly one open registration of that wait | step + history | yes (resolver rows: E06 tables) | `LeaseFencing!CheckpointsFenced` |
-| I3 | every wait resolves exactly once with a recorded outcome, and every replay sees it | state + history | yes (E06 tables) | `WaitMailbox!WaitResolvedOnce`, `WaitMailbox!NoLostWakeup`, `WaitMailbox!ReplaySeesOutcome`, `ChildCancel!ParentWokenOnce` |
+| I1 | at most one live lease per task; only the current epoch changes a running task; expired authority never revives | state + step | yes | `LeaseFencing!AtMostOneLiveLease`, `LeaseFencing!OnlyCurrentEpochWrites`, `LeaseFencing!ExpiredCallsFail`, `LeaseFencing!NoRevival` |
+| I2 | a checkpoint is written either by the lease holder through the fence, or by a wait's resolver for exactly one open registration of that wait | step + history | yes (resolver rows: E06 tables) | `LeaseFencing!CheckpointsFenced`, `WaitMailbox!CheckpointProvenance` |
+| I3 | every wait resolves at most once, with its outcome recorded as its checkpoint; no lost wake-up; resolution is eventual only given a deadline, a message, children finishing or a cancellation (E06, provisional) | state + history + liveness | yes (E06 tables) | `WaitMailbox!WaitResolvedOnce`, `WaitMailbox!NoLostWakeup`, `WaitMailbox!ReplaySeesOutcome`, `WaitMailbox!DeadlineWaitResolves`, `WaitMailbox!SentMessageWakes`, `ChildCancel!ParentWokenOnce` |
 | I4 | no task runs before its `run_at` by the database clock | state + history | yes | `LeaseFencing!NoRunBeforeDue` |
 | I5 | epochs only increase; suspending or releasing never uses up a retry | state + step | yes | `LeaseFencing!EpochMonotonic`, `LeaseFencing!FailuresCountOnlyFailures` |
 | I6 | a committed task is never lost; a rolled-back enqueue never becomes visible | history + liveness | with workbench records | `LeaseFencing!EventuallyTerminal`, `ChildCancel!CascadeTerminates` |
@@ -120,20 +120,21 @@ WHERE (c.task_id IS NULL AND EXISTS (SELECT 1 FROM ripresa.tasks t WHERE t.id = 
 
 A scenario that uses `continue_as_new` must take a new snapshot after it, since that deletes the task's rows on purpose.
 
-Absurd writes checkpoints without checking the lease; pgtask checks its fence without locking the task row, so a takeover can commit between the check and the write. The broken variants `LeaseFencingNoFence` and `LeaseFencingNoLock` reproduce both faults. The resolver half has no lease to check: what makes it safe is the waiting task's row lock and the open registration, the protocol `WaitMailbox` models (`NoLostWakeup`, with its two broken variants).
+Absurd writes checkpoints without checking the lease; pgtask checks its fence without locking the task row, so a takeover can commit between the check and the write. The broken variants `LeaseFencingNoFence` and `LeaseFencingNoLock` reproduce both faults. The resolver half has no lease to check: what makes it safe is the waiting task's row lock and the open registration, the protocol `WaitMailbox` models (`CheckpointProvenance`, and `NoLostWakeup` with its two broken variants).
 
-## I3 · Waits resolve exactly once (E06, provisional)
+## I3 · Waits resolve at most once (E06, provisional)
 
-**Statement.** Every wait a task registers (on a message, on child results, with or without a deadline):
+**Statement.** Every wait a task registers (T10: on a message or on children, with or without a deadline) is identified by its registration `(task_id, seq, epoch)`, and:
 
-1. is resolved exactly once, with outcome `value`, `timeout` or `cancelled`, by exactly one transaction;
-2. is resolved in the same transaction that writes the outcome as the wait's checkpoint, so every replay of that `seq` sees the recorded outcome and nothing else;
-3. is never left open while its wake source is present: if a matching message or the awaited child results exist when the waiter commits, the wait is resolved or the waiter didn't suspend (no lost wake-up);
-4. consumes at most one message, and a message is consumed by at most one wait.
+1. **at most once** (safety): it is resolved by at most one transaction, with outcome `value` (T11a), `timeout` (T11b) or `cancelled` (T11c), or dropped without an outcome (T11d, by a maintenance quarantine or a total deadline); never two of these, never twice;
+2. **recorded**: a resolution writes the outcome as the resolver checkpoint of `seq` in the transaction that closes the registration (I2), so every replay of that `seq` sees the outcome and nothing else. A dropped registration leaves `seq` empty: the resumed task's replay registers the wait again at the same `seq`, under a new epoch, and the messages it could take are still in the mailbox;
+3. **no lost wake-up** (state): once no transaction is in flight, no wait is open while its wake source is present: no queued message on the topic an open receive waits for, no open wait on children that have all finished;
+4. **messages**: each message is received by at most one wait, and each received value came from exactly one message;
+5. **eventually** (liveness, conditional): a wait with a deadline is resolved, since `tick` keeps running (A5, A6); a wait a message or a child's completion satisfies is resolved by that transaction; cancelling a waiting task resolves its wait `cancelled` and ends the task `cancelled` (T11c). A wait without a deadline that nothing satisfies and nobody cancels stays open for ever, and its task stays `waiting`: parked, visibly (G3). That is allowed, not a violation.
 
-A task leaving `waiting` other than through its wait (cancellation, a deadline, quarantine: OI-3) resolves the open wait with `cancelled` or leaves it to the resumed task, never both.
+Only a `waiting` task has an open wait, and it has exactly one: the one its latest attempt registered.
 
-**Kind.** State (3, and the consistency below); history (1, 4).
+**Kind.** History (1, 4); state (2's consistency, 3); liveness (5).
 
 **SQL check**, against E06's tables on `ws/waits` (27478fd; provisional until E06 is merged and revalidates them): `ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open, and `ripresa.messages (task_id, topic, position, payload, …)`, the messages not yet received. A resolved wait leaves no row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once.
 
@@ -186,7 +187,11 @@ WHERE a.outcome = 'waiting'
 
 Message cardinality, I3(4), is a history check: `receive` deletes the message it takes and keeps its payload only as its checkpoint, so no snapshot shows a message twice. The workbench records each send (target, topic, `position`) and each receive's checkpoint, and checks both directions: each sent message is received by at most one wait, and each received value came from exactly one sent message (the inverse provenance). Making that a plain query needs the receive's checkpoint to record the message's `position`, which E06 should consider when its tables settle.
 
-pgtask's protection against lost wake-ups is an undocumented foreign-key lock, and its result waits had none ([pgtask report §3](../../research/pgtask-report.md#3-waits-and-timeouts)). Ripresa's rule: the waiter and every waker serialise on the waiting task's row lock (state-machine T11). The broken variant `WaitMailboxNoLock` drops it, and TLC finds the lost wake-up.
+pgtask's protection against lost wake-ups is an undocumented foreign-key lock, and its result waits had none ([pgtask report §3](../../research/pgtask-report.md#3-waits-and-timeouts)). Ripresa's rule: the waiter and every waker serialise on the waiting task's row lock (state-machine T10, T11a–T11d). The broken variants `WaitMailboxWaiterNoLock` and `WaitMailboxSenderNoLock` drop it on either side, and `ChildCancelChildNoLock` for a child's completion; TLC finds the lost wake-up in each.
+
+**Isolation.** The lock alone is enough only under READ COMMITTED, where the statement that reads the mailbox or the children starts after the lock was granted. Under REPEATABLE READ or SERIALIZABLE a transaction reads through a snapshot taken at its first statement, possibly before it got the lock, and a lock without a write lets that stale snapshot act: the E06 review reproduced a permanent lost wake-up this way. The engine's rule, for every isolation level: **every operation that can affect a wait writes the waiting task's row before it reads what the wait depends on** (the mailbox, the children, the wait itself). Then, under REPEATABLE READ or SERIALIZABLE, a transaction whose snapshot predates another's write to that row fails with `40001` instead of acting on it, and the caller retries. `WaitMailbox` and `ChildCancel` model row locks and READ COMMITTED statement snapshots only; they say nothing about the other levels (traceability).
+
+E06's decisions refine this (coordinator, `epics/STATUS.md`): a wait on all children records each child's final state, result and error as of the resolution, one row per child in the caller's order and immutable afterwards, and a wait on the first child records its winner the same way; retention keeps a finished child while its parent isn't final and no resolved wait of the parent has recorded its outcome, so a recorded child result never points at a deleted row, and a missing child is an error, never a null success. The checks above will follow E06's final tables.
 
 ## I4 · Nothing runs before its time
 
