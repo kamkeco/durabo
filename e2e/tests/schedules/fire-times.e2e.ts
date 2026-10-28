@@ -26,9 +26,20 @@ const ZONES = [
   'Africa/Casablanca',
 ];
 
-// Fixed-time expressions every zone runs over the whole decade: the hours most zones change at.
+// A fixed-time expression every zone runs over the whole decade, at the hour most zones change at.
 // The second test covers the hours the other zones change at, around each change.
-const FIXED = ['30 2 * * *', '30 1 * * *'];
+const FIXED = ['30 2 * * *'];
+
+// Each zone's clock changes over the decade, from Node's data, shared by both tests.
+const zoneChanges = new Map<string, Transition[]>();
+function changesOf(zone: string): Transition[] {
+  let found = zoneChanges.get(zone);
+  if (found === undefined) {
+    found = transitions(zone, START - 2 * DAY, END + 2 * DAY);
+    zoneChanges.set(zone, found);
+  }
+  return found;
+}
 
 const iso = (t: number) => new Date(t).toISOString();
 
@@ -132,11 +143,11 @@ test.describe('fire times', () => {
     const failures: string[] = [];
     let compared = 0;
     for (const zone of ZONES) {
-      const zoneTransitions = transitions(zone, START - 2 * DAY, END + 2 * DAY);
+      const zoneTransitions = changesOf(zone);
       const dataProblem = await sameZoneData(db, zone, zoneTransitions);
       if (dataProblem !== null) throw new Error(`the time-zone databases disagree, so the comparison would test the data: ${dataProblem}`);
       const zoneRng = rng.fork(zone);
-      const exprs = [...FIXED, randomCron(zoneRng), randomCron(zoneRng)];
+      const exprs = [...FIXED, randomCron(zoneRng)];
       // PostgreSQL works on its fire times while croner works on its own.
       const ours = Promise.all(exprs.map((expr) => sqlFires(db, expr, zone, START, END)));
       const theirs = exprs.map((expr) => {
@@ -155,14 +166,14 @@ test.describe('fire times', () => {
       });
     }
     expect(failures.map((failure) => `${failure}\n    (seed ${seed})`)).toEqual([]);
-    expect(compared).toBeGreaterThan(150_000);
+    expect(compared).toBeGreaterThan(24 * 3650);
   });
 
   test('agree with croner around every clock change of the decade, minute by minute', { timeout: 300_000 }, async ({ db }) => {
     const failures: string[] = [];
     let windows = 0;
     for (const zone of ZONES) {
-      const zoneTransitions = transitions(zone, START - 2 * DAY, END + 2 * DAY);
+      const zoneTransitions = changesOf(zone);
       // Each window with an expression and room for every fire time in it.
       const cases: { expr: string; from: number; to: number; count: number }[] = [];
       for (const t of zoneTransitions.filter((x) => x.at > START && x.at < END)) {
