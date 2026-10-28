@@ -1,0 +1,157 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/integers",
+  "title": "integers up to ±(2^53 − 1) and finite fractions survive enqueue, checkpoint, replay by another worker and result",
+  "guarantees": [
+    "codec",
+    "T17"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "copy",
+        "returns": {
+          "max": 9007199254740991,
+          "min": -9007199254740991,
+          "zero": 0,
+          "minus_one": -1,
+          "half": 0.5,
+          "tiny": 1e-07,
+          "scaled": {
+            "$float": "9007199254740991.0"
+          },
+          "list": [
+            1,
+            2.25,
+            -3
+          ]
+        }
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "max": 9007199254740991,
+        "min": -9007199254740991,
+        "zero": 0,
+        "minus_one": -1,
+        "half": 0.5,
+        "tiny": 1e-07,
+        "scaled": {
+          "$float": "9007199254740991.0"
+        },
+        "list": [
+          1,
+          2.25,
+          -3
+        ]
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "after_checkpoint",
+      "op": 0
+    },
+    {
+      "do": "kill",
+      "runner": "A"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 30001
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 600000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "start",
+      "runner": "B"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "payload": {
+        "max": 9007199254740991,
+        "min": -9007199254740991,
+        "zero": 0,
+        "minus_one": -1,
+        "half": 0.5,
+        "tiny": 1e-07,
+        "scaled": {
+          "$float": "9007199254740991.0"
+        },
+        "list": [
+          1,
+          2.25,
+          -3
+        ]
+      },
+      "result": {
+        "copy": {
+          "max": 9007199254740991,
+          "min": -9007199254740991,
+          "zero": 0,
+          "minus_one": -1,
+          "half": 0.5,
+          "tiny": 1e-07,
+          "scaled": {
+            "$float": "9007199254740991.0"
+          },
+          "list": [
+            1,
+            2.25,
+            -3
+          ]
+        }
+      }
+    }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

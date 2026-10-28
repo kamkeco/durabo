@@ -1,0 +1,83 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "cancel/requested-then-complete",
+  "title": "a handler that completes after a cancellation was requested still succeeds",
+  "guarantees": [
+    "cancellation",
+    "T19"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "worker": {
+    "lease_ms": 3600000
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": 1
+      },
+      {
+        "op": "complete",
+        "result": "done anyway"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "after_checkpoint",
+      "op": 0
+    },
+    {
+      "do": "cancel",
+      "task": "t1",
+      "via": "suite",
+      "expect": "cancel_requested"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "attempts": [
+        "succeeded"
+      ]
+    }
+  }
+}

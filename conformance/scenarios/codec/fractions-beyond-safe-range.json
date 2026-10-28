@@ -1,0 +1,76 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/fractions-beyond-safe-range",
+  "title": "fractions beyond ±(2^53 − 1) are refused like integers",
+  "guarantees": [
+    "codec",
+    "T17"
+  ],
+  "pending": {
+    "waits_for": "the numeric profile (STATUS: numbers, finite with |n| <= 2^53 - 1, fractions too), from the engine fixer",
+    "reason": "the base engine still accepts any finite fraction"
+  },
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": null
+      }
+    ]
+  },
+  "tasks": {
+    "t-plus": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "$float": "9007199254740991.5"
+      }
+    },
+    "t-minus": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "x": {
+          "$float": "-9007199254740992.5"
+        }
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-plus",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-minus",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    }
+  ],
+  "expect": {
+    "t-plus": {
+      "state": "never enqueued"
+    },
+    "t-minus": {
+      "state": "never enqueued"
+    }
+  }
+}

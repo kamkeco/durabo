@@ -81,6 +81,7 @@ class Connection {
   #app = '';
   #outbox: Buffer[] = [];
   #injecting = false;
+  #losing: WireCall | undefined;
   #clock: string | null | undefined = undefined;
   #status = 'I';
   #expect: Expect[] = [];
@@ -261,8 +262,18 @@ class Connection {
         }
         continue;
       }
-      this.#client.write(msg);
+      const head = this.#expect[0];
+      const target = head?.kind === 'execute' || head?.kind === 'query' ? head.call : undefined;
+      if (target !== undefined && this.#proxy.takeLostReply(this.#app, target)) this.#losing = target;
+      if (this.#losing === undefined) this.#client.write(msg);
       this.#observe(type, msg.subarray(5));
+      if (this.#losing !== undefined && type === 'Z') {
+        // The server answered and committed; the client never hears it: its connection just dies.
+        this.#losing = undefined;
+        this.#client.resetAndDestroy();
+        this.#server.destroy();
+        return;
+      }
     }
   }
 
@@ -371,6 +382,7 @@ export class RecordingProxy {
   clockError: string | undefined;
   readonly #server: net.Server;
   readonly #connections = new Set<Connection>();
+  readonly #lostReplies: Array<{ app: string; fn: string }> = [];
   #next = 0;
   #port = 0;
 
@@ -394,6 +406,18 @@ export class RecordingProxy {
     u.hostname = '127.0.0.1';
     u.port = String(this.#port);
     return u.toString();
+  }
+
+  /** Arms a lost reply: the next `fn` call from application `app` runs, but its answer never arrives. */
+  loseReply(app: string, fn: string): void {
+    this.#lostReplies.push({ app, fn });
+  }
+
+  takeLostReply(app: string, call: WireCall): boolean {
+    const k = this.#lostReplies.findIndex((l) => l.app === app && new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${l.fn}\\b`, 'i').test(call.sql));
+    if (k < 0) return false;
+    this.#lostReplies.splice(k, 1);
+    return true;
   }
 
   setClock(instant: string | null): void {

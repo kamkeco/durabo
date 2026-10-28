@@ -236,7 +236,7 @@
       "properties": {
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
-                   "await_kill_point", "continue", "await_state", "await_handler", "advance_clock", "set_clock", "tick"]
+                   "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "advance_clock", "set_clock", "tick"]
         },
         "runner": { "$ref": "#/$defs/runner" },
         "worker": { "$ref": "#/$defs/worker" },
@@ -250,6 +250,7 @@
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
+        "call": { "description": "await_call and lose_reply: a ripresa_v1 function name.", "type": "string", "pattern": "^[a-z_]+$" },
         "op": { "type": "integer", "minimum": 0 },
         "attempt": { "type": "integer", "minimum": 1 },
         "state": { "type": "string" },

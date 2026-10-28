@@ -1,0 +1,132 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "sleep/durable-sleep",
+  "title": "a durable sleep suspends the task without using an attempt and resumes after its wake time, replaying the steps before it",
+  "guarantees": [
+    "T8",
+    "T9",
+    "T10"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": {
+          "seat": "12A"
+        }
+      },
+      {
+        "op": "sleep",
+        "name": "cool-off",
+        "delay_ms": 60000
+      },
+      {
+        "op": "step",
+        "name": "charge",
+        "returns": 4200
+      },
+      {
+        "op": "complete",
+        "result": {
+          "booked": true
+        }
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 59999
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "attempts": [
+        "suspended",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "step",
+          "name": "reserve",
+          "attempt": 1
+        },
+        {
+          "seq": 1,
+          "kind": "sleep",
+          "name": "cool-off",
+          "value": {
+            "wake_at": "2030-01-01T00:01:00.000000Z"
+          },
+          "attempt": 1
+        },
+        {
+          "seq": 2,
+          "kind": "step",
+          "name": "charge",
+          "attempt": 2
+        }
+      ],
+      "effects": {
+        "reserve": 1,
+        "charge": 1
+      }
+    }
+  }
+}

@@ -1,0 +1,138 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/clock-jumps-forward",
+  "title": "the database clock jumps past the lease while the holder waits: its checkpoint is refused, the task is retried",
+  "guarantees": [
+    "T1",
+    "T3",
+    "T9"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": {
+          "seat": "12A"
+        }
+      },
+      {
+        "op": "step",
+        "name": "charge",
+        "returns": 4200
+      },
+      {
+        "op": "complete",
+        "result": {
+          "booked": true
+        }
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "after_effect",
+      "op": 0
+    },
+    {
+      "do": "advance_clock",
+      "ms": 3600000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t1",
+      "attempt": 1,
+      "outcome": "lease_lost"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 600000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "attempts": [
+        "lost",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "step",
+          "name": "reserve",
+          "value": {
+            "ok": {
+              "seat": "12A"
+            }
+          },
+          "attempt": 2
+        },
+        {
+          "seq": 1,
+          "kind": "step",
+          "name": "charge",
+          "value": {
+            "ok": 4200
+          },
+          "attempt": 2
+        }
+      ],
+      "effects": {
+        "reserve": 2,
+        "charge": 1
+      }
+    }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

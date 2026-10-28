@@ -248,6 +248,19 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       now = await clock.set(String(a.at));
       recording.setClock(now);
     },
+    lose_reply: async (a) => {
+      recording.loseReply(`conformance-${String(a.runner ?? 'A')}`, String(a.call));
+    },
+    await_call: async (a) => {
+      const from = recording.calls.length;
+      const app = `conformance-${String(a.runner ?? 'A')}`;
+      const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\b`, 'i');
+      const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      while (!recording.calls.slice(from).some((c) => c.app === app && c.done && pattern.test(c.sql))) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call within ${num(a.timeout_ms) ?? awaitMs} ms`);
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    },
     tick: async () => {
       await session.query('select * from ripresa_v1.tick()');
     },

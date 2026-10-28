@@ -1,0 +1,163 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/timestamps",
+  "title": "run_at accepts ISO 8601 with an offset or Z from 1970-01-01 to 9999-12-31, and refuses the rest",
+  "guarantees": [
+    "codec",
+    "timeouts",
+    "T8",
+    "T17"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": "ran"
+      }
+    ]
+  },
+  "tasks": {
+    "t-offset": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "2030-01-01T02:00:00+02:00"
+      }
+    },
+    "t-epoch": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "1970-01-01T00:00:00Z"
+      }
+    },
+    "t-last-day": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "9999-12-31T00:00:00Z"
+      }
+    },
+    "t-after-last": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "9999-12-31T00:00:00.001Z"
+      }
+    },
+    "t-before-epoch": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "1969-12-31T23:59:59.999Z"
+      }
+    },
+    "t-no-offset": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "2030-01-01T00:00:00"
+      }
+    },
+    "t-not-a-time": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "run_at": "tomorrow"
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-offset"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-epoch"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-last-day"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-after-last",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-before-epoch",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-no-offset",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-not-a-time",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "await_state",
+      "task": "t-offset",
+      "state": "succeeded"
+    },
+    {
+      "do": "await_state",
+      "task": "t-epoch",
+      "state": "succeeded"
+    },
+    {
+      "do": "await_state",
+      "task": "t-last-day",
+      "state": "scheduled"
+    }
+  ],
+  "expect": {
+    "t-offset": {
+      "state": "succeeded"
+    },
+    "t-epoch": {
+      "state": "succeeded"
+    },
+    "t-last-day": {
+      "state": "scheduled"
+    },
+    "t-after-last": {
+      "state": "never enqueued"
+    },
+    "t-before-epoch": {
+      "state": "never enqueued"
+    },
+    "t-no-offset": {
+      "state": "never enqueued"
+    },
+    "t-not-a-time": {
+      "state": "never enqueued"
+    }
+  }
+}

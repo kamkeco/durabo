@@ -1,0 +1,93 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/lost-reply-replayed",
+  "title": "a lease-owned call whose reply was lost is answered again with its original outcome when retried",
+  "guarantees": [
+    "T1",
+    "T11"
+  ],
+  "pending": {
+    "waits_for": "replayed answers for lease-owned calls (OI-15), from the engine fixer",
+    "reason": "the base engine answers the retried complete with lease_lost, so the worker can't tell it succeeded"
+  },
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": {
+          "seat": "12A"
+        }
+      },
+      {
+        "op": "step",
+        "name": "charge",
+        "returns": 4200
+      },
+      {
+        "op": "complete",
+        "result": {
+          "booked": true
+        }
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "before_complete"
+    },
+    {
+      "do": "lose_reply",
+      "runner": "A",
+      "call": "complete"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t1",
+      "outcome": "completed"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "attempts": [
+        "succeeded"
+      ]
+    }
+  }
+}

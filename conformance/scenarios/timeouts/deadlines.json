@@ -1,0 +1,203 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/deadlines",
+  "title": "deadlines of zero have passed at once; a century is accepted; negative, NaN, infinite, fractional and longer ones are refused",
+  "guarantees": [
+    "timeouts",
+    "T17"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": "ran"
+      }
+    ]
+  },
+  "tasks": {
+    "t-start-zero": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "start_ms": 0
+        }
+      }
+    },
+    "t-total-zero": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "total_ms": 0
+        }
+      }
+    },
+    "t-total-century": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "total_ms": 3153600000000
+        }
+      }
+    },
+    "t-start-negative": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "start_ms": -1
+        }
+      }
+    },
+    "t-run-nan": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "run_ms": {
+            "$float": "NaN"
+          }
+        }
+      }
+    },
+    "t-progress-infinite": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "progress_ms": {
+            "$float": "Infinity"
+          }
+        }
+      }
+    },
+    "t-total-too-long": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "total_ms": 3153600000001
+        }
+      }
+    },
+    "t-run-fraction": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "run_ms": 0.5
+        }
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "enqueue",
+      "task": "t-start-zero",
+      "via": "suite"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-total-zero",
+      "via": "suite"
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-total-century"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-start-negative",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-run-nan",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-progress-infinite",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-total-too-long",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-run-fraction",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "await_state",
+      "task": "t-total-century",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t-start-zero": {
+      "state": "failed",
+      "epoch": 0,
+      "error": {
+        "type": "deadline_exceeded",
+        "deadline": "start"
+      }
+    },
+    "t-total-zero": {
+      "state": "failed",
+      "epoch": 0,
+      "error": {
+        "type": "deadline_exceeded",
+        "deadline": "total"
+      }
+    },
+    "t-total-century": {
+      "state": "succeeded"
+    },
+    "t-start-negative": {
+      "state": "never enqueued"
+    },
+    "t-run-nan": {
+      "state": "never enqueued"
+    },
+    "t-progress-infinite": {
+      "state": "never enqueued"
+    },
+    "t-total-too-long": {
+      "state": "never enqueued"
+    },
+    "t-run-fraction": {
+      "state": "never enqueued"
+    }
+  }
+}

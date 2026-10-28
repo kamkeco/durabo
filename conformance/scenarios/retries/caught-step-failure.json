@@ -1,0 +1,131 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "retries/caught-step-failure",
+  "title": "a step failure the handler catches is checkpointed, and a replay re-raises it without running the step",
+  "guarantees": [
+    "retries",
+    "T2"
+  ],
+  "error_types": [
+    "NotFound",
+    "Flaky"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "lookup",
+        "raises": {
+          "error": {
+            "type": "NotFound",
+            "message": "no such customer"
+          },
+          "retryable": true
+        },
+        "caught": true
+      },
+      {
+        "op": "step",
+        "name": "create",
+        "returns": {
+          "customer": 7
+        }
+      },
+      {
+        "op": "fail",
+        "error": {
+          "type": "Flaky",
+          "message": "try again"
+        },
+        "retryable": true,
+        "on_attempts": [
+          1
+        ]
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "retry": {
+          "kind": "fixed",
+          "delay_ms": 0
+        }
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "failures": 1,
+      "result": {
+        "create": {
+          "customer": 7
+        }
+      },
+      "attempts": [
+        "failed",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "step",
+          "name": "lookup",
+          "value": {
+            "error": {
+              "type": "NotFound",
+              "message": "no such customer"
+            }
+          },
+          "attempt": 1
+        },
+        {
+          "seq": 1,
+          "kind": "step",
+          "name": "create",
+          "value": {
+            "ok": {
+              "customer": 7
+            }
+          },
+          "attempt": 1
+        }
+      ],
+      "effects": {
+        "lookup": 1,
+        "create": 1
+      }
+    }
+  }
+}
