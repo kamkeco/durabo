@@ -34,8 +34,11 @@ export interface BackendState {
   readonly query: string | null;
 }
 
-/** Reads one backend's state on another connection (the pool). Undefined when the backend is gone. */
-export async function backendState(db: TestDb, pid: number): Promise<BackendState | undefined> {
+/**
+ * Reads one backend's state on another connection (the pool). Undefined when the backend is gone.
+ * `signal` cancels the read (waitUntil passes one to its probes).
+ */
+export async function backendState(db: TestDb, pid: number, signal?: AbortSignal): Promise<BackendState | undefined> {
   const rows = await db.query<{
     state: string | null;
     wait_event_type: string | null;
@@ -46,6 +49,7 @@ export async function backendState(db: TestDb, pid: number): Promise<BackendStat
     `select state, wait_event_type, wait_event, pg_blocking_pids(pid) as blocked_by, query
        from pg_stat_activity where pid = $1`,
     [pid],
+    { signal },
   );
   const row = rows[0];
   if (row === undefined) return undefined;
@@ -86,8 +90,8 @@ export async function expectBlocked(db: TestDb, pid: number, options: BlockedOpt
   const want = `${options.on === undefined ? 'a lock' : `a ${options.on} lock`}${byPid === undefined ? '' : ` held by ${holder}`}`;
   let last: BackendState | undefined;
   return waitUntil(
-    async () => {
-      last = await backendState(db, pid);
+    async (signal) => {
+      last = await backendState(db, pid, signal);
       if (last === undefined) throw new Error(`${label} has no backend: its connection is gone`);
       const blocked =
         last.waitEventType === 'Lock' &&
@@ -259,8 +263,8 @@ export class Gate {
     return this.#open;
   }
 
-  /** Pids of the backends waiting at this gate. */
-  async waiters(): Promise<number[]> {
+  /** Pids of the backends waiting at this gate. `signal` cancels the read. */
+  async waiters(signal?: AbortSignal): Promise<number[]> {
     const rows = await this.#db.query<{ pid: number }>(
       `select pid from pg_locks
         where locktype = 'advisory' and not granted and objsubid = 2
@@ -268,6 +272,7 @@ export class Gate {
           and database = (select oid from pg_database where datname = current_database())
         order by pid`,
       [GATE_NAMESPACE, this.id],
+      { signal },
     );
     return rows.map((row) => row.pid);
   }
@@ -289,8 +294,8 @@ export class Gate {
   async waitForWaiters(count: number, options: { timeoutMs?: number } = {}): Promise<number[]> {
     let last: number[] = [];
     return waitUntil(
-      async () => {
-        last = await this.waiters();
+      async (signal) => {
+        last = await this.waiters(signal);
         return last.length >= count ? last : undefined;
       },
       () => `gate ${this.label} has ${last.length} waiter(s) (${last.join(', ') || 'none'}), waiting for ${count}`,

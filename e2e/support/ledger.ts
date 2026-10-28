@@ -155,14 +155,19 @@ export class Ledger implements EvidenceSource {
   }
 
   /** Recorded entries in recording order, optionally of one effect and phase. */
-  async entries(effect?: string, filter: FxFilter = {}): Promise<FxEntry[]> {
+  entries(effect?: string, filter: FxFilter = {}): Promise<FxEntry[]> {
+    return this.#entries(effect, filter);
+  }
+
+  async #entries(effect: string | undefined, filter: FxFilter, signal?: AbortSignal): Promise<FxEntry[]> {
     const phase = filter.phase ?? (effect === undefined ? '*' : 'done');
     const rows = await this.#db.query<FxRow>(
       `select id, effect, phase, task_id, attempt, pid, source, detail, at from e2e.fx
-        where ($1::text is null or effect = $1) and ($2::text = '*' or phase = $2)
-          and ($3::text is null or task_id = $3)
-        order by id`,
+          where ($1::text is null or effect = $1) and ($2::text = '*' or phase = $2)
+            and ($3::text is null or task_id = $3)
+          order by id`,
       [effect ?? null, phase, filter.taskId ?? null],
+      { signal },
     );
     return rows.map(toEntry);
   }
@@ -177,8 +182,8 @@ export class Ledger implements EvidenceSource {
     const count = options.count ?? 1;
     let seen = 0;
     return waitUntil(
-      async () => {
-        const entries = await this.entries(effect, options);
+      async (signal) => {
+        const entries = await this.#entries(effect, options, signal);
         seen = entries.length;
         return entries.length >= count ? entries : undefined;
       },

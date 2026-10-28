@@ -22,6 +22,8 @@ import { fileURLToPath } from 'node:url';
 import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
+import { backendPidOf, signalBackend } from '../support/backends.ts';
+
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
 export const ADMIN_URL =
@@ -331,6 +333,15 @@ export async function ensureTemplate(): Promise<string> {
   return template;
 }
 
+export interface QueryOptions {
+  /**
+   * Abandons the statement when aborted: it's cancelled on the server (pg_cancel_backend, from a
+   * separate connection), its connection is dropped from the pool, and the call rejects. waitUntil
+   * hands each probe one.
+   */
+  readonly signal?: AbortSignal | undefined;
+}
+
 export interface TestDb {
   /** The database name, unique to this test attempt. */
   readonly name: string;
@@ -344,9 +355,9 @@ export interface TestDb {
   /** A small pool for ordinary queries. */
   readonly pool: pg.Pool;
   /** Runs one statement on the pool and returns its rows. */
-  query<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[]): Promise<R[]>;
+  query<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[], options?: QueryOptions): Promise<R[]>;
   /** Runs one statement and returns its single row, failing when there is not exactly one. */
-  one<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[]): Promise<R>;
+  one<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[], options?: QueryOptions): Promise<R>;
   /**
    * A dedicated session, for tests that need their own transaction or lock state (interleavings,
    * LISTEN). Closed automatically at teardown.
@@ -361,15 +372,42 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   await withAdmin((admin) => admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template)}`));
   const directUrl = urlFor(name);
   const url = workerUrlFor(name);
-  const pool = new pg.Pool({ connectionString: directUrl, max: 8 });
+  // The connect timeout also bounds waiting for a free pool client.
+  const pool = new pg.Pool({ connectionString: directUrl, max: 8, connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
   // An idle connection whose backend dies (a fault test terminated it, a reset proxy) emits
   // 'error', which would crash the e2e worker without a listener. The next query on it fails
   // instead, where the test can see it.
   pool.on('error', () => {});
   const sessions = new Set<pg.Client>();
 
-  const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = []): Promise<R[]> =>
-    (await pool.query<R>(text, params)).rows;
+  const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
+    const { signal } = options;
+    if (signal === undefined) return (await pool.query<R>(text, params)).rows;
+    signal.throwIfAborted();
+    const client = await pool.connect();
+    if (signal.aborted) {
+      client.release();
+      signal.throwIfAborted();
+    }
+    let cancelling: Promise<unknown> | undefined;
+    const cancel = (): void => {
+      const pid = backendPidOf(client);
+      cancelling = pid === undefined ? Promise.resolve() : signalBackend(directUrl, pid, 'cancel').catch(() => false);
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    try {
+      return (await client.query<R>(text, params)).rows;
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      if (cancelling === undefined) {
+        client.release();
+      } else {
+        // Never back into the pool: a cancel still on its way would hit the next statement.
+        await cancelling;
+        client.release(true);
+      }
+    }
+  };
 
   return {
     name,
@@ -377,13 +415,13 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     directUrl,
     pool,
     query,
-    async one<R extends pg.QueryResultRow>(text: string, params: unknown[] = []): Promise<R> {
-      const rows = await query<R>(text, params);
+    async one<R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R> {
+      const rows = await query<R>(text, params, options);
       if (rows.length !== 1) throw new Error(`expected one row, got ${rows.length}: ${text}`);
       return rows[0] as R;
     },
     async session(): Promise<pg.Client> {
-      const client = new pg.Client({ connectionString: directUrl });
+      const client = new pg.Client({ connectionString: directUrl, connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
       client.on('error', () => {});
       await client.connect();
       sessions.add(client);

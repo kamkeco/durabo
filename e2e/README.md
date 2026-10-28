@@ -72,6 +72,10 @@ Rules of thumb:
 - Every wait has a deadline well under the test timeout (300 s), and says what it waited for.
   Use the fixtures' waits (`waitForLine`, `fx.waitFor`, `expectBlocked`, `waitUntil` from
   `support/wait.ts`) or `expect.poll`, never a bare `sleep` to let something happen.
+  `waitUntil` keeps its deadline even when a probe is stuck (on a lock, behind a blackhole): the
+  probe is abandoned at the deadline, the error gives the time that really passed, and the
+  `AbortSignal` handed to the probe aborts, so pass it on to cancel the probe's statement:
+  `waitUntil((signal) => db.query(sql, params, { signal }), 'what it waits for')`.
 - A failing test's error carries what the fixtures saw: the tail of every process's output (the
   full logs are written under `e2e/.e2e/logs/` and named in the message), proxy modes and traffic,
   each session's lock waits, the virtual clock, and the latest ledger entries. A test that hits
@@ -96,6 +100,8 @@ test('enqueue returns a task id', async ({ db }) => {
 ```
 
 `db.url` is the database's URL for worker processes, `db.query` and `db.one` run on a small pool.
+Given `{ signal }` as a third argument, a statement is cancelled on the server when the signal
+aborts (pg_cancel_backend from a separate connection) and its connection leaves the pool.
 
 With `RIPRESA_TEST_POOLER_URL` set (for example a PgBouncer in transaction mode), `db.url` reaches
 the test database through the pooler: the pooler URL with the database name substituted, so the

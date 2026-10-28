@@ -11,34 +11,88 @@ export interface WaitOptions {
   readonly intervalMs?: number;
 }
 
+/** How long `describe` may take to say what was awaited, once the wait has timed out. */
+const DESCRIBE_TIMEOUT_MS = 2_000;
+
+const TIMED_OUT = Symbol('timed out');
+
+type Settled<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown };
+
+/** How `promise` settled, or TIMED_OUT when it hadn't after `ms`. Never rejects. */
+async function settleWithin<T>(promise: PromiseLike<T>, ms: number): Promise<Settled<T> | typeof TIMED_OUT> {
+  let timer: NodeJS.Timeout | undefined;
+  const settled = Promise.resolve(promise).then(
+    (value): Settled<T> => ({ ok: true, value }),
+    (error: unknown): Settled<T> => ({ ok: false, error }),
+  );
+  const expired = new Promise<typeof TIMED_OUT>((resolve) => {
+    timer = setTimeout(() => resolve(TIMED_OUT), Math.max(0, ms));
+  });
+  try {
+    return await Promise.race([settled, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** True when `promise` settles (resolves or rejects) within `ms`. Never rejects. */
+export async function settlesWithin(promise: PromiseLike<unknown>, ms: number): Promise<boolean> {
+  return (await settleWithin(promise, ms)) !== TIMED_OUT;
+}
+
+async function describeWithin(describe: () => string | Promise<string>): Promise<string> {
+  const outcome = await settleWithin(Promise.resolve().then(describe), DESCRIBE_TIMEOUT_MS);
+  if (outcome === TIMED_OUT) return `(no description: describe() took over ${DESCRIBE_TIMEOUT_MS} ms)`;
+  return outcome.ok ? outcome.value : `(no description: ${(outcome.error as Error)?.message ?? String(outcome.error)})`;
+}
+
 /**
  * Calls `probe` until it returns something other than `undefined`, and returns that. After the
- * deadline it throws an error built from `describe` (called once, at the end) and the last probe
- * error, if the probe threw.
+ * deadline it throws an error built from `describe` (called once, at the end), the last probe
+ * error, if the probe threw, and the time that really passed.
+ *
+ * Each probe races the time left. A probe still running at the deadline (a query blocked on a
+ * lock, a connection into a blackhole) is abandoned, and the AbortSignal it was given is aborted
+ * so it can cancel what it started: `db.query(sql, params, { signal })` cancels its statement on
+ * the server.
  */
 export async function waitUntil<T>(
-  probe: () => T | undefined | Promise<T | undefined>,
+  probe: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
   describe: string | (() => string | Promise<string>),
   options: WaitOptions = {},
 ): Promise<T> {
   const timeoutMs = options.timeoutMs ?? 10_000;
   const intervalMs = options.intervalMs ?? 25;
-  const deadline = Date.now() + timeoutMs;
+  const started = Date.now();
+  const deadline = started + timeoutMs;
   let lastError: unknown;
+  let abandonedAfterMs: number | undefined;
   for (;;) {
-    try {
-      const value = await probe();
-      if (value !== undefined) return value;
+    const controller = new AbortController();
+    const probeStarted = Date.now();
+    const outcome = await settleWithin(
+      Promise.resolve().then(() => probe(controller.signal)),
+      deadline - probeStarted,
+    );
+    if (outcome === TIMED_OUT) {
+      abandonedAfterMs = Date.now() - probeStarted;
+      controller.abort(new Error(`the wait timed out after ${Date.now() - started} ms`));
+      break;
+    }
+    if (outcome.ok) {
+      if (outcome.value !== undefined) return outcome.value;
       lastError = undefined;
-    } catch (error) {
-      lastError = error;
+    } else {
+      lastError = outcome.error;
     }
     if (Date.now() >= deadline) break;
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
   }
-  const what = typeof describe === 'string' ? describe : await describe();
-  const cause = lastError === undefined ? '' : `; last error: ${(lastError as Error).message ?? String(lastError)}`;
-  throw new Error(`timed out after ${timeoutMs} ms: ${what}${cause}`);
+  const elapsed = Date.now() - started;
+  const what = typeof describe === 'string' ? describe : await describeWithin(describe);
+  const cause = lastError === undefined ? '' : `; last error: ${(lastError as Error)?.message ?? String(lastError)}`;
+  const stuck = abandonedAfterMs === undefined ? '' : `; the last probe was still running after ${abandonedAfterMs} ms and was abandoned`;
+  throw new Error(`timed out after ${elapsed} ms: ${what}${cause}${stuck}`);
 }
 
 /** Awaits a promise that must reject, and returns its error. Fails when it resolves. */
