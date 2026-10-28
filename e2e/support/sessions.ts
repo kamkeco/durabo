@@ -9,6 +9,8 @@
 // - a gate (an advisory-lock barrier): the session, or any process, runs `gate.sql` where it
 //   should wait, and passes when the test opens the gate.
 
+import { randomBytes } from 'node:crypto';
+
 import type pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
@@ -35,8 +37,9 @@ export interface BackendState {
 }
 
 /**
- * Reads one backend's state on another connection (the pool). Undefined when the backend is gone.
- * `signal` cancels the read (waitUntil passes one to its probes).
+ * Reads one backend's state on another connection (the pool). Undefined when the backend is gone,
+ * or isn't the test database's: the server is shared, so a pid can belong to another worktree's
+ * backend. `signal` cancels the read (waitUntil passes one to its probes).
  */
 export async function backendState(db: TestDb, pid: number, signal?: AbortSignal): Promise<BackendState | undefined> {
   const rows = await db.query<{
@@ -47,7 +50,7 @@ export async function backendState(db: TestDb, pid: number, signal?: AbortSignal
     query: string | null;
   }>(
     `select state, wait_event_type, wait_event, pg_blocking_pids(pid) as blocked_by, query
-       from pg_stat_activity where pid = $1`,
+       from pg_stat_activity where pid = $1 and datname = current_database()`,
     [pid],
     { signal },
   );
@@ -61,6 +64,47 @@ export async function backendState(db: TestDb, pid: number, signal?: AbortSignal
     blockedBy: row.blocked_by,
     query: row.query,
   };
+}
+
+/**
+ * An application_name for a process under test that no other run uses at the same time:
+ * `claimer-4f2a9c`. Hand it to the process in its URL (`?application_name=`), then find its backend
+ * with `waitForBackend`.
+ */
+export function uniqueApplicationName(label: string): string {
+  return `${label}-${randomBytes(3).toString('hex')}`;
+}
+
+/**
+ * Pids of the test database's backends named `applicationName`, oldest first. Only this database's:
+ * every worktree shares the server, and runs the same scenarios under the same names.
+ */
+export async function backendsNamed(db: TestDb, applicationName: string, signal?: AbortSignal): Promise<number[]> {
+  const rows = await db.query<{ pid: number }>(
+    `select pid from pg_stat_activity
+      where datname = current_database() and application_name = $1
+      order by backend_start, pid`,
+    [applicationName],
+    { signal },
+  );
+  return rows.map((row) => row.pid);
+}
+
+/**
+ * Waits until exactly one backend of the test database is named `applicationName` (a worker
+ * process's, say), and returns its pid. Two at once is an error: give each process its own name.
+ */
+export async function waitForBackend(db: TestDb, applicationName: string, options: { timeoutMs?: number } = {}): Promise<number> {
+  let seen: number[] = [];
+  return waitUntil(
+    async (signal) => {
+      seen = await backendsNamed(db, applicationName, signal);
+      if (seen.length > 1) throw new Error(`${seen.length} backends are named ${JSON.stringify(applicationName)}: pids ${seen.join(', ')}`);
+      return seen[0];
+    },
+    () => `no backend of ${db.name} is named ${JSON.stringify(applicationName)}`,
+    { timeoutMs: options.timeoutMs ?? 10_000, intervalMs: 10 },
+  );
 }
 
 function describeState(state: BackendState | undefined): string {

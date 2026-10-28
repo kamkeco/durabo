@@ -187,11 +187,26 @@ test('a stalled statement resumes after a takeover', async ({ db, sessions }) =>
 
 `gate.sql` is `select pg_advisory_xact_lock_shared(15015, <id>)`: a process can run it at the
 point it should wait. `expectBlocked(db, pid, { by, on })` from `support/sessions.ts` asserts the
-same about any backend, such as a worker process's (find its pid in `pg_stat_activity`, by the
-`application_name` you gave its URL), and `sessions.adopt(client, label)` wraps a `db.session()`
-client the test already has. Gates use two-key advisory locks, which never collide with the engine's
-single-key ones. Each session is named in `pg_stat_activity.application_name`, and a failing test
-shows what each one was running and waiting on.
+same about any backend, such as a worker process's, and `sessions.adopt(client, label)` wraps a
+`db.session()` client the test already has. Gates use two-key advisory locks, which never collide
+with the engine's single-key ones. Each session is named in `pg_stat_activity.application_name`,
+and a failing test shows what each one was running and waiting on.
+
+To find a process's backend, give it a name of its own and look in the test database only: every
+worktree shares the server and runs the same scenarios under the same names, so a lookup by
+`application_name` alone can pick another run's backend.
+
+```ts
+const name = uniqueApplicationName('claimer');            // claimer-4f2a9c
+const url = new URL(db.url);
+url.searchParams.set('application_name', name);
+await procs.node('claimer', script, [], { env: { DATABASE_URL: url.toString() } });
+const pid = await waitForBackend(db, name);               // where datname = current_database()
+await expectBlocked(db, pid, { by: holder, on: 'transactionid' });
+```
+
+Any query of your own on `pg_stat_activity` or `pg_locks` needs the same filter
+(`datname = current_database()`, or `database = ...` for `pg_locks`).
 
 Gates made at once (`Promise.all`) get distinct keys. `open()` and `close()` are safe to repeat and
 to call at the same time (they apply one at a time, in call order), and each gives up after
