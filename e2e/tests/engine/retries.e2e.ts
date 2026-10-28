@@ -55,7 +55,9 @@ test.describe('retries', () => {
     for (let i = 0; i < 20; i++) {
       await e.enqueue('q', 'job', i, { retry: { kind: 'exponential', base_ms: 10_000, jitter: 0.5 } });
     }
-    for (const c of await e.claim('q', { limit: 20 })) {
+    const claimed = await e.claim('q', { limit: 20 });
+    expect(claimed).toHaveLength(20);
+    for (const c of claimed) {
       const failed = await e.fail(c);
       const delay = (failed.retry_at as Date).getTime() - e.now.getTime();
       expect(delay).toBeGreaterThan(4999);
