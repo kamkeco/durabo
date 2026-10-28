@@ -126,4 +126,31 @@ test.describe('python sdk: producers', () => {
       await admin((c) => c.query(`drop database if exists "${name}" with (force)`));
     }
   });
+
+  for (const [what, setup, message] of [
+    ['only protocol_range()', ['create schema ripresa_v1', 'create function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no ripresa.installation table'],
+    ['no installation record', ['create schema ripresa', 'create table ripresa.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'create schema ripresa_v1', 'create function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no installation record: the install never finished'],
+    ['a record without protocol_range()', ['create schema ripresa', 'create table ripresa.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'insert into ripresa.installation values (1, null, now())'], 'no ripresa_v1.protocol_range()'],
+  ] as const) {
+    test(`migrate refuses a partial install (${what}) and changes nothing`, { timeout: 60_000 }, async ({ python }) => {
+      const name = `t_${Date.now()}_pypart${randomBytes(3).toString('hex')}`;
+      await admin((c) => c.query(`create database "${name}"`));
+      try {
+        const url = urlFor(name);
+        await admin(async (c) => {
+          for (const sql of setup) await c.query(sql);
+        }, url);
+        const run = await python.run('producer.py', ['migrate', url]);
+        expect(run.code).toBe(4);
+        const out = parse(run.stdout) as { error: string; message: string };
+        expect(out.error).toBe('RipresaError');
+        expect(out.message).toContain(`partial or damaged Ripresa install (${message})`);
+        expect(out.message).toContain('drop the schemas ripresa and ripresa_v1');
+        const functions = await admin((c) => c.query("select count(*)::int as n from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'ripresa_v1'"), url);
+        expect(functions.rows[0]).toEqual({ n: setup.some((sql) => sql.includes('protocol_range')) ? 1 : 0 });
+      } finally {
+        await admin((c) => c.query(`drop database if exists "${name}" with (force)`));
+      }
+    });
+  }
 });

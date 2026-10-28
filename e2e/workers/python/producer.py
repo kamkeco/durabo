@@ -202,6 +202,9 @@ def migrate(dsn: str) -> int:
     except ripresa.ProtocolMismatch as exc:
         print(json.dumps({"error": "ProtocolMismatch", "message": str(exc)}))
         return 3
+    except ripresa.RipresaError as exc:
+        print(json.dumps({"error": type(exc).__name__, "message": str(exc)}))
+        return 4
     print(json.dumps({"installed": installed}))
     return 0
 

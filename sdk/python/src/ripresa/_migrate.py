@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -23,11 +23,34 @@ from ._sql import PROTOCOL_RANGE
 
 _LOCK: Final = "select pg_advisory_xact_lock(hashtext('ripresa.migrate'))"
 _STATE: Final = (
-    "select exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace"
-    "  where n.nspname = 'ripresa_v1' and p.proname = 'protocol_range') as installed,"
-    " exists (select 1 from pg_namespace where nspname in ('ripresa', 'ripresa_v1')) as has_schema"
+    "select exists (select 1 from pg_namespace where nspname in ('ripresa', 'ripresa_v1')) as has_schema,"
+    " to_regclass('ripresa.installation') is not null as has_record,"
+    " exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace"
+    "  where n.nspname = 'ripresa_v1' and p.proname = 'protocol_range') as has_protocol"
 )
+_INSTALLATION: Final = "select protocol from ripresa.installation"
 _HAS_INSTALLATION_ROW: Final = "select count(*) as n from ripresa.installation"
+_PARTIAL: Final = (
+    "the database holds a partial or damaged Ripresa install ({what}), which migrate() won't build on:"
+    " drop the schemas ripresa and ripresa_v1 (with everything in them) to install afresh, or restore"
+    " the database from a backup"
+)
+
+
+def installed(state: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | None) -> bool:
+    """True when the engine is installed (its installation record and ``protocol_range()`` are
+    there), False when the database has none of it; raises on anything in between."""
+    if not state["has_schema"]:
+        return False
+    if records is None:
+        raise RipresaError(_PARTIAL.format(what="no ripresa.installation table"))
+    if not records:
+        raise RipresaError(_PARTIAL.format(what="no installation record: the install never finished"))
+    if not state["has_protocol"]:
+        raise RipresaError(_PARTIAL.format(what="no ripresa_v1.protocol_range()"))
+    return True
+
+
 _RECORD: Final = (
     "insert into ripresa.installation (protocol, source_hash, installed_at) values (%s, %s, statement_timestamp())"
 )
@@ -79,12 +102,14 @@ async def migrate_async(conn: psycopg.AsyncConnection[Any], directory: Path | No
         await cur.execute(_STATE)
         state = await cur.fetchone()
         assert state is not None
-        if state["installed"]:
+        records: list[dict[str, Any]] | None = None
+        if state["has_record"]:
+            await cur.execute(_INSTALLATION)
+            records = await cur.fetchall()
+        if installed(state, records):
             await cur.execute(PROTOCOL_RANGE)
             check_protocol(await cur.fetchone())
             return False
-        if state["has_schema"]:
-            raise RipresaError("the database has a ripresa schema without protocol_range(): a broken install")
         files = engine_files(directory or sql_dir())
         for name, text in files:
             try:
@@ -113,12 +138,14 @@ def migrate_sync(conn: psycopg.Connection[Any], directory: Path | None = None) -
         cur.execute(_STATE)
         state = cur.fetchone()
         assert state is not None
-        if state["installed"]:
+        records: list[dict[str, Any]] | None = None
+        if state["has_record"]:
+            cur.execute(_INSTALLATION)
+            records = cur.fetchall()
+        if installed(state, records):
             cur.execute(PROTOCOL_RANGE)
             check_protocol(cur.fetchone())
             return False
-        if state["has_schema"]:
-            raise RipresaError("the database has a ripresa schema without protocol_range(): a broken install")
         files = engine_files(directory or sql_dir())
         for name, text in files:
             try:

@@ -40,7 +40,9 @@ async def main() -> None:
 
 Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
 producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`.
-`python -m ripresa migrate [DSN]` installs the engine from the command line.
+`python -m ripresa migrate [DSN]` installs the engine from the command line. `migrate()` installs
+it when the database has none, checks the protocol when it is installed (an installation record
+and `protocol_range()`), and refuses anything in between, a partial or damaged install, saying so.
 
 ## Producers
 
