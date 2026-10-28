@@ -188,11 +188,14 @@ export class SqlRunner {
       const free = this.options.concurrency - this.running.size;
       if (free <= 0) return this.options.poll_ms;
       const queue = this.options.queues[turn++ % this.options.queues.length]!;
+      const sent = Date.now();
       const { rows } = await this.pool.query<Claimed>(
         'select task_id, epoch::text, lease_token, task, payload from ripresa_v1.claim($1, $2, $3, $4, $5)',
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
-      // A claim reply that comes back after the worker started stopping is given back at once.
-      for (const row of rows) this.launch(row);
+      // A claim reply that took more than half the lease to arrive is given back without running
+      // the task (STATUS, SDK lease safety); so is one that arrives once the worker is stopping.
+      const late = Date.now() - sent > this.options.lease_ms / 2;
+      for (const row of rows) this.launch(row, late || this.stopping);
       return rows.length === 0 ? this.options.poll_ms : 0;
     });
   }
@@ -235,9 +238,10 @@ export class SqlRunner {
     }
   }
 
-  launch(row: Claimed): void {
+  launch(row: Claimed, giveBack = false): void {
     const lease: Lease = { taskId: row.task_id, epoch: row.epoch, token: row.lease_token };
     const running: Running = { lease, abort: new AbortController(), renewedAt: Date.now() };
+    if (giveBack) running.abort.abort(new Stop('released')); // released before the handler starts
     this.running.set(row.task_id, running);
     this.runTask(row, running)
       .catch((error: unknown) => {
@@ -257,6 +261,7 @@ export class SqlRunner {
     const at = (point: KillPoint, op?: number, name?: string): Promise<void> =>
       this.checkpointGate(point, lease, attempt, abort.signal, op, name);
     try {
+      if (abort.signal.aborted) throw abort.signal.reason as Error;
       await at('after_claim');
       const stored = await this.loadCheckpoints(lease.taskId);
       const instructions = this.instructionsFor(row.task);
