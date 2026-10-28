@@ -12,7 +12,9 @@ import type { App, TaskHandle } from './app.ts';
 import { clientConfig, isConnectionError, SDK_NAME, SDK_VERSION, workerLimits } from './conn.ts';
 import { Context } from './context.ts';
 import { isTransient, mapDbError, sqlstate, TRANSIENT_RETRIES, transientDelay } from './dberrors.ts';
-import { Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, Suspended, ValueProfileError, WorkerStopping } from './errors.ts';
+import {
+  Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, StepError, Suspended, ValueProfileError, WorkerStopping,
+} from './errors.ts';
 import { Leases } from './lease.ts';
 import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
 import { childLogger, describe, type Logger } from './log.ts';
@@ -318,8 +320,10 @@ export class Worker implements Runtime {
       await run.load(0);
       let payload: unknown;
       try {
-        payload = handle.decode(claimed.payload);
+        // The codec is user code: counted as running, so the lease rules see it (re-review R9).
+        payload = await run.invoke(() => handle.decode(claimed.payload), true);
       } catch (err) {
+        if (isControlFlow(err)) throw err;
         await run.undecodable('payload', err);
       }
       run.check();
@@ -356,9 +360,15 @@ export class Worker implements Runtime {
         }
         await run.checkReplayed(); // returning before the end of its history is nondeterminism
         await run.flushFailures(); // step failures the handler survived are part of its history
-        if ((await this.#finish(run, COMPLETE, [result])) === 'ok') {
-          this.logger.info(`task ${run.taskId} (${claimed.task}) succeeded, epoch ${claimed.epoch}`);
+        let status: string | null;
+        try {
+          status = await this.#finish(run, COMPLETE, [result], true);
+        } catch (err) {
+          // The engine refused the result (22023...): the task fails, not retried (re-review R8).
+          await this.#fail(run, err);
+          return;
         }
+        if (status === 'ok') this.logger.info(`task ${run.taskId} (${claimed.task}) succeeded, epoch ${claimed.epoch}`);
       }
     } catch (err) {
       if (isControlFlow(err)) {
@@ -442,7 +452,10 @@ export class Worker implements Runtime {
   }
 
   async #fail(run: Run, error: unknown): Promise<void> {
-    const retryable = !guard(() => error instanceof NonRetryableError || error instanceof ValueProfileError, false);
+    const retryable = !guard(
+      () => error instanceof NonRetryableError || error instanceof ValueProfileError || (error instanceof StepError && error.retryable === false),
+      false,
+    );
     const id = run.taskId;
     const attempt = run.claimed.epoch;
     const report = (json: string): Promise<Array<{ status: string; retry_at: Date | null }>> =>
@@ -477,12 +490,16 @@ export class Worker implements Runtime {
     }
   }
 
-  /** A final lease-owned call; returns its status, or null when it couldn't be made. */
-  async #finish(run: Run, sql: string, extra: unknown[]): Promise<string | null> {
+  /**
+   * A final lease-owned call; returns its status, or null when it couldn't be made. With `refusals`,
+   * a ValueProfileError (the engine refused an argument) is thrown instead.
+   */
+  async #finish(run: Run, sql: string, extra: unknown[], refusals = false): Promise<string | null> {
     let status: string | undefined;
     try {
       status = (await run.final(() => this.fetch<{ status: string }>(sql, [...fence(run.claimed), ...extra])))[0]?.status;
     } catch (err) {
+      if (refusals && err instanceof ValueProfileError) throw err;
       this.logger.error(`task ${run.taskId}: could not report its outcome: ${describe(err)}; the lease will expire`);
       return null;
     }

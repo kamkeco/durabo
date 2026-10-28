@@ -87,10 +87,13 @@ export class StepError extends RipresaError {
   override name = 'StepError';
   /** The original's type: an error's name, an object's class, or `typeof` (`symbol`, `function`). */
   readonly type: string;
+  /** False when the original was a NonRetryableError or a ValueProfileError: the task isn't retried for it. */
+  declare readonly retryable?: boolean;
 
-  constructor(type: string, message: string) {
+  constructor(type: string, message: string, retryable = true) {
     super(message);
     this.type = type;
+    if (!retryable) Object.defineProperty(this, 'retryable', { value: false, enumerable: true });
   }
 }
 

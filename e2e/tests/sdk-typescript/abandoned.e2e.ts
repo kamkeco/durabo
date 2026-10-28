@@ -52,6 +52,22 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
+  test("a payload codec's decode is user code too: spinning past the lease ends the process with status 70", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(2000), { name: 'ts-decoding', env: { RIPRESA_DSN: proxy.url } });
+    const id = await enqueue(db, 'stuck', 'slow_decode', { ms: 8_000 });
+    await expect.poll(() => taskState(db, id), { timeout: 10_000, interval: 20 }).toBe('running');
+    proxy.blackhole(); // renewals hang while decode spins
+
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/its handler still runs after the abort; exiting the process with status 70/);
+    proxy.pass();
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/done@2': 1 });
+  });
+
   test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(20_000, '--stuck', 'warn'), { name: 'ts-warned' });
     const id = await enqueue(db, 'stuck', 'sleepless', { ms: 1_800 });

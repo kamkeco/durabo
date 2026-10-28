@@ -88,13 +88,17 @@ export function recordFailure(err: unknown): RecordedFailure {
     }
   }
   const type = typeOf(err);
-  const step = new StepError(type, messageOf(err, 8000));
+  // It keeps the original's retryability, on replays too (re-review R7).
+  const retryable = !guard(() => err instanceof NonRetryableError || err instanceof ValueProfileError, false);
+  const step = new StepError(type, messageOf(err, 8000), retryable);
   return { json: stepErrorEnvelope(step), thrown: step, inexact: { type, why } };
 }
 
 /** The record of a StepError the SDK made: built field by field, so it can't fail. */
 function stepErrorEnvelope(step: StepError): string {
-  const rec: Rec = { type: 'StepError', message: step.message, class: 'StepError', properties: [['name', '"StepError"'], ['type', JSON.stringify(step.type)]] };
+  const properties: Array<[string, string]> = [['name', '"StepError"'], ['type', JSON.stringify(step.type)]];
+  if (step.retryable === false) properties.push(['retryable', 'false']);
+  const rec: Rec = { type: 'StepError', message: step.message, class: 'StepError', properties };
   const stack = guard(() => step.stack, undefined);
   if (typeof stack === 'string') rec.stack = bounded(stack, STACK_BYTES);
   try {

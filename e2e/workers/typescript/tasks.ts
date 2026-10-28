@@ -558,6 +558,38 @@ export const loud = app.task<{ secret: string; db?: boolean; succeed?: boolean }
   throwLoudly(p.secret);
 });
 
+class Unlisted extends NonRetryableError {
+  override name = 'Unlisted';
+}
+
+/**
+ * A step failing with a NonRetryableError a replay can't rebuild (an unregistered subclass, or one
+ * with a Date property): the handler gets a StepError and lets it propagate.
+ */
+export const unlisted = app.task<{ date?: boolean }, never>('unlisted', { queue: 'basic' }, async (ctx, p) => {
+  return ctx.step('pay', async () => {
+    await fx(ctx, 'pay');
+    if (p.date === true) throw Object.assign(new NonRetryableError('declined'), { at: new Date(0) });
+    throw new Unlisted('declined');
+  });
+});
+
+/** A payload codec whose decode spins the CPU for `ms` without yielding. */
+export const slowDecode = app.task<{ ms: number }, string>('slow_decode', {
+  queue: 'stuck',
+  codec: {
+    encode: (value) => value,
+    decode: (json) => {
+      const p = json as { ms: number };
+      work('busy', p.ms);
+      return p;
+    },
+  },
+}, async (ctx) => {
+  await fx(ctx, 'handler', 'done', { fenced: false });
+  return 'decoded';
+});
+
 /** An error report the engine would refuse as it is: NUL characters and far more than 64 KiB. */
 export const badError = app.task<Record<string, never>, never>('bad_error', { queue: 'basic' }, async () => {
   throw new NonRetryableError(`nul\u0000here ${'😀'.repeat(40_000)}`);
