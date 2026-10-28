@@ -140,6 +140,12 @@ begin
     v_plan.due_at := least(v_plan.due_at, p_now + least(greatest((p_now - v_plan.pending_since) / 10,
       interval '1 second'), interval '10 seconds'));
   end if;
+  -- Capped, with occurrences still due: it keeps its place in the due order, at or before the
+  -- pass's cursor, so the pass doesn't meet it again in a later batch (the cap holds per pass), and
+  -- the next pass starts with it. Its next_fire_at says what is due.
+  if v_plan.next_fire_at <= p_now then
+    v_plan.due_at := p_s.due_at;
+  end if;
   return v_plan;
 end $$;
 

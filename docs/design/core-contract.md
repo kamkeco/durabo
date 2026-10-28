@@ -264,7 +264,7 @@ A schedule has a name (the rule for queue and task names) and a definition, a JS
 - Firing never waits for a lock, a unique index's included: the key's reservation is locked `NOWAIT`, and a key another transaction holds (retention, a task's `resume`) leaves the occurrence due, rechecked a second later and counted in `contended`.
 - **Missed occurrences.** An occurrence is on time when `tick` handles it at most `grace_ms` after its fire time, and missed otherwise (`tick` wasn't called, the schedule was quarantined). On-time occurrences are always created; of the missed ones, `skip` creates none, `latest` the latest unless one is on time, and `catch_up` the latest `catch_up_max`, oldest first. The latest one dropped is kept as `missed_through`.
 - **Overlap.** While the schedule's latest occurrence is unfinished (any state but `succeeded`, `failed` and `cancelled`, so `quarantined` holds it back; a task retention deleted is finished), `allow` creates the next occurrences anyway, `skip` drops them, and `queue_one` keeps one waiting, the latest, dropping the one that waited before. `tick` rechecks a waiting occurrence every tenth of the time it has waited, 1 to 10 s, and creates it, with its own fire time, once the previous one has finished. Within one pass, each occurrence created is the previous one of the next. Dropped occurrences count in `overlapped`.
-- A pass creates at most 10 occurrences per schedule; the rest stay due, so `next_due_at` is now.
+- A pass creates at most 10 occurrences per schedule, across all its batches: a schedule that reached the cap keeps its place in the due order, so a later batch of the same pass doesn't meet it again, and the next pass starts with it. The rest stay due, so `next_due_at` is now.
 
 ### States
 
