@@ -61,16 +61,16 @@ test.describe('typescript sdk: leases', () => {
     await sleep(2_000);
     paused.resume();
     await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
-    // Never silent: the resumed worker says why it stopped...
+    // Never silent: the resumed worker says why it stopped. Its handler was still running past its
+    // lease, so the lease thread may also have killed the process (stuckHandler: 'exit').
     await paused.waitForLine(/lease not renewed|lost the lease|lease is lost/, { timeoutMs: 5_000 });
-    // ...and gets the time its step would have needed to "finish", if it weren't fenced.
+    // It gets the time its step would have needed to "finish", if it weren't fenced.
     await sleep(3_000);
 
     const late = (await taskEffects(fx, id)).filter((e) => e.pid === paused.pid && e.at > takeover.at);
     expect(late).toEqual([]);
     expect(await fxSummary(fx, id)).toEqual(RESUMED);
     expect(await taskRow(db, id)).toMatchObject({ result: { ok: true, epoch: 2 } });
-    expect(paused.running).toBe(true);
   });
 
   test('a renew that hangs on a silent network: the handler is aborted before its lease expires', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
@@ -114,7 +114,8 @@ test.describe('typescript sdk: leases', () => {
 
     // Every connection of the worker (its pool and its lease thread's) dies at once.
     const backends = "from pg_stat_activity where datname = current_database() and application_name like 'ripresa-worker%'";
-    await expect.poll(async () => (await db.one<{ n: number }>(`select count(*)::int as n ${backends}`)).n).toBeGreaterThanOrEqual(2);
+    const leases = "count(*) filter (where application_name = 'ripresa-worker-leases')";
+    await expect.poll(async () => (await db.one<{ n: number }>(`select (${leases} * 10 + count(*))::int as n ${backends}`)).n).toBeGreaterThanOrEqual(12);
     const killed = await db.query<{ ok: boolean }>(`select pg_terminate_backend(pid) as ok ${backends}`);
     expect(killed.length).toBeGreaterThanOrEqual(2);
 

@@ -3,13 +3,15 @@
 // Every durable call takes the next sequence number in program order. On replay it returns the
 // checkpointed value without running anything; otherwise it runs, checkpoints, and returns the
 // value *as stored* (the JSON round trip), so a first run and a replay see exactly the same thing.
+// A step's checkpoint is an envelope, {"ok": value} or {"error": {...}} (see step-errors.ts).
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
+import { isControlFlow, NonRetryableError, StepTimeoutError, ValueProfileError } from './errors.ts';
 import { describe } from './log.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson } from './profile.ts';
-import { errorObject, type Run, STEP_FAILED } from './run.ts';
+import type { Run } from './run.ts';
+import { rebuildError, serializeError } from './step-errors.ts';
 
 /** In-process retries of a step: `maxAttempts` in all, with growing delays in between. */
 export interface StepRetry {
@@ -40,23 +42,6 @@ export interface StepCall {
   readonly attempt: number;
   /** `ctx.idempotencyKey(name)` for this step: stable across retries and replays. */
   readonly idempotencyKey: string;
-}
-
-/** A step that failed for good: its last attempt's error, also on replay (then without `cause`). */
-export class StepFailedError extends RipresaError {
-  override name = 'StepFailedError';
-  readonly step: string;
-  /** The error object as checkpointed: `type`, `message`... */
-  readonly error: Readonly<Record<string, unknown>>;
-  /** True when the step threw NonRetryableError: uncaught, it fails the task without retry. */
-  readonly nonRetryable: boolean;
-
-  constructor(step: string, error: Readonly<Record<string, unknown>>, nonRetryable: boolean, cause?: unknown) {
-    super(`step ${JSON.stringify(step)} failed: ${String(error.type)}: ${String(error.message)}`, cause === undefined ? undefined : { cause });
-    this.step = step;
-    this.error = error;
-    this.nonRetryable = nonRetryable;
-  }
 }
 
 export interface SleepOptions {
@@ -148,7 +133,7 @@ export class Context {
     if (options.timeoutMs !== undefined) checkInt('timeoutMs', options.timeoutMs, 1, 2_147_483_647);
     const run = this.#run;
     const { seq, found } = await run.begin('step', name);
-    if (found !== undefined) return replayed<T>(name, found.value);
+    if (found !== undefined) return unwrap<T>(run, seq, name, found.value);
     const key = `${this.taskId}:${seq}:${name}`;
     let attempt = 1;
     let value: T;
@@ -160,12 +145,10 @@ export class Context {
       } catch (err) {
         if (isControlFlow(err)) throw err;
         run.check(); // the lease went while the attempt ran: stop here, don't retry
-        const nonRetryable = err instanceof NonRetryableError || (err instanceof StepFailedError && err.nonRetryable);
-        if (nonRetryable || attempt >= retry.maxAttempts) {
-          const error = { ...errorObject(err), attempts: attempt };
-          const value = encodeJson(`step ${name}`, { $ripresa: STEP_FAILED, error, non_retryable: nonRetryable });
-          run.pendingFailure = { seq, name, value };
-          throw new StepFailedError(name, error, nonRetryable, err);
+        if (err instanceof NonRetryableError || attempt >= retry.maxAttempts) {
+          // Checkpointed only if the handler survives it (see Run.flushFailure); thrown as it is.
+          run.pendingFailure = { seq, name, value: encodeJson(`step ${JSON.stringify(name)} error`, { error: serializeError(err) }) };
+          throw err;
         }
         const delay = retry.delay(attempt);
         run.rt.logger.warn(
@@ -178,11 +161,11 @@ export class Context {
     }
     let json: string;
     try {
-      json = encodeJson(`step ${JSON.stringify(name)} result`, value);
+      json = encodeJson(`step ${JSON.stringify(name)} result`, { ok: value === undefined ? null : value });
     } catch (err) {
       throw err instanceof ValueProfileError ? new NonRetryableError(err.message, { cause: err }) : err;
     }
-    return (await run.store(seq, 'step', name, json)) as T;
+    return unwrap<T>(run, seq, name, await run.store(seq, 'step', name, json));
   }
 
   async #attempt<T>(fn: (call: StepCall) => T | PromiseLike<T>, o: { attempt: number; key: string; timeoutMs: number | undefined }): Promise<T> {
@@ -241,12 +224,13 @@ export class Context {
   }
 }
 
-function replayed<T>(name: string, value: unknown): T {
-  if (typeof value === 'object' && value !== null && (value as { $ripresa?: unknown }).$ripresa === STEP_FAILED) {
-    const v = value as { error?: Record<string, unknown>; non_retryable?: unknown };
-    throw new StepFailedError(name, v.error ?? {}, v.non_retryable === true);
+/** A step's value from its envelope: returns `ok`, throws a recorded `error`, quarantines anything else. */
+async function unwrap<T>(run: Run, seq: number, name: string, value: unknown): Promise<T> {
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    if ('ok' in value) return (value as { ok: T }).ok;
+    if ('error' in value) throw rebuildError((value as { error: unknown }).error);
   }
-  return value as T;
+  return run.undecodable(`checkpoint ${seq} (step ${JSON.stringify(name)})`, new Error('not a step envelope: {"ok": value} or {"error": {...}}'));
 }
 
 function stepRetry(r: StepRetry | undefined): { maxAttempts: number; delay(attempt: number): number } {

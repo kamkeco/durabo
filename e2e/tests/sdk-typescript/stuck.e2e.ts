@@ -1,0 +1,98 @@
+// Late claim replies and handlers that ignore their abort, with real network partitions: no user
+// code may run once another worker can take the task over. Effects here are unguarded (no
+// ensureLease) and recorded on a direct connection, the way an external system sees them.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
+
+const stuck = (lease: number): string[] => ['--queues', 'stuck', '--lease', String(lease), '--concurrency', '1', '--poll', '100', '--abandon', '500'];
+const late = ['--queues', 'late', '--lease', '6000', '--concurrency', '1', '--poll', '100'];
+
+async function workerId(proc: { waitForLine(re: RegExp): Promise<{ match: RegExpMatchArray }> }): Promise<string> {
+  return (await proc.waitForLine(/worker (\S+) started/)).match[1] as string;
+}
+
+test.describe('typescript sdk: stuck handlers and late replies', () => {
+  for (const kind of ['ignores its signal', 'blocks the event loop'] as const) {
+    test(`a handler that ${kind} past its lease gets the process killed before a takeover`, { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+      const proxy = await network.proxy();
+      const a = await typescript.worker(stuck(2000), { name: 'ts-stuck', env: { RIPRESA_DSN: proxy.url } });
+      const id = await enqueue(db, 'stuck', 'stubborn', kind === 'blocks the event loop' ? { spinMs: 15_000 } : {});
+      await waitForEffect(fx, id, 'start', { attempt: 1 });
+      await sleep(800);
+
+      proxy.blackhole(); // renewals hang; the handler goes on regardless
+      await sleep(300);
+      const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+      const exit = await a.waitForExit({ timeoutMs: 15_000 });
+      expect(exit.signal).toBe('SIGKILL');
+      expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; killing the process/);
+      const last = (await taskEffects(fx, id)).filter((e) => e.pid === a.pid).at(-1);
+      expect(last?.at.getTime()).toBeLessThan(lease.expires_at.getTime());
+
+      await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+      await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+      const summary = await fxSummary(fx, id);
+      expect(summary['start/done@2']).toBe(1);
+      expect(summary['end/done@1']).toBeUndefined(); // the spin never got to finish
+      expect((await attempts(db, id))[0]).toMatchObject({ epoch: 1, outcome: 'lost' });
+      proxy.pass();
+    });
+  }
+
+  test('a claim reply held past the lease: the late worker runs nothing, another takes over', { timeout: 120_000 }, async ({ db, fx, network, sessions, typescript }) => {
+    await db.query(`select ripresa_v1.put_queue('late', '{"paused": true}')`);
+    const id = await enqueue(db, 'late', 'record', {});
+    const proxy = await network.proxy();
+    const a = await typescript.worker(late, { name: 'ts-late', env: { RIPRESA_DSN: proxy.url } });
+    const aId = await workerId(a);
+
+    // A's claim stops at the lease row an open transaction already inserted, inside the engine.
+    const holder = await sessions.open('holder');
+    await holder.query('begin');
+    await holder.query("insert into ripresa.leases (task_id, expires_at) values ($1, now() + interval '1 hour')", [id]);
+    await db.query(`select ripresa_v1.put_queue('late', '{"paused": false}')`);
+    await expect.poll(async () => (await db.query<{ pid: number }>(
+      "select pid from pg_stat_activity where datname = current_database() and application_name = 'ripresa-worker' and query like '%ripresa_v1.claim%' and wait_event_type = 'Lock'",
+    )).length, { timeout: 10_000 }).toBe(1);
+    proxy.blackhole(); // the claim's reply can't get back...
+    await holder.query('rollback'); // ...but the claim itself goes through
+    await expect.poll(async () => (await attempts(db, id)).length, { timeout: 5_000 }).toBe(1);
+    expect((await db.one<{ worker_id: string }>('select worker_id from ripresa.attempts where task_id = $1', [id])).worker_id).toBe(aId);
+
+    const b = await typescript.worker(late, { name: 'ts-other' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    proxy.pass(); // the late reply, if A still waits for it, arrives now
+    await sleep(2_000);
+
+    expect((await taskEffects(fx, id)).map((e) => [e.pid, e.attempt])).toEqual([[b.pid, 2]]);
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+    expect(a.output()).toMatch(/claim failed/);
+  });
+
+  test('a run with less than half its lease left when user code would start is dropped, not run', { timeout: 120_000 }, async ({ db, fx, sessions, typescript }) => {
+    // The prefetch waits on a lock (a slow read) while renewals wait on the task row (a hanging
+    // renew): when the prefetch returns, more than half the lease has passed without a renewal.
+    const reads = await sessions.open('reads');
+    await reads.query('begin');
+    await reads.query('lock table ripresa.checkpoints in access exclusive mode');
+    const a = await typescript.worker(late, { name: 'ts-late' });
+    const id = await enqueue(db, 'late', 'record', {});
+    await expect.poll(async () => (await attempts(db, id)).length, { timeout: 10_000 }).toBe(1);
+    const renewals = await sessions.open('renewals');
+    await renewals.query('begin');
+    await renewals.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    const { started_at: startedAt } = await db.one<{ started_at: Date }>('select started_at from ripresa.attempts where task_id = $1', [id]);
+
+    // Past half the lease (3 s of 6), before the local deadline (4 s): let the prefetch through.
+    await sleep(Math.max(0, startedAt.getTime() + 3_400 - (await db.one<{ now: Date }>('select clock_timestamp() as now')).now.getTime()));
+    await reads.query('commit');
+    await a.waitForLine(/with less than half the lease left.*; dropping it without running it/, { timeoutMs: 10_000 });
+    await renewals.query('rollback');
+
+    // The lease runs out, the reaper retries the task, and it runs then.
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'ran/done@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+});

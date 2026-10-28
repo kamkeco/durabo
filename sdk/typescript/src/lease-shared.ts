@@ -72,16 +72,25 @@ export function monoMs(): number {
 
 export interface SharedLeases {
   readonly words: Int32Array;
+  /** 1 while the slot's handler function runs (until its promise settles, even if abandoned). */
+  readonly running: Int32Array;
   readonly renewed: BigInt64Array;
 }
 
 export function sharedLeases(buffer: SharedArrayBuffer, slots: number): SharedLeases {
-  return { words: new Int32Array(buffer, 0, slots), renewed: new BigInt64Array(buffer, slots * 8, slots) };
+  return {
+    words: new Int32Array(buffer, 0, slots),
+    running: new Int32Array(buffer, slots * 4, slots),
+    renewed: new BigInt64Array(buffer, slots * 8, slots),
+  };
 }
 
 export function sharedBytes(slots: number): number {
-  return slots * 8 * 2;
+  return slots * 16;
 }
+
+/** What the lease thread does when a handler still runs at its local lease deadline. */
+export type StuckHandler = 'exit' | 'warn';
 
 /** Moves `slot` of generation `gen` to `to`, if its current state allows it. True if it moved. */
 export function transition(words: Int32Array, slot: number, gen: number, to: number): boolean {
@@ -112,6 +121,7 @@ export interface KeeperInit {
   readonly leaseMs: number;
   readonly slots: number;
   readonly buffer: SharedArrayBuffer;
+  readonly stuckHandler: StuckHandler;
 }
 
 export type ToKeeper =

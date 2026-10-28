@@ -8,7 +8,7 @@ import type pg from 'pg';
 import { describe, type Logger } from './log.ts';
 import {
   ACTIVE, DEADLINE, DONE, FINISHING, FREE, type FromKeeper, genOf, type KeeperInit, LOST, monoUs, REASON_OF, type Reason,
-  sharedBytes, sharedLeases, stateOf, STOPPING, type ToKeeper, transition, watched, word,
+  sharedBytes, sharedLeases, stateOf, STOPPING, type StuckHandler, type ToKeeper, transition, watched, word,
 } from './lease-shared.ts';
 
 /** One claimed task's lease, as this process knows it. */
@@ -69,6 +69,11 @@ export class Lease {
   sinceRenewedMs(): number {
     return Number(monoUs() - Atomics.load(this.#leases.renewed, this.slot)) / 1000;
   }
+
+  /** Whether the handler function runs: the lease thread watches running handlers past their lease. */
+  setRunning(on: boolean): void {
+    Atomics.store(this.#leases.running, this.slot, on ? 1 : 0);
+  }
 }
 
 export interface LeasesOptions {
@@ -77,12 +82,14 @@ export interface LeasesOptions {
   readonly leaseMs: number;
   readonly slots: number;
   readonly logger: Logger;
+  readonly stuckHandler: StuckHandler;
   readonly onAbort: (slot: number, gen: number, reason: Reason) => void;
 }
 
 /** The lease table and the lease thread. */
 export class Leases {
   readonly words: Int32Array;
+  readonly running: Int32Array;
   readonly renewed: BigInt64Array;
   readonly leaseMs: number;
   readonly #deadlineUs: bigint;
@@ -99,7 +106,7 @@ export class Leases {
     this.leaseMs = options.leaseMs;
     this.#deadlineUs = BigInt(Math.floor((options.leaseMs * 2000) / 3));
     this.#buffer = new SharedArrayBuffer(sharedBytes(options.slots));
-    ({ words: this.words, renewed: this.renewed } = sharedLeases(this.#buffer, options.slots));
+    ({ words: this.words, running: this.running, renewed: this.renewed } = sharedLeases(this.#buffer, options.slots));
     this.#gens = new Array<number>(options.slots).fill(0);
     for (let slot = options.slots - 1; slot >= 0; slot -= 1) this.#free.push(slot);
   }
@@ -112,6 +119,7 @@ export class Leases {
       leaseMs: this.leaseMs,
       slots: this.#options.slots,
       buffer: this.#buffer,
+      stuckHandler: this.#options.stuckHandler,
     };
     const thread = new Thread(new URL(`./keeper-thread${ext}`, import.meta.url), { workerData: init, name: 'ripresa-leases' });
     this.#stopped = new Promise((resolve) => {
@@ -153,8 +161,13 @@ export class Leases {
     const w = Atomics.load(this.words, lease.slot);
     if (genOf(w) !== lease.gen) return 'done';
     const state = stateOf(w);
-    if (watched(state) && monoUs() - Atomics.load(this.renewed, lease.slot) > this.#deadlineUs) {
-      transition(this.words, lease.slot, lease.gen, DEADLINE);
+    const since = monoUs() - Atomics.load(this.renewed, lease.slot);
+    if (watched(state) && since > this.#deadlineUs) {
+      // The lease thread's watchdog usually gets here first; whichever thread does says so.
+      if (transition(this.words, lease.slot, lease.gen, DEADLINE)) {
+        const seconds = (Number(since) / 1e6).toFixed(2);
+        this.#options.logger.error(`task ${lease.taskId}: lease not renewed for ${seconds} s (2/3 of the lease); aborting its handler`, { taskId: lease.taskId, epoch: lease.epoch });
+      }
       return this.state(lease);
     }
     const reason = REASON_OF[state];

@@ -10,19 +10,19 @@ import pg from 'pg';
 
 import type { App, TaskHandle } from './app.ts';
 import { clientConfig, isConnectionError, SDK_NAME, SDK_VERSION, workerLimits } from './conn.ts';
-import { Context, StepFailedError } from './context.ts';
+import { Context } from './context.ts';
 import { Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, Suspended, ValueProfileError, WorkerStopping } from './errors.ts';
 import { Leases } from './lease.ts';
-import { monoUs, type Reason } from './lease-shared.ts';
+import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
 import { childLogger, describe, type Logger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
-import { acknowledged, errorObject, Run, type Runtime, truncate } from './run.ts';
+import { acknowledged, cleanText, errorObject, Run, type Runtime, truncate } from './run.ts';
 import {
   ACKNOWLEDGE_CANCEL, CLAIM, claimedTask, COMPLETE, FAIL, fence, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER,
   RELEASE, TICK,
 } from './sql.ts';
-import { settle, sleep, Wakeup } from './util.ts';
+import { settle, sleep, Wakeup, within } from './util.ts';
 
 export interface WorkerOptions {
   /** The queues to serve. Default: every queue a defined task names. */
@@ -44,6 +44,13 @@ export interface WorkerOptions {
   readonly handleSignals?: boolean;
   /** Checkpoints loaded per page when a run replays. Default 500. */
   readonly checkpointPage?: number;
+  /**
+   * A handler still running at its local lease deadline after it was aborted (it ignores its
+   * AbortSignal, or blocks the event loop) could run alongside the worker that takes the task over.
+   * `exit` (the default) kills the process with SIGKILL from the lease thread first; `warn` only
+   * logs it, at your risk: external effects then need idempotency keys or fencing tokens.
+   */
+  readonly stuckHandler?: StuckHandler;
   readonly logger?: Logger;
 }
 
@@ -63,6 +70,7 @@ export class Worker implements Runtime {
   readonly poolSize: number;
   readonly workerId: string;
   readonly checkpointPage: number;
+  readonly stuckHandler: StuckHandler;
   readonly logger: Logger;
   readonly #handleSignals: boolean;
   readonly #caps: Array<{ task: string; version: number }>;
@@ -70,6 +78,7 @@ export class Worker implements Runtime {
   readonly #bySlot = new Map<number, Slot>();
   readonly #wake = new Wakeup();
   readonly #force = new Wakeup();
+  readonly #tickWake = new Wakeup();
   #pool: pg.Pool | undefined;
   #leases: Leases | undefined;
   #stopping = false;
@@ -89,6 +98,8 @@ export class Worker implements Runtime {
     this.poolSize = checkInt('poolSize', options.poolSize ?? Math.min(this.concurrency, 4) + 1, 1, 100);
     this.workerId = options.workerId ?? randomUUID();
     this.checkpointPage = checkInt('checkpointPage', options.checkpointPage ?? 500, 1, MAX_BATCH);
+    this.stuckHandler = options.stuckHandler ?? 'exit';
+    if (this.stuckHandler !== 'exit' && this.stuckHandler !== 'warn') throw new ValueProfileError('stuckHandler', 'must be exit or warn');
     this.logger = childLogger(options.logger ?? app.logger, 'worker');
     this.#handleSignals = options.handleSignals ?? true;
     this.#caps = [...app.tasks.values()].map((t) => ({ task: t.name, version: t.version }));
@@ -133,6 +144,7 @@ export class Worker implements Runtime {
         leaseMs: this.leaseMs,
         slots: this.concurrency * 2 + 8,
         logger: this.logger,
+        stuckHandler: this.stuckHandler,
         onAbort: (slot, gen, reason) => this.#abort(slot, gen, reason),
       });
       this.#leases.start();
@@ -236,7 +248,9 @@ export class Worker implements Runtime {
   async #idleTick(): Promise<number> {
     try {
       const dueIn = await this.#tick();
-      return dueIn === null ? this.pollIntervalMs : Math.min(this.pollIntervalMs, Math.max(10, dueIn));
+      const wait = dueIn === null ? this.pollIntervalMs : Math.min(this.pollIntervalMs, Math.max(10, dueIn));
+      this.logger.debug(`idle: next item due in ${dueIn === null ? 'never' : `${Math.round(dueIn)} ms`} (database clock); waiting ${Math.round(wait)} ms`);
+      return wait;
     } catch (err) {
       this.logger.warn(`tick failed: ${describe(err)}`);
       return this.pollIntervalMs;
@@ -247,7 +261,7 @@ export class Worker implements Runtime {
   async #tickLoop(): Promise<void> {
     let beat = 0;
     while (!this.#stopping) {
-      await this.#force.wait(Math.max(50, this.#lastTick + 1000 - Date.now()));
+      await this.#tickWake.wait(Math.max(50, this.#lastTick + 1000 - Date.now()));
       if (this.#stopping) break;
       try {
         if (Date.now() - this.#lastTick >= 950) await this.#tick();
@@ -270,14 +284,7 @@ export class Worker implements Runtime {
     const { claimed } = run;
     const handle = this.app.tasks.get(claimed.task) as TaskHandle<unknown, unknown> | undefined;
     try {
-      const late = run.flow();
-      if (late !== null) {
-        // Claimed while the event loop was blocked: the local deadline passed before the handler
-        // could start. Give the task back (fenced: lease_lost if the lease is gone already).
-        this.logger.warn(`task ${run.taskId}: the claim was processed too late (${describe(late)}); releasing it`);
-        await this.#finish(run, RELEASE, []);
-        return;
-      }
+      if (this.#late(run, 'the claim reply was processed')) return;
       if (handle === undefined) {
         await run.quarantine({ type: 'UnknownTask', message: `worker ${this.workerId} has no handler for task ${claimed.task}` }, new Quarantined(run.taskId, 'unknown task'));
         return;
@@ -289,16 +296,25 @@ export class Worker implements Runtime {
       } catch (err) {
         await run.undecodable('payload', err);
       }
-      run.check(); // the prefetch may have outlived the lease: never start a handler without one
+      run.check();
+      if (this.#late(run, 'the checkpoint prefetch finished')) return; // never start user code late
       this.logger.debug(`task ${run.taskId} (${claimed.task}) started, epoch ${claimed.epoch}`);
       const ctx = new Context(run);
-      const outcome = await settle(Promise.resolve().then(() => handle.handler(ctx, payload)), run.controller.signal, this.abandonAfterMs);
+      run.lease.setRunning(true);
+      const work = Promise.resolve().then(() => handle.handler(ctx, payload));
+      const done = (): void => run.lease.setRunning(false);
+      work.then(done, done);
+      const outcome = await settle(work, run.controller.signal, this.abandonAfterMs);
       if (outcome.abandoned) {
-        this.logger.warn(`task ${run.taskId}: the handler ignored its AbortSignal for ${this.abandonAfterMs} ms; abandoning it (its durable calls fail, code outside them may still run)`);
+        this.logger.error(
+          `task ${run.taskId}: the handler ignored its AbortSignal for ${this.abandonAfterMs} ms; ` +
+            (this.stuckHandler === 'exit' ? 'the process will be killed if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),
+          { taskId: run.taskId, epoch: claimed.epoch },
+        );
       }
       const flow = run.flow();
       if (flow !== null) {
-        await this.#after(run, flow);
+        await this.#after(run, flow, outcome.abandoned);
       } else if (!outcome.ok) {
         await this.#fail(run, outcome.error);
       } else {
@@ -309,6 +325,7 @@ export class Worker implements Runtime {
           await this.#fail(run, err);
           return;
         }
+        await run.flushFailure(); // a step failure the handler survived is part of its history
         if ((await this.#finish(run, COMPLETE, [result])) === 'ok') {
           this.logger.info(`task ${run.taskId} (${claimed.task}) succeeded, epoch ${claimed.epoch}`);
         }
@@ -324,12 +341,33 @@ export class Worker implements Runtime {
     }
   }
 
-  async #after(run: Run, flow: ControlFlow): Promise<void> {
+  /**
+   * True when less than half the lease is left before user code would start (a late claim reply, a
+   * slow prefetch, a blocked event loop): the task is dropped without running anything, its lease
+   * runs out and the reaper retries it.
+   */
+  #late(run: Run, what: string): boolean {
+    const since = run.lease.sinceRenewedMs();
+    const flow = run.flow();
+    if (since <= this.leaseMs / 2 && flow === null) return false;
+    this.logger.warn(
+      `task ${run.taskId}: ${what} ${Math.round(since)} ms after the claim was sent, with less than half the lease left` +
+        `${flow === null ? '' : ` (${flow.message})`}; dropping it without running it (the reaper retries it)`,
+      { taskId: run.taskId, epoch: run.claimed.epoch },
+    );
+    run.lease.mark('done');
+    return true;
+  }
+
+  async #after(run: Run, flow: ControlFlow, abandoned = false): Promise<void> {
     const id = run.taskId;
     if (flow instanceof Suspended) {
       this.logger.debug(`task ${id} suspended: ${flow.message}`);
     } else if (flow instanceof Cancelled) {
       if (acknowledged.has(flow) || (await this.#finish(run, ACKNOWLEDGE_CANCEL, [])) === 'cancelled') this.logger.info(`task ${id} cancelled`);
+    } else if (flow instanceof WorkerStopping && abandoned) {
+      // Released, it could start elsewhere while this handler still runs: let the lease run out.
+      this.logger.error(`task ${id}: not released, its handler still runs; its lease will run out`, { taskId: id });
     } else if (flow instanceof WorkerStopping) {
       const status = await this.#finish(run, RELEASE, []);
       if (status === 'ok') this.logger.info(`task ${id} released for another worker (shutdown)`);
@@ -340,13 +378,21 @@ export class Worker implements Runtime {
   }
 
   async #fail(run: Run, error: unknown): Promise<void> {
-    const retryable = !(error instanceof NonRetryableError || error instanceof ValueProfileError || (error instanceof StepFailedError && error.nonRetryable));
-    const err = encodeJson('error', errorObject(error), MAX_ERROR_BYTES);
+    const retryable = !(error instanceof NonRetryableError || error instanceof ValueProfileError);
     const id = run.taskId;
     const attempt = run.claimed.epoch;
+    const report = (json: string): Promise<Array<{ status: string; retry_at: Date | null }>> =>
+      run.final(() => this.fetch<{ status: string; retry_at: Date | null }>(FAIL, [...fence(run.claimed), json, retryable]));
     let row: { status: string; retry_at: Date | null } | undefined;
     try {
-      row = (await run.final(() => this.fetch<{ status: string; retry_at: Date | null }>(FAIL, [...fence(run.claimed), err, retryable])))[0];
+      try {
+        row = (await report(encodeJson('error', errorObject(error), MAX_ERROR_BYTES)))[0];
+      } catch (err) {
+        // An error report must never fail: if the engine rejects it, report the bare minimum.
+        if (!(err instanceof ValueProfileError) && (err as { code?: unknown }).code !== '22023') throw err;
+        this.logger.warn(`task ${id}: the error report was rejected (${describe(err)}); reporting a minimal one`);
+        row = (await report(minimalError(error)))[0];
+      }
     } catch (dbErr) {
       this.logger.error(`task ${id} failed (${describe(error)}) and reporting it failed too: ${describe(dbErr)}; its lease will expire`);
       return;
@@ -395,15 +441,15 @@ export class Worker implements Runtime {
     this.#wake.wake();
     const running = [...this.#running.values()];
     if (running.length > 0 && !this.#forced) {
-      await Promise.race([Promise.allSettled(running.map((s) => s.done)), sleep(this.shutdownGraceMs), this.#force.wait(null)]);
+      await within(Promise.race([Promise.allSettled(running.map((s) => s.done)), this.#force.wait(null)]), this.shutdownGraceMs);
     }
     const leftover = [...this.#running.values()];
     for (const slot of leftover) {
       slot.run.lease.mark('stopping');
       slot.run.flow();
     }
-    if (leftover.length > 0) await Promise.race([Promise.allSettled(leftover.map((s) => s.done)), sleep(this.abandonAfterMs + 5_000)]);
-    this.#force.wake();
+    if (leftover.length > 0) await within(Promise.allSettled(leftover.map((s) => s.done)), this.abandonAfterMs + 5_000);
+    this.#tickWake.wake();
     await ticker;
     try {
       await this.fetch(HEARTBEAT_WORKER, [this.workerId, true], 0);
@@ -414,4 +460,11 @@ export class Worker implements Runtime {
     await this.#pool?.end().catch(() => undefined);
     this.logger.info(`worker ${this.workerId} stopped`);
   }
+}
+
+/** The smallest error report the engine accepts: storable type and message only. */
+function minimalError(error: unknown): string {
+  const type = truncate(cleanText(error instanceof Error ? error.name : typeof error), 100);
+  const message = truncate(cleanText(error instanceof Error ? error.message : String(error)), 1000);
+  return JSON.stringify({ type: type || 'Error', message: message || 'no message', truncated: true });
 }

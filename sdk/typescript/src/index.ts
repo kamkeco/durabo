@@ -9,7 +9,8 @@ export {
   App, type AppOptions, type Codec, connect, type Deadlines, type EnqueueItem, type EnqueueOptions, type Handler, type Queryable,
   type TaskHandle, type TaskOptions, type TaskRef,
 } from './app.ts';
-export { Context, type SleepOptions, type StepCall, StepFailedError, type StepOptions, type StepRetry } from './context.ts';
+export { Context, type SleepOptions, type StepCall, type StepOptions, type StepRetry } from './context.ts';
+export { registerError } from './step-errors.ts';
 export {
   Cancelled, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError, Quarantined,
   ResultTimeoutError, rethrowControlFlow, RipresaError, StepTimeoutError, Suspended, TaskCancelledError, TaskFailedError,

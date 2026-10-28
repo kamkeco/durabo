@@ -43,7 +43,12 @@ test.describe('typescript sdk: control flow', () => {
     const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
       'select seq, kind, name, value from ripresa_v1.checkpoints($1)', [id],
     );
-    expect(checkpoints.map((c) => [c.seq, c.kind, c.name, c.value])).toEqual([[0, 'step', 'x', 1], [1, 'step', 'x', 2], [2, 'sleep', 'sleep', expect.objectContaining({})], [3, 'step', 'x', 3]]);
+    expect(checkpoints.map((c) => [c.seq, c.kind, c.name, c.value])).toEqual([
+      [0, 'step', 'x', { ok: 1 }],
+      [1, 'step', 'x', { ok: 2 }],
+      [2, 'sleep', 'sleep', { wake_at: expect.stringMatching(/Z$/) }],
+      [3, 'step', 'x', { ok: 3 }],
+    ]);
   });
 
   test('a replay that meets another step at a seq quarantines the task with the difference', { timeout: 60_000 }, async ({ db, typescript }) => {
@@ -56,25 +61,36 @@ test.describe('typescript sdk: control flow', () => {
       type: 'Nondeterminism',
       seq: 0,
       replayed: { kind: 'step', name: 'b' },
-      recorded: { kind: 'step', name: 'a', value: 1 },
+      recorded: { kind: 'step', name: 'a', value: { ok: 1 } },
     });
     expect(row.error?.message).toMatch(/replay diverged at seq 0/);
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'quarantined' }]);
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
   });
 
-  test('a step failure the handler moved past replays as the same failure, without running the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+  test('a step failure the handler moved past replays as the same error, without running the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'caught', { ms: 200 });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
 
     // Run again, x would succeed and the handler would take the other branch: the replay must not.
-    expect(await taskRow(db, id)).toMatchObject({ result: 'caught', failures: 0 });
-    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 1, 'y/done@2': 1 });
-    const failed = await db.one<{ value: { $ripresa: string; error: { message: string } } }>(
-      'select value from ripresa_v1.checkpoints($1) where seq = 0', [id],
-    );
-    expect(failed.value).toMatchObject({ $ripresa: 'step_failed', error: { type: 'Error', message: 'the first call fails' } });
+    // A registered class replays as itself; an unregistered one as an Error with its name and fields.
+    const z = { name: 'Unregistered', message: 'nope', retryIn: 5, isError: true };
+    expect(await taskRow(db, id)).toMatchObject({ result: { x: 'declined:R01', z: { ...z, isUnregistered: false } }, failures: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 1, 'seen/done@1': 1, 'seen/done@2': 1, 'y/done@2': 1 });
+    const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => e.detail);
+    expect(seen).toEqual([{ x: 'declined:R01', z: { ...z, isUnregistered: true } }, { x: 'declined:R01', z: { ...z, isUnregistered: false } }]);
+    const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+    expect(values[0]?.value).toMatchObject({ error: { type: 'PaymentDeclined', class: 'PaymentDeclined', message: 'card declined', properties: { code: 'R01' } } });
+    expect(values[1]?.value).toMatchObject({ error: { type: 'Unregistered', message: 'nope', properties: { retryIn: 5 } } });
+  });
+
+  test('a step failure that propagates is not checkpointed: the retry runs the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(['--queues', 'basic', '--lease', '2000', '--poll', '100']);
+    const id = await enqueue(db, 'basic', 'fails', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
+    expect(await fxSummary(fx, id)).toEqual({ 'fails/done@1': 1, 'fails/done@2': 1 });
+    expect(await db.query('select seq from ripresa_v1.checkpoints($1)', [id])).toEqual([]);
   });
 
   test('step retries and timeouts run in-process and are logged', { timeout: 60_000 }, async ({ db, fx, typescript }) => {

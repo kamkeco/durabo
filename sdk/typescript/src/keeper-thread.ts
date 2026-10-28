@@ -13,6 +13,7 @@
 // words (synchronously, before every durable call) and from 'abort' messages (to fire the
 // handler's AbortSignal once its event loop runs).
 
+import { writeSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
 
 import pg from 'pg';
@@ -34,11 +35,16 @@ interface Held {
 const init = workerData as KeeperInit;
 const port = parentPort;
 if (port === null) throw new Error('keeper-thread.ts runs as a worker thread');
-const { words, renewed } = sharedLeases(init.buffer, init.slots);
+const { words, running, renewed } = sharedLeases(init.buffer, init.slots);
 const intervalMs = init.leaseMs / 3;
 const callTimeoutMs = intervalMs * 0.9;
 const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
+// A handler still running this long after the last renewal was sent could outlive the lease.
+const stuckUs = BigInt(Math.floor((init.leaseMs - Math.min(250, init.leaseMs / 10)) * 1000));
 const held = new Map<number, Held>();
+/** Removed leases whose handler still runs: watched until it settles, then their slot is freed. */
+const zombies = new Set<number>();
+const warned = new Set<Held>();
 let client: pg.Client | undefined;
 let dropped = false;
 let stopping = false;
@@ -64,6 +70,10 @@ port.on('message', (message: ToKeeper) => {
       break;
     case 'remove': {
       const lease = held.get(message.slot);
+      if (lease !== undefined && lease.gen === message.gen && Atomics.load(running, message.slot) === 1) {
+        zombies.add(message.slot); // its handler ignored the abort: keep watching it
+        break;
+      }
       if (lease !== undefined && lease.gen === message.gen) held.delete(message.slot);
       post({ t: 'removed', slot: message.slot, gen: message.gen });
       break;
@@ -80,17 +90,40 @@ port.on('message', (message: ToKeeper) => {
 const watchdog = setInterval(() => {
   const now = monoUs();
   for (const lease of held.values()) {
-    const state = current(lease);
-    if (state === undefined || !watched(state)) continue;
     const since = Atomics.load(renewed, lease.slot);
-    if (now - since <= deadlineUs) continue;
-    if (transition(words, lease.slot, lease.gen, DEADLINE)) {
+    const state = current(lease);
+    if (state !== undefined && watched(state) && now - since > deadlineUs && transition(words, lease.slot, lease.gen, DEADLINE)) {
       const seconds = (Number(now - since) / 1e6).toFixed(2);
       log('error', `task ${lease.taskId}: lease not renewed for ${seconds} s (2/3 of the lease); aborting its handler`, { taskId: lease.taskId, epoch: lease.epoch });
       post({ t: 'abort', slot: lease.slot, gen: lease.gen, reason: 'deadline' });
     }
+    if (Atomics.load(running, lease.slot) === 1 && now - since >= stuckUs) stuck(lease, now - since);
+  }
+  for (const slot of zombies) {
+    const lease = held.get(slot);
+    if (lease === undefined || Atomics.load(running, slot) === 1) continue;
+    zombies.delete(slot);
+    held.delete(slot);
+    post({ t: 'removed', slot, gen: lease.gen });
   }
 }, 50);
+
+/**
+ * The handler still runs at its local lease deadline, after it was aborted: another worker may take
+ * the task over at any moment. By default the whole process goes (SIGKILL: nothing more of the
+ * handler runs, even if it blocks the main thread); `stuckHandler: 'warn'` only says so.
+ */
+function stuck(lease: Held, sinceUs: bigint): void {
+  const what = `task ${lease.taskId} (epoch ${lease.epoch}): lease not renewed for ${(Number(sinceUs) / 1e6).toFixed(2)} s and its handler still runs after the abort`;
+  if (init.stuckHandler === 'exit') {
+    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${what}; killing the process (stuckHandler: 'exit') before another worker can take over\n`);
+    process.kill(process.pid, 'SIGKILL');
+    return;
+  }
+  if (warned.has(lease)) return;
+  warned.add(lease);
+  log('error', `${what}; it may now run alongside another worker (stuckHandler: 'warn')`, { taskId: lease.taskId, epoch: lease.epoch });
+}
 
 // -- the renewer -----------------------------------------------------------------------------
 

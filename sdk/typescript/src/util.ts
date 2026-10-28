@@ -4,6 +4,13 @@ export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 }
 
+/** Waits for `promise`, at most `ms`; the timer never outlives the wait. */
+export async function within(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([promise, new Promise<void>((resolve) => (timer = setTimeout(resolve, Math.max(0, ms))))]);
+  clearTimeout(timer);
+}
+
 /** A wake-up flag: `wake()` sets it and releases every waiter; `wait()` returns at once while it's set. */
 export class Wakeup {
   #set = false;

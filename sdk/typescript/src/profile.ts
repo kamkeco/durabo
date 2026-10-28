@@ -24,6 +24,7 @@ const MIN_TIME_MS = Date.UTC(1970, 0, 1);
 const MAX_TIME_MS = Date.UTC(9999, 11, 31);
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?([Zz]|[+-]\d{2}(:?\d{2})?)$/;
+const ISO_PARTS = /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?([Zz]|[+-]\d{2}(?::?\d{2})?)$/;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const encoder = new TextEncoder();
 
@@ -73,24 +74,30 @@ export function checkLease(field: string, value: unknown): number {
 /**
  * A timestamp for the engine: a valid Date, or ISO 8601 text with a UTC offset or Z (text without
  * one would depend on the session's time zone), from 1970-01-01 to 9999-12-31T00:00:00Z.
- * Returns it as UTC ISO 8601 text.
+ * Returns it as UTC ISO 8601 text with Z, keeping any fraction of a second beyond milliseconds.
  */
 export function checkTimestamp(field: string, value: unknown): string {
   let ms: number;
+  let fraction = '';
   if (value instanceof Date) {
     ms = value.getTime();
     if (Number.isNaN(ms)) throw new ValueProfileError(field, 'is an invalid Date');
   } else if (typeof value === 'string') {
-    if (!ISO_WITH_OFFSET.test(value)) throw new ValueProfileError(field, 'must be an ISO 8601 timestamp with a UTC offset or Z');
-    ms = Date.parse(value.replace(' ', 'T').replace(/([+-]\d{2})(\d{2})$/, '$1:$2').replace(/([+-]\d{2})$/, '$1:00'));
+    const m = ISO_PARTS.exec(value);
+    if (m === null || !ISO_WITH_OFFSET.test(value)) throw new ValueProfileError(field, 'must be an ISO 8601 timestamp with a UTC offset or Z');
+    const [, date, hm, sec, frac, zone] = m;
+    const offset = zone === undefined || /^[Zz]$/.test(zone) ? 'Z' : zone.length === 3 ? `${zone}:00` : zone.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
+    ms = Date.parse(`${date}T${hm}:${sec ?? '00'}${offset}`);
     if (Number.isNaN(ms)) throw new ValueProfileError(field, 'must be an ISO 8601 timestamp with a UTC offset or Z');
+    fraction = frac ?? '';
   } else {
     throw new ValueProfileError(field, 'must be a Date or an ISO 8601 timestamp with a UTC offset or Z');
   }
   if (ms < MIN_TIME_MS || ms > MAX_TIME_MS) {
     throw new ValueProfileError(field, 'must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z');
   }
-  return typeof value === 'string' ? value : new Date(ms).toISOString();
+  const iso = new Date(ms).toISOString(); // whole seconds here when parsed from text
+  return fraction === '' ? iso : `${iso.slice(0, 19)}.${fraction}Z`;
 }
 
 /** Headers: an object of string to string, at most 16 KiB as JSON. */
@@ -187,8 +194,8 @@ function write(path: string, value: unknown, level: number, state: WriteState, k
 
 function writeNumber(path: string, value: number, state: WriteState): string {
   if (!Number.isFinite(value)) throw new ValueProfileError(path, `is ${value}: numbers must be finite`);
-  if (Number.isInteger(value) && !Number.isSafeInteger(value)) {
-    throw new ValueProfileError(path, `is ${value}: integers must be within ±(2^53 − 1); encode larger ones as strings`);
+  if (Math.abs(value) > Number.MAX_SAFE_INTEGER) {
+    throw new ValueProfileError(path, `is ${value}: numbers must be within ±(2^53 − 1), 9007199254740991; encode larger ones as strings`);
   }
   const text = JSON.stringify(value);
   // PostgreSQL writes numbers out in full: 1.5e-7 is stored and shown as 0.00000015.

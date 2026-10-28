@@ -25,15 +25,12 @@ export interface Checkpoint {
   readonly value: unknown;
 }
 
-/** A step that failed for good and that the handler moved past: checkpointed lazily (see begin). */
+/** A step that failed for good: checkpointed only once the handler survives it (see flushFailure). */
 interface PendingFailure {
   readonly seq: number;
   readonly name: string;
   readonly value: string;
 }
-
-/** The marker of a step failure in a checkpoint value. */
-export const STEP_FAILED = 'step_failed';
 
 export class Run {
   readonly rt: Runtime;
@@ -131,11 +128,7 @@ export class Run {
    */
   async begin(kind: string, name: string): Promise<{ seq: number; found: Checkpoint | undefined }> {
     this.check();
-    const pending = this.pendingFailure;
-    if (pending !== null) {
-      this.pendingFailure = null;
-      await this.store(pending.seq, 'step', pending.name, pending.value);
-    }
+    await this.flushFailure();
     const seq = this.seq;
     this.seq += 1;
     if (seq > this.#loadedThrough) await this.load(seq);
@@ -145,6 +138,19 @@ export class Run {
       await this.diverged(seq, kind, name, { kind: found.kind, name: found.name, value: preview(found.value) });
     }
     return { seq, found };
+  }
+
+  /**
+   * Checkpoints the step failure the handler caught, before its next durable operation or its
+   * completion: it moved past the failure, so a replay must throw it again rather than run the step
+   * and take another branch. A failure that propagates out of the handler is never checkpointed,
+   * so a retry of the task runs the step again.
+   */
+  async flushFailure(): Promise<void> {
+    const pending = this.pendingFailure;
+    if (pending === null) return;
+    this.pendingFailure = null;
+    await this.store(pending.seq, 'step', pending.name, pending.value);
   }
 
   /** Writes the checkpoint for `seq` (JSON text); returns the value that won (the first write wins). */

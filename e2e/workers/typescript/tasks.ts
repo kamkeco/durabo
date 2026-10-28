@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import pg from 'pg';
 
-import { connect, type Context, NonRetryableError, rethrowControlFlow } from '../../../sdk/typescript/src/index.ts';
+import { connect, type Context, NonRetryableError, registerError, rethrowControlFlow } from '../../../sdk/typescript/src/index.ts';
 
 export const app = connect();
 
@@ -131,22 +131,69 @@ export const retrying = app.task<Record<string, never>, { flaky: number; timedOu
   return { flaky, timedOut };
 });
 
-/** A step failure the handler catches and moves past: a replay must see the failure again. */
-export const caught = app.task<{ ms?: number }, string>('caught', { queue: 'flow' }, async (ctx, p) => {
-  let outcome: string;
+class PaymentDeclined extends Error {
+  override name = 'PaymentDeclined';
+  readonly code: string;
+  constructor(message: string, code: string) {
+    super(message);
+    this.code = code;
+  }
+}
+registerError(PaymentDeclined);
+
+class Unregistered extends Error {
+  override name = 'Unregistered';
+  retryIn = 5;
+}
+
+/** Step failures the handler catches and moves past: a replay must throw the same errors again. */
+export const caught = app.task<{ ms?: number }, { x: string; z: unknown }>('caught', { queue: 'flow' }, async (ctx, p) => {
+  let x: string;
   try {
-    outcome = await ctx.step('x', async () => {
+    x = await ctx.step('x', async () => {
       const n = await fx(ctx, 'x');
-      if (n === 1) throw new Error('the first call fails');
+      if (n === 1) throw new PaymentDeclined('card declined', 'R01');
       return 'success';
     });
   } catch (err) {
     rethrowControlFlow(err);
-    outcome = 'caught';
+    x = err instanceof PaymentDeclined ? `declined:${err.code}` : `other:${String(err)}`;
   }
+  let z: unknown = null;
+  try {
+    await ctx.step('z', () => {
+      throw new Unregistered('nope');
+    });
+  } catch (err) {
+    rethrowControlFlow(err);
+    const e = err as Unregistered;
+    z = { name: e.name, message: e.message, retryIn: e.retryIn, isError: e instanceof Error, isUnregistered: e instanceof Unregistered };
+  }
+  await fx(ctx, 'seen', 'done', { fenced: false, detail: { x, z } });
   await ctx.sleep(p.ms ?? 200);
   await ctx.step('y', () => fx(ctx, 'y'));
-  return outcome;
+  return { x, z };
+});
+
+/** Records an effect first thing, unguarded, the way a call to an external system would. */
+export const record = app.task<Record<string, never>, string>('record', { queue: 'late' }, async (ctx) => {
+  await fx(ctx, 'ran', 'done', { fenced: false });
+  return 'ran';
+});
+
+/** Ignores its AbortSignal: records unguarded ticks forever (the first attempt), or spins the CPU. */
+export const stubborn = app.task<{ spinMs?: number }, string>('stubborn', { queue: 'stuck' }, async (ctx, p) => {
+  await fx(ctx, 'start', 'done', { fenced: false });
+  if (ctx.epoch > 1) return 'done';
+  if (p.spinMs !== undefined) {
+    work('busy', p.spinMs);
+    await fx(ctx, 'end', 'done', { fenced: false });
+    return 'spun';
+  }
+  for (;;) {
+    await fx(ctx, 'tick', 'done', { fenced: false });
+    await delay(100);
+  }
 });
 
 /** More checkpoints than a page, so the replay prefetches several pages. */
@@ -196,8 +243,11 @@ export const add = app.task<{ a: number; b: number }, { sum: number }>('add', { 
   return { sum };
 });
 
+/** A step that always fails, and the failure propagates out of the handler. */
 export const fails = app.task<{ nonRetryable?: boolean }, never>('fails', { queue: 'basic', maxAttempts: 2, retry: { kind: 'fixed', delayMs: 0 } }, async (ctx, p) => {
-  await fx(ctx, 'fails');
-  if (p.nonRetryable) throw new NonRetryableError('this payload can never work');
-  throw new Error('boom');
+  return ctx.step('charge', async () => {
+    await fx(ctx, 'fails');
+    if (p.nonRetryable) throw new NonRetryableError('this payload can never work');
+    throw new Error('boom');
+  });
 });
