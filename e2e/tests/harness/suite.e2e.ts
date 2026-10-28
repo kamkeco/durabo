@@ -15,6 +15,7 @@ import { rejection } from '../../support/wait.ts';
 
 const PREFLIGHT = join(E2E_DIR, 'support', 'preflight.ts');
 const KEEP_DB = join(SCRIPTS_DIR, 'keep-db.ts');
+const POOLER_URLS = join(SCRIPTS_DIR, 'pooler-urls.ts');
 const TICKER = join(SCRIPTS_DIR, 'ticker.ts');
 
 function quote(name: string): string {
@@ -108,6 +109,31 @@ test('RIPRESA_E2E_KEEP_DB=1 keeps the test database and prints its name', async 
   } finally {
     await withAdmin((admin) => admin.query(`drop database if exists ${quote(kept as string)} with (force)`));
   }
+});
+
+test('with RIPRESA_TEST_POOLER_URL, only processes under test go through the pooler', async ({ db, network, procs }) => {
+  expect(db.directUrl).toBe(db.url); // no pooler in this run
+  // A pass-through proxy stands in for the pooler, so we can count what goes through it.
+  const pooler = await network.proxy({ name: 'pooler', url: ADMIN_URL });
+  const env = { RIPRESA_TEST_POOLER_URL: pooler.url };
+  const run = await procs.node('pooler-urls', POOLER_URLS, [], { env });
+  expect(await run.waitForExit({ timeoutMs: 30_000 })).toEqual({ code: 0, signal: null });
+  const seen = JSON.parse(run.output('out')) as { name: string; url: string; directUrl: string; workerSaw: string };
+  const url = new URL(seen.url);
+  expect([url.hostname, url.port, url.pathname]).toEqual([pooler.host, String(pooler.port), `/${seen.name}`]);
+  expect(new URL(seen.directUrl).port).toBe(new URL(ADMIN_URL).port || '5432');
+  expect(seen.workerSaw).toBe(seen.name);
+  // Administration, the pool and the session (with its advisory lock) all went direct.
+  expect(pooler.stats.accepted).toBe(1);
+
+  const preflight = await procs.node('preflight', PREFLIGHT, ['--no-cleanup'], { env });
+  expect(await preflight.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 0, signal: null });
+  expect(preflight.output('out')).toContain(`processes under test connect through postgresql://ripresa:***@127.0.0.1:${pooler.port}/postgres`);
+  pooler.reset();
+  const refused = await procs.node('preflight-refused', PREFLIGHT, ['--no-cleanup'], { env });
+  expect(await refused.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 2, signal: null });
+  expect(refused.output('err')).toContain('e2e: cannot reach the pooler at postgresql://ripresa:***@127.0.0.1:');
+  expect(refused.output('err')).toContain('Check RIPRESA_TEST_POOLER_URL.');
 });
 
 test("a failing test's error carries what every fixture saw", async (fixtures) => {

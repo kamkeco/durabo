@@ -243,7 +243,7 @@ export class InvariantChecks implements EvidenceSource {
    * check failed. A watch the test didn't stop is stopped at teardown, and fails the test then.
    */
   watch(options: CheckOptions & { intervalMs?: number } = {}): InvariantWatch {
-    const watch = new InvariantWatch(this.#db.url, () => this.all, options);
+    const watch = new InvariantWatch(this.#db.directUrl, () => this.all, options);
     this.#watches.push(watch);
     return watch;
   }

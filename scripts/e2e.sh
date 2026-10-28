@@ -7,6 +7,7 @@
 #
 # Environment (e2e/README.md has the details):
 #   RIPRESA_TEST_ADMIN_URL=<url>  use this PostgreSQL 16+ admin URL instead of the ripresa-dev-pg container
+#   RIPRESA_TEST_POOLER_URL=<url> hand processes under test the test database through this pooler
 #   RIPRESA_E2E_KEEP_DB=1         keep each test's database afterwards; its name is printed
 #   RIPRESA_E2E_LOGS=1            echo the output of every process a test starts, live
 #   RIPRESA_E2E_SEED=<n>          replay a randomised scenario; RIPRESA_E2E_STEPS=<n> runs it longer

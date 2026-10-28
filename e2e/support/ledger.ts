@@ -139,9 +139,9 @@ export class Ledger implements EvidenceSource {
     this.#db = db;
   }
 
-  /** Where processes record effects: the test database, directly. */
+  /** Where processes record effects: the test database, directly (never through a pooler or proxy). */
   get url(): string {
-    return this.#db.url;
+    return this.#db.directUrl;
   }
 
   /** Creates e2e.fx and e2e.fx_record(); the fixture does it before the test starts. */

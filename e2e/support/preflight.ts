@@ -28,12 +28,13 @@ function pruneLogs(): void {
 }
 
 try {
-  const { version, url } = await checkServer();
+  const { version, url, pooler } = await checkServer();
   const cleanup = !process.argv.includes('--no-cleanup');
   if (cleanup) pruneLogs();
   const dropped = cleanup ? await cleanupStaleDatabases() : [];
   const cleaned = dropped.length === 0 ? '' : `; dropped ${dropped.length} stale test database(s)`;
-  console.log(`e2e: PostgreSQL ${version} at ${url}${cleaned}`);
+  const through = pooler === undefined ? '' : `; processes under test connect through ${pooler}`;
+  console.log(`e2e: PostgreSQL ${version} at ${url}${through}${cleaned}`);
 } catch (error) {
   console.error(`e2e: ${(error as Error).message}`);
   process.exit(2);

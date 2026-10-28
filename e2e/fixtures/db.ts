@@ -6,6 +6,13 @@
 //
 // RIPRESA_E2E_KEEP_DB=1 keeps each test's database after the test, for inspection; the stale
 // cleanup drops it after STALE_AFTER_MS.
+//
+// RIPRESA_TEST_POOLER_URL, when set, points `db.url` (the URL handed to workers and other
+// processes under test) at the test database through a connection pooler such as PgBouncer.
+// Everything else connects directly: administration (template build and its locks, CREATE and
+// DROP DATABASE) through RIPRESA_TEST_ADMIN_URL, and the test's own connections (db.query,
+// db.one, db.session() and the fixtures built on them) through `db.directUrl`, so session
+// semantics such as advisory locks keep working.
 
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
@@ -19,6 +26,8 @@ export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..
 export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
 export const ADMIN_URL =
   process.env.RIPRESA_TEST_ADMIN_URL ?? 'postgresql://ripresa:ripresa@127.0.0.1:55440/postgres';
+/** A pooler in front of the server, for the processes under test; undefined when they connect directly. */
+export const POOLER_URL = process.env.RIPRESA_TEST_POOLER_URL || undefined;
 
 const KEEP = process.env.RIPRESA_E2E_KEEP_DB === '1';
 /** A test database or template unused for this long is stale, and the cleanup drops it. */
@@ -45,8 +54,21 @@ export function engineSql(): EngineSql {
   return { files, hash: digest.digest('hex').slice(0, 16) };
 }
 
+/** A direct URL for `database`, from RIPRESA_TEST_ADMIN_URL. */
 export function urlFor(database: string): string {
   const url = new URL(ADMIN_URL);
+  url.pathname = `/${database}`;
+  return url.toString();
+}
+
+/**
+ * The URL processes under test use for `database`: through RIPRESA_TEST_POOLER_URL when it's set
+ * (the pooler must route any database name to the server, as PgBouncer's `* = host=...` does),
+ * else the direct one.
+ */
+export function workerUrlFor(database: string): string {
+  if (POOLER_URL === undefined) return urlFor(database);
+  const url = new URL(POOLER_URL);
   url.pathname = `/${database}`;
   return url.toString();
 }
@@ -117,12 +139,27 @@ async function withAdmin<T>(fn: (admin: pg.Client) => Promise<T>): Promise<T> {
   }
 }
 
-/** Connects to the server and returns its version: fails fast, with a clear message, when it can't. */
-export async function checkServer(): Promise<{ version: string; url: string }> {
-  return withAdmin(async (admin) => {
+/**
+ * Connects to the server (and to the pooler, when there is one) and returns the server's version:
+ * fails fast, with a clear message, when it can't.
+ */
+export async function checkServer(): Promise<{ version: string; url: string; pooler?: string }> {
+  const server = await withAdmin(async (admin) => {
     const { rows } = await admin.query<{ version: string }>("select current_setting('server_version') as version");
     return { version: rows[0]?.version ?? 'unknown', url: redactUrl(ADMIN_URL) };
   });
+  if (POOLER_URL === undefined) return server;
+  const client = new pg.Client({ connectionString: POOLER_URL, connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
+  client.on('error', () => {});
+  try {
+    await client.connect();
+    await client.query('select 1');
+  } catch (error) {
+    throw new Error(`cannot reach the pooler at ${redactUrl(POOLER_URL)}: ${reasonOf(error)}. Check RIPRESA_TEST_POOLER_URL.`);
+  } finally {
+    await client.end().catch(() => {});
+  }
+  return { ...server, pooler: redactUrl(POOLER_URL) };
 }
 
 /** Installs the engine into `database`, one file at a time, in one transaction. */
@@ -297,8 +334,13 @@ export async function ensureTemplate(): Promise<string> {
 export interface TestDb {
   /** The database name, unique to this test attempt. */
   readonly name: string;
-  /** A connection URL for this database, to hand to SDK workers and other processes. */
+  /**
+   * A connection URL for this database, to hand to SDK workers and other processes under test:
+   * through RIPRESA_TEST_POOLER_URL when it's set.
+   */
   readonly url: string;
+  /** A direct connection URL for this database, never through the pooler: what the test's own connections use. */
+  readonly directUrl: string;
   /** A small pool for ordinary queries. */
   readonly pool: pg.Pool;
   /** Runs one statement on the pool and returns its rows. */
@@ -317,8 +359,9 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   const template = await ensureTemplate();
   const name = `t_${Date.now()}_${randomBytes(4).toString('hex')}`;
   await withAdmin((admin) => admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template)}`));
-  const url = urlFor(name);
-  const pool = new pg.Pool({ connectionString: url, max: 8 });
+  const directUrl = urlFor(name);
+  const url = workerUrlFor(name);
+  const pool = new pg.Pool({ connectionString: directUrl, max: 8 });
   // An idle connection whose backend dies (a fault test terminated it, a reset proxy) emits
   // 'error', which would crash the e2e worker without a listener. The next query on it fails
   // instead, where the test can see it.
@@ -331,6 +374,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   return {
     name,
     url,
+    directUrl,
     pool,
     query,
     async one<R extends pg.QueryResultRow>(text: string, params: unknown[] = []): Promise<R> {
@@ -339,7 +383,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       return rows[0] as R;
     },
     async session(): Promise<pg.Client> {
-      const client = new pg.Client({ connectionString: url });
+      const client = new pg.Client({ connectionString: directUrl });
       client.on('error', () => {});
       await client.connect();
       sessions.add(client);
@@ -349,7 +393,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       await Promise.allSettled([...sessions].map((client) => client.end()));
       await pool.end().catch(() => {});
       if (KEEP) {
-        console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(url)}`);
+        console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
       } else {
         await withAdmin((admin) => admin.query(`drop database if exists ${quoteIdent(name)} with (force)`));
       }
