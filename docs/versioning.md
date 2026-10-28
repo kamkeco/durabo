@@ -1,0 +1,72 @@
+# Versioning policy
+
+> **Draft, pending approval by the project lead.**
+
+Ripresa follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html). This page says what a version number promises, which interfaces it covers, which versions get fixes, how deprecations work, and how the SDKs and the engine agree on a protocol.
+
+## One version for everything
+
+The engine (`sql/ripresa`), the Python and TypeScript SDKs, the CLI, the UI and the tools' container image share one version number and are released together, after being tested together. "Ripresa 1.4" means the 1.4 engine, the 1.4 SDKs and the 1.4 tools. Every release publishes every package at the new version, even a package that didn't change, so the numbers never drift apart.
+
+Mixing versions is still supported, within the limits below: workers on different 1.x versions can run side by side against one database, and an SDK works with any engine of the same major version that speaks its protocol.
+
+## What a version number promises
+
+For a release `MAJOR.MINOR.PATCH`:
+
+- **Patch releases** fix bugs. They don't add to or change any public interface. A patch may change the engine's internals, through a migration if the fix needs one.
+- **Minor releases** add things: functions, options, metrics, commands. Everything that worked keeps working, and upgrading from any earlier release with the same major version works online, while workers keep running.
+- **Major releases** may change or remove things that went through the deprecation process below, and come with an upgrade guide.
+
+**Before 1.0.0**, anything can change in any release, and until the engine ships versioned migrations a changed engine needs a fresh install. Breaking changes are still listed in the [changelog](../CHANGELOG.md).
+
+## What it covers
+
+| Interface | Covered | Not covered |
+|---|---|---|
+| SQL API | Everything in the `ripresa_v1` schema: function names, argument names, types and defaults, results, and the errors the contract defines (such as `RP002`) and when they're raised. The task states and the transitions between them. The value profile: which values the engine accepts. | Every other schema and object, such as internal tables, views and functions. Reading them is fine for debugging, but they can change in any release. |
+| SDK APIs | The names the Python package `ripresa` and the TypeScript package export, their signatures and types, and their documented behaviour, including the durable behaviour: how steps are identified and replayed. | Names that start with `_` in Python, anything a TypeScript package doesn't export, and modules documented as internal. |
+| CLI | Commands, flags, exit codes and machine-readable (`--json`) output. | Human-readable output. |
+| Metrics and traces | Metric names, types, units and label names. Span names and attribute names. | Log messages. |
+| Configuration | Setting names, environment variables, accepted values and defaults. | |
+| Stored state | A workflow started on one release resumes on any later release with the same major version. Checkpoints and suspended workflows survive upgrades. | |
+
+Some details:
+
+- Adding metrics, spans, attributes or labels is a minor change. Renaming or removing them, or changing a type, a unit or a meaning, is a major one.
+- A default can change in a minor release when the old value stays available and the changelog says so. A default that a guarantee depends on changes only in a major release.
+- Features documented as experimental are off by default and can change or go away in a minor release, until they're declared stable.
+- The published performance envelope is enforced in CI. Falling outside it is a bug, but performance isn't an interface.
+
+## Which versions get fixes
+
+- The latest minor release gets every fix, as patch releases.
+- The minor release before it gets fixes for security problems and correctness bugs (lost or duplicated work, broken fencing or recovery, failed upgrades) for six months after its successor comes out.
+- When a new major version comes out, the last minor release of the previous major version gets security and correctness fixes for twelve months.
+
+Because upgrades within a major version work online from any earlier release, upgrading is usually the quickest way to a fix.
+
+Each release supports every PostgreSQL major version that's still supported upstream when it comes out. Once a PostgreSQL version reaches end of life, the next minor release may drop it, and the changelog says so. The same applies to the Python and Node.js versions the SDKs support.
+
+## Deprecations
+
+1. Anything covered above can be deprecated in a minor release, and only once its replacement is available.
+2. The changelog and the documentation announce the deprecation, name the replacement and explain how to move to it.
+3. Deprecated things warn when they're used: Python SDK calls raise a `DeprecationWarning`, TypeScript declarations are marked `@deprecated` and the SDK logs a warning once per process, the CLI prints a warning to standard error, and deprecated SQL functions say so in their comment. A deprecated metric or span is emitted alongside its replacement until it's removed.
+4. Deprecated things keep working until the next major release, and for at least six months after the deprecation.
+5. Removals happen only in a major release, and its upgrade guide lists them.
+
+## How SDKs and the engine agree on a protocol
+
+The SQL API has two version levels:
+
+- **The schema name carries the major version.** `ripresa_v1` serves all of Ripresa 1.x. A future major version would come with a new schema.
+- **The protocol number counts additions within a schema.** A release whose SQL API adds something an SDK can use raises it by one. `ripresa_v1.protocol_range()` returns `(min, max)`, the range of protocols the installed engine speaks.
+
+When a worker or client starts:
+
+1. The SDK calls `ripresa_v1.protocol_range()`. If no protocol the SDK speaks is in the range, it refuses to start and says what to do: migrate the database when the engine is older than the SDK needs, or upgrade the SDK when the engine has dropped the SDK's protocol, which can only happen in a new major version.
+2. Otherwise the SDK uses the highest protocol both sides speak, and uses newer features only when that protocol has them. Today every SDK speaks protocol 1.
+3. The engine rejects a call made with a protocol it doesn't speak, with the error `RP002`.
+
+Within 1.x the engine never stops speaking a protocol that a 1.x SDK uses: `min` stays where 1.0.0 put it and `max` only grows. That's what lets workers on different 1.x versions run side by side, and why the upgrade order is always the same: migrate the database first, then roll out the new workers. Old workers keep running against the new schema the whole time.

@@ -36,6 +36,11 @@ const INVALID: [string, string, unknown[]][] = [
   ['payload integer 2^53', ENQ, enq({}, '{"n": 9007199254740992}', 'never')],
   ['payload integer -2^53', ENQ, enq({}, '[-9007199254740992]', 'never')],
   ['payload number 1e400', ENQ, enq({}, '[1e400]', 'never')],
+  ['payload number 1e20', ENQ, enq({}, '[1e20]', 'never')],
+  ['payload 2^53 written as a fraction', ENQ, enq({}, '[9007199254740992.0]', 'never')],
+  ['payload fraction just above 2^53 - 1', ENQ, enq({}, '[9007199254740991.5]', 'never')],
+  ['payload fraction below -(2^53 - 1)', ENQ, enq({}, '{"a": [-9007199254740991.01]}', 'never')],
+  ['payload large fraction', ENQ, enq({}, '[123456789012345678901234567890.5]', 'never')],
   ['payload fraction beyond a double', ENQ, enq({}, `[${'9'.repeat(400)}.5]`, 'never')],
   ['payload over 1 MiB', ENQ, enq({}, j('x'.repeat(1_048_577)), 'never')],
   ['options not an object', ENQ, ['q', 'job', '{}', '[]']],
@@ -133,13 +138,18 @@ const INVALID: [string, string, unknown[]][] = [
   ['release without a token', 'select ripresa_v1.release($1, $2, $3)', [ID, 1, null]],
   ['acknowledge_cancel epoch 0', 'select ripresa_v1.acknowledge_cancel($1, $2, $3)', [ID, 0, TOKEN]],
   ['quarantine reason without a message', 'select ripresa_v1.quarantine($1, $2, $3, $4)', [ID, 1, TOKEN, j({ type: 'E' })]],
-  ['put_checkpoint seq -1', PUT, [ID, 1, TOKEN, -1, 'step', 's', '1']],
-  ['put_checkpoint seq null', PUT, [ID, 1, TOKEN, null, 'step', 's', '1']],
-  ['put_checkpoint unknown kind', PUT, [ID, 1, TOKEN, 0, 'teleport', 's', '1']],
-  ['put_checkpoint empty name', PUT, [ID, 1, TOKEN, 0, 'step', '', '1']],
-  ['put_checkpoint name over 255 bytes', PUT, [ID, 1, TOKEN, 0, 'step', 'é'.repeat(128), '1']],
-  ['put_checkpoint deep value', PUT, [ID, 1, TOKEN, 0, 'step', 's', nested(65)]],
-  ['put_checkpoint value -2^53', PUT, [ID, 1, TOKEN, 0, 'step', 's', '-9007199254740992']],
+  ['put_checkpoint seq -1', PUT, [ID, 1, TOKEN, -1, 'step', 's', '{"ok": 1}']],
+  ['put_checkpoint seq null', PUT, [ID, 1, TOKEN, null, 'step', 's', '{"ok": 1}']],
+  ['put_checkpoint unknown kind', PUT, [ID, 1, TOKEN, 0, 'teleport', 's', '{"ok": 1}']],
+  ['put_checkpoint engine-owned kind sleep', PUT, [ID, 1, TOKEN, 0, 'sleep', 's', '{"wake_at": "2030-01-01T00:00:00Z"}']],
+  ['put_checkpoint engine-owned kind patch', PUT, [ID, 1, TOKEN, 0, 'patch', 's', '{"ok": 1}']],
+  ['put_checkpoint empty name', PUT, [ID, 1, TOKEN, 0, 'step', '', '{"ok": 1}']],
+  ['put_checkpoint name over 255 bytes', PUT, [ID, 1, TOKEN, 0, 'step', 'é'.repeat(128), '{"ok": 1}']],
+  ['put_checkpoint value not an envelope', PUT, [ID, 1, TOKEN, 0, 'step', 's', '1']],
+  ['put_checkpoint value with ok and error', PUT, [ID, 1, TOKEN, 0, 'step', 's', j({ ok: 1, error: BOOM })]],
+  ['put_checkpoint error without a message', PUT, [ID, 1, TOKEN, 0, 'step', 's', j({ error: { type: 'E' } })]],
+  ['put_checkpoint deep value', PUT, [ID, 1, TOKEN, 0, 'step', 's', `{"ok": ${nested(64)}}`]],
+  ['put_checkpoint value -2^53', PUT, [ID, 1, TOKEN, 0, 'step', 's', '{"ok": -9007199254740992}']],
   ['sleep with wake_at and delay', SLEEP, [ID, 1, TOKEN, 0, 'nap', '2030-01-02T00:00:00Z', 1000]],
   ['sleep with neither', SLEEP, [ID, 1, TOKEN, 0, 'nap', null, null]],
   ['sleep until infinity', SLEEP, [ID, 1, TOKEN, 0, 'nap', 'infinity', null]],
@@ -185,6 +195,63 @@ test.describe('value profile', () => {
     expect(counts).toEqual({ tasks: '1', queues: ['q'], workers: '0' });
   });
 
+  test("input PostgreSQL can't decode fails before the function runs, with PostgreSQL's own SQLSTATE", async ({ db }) => {
+    const e = await Engine.open(db);
+    // Typed arguments are decoded before a function body runs, so these never reach the engine's
+    // checks: SDKs validate them client-side and map these codes to their value-profile error.
+    const DECODING: [string, string, unknown[], string][] = [
+      ['JSON text with \\u0000', ENQ, ['q', 'job', '{"a": "\\u0000"}', '{}'], '22P05'],
+      ['text that is not JSON', ENQ, ['q', 'job', '{"a": ', '{}'], '22P02'],
+      ['a JSON number past numeric', ENQ, ['q', 'job', '[1e-20000]', '{}'], '22003'],
+      ['text with a NUL byte', ENQ, ['q', 'job\u0000', '{}', '{}'], '22021'],
+      ['a uuid that is not one', COMPLETE, ['x', 1, TOKEN, '1'], '22P02'],
+      ['an epoch that is not an integer', COMPLETE, [ID, '1.5', TOKEN, '1'], '22P02'],
+      ['an int argument beyond int', CLAIM, [WORKER_A, 'q', j(CAPS), '2147483648', 10_000], '22003'],
+      ['a timestamp that is not one', SLEEP, [ID, 1, TOKEN, 0, 'nap', 'not a time', null], '22007'],
+      ['a timestamp beyond PostgreSQL', SLEEP, [ID, 1, TOKEN, 0, 'nap', '294277-01-01T00:00:00Z', null], '22008'],
+    ];
+    for (const [label, sql, params, code] of DECODING) {
+      const err = await sqlError(e.query(sql, params));
+      expect({ label, code: err?.code }).toEqual({ label, code });
+    }
+    const { tasks } = await e.one<{ tasks: string }>('select count(*) as tasks from ripresa.tasks');
+    expect(tasks).toBe('0');
+  });
+
+  test('the tables refuse a stored time outside the profile, whoever writes it', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.enqueue('running', 'job', {}, { deadlines: { start_ms: 1000, total_ms: 1000, run_ms: 1000 } });
+    const running = await e.claimOne('running');
+    await e.enqueue('failed', 'job', {});
+    const failed = await e.claimOne('failed');
+    expect((await e.fail(failed)).status).toBe('retry_scheduled');
+
+    // [table, column, the task whose row it is]
+    const columns: [string, string, string][] = [
+      ...['run_at', 'enqueued_at', 'started_at', 'finished_at', 'start_deadline_at', 'total_deadline_at', 'attempt_deadline_at', 'progress_at'].map(
+        (column): [string, string, string] => ['tasks', column, running.task_id],
+      ),
+      ['leases', 'expires_at', running.task_id],
+      ['attempts', 'started_at', failed.task_id],
+      ['attempts', 'ended_at', failed.task_id],
+      ['attempts', 'response_at', failed.task_id],
+    ];
+    const outside = ['infinity', '-infinity', '294276-12-31 00:00:00+00', '1969-12-31 23:59:59.999999+00', '9999-12-31 00:00:00.000001+00'];
+    for (const [table, column, taskId] of columns) {
+      const update = `update ripresa.${table} set ${column} = $1 where ${table === 'tasks' ? 'id' : 'task_id'} = $2`;
+      for (const value of outside) {
+        const err = await sqlError(e.query(update, [value, taskId]));
+        expect({ table, column, value, code: err?.code }).toEqual({ table, column, value, code: '23514' });
+      }
+      // The bounds themselves are in the profile.
+      for (const value of ['1970-01-01 00:00:00+00', '9999-12-31 00:00:00+00']) {
+        await e.query('begin');
+        expect({ table, column, value, error: await sqlError(e.query(update, [value, taskId])) }).toEqual({ table, column, value, error: null });
+        await e.query('rollback');
+      }
+    }
+  });
+
   test('a fake clock outside the profile is rejected', async ({ db }) => {
     const e = await Engine.open(db);
     for (const value of ['infinity', 'not a time', '10000-01-01T00:00:00Z', '1969-12-31T00:00:00Z']) {
@@ -205,7 +272,8 @@ test.describe('value profile', () => {
       default_retry: { kind: 'exponential', base_ms: 604_800_000, factor: 10, max_ms: 604_800_000, jitter: 1 },
     });
     const payload = `{"deep": ${nested(63)}, "max": 9007199254740991, "min": -9007199254740991,
-      "fraction": 123456789012345678901234567890.5, "tiny": 1e-300, "text": ${j('x'.repeat(1_040_000))}}`;
+      "fraction": 9007199254740990.5, "negative": -9007199254740990.75, "tiny": 1e-300, "subnormal": 5e-324,
+      "underflow": 1e-400, "text": ${j('x'.repeat(1_040_000))}}`;
     const max = 3_153_600_000_000;
     const options = {
       priority: 32767,
@@ -225,7 +293,7 @@ test.describe('value profile', () => {
     const [big, old] = claimed;
     expect(big?.payload).toMatchObject({ max: 9007199254740991, min: -9007199254740991 });
     expect((await e.renew(claimed, 3_600_000)).map((r) => r.status)).toEqual(['ok', 'ok']);
-    const value = `{"v": ${nested(63)}}`;
+    const value = `{"ok": ${nested(63)}}`;
     expect(await e.one(PUT, [big?.task_id, 1, big?.lease_token, 2_147_483_647, 'step', 'é'.repeat(127), value])).toMatchObject({
       status: 'stored',
     });
@@ -233,23 +301,82 @@ test.describe('value profile', () => {
     expect(failed.status).toBe('retry_scheduled');
     expect(await e.sleep(old!, 0, 'end', { wakeAt: '9999-12-31T00:00:00Z' })).toMatchObject({ status: 'suspended' });
 
-    // At the very end of the profile's range everything still processes: leases and retries clamp.
-    await e.setNow('9999-12-31T00:00:00Z');
-    const tick = await e.tick();
-    expect(tick.report.promote).toMatchObject({ errors: 0, quarantined: 0 });
+    // Within a lease of the end of the range everything still processes: computed times clamp to
+    // the bound, so a lease ends there, shorter than asked, and so do retries and sleeps.
+    const END = '9999-12-31T00:00:00.000Z';
+    await e.setNow('9999-12-30T23:30:00Z');
+    const near = await e.tick();
+    expect(near.report.promote).toMatchObject({ promoted: 2, errors: 0, quarantined: 0 });
+    // The first task's 100-year total deadline passed long ago.
+    expect(near.report.deadlines).toMatchObject({ failed: 1, errors: 0, quarantined: 0 });
+    for (const n of ['a', 'b', 'c']) await e.query(ENQ, [queue, task, j(n), j({ handler_version: 2_147_483_647 })]);
     const late = await e.claim(queue, { caps, limit: 10, leaseMs: 3_600_000 });
-    expect(late.length).toBeGreaterThan(0);
-    for (const c of late) expect(c.lease_expires_at.toISOString()).toBe('9999-12-31T00:00:00.000Z');
+    expect(late.map((c) => c.payload)).toEqual([3, 'a', 'b', 'c']);
+    for (const c of late) expect(c.lease_expires_at.toISOString()).toBe(END);
+    const renewed = await e.renew(late, 3_600_000);
+    expect(renewed.map((r) => [r.status, r.lease_expires_at?.toISOString()])).toEqual(late.map(() => ['ok', END]));
+    const [three, a, b, c] = late;
+    expect(await e.complete(three!, 'done before the end')).toBe('ok');
+    const retried = await e.fail(a!);
+    expect(retried.status).toBe('retry_scheduled');
+    expect(retried.retry_at!.getTime()).toBeLessThanOrEqual(Date.parse(END));
+    expect(await e.sleep(b!, 0, 'nap', { delayMs: 3_600_000 })).toEqual({ status: 'suspended', wake_at: new Date(END) });
+
+    // At the bound itself no lease can be live: one that ends at the bound is over. The running
+    // task's lease is lost, and tick reaps it, promotes what falls due at the bound and quarantines
+    // nothing. Ready tasks stay ready: there is no time left to run them in.
+    await e.setNow(END);
+    expect((await e.renew([c!], 3_600_000))[0]?.status).toBe('lost');
+    expect(await e.complete(c!, 'too late')).toBe('lease_lost');
     const end = await e.tick();
+    expect(end.report.running).toMatchObject({ reaped: 1 });
+    expect(end.report.promote).toMatchObject({ promoted: 4 });
     for (const job of ['promote', 'running', 'deadlines', 'retention']) {
-      expect({ job, errors: end.report[job]?.errors }).toEqual({ job, errors: 0 });
+      const { errors, quarantined = 0 } = end.report[job] ?? {};
+      expect({ job, errors, quarantined }).toEqual({ job, errors: 0, quarantined: 0 });
     }
-    const bounds = await e.one<{ bad: string }>(
-      `select count(*) as bad from ripresa.tasks
-       where run_at > '9999-12-31 00:00:00+00' or total_deadline_at > '9999-12-31 00:00:00+00'
-          or state = 'quarantined'`,
-    );
-    expect(bounds.bad).toBe('0');
+    const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa.tasks group by state order by state');
+    expect(states).toEqual([
+      { state: 'failed', n: '1' },
+      { state: 'ready', n: '5' },
+      { state: 'succeeded', n: '1' },
+    ]);
+  });
+
+  test(
+    'at the end of the range a claim mints no lease, since none could be live, and ready tasks stay ready',
+    { skip: "needs ws/hot-path's claim (200): a claim never mints a lease that is already over" },
+    async ({ db }) => {
+      const e = await Engine.open(db, '9999-12-31T00:00:00.000Z');
+      const id = await e.enqueue('q', 'job', {});
+      expect(await e.claim('q', { leaseMs: 1000 })).toEqual([]);
+      expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '0', failures: 0 });
+      const { report } = await e.tick();
+      expect(report.running).toMatchObject({ errors: 0, quarantined: 0 });
+    },
+  );
+
+  test('an accepted value survives an SDK round trip: claimed, decoded, encoded and completed as the result', async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    // As JSON text, so every decimal reaches the engine exactly as written.
+    const payload = `{"max": 9007199254740991, "min": -9007199254740991, "near": 9007199254740990.9,
+      "nearNegative": -9007199254740990.9, "fractions": [0.1, 1.5, 4.35, 0.30000000000000004, 99999999999999.99,
+      123456789.123456789123456789], "small": [1e-7, 1e-300, 2.2250738585072014e-308, 5e-324, 1e-400],
+      "zero": -0, "integral": [1.0, 1e15, 9007199254740990.0], "nested": {"a": [[[0.5, -2.5e-10]]]}}`;
+    const id = (await e.one<{ task_id: string }>(ENQ, ['q', 'job', payload, '{}'])).task_id;
+    const c = await e.claimOne('q');
+    // pg decodes jsonb with JSON.parse, as the TypeScript SDK will; the handler returns its input.
+    const encoded = JSON.stringify(c.payload);
+    const step = await e.one(PUT, [c.task_id, c.epoch, c.lease_token, 0, 'step', 'echo', `{"ok": ${encoded}}`]);
+    expect(step).toMatchObject({ status: 'stored' });
+    expect(await e.one(COMPLETE + ' as s', [c.task_id, c.epoch, c.lease_token, encoded])).toEqual({ s: 'ok' });
+
+    // The stored result decodes and encodes to the same text, and is accepted as a payload again.
+    const result = (await e.task(id)).result;
+    expect(JSON.stringify(result)).toBe(encoded);
+    expect(await e.one(ENQ, ['q', 'job', JSON.stringify(result), '{}'])).toMatchObject({ created: true });
   });
 
   test('a task fails 1000 times with the steepest backoff without overflowing', { timeout: 120_000 }, async ({ db }) => {
