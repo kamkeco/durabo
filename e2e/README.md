@@ -22,6 +22,7 @@ Tests are never retried: in a correctness project a flaky pass is a bug report.
 | Variable | Effect |
 |---|---|
 | `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; the container isn't started |
+| `RIPRESA_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
 | `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. The stale cleanup drops it after 6 hours |
 | `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
 | `RIPRESA_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
@@ -93,6 +94,14 @@ test('enqueue returns a task id', async ({ db }) => {
 
 `db.url` is the database's URL for worker processes, `db.query` and `db.one` run on a small pool.
 
+With `RIPRESA_TEST_POOLER_URL` set (for example a PgBouncer in transaction mode), `db.url` reaches
+the test database through the pooler: the pooler URL with the database name substituted, so the
+pooler must route any database name to the server (PgBouncer: `* = host=... port=...`). The admin
+work (template build and its advisory lock, CREATE and DROP DATABASE) always uses
+`RIPRESA_TEST_ADMIN_URL`, and the test's own connections (`db.query`, `db.one`, `db.session()`, the
+`sessions`, `fx` and `invariants` fixtures) use `db.directUrl`, so session semantics keep working.
+Without the variable, `db.url` and `db.directUrl` are the same. The preflight checks the pooler too.
+
 ### `procs`: processes and process groups
 
 ```ts
@@ -134,7 +143,8 @@ One mode per proxy, switched at once; start one proxy per worker to partition th
 A blackhole lets nothing cross, not even a close: a client that gives up leaves its backend open,
 holding its transaction and locks, until the partition heals. PostgreSQL never notices a blackhole
 by itself (the proxy's kernel answers its keepalives); use `reset` when the server must see the
-client vanish. `network.proxy({ url })` proxies another server.
+client vanish. `network.proxy({ url })` proxies another server; by default the proxy fronts
+`db.url`, so with a pooler it sits between the processes and the pooler.
 
 ### `sessions`: forced interleavings
 
@@ -186,7 +196,8 @@ sets it (`docs/design/core-contract.md`, section 1). `support/clock.ts` has the 
 one session (`setFakeNow`, `advanceFakeNow`, `clearFakeNow`, `readFakeNow`) and for URLs
 (`fakeNowUrl`). Virtual instants are UTC with millisecond precision. A process keeps the instant its
 connection started with: to move a running process's time, it must set it itself, or reconnect.
-Attached sessions must be idle when the clock moves.
+Attached sessions must be idle when the clock moves. A pooler may refuse the `options` startup
+parameter that `clock.url()` and PGOPTIONS use; `followDatabase()` works through any pooler.
 
 ### `fx`: the side-effect ledger
 
