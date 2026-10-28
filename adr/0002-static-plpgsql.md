@@ -1,6 +1,6 @@
 # ADR 0002 · PL/pgSQL and SQL functions with static SQL
 
-**Status:** proposed, for acceptance at the E02 review · **Date:** 2026-10-28 · **Epic:** E02
+**Status:** accepted at the E02 review (2026-10-28), with its corrections · **Date:** 2026-10-28 · **Epic:** E02
 
 ## Context
 
@@ -13,6 +13,6 @@ Every public function in `ripresa_v1`, and every internal function on a hot path
 ## Consequences
 
 - Plans are prepared once per session and cached; after a few executions PostgreSQL may switch to a generic plan, so hot queries must be written to plan well generically (no `LIMIT` expressions whose value matters to the plan, no JIT on claims), and E16 must watch for generic-plan regressions.
-- The whole engine installs in one transaction and every statement is checked at install time.
+- The whole engine installs in one transaction. Installing checks less than it seems: PL/pgSQL parses a function's body at `CREATE FUNCTION`, but plans and checks its statements only when they first run, so a statement naming a missing table or column installs cleanly and fails at its first execution (the E02 review created such a function). Static SQL makes the statements checkable, not checked: E03's tests must execute every function and every branch that matters, and CI runs a static check of the SQL sources (no dynamic SQL, definer settings, `PUBLIC` grants: `scripts/check-sql.sh` on `ws/notify-security`).
 - The logic can't be reused outside PostgreSQL, and heavy loops in PL/pgSQL are slow, so batch sizes are bounded (1,000 items) and maintenance runs in batches of 100 rows.
 - Engine upgrades replace functions (`CREATE OR REPLACE`) inside a versioned schema; E17 owns migrations.

@@ -1,6 +1,6 @@
 # ADR 0003 · The database clock is the only clock
 
-**Status:** proposed, for acceptance at the E02 review · **Date:** 2026-10-28 · **Epic:** E02
+**Status:** accepted at the E02 review (2026-10-28), with its corrections · **Date:** 2026-10-28 · **Epic:** E02
 
 ## Context
 

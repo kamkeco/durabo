@@ -1,6 +1,6 @@
 # ADR 0006 · Current state in one row, history in narrow append-only tables
 
-**Status:** proposed, for acceptance at the E02 review · **Date:** 2026-10-28 · **Epic:** E02
+**Status:** accepted at the E02 review (2026-10-28), with its corrections · **Date:** 2026-10-28 · **Epic:** E02
 
 ## Context
 
