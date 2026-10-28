@@ -402,7 +402,7 @@ WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
 
 The catalog adds checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected. Not covered yet: E06's message payloads and wait names, which join the first query when E06's tables settle, and E09's limits.
 
-The engine at 93add9e still accepts fractional numbers beyond 2⁵³ − 1 up to the double range (it tests a number's scale, not its magnitude, so `9007199254740992.0` passes), and an SDK's decode and encode turns such a value into one that `complete` rejects. The profile above is the coordinator's decision; until the engine and the SDK conformance corpus follow it, this check reports those values.
+The engine at 93add9e accepted fractional numbers beyond 2⁵³ − 1 up to the double range (it tested a number's scale, not its magnitude, so `9007199254740992.0` passed), and an SDK's decode and encode turned such a value into one that `complete` rejects. The profile above is the coordinator's decision; `ws/engine-core` enforces it from d2ddee5 (larger exact numbers go as strings), and the SDKs' conformance corpus (E14) must follow. On data written before that, this check reports those values.
 
 ## S1–S6 · State predicates
 
