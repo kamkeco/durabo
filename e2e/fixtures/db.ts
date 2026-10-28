@@ -38,6 +38,10 @@ export const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
 const CONNECT_TIMEOUT_MS = 10_000;
 /** How long teardown waits for the test's connections to close before it goes on without them. */
 const TEARDOWN_GRACE_MS = 2_000;
+/** The client-side deadline of the connection that cancels an aborted statement. */
+const CANCEL_TIMEOUT_MS = 2_000;
+/** How long an aborted statement gets to end after its cancel, before its connection is dropped. */
+const CANCEL_GRACE_MS = 500;
 /** How often a process marks the template it uses as used (in its database comment). */
 const TOUCH_EVERY_MS = 60 * 60 * 1000;
 
@@ -488,6 +492,31 @@ export interface QueryOptions {
   readonly signal?: AbortSignal | undefined;
 }
 
+/**
+ * `promise`, or a rejection with `signal`'s reason as soon as it aborts; then `late` gets the value
+ * should it come after all.
+ */
+function unlessAborted<T>(promise: Promise<T>, signal: AbortSignal, late: (value: T) => void): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const abort = (): void => {
+      reject(signal.reason);
+      promise.then(late, () => {});
+    };
+    if (signal.aborted) return abort();
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export interface TestDb {
   /** The database name, unique to this test attempt. */
   readonly name: string;
@@ -550,29 +579,40 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     const { signal } = options;
     if (signal === undefined) return (await pool.query<R>(text, params)).rows;
     signal.throwIfAborted();
-    const client = await pool.connect();
-    if (signal.aborted) {
-      client.release();
-      signal.throwIfAborted();
-    }
-    let cancelling: Promise<unknown> | undefined;
-    const cancel = (): void => {
-      const pid = backendPidOf(client);
-      cancelling = pid === undefined ? Promise.resolve() : signalBackend(directUrl, pid, 'cancel').catch(() => false);
-    };
-    signal.addEventListener('abort', cancel, { once: true });
+    // Aborted while waiting for a connection: rejects at once, and a connection that comes later
+    // goes straight back.
+    const client = await unlessAborted(pool.connect(), signal, (late) => late.release());
+    let outcome: { readonly rows: R[] } | { readonly error: unknown } | undefined;
+    const done = client.query<R>(text, params).then(
+      (result) => void (outcome = { rows: result.rows }),
+      (error: unknown) => void (outcome = { error }),
+    );
+    let onAbort = (): void => {};
+    const aborted = new Promise<void>((resolve) => (onAbort = resolve));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
     try {
-      return (await client.query<R>(text, params)).rows;
+      await Promise.race([done, aborted]);
     } finally {
-      signal.removeEventListener('abort', cancel);
-      if (cancelling === undefined) {
-        client.release();
-      } else {
-        // Never back into the pool: a cancel still on its way would hit the next statement.
-        await cancelling;
-        client.release(true);
-      }
+      signal.removeEventListener('abort', onAbort);
     }
+    if (outcome === undefined) {
+      // Aborted mid-statement: cancel it on the server, from a connection with a deadline of its
+      // own, and give it a moment to end. Then the connection goes, whatever happened: never back
+      // into the pool, where a cancel still on its way would hit the next statement, and never
+      // kept waiting for a statement whose cancel failed.
+      const pid = backendPidOf(client);
+      if (pid !== undefined) {
+        await Promise.race([signalBackend(directUrl, pid, 'cancel', { timeoutMs: CANCEL_TIMEOUT_MS }).catch(() => false), done]);
+        await settlesWithin(done, CANCEL_GRACE_MS);
+      }
+      client.release(true);
+      if (outcome === undefined) throw signal.reason;
+    } else {
+      client.release();
+    }
+    if ('error' in outcome) throw outcome.error;
+    return outcome.rows;
   };
 
   return {
