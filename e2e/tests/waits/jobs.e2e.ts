@@ -156,4 +156,61 @@ test.describe("tick's wait and cascade jobs", () => {
       { job: 'cascade', task_id: child, message: 'injected queue fault' },
     ]);
   });
+
+  test('both jobs share one subtransaction budget, so failing rows never overflow the subtransaction cache', async ({ db }) => {
+    const e = await Engine.open(db);
+    // 40 due waits whose timeouts fail: their seq already holds a checkpoint (23505).
+    for (let i = 0; i < 40; i++) await e.enqueue('q', 'job', { i });
+    for (const c of await e.claim('q', { limit: 40 })) {
+      expect((await receive(e, c, 0, 'r', 't', 1_000)).status).toBe('waiting');
+      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [c.task_id]);
+    }
+    await e.advance(5_000);
+    await e.query('begin');
+    const t = await e.tick();
+    const [stats] = await e.query<{ subxact_count: number; subxact_overflowed: boolean }>(
+      `select s.subxact_count, s.subxact_overflowed
+       from pg_stat_get_backend_idset() as b(id), pg_stat_get_backend_subxact(b.id) as s
+       where pg_stat_get_backend_pid(b.id) = pg_backend_pid()`,
+    );
+    await e.query('commit');
+    const used = (t.report.waits!.subxacts as number) + (t.report.cascade!.subxacts as number);
+    expect(used).toBeLessThanOrEqual(30);
+    expect(t.report.waits).toMatchObject({ quarantined: 9, more: true });
+    expect(stats).toMatchObject({ subxact_overflowed: false });
+    // Later ticks take the rest, a budget's worth at a time.
+    for (let i = 0; i < 4; i++) await e.tick();
+    expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
+  });
+
+  test("a batch's bound counts the children a timed-out wait abandons, and the queue's head is indexed", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    // Two parents, each waiting on 200 children with a deadline: 203 rows each, so one per batch.
+    for (let i = 0; i < 2; i++) {
+      const parent = await e.enqueue('q', 'parent', { i });
+      await e.query(
+        `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
+         select ripresa.uuidv7(), 'q', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
+        [parent],
+      );
+      await e.query("update ripresa.tasks set state = 'waiting', cascade_pending = true where id = $1", [parent]);
+      await e.query(
+        `insert into ripresa.waits (task_id, seq, kind, name, epoch, children, mode, deadline_at, created_at)
+         select $1, 0, 'wait', 'kids', 1, array_agg(id order by id), 'all', $2::timestamptz + interval '1 second', $2
+         from ripresa.tasks where parent_id = $1`,
+        [parent, T0],
+      );
+    }
+    await e.advance(5_000);
+    const t = await e.tick();
+    expect(t.report.waits).toMatchObject({ resolved: 2, batches: 2 });
+    // The cascade then drains the 400 abandoned children, 33 queue entries per batch.
+    expect(t.report.cascade).toMatchObject({ cancelled: 400, dequeued: 400 });
+    expect((t.report.cascade!.batches as number) >= 13).toBe(true);
+    await e.query("insert into ripresa.cancel_queue (task_id, reason, queued_at) select gen_random_uuid(), 'abandoned', now() from generate_series(1, 5000)");
+    await e.query('analyze ripresa.cancel_queue');
+    const plan = await e.query<{ 'QUERY PLAN': string }>('explain select min(queued_at) from ripresa.cancel_queue');
+    expect(plan.map((r) => r['QUERY PLAN']).join('\n')).toContain('cancel_queue_queued');
+  });
 });

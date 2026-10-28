@@ -95,6 +95,8 @@ create table ripresa.cancel_queue (
   owner_id uuid,
   queued_at timestamptz not null
 );
+-- The cascade's oldest queued work, without scanning the queue.
+create index cancel_queue_queued on ripresa.cancel_queue (queued_at);
 
 -- What a child wait recorded when it resolved: one row per child for mode all, in the caller's
 -- order, or the winner for mode first, each with the child's final state, result and error as of

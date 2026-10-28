@@ -1,11 +1,13 @@
 -- tick jobs for E06: wait timeouts, and the cancellation cascade. Each one runs under its own
 -- advisory lock, (ripresa.lock_space(), 10) and (ripresa.lock_space(), 11) (E06 owns 10 to 19), in
--- batches of up to 100 rows locked with SKIP LOCKED and processed by set-based statements: no
+-- batches locked with SKIP LOCKED and processed by set-based statements, each touching at most 300
+-- rows, every row counted (a cancelled child's parent, an abandoned child): no
 -- subtransaction per row or per batch. They never wait for a row lock: every row a batch writes,
 -- including the parent a cancelled child's final transition writes, is locked SKIP LOCKED first,
 -- and work whose rows another transaction holds is left for the next call. The whole fast path of
 -- one call runs in a single subtransaction; if it raises, its work is rolled back and one batch is
--- redone one unit at a time, each in its own subtransaction (at most p_subxacts in all),
+-- redone one unit at a time, each in its own subtransaction (at most p_subxacts in all, counting
+-- the fast path's and every handler's),
 -- quarantining the row that fails or recording the failure in maintenance_errors (design rule 3),
 -- and the report says more = true. Serialization failures and deadlocks say nothing about a row:
 -- they're re-raised, so the tick fails as a whole and its caller retries it. Signature and report
@@ -54,7 +56,9 @@ as $$
   ) || p_extra
 $$;
 
--- Up to 100 due waits, locked through their task rows (the lock protocol): task ids.
+-- A batch of due waits, oldest first, locked through their task rows (the lock protocol): task
+-- ids. The batch bound counts every row a timeout touches, the wait, its task and its checkpoint,
+-- plus each child a child wait abandons: at most 300, and always at least one wait.
 create function ripresa.due_waits(p_now timestamptz) returns uuid[]
 language sql
 as $$
@@ -63,8 +67,19 @@ as $$
     from ripresa.waits as w
     join ripresa.tasks as t on t.id = w.task_id
     where w.deadline_at <= p_now
+      and w.task_id = any (array(
+        select d.task_id from (
+          select h.task_id,
+                 row_number() over (order by h.deadline_at, h.task_id) as n,
+                 sum(3 + case when h.cancel_on_timeout then coalesce(cardinality(h.children), 0) else 0 end)
+                   over (order by h.deadline_at, h.task_id) as total
+          from (select w2.task_id, w2.deadline_at, w2.children, w2.cancel_on_timeout
+                from ripresa.waits as w2
+                where w2.deadline_at <= p_now
+                order by w2.deadline_at, w2.task_id
+                limit 100) as h) as d
+        where d.n = 1 or d.total <= 300))
     order by w.deadline_at, w.task_id
-    limit 100
     for no key update of t skip locked) as s
 $$;
 
@@ -142,7 +157,6 @@ begin
       exit when cardinality(v_ids) = 0;
       v_resolved := v_resolved + ripresa.time_out_waits(v_ids, p_now);
       v_batches := v_batches + 1;
-      exit when cardinality(v_ids) < 100;
       -- The budget is tick's own elapsed time; no task logic depends on it.
       if clock_timestamp() >= p_budget_end then
         v_more := true;
@@ -151,22 +165,24 @@ begin
     end loop;
   exception when others then
     if ripresa.transient_error(sqlstate) then
-        raise;
+      raise;
     end if;
     -- Everything above is rolled back. One batch, row by row; due_waits locks the rows here, in
     -- the outer transaction, so they stay locked whatever each row's subtransaction does.
-      v_resolved := 0;
-      v_batches := 1;
-      v_more := true;
-      foreach v_id in array ripresa.due_waits(p_now) loop
-      exit when v_subxacts >= p_subxacts;
-        v_subxacts := v_subxacts + 1;
-        begin
+    v_resolved := 0;
+    v_batches := 1;
+    v_more := true;
+    foreach v_id in array ripresa.due_waits(p_now) loop
+      -- Every subtransaction counts: the row's, and quarantine_row's two at most.
+      exit when v_subxacts + 3 > p_subxacts;
+      v_subxacts := v_subxacts + 1;
+      begin
         v_resolved := v_resolved + ripresa.time_out_waits(array[v_id], p_now);
-        exception when others then
+      exception when others then
         if ripresa.transient_error(sqlstate) then
           raise;
         end if;
+        v_subxacts := v_subxacts + 2;
         if ripresa.quarantine_row(v_id, 'waits', sqlstate, sqlerrm, p_now) then
           v_quarantined := v_quarantined + 1;
         else
@@ -223,7 +239,7 @@ begin
       select c.id from ripresa.tasks as c
       where c.parent_id = any (p_parents) and c.state not in ('succeeded', 'failed', 'cancelled')
         and not (c.state = 'running' and c.cancel_requested)
-      limit 100
+      limit 50
       for no key update skip locked) as s;
     return v_ids;
   end if;
@@ -235,7 +251,7 @@ begin
       and c.state not in ('succeeded', 'failed', 'cancelled')
       and not (c.state = 'running' and c.cancel_requested)
     order by p.finished_at, p.id
-    limit 100
+    limit 50
     for no key update of c, p skip locked) as s;
   return v_ids;
 end $$;
@@ -284,7 +300,7 @@ declare
   v_parents uuid[];
 begin
   select coalesce(array_agg(s.task_id), '{}') into v_ids from (
-    select q.task_id from ripresa.cancel_queue as q order by q.task_id limit 100
+    select q.task_id from ripresa.cancel_queue as q order by q.task_id limit 33
     for update skip locked) as s;
   select coalesce(array_agg(s.id), '{}') into o_tasks from (
     select t.id from ripresa.tasks as t where t.id = any (v_ids)
@@ -431,7 +447,8 @@ begin
     v_batches := 1;
     v_more := true;
     foreach v_id in array ripresa.cascade_victims(null) loop
-      exit when v_subxacts >= p_subxacts;
+      -- Every subtransaction counts: the unit's, and quarantine_row's two at most.
+      exit when v_subxacts + 3 > p_subxacts;
       v_subxacts := v_subxacts + 1;
       begin
         v_one := ripresa.cancel_tasks(array[v_id], 'parent_finished', p_now);
@@ -441,6 +458,7 @@ begin
         if ripresa.transient_error(sqlstate) then
           raise;
         end if;
+        v_subxacts := v_subxacts + 2;
         if ripresa.quarantine_row(v_id, 'cascade', sqlstate, sqlerrm, p_now) then
           v_quarantined := v_quarantined + 1;
         else
@@ -449,7 +467,7 @@ begin
       end;
     end loop;
     foreach v_id in array ripresa.cascade_done(null) loop
-      exit when v_subxacts >= p_subxacts;
+      exit when v_subxacts + 2 > p_subxacts;
       v_subxacts := v_subxacts + 1;
       begin
         update ripresa.tasks as p set cascade_pending = false where p.id = v_id;
@@ -458,13 +476,15 @@ begin
         if ripresa.transient_error(sqlstate) then
           raise;
         end if;
+        v_subxacts := v_subxacts + 1;
         perform ripresa.record_job_error(v_id, 'cascade', sqlstate, sqlerrm, p_now);
         v_errors := v_errors + 1;
       end;
     end loop;
     v_queue := ripresa.cascade_queue();
     foreach v_id in array v_queue.o_entries loop
-      exit when v_subxacts >= p_subxacts;
+      -- Two units, each with its handler's: at most five.
+      exit when v_subxacts + 5 > p_subxacts;
       v_subxacts := v_subxacts + 1;
       begin
         if v_id = any (v_queue.o_tasks) then
@@ -476,12 +496,14 @@ begin
         if ripresa.transient_error(sqlstate) then
           raise;
         end if;
+        v_subxacts := v_subxacts + 2;
         if ripresa.quarantine_row(v_id, 'cascade', sqlstate, sqlerrm, p_now) then
           v_quarantined := v_quarantined + 1;
         else
           v_errors := v_errors + 1;
         end if;
       end;
+      v_subxacts := v_subxacts + 1;
       begin
         delete from ripresa.cancel_queue as q where q.task_id = v_id;
         v_dequeued := v_dequeued + 1;
@@ -489,6 +511,7 @@ begin
         if ripresa.transient_error(sqlstate) then
           raise;
         end if;
+        v_subxacts := v_subxacts + 1;
         perform ripresa.record_job_error(v_id, 'cascade', sqlstate, sqlerrm, p_now);
         v_errors := v_errors + 1;
       end;

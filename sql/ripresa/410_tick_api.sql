@@ -118,10 +118,12 @@ begin
   -- Work left over is due now; NULL (nothing pending) stays NULL.
   v_next := ripresa.next_due_at();
   -- E06 begin (sql/ripresa/530_wait_jobs.sql): wait timeouts, then the cancellation cascade.
-  v_job := ripresa.tick_waits(v_now, v_budget_end);
+  -- One subtransaction budget for both, 30 of the 64 a transaction caches: each job counts every
+  -- subtransaction it opens, and the cascade gets what the waits job left.
+  v_job := ripresa.tick_waits(v_now, v_budget_end, 30);
   v_report := v_report || jsonb_build_object('waits', v_job);
   v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
-  v_job := ripresa.tick_cascade(v_now, v_budget_end);
+  v_job := ripresa.tick_cascade(v_now, v_budget_end, 30 - coalesce((v_job ->> 'subxacts')::int, 0));
   v_report := v_report || jsonb_build_object('cascade', v_job);
   v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
   -- Their pending work, read after they ran, whether they ran or a concurrent tick holds them.
