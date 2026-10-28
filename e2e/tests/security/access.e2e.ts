@@ -11,40 +11,46 @@ import { quoteIdent, sqlError, withRoles } from './helpers.ts';
 type Role = 'producer' | 'worker' | 'observer' | 'administrator';
 const ALL: Role[] = ['producer', 'worker', 'observer', 'administrator'];
 
-/** Who may call each ripresa_v1 function, by name. [] is the owner only. */
+/**
+ * Who may call each ripresa_v1 function, by signature (name and argument types, as regprocedure
+ * writes them): overloads are separate functions. [] is the owner only.
+ */
 const MATRIX: Record<string, Role[]> = {
-  hello: ALL,
-  protocol_range: ALL,
-  enqueue: ['producer'],
-  enqueue_many: ['producer'],
-  task: ['producer', 'observer'],
-  cancel: ['producer', 'administrator'],
-  result_channel: ['producer'],
-  ping_listener: ['producer', 'worker'],
-  register_worker: ['worker'],
-  heartbeat_worker: ['worker'],
-  claim: ['worker'],
-  renew: ['worker'],
-  complete: ['worker'],
-  fail: ['worker'],
-  release: ['worker'],
-  acknowledge_cancel: ['worker'],
-  quarantine: ['worker'],
-  checkpoints: ['worker', 'observer'],
-  put_checkpoint: ['worker'],
-  sleep: ['worker'],
-  tick: ['worker'],
-  queue_channels: ['worker'],
-  resume: ['administrator'],
-  put_queue: ['administrator'],
-  configure_notifications: ['administrator'],
-  configure_grants: [],
-  // E06 (ws/waits), placed ahead of its merge.
-  send: ['producer', 'worker'],
-  receive: ['worker'],
-  spawn: ['worker'],
-  wait_tasks: ['worker'],
-  continue_as_new: ['worker'],
+  'hello(integer,jsonb)': ALL,
+  'protocol_range()': ALL,
+  'enqueue(text,text,jsonb,jsonb)': ['producer'],
+  'enqueue_many(jsonb)': ['producer'],
+  'task(uuid)': ['producer', 'observer'],
+  'cancel(uuid,jsonb)': ['producer', 'administrator'],
+  'result_channel(uuid)': ['producer'],
+  'ping_listener(text)': ['producer', 'worker'],
+  'register_worker(uuid,jsonb)': ['worker'],
+  'heartbeat_worker(uuid,boolean)': ['worker'],
+  'claim(uuid,text,jsonb,integer,integer)': ['worker'],
+  'renew(uuid,jsonb,integer)': ['worker'],
+  'complete(uuid,bigint,uuid,jsonb)': ['worker'],
+  'fail(uuid,bigint,uuid,jsonb,boolean)': ['worker'],
+  'release(uuid,bigint,uuid)': ['worker'],
+  'acknowledge_cancel(uuid,bigint,uuid)': ['worker'],
+  'quarantine(uuid,bigint,uuid,jsonb)': ['worker'],
+  'checkpoints(uuid,integer,integer)': ['worker', 'observer'],
+  'put_checkpoint(uuid,bigint,uuid,integer,text,text,jsonb)': ['worker'],
+  'sleep(uuid,bigint,uuid,integer,text,timestamp with time zone,bigint)': ['worker'],
+  'tick(uuid,integer)': ['worker'],
+  'queue_channels(text[])': ['worker'],
+  'resume(uuid,jsonb)': ['administrator'],
+  'put_queue(text,jsonb)': ['administrator'],
+  'configure_notifications(text,jsonb)': ['administrator'],
+  'configure_grants(jsonb,jsonb)': [],
+  // E06 (ws/waits), placed ahead of its merge. The producer's send and the durable,
+  // lease-owned send are different functions with different callers.
+  'send(jsonb,text,jsonb)': ['producer'],
+  'send(uuid,bigint,uuid,integer,text,jsonb,text,jsonb)': ['worker'],
+  'receive(uuid,bigint,uuid,integer,text,text,bigint)': ['worker'],
+  'spawn(uuid,bigint,uuid,integer,text,text,jsonb,jsonb)': ['worker'],
+  'wait_tasks(uuid,bigint,uuid,integer,text,uuid[],text,bigint,jsonb)': ['worker'],
+  'wait_results(uuid,integer,integer,integer)': ['worker', 'producer', 'observer'],
+  'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)': ['worker'],
 };
 
 interface Fn {
@@ -52,11 +58,14 @@ interface Fn {
   schema: string;
   name: string;
   signature: string;
+  /** The signature without its schema: the matrix's key. */
+  key: string;
 }
 
 async function engineFunctions(db: TestDb): Promise<Fn[]> {
   return db.query<Fn>(
-    `select p.oid::int as oid, n.nspname as schema, p.proname as name, p.oid::regprocedure::text as signature
+    `select p.oid::int as oid, n.nspname as schema, p.proname as name, p.oid::regprocedure::text as signature,
+            regexp_replace(p.oid::regprocedure::text, '^ripresa(_v1)?\\.', '') as key
        from pg_proc p join pg_namespace n on n.oid = p.pronamespace
       where n.nspname in ('ripresa', 'ripresa_v1') order by 2, 3, 4`,
   );
@@ -79,7 +88,7 @@ test('each role can call exactly the functions the matrix gives it; PUBLIC and u
     expect(changes.every((c) => c.action === 'grant')).toBe(true);
 
     const fns = await engineFunctions(db);
-    const unknown = fns.filter((f) => f.schema === 'ripresa_v1' && !(f.name in MATRIX)).map((f) => f.signature);
+    const unknown = fns.filter((f) => f.schema === 'ripresa_v1' && !(f.key in MATRIX)).map((f) => f.signature);
     expect(unknown).toEqual([]);
 
     const grantees: [string, Role[]][] = [
@@ -97,7 +106,7 @@ test('each role can call exactly the functions the matrix gives it; PUBLIC and u
       );
       const can = new Map(rows.map((r) => [r.oid, r.ok]));
       for (const f of fns) {
-        const expected = f.schema === 'ripresa_v1' && (MATRIX[f.name] ?? []).some((r) => held.includes(r));
+        const expected = f.schema === 'ripresa_v1' && (MATRIX[f.key] ?? []).some((r) => held.includes(r));
         if (can.get(f.oid) !== expected) wrong.push(`${grantee} ${expected ? 'cannot' : 'can'} call ${f.signature}`);
       }
       const schemas = await db.one<{ v1: boolean; internal: boolean; tables: number; creates: boolean }>(
@@ -235,9 +244,15 @@ test('configure_grants converges, and a function created after install is execut
     }
     expect(await can(worker, 'ripresa_v1.added_later()')).toBe(false);
     // Placing it in the role map is what gives it to a role.
-    await db.query("insert into ripresa.role_functions (role, function_name) values ('worker', 'added_later')");
+    // Placing it in the role map is what gives it to a role, by signature: an overload of the
+    // same name stays the owner's.
+    await db.query(`create function ripresa_v1.added_later(n int) returns int language sql security definer
+                    set search_path = pg_catalog, ripresa, pg_temp as $$ select n $$`);
+    await db.query('revoke execute on function ripresa_v1.added_later(int) from public');
+    await db.query("insert into ripresa.role_functions (role, signature) values ('worker', 'added_later()')");
     expect(await configure(db, {})).toEqual([{ action: 'grant', grantee: worker, privilege: 'execute', object: 'function ripresa_v1.added_later()' }]);
     expect(await can(worker, 'ripresa_v1.added_later()')).toBe(true);
+    expect(await can(worker, 'ripresa_v1.added_later(int)')).toBe(false);
     expect(await can(producer, 'ripresa_v1.added_later()')).toBe(false);
 
     // Taking a role away revokes everything it held, the schema last.

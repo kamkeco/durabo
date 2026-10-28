@@ -14,56 +14,76 @@
 -- search_path, and no role but the owner has any privilege in the ripresa schema.
 
 -- The role map, the one place a public function is given to a role: one row per role and
--- function name in ripresa_v1 (every overload of the name). A function without a row is callable
--- by the owner only. To place a new function, add its rows here, update the matrix in
+-- function signature in ripresa_v1, written as ripresa.signature_of writes it (the name, then
+-- the argument types as format_type names them, comma-separated without spaces). Overloads are
+-- separate functions with separate rows: a name gives nothing. A function without a row is
+-- callable by the owner only. To place a new function, add its rows here, update the matrix in
 -- e2e/tests/security/access.e2e.ts (which fails on any function it doesn't know), and run
 -- configure_grants('{}') after installing. Rows for functions that don't exist are inert: the
--- E06 names below are placed ahead of that stream's merge.
+-- E06 signatures below are placed ahead of that stream's merge.
 create table ripresa.role_functions (
   role text not null check (role in ('producer', 'worker', 'observer', 'administrator')),
-  function_name text not null,
-  primary key (role, function_name)
+  signature text not null,
+  primary key (role, signature)
 );
 
-insert into ripresa.role_functions (role, function_name)
-select r.role, f.name
+insert into ripresa.role_functions (role, signature)
+select r.role, f.signature
 from (values
   -- Every role that connects.
-  ('producer,worker,observer,administrator', 'hello'),
-  ('producer,worker,observer,administrator', 'protocol_range'),
-  -- Producers.
-  ('producer', 'enqueue'),
-  ('producer', 'enqueue_many'),
-  ('producer,observer', 'task'),
-  ('producer,administrator', 'cancel'),
-  ('producer', 'result_channel'),
-  ('producer,worker', 'ping_listener'),
-  ('producer,worker', 'send'),                 -- E06
+  ('producer,worker,observer,administrator', 'hello(integer,jsonb)'),
+  ('producer,worker,observer,administrator', 'protocol_range()'),
+  -- Producers, and observers for the reads.
+  ('producer', 'enqueue(text,text,jsonb,jsonb)'),
+  ('producer', 'enqueue_many(jsonb)'),
+  ('producer,observer', 'task(uuid)'),
+  ('producer,administrator', 'cancel(uuid,jsonb)'),
+  ('producer', 'result_channel(uuid)'),
+  ('producer,worker', 'ping_listener(text)'),
+  ('producer', 'send(jsonb,text,jsonb)'),                                                -- E06
+  -- A child wait's per-child results: workers page them when they replay the wait, and they're
+  -- task results, which producers and observers read like task's.
+  ('producer,worker,observer', 'wait_results(uuid,integer,integer,integer)'),            -- E06
   -- Workers.
-  ('worker', 'register_worker'),
-  ('worker', 'heartbeat_worker'),
-  ('worker', 'claim'),
-  ('worker', 'renew'),
-  ('worker', 'complete'),
-  ('worker', 'fail'),
-  ('worker', 'release'),
-  ('worker', 'acknowledge_cancel'),
-  ('worker', 'quarantine'),
-  ('worker,observer', 'checkpoints'),
-  ('worker', 'put_checkpoint'),
-  ('worker', 'sleep'),
-  ('worker', 'tick'),
-  ('worker', 'queue_channels'),
-  ('worker', 'receive'),                       -- E06
-  ('worker', 'spawn'),                         -- E06
-  ('worker', 'wait_tasks'),                    -- E06
-  ('worker', 'continue_as_new'),               -- E06
+  ('worker', 'register_worker(uuid,jsonb)'),
+  ('worker', 'heartbeat_worker(uuid,boolean)'),
+  ('worker', 'claim(uuid,text,jsonb,integer,integer)'),
+  ('worker', 'renew(uuid,jsonb,integer)'),
+  ('worker', 'complete(uuid,bigint,uuid,jsonb)'),
+  ('worker', 'fail(uuid,bigint,uuid,jsonb,boolean)'),
+  ('worker', 'release(uuid,bigint,uuid)'),
+  ('worker', 'acknowledge_cancel(uuid,bigint,uuid)'),
+  ('worker', 'quarantine(uuid,bigint,uuid,jsonb)'),
+  ('worker,observer', 'checkpoints(uuid,integer,integer)'),
+  ('worker', 'put_checkpoint(uuid,bigint,uuid,integer,text,text,jsonb)'),
+  ('worker', 'sleep(uuid,bigint,uuid,integer,text,timestamp with time zone,bigint)'),
+  ('worker', 'tick(uuid,integer)'),
+  ('worker', 'queue_channels(text[])'),
+  -- E06's durable operations, lease-owned: the durable send is a worker's, not a producer's.
+  ('worker', 'send(uuid,bigint,uuid,integer,text,jsonb,text,jsonb)'),                   -- E06
+  ('worker', 'receive(uuid,bigint,uuid,integer,text,text,bigint)'),                      -- E06
+  ('worker', 'spawn(uuid,bigint,uuid,integer,text,text,jsonb,jsonb)'),                   -- E06
+  ('worker', 'wait_tasks(uuid,bigint,uuid,integer,text,uuid[],text,bigint,jsonb)'),      -- E06
+  ('worker', 'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)'),                           -- E06
   -- Administrators.
-  ('administrator', 'resume'),
-  ('administrator', 'put_queue'),
-  ('administrator', 'configure_notifications')
-) as f (roles, name)
+  ('administrator', 'resume(uuid,jsonb)'),
+  ('administrator', 'put_queue(text,jsonb)'),
+  ('administrator', 'configure_notifications(text,jsonb)')
+) as f (roles, signature)
 cross join lateral unnest(string_to_array(f.roles, ',')) as r (role);
+
+-- A function's key in the role map: its name and argument types, the same whatever the session's
+-- search_path.
+create function ripresa.signature_of(p_function oid) returns text
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+  select p.proname || '(' || coalesce((
+           select string_agg(format_type(a.type, null), ',' order by a.ord)
+           from unnest(p.proargtypes::oid[]) with ordinality as a (type, ord)), '') || ')'
+  from pg_proc as p
+  where p.oid = p_function
+$$;
 
 -- The deployment roles each Ripresa role is mapped onto: configure_grants's state.
 create table ripresa.role_grantees (
@@ -228,7 +248,7 @@ as $$
     select m.grantee, 'function'::text as kind, p.oid as object, 'EXECUTE'::text as privilege
     from mapped as m
     join ripresa.role_functions as f on f.role = m.role
-    join pg_proc as p on p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = f.function_name
+    join pg_proc as p on p.pronamespace = 'ripresa_v1'::regnamespace and ripresa.signature_of(p.oid) = f.signature
     union
     select m.grantee, 'table', c.oid, 'SELECT'
     from mapped as m

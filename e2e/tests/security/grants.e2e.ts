@@ -190,6 +190,25 @@ test('a function created under PostgreSQL default privileges is callable by PUBL
   });
 });
 
+test("the role map is keyed by signature: E06's producer send and its durable send go to different roles", async ({ db }) => {
+  await withRoles(db, ['producer', 'worker'], async (roles) => {
+    const [producer, worker] = [roles.producer ?? '', roles.worker ?? ''];
+    // Stand-ins with E06's signatures (ws/waits, 510_mailboxes.sql), until that stream merges.
+    const definer = 'language sql security definer set search_path = pg_catalog, ripresa, pg_temp';
+    await db.query(`create function ripresa_v1.send(p_target jsonb, p_topic text, p_payload jsonb) returns text ${definer}
+                    as $$ select 'send' $$`);
+    await db.query(`create function ripresa_v1.send(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
+                      p_target jsonb, p_topic text, p_payload jsonb) returns text ${definer} as $$ select 'durable send' $$`);
+    await configure(db, { producer: [producer], worker: [worker] });
+    const can = await db.one(
+      `select has_function_privilege($1, $3, 'execute') as producer_send, has_function_privilege($1, $4, 'execute') as producer_durable,
+              has_function_privilege($2, $3, 'execute') as worker_send, has_function_privilege($2, $4, 'execute') as worker_durable`,
+      [producer, worker, 'ripresa_v1.send(jsonb, text, jsonb)', 'ripresa_v1.send(uuid, bigint, uuid, int, text, jsonb, text, jsonb)'],
+    );
+    expect(can).toEqual({ producer_send: true, producer_durable: false, worker_send: false, worker_durable: true });
+  });
+});
+
 test('a concurrent replacement whose snapshot is older than the other call fails with 40001 under REPEATABLE READ', async ({ db }) => {
   await withRoles(db, ['old', 'a', 'b'], async (roles) => {
     const [old, a, b] = [roles.old ?? '', roles.a ?? '', roles.b ?? ''];
