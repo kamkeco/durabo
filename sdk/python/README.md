@@ -93,6 +93,11 @@ pool_size=None, threads=None, stuck_handler="exit")`:
   a cancellation request and the local deadline all abort the handler (cancelled `cancel_requested`
   tasks are acknowledged). An async handler is cancelled again every 100 ms until it ends, so
   catching `CancelledError` once doesn't keep it running.
+- **Late claims run nothing:** right before a handler's first line (and before its payload is
+  decoded), the worker checks that at least half of the lease is left, measured from before the
+  claim or the last renew was sent. A claim whose reply came late (another worker may have taken
+  the task over meanwhile), or a sync handler that waited long in the thread pool's queue, is
+  dropped without running and released, which the engine refuses if the lease is already gone.
 - **Handlers that don't stop are fenced by ending the process.** Some can't be stopped: a sync
   handler (a thread), an async handler that blocks the event loop, one that swallows every
   `CancelledError`, a step abandoned by its `timeout`. If user code of an aborted attempt is still

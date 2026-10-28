@@ -319,9 +319,9 @@ def _tracked(run: Run, fn: Callable[[], T]) -> T:
     """A step function in a helper thread, which a timeout abandons rather than kills: it counts as
     user code of the attempt while it runs, so the watchdog fences it like the handler, and it
     doesn't start once the attempt may no longer act."""
+    run.check()
     run.lease.enter()
     try:
-        run.check()
         return fn()
     finally:
         run.lease.leave()

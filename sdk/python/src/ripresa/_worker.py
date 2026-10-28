@@ -328,6 +328,7 @@ class Worker:
                     await self._quarantine_unknown(claimed)
                     return
                 await run.load(0)
+                run.admit()  # decoding may run user code too: pydantic validators, __post_init__
                 try:
                     payload = decode(claimed.payload, task.payload_type, "payload")
                 except CodecError as exc:
@@ -399,6 +400,8 @@ class Worker:
                 wlog.info("task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
             wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
+            if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
+                wlog.info("task %s: released, its lease still held: another worker can start it at once", tid)
         elif not isinstance(flow, Quarantined):
             wlog.error("task %s: unexpected control flow %r", tid, flow)
         return False
@@ -544,18 +547,18 @@ class Worker:
 
 
 async def _enter_async(run: Run, fn: Callable[..., Awaitable[Any]], ctx: Context, payload: Any) -> Any:
+    run.admit()
     run.lease.enter()
     try:
-        run.check()
         return await fn(ctx, payload)
     finally:
         run.lease.leave()
 
 
 def _enter_sync(run: Run, fn: Callable[..., Any], ctx: SyncContext, payload: Any) -> Any:
+    run.admit()
     run.lease.enter()
     try:
-        run.check()
         return fn(ctx, payload)
     finally:
         run.lease.leave()

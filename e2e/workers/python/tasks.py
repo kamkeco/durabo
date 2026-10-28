@@ -280,6 +280,19 @@ async def swallow_once(ctx: Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+@app.task("once", queue="late")
+async def once(ctx: Context, p: dict[str, Any]) -> int:
+    """An unguarded effect on the first line: a claim whose reply came too late never gets here."""
+    effect(ctx, "start")
+    return ctx.epoch
+
+
+@app.task("once_sync", queue="late")
+def once_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
+    effect(ctx, "start")
+    return ctx.epoch
+
+
 @dataclass
 class Order:
     order_id: str

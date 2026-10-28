@@ -58,6 +58,7 @@ class Run:
         self.lease = lease
         self.seq = 0
         self.halt: ControlFlow | None = None
+        self.dropped = False  # admit() refused to start the handler
         self._checkpoints: dict[int, Checkpoint] = {}
         self._loaded_through = -1
         self._more = True
@@ -83,6 +84,23 @@ class Run:
             exc = WorkerStopping(f"task {self.task_id}: the worker is shutting down")
         self.halt = exc
         raise exc
+
+    def admit(self) -> None:
+        """Right before user code first runs: raises unless the attempt may act and at least half
+        the lease is left, measured from before the claim (or the last renew) was sent. A claim
+        whose reply came late, or a sync handler that waited long in the executor's queue, runs
+        nothing: another worker may have taken the task over already. Safe from any thread."""
+        left = self.lease.left()
+        if self.halt is None and left < self.lease.lease_s / 2:
+            self.lease.mark("deadline")
+            self.dropped = True
+            exc = LeaseLost(
+                f"task {self.task_id}: {max(left, 0.0):.2f} s of its {self.lease.lease_s:g} s lease were left when"
+                " its handler was to start, less than half: dropped without running it"
+            )
+            self.halt = exc
+            raise exc
+        self.check()
 
     async def load(self, upto: int) -> None:
         """Loads checkpoint pages until ``upto`` is covered or there are no more."""
