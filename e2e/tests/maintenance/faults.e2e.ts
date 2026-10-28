@@ -13,7 +13,10 @@ test.describe('tick faults', () => {
     const c = await e.claimOne('q', { leaseMs: 60_000 });
     expect(c.task_id).toBe(corrupt);
     await e.claimOne('q', { leaseMs: 1000 });
-    // Valid for PostgreSQL, and progress_at + progress_ms overflows timestamptz.
+    // Valid for PostgreSQL, and progress_at + progress_ms overflows timestamptz. The engine's CHECK
+    // keeps such a value out, so this test's own database drops it to stand for corrupt storage
+    // (a restore, a manual edit with the constraint off).
+    await e.query('alter table ripresa.tasks drop constraint tasks_progress_at_in_profile');
     await e.query("update ripresa.tasks set progress_at = '294276-12-31 00:00:00+00' where id = $1", [corrupt]);
     await e.advance(1000);
     const { next_due_at, report } = await e.tick();
@@ -30,6 +33,8 @@ test.describe('tick faults', () => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     await e.complete(await e.claimOne());
+    // Corrupt storage: this test's own database drops the CHECK that keeps such a value out.
+    await e.query('alter table ripresa.tasks drop constraint tasks_finished_at_in_profile');
     await e.query("update ripresa.tasks set finished_at = '294276-12-31 00:00:00+00' where id = $1", [id]);
     const { report } = await e.tick();
     expect(report.retention).toMatchObject({ errors: 0, deleted: 0 });
