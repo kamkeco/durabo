@@ -71,7 +71,7 @@ test('above the notification queue limit nothing is sent, and the work still flo
                   language sql immutable parallel safe as $$ select 0::double precision $$`);
   const e = await Engine.open(db);
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
-  const id = await e.enqueue('q', 'job', {});
+  const id = await e.enqueue('q', 'job', {}, { notify_result: true });
   await listener.listen([await resultChannel(db, id)]);
   expect(await e.complete(await e.claimOne('q'))).toBe('ok');
   await e.enqueue('q', 'job', {}, { delay_ms: 1_000 });

@@ -23,6 +23,7 @@ const MATRIX: Record<string, Role[]> = {
   'task(uuid)': ['producer', 'observer'],
   'cancel(uuid,jsonb)': ['producer', 'administrator'],
   'result_channel(uuid)': ['producer'],
+  'watch_result(uuid)': ['producer'],
   'ping_listener(text)': ['producer', 'worker'],
   'register_worker(uuid,jsonb)': ['worker'],
   'heartbeat_worker(uuid,boolean)': ['worker'],

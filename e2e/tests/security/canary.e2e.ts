@@ -30,14 +30,14 @@ test('a canary in every payload never reaches a notification, an engine error, a
 
   // The workload: every way a value enters the engine, and every transition.
   await e.putQueue('q', { default_retry: { kind: 'fixed', delay_ms: 0 }, default_max_attempts: 2 });
-  const options = { headers: { trace: CANARY }, idempotency_key: `key-${CANARY}` };
+  const options = { headers: { trace: CANARY }, idempotency_key: `key-${CANARY}`, notify_result: true };
   const ids = [await e.enqueue('q', 'job', value(), options)];
-  const many = Array.from({ length: 10 }, (_, i) => ({ queue: 'q', task: 'job', payload: value({ i }), options: { headers: { trace: CANARY } } }));
+  const many = Array.from({ length: 10 }, (_, i) => ({ queue: 'q', task: 'job', payload: value({ i }), options: { headers: { trace: CANARY }, notify_result: true } }));
   for (const row of await e.query<{ task_id: string }>('select task_id from ripresa_v1.enqueue_many($1)', [JSON.stringify(many)])) {
     ids.push(row.task_id);
   }
-  ids.push(await e.enqueue('q', 'job', value(), { delay_ms: 5_000 }));
-  ids.push(await e.enqueue('q', 'job', value(), { delay_ms: 60_000, deadlines: { start_ms: 1_000 } }));
+  ids.push(await e.enqueue('q', 'job', value(), { delay_ms: 5_000, notify_result: true }));
+  ids.push(await e.enqueue('q', 'job', value(), { delay_ms: 60_000, deadlines: { start_ms: 1_000 }, notify_result: true }));
   await listener.listen(await Promise.all(ids.map((id) => resultChannel(db, id))));
 
   const claimed: Lease[] = await e.claim('q', { limit: 11 });

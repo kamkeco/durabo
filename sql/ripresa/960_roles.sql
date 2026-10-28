@@ -39,6 +39,7 @@ from (values
   ('producer,observer', 'task(uuid)'),
   ('producer,administrator', 'cancel(uuid,jsonb)'),
   ('producer', 'result_channel(uuid)'),
+  ('producer', 'watch_result(uuid)'),
   ('producer,worker', 'ping_listener(text)'),
   ('producer', 'send(jsonb,text,jsonb)'),                                                -- E06
   -- A child wait's per-child results: workers page them when they replay the wait, and they're

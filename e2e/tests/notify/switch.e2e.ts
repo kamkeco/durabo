@@ -24,8 +24,8 @@ test('notifications off silence every channel, and tick next_due_at still gets t
   expect(await e.query('select queue, enabled from ripresa_v1.queue_channels($1)', [['q']])).toEqual([{ queue: 'q', enabled: false }]);
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
 
-  const now = await e.enqueue('q', 'job', { n: 1 });
-  const later = await e.enqueue('q', 'job', { n: 2 }, { delay_ms: 30_000 });
+  const now = await e.enqueue('q', 'job', { n: 1 }, { notify_result: true });
+  const later = await e.enqueue('q', 'job', { n: 2 }, { delay_ms: 30_000, notify_result: true });
   await listener.listen([await resultChannel(db, now), await resultChannel(db, later)]);
   expect(await e.one('select enabled from ripresa_v1.result_channel($1)', [now])).toEqual({ enabled: false });
 
@@ -77,8 +77,8 @@ test('a queue switch silences only that queue, and only the kind it turns off', 
   ]);
   const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
 
-  const q1 = await e.enqueue(quiet, 'job', {});
-  const l1 = await e.enqueue(loud, 'job', {});
+  const q1 = await e.enqueue(quiet, 'job', {}, { notify_result: true });
+  const l1 = await e.enqueue(loud, 'job', {}, { notify_result: true });
   expect(await listener.drain(e.client)).toEqual([{ channel: map.get(loud), payload: '' }]);
 
   // Results stay on for the quiet queue until turned off.

@@ -166,7 +166,7 @@ Results are rows, so SDKs read named columns. Arguments are typed; options that 
 | `cancel(p_task_id uuid, p_options jsonb default '{}')` | `cancelled`, `cancel_requested`, `already_finished` or `not_found`. Options: `on_behalf_of` (who asked, 1–255 bytes) and `reason` (1–1,000 bytes). Audited |
 | `task(p_task_id uuid)` | `(task_id, queue, task, state, result, error, epoch, failures, max_attempts, run_at, enqueued_at, finished_at, cancel_requested)`, no row if unknown (or deleted by retention) |
 
-Enqueue options: `run_at` (ISO 8601 with an offset or `Z`) or `delay_ms`, not both, default now; `priority` (default 0); `max_attempts` and `retry` (default: the queue's); `handler_version` (default 1); `idempotency_key`; `headers`; `deadlines` (`start_ms`, `run_ms`, `total_ms`, `progress_ms`). A task due now starts `ready`, a later one `scheduled`. A queue is created on first use, with the defaults above; an invalid request creates nothing. A top-level task has `root_id` = its own id and no `parent_id`. An idempotency key is scoped to the queue: a repeated enqueue returns the original `task_id` with `created = false` while the key's reservation lives, that is while the task exists and for the queue's `retention_ms` after retention deletes it. Resuming a task reserves its key again.
+Enqueue options: `run_at` (ISO 8601 with an offset or `Z`) or `delay_ms`, not both, default now; `priority` (default 0); `max_attempts` and `retry` (default: the queue's); `handler_version` (default 1); `idempotency_key`; `headers`; `deadlines` (`start_ms`, `run_ms`, `total_ms`, `progress_ms`); `notify_result` (default false: send the task's result notification, section 8). A task due now starts `ready`, a later one `scheduled`. A queue is created on first use, with the defaults above; an invalid request creates nothing. A top-level task has `root_id` = its own id and no `parent_id`. An idempotency key is scoped to the queue: a repeated enqueue returns the original `task_id` with `created = false` while the key's reservation lives, that is while the task exists and for the queue's `retention_ms` after retention deletes it. Resuming a task reserves its key again.
 
 ### Workers
 
@@ -226,7 +226,6 @@ Administrators also call `cancel` and `put_queue` (above) and `configure_notific
 - Whether `held` needs its own index, decided with E04 and E09.
 - Retention of attempts and checkpoints for long-running workflows, decided with E17. `tick` already deletes finished tasks after their queue's `retention_ms`.
 - The exact `tick` report format, decided with E05 and E18.
-- Result notifications cost one NOTIFY per transaction that finishes a task, whether or not a client waits. If E16 measures that above budget on the reference environment, make them opt-in per task (an enqueue option) rather than per queue (E07, E16).
 - If NOTIFY's commit-time lock costs more than 10% of enqueue throughput on the reference environment, consider delivering wake-ups from a separate transaction (a tick job or the listener) at the price of latency (E07, E16).
 - `put_queue` is audited by a trigger (`950_admin.sql`) and takes no `on_behalf_of` option; the session setting `ripresa.on_behalf_of` attributes it. Adding the options to `put_queue` itself belongs to its owner (E03, E20).
 - `ripresa.fake_now` is honoured only on test installs (section 1); the gate on the protected installation record is the notifications-and-security stream's (E15, E20).
@@ -244,7 +243,7 @@ Push wake-ups (E07), in `sql/ripresa/600_notify.sql` and `610_notify_api.sql`. A
 | Channel | Sent when |
 |---|---|
 | `ripresa_wake_<shard>` | work became claimable on a queue of this shard, `<shard>` from 0 to 63 |
-| `ripresa_result_<task>` | the task finished: `succeeded`, `failed` or `cancelled`. `<task>` is its id as 32 lowercase hex digits |
+| `ripresa_result_<task>` | the task finished (`succeeded`, `failed` or `cancelled`) and its result is watched: result notifications are opt-in per task (below). `<task>` is its id as 32 lowercase hex digits |
 | `ripresa_ping_<suffix>` | `ping_listener` asked for it; `<suffix>` is 1–48 of `[a-z0-9_]`, chosen by the SDK |
 
 A queue's shard is a 64-bit hash of its name (`hashtextextended`, the hash PostgreSQL's hash partitioning keeps stable across versions) modulo 64, a constant of protocol 1. SDKs never compute it: they ask `queue_channels`. Several queues can share a shard, so a worker may wake for a queue it doesn't serve; it claims nothing and sleeps again.
@@ -252,7 +251,7 @@ A queue's shard is a 64-bit hash of its name (`hashtextextended`, the hash Postg
 **What sends one.** Triggers on `ripresa.tasks`, so every function that makes the transition notifies, including functions added later:
 
 - a wake-up on every transition into `ready`: an enqueue due now, `tick` promoting a due task (a delayed enqueue, a retry backoff, a sleep), an immediate retry (`fail`, or `tick` reaping a lost lease), `release`, `resume`, a sleep whose `wake_at` has passed, a wait that resolves (E06: `waiting` → `ready`), a flow-control slot freeing (E09: `held` → `ready`); and on a queue's unpause, which makes its ready tasks claimable again;
-- a result notification on every transition into `succeeded`, `failed` or `cancelled`, whoever makes it: `complete`, `fail`, `cancel`, `acknowledge_cancel`, `tick`'s deadlines and reaping, the E06 cascade.
+- a result notification on every transition into `succeeded`, `failed` or `cancelled` of a task whose result is watched, whoever makes it: `complete`, `fail`, `cancel`, `acknowledge_cancel`, `tick`'s deadlines and reaping, the E06 cascade. A task is watched once the enqueue option `notify_result` is `true` or `watch_result` was called for it; the flag (`notify_result` on the task's row, without an index) is read by the trigger's `WHEN` clause from the row the finishing update already has, so finishing an unwatched task costs nothing. Result notifications are opt-in because NOTIFY serializes every notifying commit in the cluster, and most results have no one waiting.
 
 Nothing else notifies: not a claim, a renewal, a checkpoint, a retry that's scheduled for later, a sleep, a quarantine, a cancel request, or anything rolled back.
 
@@ -262,18 +261,22 @@ Nothing else notifies: not a claim, a renewal, a checkpoint, a retry that's sche
 |---|---|
 | `queue_channels(p_queues text[])` | `setof (queue text, channel text, enabled boolean)`, in request order (a name may repeat): the wake channel of each queue, and whether wake-ups are on for it now. Queues needn't exist. At most 1,000 names |
 | `result_channel(p_task_id uuid)` | `(channel text, enabled boolean)`: the task's result channel, and whether result notifications are on for its queue (for an unknown task, for the installation) |
+| `watch_result(p_task_id uuid)` | `text`: the task's state, or `not_found`. Sets the task's `notify_result` flag, under the task's row lock, unless it's already set or the task is final (`succeeded`, `failed`, `cancelled`: then it changes nothing). Idempotent; producers |
 | `ping_listener(p_channel text)` | `(channel text, queue_usage double precision)`. Notifies `p_channel`, which must match `^ripresa_ping_[a-z0-9_]{1,48}$`, when the transaction commits, whatever the switches say. `queue_usage` is the share of PostgreSQL's notification queue in use, 0 to 1 |
 | `configure_notifications(p_queue text, p_options jsonb default '{}')` | `(queue text, wake boolean, results boolean)`: the scope's own switches after the call. `p_queue` `NULL` is the installation; a queue needn't exist. Options: `wake` and `results` (booleans; absent keeps the current value), `on_behalf_of` (1–255 bytes) and `reason` (1–1,000 bytes). Audited when it sets a switch |
 
 **Waiting for work.** A worker LISTENs on its queues' channels before its first claim, on a connection of its own (a direct or session-pooled connection; never a transaction pooler). On a wake-up it claims; when a claim returns nothing it sleeps until the next wake-up, `tick`'s `next_due_at`, or its poll interval (the safety poll), whichever comes first.
 
-**Waiting for a result.** Subscribe before reading, so no completion can slip between the two:
+**Waiting for a result.** Subscribe, then watch, then read, so no completion can slip between them:
 
 1. `LISTEN` on `result_channel(task_id)`, committed (in autocommit mode it is at once).
-2. Read the task (`task`). If it's finished, stop.
-3. Wait for a notification on the channel or the poll interval, then read again.
+2. `watch_result(task_id)`, committed, unless the task was enqueued with `notify_result: true`. If it returns a final state or `not_found`, stop.
+3. Read the task (`task`) with a fresh snapshot. If it's finished, stop.
+4. Wait for a notification on the channel or the poll interval, then read again.
 
-A completion that commits before step 2's snapshot is visible to the read; one that commits later is delivered, because the LISTEN was already in effect. A client that reads first and LISTENs afterwards can miss one that commits in between, and would wait for its poll (the suite shows both).
+`watch_result` sets the flag under the task's row lock, which every transition to a final state takes. A completion that commits before it is final in `watch_result`'s answer and in the read; one that commits after it finds the flag and notifies, and the LISTEN is already in effect; one that was waiting for the row while `watch_result` held it finds the flag too. A client that reads first and LISTENs afterwards can miss a completion that commits in between, and would wait for its poll (the suite shows each case). Keep the poll: switches and a full notification queue suppress result notifications too.
+
+The flag stays on the task: through retries, `resume` (a resumed task notifies again when it finishes again) and `continue_as_new`, which keep the row; retention deletes it with the task. There's no unwatch, since another client may be waiting on the same task; an unwanted notification costs one NOTIFY when the task finishes. An enqueue that returns an existing task (`created = false`) doesn't change its flag: call `watch_result`.
 
 **Listener health.** A listener connection can go silent without an error, and then every task waits for the safety poll ([E07](../../epics/E07-push-wake-ups.md), Why). Every health interval (10 s is a good default) the SDK calls `ping_listener` with its own ping channel from another connection; if the notification doesn't arrive within a few seconds, it reconnects the listener, LISTENs again and claims at once. Readiness checks report the listener's state and the last ping's round trip. A `queue_usage` above 0.5 deserves a warning: see the next paragraph.
 
@@ -295,7 +298,7 @@ Least privilege (E20), in `sql/ripresa/960_roles.sql`. Ripresa defines five role
 | Role | May call |
 |---|---|
 | owner | everything: the installing role, which owns every object and runs migrations. Install as a dedicated role that isn't a superuser (the e2e suite does) |
-| producer | `hello`, `protocol_range`, `enqueue`, `enqueue_many`, `task`, `cancel`, `result_channel`, `ping_listener`; E06's `send` |
+| producer | `hello`, `protocol_range`, `enqueue`, `enqueue_many`, `task`, `cancel`, `result_channel`, `watch_result`, `ping_listener`; E06's `send(jsonb, text, jsonb)` and `wait_results` |
 | worker | `hello`, `protocol_range`, `register_worker`, `heartbeat_worker`, `claim`, `renew`, `complete`, `fail`, `release`, `acknowledge_cancel`, `quarantine`, `checkpoints`, `put_checkpoint`, `sleep`, `tick`, `queue_channels`, `ping_listener`; E06's `send`, `receive`, `spawn`, `wait_tasks`, `continue_as_new` |
 | observer | `hello`, `protocol_range`, `task`, `checkpoints`, and `SELECT` on every view in `ripresa_v1` (E18) |
 | administrator | `hello`, `protocol_range`, `cancel`, `resume`, `put_queue`, `configure_notifications` |

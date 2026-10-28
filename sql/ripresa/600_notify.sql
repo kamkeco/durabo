@@ -7,7 +7,8 @@
 --
 -- Channels (lowercase, so LISTEN needs no quoting; the payload is always empty):
 --   ripresa_wake_<shard>       work became claimable on a queue of this shard (0 to 63)
---   ripresa_result_<32 hex>    this task finished: succeeded, failed or cancelled
+--   ripresa_result_<32 hex>    this task finished: succeeded, failed or cancelled; only for a
+--                              task whose result someone watches (notify_result, below)
 --   ripresa_ping_<suffix>      listener health checks, sent only by ping_listener
 --
 -- Triggers on ripresa.tasks send them, so every function that makes one of these transitions,
@@ -116,6 +117,15 @@ begin
   return new;
 end $$;
 
+-- Result notifications are opt-in per task (the coordinator's decision 4): NOTIFY serializes
+-- every notifying commit in the cluster, and most results have no one waiting. A task's flag is
+-- set by the enqueue option notify_result or later by watch_result (610_notify_api.sql), under the
+-- task's row lock, the lock every transition to a final state takes. It lives on the row, so it
+-- survives resume (and anything else that keeps the row), and retention deletes it with the task;
+-- there's no index on it. The finished trigger's WHEN clause reads it from the row the finishing
+-- update already has, so a completion nobody watches costs nothing more.
+alter table ripresa.tasks add column notify_result boolean not null default false;
+
 -- Tells a client waiting for this task's result that it finished.
 create function ripresa.notify_finished() returns trigger
 language plpgsql
@@ -152,7 +162,8 @@ create trigger tasks_notify_ready
 
 create trigger tasks_notify_finished
   after update of state on ripresa.tasks
-  for each row when (new.state in ('succeeded', 'failed', 'cancelled')
+  for each row when (new.notify_result
+                     and new.state in ('succeeded', 'failed', 'cancelled')
                      and old.state not in ('succeeded', 'failed', 'cancelled'))
   execute function ripresa.notify_finished();
 

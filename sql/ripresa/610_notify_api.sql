@@ -40,6 +40,35 @@ begin
            ripresa.notify_enabled((select t.queue from ripresa.tasks as t where t.id = p_task_id), 'results');
 end $$;
 
+-- Asks for a task's result notification (contract, "Notifications"): sets the task's notify_result
+-- flag under the task's row lock, which every transition to a final state takes, so the protocol
+-- below can't lose a completion. A client that waits for a result LISTENs on result_channel and
+-- commits that, calls watch_result, then reads the task with a fresh snapshot: a completion that
+-- committed before the flag is in that read, and one after it notifies. Returns the task's state
+-- (a final one when there's nothing left to wait for, which sets no flag), or not_found.
+create function ripresa_v1.watch_result(p_task_id uuid)
+returns text
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+declare
+  v_state text;
+  v_watched boolean;
+begin
+  if p_task_id is null then
+    perform ripresa.invalid('task_id', 'must not be null');
+  end if;
+  select t.state, t.notify_result into v_state, v_watched
+  from ripresa.tasks as t where t.id = p_task_id for no key update;
+  if not found then
+    return 'not_found';
+  end if;
+  if not v_watched and v_state not in ('succeeded', 'failed', 'cancelled') then
+    update ripresa.tasks as t set notify_result = true where t.id = p_task_id;
+  end if;
+  return v_state;
+end $$;
+
 -- Listener health: notifies p_channel ('ripresa_ping_' and 1–48 of [a-z0-9_]) with an empty
 -- payload when the transaction commits, whatever the switches say. An SDK LISTENs on a ping
 -- channel of its own on its listener connection, pings it from another connection, and
