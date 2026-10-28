@@ -93,6 +93,24 @@ test.describe('typescript sdk: control flow', () => {
     expect(await db.query('select seq from ripresa_v1.checkpoints($1)', [id])).toEqual([]);
   });
 
+  test('steps started together are numbered in call order, and every failure the handler survives replays', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const together = await enqueue(db, 'flow', 'together', {});
+    const settled = await enqueue(db, 'flow', 'settled', {});
+    await expect.poll(() => taskState(db, together), { timeout: 20_000 }).toBe('succeeded');
+    await expect.poll(() => taskState(db, settled), { timeout: 20_000 }).toBe('succeeded');
+
+    // A caught failure before Promise.all([first, second]) doesn't let second overtake first.
+    expect(await taskRow(db, together)).toMatchObject({ result: [1, 2], error: null });
+    const history = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [together]);
+    expect(history.map((c) => [c.seq, c.name])).toEqual([[0, 'bad'], [1, 'first'], [2, 'second'], [3, 'sleep']]);
+    // Two failures at once are both checkpointed: the replay sees both again, running neither step.
+    expect(await taskRow(db, settled)).toMatchObject({ result: ['rejected', 'rejected'], error: null });
+    expect(await fxSummary(fx, settled)).toEqual({ 'a/done@1': 1, 'b/done@1': 1 });
+    const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from ripresa_v1.checkpoints($1) order by seq', [settled]);
+    expect(values.map((c) => Object.keys(c.value))).toEqual([['error'], ['error'], ['ok'], ['wake_at']]);
+  });
+
   test('a handler that fails while a step still runs hands the task back only once the step is done', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'straggler', { ms: 1500 });

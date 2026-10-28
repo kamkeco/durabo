@@ -151,8 +151,8 @@ export class Context {
         if (isControlFlow(err)) throw err;
         run.check(); // the lease went while the attempt ran: stop here, don't retry
         if (err instanceof NonRetryableError || attempt >= retry.maxAttempts) {
-          // Checkpointed only if the handler survives it (see Run.flushFailure); thrown as it is.
-          run.pendingFailure = { seq, name, value: encodeJson(`step ${JSON.stringify(name)} error`, { error: serializeError(err) }) };
+          // Checkpointed only if the handler survives it (see Run.flushFailures); thrown as it is.
+          run.failed(seq, name, encodeJson(`step ${JSON.stringify(name)} error`, { error: serializeError(err) }));
           throw err;
         }
         const delay = retry.delay(attempt);

@@ -25,11 +25,12 @@ export interface Checkpoint {
   readonly value: unknown;
 }
 
-/** A step that failed for good: checkpointed only once the handler survives it (see flushFailure). */
+/** A step that failed for good: checkpointed only once the handler survives it (see flushFailures). */
 interface PendingFailure {
-  readonly seq: number;
   readonly name: string;
   readonly value: string;
+  /** The checkpoint write, once a durable call or the completion asked for it. */
+  stored?: Promise<void> | undefined;
 }
 
 export class Run {
@@ -41,10 +42,15 @@ export class Run {
   readonly claimedAtMs: number;
   seq = 0;
   halt: ControlFlow | null = null;
-  pendingFailure: PendingFailure | null = null;
+  /** Step failures not checkpointed yet, by seq: every one, even from steps that ran together. */
+  readonly #failures = new Map<number, PendingFailure>();
+  /** Failure checkpoints are written one at a time, in the order they were asked for. */
+  #flushing: Promise<void> = Promise.resolve();
   readonly #checkpoints = new Map<number, Checkpoint>();
   #loadedThrough = -1;
   #more = true;
+  /** The page being fetched: one at a time, so pages never overlap. */
+  #loading: Promise<void> | undefined;
   /** User code of this run that started and hasn't settled: the handler and step functions. */
   #live = 0;
   /** Step functions among them, including attempts the step gave up on (a timeout, an abort). */
@@ -213,32 +219,41 @@ export class Run {
     return this.stop(flow);
   }
 
-  /** Loads checkpoint pages until `upto` is covered or there are no more. */
+  /** Loads checkpoint pages, one at a time, until `upto` is covered or there are no more. */
   async load(upto: number): Promise<void> {
-    const page = this.rt.checkpointPage;
     while (this.#more && this.#loadedThrough < upto) {
-      const after = this.#loadedThrough;
-      const rows = await this.rt.fetch<{ seq: number; kind: string; name: string; value: unknown }>(CHECKPOINTS, [this.taskId, after, page]);
-      for (const row of rows) {
-        const seq = Number(row.seq);
-        this.#checkpoints.set(seq, { seq, kind: row.kind, name: row.name, value: row.value ?? null });
-        this.#loadedThrough = Math.max(this.#loadedThrough, seq);
-      }
-      if (rows.length < page) this.#more = false;
-      this.rt.logger.debug(`task ${this.taskId}: loaded ${rows.length} checkpoints after seq ${after}`);
+      this.#loading ??= this.#page().finally(() => {
+        this.#loading = undefined;
+      });
+      await this.#loading;
     }
   }
 
+  async #page(): Promise<void> {
+    const page = this.rt.checkpointPage;
+    const after = this.#loadedThrough;
+    const rows = await this.rt.fetch<{ seq: number; kind: string; name: string; value: unknown }>(CHECKPOINTS, [this.taskId, after, page]);
+    for (const row of rows) {
+      const seq = Number(row.seq);
+      if (!(seq > after)) continue;
+      this.#checkpoints.set(seq, { seq, kind: row.kind, name: row.name, value: row.value ?? null });
+      this.#loadedThrough = Math.max(this.#loadedThrough, seq);
+    }
+    if (rows.length < page) this.#more = false;
+    this.rt.logger.debug(`task ${this.taskId}: loaded ${rows.length} checkpoints after seq ${after}`);
+  }
+
   /**
-   * Takes the next sequence number for a durable call; returns the checkpoint to replay, if any.
-   * A step failure the handler caught is checkpointed first: the handler moved past it, so a
-   * replay must see the same failure rather than run the step again and take another branch.
+   * Takes the next sequence number for a durable call, synchronously at the call, so calls started
+   * together (Promise.all) are numbered in program order; returns the checkpoint to replay, if any.
+   * The step failures the handler survived to make this call are checkpointed first: it moved past
+   * them, so a replay must see the same failures rather than run the steps again.
    */
   async begin(kind: string, name: string): Promise<{ seq: number; found: Checkpoint | undefined }> {
     this.check();
-    await this.flushFailure();
     const seq = this.seq;
     this.seq += 1;
+    await this.flushFailures();
     if (seq > this.#loadedThrough) await this.load(seq);
     this.check(); // the lease may have gone during the round trips
     const found = this.#checkpoints.get(seq);
@@ -249,17 +264,35 @@ export class Run {
     return { seq, found };
   }
 
+  /** A step failed for good: kept, by seq, until the handler survives it (see flushFailures). */
+  failed(seq: number, name: string, value: string): void {
+    this.#failures.set(seq, { name, value });
+  }
+
   /**
-   * Checkpoints the step failure the handler caught, before its next durable operation or its
-   * completion: it moved past the failure, so a replay must throw it again rather than run the step
-   * and take another branch. A failure that propagates out of the handler is never checkpointed,
-   * so a retry of the task runs the step again.
+   * Checkpoints every step failure recorded so far, in seq order, one write at a time: called
+   * synchronously by the next durable call and before completion, so the handler survived them. A
+   * failure that propagates out of the handler is never checkpointed, so a retry of the task runs
+   * the step again.
    */
-  async flushFailure(): Promise<void> {
-    const pending = this.pendingFailure;
-    if (pending === null) return;
-    this.pendingFailure = null;
-    await this.store(pending.seq, 'step', pending.name, pending.value);
+  async flushFailures(): Promise<void> {
+    const writes: Array<Promise<void>> = [];
+    for (const seq of [...this.#failures.keys()].sort((a, b) => a - b)) {
+      const failure = this.#failures.get(seq) as PendingFailure;
+      if (failure.stored === undefined) {
+        const write = this.#flushing.catch(() => undefined).then(async () => {
+          await this.store(seq, 'step', failure.name, failure.value);
+          this.#failures.delete(seq);
+        });
+        failure.stored = write;
+        write.catch(() => {
+          failure.stored = undefined; // the next call tries again
+        });
+        this.#flushing = write;
+      }
+      writes.push(failure.stored);
+    }
+    await Promise.all(writes);
   }
 
   /** Writes the checkpoint for `seq` (JSON text); returns the value that won (the first write wins). */

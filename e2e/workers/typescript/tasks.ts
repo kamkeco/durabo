@@ -227,6 +227,33 @@ export const straggler = app.task<{ ms: number }, string[]>('straggler', { queue
   ]);
 });
 
+/** After a caught failure, two steps started together, then a sleep: the replay meets them at the same seqs. */
+export const together = app.task<Record<string, never>, number[]>('together', { queue: 'flow' }, async (ctx) => {
+  try {
+    await ctx.step('bad', () => {
+      throw new Error('bad');
+    });
+  } catch (err) {
+    rethrowControlFlow(err);
+  }
+  const values = await Promise.all([ctx.step('first', () => 1), ctx.step('second', () => 2)]);
+  await ctx.sleep(100);
+  return values;
+});
+
+/** Two steps fail together on the first run (allSettled); the replay must see both failures again. */
+export const settled = app.task<Record<string, never>, string[]>('settled', { queue: 'flow' }, async (ctx) => {
+  const results = await Promise.allSettled(['a', 'b'].map((n) => ctx.step(n, async () => {
+    await fx(ctx, n);
+    if (ctx.epoch === 1) throw new Error(`${n} failed`);
+    return 'ran again';
+  })));
+  const statuses = results.map((r) => r.status);
+  await ctx.step('after', () => statuses);
+  await ctx.sleep(100);
+  return statuses;
+});
+
 /** More checkpoints than a page, so the replay prefetches several pages. */
 export const manySteps = app.task<{ n: number }, { total: number; last: number }>('many_steps', { queue: 'flow' }, async (ctx, p) => {
   let total = 0;
