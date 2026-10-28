@@ -1,50 +1,109 @@
 #!/usr/bin/env bash
 # Model-check the TLA+ specifications in specs/ with TLC.
 #
-# Every correct model must check with no violation, and every deliberately
-# broken variant must fail with exactly the violation it was built to show,
-# so a model that has gone vacuous (checks nothing) fails this script too.
-# Exits 0 only when both hold.
+# Three kinds of check, and the script exits 0 only when every one behaves
+# as expected:
+#   pass       a correct configuration: TLC must finish with no violation and
+#              no deadlock. Deadlock detection is on: each model says which
+#              final or parked states may stutter, so a state with no
+#              successor is a real stall.
+#   <Inv>      a deliberately broken variant: TLC must report exactly that
+#              invariant violated (exit 12), or for "temporal" a violated
+#              temporal property (exit 13).
+#   reach:<W>  a reachability witness: the correct configuration's constants
+#              are checked against the invariant W alone ("NeverX"), and TLC
+#              must report it violated, which proves the model reaches X.
+# So a model that has gone vacuous (reaches nothing, or checks nothing)
+# fails this script too.
 #
-# TLC runs in Docker on a public JRE image, so no local Java is needed.
+# Where TLC runs, safe by default:
+#   - with a local Java when one works ($JAVA_HOME/bin/java, or `java` on
+#     PATH, whose `-version` succeeds);
+#   - otherwise in Docker, on a JRE image pinned by digest, in a container
+#     capped at --memory 1536m --cpus 2;
+#   - with the Java heap capped at RIPRESA_TLC_HEAP (default 1g) and
+#     RIPRESA_TLC_WORKERS workers (default 2) either way;
+#   - one check at a time: never two models at once.
 #
 # Usage:
 #   scripts/check-tla.sh                  # every check
-#   scripts/check-tla.sh LeaseFencing ... # only the named configs
+#   scripts/check-tla.sh LeaseFencing ... # only the named configs; a correct
+#                                         # config brings its witnesses; an
+#                                         # unknown name is an error (exit 2)
 #
 # Environment:
-#   RIPRESA_TLC_IMAGE  JRE image (default eclipse-temurin:21-jre)
-#   RIPRESA_TLC_LOCAL  1 to run the local `java` instead of Docker
-#   TLA2TOOLS_URL      where to fetch tla2tools.jar when specs/.tools has none
-#                      (the download must match the pinned SHA-256)
+#   RIPRESA_TLC_LOCAL    1: local Java only; 0: Docker only; unset: local if one works
+#   RIPRESA_TLC_HEAP     Java heap cap, as for -Xmx (default 1g)
+#   RIPRESA_TLC_WORKERS  TLC worker threads (default 2)
+#   RIPRESA_TLC_IMAGE    JRE image for Docker; must be pinned by digest (@sha256:)
+#   TLA2TOOLS_URL        where to fetch tla2tools.jar when specs/.tools has none
+#                        (the download must match the pinned SHA-256)
 set -euo pipefail
 
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 specs="$root/specs"
 outdir="$specs/.out"
 jar="$specs/.tools/tla2tools.jar"
 # TLA+ Tools "2.0 2024-08-08" (TLC 2.19).
 jar_sha256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
-image=${RIPRESA_TLC_IMAGE:-eclipse-temurin:21-jre}
 url=${TLA2TOOLS_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar}
+# eclipse-temurin:21-jre, pinned to the multi-platform index digest.
+image=${RIPRESA_TLC_IMAGE:-eclipse-temurin:21-jre@sha256:f37956012e0cb88400e5b3689aeae2d2d735364c1922ae2225536163b5a99f56}
+heap=${RIPRESA_TLC_HEAP:-1g}
+workers=${RIPRESA_TLC_WORKERS:-2}
 
-# config, module, expected outcome: "pass", the name of the invariant TLC
-# must report violated, or "temporal" for a violated temporal property (each
-# such config lists exactly one property).
+# config, module, expected outcome (see the header). Witness entries name the
+# correct config whose constants they use.
 checks=(
   "LeaseFencing            LeaseFencing pass"
+  "LeaseFencing            LeaseFencing reach:NeverRenewed"
+  "LeaseFencing            LeaseFencing reach:NeverLostThenSucceeded"
+  "LeaseFencing            LeaseFencing reach:NeverForcedCancel"
+  "LeaseFencing            LeaseFencing reach:NeverStaleCallRaces"
+  "LeaseFencing            LeaseFencing reach:NeverLateCallLocked"
+  "LeaseFencing            LeaseFencing reach:NeverRetryCheckpoint"
+  "LeaseFencingSuspend     LeaseFencing pass"
+  "LeaseFencingSuspend     LeaseFencing reach:NeverSuspendedThenSucceeded"
+  "LeaseFencingSuspend     LeaseFencing reach:NeverStaleCallRaces"
+  "LeaseFencingClockJumps  LeaseFencing pass"
+  "LeaseFencingClockJumps  LeaseFencing reach:NoRevival"
   "LeaseFencingNoLock      LeaseFencing CheckpointsFenced"
   "LeaseFencingNoFence     LeaseFencing CheckpointsFenced"
+  "LeaseFencingNoExpiry    LeaseFencing ExpiredCallsFail"
+  "LeaseFencingStaleClock  LeaseFencing NoRevival"
+  "LeaseFencingNoForce     LeaseFencing temporal"
   "WaitMailbox             WaitMailbox  pass"
+  "WaitMailbox             WaitMailbox  reach:NeverWokenByMessage"
+  "WaitMailbox             WaitMailbox  reach:NeverReceivedAtOnce"
+  "WaitMailbox             WaitMailbox  reach:NeverTimedOut"
+  "WaitMailbox             WaitMailbox  reach:NeverCancelledWaiting"
+  "WaitMailbox             WaitMailbox  reach:NeverOpenWithoutDeadline"
+  "WaitMailbox             WaitMailbox  reach:NeverSucceededAfterDrop"
   "WaitMailboxWaiterNoLock WaitMailbox  NoLostWakeup"
   "WaitMailboxSenderNoLock WaitMailbox  NoLostWakeup"
   "ChildCancel             ChildCancel  pass"
+  "ChildCancel             ChildCancel  reach:NeverWokenByLastChild"
+  "ChildCancel             ChildCancel  reach:NeverGrandchildCancelled"
+  "ChildCancel             ChildCancel  reach:NeverOrphanCancelled"
+  "ChildCancel             ChildCancel  reach:NeverRootSucceeded"
+  "ChildCancelRR           ChildCancel  pass"
+  "ChildCancelRR           ChildCancel  reach:NeverWokenByLastChild"
+  "ChildCancelRR           ChildCancel  reach:NeverRootSucceeded"
   "ChildCancelChildNoLock  ChildCancel  NoLostChildWakeup"
   "ChildCancelNoCascade    ChildCancel  temporal"
+  "ChildCancelRRNoWrite    ChildCancel  NoLostChildWakeup"
   "FlowSlots               FlowSlots    pass"
+  "FlowSlots               FlowSlots    reach:NeverHeld"
+  "FlowSlots               FlowSlots    reach:NeverReaped"
+  "FlowSlots               FlowSlots    reach:NeverLockedHolderSkipped"
+  "FlowSlots               FlowSlots    reach:NeverAllDone"
+  "FlowSlotsRetain         FlowSlots    pass"
+  "FlowSlotsRetain         FlowSlots    reach:NeverSleptHoldingSlot"
   "FlowSlotsNoKeyLock      FlowSlots    SlotsNeverOverAllocated"
   "FlowSlotsReapLeaks      FlowSlots    EligibleSlotFreedInPass"
 )
+
+die() { echo "check-tla: $*" >&2; exit 2; }
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -62,56 +121,117 @@ ensure_jar() {
   got=$(sha256 "$jar")
   if [[ "$got" != "$jar_sha256" ]]; then
     echo "check-tla: $jar has SHA-256 $got, expected $jar_sha256" >&2
-    echo "check-tla: remove it, or put the pinned TLA+ Tools jar there" >&2
-    exit 2
+    die "remove it, or put the pinned TLA+ Tools jar there"
   fi
 }
 
-# -deadlock turns deadlock checking OFF: finished behaviours (every task
-# terminal) have no successor by design. Liveness properties catch real stalls.
-tlc_args=(-workers auto -deadlock)
-
-run_tlc() { # module config
-  local module=$1 config=$2
-  if [[ "${RIPRESA_TLC_LOCAL:-0}" == 1 ]]; then
-    (cd "$specs" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC "${tlc_args[@]}" \
-      -metadir "$(mktemp -d)" -config "$config.cfg" "$module.tla")
-  else
-    docker run --rm -v "$specs":/specs:ro -w /specs "$image" \
-      java -XX:+UseParallelGC -cp /specs/.tools/tla2tools.jar tlc2.TLC "${tlc_args[@]}" \
-      -metadir "/tmp/tlc-$config" -config "$config.cfg" "$module.tla"
+# Prints a Java that runs, or fails.
+find_java() {
+  if [[ -n "${JAVA_HOME:-}" && -x "$JAVA_HOME/bin/java" ]] \
+      && "$JAVA_HOME/bin/java" -version >/dev/null 2>&1; then
+    echo "$JAVA_HOME/bin/java"; return 0
   fi
-}
-
-wanted() { # config: selected on the command line, or no selection
-  [[ ${#selection[@]} -eq 0 ]] && return 0
-  local c
-  for c in "${selection[@]}"; do [[ "$c" == "$1" ]] && return 0; done
+  if command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+    command -v java; return 0
+  fi
   return 1
 }
 
-main() {
-  selection=("$@")
-  if [[ "${RIPRESA_TLC_LOCAL:-0}" != 1 ]] && ! command -v docker >/dev/null 2>&1; then
-    echo "check-tla: docker not found (or set RIPRESA_TLC_LOCAL=1 to use java)" >&2
-    exit 2
+choose_runner() {
+  case "${RIPRESA_TLC_LOCAL:-}" in
+    1) java=$(find_java) || die "RIPRESA_TLC_LOCAL=1, but no working java (set JAVA_HOME or PATH)"
+       runner=local ;;
+    0) runner=docker ;;
+    "") if java=$(find_java); then runner=local; else runner=docker; fi ;;
+    *) die "RIPRESA_TLC_LOCAL must be 0, 1 or unset" ;;
+  esac
+  if [[ $runner == docker ]]; then
+    command -v docker >/dev/null 2>&1 || die "no working java and no docker (install a JDK 11+, or Docker)"
+    [[ $image == *@sha256:* ]] || die "RIPRESA_TLC_IMAGE must be pinned by digest (image@sha256:...)"
   fi
-  ensure_jar
-  mkdir -p "$outdir"
+  [[ $heap =~ ^[0-9]+[mMgG]$ ]] || die "RIPRESA_TLC_HEAP must look like 1g or 1536m"
+  [[ $workers =~ ^[1-9][0-9]*$ ]] || die "RIPRESA_TLC_WORKERS must be a positive integer"
+}
 
-  local bad=0 ran=0 entry config module expected out code secs states result start
-  printf '%-24s %-24s %-7s %10s %6s\n' config expected result states secs
+# Deadlock detection stays on (no -deadlock flag): see the header.
+tlc_args() { echo -workers "$workers"; }
+
+run_tlc() { # module config-file (relative to specs/)
+  local module=$1 cfg=$2 meta code
+  if [[ $runner == local ]]; then
+    meta=$(mktemp -d)
+    set +e
+    (cd "$specs" && "$java" -XX:+UseParallelGC "-Xmx$heap" -cp "$jar" tlc2.TLC \
+      $(tlc_args) -metadir "$meta" -config "$cfg" "$module.tla")
+    code=$?
+    set -e
+    rm -rf "$meta"
+    return $code
+  else
+    docker run --rm --memory 1536m --cpus 2 -v "$specs":/specs:ro -w /specs "$image" \
+      java -XX:+UseParallelGC "-Xmx$heap" -cp /specs/.tools/tla2tools.jar tlc2.TLC \
+      $(tlc_args) -metadir /tmp/tlc -config "$cfg" "$module.tla"
+  fi
+}
+
+# A config with the correct config's specification and constants, and the
+# witness invariant alone. Prints its path relative to specs/.
+witness_cfg() { # config invariant
+  local config=$1 inv=$2 dir="$outdir/witness"
+  mkdir -p "$dir"
+  {
+    printf '\\* Generated by scripts/check-tla.sh: %s with the witness %s alone.\n' "$config" "$inv"
+    sed -E -n '/^(INVARIANT|PROPERT)/q;p' "$specs/$config.cfg"
+    printf 'INVARIANT\n    %s\n' "$inv"
+  } >"$dir/$config-$inv.cfg"
+  echo ".out/witness/$config-$inv.cfg"
+}
+
+main() {
+  local known=() unknown=() entry config module expected s c found
   for entry in "${checks[@]}"; do
     read -r config module expected <<<"$entry"
-    wanted "$config" || continue
+    known+=("$config")
+  done
+  for s in "$@"; do
+    found=0
+    for c in "${known[@]}"; do [[ "$c" == "$s" ]] && { found=1; break; }; done
+    [[ $found -eq 1 ]] || unknown+=("$s")
+  done
+  if [[ ${#unknown[@]} -gt 0 ]]; then
+    die "unknown config: ${unknown[*]} (known: $(printf '%s\n' "${known[@]}" | sort -u | tr '\n' ' '))"
+  fi
+
+  choose_runner
+  ensure_jar
+  mkdir -p "$outdir"
+  echo "check-tla: TLC on $([[ $runner == local ]] && echo "$java" || echo "docker $image"), heap $heap, $workers workers"
+
+  local bad=0 ran=0 out code secs states result start cfg name inv
+  printf '%-24s %-36s %-7s %10s %6s\n' config expected result states secs
+  for entry in "${checks[@]}"; do
+    read -r config module expected <<<"$entry"
+    if [[ $# -gt 0 ]]; then
+      found=0
+      for s in "$@"; do [[ "$s" == "$config" ]] && { found=1; break; }; done
+      [[ $found -eq 1 ]] || continue
+    fi
     ran=$((ran + 1))
+    if [[ $expected == reach:* ]]; then
+      inv=${expected#reach:}
+      cfg=$(witness_cfg "$config" "$inv")
+      name="$config-$inv"
+    else
+      cfg="$config.cfg"
+      name=$config
+    fi
     start=$(date +%s)
     set +e
-    out=$(run_tlc "$module" "$config" 2>&1)
+    out=$(run_tlc "$module" "$cfg" 2>&1)
     code=$?
     set -e
     secs=$(( $(date +%s) - start ))
-    printf '%s\n' "$out" >"$outdir/$config.out"
+    printf '%s\n' "$out" >"$outdir/$name.out"
     states=$(printf '%s\n' "$out" | sed -n 's/.* \([0-9][0-9]*\) distinct states found.*/\1/p' | tail -1)
     case "$expected" in
       pass)
@@ -120,22 +240,21 @@ main() {
       temporal)
         if [[ $code -eq 13 ]] && grep -q "Temporal properties were violated" <<<"$out"; then
           result=caught; else result=MISSED; fi ;;
+      reach:*)
+        if [[ $code -eq 12 ]] && grep -q "Invariant $inv is violated" <<<"$out"; then
+          result=reached; else result=MISSED; fi ;;
       *)
         if [[ $code -eq 12 ]] && grep -q "Invariant $expected is violated" <<<"$out"; then
           result=caught; else result=MISSED; fi ;;
     esac
-    printf '%-24s %-24s %-7s %10s %6s\n' "$config" "$expected" "$result" "${states:-?}" "$secs"
+    printf '%-24s %-36s %-7s %10s %6s\n' "$config" "$expected" "$result" "${states:-?}" "$secs"
     if [[ "$result" == FAILED || "$result" == MISSED ]]; then
       bad=$((bad + 1))
-      echo "  TLC exit $code; output in specs/.out/$config.out:" >&2
-      grep -E "Error|violated|Exception" "$outdir/$config.out" | head -5 | sed 's/^/    /' >&2 || true
+      echo "  TLC exit $code; output in specs/.out/$name.out:" >&2
+      grep -E "Error|violated|Exception|Deadlock" "$outdir/$name.out" | head -5 | sed 's/^/    /' >&2 || true
     fi
   done
 
-  if [[ $ran -eq 0 ]]; then
-    echo "check-tla: no config matched: $*" >&2
-    exit 2
-  fi
   if [[ $bad -gt 0 ]]; then
     echo "check-tla: $bad of $ran checks failed" >&2
     exit 1
