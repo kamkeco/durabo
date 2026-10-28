@@ -212,9 +212,9 @@ test.describe('quarantine and resume', () => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {}, { max_attempts: 1 });
     const c = await e.claimOne();
-    expect((await e.putCheckpoint(c, 0, 'step', 'a', 1)).status).toBe('stored');
-    expect(await e.putCheckpoint(c, 0, 'patch', 'a', 2)).toEqual({ status: 'conflict', value: 1 });
-    const reason = { type: 'Nondeterminism', message: 'seq 0 was step a, now patch a' };
+    expect((await e.putCheckpoint(c, 0, 'step', 'a', { ok: 1 })).status).toBe('stored');
+    expect(await e.putCheckpoint(c, 0, 'step', 'b', { ok: 2 })).toEqual({ status: 'conflict', value: { ok: 1 } });
+    const reason = { type: 'Nondeterminism', message: 'seq 0 was step a, now step b' };
     expect(await e.quarantine(c, reason)).toBe('quarantined');
     expect(await e.task(id)).toMatchObject({ state: 'quarantined', error: reason, failures: 0 });
     expect(await e.claim()).toHaveLength(0);
@@ -226,7 +226,7 @@ test.describe('quarantine and resume', () => {
     expect(await e.task(id)).toMatchObject({ state: 'ready', failures: 0 });
     const again = await e.claimOne('q', { worker: WORKER_B });
     expect(again.epoch).toBe('2');
-    expect(await e.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 'a', value: 1 }]);
+    expect(await e.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 'a', value: { ok: 1 } }]);
     expect((await resume(id)).s).toBe('not_resumable');
     expect((await resume('00000000-0000-4000-8000-000000000123')).s).toBe('not_found');
 

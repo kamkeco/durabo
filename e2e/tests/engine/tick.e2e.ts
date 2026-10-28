@@ -106,7 +106,7 @@ test.describe('tick', () => {
     expect(await e.task(start)).toMatchObject({ state: 'failed', error: { type: 'deadline_exceeded', deadline: 'start' } });
 
     await e.advance(1000);
-    expect((await e.putCheckpoint(p, 0, 'step', 's', 1)).status).toBe('stored');
+    expect((await e.putCheckpoint(p, 0, 'step', 's', { ok: 1 })).status).toBe('stored');
     expect((await e.tick()).report.running).toMatchObject({ deadline_run: 1 });
     expect(await e.task(run)).toMatchObject({ state: 'ready', failures: 1, error: { deadline: 'run' } });
     expect((await e.renew([r]))[0]?.status).toBe('lost');

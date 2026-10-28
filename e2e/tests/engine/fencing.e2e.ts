@@ -70,14 +70,14 @@ test.describe('fencing', () => {
     const b = await owner.claimOne('q', { worker: WORKER_B });
 
     await owner.query('begin');
-    expect(await owner.putCheckpoint(b, 0, 'step', 's', 'from-b')).toEqual({ status: 'stored', value: 'from-b' });
+    expect(await owner.putCheckpoint(b, 0, 'step', 's', { ok: 'from-b' })).toEqual({ status: 'stored', value: { ok: 'from-b' } });
     const pidA = await e.pid();
-    const pending = e.putCheckpoint(a, 0, 'step', 's', 'from-a');
+    const pending = e.putCheckpoint(a, 0, 'step', 's', { ok: 'from-a' });
     await waitUntilBlocked(db, pidA);
     await owner.query('commit');
 
     expect(await pending).toEqual({ status: 'lease_lost', value: null });
-    expect(await owner.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 's', value: 'from-b' }]);
+    expect(await owner.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 's', value: { ok: 'from-b' } }]);
     const { epoch } = await owner.one<{ epoch: string }>(
       'select epoch from ripresa.checkpoints where task_id = $1 and seq = 0',
       [id],
@@ -97,12 +97,12 @@ test.describe('fencing', () => {
     await raw.query('begin');
     await raw.query(
       `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-       values ($1, 0, 'step', 's', '"raw"', 1, now())`,
+       values ($1, 0, 'step', 's', '{"ok": "raw"}', 1, now())`,
       [id],
     );
     // A passes the fence while its lease is valid, then waits on the insert, holding the task row.
     const pidA = await e.pid();
-    const pending = e.putCheckpoint(a, 0, 'step', 's', 'from-a');
+    const pending = e.putCheckpoint(a, 0, 'step', 's', { ok: 'from-a' });
     await waitUntilBlocked(db, pidA);
 
     // The lease expires, but nobody can take over while A holds the row: tick skips it.
@@ -112,12 +112,12 @@ test.describe('fencing', () => {
 
     await raw.query('rollback');
     // A's write lands under epoch 1, before any takeover.
-    expect(await pending).toEqual({ status: 'stored', value: 'from-a' });
+    expect(await pending).toEqual({ status: 'stored', value: { ok: 'from-a' } });
     expect((await reaper.tick()).report.running).toMatchObject({ reaped: 1 });
     const b = await reaper.claimOne('q', { worker: WORKER_B });
     expect(b.epoch).toBe('2');
-    expect(await reaper.putCheckpoint(b, 0, 'step', 's', 'from-b')).toEqual({ status: 'exists', value: 'from-a' });
-    expect(await reaper.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 's', value: 'from-a' }]);
+    expect(await reaper.putCheckpoint(b, 0, 'step', 's', { ok: 'from-b' })).toEqual({ status: 'exists', value: { ok: 'from-a' } });
+    expect(await reaper.checkpoints(id)).toEqual([{ seq: 0, kind: 'step', name: 's', value: { ok: 'from-a' } }]);
   });
 
   test('an expired lease that tick has not reaped can neither renew nor complete', async ({ db }) => {

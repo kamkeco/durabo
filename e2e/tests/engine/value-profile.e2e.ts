@@ -133,13 +133,18 @@ const INVALID: [string, string, unknown[]][] = [
   ['release without a token', 'select ripresa_v1.release($1, $2, $3)', [ID, 1, null]],
   ['acknowledge_cancel epoch 0', 'select ripresa_v1.acknowledge_cancel($1, $2, $3)', [ID, 0, TOKEN]],
   ['quarantine reason without a message', 'select ripresa_v1.quarantine($1, $2, $3, $4)', [ID, 1, TOKEN, j({ type: 'E' })]],
-  ['put_checkpoint seq -1', PUT, [ID, 1, TOKEN, -1, 'step', 's', '1']],
-  ['put_checkpoint seq null', PUT, [ID, 1, TOKEN, null, 'step', 's', '1']],
-  ['put_checkpoint unknown kind', PUT, [ID, 1, TOKEN, 0, 'teleport', 's', '1']],
-  ['put_checkpoint empty name', PUT, [ID, 1, TOKEN, 0, 'step', '', '1']],
-  ['put_checkpoint name over 255 bytes', PUT, [ID, 1, TOKEN, 0, 'step', 'é'.repeat(128), '1']],
-  ['put_checkpoint deep value', PUT, [ID, 1, TOKEN, 0, 'step', 's', nested(65)]],
-  ['put_checkpoint value -2^53', PUT, [ID, 1, TOKEN, 0, 'step', 's', '-9007199254740992']],
+  ['put_checkpoint seq -1', PUT, [ID, 1, TOKEN, -1, 'step', 's', '{"ok": 1}']],
+  ['put_checkpoint seq null', PUT, [ID, 1, TOKEN, null, 'step', 's', '{"ok": 1}']],
+  ['put_checkpoint unknown kind', PUT, [ID, 1, TOKEN, 0, 'teleport', 's', '{"ok": 1}']],
+  ['put_checkpoint engine-owned kind sleep', PUT, [ID, 1, TOKEN, 0, 'sleep', 's', '{"wake_at": "2030-01-01T00:00:00Z"}']],
+  ['put_checkpoint engine-owned kind patch', PUT, [ID, 1, TOKEN, 0, 'patch', 's', '{"ok": 1}']],
+  ['put_checkpoint empty name', PUT, [ID, 1, TOKEN, 0, 'step', '', '{"ok": 1}']],
+  ['put_checkpoint name over 255 bytes', PUT, [ID, 1, TOKEN, 0, 'step', 'é'.repeat(128), '{"ok": 1}']],
+  ['put_checkpoint value not an envelope', PUT, [ID, 1, TOKEN, 0, 'step', 's', '1']],
+  ['put_checkpoint value with ok and error', PUT, [ID, 1, TOKEN, 0, 'step', 's', j({ ok: 1, error: BOOM })]],
+  ['put_checkpoint error without a message', PUT, [ID, 1, TOKEN, 0, 'step', 's', j({ error: { type: 'E' } })]],
+  ['put_checkpoint deep value', PUT, [ID, 1, TOKEN, 0, 'step', 's', `{"ok": ${nested(64)}}`]],
+  ['put_checkpoint value -2^53', PUT, [ID, 1, TOKEN, 0, 'step', 's', '{"ok": -9007199254740992}']],
   ['sleep with wake_at and delay', SLEEP, [ID, 1, TOKEN, 0, 'nap', '2030-01-02T00:00:00Z', 1000]],
   ['sleep with neither', SLEEP, [ID, 1, TOKEN, 0, 'nap', null, null]],
   ['sleep until infinity', SLEEP, [ID, 1, TOKEN, 0, 'nap', 'infinity', null]],
@@ -225,7 +230,7 @@ test.describe('value profile', () => {
     const [big, old] = claimed;
     expect(big?.payload).toMatchObject({ max: 9007199254740991, min: -9007199254740991 });
     expect((await e.renew(claimed, 3_600_000)).map((r) => r.status)).toEqual(['ok', 'ok']);
-    const value = `{"v": ${nested(63)}}`;
+    const value = `{"ok": ${nested(63)}}`;
     expect(await e.one(PUT, [big?.task_id, 1, big?.lease_token, 2_147_483_647, 'step', 'é'.repeat(127), value])).toMatchObject({
       status: 'stored',
     });
