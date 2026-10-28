@@ -75,9 +75,13 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   `except SomeError` takes the branch it took the first time. The exception is rebuilt from its
   importable class and its args; when the constructor doesn't take its args back, it is an
   instance of a subclass of that class made without calling `__init__`, with the recorded args,
-  attributes (those that are plain JSON) and message. A recorded class that can't be imported on
-  replay (one defined inside a function, say) quarantines the task as nondeterministic. A failure
-  that ends the handler isn't checkpointed: a retry runs the step again.
+  attributes (those that are plain JSON) and message. When the failure is recorded, the worker
+  checks a replay could raise it again; if not (its class is defined inside a function, say, or
+  can't be rebuilt), the handler gets a `ripresa.StepError` (`type_name`, `message`) instead, on
+  the first run already and on every replay, with a warning in the log, so both runs take the
+  same branch. A recorded class that is gone since (removed or renamed) quarantines the task as
+  nondeterministic. A failure that ends the handler isn't checkpointed: a retry runs the step
+  again.
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
   clock decides when the task wakes, on any worker. Nothing after a sleep runs before its wake
   time: a replay that meets the sleep earlier (a task cancelled while asleep and resumed, say),

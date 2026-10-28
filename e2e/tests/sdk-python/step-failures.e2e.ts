@@ -77,13 +77,31 @@ test.describe('python sdk: step failures', () => {
     expect((await checkpoints(db, id)).map((c) => c.value)).toEqual([{ ok: 'success' }]);
   });
 
-  test('a recorded failure whose class cannot be imported quarantines the replay as nondeterministic', { timeout: 60_000 }, async ({ db, fx, python }) => {
-    await python.worker(WORKER);
+  test('a failure whose class a replay could not import is a StepError on the first run and the replay alike', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'caught_local', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const first = 'StepError(tasks.caught_local.<locals>.LocalError, defined inside the handler) at epoch 1';
+    const replay = first.replace('epoch 1', 'epoch 2');
+    expect(await taskRow(db, id)).toMatchObject({ result: `${first} / ${replay}`, epoch: '2' });
+    expect(await fxSummary(fx, id)).toEqual({ 'fails/done@1': 1 });
+    const rows = await checkpoints(db, id);
+    expect(rows[0]?.value).toMatchObject({
+      error: { type: 'StepError', module: 'ripresa._errors', args: ['tasks.caught_local.<locals>.LocalError', 'defined inside the handler'] },
+    });
+    await worker.waitForLine(/WARNING ripresa\.worker: task \S+: step 'fails' failed with tasks\.caught_local\.<locals>\.LocalError, which a replay couldn't raise again/);
+  });
+
+  test('a recorded failure whose class is gone since quarantines the replay as nondeterministic', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'caught', { secs: 3 });
+    await expect.poll(async () => (await checkpoints(db, id)).map((c) => c.kind).at(-1), { timeout: 15_000 }).toBe('sleep');
+    // While it sleeps, the class recorded for seq 0 disappears, as a class removed or renamed would.
+    await db.query(`update ripresa.checkpoints set value = jsonb_set(value, '{error,type}', '"GoneError"') where task_id = $1 and seq = 0`, [id]);
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     const row = await taskRow(db, id);
-    expect(row.error).toMatchObject({ type: 'Nondeterminism' });
-    expect(row.error?.message).toContain("step 'fails' failed with tasks.caught_local.<locals>.LocalError, which this code can't raise again");
-    expect(await fxSummary(fx, id)).toEqual({ 'fails/done@1': 1 });
+    expect(row.error).toMatchObject({ type: 'Nondeterminism', seq: 0, recorded: { error: { module: 'builtins', type: 'GoneError' } } });
+    expect(row.error?.message).toBe("replay diverged at seq 0: step 'flaky' failed with builtins.GoneError, which this code can't raise again (the class can't be imported)");
+    expect(await fxSummary(fx, id)).toEqual({ 'flaky/done@1': 1, 'rejects/done@1': 1 });
   });
 });

@@ -249,7 +249,8 @@ async def caught_last(ctx: Context, p: dict[str, Any]) -> str:
 
 @app.task("caught_local", queue="flow")
 async def caught_local(ctx: Context, p: dict[str, Any]) -> str:
-    """A survived step failure whose class can't be imported: the replay can't raise it again."""
+    """A step failure whose class can't be imported, so a replay couldn't raise it again: the
+    handler gets a StepError instead, on the first run and on the replay after the sleep."""
 
     class LocalError(Exception):
         pass
@@ -260,10 +261,14 @@ async def caught_local(ctx: Context, p: dict[str, Any]) -> str:
 
     try:
         await ctx.step("fails", fails)
+        caught = "nothing"
+    except ripresa.StepError as exc:
+        caught = f"StepError({exc.type_name}, {exc.message}) at epoch {ctx.epoch}"
     except LocalError:
-        pass
+        caught = f"LocalError at epoch {ctx.epoch}"
+    seen = await ctx.step("seen", lambda: caught)
     await ctx.sleep(0.2)
-    return "unreachable: the replay is quarantined"
+    return f"{seen} / {caught}"
 
 
 @app.task("caught_gather", queue="flow")

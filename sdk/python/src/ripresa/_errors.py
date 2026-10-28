@@ -71,6 +71,21 @@ class StepTimeout(RipresaError, TimeoutError):
     """A step ran longer than its ``timeout``. Counts as a failed step attempt."""
 
 
+class StepError(RipresaError):
+    """A step failed with an exception a replay couldn't raise again: its class can't be imported
+    (one defined inside a function, say) or rebuilt. The handler gets this instead, on the first
+    run and on every replay alike, so both take the same branch. ``type_name`` is the original
+    exception's ``module.QualifiedName`` and ``message`` its message."""
+
+    def __init__(self, type_name: str, message: str) -> None:
+        super().__init__(type_name, message)
+        self.type_name = type_name
+        self.message = message
+
+    def __str__(self) -> str:
+        return f"{self.type_name}: {self.message}"
+
+
 class NonRetryable(Exception):
     """Raise this (or a subclass) from a handler or step to fail the task without retrying."""
 

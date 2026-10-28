@@ -196,8 +196,10 @@ class Context(_Base):
                         attempt += 1
                 plain = encode(value, f"step {name!r}")
             except Exception as exc:
-                run.step_failed(seq, name, exc)
-                raise
+                raised = run.step_failed(seq, name, exc)
+                if raised is exc:
+                    raise
+                raise raised from exc
         finally:
             _current_step.reset(token)
         stored = await run.store(seq, "step", name, {"ok": plain})
@@ -319,8 +321,10 @@ class SyncContext(_Base):
                         attempt += 1
                 plain = encode(value, f"step {name!r}")
             except Exception as exc:
-                run.step_failed(seq, name, exc)
-                raise
+                raised = run.step_failed(seq, name, exc)
+                if raised is exc:
+                    raise
+                raise raised from exc
         finally:
             _current_step.reset(token)
         stored = self._call(run.store(seq, "step", name, {"ok": plain}))
