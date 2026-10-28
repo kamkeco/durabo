@@ -1,11 +1,12 @@
 // Waiting costs its rows and nothing else: 100,000 waiting tasks hold no lease and don't change
 // what a claim reads (shared buffers from EXPLAIN (ANALYZE, BUFFERS), which don't depend on load).
+// 100,000 rows make it a heavy test, run with RIPRESA_E2E_HEAVY=1; by default it runs at 5,000.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { CAPS, Engine, T0, WORKER_A } from '../engine/helpers.ts';
 import { send } from './helpers.ts';
 
-const WAITING = 100_000;
+const WAITING = process.env.RIPRESA_E2E_HEAVY === '1' ? 100_000 : 5_000;
 
 interface PlanNode {
   'Shared Hit Blocks': number;
@@ -34,12 +35,12 @@ async function steadyClaimBuffers(e: Engine): Promise<number> {
   return claimBuffers(e);
 }
 
-test('100,000 waiting tasks hold no leases and add nothing to a claim', { timeout: 300_000 }, async ({ db }) => {
+test(`${WAITING.toLocaleString('en')} waiting tasks hold no leases and add nothing to a claim`, { timeout: 300_000 }, async ({ db }) => {
   const e = await Engine.open(db);
   for (let i = 0; i < 5; i++) await e.enqueue('q', 'job', { i });
   const empty = await steadyClaimBuffers(e);
 
-  // The same 100,000 rows twice: first as finished history, then waiting. A bigger table costs a
+  // The same rows twice: first as finished history, then waiting. A bigger table costs a
   // claim's writes a B-tree level or so, whatever its rows are; waiting must cost nothing more.
   await e.query(
     `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch,

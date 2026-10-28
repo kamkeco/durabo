@@ -121,10 +121,11 @@ begin
   v_job := ripresa.tick_waits(v_now, v_budget_end);
   v_report := v_report || jsonb_build_object('waits', v_job);
   v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
-  v_next := least(v_next, (v_job ->> 'next_due_at')::timestamptz);
   v_job := ripresa.tick_cascade(v_now, v_budget_end);
   v_report := v_report || jsonb_build_object('cascade', v_job);
   v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
+  -- Their pending work, read after they ran, whether they ran or a concurrent tick holds them.
+  v_next := least(v_next, ripresa.wait_jobs_next_due(v_now));
   -- E06 end
   if v_more then
     v_next := v_now;

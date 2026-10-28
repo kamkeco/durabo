@@ -6,12 +6,8 @@
 // snapshot. Either way no wake-up is lost and no wait resolves twice.
 
 import { expect, test } from '../../fixtures/index.ts';
-import type { Session, Sessions } from '../../fixtures/index.ts';
-import { type Claimed, Engine, T0, sqlError } from '../engine/helpers.ts';
-import { checkpointAt, spawn, waitRow, waitTasks } from './helpers.ts';
-
-export const LEVELS = ['read committed', 'repeatable read', 'serializable'] as const;
-export type Level = (typeof LEVELS)[number];
+import { type Claimed, Engine } from '../engine/helpers.ts';
+import { LEVELS, checkpointAt, sessionAt, settle, spawn, waitRow, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -23,30 +19,6 @@ const COMPLETE_SQL = 'select ripresa_v1.complete($1, $2, $3, $4) as s';
 const waitArgs = (l: Claimed, seq: number, kids: string[]) => [l.task_id, l.epoch, l.lease_token, seq, 'kids', kids, 'all', null, '{}'];
 const completeArgs = (l: Claimed, result: unknown) => [l.task_id, l.epoch, l.lease_token, JSON.stringify(result)];
 const succeeded = (task_id: string, result: unknown) => ({ task_id, state: 'succeeded', result, error: null });
-
-/** A session on the engine's virtual clock whose transactions default to `level`. */
-export async function sessionAt(sessions: Sessions, label: string, level: Level): Promise<Session> {
-  const s = await sessions.open(label);
-  await s.query("select set_config('ripresa.fake_now', $1, false), set_config('default_transaction_isolation', $2, false)", [T0, level]);
-  return s;
-}
-
-/**
- * Settles a call `s` started in its open transaction, after the transaction it was blocked by
- * committed: under READ COMMITTED it succeeds and commits; under REPEATABLE READ and SERIALIZABLE
- * it fails with 40001 and is retried in a new transaction, as SDKs do. Returns the rows that took
- * effect.
- */
-export async function settle<R>(level: Level, s: Session, pending: PromiseLike<R[]>, sql: string, params: unknown[]): Promise<R[]> {
-  if (level === 'read committed') {
-    const rows = await pending;
-    await s.commit();
-    return rows;
-  }
-  expect((await sqlError(Promise.resolve(pending)))?.code).toBe('40001');
-  await s.rollback();
-  return s.query(sql, params) as Promise<R[]>;
-}
 
 /** A parent running with `n` children it spawned, each claimed by a worker. */
 async function family(e: Engine, n: number) {

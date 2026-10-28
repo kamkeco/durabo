@@ -1,12 +1,41 @@
 -- tick jobs for E06: wait timeouts, and the cancellation cascade. Each one runs under its own
 -- advisory lock, (ripresa.lock_space(), 10) and (ripresa.lock_space(), 11) (E06 owns 10 to 19), in
 -- batches of up to 100 rows locked with SKIP LOCKED and processed by set-based statements: no
--- subtransaction per row or per batch. The whole fast path of one call runs in a single
--- subtransaction; if it raises, its work is rolled back and one batch is redone row by row, each
--- row in its own subtransaction (at most p_subxacts in all), quarantining the row that fails
--- (design rule 3), and the report says more = true. Signature and report follow tick's job
--- framework: (p_now, p_budget_end, p_subxacts), and {processed, quarantined, errors, lag_ms,
--- next_due_at, more, batches, split, subxacts, duration_ms} plus the job's own counters.
+-- subtransaction per row or per batch. They never wait for a row lock: every row a batch writes,
+-- including the parent a cancelled child's final transition writes, is locked SKIP LOCKED first,
+-- and work whose rows another transaction holds is left for the next call. The whole fast path of
+-- one call runs in a single subtransaction; if it raises, its work is rolled back and one batch is
+-- redone one unit at a time, each in its own subtransaction (at most p_subxacts in all),
+-- quarantining the row that fails or recording the failure in maintenance_errors (design rule 3),
+-- and the report says more = true. Serialization failures and deadlocks say nothing about a row:
+-- they're re-raised, so the tick fails as a whole and its caller retries it. Signature and report
+-- follow tick's job framework: (p_now, p_budget_end, p_subxacts), and {processed, quarantined,
+-- errors, lag_ms, next_due_at, more, batches, split, subxacts, duration_ms} plus the job's own
+-- counters.
+
+-- Errors that say nothing about the row being processed: a serialization failure (40001, which
+-- REPEATABLE READ and SERIALIZABLE raise for a row written after the snapshot), a deadlock
+-- (40P01) or a lock timeout (55P03). A job re-raises them instead of quarantining a healthy row.
+create function ripresa.transient_error(p_sqlstate text) returns boolean
+language sql immutable parallel safe
+as $$ select p_sqlstate in ('40001', '40P01', '55P03') $$;
+
+-- Records a failure that isn't a task's fault (a parent's flag, a queue entry) in
+-- maintenance_errors, and warns. Never raises.
+create function ripresa.record_job_error(
+  p_task_id uuid, p_job text, p_sqlstate text, p_message text, p_now timestamptz)
+returns void
+language plpgsql
+as $$
+begin
+  begin
+    insert into ripresa.maintenance_errors (id, at, job, task_id, sqlstate, message)
+    values (ripresa.uuidv7(), p_now, p_job, p_task_id, p_sqlstate, left(coalesce(p_message, ''), 4000));
+  exception when others then
+    null;
+  end;
+  raise warning 'ripresa: tick job % failed on task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
+end $$;
 
 create function ripresa.wait_job_report(
   p_started timestamptz, p_now timestamptz, p_processed int, p_quarantined int, p_errors int,
@@ -121,16 +150,23 @@ begin
       end if;
     end loop;
   exception when others then
-    -- Everything above is rolled back. One batch, row by row.
-    v_resolved := 0;
-    v_batches := 1;
-    v_more := true;
-    foreach v_id in array ripresa.due_waits(p_now) loop
+    if ripresa.transient_error(sqlstate) then
+        raise;
+    end if;
+    -- Everything above is rolled back. One batch, row by row; due_waits locks the rows here, in
+    -- the outer transaction, so they stay locked whatever each row's subtransaction does.
+      v_resolved := 0;
+      v_batches := 1;
+      v_more := true;
+      foreach v_id in array ripresa.due_waits(p_now) loop
       exit when v_subxacts >= p_subxacts;
-      v_subxacts := v_subxacts + 1;
-      begin
+        v_subxacts := v_subxacts + 1;
+        begin
         v_resolved := v_resolved + ripresa.time_out_waits(array[v_id], p_now);
-      exception when others then
+        exception when others then
+        if ripresa.transient_error(sqlstate) then
+          raise;
+        end if;
         if ripresa.quarantine_row(v_id, 'waits', sqlstate, sqlerrm, p_now) then
           v_quarantined := v_quarantined + 1;
         else
@@ -145,11 +181,11 @@ begin
     jsonb_build_object('resolved', v_resolved));
 end $$;
 
--- Cancels the tasks in p_ids, which the caller has locked: a running one gets cancel_requested
--- (its lease holder stops at its next renewal, and any way it leaves running then ends it
--- cancelled, except complete); the others that aren't final are cancelled at once (T14), with the
--- error {"type": "cancelled", "reason", "message"}. A waiting one's wait resolves as cancelled
--- (the trigger in 500_waits.sql).
+-- Cancels the tasks in p_ids, which the caller has locked along with their parents: a running one
+-- gets cancel_requested (its lease holder stops at its next renewal, and any way it leaves running
+-- then ends it cancelled, except complete); the others that aren't final are cancelled at once
+-- (T14), with the error {"type": "cancelled", "reason", "message"}. A waiting one's wait resolves
+-- as cancelled, and each final transition writes the task's parent (the trigger in 500_waits.sql).
 create function ripresa.cancel_tasks(p_ids uuid[], p_reason text, p_now timestamptz,
   out o_cancelled int, out o_requested int)
 language plpgsql
@@ -167,83 +203,158 @@ begin
   get diagnostics o_cancelled = row_count;
 end $$;
 
--- Final parents whose open children are left to cancel, oldest first: up to 100.
-create function ripresa.cascade_parents() returns uuid[]
-language sql
-as $$
-  select coalesce(array_agg(s.id), '{}') from (
-    select t.id from ripresa.tasks as t
-    where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')
-    order by t.finished_at, t.id
-    limit 100) as s
-$$;
-
--- Up to 100 children of p_parents still to cancel, locked SKIP LOCKED. Running children already
--- asked to cancel are left to their lease holder or to tick's reaper.
+-- Up to 100 children to cancel because their parent is final and still has cascade_pending, each
+-- locked together with its parent, both SKIP LOCKED: cancelling a child writes its parent
+-- (500_waits.sql), which must not wait. p_parents is the previous batch's frontier: the children
+-- it cancelled that have children of their own, final parents in turn, which this transaction has
+-- locked already; following it takes a deep tree one level per batch without going back to the
+-- index, never by recursion. NULL: the oldest final parents in the index. A family another
+-- transaction holds is passed over, and the scan goes on to the next, so a held family never
+-- starves the others. Running children already asked to cancel are left to their lease holder or
+-- to tick's reaper.
 create function ripresa.cascade_victims(p_parents uuid[]) returns uuid[]
-language sql
+language plpgsql
 as $$
-  select coalesce(array_agg(s.id), '{}') from (
-    select c.id from ripresa.tasks as c
-    where c.parent_id = any (p_parents) and c.state not in ('succeeded', 'failed', 'cancelled')
+declare
+  v_ids uuid[];
+begin
+  if p_parents is not null then
+    select coalesce(array_agg(s.id), '{}') into v_ids from (
+      select c.id from ripresa.tasks as c
+      where c.parent_id = any (p_parents) and c.state not in ('succeeded', 'failed', 'cancelled')
+        and not (c.state = 'running' and c.cancel_requested)
+      limit 100
+      for no key update skip locked) as s;
+    return v_ids;
+  end if;
+  select coalesce(array_agg(s.id), '{}') into v_ids from (
+    select c.id
+    from ripresa.tasks as p
+    join ripresa.tasks as c on c.parent_id = p.id
+    where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+      and c.state not in ('succeeded', 'failed', 'cancelled')
       and not (c.state = 'running' and c.cancel_requested)
+    order by p.finished_at, p.id
     limit 100
-    for no key update skip locked) as s
-$$;
+    for no key update of c, p skip locked) as s;
+  return v_ids;
+end $$;
 
--- One batch of the cascade: the children of p_parents (the previous batch's frontier), or of the
--- oldest final parents in the index when it's NULL, and a batch of cancel_queue. Returns what it
--- did, all zero when nothing is left that it can take, and o_frontier: the children it cancelled
--- that have children of their own, the next level, so a deep tree doesn't go back to the index.
+-- Up to 100 final parents with cascade_pending and no child left to cancel (running children
+-- already asked to cancel don't count), locked SKIP LOCKED: their flag can be cleared. Among
+-- p_parents (the frontier) when given, else the oldest in the index.
+create function ripresa.cascade_done(p_parents uuid[]) returns uuid[]
+language plpgsql
+as $$
+declare
+  v_ids uuid[];
+begin
+  if p_parents is not null then
+    select coalesce(array_agg(s.id), '{}') into v_ids from (
+      select p.id from ripresa.tasks as p
+      where p.id = any (p_parents)
+        and p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+        and not exists (select 1 from ripresa.tasks as c
+                        where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                          and not (c.state = 'running' and c.cancel_requested))
+      for no key update of p skip locked) as s;
+    return v_ids;
+  end if;
+  select coalesce(array_agg(s.id), '{}') into v_ids from (
+    select p.id from ripresa.tasks as p
+    where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+      and not exists (select 1 from ripresa.tasks as c
+                      where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                        and not (c.state = 'running' and c.cancel_requested))
+    order by p.finished_at, p.id
+    limit 100
+    for no key update of p skip locked) as s;
+  return v_ids;
+end $$;
+
+-- Up to 100 entries of cancel_queue that can be handled now, locked SKIP LOCKED: o_entries, to
+-- dequeue, and o_tasks, those of their tasks to cancel, each locked SKIP LOCKED together with its
+-- parent (if it still exists). An entry whose task is gone is dequeued; one whose task or parent
+-- another transaction holds stays for the next call.
+create function ripresa.cascade_queue(out o_entries uuid[], out o_tasks uuid[])
+language plpgsql
+as $$
+declare
+  v_ids uuid[];
+  v_parents uuid[];
+begin
+  select coalesce(array_agg(s.task_id), '{}') into v_ids from (
+    select q.task_id from ripresa.cancel_queue as q order by q.task_id limit 100
+    for update skip locked) as s;
+  select coalesce(array_agg(s.id), '{}') into o_tasks from (
+    select t.id from ripresa.tasks as t where t.id = any (v_ids)
+    for no key update skip locked) as s;
+  select coalesce(array_agg(s.id), '{}') into v_parents from (
+    select p.id from ripresa.tasks as p
+    where p.id in (select t.parent_id from ripresa.tasks as t where t.id = any (o_tasks))
+    for no key update skip locked) as s;
+  select coalesce(array_agg(t.id), '{}') into o_tasks from ripresa.tasks as t
+  where t.id = any (o_tasks)
+    and (t.parent_id is null or t.parent_id = any (v_parents)
+         or not exists (select 1 from ripresa.tasks as p where p.id = t.parent_id));
+  select coalesce(array_agg(q.id), '{}') into o_entries from unnest(v_ids) as q(id)
+  where q.id = any (o_tasks) or not exists (select 1 from ripresa.tasks as t where t.id = q.id);
+end $$;
+
+-- One batch of the cascade, set-based: cancels a batch of children of final parents (of
+-- p_parents, the previous batch's frontier, when given), clears the flag of parents with nothing
+-- left to cancel, and handles a batch of cancel_queue. Returns what it did, all zero when nothing
+-- is left that it can take, and o_frontier: the children it cancelled that have children.
 create function ripresa.cascade_batch(p_now timestamptz, p_parents uuid[],
   out o_cancelled int, out o_requested int, out o_parents_done int, out o_dequeued int,
   out o_frontier uuid[])
 language plpgsql
 as $$
 declare
-  v_parents uuid[] := coalesce(p_parents, ripresa.cascade_parents());
-  v_victims uuid[];
-  v_ids uuid[];
-  v_locked uuid[];
+  v_victims uuid[] := ripresa.cascade_victims(p_parents);
   v_result record;
+  v_queue record;
+  v_done uuid[];
 begin
-  o_cancelled := 0;
-  o_requested := 0;
-  o_parents_done := 0;
-  o_dequeued := 0;
-  if cardinality(v_parents) > 0 then
-    v_victims := ripresa.cascade_victims(v_parents);
-    v_result := ripresa.cancel_tasks(v_victims, 'parent_finished', p_now);
-    o_cancelled := v_result.o_cancelled;
-    o_requested := v_result.o_requested;
-    select coalesce(array_agg(t.id), '{}') into o_frontier from ripresa.tasks as t
-    where t.id = any (v_victims) and t.cascade_pending
-      and t.state in ('succeeded', 'failed', 'cancelled');
-    -- Children before parents: each cancelled child has locked its parent already (trigger).
-    update ripresa.tasks as p set cascade_pending = false
-    where p.id = any (v_parents)
-      and not exists (select 1 from ripresa.tasks as c
-                      where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
-                        and not (c.state = 'running' and c.cancel_requested));
-    get diagnostics o_parents_done = row_count;
-  end if;
-  select coalesce(array_agg(s.task_id), '{}') into v_ids from (
-    select q.task_id from ripresa.cancel_queue as q order by q.task_id limit 100
-    for update skip locked) as s;
-  if cardinality(v_ids) > 0 then
-    select coalesce(array_agg(s.id), '{}') into v_locked from (
-      select t.id from ripresa.tasks as t where t.id = any (v_ids)
-      for no key update skip locked) as s;
-    v_result := ripresa.cancel_tasks(v_locked, 'abandoned', p_now);
-    o_cancelled := o_cancelled + v_result.o_cancelled;
-    o_requested := o_requested + v_result.o_requested;
-    -- Entries whose task another transaction holds stay queued for the next tick.
-    delete from ripresa.cancel_queue as q
-    where q.task_id = any (v_ids)
-      and (q.task_id = any (v_locked) or not exists (select 1 from ripresa.tasks as t where t.id = q.task_id));
-    get diagnostics o_dequeued = row_count;
-  end if;
+  v_result := ripresa.cancel_tasks(v_victims, 'parent_finished', p_now);
+  o_cancelled := v_result.o_cancelled;
+  o_requested := v_result.o_requested;
+  select coalesce(array_agg(t.id), '{}') into o_frontier from ripresa.tasks as t
+  where t.id = any (v_victims) and t.cascade_pending
+    and t.state in ('succeeded', 'failed', 'cancelled');
+  -- Into a variable first: a volatile function in the WHERE clause would run once per row.
+  v_done := ripresa.cascade_done(p_parents);
+  update ripresa.tasks as p set cascade_pending = false where p.id = any (v_done);
+  get diagnostics o_parents_done = row_count;
+  v_queue := ripresa.cascade_queue();
+  v_result := ripresa.cancel_tasks(v_queue.o_tasks, 'abandoned', p_now);
+  o_cancelled := o_cancelled + v_result.o_cancelled;
+  o_requested := o_requested + v_result.o_requested;
+  delete from ripresa.cancel_queue as q where q.task_id = any (v_queue.o_entries);
+  get diagnostics o_dequeued = row_count;
 end $$;
+
+-- Now while the cascade has work (a final parent with cascade_pending, or a queued cancellation),
+-- else NULL.
+create function ripresa.cascade_next_due(p_now timestamptz) returns timestamptz
+language sql stable
+as $$
+  select case when exists (select 1 from ripresa.tasks as t
+                           where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled'))
+                   or exists (select 1 from ripresa.cancel_queue)
+              then p_now end
+$$;
+
+-- When E06's jobs next have work: the earliest wait deadline, or now while the cascade has any.
+-- tick reads it whether or not this call ran the jobs, so work a concurrent tick holds, or rows
+-- another transaction holds, stay visible.
+create function ripresa.wait_jobs_next_due(p_now timestamptz) returns timestamptz
+language sql stable
+as $$
+  select least(
+    (select min(w.deadline_at) from ripresa.waits as w where w.deadline_at is not null),
+    ripresa.cascade_next_due(p_now))
+$$;
 
 -- The cancellation cascade (ownership). A final task with children (cascade_pending) has its open
 -- children cancelled; they become final parents in turn, so each batch takes the next level and a
@@ -268,6 +379,7 @@ declare
   v_more boolean := false;
   v_batch record;
   v_frontier uuid[];
+  v_queue record;
   v_id uuid;
   v_one record;
 begin
@@ -304,44 +416,88 @@ begin
       end if;
     end loop;
   exception when others then
-    -- Everything above is rolled back. One batch of children, row by row; a parent or queue
-    -- entry that still fails is caught on the next call's fast path the same way.
+    if ripresa.transient_error(sqlstate) then
+      raise;
+    end if;
+    -- Everything above is rolled back. One batch, one unit at a time, each in its own
+    -- subtransaction; the rows are locked here, in the outer transaction, so they stay locked
+    -- whatever a unit does. A child that can't be cancelled is quarantined; a parent whose flag
+    -- can't be cleared, or a queue entry that can't be dequeued, is recorded in
+    -- maintenance_errors and left as it is. Nothing is retried outside a subtransaction.
     v_cancelled := 0;
     v_requested := 0;
     v_parents_done := 0;
     v_dequeued := 0;
     v_batches := 1;
     v_more := true;
-    foreach v_id in array ripresa.cascade_victims(ripresa.cascade_parents())
-                          || array(select q.task_id from ripresa.cancel_queue as q
-                                   order by q.task_id limit 100) loop
+    foreach v_id in array ripresa.cascade_victims(null) loop
       exit when v_subxacts >= p_subxacts;
       v_subxacts := v_subxacts + 1;
       begin
-        v_one := ripresa.cancel_tasks(array[v_id],
-          case when exists (select 1 from ripresa.cancel_queue as q where q.task_id = v_id)
-               then 'abandoned' else 'parent_finished' end, p_now);
-        delete from ripresa.cancel_queue as q where q.task_id = v_id;
+        v_one := ripresa.cancel_tasks(array[v_id], 'parent_finished', p_now);
         v_cancelled := v_cancelled + v_one.o_cancelled;
         v_requested := v_requested + v_one.o_requested;
       exception when others then
+        if ripresa.transient_error(sqlstate) then
+          raise;
+        end if;
         if ripresa.quarantine_row(v_id, 'cascade', sqlstate, sqlerrm, p_now) then
           v_quarantined := v_quarantined + 1;
         else
           v_errors := v_errors + 1;
         end if;
+      end;
+    end loop;
+    foreach v_id in array ripresa.cascade_done(null) loop
+      exit when v_subxacts >= p_subxacts;
+      v_subxacts := v_subxacts + 1;
+      begin
+        update ripresa.tasks as p set cascade_pending = false where p.id = v_id;
+        v_parents_done := v_parents_done + 1;
+      exception when others then
+        if ripresa.transient_error(sqlstate) then
+          raise;
+        end if;
+        perform ripresa.record_job_error(v_id, 'cascade', sqlstate, sqlerrm, p_now);
+        v_errors := v_errors + 1;
+      end;
+    end loop;
+    v_queue := ripresa.cascade_queue();
+    foreach v_id in array v_queue.o_entries loop
+      exit when v_subxacts >= p_subxacts;
+      v_subxacts := v_subxacts + 1;
+      begin
+        if v_id = any (v_queue.o_tasks) then
+          v_one := ripresa.cancel_tasks(array[v_id], 'abandoned', p_now);
+          v_cancelled := v_cancelled + v_one.o_cancelled;
+          v_requested := v_requested + v_one.o_requested;
+        end if;
+      exception when others then
+        if ripresa.transient_error(sqlstate) then
+          raise;
+        end if;
+        if ripresa.quarantine_row(v_id, 'cascade', sqlstate, sqlerrm, p_now) then
+          v_quarantined := v_quarantined + 1;
+        else
+          v_errors := v_errors + 1;
+        end if;
+      end;
+      begin
         delete from ripresa.cancel_queue as q where q.task_id = v_id;
+        v_dequeued := v_dequeued + 1;
+      exception when others then
+        if ripresa.transient_error(sqlstate) then
+          raise;
+        end if;
+        perform ripresa.record_job_error(v_id, 'cascade', sqlstate, sqlerrm, p_now);
+        v_errors := v_errors + 1;
       end;
     end loop;
   end;
   -- Work left that no batch could take (rows other transactions hold) is due again now.
-  select least(
-    (select min(t.finished_at) from ripresa.tasks as t
-     where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')),
-    (select min(q.queued_at) from ripresa.cancel_queue as q))
-  into v_next;
+  v_next := ripresa.cascade_next_due(p_now);
   return ripresa.wait_job_report(v_started, p_now, v_cancelled + v_requested, v_quarantined,
-    v_errors, v_oldest, case when v_next is not null then p_now end, v_more, v_batches, v_subxacts,
+    v_errors, v_oldest, v_next, v_more, v_batches, v_subxacts,
     jsonb_build_object('cancelled', v_cancelled, 'cancel_requested', v_requested,
       'parents_done', v_parents_done, 'dequeued', v_dequeued));
 end $$;

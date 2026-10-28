@@ -4,7 +4,37 @@
 
 import type pg from 'pg';
 
-import type { Claimed, Engine, Lease } from '../engine/helpers.ts';
+import { expect } from '../../fixtures/index.ts';
+import type { Session, Sessions } from '../../fixtures/index.ts';
+import { type Claimed, type Engine, type Lease, T0, sqlError } from '../engine/helpers.ts';
+
+/** The isolation levels a session may default to: engine calls can't choose theirs. */
+export const LEVELS = ['read committed', 'repeatable read', 'serializable'] as const;
+export type Level = (typeof LEVELS)[number];
+
+/** A session on the engine's virtual clock whose transactions default to `level`. */
+export async function sessionAt(sessions: Sessions, label: string, level: Level): Promise<Session> {
+  const s = await sessions.open(label);
+  await s.query("select set_config('ripresa.fake_now', $1, false), set_config('default_transaction_isolation', $2, false)", [T0, level]);
+  return s;
+}
+
+/**
+ * Settles a call `s` started in its open transaction, after the transaction it was blocked by (or
+ * whose write its snapshot predates) committed: under READ COMMITTED it succeeds and commits; under
+ * REPEATABLE READ and SERIALIZABLE it fails with 40001 and is retried in a new transaction, as SDKs
+ * do. Returns the rows that took effect.
+ */
+export async function settle<R>(level: Level, s: Session, pending: PromiseLike<R[]>, sql: string, params: unknown[]): Promise<R[]> {
+  if (level === 'read committed') {
+    const rows = await pending;
+    await s.commit();
+    return rows;
+  }
+  expect((await sqlError(Promise.resolve(pending)))?.code).toBe('40001');
+  await s.rollback();
+  return s.query(sql, params) as Promise<R[]>;
+}
 
 /** Anything that runs a statement and returns one row: an Engine or a Session. */
 export interface Runner {
