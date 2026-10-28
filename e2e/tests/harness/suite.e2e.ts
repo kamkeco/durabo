@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import pg from 'pg';
 
-import { ADMIN_URL, cleanupStaleDatabases, STALE_AFTER_MS } from '../../fixtures/db.ts';
+import { ADMIN_URL, cleanupStaleDatabases, createTestDb, leaseDatabase, STALE_AFTER_MS } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { runWithEvidence } from '../../support/evidence.ts';
 import { E2E_DIR, SCRIPTS_DIR } from '../../support/paths.ts';
@@ -36,6 +36,13 @@ async function existing(names: readonly string[]): Promise<string[]> {
   return withAdmin(async (admin) => {
     const { rows } = await admin.query<{ datname: string }>('select datname from pg_database where datname = any($1) order by 1', [names]);
     return rows.map((row) => row.datname);
+  });
+}
+
+async function connectedTo(name: string): Promise<number> {
+  return withAdmin(async (admin) => {
+    const { rows } = await admin.query<{ n: number }>('select count(*)::int as n from pg_stat_activity where datname = $1', [name]);
+    return rows[0]?.n ?? -1;
   });
 }
 
@@ -92,6 +99,59 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
     await busy.end().catch(() => {});
     await withAdmin(async (admin) => {
       for (const name of all) {
+        await admin.query(`alter database ${quote(name)} with is_template false`).catch(() => {});
+        await admin.query(`drop database if exists ${quote(name)} with (force)`);
+      }
+    });
+  }
+});
+
+test("the stale cleanup keeps an idle database whose run is alive, and drops a crashed run's", async () => {
+  // A live test database nobody is connected to: its test is idle, or a fault cut its sessions.
+  const live = await createTestDb();
+  // A test database a crashed run left behind.
+  const crashed = `t_${Date.now() - 60_000}_${randomBytes(4).toString('hex')}`;
+  try {
+    await withAdmin((admin) => admin.query(`create database ${quote(crashed)}`));
+    expect(await connectedTo(live.name)).toBe(0);
+    expect(await connectedTo(crashed)).toBe(0);
+    // olderThanMs 0 makes both old enough: only the lease tells them apart.
+    const only = (name: string): boolean => name === live.name || name === crashed;
+    expect(await cleanupStaleDatabases({ olderThanMs: 0, only, wait: true })).toEqual([crashed]);
+    expect(await existing([live.name, crashed])).toEqual([live.name]);
+    expect(await live.query('select 1 as ok')).toEqual([{ ok: 1 }]);
+  } finally {
+    await live.drop();
+    await withAdmin((admin) => admin.query(`drop database if exists ${quote(crashed)} with (force)`));
+  }
+});
+
+test('a template a live run holds a lease on stays, however old its last-used mark', async () => {
+  const tag = randomBytes(4).toString('hex');
+  const old = new Date(Date.now() - STALE_AFTER_MS - 60_000).toISOString();
+  const [leased, abandoned] = [`ripresa_tpl_${tag}e1`, `ripresa_tpl_${tag}e2`];
+  const only = (name: string): boolean => name.includes(tag);
+  let release: (() => Promise<void>) | undefined;
+  try {
+    await withAdmin(async (admin) => {
+      for (const name of [leased, abandoned]) {
+        await admin.query(`create database ${quote(name)}`);
+        await admin.query(`alter database ${quote(name)} with is_template true allow_connections false`);
+        await admin.query(`comment on database ${quote(name)} is 'ripresa e2e template; last used ${old}'`);
+      }
+    });
+    // What createTestDb holds on its template from ensureTemplate's check until its clone is dropped.
+    release = await leaseDatabase(leased);
+    expect(await cleanupStaleDatabases({ only, wait: true })).toEqual([abandoned]);
+    expect(await existing([leased, abandoned])).toEqual([leased]);
+
+    await release();
+    release = undefined;
+    expect(await cleanupStaleDatabases({ only, wait: true })).toEqual([leased]);
+  } finally {
+    await release?.();
+    await withAdmin(async (admin) => {
+      for (const name of [leased, abandoned]) {
         await admin.query(`alter database ${quote(name)} with is_template false`).catch(() => {});
         await admin.query(`drop database if exists ${quote(name)} with (force)`);
       }

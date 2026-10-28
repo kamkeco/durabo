@@ -23,14 +23,19 @@ Tests are never retried: in a correctness project a flaky pass is a bug report.
 |---|---|
 | `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; the container isn't started |
 | `RIPRESA_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
-| `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. The stale cleanup drops it after 6 hours |
+| `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. Its lease is given up, so the stale cleanup drops it after 6 hours |
 | `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
 | `RIPRESA_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
 | `RIPRESA_E2E_STEPS=<n>` | Run randomised scenarios for this many steps (soaks) |
 
-Every test gets a fresh database cloned from a template with `sql/ripresa` installed. A test
-database is stale once it's 6 hours old and nobody is connected to it; a template is stale once no
-run has used it for 6 hours. The preflight drops both, and never the current template.
+Every test gets a fresh database cloned from a template with `sql/ripresa` installed. A run holds a
+lease on every database it uses: a shared advisory lock keyed by the database's name, on a
+connection to the admin database (`leaseDatabase` in `fixtures/db.ts`). A test database is leased
+from before it's created until it's dropped, and so is its template, from the check before the
+clone; a run that dies loses its leases with its connection. The preflight drops a test database
+once it's 6 hours old, no live run holds its lease and nobody is connected to it, and a template
+once no live run holds its lease and no run has used it for 6 hours; never the current template.
+So a live run's database is never dropped for being idle, nor for a fault having cut its sessions.
 
 ## Layout
 
