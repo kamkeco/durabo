@@ -122,7 +122,7 @@ What the engine accepts, every SDK can process (design rule 2). Each function va
 | `max_attempts` | 1 to 1,000 |
 | `priority` | −32,768 to 32,767, higher runs first |
 | `handler_version` | 1 to 2,147,483,647 |
-| retry policy | `{"kind": "none"}`, `{"kind": "fixed", "delay_ms"}` or `{"kind": "exponential", "base_ms", "factor" (1–10, default 2), "max_ms" (default 7 days), "jitter" (0–1, default 0)}`; delays at most 7 days. Stored normalized, with every key |
+| retry policy | `{"kind": "none"}`, `{"kind": "fixed", "delay_ms"}` or `{"kind": "exponential", "base_ms", "factor" (1–10, default 2), "max_ms" (default 7 days), "jitter" (0–1, default 0)}`; delays at most 7 days. Stored normalized, with every key. Any jitter from 0 to 1 works, however small (`1e-1000` included): the engine applies it in exact decimal arithmetic and rounds the delay down to a whole millisecond |
 | batches | at most 1,000 items in `enqueue_many`, leases in `renew`, capabilities in `claim` and `register_worker`, and tasks per `claim` |
 
 Option objects are validated strictly: an unknown key raises `22023`. That lets 1.x add options without changing function signatures. A key whose value is JSON `null` counts as absent, and a SQL `NULL` option object as `{}`.
