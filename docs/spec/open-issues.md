@@ -1,25 +1,25 @@
 # Open issues with the core contract
 
-Status: open, epic E02. Each item is a gap or flaw in [`docs/design/core-contract.md`](../design/core-contract.md) (protocol 1 draft, commit 9ef2d6c) found while writing the specification. The engine stream owns the contract, so the spec states a proposal and the coordinator decides. Until an item is resolved, the spec documents marked **Proposed (OI-n)** describe the proposal, not settled behaviour.
+Status: open, epic E02. Each item is a gap or flaw in [`docs/design/core-contract.md`](../design/core-contract.md) found while writing the specification against the first draft (commit 9ef2d6c). The engine stream owns the contract, so the spec states a proposal and the coordinator decides. The engine's revision of the contract on `ws/engine-core` (commit 93add9e) has since settled several items; the Status column says which. Until an item is resolved, the spec documents marked **Proposed (OI-n)** describe the proposal, not settled behaviour.
 
-| # | Area | Severity |
-|---|---|---|
-| OI-1 | exits from `running` while `cancel_requested` | correctness: undefined state |
-| OI-2 | `cancel` on a `quarantined` task | gap |
-| OI-3 | maintenance quarantine from states other than `running` | gap |
-| OI-4 | `sleep` on a `seq` that already has a checkpoint | correctness: replay |
-| OI-5 | what `resume` does to `failures`, `result`, `error` | gap |
-| OI-6 | deadline semantics | gap |
-| OI-7 | a worker that renews but never acknowledges cancellation | liveness |
-| OI-8 | `ripresa.fake_now` is honoured in every session | correctness and security |
-| OI-9 | advisory-lock key space of `tick` | never-silent rule |
-| OI-10 | bounds of `p_limit`, `p_max_ms` and batch sizes | value profile |
-| OI-11 | an idempotent enqueue can return a `task_id` that `task()` no longer knows | API surprise |
-| OI-12 | results and errors that exceed the value profile | at-least-once side effects |
-| OI-13 | checkpoints don't record the writing epoch | testability |
-| OI-14 | a database outage or failover burns an attempt of every running task | availability |
-| OI-15 | a retried lease-owned call after an ambiguous reply returns `lease_lost` | API correctness |
-| OI-16 | `acknowledge_cancel` without a pending cancellation | gap |
+| # | Area | Severity | Status at 93add9e |
+|---|---|---|---|
+| OI-1 | exits from `running` while `cancel_requested` | correctness: undefined state | resolved as proposed for `complete`, `fail`, `release`, `sleep`; open for `quarantine` and E06 waits |
+| OI-2 | `cancel` on a `quarantined` task | gap | resolved as proposed |
+| OI-3 | maintenance quarantine from states other than `running` | gap | open |
+| OI-4 | `sleep` on a `seq` that already has a checkpoint | correctness: replay | resolved: stored `wake_at` wins; `conflict` status |
+| OI-5 | what `resume` does to `failures`, `result`, `error` | gap | resolved as proposed, except that the contract should say `epoch` is kept |
+| OI-6 | deadline semantics | gap | resolved (run and progress deadlines end the attempt as `failed`, not `lost`) |
+| OI-7 | a worker that renews but never acknowledges cancellation | liveness | open |
+| OI-8 | `ripresa.fake_now` is honoured in every session | correctness and security | open; only the owner can call the API until E20 |
+| OI-9 | advisory-lock key space of `tick` | never-silent rule | partly: keys are `(ripresa.lock_space(), job)`; skipped jobs not reported |
+| OI-10 | bounds of `p_limit`, `p_max_ms` and batch sizes | value profile | resolved (1,000 items; `p_max_ms` 1–60,000) |
+| OI-11 | an idempotent enqueue can return a `task_id` that `task()` no longer knows | API surprise | resolved: the contract says so |
+| OI-12 | results and errors that exceed the value profile | at-least-once side effects | open |
+| OI-13 | checkpoints don't record the writing epoch | testability | resolved: `checkpoints.epoch` |
+| OI-14 | a database outage or failover burns an attempt of every running task | availability | open |
+| OI-15 | a retried lease-owned call after an ambiguous reply returns `lease_lost` | API correctness | open |
+| OI-16 | `acknowledge_cancel` without a pending cancellation | gap | resolved as proposed |
 
 ## OI-1 · Exits from `running` while `cancel_requested`
 
