@@ -159,11 +159,14 @@ A `Logger` (`debug`, `info`, `warn`, `error`, each `(message, fields?)`); the de
 writes one line per record to stderr at `RIPRESA_LOG_LEVEL` (default `info`). Lost leases, retries,
 permanent failures, quarantines, reconnections and stuck handlers are warnings or errors.
 
-Diagnostics carry no values by default: logs, nondeterminism errors and quarantine reasons name the
-task, seq, kind, step name and error type, never checkpoint values, payloads, results or error
-messages (which often quote them; the task's stored error keeps the message). The worker option
-`debugValues: true` adds error and decoder messages to logs and reasons, and a preview of the
-checkpoint a diverging replay met.
+A handler's or step's error is logged with its type, the first 2,000 bytes of its message and its
+stack's frames (the `stack` field; `ConsoleLogger` prints it on the lines after the record); the
+task's stored error keeps the message too. Otherwise diagnostics carry no values by default: logs,
+nondeterminism errors and quarantine reasons name the task, seq, kind and step name, never
+checkpoint values, payloads or results, nor a database error's DETAIL, HINT, CONTEXT or statement.
+The worker option `debugValues: true` adds those database fields to logs, decoder messages to
+quarantine reasons, and a preview of the checkpoint a diverging replay met. An error message can
+quote whatever your code put in it.
 
 ## Known limits of this slice
 

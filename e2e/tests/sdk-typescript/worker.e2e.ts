@@ -86,9 +86,9 @@ test.describe('typescript sdk: workers', () => {
     expect(report.message).toMatch(/^nul\uFFFDhere (😀)+…$/u);
     expect(await taskRow(db, badError)).toMatchObject({ failures: 1 });
     expect(await taskRow(db, huge)).toMatchObject({ failures: 1, error: { type: 'ValueProfileError', message: expect.stringMatching(/^result: must be at most 1048576 bytes/) } });
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+ failed on attempt 1 \(Error\); retry at/);
-    expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2: Error \{/);
-    expect(worker.output()).not.toMatch(/boom/); // error messages reach logs only with debugValues
+    // Logged with type and message (logging.e2e.ts checks the bounds and what's never logged).
+    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+ failed on attempt 1 \(Error: boom\); retry at/);
+    expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2: Error: boom \{/);
   });
 
   test('an error whose getters or proxy traps throw is still reported: the task fails with it, not lease_expired', { timeout: 60_000 }, async ({ db, typescript }) => {

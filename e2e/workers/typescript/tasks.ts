@@ -467,6 +467,22 @@ export const fails = app.task<{ nonRetryable?: boolean }, never>('fails', { queu
   });
 });
 
+function throwLoudly(secret: string): never {
+  throw new RangeError(`loud failure ${'x'.repeat(5_000)} end`, { cause: new Error(`cause ${secret}`) });
+}
+
+/**
+ * Fails for good with a 5,000-character message from a named function, or with a database error
+ * whose DETAIL, HINT and statement quote the payload's secret; succeeds otherwise, returning it.
+ */
+export const loud = app.task<{ secret: string; db?: boolean; succeed?: boolean }, string>('loud', { queue: 'basic' }, async (_ctx, p) => {
+  if (p.succeed === true) return `result ${p.secret}`;
+  if (p.db === true) {
+    await fxPool.query(`do $$ begin raise exception 'loud database failure' using detail = 'detail ${p.secret}', hint = 'hint ${p.secret}'; end $$`);
+  }
+  throwLoudly(p.secret);
+});
+
 /** An error report the engine would refuse as it is: NUL characters and far more than 64 KiB. */
 export const badError = app.task<Record<string, never>, never>('bad_error', { queue: 'basic' }, async () => {
   throw new NonRetryableError(`nul\u0000here ${'😀'.repeat(40_000)}`);

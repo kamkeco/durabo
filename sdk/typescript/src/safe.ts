@@ -92,3 +92,25 @@ export function describeThrown(value: unknown, maxBytes = 1000): string {
   const message = messageOf(value, maxBytes);
   return message === '' ? typeOf(value) : `${typeOf(value)}: ${message}`;
 }
+
+/** How much of a thrown value's message, and of its stack's frames, a log record carries. */
+export const LOG_MESSAGE_BYTES = 2000;
+const LOG_STACK_BYTES = 4000;
+
+/**
+ * A thrown value for the logs: `type: message`, the message cut at 2,000 bytes, and the frames of
+ * its stack (without the message the stack repeats) cut at 4,000. A database error's DETAIL, HINT,
+ * CONTEXT and query only with `debugValues`: they may quote the values. Never throws.
+ */
+export function forLog(value: unknown, debugValues: boolean): { text: string; stack?: string } {
+  let text = describeThrown(value, LOG_MESSAGE_BYTES);
+  if (debugValues) {
+    for (const key of ['detail', 'hint', 'where', 'internalQuery']) {
+      const extra = textProp(value, key);
+      if (extra !== undefined && extra !== '') text += `; ${key}: ${bounded(extra, LOG_MESSAGE_BYTES)}`;
+    }
+  }
+  const stack = textProp(value, 'stack');
+  const at = stack === undefined ? -1 : stack.search(/^ +at /m);
+  return stack === undefined || at < 0 ? { text } : { text, stack: bounded(stack.slice(at), LOG_STACK_BYTES) };
+}

@@ -31,7 +31,10 @@ export interface ConsoleLoggerOptions {
   readonly write?: (line: string) => void;
 }
 
-/** One line per record on stderr: `2026-10-28T13:05:49.360Z WARN ripresa.worker: message {fields}`. */
+/**
+ * One line per record on stderr: `2026-10-28T13:05:49.360Z WARN ripresa.worker: message {fields}`,
+ * then a `stack` field's frames, if any, on the lines after it.
+ */
 export class ConsoleLogger implements Logger {
   readonly level: LogLevel;
   readonly name: string;
@@ -66,7 +69,9 @@ export class ConsoleLogger implements Logger {
   #log(level: LogLevel, message: string, fields: LogFields | undefined): void {
     if (RANK[level] < RANK[this.level]) return;
     let line = `${new Date().toISOString()} ${level.toUpperCase()} ${this.name}: ${message}`;
-    if (fields && Object.keys(fields).length > 0) line += ` ${safeJson(fields)}`;
+    const { stack, ...rest } = fields ?? {};
+    if (Object.keys(rest).length > 0) line += ` ${safeJson(rest)}`;
+    if (typeof stack === 'string' && stack !== '') line += `\n${stack}`;
     this.#write(line);
   }
 }

@@ -237,8 +237,9 @@ test.describe('typescript sdk: control flow', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: { flaky: 3, timedOut: true }, failures: 0 });
     expect(await fxSummary(fx, id)).toEqual({ 'flaky/done@1': 3, 'hangs/start@1': 2 });
-    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error; retrying in 100 ms/);
-    expect(worker.output()).toMatch(/step "hangs" failed \(attempt 1 of 2\): StepTimeoutError/);
+    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error: attempt 1 failed; retrying in 100 ms/);
+    expect(worker.output()).toMatch(/step "hangs" failed \(attempt 1 of 2\): StepTimeoutError: step attempt timed out after 300 ms/);
+    expect(worker.output()).toMatch(/retrying in 100 ms \{[^\n]*\}\n +at .*tasks\.ts:\d+/); // then the stack's frames
   });
 
   test('a replay prefetches checkpoints in pages and runs each completed step once', { timeout: 60_000 }, async ({ db, fx, typescript }) => {

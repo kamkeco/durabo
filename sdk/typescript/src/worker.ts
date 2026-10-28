@@ -19,7 +19,7 @@ import { childLogger, describe, type Logger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
 import { acknowledged, errorObject, Run, type Runtime } from './run.ts';
-import { guard, messageOf, prop, truncate, typeOf } from './safe.ts';
+import { forLog, guard, messageOf, prop, truncate, typeOf } from './safe.ts';
 import {
   ACKNOWLEDGE_CANCEL, CLAIM, claimedTask, COMPLETE, FAIL, fence, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER,
   RELEASE, TICK,
@@ -55,8 +55,9 @@ export interface WorkerOptions {
   readonly stuckHandler?: StuckHandler;
   /**
    * Lets diagnostics carry values: a nondeterminism quarantine records a preview of the checkpoint
-   * it met, and logs and quarantine reasons quote error and decoder messages. Off by default, since
-   * those may hold payload data: diagnostics then name the task, seq, kind, step name and error type.
+   * it met, quarantine reasons quote decoder messages, and logs add a database error's DETAIL, HINT,
+   * CONTEXT and query. Off by default, since those may hold payload data. Either way, logs give a
+   * handler or step error's type, the first 2,000 bytes of its message and its stack.
    */
   readonly debugValues?: boolean;
   readonly logger?: Logger;
@@ -358,8 +359,12 @@ export class Worker implements Runtime {
         }
       }
     } catch (err) {
-      if (isControlFlow(err)) await this.#after(run, run.halt ?? err);
-      else this.logger.error(`task ${run.taskId}: ${describe(err)}; its lease will expire`, { taskId: run.taskId });
+      if (isControlFlow(err)) {
+        await this.#after(run, run.halt ?? err);
+      } else {
+        const e = forLog(err, this.debugValues);
+        this.logger.error(`task ${run.taskId}: ${e.text}; its lease will expire`, { taskId: run.taskId, stack: e.stack });
+      }
     } finally {
       this.#leases?.release(run.lease);
       this.#running.delete(claimed.taskId);
@@ -428,24 +433,23 @@ export class Worker implements Runtime {
         row = (await report(minimalError(error)))[0];
       }
     } catch (dbErr) {
-      this.logger.error(`task ${id} failed (${this.#describe(error)}) and reporting it failed too: ${describe(dbErr)}; its lease will expire`);
+      const e = forLog(error, this.debugValues);
+      this.logger.error(`task ${id} failed (${e.text}) and reporting it failed too: ${forLog(dbErr, this.debugValues).text}; its lease will expire`, { taskId: id, stack: e.stack });
       return;
     }
+    // The handler's error: its type, bounded message and stack (forLog), never values beyond those.
+    const e = forLog(error, this.debugValues);
+    const fields = { taskId: id, stack: e.stack };
     const status = row?.status;
     if (status === 'retry_scheduled') {
-      this.logger.warn(`task ${id} failed on attempt ${attempt} (${this.#describe(error)}); retry at ${row?.retry_at?.toISOString() ?? '?'}`, { taskId: id });
+      this.logger.warn(`task ${id} failed on attempt ${attempt} (${e.text}); retry at ${row?.retry_at?.toISOString() ?? '?'}`, fields);
     } else if (status === 'failed') {
-      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${this.#describe(error)}`, { taskId: id });
+      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${e.text}`, fields);
     } else if (status === 'cancelled') {
-      this.logger.info(`task ${id} failed on attempt ${attempt} and was cancelled (a cancellation was pending)`);
+      this.logger.info(`task ${id} failed on attempt ${attempt} (${e.text}) and was cancelled (a cancellation was pending)`, fields);
     } else {
-      this.logger.warn(`task ${id} failed on attempt ${attempt} but the lease was already lost (${String(status)})`, { taskId: id });
+      this.logger.warn(`task ${id} failed on attempt ${attempt} (${e.text}) but the lease was already lost (${String(status)})`, fields);
     }
-  }
-
-  /** A handler's error in a log line: its type, and its message only with debugValues. */
-  #describe(error: unknown): string {
-    return this.debugValues ? describe(error) : typeOf(error);
   }
 
   /** A final lease-owned call; returns its status, or null when it couldn't be made. */
