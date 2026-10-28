@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import pg from 'pg';
 
-import { ADMIN_URL, cleanupStaleDatabases, createTestDb, leaseDatabase, STALE_AFTER_MS } from '../../fixtures/db.ts';
+import { ADMIN_URL, cleanupStaleDatabases, createTestDb, leaseDatabase, POOLER_URL, STALE_AFTER_MS } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { runWithEvidence } from '../../support/evidence.ts';
 import { E2E_DIR, SCRIPTS_DIR } from '../../support/paths.ts';
@@ -185,7 +185,22 @@ test('RIPRESA_E2E_KEEP_DB=1 keeps the test database and prints its name', async 
 });
 
 test('with RIPRESA_TEST_POOLER_URL, only processes under test go through the pooler', async ({ db, network, procs }) => {
-  expect(db.directUrl).toBe(db.url); // no pooler in this run
+  if (POOLER_URL === undefined) {
+    expect(db.directUrl).toBe(db.url); // no pooler in this run
+  } else {
+    // This run goes through a pooler: db.url reaches the test database through it, directUrl doesn't.
+    const [viaPooler, pooler, direct, admin] = [db.url, POOLER_URL, db.directUrl, ADMIN_URL].map((url) => new URL(url));
+    expect([viaPooler?.hostname, viaPooler?.port, viaPooler?.pathname]).toEqual([pooler?.hostname, pooler?.port, `/${db.name}`]);
+    expect([direct?.hostname, direct?.port, direct?.pathname]).toEqual([admin?.hostname, admin?.port, `/${db.name}`]);
+    const client = new pg.Client({ connectionString: db.url, connectionTimeoutMillis: 10_000 });
+    client.on('error', () => {});
+    await client.connect();
+    try {
+      expect((await client.query<{ name: string }>('select current_database() as name')).rows).toEqual([{ name: db.name }]);
+    } finally {
+      await client.end();
+    }
+  }
   // A pass-through proxy stands in for the pooler, so we can count what goes through it.
   const pooler = await network.proxy({ name: 'pooler', url: ADMIN_URL });
   const env = { RIPRESA_TEST_POOLER_URL: pooler.url };

@@ -117,6 +117,8 @@ work (template build and its advisory lock, CREATE and DROP DATABASE) always use
 `RIPRESA_TEST_ADMIN_URL`, and the test's own connections (`db.query`, `db.one`, `db.session()`, the
 `sessions`, `fx` and `invariants` fixtures) use `db.directUrl`, so session semantics keep working.
 Without the variable, `db.url` and `db.directUrl` are the same. The preflight checks the pooler too.
+A test that compares the two must allow for both kinds of run: `tests/harness/pooler.e2e.ts` reruns
+the harness's pooler test in a nested run behind a stand-in pooler.
 
 ### `procs`: processes and process groups
 
