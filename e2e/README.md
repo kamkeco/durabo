@@ -1,0 +1,359 @@
+# Ripresa's end-to-end suite and fault-injection workbench
+
+Ripresa is tested end to end only, with the [e2e framework](https://e2e.tester.army): no unit tests,
+no other runner. A test drives the engine the way users do (`ripresa_v1` functions, an SDK, worker
+processes), injects a fault, and checks what happened in the database and in the outside world.
+This directory holds the suite and the workbench (epic E15) that makes those faults easy to inject.
+
+## Running it
+
+```sh
+scripts/e2e.sh                        # everything
+scripts/e2e.sh tests/engine           # one directory
+scripts/e2e.sh --grep "fenced"        # by title
+cd e2e && npm run typecheck           # type-check the tests and fixtures
+```
+
+`scripts/e2e.sh` switches to Node 24, finds the shared server, and runs a preflight: it names the
+server, or stops the run with one line when the server can't be reached, and drops stale test
+databases. Any other argument goes to `e2e run`. The server is whatever answers at 127.0.0.1:55440,
+wherever it runs: a PostgreSQL installed on the machine, or a container. Only when nothing answers
+there and Docker is available does `scripts/dev-postgres.sh` start the `ripresa-dev-pg` container
+(PostgreSQL 17, user and password `ripresa`); with neither, the run stops and says so. Tests are
+never retried: in a correctness project a flaky pass is a bug report.
+
+| Variable | Effect |
+|---|---|
+| `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; nothing is looked for, or started, at 127.0.0.1:55440 |
+| `RIPRESA_DEV_PG_PORT` | Look for the default server on this port of 127.0.0.1 instead of 55440 (the container, when it's started, listens there) |
+| `RIPRESA_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
+| `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. Its lease is given up, so the stale cleanup drops it after 6 hours |
+| `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
+| `RIPRESA_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
+| `RIPRESA_E2E_STEPS=<n>` | Run randomised scenarios for this many steps (soaks) |
+
+Every test gets a fresh database cloned from a template with `sql/ripresa` installed. A run holds a
+lease on every database it uses: a shared advisory lock keyed by the database's name, on a
+connection to the admin database (`leaseDatabase` in `fixtures/db.ts`). A test database is leased
+from before it's created until it's dropped, and so is its template, from the check before the
+clone; a run that dies loses its leases with its connection. The preflight drops a test database
+once it's 6 hours old, no live run holds its lease and nobody is connected to it, and a template
+once no live run holds its lease and no run has used it for 6 hours; never the current template.
+So a live run's database is never dropped for being idle, nor for a fault having cut its sessions.
+
+A live run can lose its lease connection too, and it fails closed. Each test database names its
+owner (pid and host) in its comment, and the cleanup keeps one whose owner is a live process on its
+host, lease or not. The run's handles on its databases wait while it takes the leases back on a new
+connection, and it checks each database is still the one it leased (by oid): one that was dropped,
+or replaced by another of the same name, fails every later use of its handle, and the test with
+it at teardown, with an `e2e: lost the lease on database ...` error; and that name is never
+dropped.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `fixtures/` | The fixtures, one file each, chained in `fixtures/index.ts` |
+| `support/` | What the fixtures are built on, plus helpers tests import directly (`random.ts`, `clock.ts`, `wait.ts`, `invariant-catalog.ts`) |
+| `support/scripts/` | Small generic programs the harness tests launch |
+| `support/fx.py` | Records side effects from Python processes |
+| `tests/<area>/*.e2e.ts` | The tests. `tests/harness/` proves the workbench itself |
+
+## Writing a scenario
+
+Import `test` and `expect` from `fixtures/index.ts`, never from `e2e`, and ask for the fixtures you
+need. A typical fault scenario starts workers, waits until they're doing the thing, injects a
+fault, waits for the system to react, and asserts on the database, the ledger and the invariants:
+
+```ts
+import { expect, test } from '../../fixtures/index.ts';
+
+test('a worker partitioned mid-step loses its lease and the step runs once', async ({ db, procs, network, fx, invariants }) => {
+  const proxy = await network.proxy();
+  const env = { DATABASE_URL: proxy.url, FX_URL: fx.url };
+  const a = await procs.spawn('worker-a', ['uv', 'run', 'worker.py'], { env, ready: /^ready$/ });
+  await db.query("select * from ripresa_v1.enqueue('q', 'job', '{}')");
+  await fx.waitFor('job/s2', { phase: 'start' });
+  proxy.blackhole();                                       // A goes silent, its lease runs out
+  await procs.spawn('worker-b', ['uv', 'run', 'worker.py'], { env: { ...env, DATABASE_URL: db.url }, ready: /^ready$/ });
+  await fx.waitFor('job/done', { timeoutMs: 30_000 });
+  proxy.pass();                                            // A comes back: it must write nothing
+  await fx.expectExactlyOnce('job/s2', { phase: 'end' });
+  await invariants.expectHold();
+  expect(a.output()).toContain('lease lost');
+});
+```
+
+Rules of thumb:
+
+- Every wait has a deadline well under the test timeout (300 s), and says what it waited for.
+  Use the fixtures' waits (`waitForLine`, `fx.waitFor`, `expectBlocked`, `waitUntil` from
+  `support/wait.ts`) or `expect.poll`, never a bare `sleep` to let something happen.
+  `waitUntil` keeps its deadline even when a probe is stuck (on a lock, behind a blackhole): the
+  probe is abandoned at the deadline, the error gives the time that really passed, and the
+  `AbortSignal` handed to the probe aborts, so pass it on to cancel the probe's statement:
+  `waitUntil((signal) => db.query(sql, params, { signal }), 'what it waits for')`.
+- A failing test's error carries what the fixtures saw: the tail of every process's output (the
+  full logs are written under `e2e/.e2e/logs/` and named in the message), proxy modes and traffic,
+  each session's lock waits, the virtual clock, and the latest ledger entries. A test that hits
+  the test timeout gets none of this, which is one more reason to give every wait its own deadline.
+- Qualify the tables a test creates for itself (`create table public.orders`). The test role is
+  named `ripresa`, so the default search path (`"$user", public`) would put an unqualified table
+  in the engine's own schema, where it can collide with the engine's tables: each test database
+  is created with `search_path = public` (for the test's connections and for processes alike),
+  but a qualified name still says what you mean, and a process may set a path of its own.
+- No agent steps (`agent.*`): they need a model.
+- Fixtures aren't lazy: every fixture is set up for every test, so each one costs nothing until
+  used (only `db` and `fx` touch the database up front).
+
+## The fixtures
+
+### `db`: a fresh database
+
+```ts
+test('enqueue returns a task id', async ({ db }) => {
+  const row = await db.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+  const session = await db.session();     // a dedicated pg.Client, closed at teardown
+  await session.query('begin');
+});
+```
+
+`db.url` is the database's URL for worker processes, `db.query` and `db.one` run on a small pool.
+Given `{ signal }` as a third argument, a statement is cancelled on the server when the signal
+aborts (pg_cancel_backend from a separate connection, with a 2 s deadline of its own), and half a
+second later its connection is dropped, never returned to the pool, whether the cancel got through
+or not; the call rejects. Aborted while it waits for a pool connection, the call rejects at once.
+Every pool connection has an error listener, checked out or not, and teardown closes the
+connections a test still has checked out before its forced drop, so neither crashes the worker.
+
+With `RIPRESA_TEST_POOLER_URL` set (for example a PgBouncer in transaction mode), `db.url` reaches
+the test database through the pooler: the pooler URL with the database name substituted, so the
+pooler must route any database name to the server (PgBouncer: `* = host=... port=...`). The admin
+work (template build and its advisory lock, CREATE and DROP DATABASE) always uses
+`RIPRESA_TEST_ADMIN_URL`, and the test's own connections (`db.query`, `db.one`, `db.session()`, the
+`sessions`, `fx` and `invariants` fixtures) use `db.directUrl`, so session semantics keep working.
+Without the variable, `db.url` and `db.directUrl` are the same. The preflight checks the pooler too.
+A test that compares the two must allow for both kinds of run: `tests/harness/pooler.e2e.ts` reruns
+the harness's pooler test in a nested run behind a stand-in pooler.
+
+### `procs`: processes and process groups
+
+```ts
+test('a SIGKILLed worker is replaced', async ({ db, procs }) => {
+  const worker = await procs.spawn('worker', ['uv', 'run', 'worker.py'], {
+    env: { DATABASE_URL: db.url },
+    ready: /^ready$/,                      // spawn resolves on this line, or fails with the output
+  });
+  const claimed = await worker.waitForLine(/^claimed (\S+)$/);
+  worker.pause();                          // SIGSTOP to the whole group: a stalled VM
+  worker.resume();                         // SIGCONT
+  await worker.kill();                     // SIGKILL to the group, waits until it's all gone
+  const next = await procs.node('replacement', 'support/scripts/ticker.ts', ['--interval', '50']);
+  await next.terminate({ timeoutMs: 2_000 }); // SIGTERM, then SIGKILL; tells which in `forced`
+  expect(claimed.match[1]).toBeDefined();
+});
+```
+
+Every process starts in its own process group, so signals reach its children too (`uv run` is uv
+plus Python). Output is kept per line with its stream and time (`lines`, `output()`, `tail()`); pass
+`after: proc.cursor` to `waitForLine` to wait only for lines printed from now on. `PYTHONUNBUFFERED=1`
+is set for every process, so Python prints arrive when they're printed. Whatever a test leaves
+running is killed at teardown; if the e2e worker itself dies, a reaper process kills the groups.
+
+### `network`: partitions between processes and PostgreSQL
+
+```ts
+test('a silent partition', async ({ network, procs }) => {
+  const proxy = await network.proxy();     // in front of the test database's server
+  const worker = await procs.spawn('worker', ['uv', 'run', 'worker.py'], { env: { DATABASE_URL: proxy.url } });
+  proxy.blackhole();                       // no bytes, no errors: the peers see silence
+  proxy.pass();                            // what was held is delivered
+  proxy.reset();                           // RST every connection, and every new one
+  expect(proxy.stats.reset).toBe(1);
+});
+```
+
+One mode per proxy, switched at once; start one proxy per worker to partition them separately.
+A blackhole lets nothing cross, not even a close: a client that gives up leaves its backend open,
+holding its transaction and locks, until the partition heals. PostgreSQL never notices a blackhole
+by itself (the proxy's kernel answers its keepalives); use `reset` when the server must see the
+client vanish. `network.proxy({ url })` proxies another server; by default the proxy fronts
+`db.url`, so with a pooler it sits between the processes and the pooler.
+
+### `sessions`: forced interleavings
+
+```ts
+test('a stalled statement resumes after a takeover', async ({ db, sessions }) => {
+  // Hold a session at a lock it will need: a row lock, or an uncommitted insert of the same key.
+  const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = $1 for update', [id]);
+  const stale = await sessions.open('stale');
+  const call = stale.start('select * from ripresa_v1.complete($1, $2, $3, $4)', [id, epoch, token, '{}']);
+  await stale.expectBlocked({ by: holder, on: 'transactionid' });   // pg_stat_activity + pg_blocking_pids
+  // ... expire the lease and claim again on db ...
+  await holder.rollback();
+  expect(await call).toEqual([{ complete: 'lease_lost' }]);
+
+  // Or hold any session, or any process, at a gate (an advisory-lock barrier).
+  const gate = await sessions.gate('before-commit');
+  const runner = await sessions.open('runner');
+  const run = runner.start(`${gate.sql}; select ripresa_v1.tick()`);
+  await gate.waitForWaiters(1);
+  await gate.open();                       // every waiter passes at once
+  await run;
+});
+```
+
+`gate.sql` is `select pg_advisory_xact_lock_shared(15015, <id>)`: a process can run it at the
+point it should wait. `expectBlocked(db, pid, { by, on })` from `support/sessions.ts` asserts the
+same about any backend, such as a worker process's, and `sessions.adopt(client, label)` wraps a
+`db.session()` client the test already has. Gates use two-key advisory locks (15015, and the
+reservation (15017, id) a gate's holder keeps for its whole life), which never collide with the
+engine's single-key ones. Each session is named in `pg_stat_activity.application_name`,
+and a failing test shows what each one was running and waiting on.
+
+To find a process's backend, give it a name of its own and look in the test database only: every
+worktree shares the server and runs the same scenarios under the same names, so a lookup by
+`application_name` alone can pick another run's backend.
+
+```ts
+const name = uniqueApplicationName('claimer');            // claimer-4f2a9c
+const url = new URL(db.url);
+url.searchParams.set('application_name', name);
+await procs.node('claimer', script, [], { env: { DATABASE_URL: url.toString() } });
+const pid = await waitForBackend(db, name);               // where datname = current_database()
+await expectBlocked(db, pid, { by: holder, on: 'transactionid' });
+```
+
+Any query of your own on `pg_stat_activity` or `pg_locks` needs the same filter
+(`datname = current_database()`, or `database = ...` for `pg_locks`).
+
+A gate's key is one no other live gate has, made at the same time (`Promise.all`), by another
+`Sessions` or by another process: ids come from a counter shared per database, and each gate's
+holder reserves its key for the gate's whole life. `open()` and `close()` are safe to repeat and to
+call at the same time (they apply one at a time, in call order), and each gives up after
+`{ timeoutMs }` (default 10 s) counted from the call: one still waiting for an earlier call then
+never runs. `close()` waits for participants still inside a transaction past the gate
+(`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays open. A
+holder that doesn't answer at all (its connection is in a blackhole) fails the call half a second
+past its deadline, since whether it happened is unknown, and is replaced before the next call: its
+backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says.
+
+### `clock`: virtual time
+
+```ts
+test('a retry waits for its backoff', async ({ clock, db, procs }) => {
+  const session = await clock.session();   // a db session on the virtual clock
+  await clock.set('2030-01-01T00:00:00Z'); // every attached session follows
+  await clock.advance(60_000);             // a minute later; negative values jump back
+  await procs.spawn('worker', ['uv', 'run', 'worker.py'], {
+    env: { DATABASE_URL: db.url, ...clock.env() }, // PGOPTIONS='-c ripresa.fake_now=2030-01-01T00:01:00.000Z'
+  });
+  await clock.followDatabase();            // also the default of every session opened later
+});
+```
+
+The engine reads time only from `ripresa.now()`, which returns `ripresa.fake_now` when the session
+sets it (`docs/design/core-contract.md`, section 1). `support/clock.ts` has the same operations for
+one session (`setFakeNow`, `advanceFakeNow`, `clearFakeNow`, `readFakeNow`) and for URLs
+(`fakeNowUrl`). Virtual instants are UTC with millisecond precision. A process keeps the instant its
+connection started with: to move a running process's time, it must set it itself, or reconnect.
+Attached sessions must be idle when the clock moves. A pooler may refuse the `options` startup
+parameter that `clock.url()` and PGOPTIONS use; `followDatabase()` works through any pooler.
+
+### `fx`: the side-effect ledger
+
+```ts
+test('the email is sent once', async ({ fx, procs }) => {
+  await procs.spawn('worker', ['uv', 'run', 'worker.py'], { env: { FX_URL: fx.url } });
+  await fx.waitFor('email:order-42');
+  await fx.expectExactlyOnce('email:order-42');
+  await fx.expectAtLeastOnce('webhook:order-42');              // external effects are at least once
+  await fx.expectExactlyOnce('task-1/s2', { phase: 'start' });
+  await fx.expectNoDuplicates();
+});
+```
+
+The fixture creates `e2e.fx` and `e2e.fx_record()` in the test database (in their own schema, so
+a table a test makes for itself never collides with them). Workers record each effect on
+their own autocommit connection to `fx.url` (the test database, directly: never through a proxy,
+never inside the worker's transaction), so the record lands the way an external API call would:
+
+- SQL, from anything: `select e2e.fx_record('email:order-42')`, or with phase, task, attempt, pid
+  and detail: `select e2e.fx_record('task-1/s2', 'start', 'task-1', 3, 4242, '{"try": 1}')`;
+- Python: `fx.record(url, 'email:order-42')` or `await fx.record_async(...)` from `support/fx.py`;
+- Node: `recordEffect(url, 'email:order-42')` from `support/ledger.ts`.
+
+Assertions count phase `done` unless told otherwise (`{ phase: 'start' }`, or `'*'` for any), and a
+failure lists every matching entry with its time, attempt, pid and source. An assertion over several
+effects counts them all on one snapshot (one statement). `expectExactlyOnce` and `expectNever` are
+terminal checks: stop or drain the writers first, since a record that lands later can still make
+them false. `expectAtLeastOnce` can run while writers run: the ledger is append-only, so once it
+holds it keeps holding.
+
+### `invariants`: SQL invariants, now or all along
+
+```ts
+test('the invariants hold under faults', async ({ invariants }) => {
+  invariants.add({ id: 'T-1', title: 'no task runs twice', violations: 'select ... returning the bad rows' });
+  const watch = invariants.watch({ intervalMs: 50 });   // checks in the background
+  // ... the scenario ...
+  await watch.stop();                                    // throws if any check failed
+  await invariants.expectHold();                         // and once more at the end
+});
+```
+
+An invariant is a query returning the rows that violate it. All the invariants of one check judge
+the same snapshot (one repeatable-read transaction). The registered set is
+`support/invariant-catalog.ts`, empty until the specification's invariants
+(`docs/spec/invariants.md`) are merged; `requires` skips an invariant while its tables don't
+exist. A watch still running at teardown fails the test if it saw a violation.
+
+Every query of a check has a deadline (`{ statementTimeoutMs }`, default 30 s): one still running
+after it, blocked on a lock say, makes its invariant fail as "could not be checked" instead of
+hanging. A watch connects with a 10 s timeout, and neither `watch.stop()` nor teardown waits on a
+lock, or on the network: the check in flight is cancelled from another connection (its backend
+terminated if that isn't enough), each such connection has a 2 s deadline on our side, and then
+the watch's own connection is dropped on our side; the cancelled check counts for nothing. So a
+failed scenario whose session still holds a lock tears down at once, although the db fixture ends
+that session only after the invariants fixture, and `watch.stop()` returns within about 9 s even
+with every connection in a blackhole.
+
+### Randomised scenarios
+
+```ts
+import { runScenario } from '../../support/random.ts';
+
+test('random operations keep the model and the database in step', async ({ db, invariants }) => {
+  await runScenario({
+    name: 'random operations keep the model and the database in step',   // used in the replay command
+    steps: 200,
+    state: { db, model: new Model() },
+    operations: [
+      { name: 'enqueue', weight: 3, run: async ({ rng, state, note }) => { /* ... */ note('queue q2') } },
+      { name: 'kill a worker', enabled: (s) => s.model.workers > 0, run: async ({ rng, state }) => { /* ... */ } },
+    ],
+    check: async ({ state }) => { await state.model.compare(db); await invariants.expectHold(); },
+  });
+});
+```
+
+The seed is printed when the scenario starts. A failure names the seed, the step and the last
+steps with their notes, and the command that replays it:
+`RIPRESA_E2E_SEED=<seed> scripts/e2e.sh --grep "<name>"`. Each step gets its own generator, so the
+choices replay exactly even when an operation draws a different number of values.
+
+## Adding a fixture
+
+Write `fixtures/<name>.ts` exporting its definitions (`FixtureDefinitions<TestFixtures & DbFixture,
+{ name: Type }>`) and its type, then add one `.extend<...>(...)` line to the chain in
+`fixtures/index.ts`; a fixture sees the ones above it, and teardown runs bottom-up. To show up in a
+failing test's error, its value implements `[Symbol.for('ripresa.e2e.evidence')](context)`
+(`EVIDENCE` in `support/evidence.ts`) and returns a few lines.
+
+## Not here yet
+
+- NOTIFY faults (dropping or duplicating notifications) wait for push wake-ups (E07).
+- Kill points inside the SDKs (crash before or after each commit and effect) come with the SDKs'
+  testing kits; until then, faults are signals, partitions and forced lock orders.
+- Pooler restarts, connections lost mid-transaction at a chosen statement, serialisation failures
+  and failover are E15's next slices.
