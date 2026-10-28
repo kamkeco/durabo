@@ -270,7 +270,7 @@ Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no 
 **Statement.**
 
 1. Every task whose enqueue committed stays in `ripresa.tasks` until it is terminal and its retention has passed.
-2. Every task not in `waiting` without a deadline, nor `quarantined`, eventually reaches a terminal state, provided some worker that can run it keeps calling `claim` and `tick`, and a handler returns within its lease. A `running` task whose worker died is reaped within one lease plus one tick interval.
+2. Under the progress conditions of the failure model (A5, A6: workers that can run it keep calling `claim` and `tick`; a transaction that holds its row ends; its handler returns after finitely many suspensions and renewals unless cancelled; its budget bounds retries), every task eventually reaches a terminal state, unless it parks where an operator can see it: `quarantined`, or `waiting` on a wait that no deadline, message, child or cancellation resolves. A `running` task whose worker died is reaped by the first `tick` pass after its lease expired that can lock its row: about one lease plus one tick interval when no transaction holds the row and the pass's time budget reaches it, and later otherwise. Neither finiteness nor a bounded model proves more: a handler that suspends or renews for ever keeps its task alive for ever.
 3. A task inserted by a transaction that rolls back is never visible to any other session, claims nothing, and leaves its idempotency key free.
 
 **Kind.** History (1, 3); liveness (2).
@@ -284,7 +284,7 @@ WHERE (e.committed AND t.id IS NULL)
    OR (NOT e.committed AND t.id IS NOT NULL);
 ```
 
-Liveness is model-checked (`EventuallyTerminal`, under weak fairness for `tick` and claims) and tested by E15's crash scenarios.
+Liveness is model-checked under exactly these conditions, written as fairness and bounds (`LeaseFencing!EventuallyTerminal`, `LeaseFencing!CancelEnforced`; see [traceability](traceability.md) for each model's assumptions), and tested by E15's crash scenarios.
 
 ## I7 · Flow-control slots (E09, provisional)
 
