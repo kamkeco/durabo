@@ -56,6 +56,7 @@ These come straight out of the scenarios, and each one has broken an SDK somewhe
 - **Timestamps inside values have one form**, the one `ripresa.iso()` writes: UTC, six fractional digits, Z (`2026-10-28T14:51:19.760000Z`), whatever offset the timezone-aware value had. They read back as strings; nothing turns them back into timestamps (`codec/timestamp-values`).
 - **Errors the SDK makes itself share one vocabulary:** `nondeterminism`, `undecodable_checkpoint`, `value_profile` and `step_timeout` (normalization.md, rule 3). A result, step value or error the value profile refuses fails the task as non-retryable with `value_profile`, whether the SDK refused it or the engine answered SQLSTATE class 22 (`codec/results-out-of-profile`).
 - **A lost lease stops everything.** After `lease_lost`, or a renewal that says `lost`, the handler writes nothing more (`fencing/*`).
+- **A call whose connection failed is sent again, unchanged.** It may have committed before the reply was lost: a lease-owned call that ended the attempt then gets its recorded answer again (OI-15), `wake_at` and `retry_at` included, and a repeated `put_checkpoint` gets `exists` with the stored value. Treat the repeat's answer as the call's own; giving up on the lost reply instead leaves the handler not knowing what happened (`fencing/lost-reply-replayed`).
 - **Cancellation ends the task on every exit but `complete`**, and shutdown releases running tasks without using an attempt (`cancel/*`, `shutdown/*`).
 
 ## Adding a scenario
