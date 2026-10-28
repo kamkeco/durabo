@@ -21,7 +21,7 @@ test('a task that finishes notifies its result channel once, whatever finishes i
   const [a, b, c, d, f, g] = await e.claim('q', { limit: 6 });
   if (!a || !b || !c || !d || !f || !g) throw new Error('expected 6 claims');
   await e.renew([a, b]);
-  await e.putCheckpoint(a, 0, 'step', 's', 1);
+  await e.putCheckpoint(a, 0, 'step', 's', { ok: 1 });
   await e.quarantine(g);
   expect(await listener.drain(e.client)).toEqual([]);
 

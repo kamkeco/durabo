@@ -45,7 +45,7 @@ test('a canary in every payload never reaches a notification, an engine error, a
   const [a, b, c, d, f, g, h, k] = claimed;
   if (!a || !b || !c || !d || !f || !g || !h || !k) throw new Error('expected claims');
   await e.renew(claimed);
-  expect((await e.putCheckpoint(a, 0, 'step', `step ${CANARY}`, value())).status).toBe('stored');
+  expect((await e.putCheckpoint(a, 0, 'step', `step ${CANARY}`, { ok: value() })).status).toBe('stored');
   expect(await e.complete(a, value({ total: 42 }))).toBe('ok');
   expect((await e.fail(b, boom)).status).toBe('retry_scheduled');
   expect((await e.fail(c, boom, false)).status).toBe('failed');
@@ -83,7 +83,7 @@ test('a canary in every payload never reaches a notification, an engine error, a
   await expectError('select * from ripresa_v1.fail($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify({ message: CANARY })]);
   await expectError('select * from ripresa_v1.fail($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify(CANARY)]);
   await expectError('select * from ripresa_v1.put_checkpoint($1, $2, $3, 0, $4, $5, $6)', [
-    lease.task_id, lease.epoch, lease.lease_token, 'step', 's', JSON.stringify(deep),
+    lease.task_id, lease.epoch, lease.lease_token, 'step', 's', JSON.stringify({ ok: deep }),
   ]);
   await expectError('select ripresa_v1.quarantine($1, $2, $3, $4)', [lease.task_id, lease.epoch, lease.lease_token, JSON.stringify({ type: CANARY })]);
   await expectError('select ripresa_v1.cancel($1, $2)', [lease.task_id, JSON.stringify({ reason: { why: CANARY } })]);
