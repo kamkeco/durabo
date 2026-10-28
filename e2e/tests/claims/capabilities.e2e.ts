@@ -1,0 +1,109 @@
+// E04: a claim's cost follows its capabilities, not the backlog. A worker with 50 capabilities
+// pays about what a worker with one does when one routing key has work, and a worker whose 50
+// routing keys all have work still takes them in one claim order.
+
+import { expect, test } from '../../fixtures/index.ts';
+import {
+  type Backlog,
+  backlogId,
+  callBuffers,
+  claimSql,
+  growBacklog,
+  lit,
+  p50,
+  planProblems,
+  record,
+  rolledBack,
+  statementPlans,
+  T0,
+} from './helpers.ts';
+
+const ONE = [{ task: 'job', version: 2 }];
+// 49 capabilities with nothing ready, on both sides of (job, 2) in index order, and (job, 2).
+const FIFTY = [
+  ...Array.from({ length: 16 }, (_, i) => ({ task: `aaa-${i}`, version: 1 })),
+  ...Array.from({ length: 16 }, (_, i) => ({ task: 'job', version: 3 + i })),
+  ...Array.from({ length: 17 }, (_, i) => ({ task: `zzz-${i}`, version: 1 })),
+  { task: 'job', version: 2 },
+];
+
+test.describe('capabilities', () => {
+  test('a worker with 50 capabilities claims at about the buffer cost of a worker with 1', { timeout: 300_000 }, async ({
+    db,
+  }) => {
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
+    await s.query("select ripresa_v1.put_queue('cp', '{}')");
+    const at = `${lit(T0)}::timestamptz - interval '1 hour' + g * interval '1 ms'`;
+    const served: Backlog = { queue: 'cp', series: 1, state: 'ready', version: 2, runAt: at };
+    // Routing keys nobody serves sit between the served ones in the index.
+    const unserved: Backlog[] = [
+      { queue: 'cp', series: 2, state: 'ready', version: 1, runAt: at },
+      { queue: 'cp', series: 3, state: 'ready', version: 99, runAt: at },
+      { queue: 'cp', series: 4, state: 'ready', version: 1, runAt: at, task: 'mmm' },
+    ];
+    await growBacklog(s, served, 0, 100_000);
+    for (const b of unserved) await growBacklog(s, b, 0, 100_000);
+    await s.query('vacuum analyze ripresa.tasks');
+
+    const expected = Array.from({ length: 10 }, (_, i) => backlogId(1, i + 1));
+    const cost: Record<string, Record<string, number>> = {};
+    for (const [name, caps] of [
+      ['1 capability', ONE],
+      ['50 capabilities', FIFTY],
+    ] as const) {
+      for (const limit of [1, 10]) {
+        const sql = claimSql('cp', caps, limit);
+        await rolledBack(s, sql);
+        const got = await rolledBack<{ task_id: string }>(s, sql);
+        expect({ name, ids: got.map((r) => r.task_id) }).toEqual({ name, ids: expected.slice(0, limit) });
+        expect({ name, problems: planProblems(await statementPlans(s, sql)) }).toEqual({ name, problems: [] });
+        cost[`${name}, claim of ${limit}`] = { buffers: await callBuffers(s, sql), p50_ms: await p50(s, sql) };
+      }
+    }
+    record({ test: 'capabilities', backlog: '100k served, 300k unserved', cost });
+    for (const limit of [1, 10]) {
+      const one = cost[`1 capability, claim of ${limit}`]?.buffers ?? 0;
+      const fifty = cost[`50 capabilities, claim of ${limit}`]?.buffers ?? Infinity;
+      // The 50-capability walk adds a probe or two, not one per capability.
+      expect(fifty - one).toBeLessThanOrEqual(12);
+    }
+  });
+
+  test('a worker whose 50 routing keys all have work takes them in one claim order', { timeout: 120_000 }, async ({ db }) => {
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
+    await s.query("select ripresa_v1.put_queue('cp', '{}')");
+    const caps = Array.from({ length: 50 }, (_, i) => ({ task: `t${String(i).padStart(2, '0')}`, version: 1 }));
+    // Interleaved ready times and priorities across the 50 routing keys.
+    for (const [i, cap] of caps.entries()) {
+      await growBacklog(
+        s,
+        {
+          queue: 'cp',
+          series: 100 + i,
+          state: 'ready',
+          version: 1,
+          task: cap.task,
+          priority: i % 3,
+          runAt: `${lit(T0)}::timestamptz - interval '1 hour' + (g * 50 + ${i}) * interval '1 ms'`,
+        },
+        0,
+        200,
+      );
+    }
+    await s.query('vacuum analyze ripresa.tasks');
+    const order = await s.query<{ id: string }>(`
+      select id from ripresa.tasks where state = 'ready' order by claim_rank, run_at, id limit 25`);
+    const sql = claimSql('cp', caps, 25);
+    await rolledBack(s, sql);
+    const got = await rolledBack<{ task_id: string }>(s, sql);
+    expect(got.map((r) => r.task_id)).toEqual(order.rows.map((r) => r.id));
+    expect(planProblems(await statementPlans(s, sql))).toEqual([]);
+    const fiftyBusy = await callBuffers(s, claimSql('cp', caps, 1));
+    const oneBusy = await callBuffers(s, claimSql('cp', caps.slice(0, 1), 1));
+    record({ test: 'capabilities', backlog: '50 busy routing keys x 200', claim1: { fiftyBusy, oneBusy } });
+    // Every busy routing key costs one probe: the cost grows with capabilities, not with the backlog.
+    expect(fiftyBusy - oneBusy).toBeLessThanOrEqual(50 * 4);
+  });
+});
