@@ -195,8 +195,10 @@ begin
   return 'paused';
 end $$;
 
--- Resumes a paused or quarantined schedule from now: occurrences that fell due while it was
--- stopped are not created. Status: resumed, already_active or not_found. Audited.
+-- Resumes a paused or quarantined schedule. A paused one starts again from now: what fell due
+-- while it was paused is not created. A quarantined one goes on from where it stopped, as after
+-- downtime: its missed-run policy decides about the occurrences it missed. Status: resumed,
+-- already_active or not_found. Audited.
 create function ripresa_v1.resume_schedule(p_name text, p_options jsonb default '{}')
 returns text
 language plpgsql security definer
@@ -217,12 +219,17 @@ begin
   if v_s.state = 'active' then
     return 'already_active';
   end if;
-  v_next := ripresa.schedule_next(v_s, v_now);
-  update ripresa.schedules as s set
-    state = 'active', error = null, next_fire_at = v_next, due_at = v_next,
-    pending_fire_at = null, pending_since = null,
-    skipped = s.skipped + (s.pending_fire_at is not null)::int, updated_at = v_now
-  where s.name = p_name;
+  if v_s.state = 'paused' then
+    v_next := ripresa.schedule_next(v_s, v_now);
+    update ripresa.schedules as s set
+      state = 'active', error = null, next_fire_at = v_next, due_at = v_next, updated_at = v_now
+    where s.name = p_name;
+  else
+    update ripresa.schedules as s set
+      state = 'active', error = null, updated_at = v_now,
+      due_at = least(s.next_fire_at, case when s.pending_fire_at is not null then v_now end)
+    where s.name = p_name;
+  end if;
   perform ripresa.audit('resume_schedule', null, v_opts.o_on_behalf_of, jsonb_build_object(
     'schedule', p_name, 'from', v_s.state, 'reason', v_opts.o_reason, 'error', v_s.error));
   return 'resumed';
