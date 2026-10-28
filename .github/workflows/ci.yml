@@ -199,6 +199,9 @@ jobs:
           java-version: '21'
       - name: Check the TLA+ models
         if: hashFiles('scripts/check-tla.sh') != ''
+        env:
+          # Use the Java set up above rather than pulling a JRE image.
+          RIPRESA_TLC_LOCAL: '1'
         run: scripts/check-tla.sh
 
   ci-passed:
