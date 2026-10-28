@@ -94,40 +94,92 @@ jobs:
   image:
     name: Build the tools image
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    outputs:
+      built: ${{ steps.source.outputs.exists }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: build
           persist-credentials: false
-      - name: No image yet
-        if: hashFiles('tools/Dockerfile') == ''
-        run: echo "::notice title=Tools image::tools/Dockerfile doesn't exist yet, so there's no image to build."
+      - name: Look for the image's source
+        id: source
+        run: |
+          if [ -f build/tools/Dockerfile ]; then
+            echo 'exists=true' >>"$GITHUB_OUTPUT"
+          else
+            echo 'exists=false' >>"$GITHUB_OUTPUT"
+            echo "::notice title=Tools image::tools/Dockerfile doesn't exist yet, so there's no image to build."
+          fi
+      # Like the packages, the image is built twice, from two fresh checkouts at different paths,
+      # each time by a new builder with no cache, so the second build reuses nothing.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.source.outputs.exists == 'true'
+        with:
+          path: rebuild
+          persist-credentials: false
       - name: Pin build timestamps to the commit
-        if: hashFiles('tools/Dockerfile') != ''
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >>"$GITHUB_ENV"
+        if: steps.source.outputs.exists == 'true'
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git -C build log -1 --format=%ct)" >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/image" "$RUNNER_TEMP/rebuild-image"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: hashFiles('tools/Dockerfile') != ''
+        id: builder
+        if: steps.source.outputs.exists == 'true'
       # Built into an OCI archive with an SBOM and provenance attached, and never pushed.
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        if: hashFiles('tools/Dockerfile') != ''
+        if: steps.source.outputs.exists == 'true'
         with:
-          context: .
-          file: tools/Dockerfile
+          builder: ${{ steps.builder.outputs.name }}
+          context: build
+          file: build/tools/Dockerfile
+          no-cache: true
           push: false
           sbom: true
           provenance: mode=max
           tags: ripresa-tools:dry-run
-          outputs: type=oci,dest=${{ runner.temp }}/ripresa-tools.oci.tar,rewrite-timestamp=true
+          outputs: type=oci,dest=${{ runner.temp }}/image/ripresa-tools.oci.tar,rewrite-timestamp=true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: rebuilder
+        if: steps.source.outputs.exists == 'true'
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.source.outputs.exists == 'true'
+        with:
+          builder: ${{ steps.rebuilder.outputs.name }}
+          context: rebuild
+          file: rebuild/tools/Dockerfile
+          no-cache: true
+          push: false
+          sbom: true
+          provenance: mode=max
+          tags: ripresa-tools:dry-run
+          outputs: type=oci,dest=${{ runner.temp }}/rebuild-image/ripresa-tools.oci.tar,rewrite-timestamp=true
+      # The attestations record when and how each build ran, so they differ; the images must not.
+      - name: Check that the two images are identical, and write the checksums
+        if: steps.source.outputs.exists == 'true'
+        run: |
+          digests=build/.github/scripts/oci-image-digests.sh
+          "$digests" "$RUNNER_TEMP/image/ripresa-tools.oci.tar" >"$RUNNER_TEMP/image/ripresa-tools.digests"
+          "$digests" "$RUNNER_TEMP/rebuild-image/ripresa-tools.oci.tar" >"$RUNNER_TEMP/rebuild-image/ripresa-tools.digests"
+          cat "$RUNNER_TEMP/image/ripresa-tools.digests"
+          if ! diff "$RUNNER_TEMP/image/ripresa-tools.digests" "$RUNNER_TEMP/rebuild-image/ripresa-tools.digests"; then
+            echo "::error::two builds of the tools image differ, so it isn't reproducible"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/image"
+          sha256sum ripresa-tools.oci.tar ripresa-tools.digests >SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: hashFiles('tools/Dockerfile') != ''
+        if: steps.source.outputs.exists == 'true'
         with:
           name: release-dry-run-image
-          path: ${{ runner.temp }}/ripresa-tools.oci.tar
+          path: ${{ runner.temp }}/image/
+          if-no-files-found: error
           retention-days: 7
 
   sign:
-    name: Sign and attest the packages
-    needs: packages
+    name: Sign and attest the packages and the tools image
+    needs: [packages, image]
     if: inputs.sign
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -140,18 +192,31 @@ jobs:
         with:
           name: release-dry-run
           path: dist
-      - name: List the packages
-        id: packages
-        run: |
-          files=$(cd dist && find python npm -type f ! -name '.*' 2>/dev/null | sed 's|^|dist/|' | sort | tr '\n' ' ' || true)
-          echo "files=$files" >>"$GITHUB_OUTPUT"
-          [ -n "$files" ] || echo "::notice::there are no packages to sign yet"
-      - uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
-        if: steps.packages.outputs.files != ''
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.image.outputs.built == 'true'
         with:
-          inputs: ${{ steps.packages.outputs.files }}
+          name: release-dry-run-image
+          path: image
+      # Every file the packages' and the image's SHA256SUMS list is signed, and the two lists
+      # together are the subjects of the provenance attestation.
+      - name: List what to sign
+        id: subjects
+        run: |
+          files=()
+          : >SHA256SUMS
+          for dir in dist image; do
+            [ -s "$dir/SHA256SUMS" ] || continue
+            cat "$dir/SHA256SUMS" >>SHA256SUMS
+            while read -r _ name; do files+=("$dir/${name#\*}"); done <"$dir/SHA256SUMS"
+          done
+          echo "files=${files[*]}" >>"$GITHUB_OUTPUT"
+          [ ${#files[@]} -gt 0 ] || echo "::notice::there's nothing to sign yet"
+      - uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
+        if: steps.subjects.outputs.files != ''
+        with:
+          inputs: ${{ steps.subjects.outputs.files }}
           upload-signing-artifacts: true
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        if: steps.packages.outputs.files != ''
+        if: steps.subjects.outputs.files != ''
         with:
-          subject-checksums: dist/SHA256SUMS
+          subject-checksums: SHA256SUMS
