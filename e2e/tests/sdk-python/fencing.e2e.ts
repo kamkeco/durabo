@@ -1,0 +1,92 @@
+// Leases and fencing in the Python SDK, mirroring research/pgtask/p3_fencing.py: a slow step under a
+// short lease, a crashed worker, and a paused one. Every side effect is written to fx on the
+// worker's own connection, so exactly-once is counted, not inferred.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { createFx, dbNow, enqueue, fxRows, fxSummary, seconds, sleep, taskRow, taskState, waitForFx } from './support.ts';
+
+const WORKER = ['--queues', 'fencing', '--lease', '2', '--concurrency', '1', '--poll', '0.2'];
+
+test.describe('python sdk: leases', () => {
+  for (const [task, body] of [
+    ['slow', 'async'],
+    ['slow', 'blocking'],
+    ['slow', 'busy'],
+    ['slow_sync', 'blocking'],
+    ['slow_sync', 'busy'],
+  ] as const) {
+    test(`a 5 s step under a 2 s lease runs once (${task}, ${body})`, { timeout: 90_000 }, async ({ db, python }) => {
+      await createFx(db);
+      const workers = await Promise.all([python.worker(WORKER), python.worker(WORKER)]);
+      const id = await enqueue(db, 'fencing', task, { step_secs: 5, body });
+
+      await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+
+      expect(await fxSummary(db, id)).toEqual({ 's1/exec@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/exec@1': 1 });
+      const row = await taskRow(db, id);
+      expect(row).toMatchObject({ failures: 0, result: { ok: true, epoch: 1 } });
+      expect(Number(row.epoch)).toBe(1);
+      for (const worker of workers) expect(worker.output()).not.toMatch(/lost the lease|lease not renewed/);
+    });
+  }
+
+  test('SIGKILL mid-step: another worker resumes from the checkpoint within the lease plus 1.5 s', { timeout: 90_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const workers = await Promise.all([python.worker(WORKER), python.worker(WORKER)]);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 3, body: 'async' });
+
+    const first = await waitForFx(db, id, { step: 's2', what: 'start', epoch: 1 });
+    const victim = workers.find((w) => w.pid === first.pid);
+    expect(victim).toBeTruthy();
+    await sleep(500);
+    victim?.kill();
+    const killedAt = await dbNow(db);
+
+    const resumed = await waitForFx(db, id, { step: 's2', what: 'start', epoch: 2 }, 10_000);
+    expect(seconds(killedAt, resumed.t)).toBeLessThanOrEqual(3.5);
+    expect(resumed.pid).not.toBe(first.pid);
+    await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
+
+    // s1 completed before the crash: its checkpoint is replayed, never re-run.
+    expect(await fxSummary(db, id)).toEqual({
+      's1/exec@1': 1,
+      's2/start@1': 1,
+      's2/start@2': 1,
+      's2/end@2': 1,
+      's3/exec@2': 1,
+    });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
+  });
+
+  test('SIGSTOP past the lease, then SIGCONT: the paused worker writes nothing after the takeover', { timeout: 90_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const workers = await Promise.all([python.worker(WORKER), python.worker(WORKER)]);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 3, body: 'async' });
+
+    const first = await waitForFx(db, id, { step: 's2', what: 'start', epoch: 1 });
+    const paused = workers.find((w) => w.pid === first.pid);
+    if (!paused) throw new Error('no worker owns the first attempt');
+    await sleep(500);
+    paused.pause();
+
+    const takeover = await waitForFx(db, id, { step: 's2', what: 'start', epoch: 2 }, 10_000);
+    await sleep(2_000);
+    paused.resume();
+    await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
+    await sleep(3_000); // time for the resumed worker's step to "finish", if it weren't fenced
+
+    const late = (await fxRows(db, id)).filter((r) => r.pid === paused.pid && r.t > takeover.t);
+    expect(late).toEqual([]);
+    expect(await fxSummary(db, id)).toEqual({
+      's1/exec@1': 1,
+      's2/start@1': 1,
+      's2/start@2': 1,
+      's2/end@2': 1,
+      's3/exec@2': 1,
+    });
+    expect(await taskRow(db, id)).toMatchObject({ result: { ok: true, epoch: 2 } });
+    // Never silent: the paused worker says why it stopped.
+    await paused.waitForOutput(/lease not renewed|lost the lease|lease is lost/, 5_000);
+    expect(paused.running()).toBe(true);
+  });
+});

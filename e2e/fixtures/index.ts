@@ -4,6 +4,7 @@
 import { test as base } from 'e2e';
 
 import { createTestDb, type TestDb } from './db.ts';
+import { pythonFixture, type PythonProcesses } from './python.ts';
 
 export { expect } from 'e2e';
 export type { TestDb } from './db.ts';
@@ -22,4 +23,4 @@ export const test = base.extend<RipresaFixtures>({
       await db.drop();
     }
   },
-});
+}).extend<{ python: PythonProcesses }>({ python: pythonFixture });
