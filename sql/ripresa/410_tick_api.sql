@@ -119,8 +119,8 @@ begin
   v_next := ripresa.next_due_at();
 
   -- >>> E10 schedules (sql/ripresa/820_schedule_tick.sql): fire due schedules, and wake callers
-  -- for the next one.
-  v_job := ripresa.tick_schedules(v_now, v_budget_end);
+  -- for the next one. With E05's tick this becomes its one line, before deadlines.
+  v_job := ripresa.tick_schedules(v_now, v_budget_end, 48);
   v_report := v_report || jsonb_build_object('schedules', v_job);
   v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
   v_next := least(v_next, (v_job ->> 'next_due_at')::timestamptz);

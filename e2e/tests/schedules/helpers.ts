@@ -27,7 +27,7 @@ export interface ScheduleInfo {
   last_fire_at: Date | null;
   last_task_id: string | null;
   fired: string;
-  skipped: string;
+  overlapped: string;
   missed_through: Date | null;
   error: Record<string, unknown> | null;
   created_at: Date;
@@ -53,7 +53,7 @@ export interface Occurrence {
 export type ScheduleReport = Record<string, unknown> & {
   fired: number;
   existed: number;
-  skipped: number;
+  overlapped: number;
   missed: number;
   quarantined: number;
   errors: number;
@@ -124,6 +124,20 @@ export class Scheduler {
   async tick(): Promise<{ report: ScheduleReport; next_due_at: Date | null }> {
     const { report, next_due_at } = await this.e.tick();
     return { report: report.schedules as ScheduleReport, next_due_at };
+  }
+
+  /**
+   * Ticks until a call fires nothing and leaves nothing due, as workers ticking once a second do
+   * (a schedule creates at most 10 occurrences a call), and returns how many occurrences it fired.
+   */
+  async drain(): Promise<number> {
+    let fired = 0;
+    for (let i = 0; i < 1000; i += 1) {
+      const { report } = await this.tick();
+      fired += report.fired;
+      if (report.fired === 0 && !report.more) return fired;
+    }
+    throw new Error('the schedules job still had work after 1000 ticks');
   }
 
   /** A schedule's occurrences, oldest first. */

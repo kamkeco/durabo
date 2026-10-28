@@ -35,9 +35,10 @@ create table ripresa.schedules (
   -- The latest occurrence handled (created or not), and the latest task created.
   last_fire_at timestamptz,
   last_task_id uuid,
-  -- Occurrences created, skipped for overlap, and the latest one dropped as missed.
+  -- Occurrences created; due ones not created because an earlier one was unfinished (overlap) or
+  -- a waiting one was dropped by pause; and the latest one dropped as missed.
   fired bigint not null default 0,
-  skipped bigint not null default 0,
+  overlapped bigint not null default 0,
   missed_through timestamptz,
   -- Why tick quarantined it: {"type": "maintenance_error", "job", "sqlstate", "message"}.
   error jsonb,

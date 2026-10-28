@@ -13,7 +13,8 @@ $$;
 -- Creates or changes one schedule. Status: created, updated, unchanged, or conflict when it
 -- belongs to another owner (nothing changes). A changed time spec (cron, every_ms, anchor,
 -- time_zone) restarts the schedule from now; a quarantined schedule whose definition changes is
--- active again. Paused stays paused.
+-- active again. Paused stays paused. The queue is created now if it doesn't exist, so tick never
+-- has to create one (and wait for a producer creating the same).
 create function ripresa.store_schedule(p_name text, p_def ripresa.schedules, p_now timestamptz)
 returns text
 language plpgsql
@@ -22,9 +23,14 @@ declare
   v_old ripresa.schedules;
   v_next timestamptz;
   v_timing text[] := array['cron', 'every_ms', 'anchor', 'time_zone'];
+  v_exists boolean;
 begin
   select * into v_old from ripresa.schedules as s where s.name = p_name for update;
-  if not found then
+  v_exists := found;
+  if not v_exists or v_old.owner is not distinct from p_def.owner then
+    perform ripresa.ensure_queue(p_def.queue);
+  end if;
+  if not v_exists then
     v_next := ripresa.schedule_next(p_def, p_now);
     insert into ripresa.schedules (
       name, owner, spec, cron, every_ms, anchor, time_zone, queue, task, payload, options, missed,
@@ -188,7 +194,7 @@ begin
   end if;
   update ripresa.schedules as s set
     state = 'paused', pending_fire_at = null, pending_since = null,
-    skipped = s.skipped + (s.pending_fire_at is not null)::int, updated_at = ripresa.now()
+    overlapped = s.overlapped + (s.pending_fire_at is not null)::int, updated_at = ripresa.now()
   where s.name = p_name;
   perform ripresa.audit('pause_schedule', null, v_opts.o_on_behalf_of,
     jsonb_build_object('schedule', p_name, 'from', v_s.state, 'reason', v_opts.o_reason));

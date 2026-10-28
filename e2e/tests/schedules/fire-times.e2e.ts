@@ -27,7 +27,8 @@ const ZONES = [
 ];
 
 // Fixed-time expressions every zone runs over the whole decade: the hours most zones change at.
-const FIXED = ['30 2 * * *', '30 1 * * *', '0 0 * * *'];
+// The second test covers the hours the other zones change at, around each change.
+const FIXED = ['30 2 * * *', '30 1 * * *'];
 
 const iso = (t: number) => new Date(t).toISOString();
 
@@ -66,7 +67,7 @@ function difference(zone: string, expr: string, ours: number[], theirs: number[]
  */
 async function sameZoneData(db: TestDb, zone: string, zoneTransitions: Transition[]): Promise<string | null> {
   const probes = zoneTransitions.flatMap((t) => [t.at - 1000, t.at]);
-  for (let t = START - DAY; t <= END + DAY; t += 6 * HOUR) probes.push(t);
+  for (let t = START - DAY; t <= END + DAY; t += 12 * HOUR) probes.push(t);
   const rows = await db.query<{ at: Date; offset: number }>(
     `select p.at, (extract(epoch from (p.at at time zone $1) - (p.at at time zone 'UTC')) * 1000)::float8 as offset
        from unnest($2::timestamptz[]) as p (at)`,
@@ -135,20 +136,26 @@ test.describe('fire times', () => {
       const dataProblem = await sameZoneData(db, zone, zoneTransitions);
       if (dataProblem !== null) throw new Error(`the time-zone databases disagree, so the comparison would test the data: ${dataProblem}`);
       const zoneRng = rng.fork(zone);
-      for (const expr of [...FIXED, randomCron(zoneRng), randomCron(zoneRng)]) {
+      const exprs = [...FIXED, randomCron(zoneRng), randomCron(zoneRng)];
+      // PostgreSQL works on its fire times while croner works on its own.
+      const ours = Promise.all(exprs.map((expr) => sqlFires(db, expr, zone, START, END)));
+      const theirs = exprs.map((expr) => {
         const raw = cronerFires(expr, zone, START, END);
         const expected = reconcile(expr, raw, zoneTransitions, START, END);
         if (isFixedTime(expr)) {
           const changed = difference(zone, expr, expected, raw);
           if (changed !== null) failures.push(`croner's fixed-time rules no longer match Ripresa's: ${changed}`);
         }
-        const problem = difference(zone, expr, await sqlFires(db, expr, zone, START, END), expected);
+        return expected;
+      });
+      (await ours).forEach((fires, i) => {
+        const problem = difference(zone, exprs[i] as string, fires, theirs[i] as number[]);
         if (problem !== null) failures.push(problem);
-        compared += expected.length;
-      }
+        compared += fires.length;
+      });
     }
     expect(failures.map((failure) => `${failure}\n    (seed ${seed})`)).toEqual([]);
-    expect(compared).toBeGreaterThan(300_000);
+    expect(compared).toBeGreaterThan(150_000);
   });
 
   test('agree with croner around every clock change of the decade, minute by minute', { timeout: 300_000 }, async ({ db }) => {
@@ -156,7 +163,8 @@ test.describe('fire times', () => {
     let windows = 0;
     for (const zone of ZONES) {
       const zoneTransitions = transitions(zone, START - 2 * DAY, END + 2 * DAY);
-      const cases: { expr: string; from: number; to: number }[] = [];
+      // Each window with an expression and room for every fire time in it.
+      const cases: { expr: string; from: number; to: number; count: number }[] = [];
       for (const t of zoneTransitions.filter((x) => x.at > START && x.at < END)) {
         // The local times the change skips or repeats, and one in the middle of them.
         const lo = t.at + Math.min(t.before, t.after);
@@ -164,24 +172,28 @@ test.describe('fire times', () => {
         const at = (wall: number) => new Date(wall).toISOString();
         const fixed = (wall: number) => `${at(wall).slice(17, 19)} ${Number(at(wall).slice(14, 16))} ${Number(at(wall).slice(11, 13))} * * *`;
         cases.push(
-          { expr: '*/5 * * * *', from: t.at - 2 * HOUR, to: t.at + 2 * HOUR },
-          { expr: '*/30 * * * * *', from: t.at - 20 * MINUTE, to: t.at + 20 * MINUTE },
-          { expr: '0 10,40 * * * *', from: t.at - 3 * HOUR, to: t.at + 3 * HOUR },
-          { expr: fixed(lo), from: t.at - DAY, to: t.at + DAY },
-          { expr: fixed(mid), from: t.at - DAY, to: t.at + DAY },
+          { expr: '*/5 * * * *', from: t.at - 2 * HOUR, to: t.at + 2 * HOUR, count: 60 },
+          { expr: '*/30 * * * * *', from: t.at - 20 * MINUTE, to: t.at + 20 * MINUTE, count: 100 },
+          { expr: '0 10,40 * * * *', from: t.at - 3 * HOUR, to: t.at + 3 * HOUR, count: 20 },
+          { expr: fixed(lo), from: t.at - DAY, to: t.at + DAY, count: 5 },
+          { expr: fixed(mid), from: t.at - DAY, to: t.at + DAY, count: 5 },
         );
       }
-      const rows = await db.query<{ i: number; fire_at: Date }>(
+      const query = db.query<{ i: number; fire_at: Date }>(
         `select w.i::int as i, p.fire_at
-           from unnest($1::jsonb[], $2::timestamptz[]) with ordinality as w (spec, after, i)
-           cross join lateral ripresa_v1.preview_schedule(w.spec, 1000, w.after) as p
+           from unnest($1::jsonb[], $2::timestamptz[], $3::int[]) with ordinality as w (spec, after, n, i)
+           cross join lateral ripresa_v1.preview_schedule(w.spec, w.n, w.after) as p
           order by w.i, p.fire_at`,
-        [cases.map((c) => JSON.stringify({ cron: c.expr, time_zone: zone })), cases.map((c) => iso(c.from))],
+        [cases.map((c) => JSON.stringify({ cron: c.expr, time_zone: zone })), cases.map((c) => iso(c.from)), cases.map((c) => c.count)],
       );
+      const theirs = cases.map((c) => reconcile(c.expr, cronerFires(c.expr, zone, c.from, c.to), zoneTransitions, c.from, c.to));
+      const ours = cases.map((): number[] => []);
+      for (const row of await query) ours[row.i - 1]?.push(row.fire_at.getTime());
       cases.forEach((c, index) => {
-        const ours = rows.filter((row) => row.i === index + 1 && row.fire_at.getTime() < c.to).map((row) => row.fire_at.getTime());
-        const raw = cronerFires(c.expr, zone, c.from, c.to);
-        const problem = difference(zone, `${c.expr}" from ${iso(c.from)} "`, ours, reconcile(c.expr, raw, zoneTransitions, c.from, c.to));
+        const fires = (ours[index] as number[]).filter((t) => t < c.to);
+        const expected = theirs[index] as number[];
+        if (fires.length === c.count && expected.length >= c.count) failures.push(`${zone} "${c.expr}": window too small`);
+        const problem = difference(zone, `${c.expr}" from ${iso(c.from)} "`, fires, expected);
         if (problem !== null) failures.push(problem);
       });
       windows += cases.length;

@@ -44,8 +44,11 @@ test.describe('racing tick callers', () => {
     const clients = await sessionsAt(db, Array.from({ length: 50 }, () => at(60_000)));
     const reports = await raceTicks(clients, await sessions.gate('fire'));
 
-    expect(reports.reduce((n, r) => n + r.fired, 0)).toBe(1);
-    expect(reports.every((r) => r.quarantined === 0 && r.errors === 0)).toBe(true);
+    // One caller runs the job and fires it; the others skip the job while it holds the job's
+    // lock, or run it after and find nothing due.
+    expect(reports.reduce((n, r) => n + (r.fired ?? 0), 0)).toBe(1);
+    expect(reports.filter((r) => r.fired === 1)).toHaveLength(1);
+    expect(reports.every((r) => r.skipped === true || (r.quarantined === 0 && r.errors === 0))).toBe(true);
     expect(await s.fired('race')).toEqual([at(60_000)]);
     expect(await s.get('race')).toMatchObject({ fired: '1', next_fire_at: new Date(at(120_000)) });
   });
@@ -57,12 +60,12 @@ test.describe('racing tick callers', () => {
     const clients = await sessionsAt(db, rng.shuffle(Array.from({ length: 50 }, (_, i) => at((i + 1) * 1000))));
     const reports = await raceTicks(clients, await sessions.gate('fire'));
 
-    // Whoever locks the schedule first fires everything due by its clock; the others skip the
-    // locked row, or find it moved past their clock. A later tick fires the rest.
-    const raced = reports.reduce((n, r) => n + r.fired, 0);
+    // Whoever takes the job first fires what is due by its clock (10 a call at most); the others
+    // skip the job, or find the schedule moved past their clock. Later ticks fire the rest.
+    const raced = reports.reduce((n, r) => n + (r.fired ?? 0), 0);
     expect(raced).toBeGreaterThan(0);
     await s.setNow(at(50_000));
-    expect((await s.tick()).report.fired).toBe(50 - raced);
+    expect(await s.drain()).toBe(50 - raced);
     expect(await s.fired('tick-tock')).toEqual(Array.from({ length: 50 }, (_, i) => at((i + 1) * 1000)));
   });
 
@@ -78,16 +81,37 @@ test.describe('racing tick callers', () => {
     const commit = stalled.query(`${beforeCommit.sql}; commit`);
     await beforeCommit.waitForWaiters(1);
 
-    // Meanwhile 49 others tick, a little later: the schedule is locked, so they skip it.
+    // Meanwhile 49 others tick, a little later: the job is busy, so they skip it, and say so.
     const others = await sessionsAt(db, Array.from({ length: 49 }, () => at(61_000)));
     const reports = await raceTicks(others, await sessions.gate('others'));
-    expect(reports.reduce((n, r) => n + r.fired, 0)).toBe(0);
+    expect(reports.every((r) => r.skipped === true)).toBe(true);
 
     await beforeCommit.open();
     await commit;
     // Once it commits, the schedule has moved on: ticking again fires nothing.
-    expect((await Promise.all(others.map((client) => client.query('select report from ripresa_v1.tick()')))).length).toBe(49);
+    const after = await Promise.all(
+      others.map(async (client) => (await client.query<{ fired: number }>("select (report -> 'schedules' ->> 'fired')::int as fired from ripresa_v1.tick()")).rows[0]?.fired ?? 0),
+    );
+    expect(after.reduce((n, fired) => n + fired, 0)).toBe(0);
     expect(await s.fired('race')).toEqual([at(60_000)]);
+  });
+
+  test('a schedule an open transaction holds is passed over, never waited for, and fires once it is free', async ({ db }) => {
+    const s = await Scheduler.open(db, T0);
+    await s.put('busy', { cron: '* * * * *', queue: 'q', task: 'job', payload: { v: 1 } });
+    await s.put('free', { cron: '* * * * *', queue: 'q', task: 'job' });
+    const editor = await db.session();
+    await editor.query('begin');
+    await editor.query('select * from ripresa_v1.put_schedule($1, $2)', ['busy', JSON.stringify({ cron: '* * * * *', queue: 'q', task: 'job', payload: { v: 2 } })]);
+
+    await s.setNow(at(60_000));
+    const { report, next_due_at } = await s.tick();
+    expect(report).toMatchObject({ fired: 1, processed: 1 });
+    expect(next_due_at).toEqual(new Date(at(60_000))); // busy is still due
+    await editor.query('commit');
+    expect((await s.tick()).report).toMatchObject({ fired: 1, processed: 1 });
+    expect((await s.occurrences('busy')).map((o) => o.payload)).toEqual([{ v: 2 }]);
+    expect(await s.fired('free')).toEqual([at(60_000)]);
   });
 
   test('a schedule set back to a fire time it already fired finds its occurrence and makes no other', async ({ db }) => {

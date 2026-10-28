@@ -32,7 +32,7 @@ test.describe('missed-run and overlap policies', () => {
     const s = await Scheduler.open(db, T0);
     await nineHourly(s);
     await s.setNow(DOWN_UNTIL);
-    expect((await s.tick()).report).toMatchObject({ fired: 1 + 5, missed: 9, skipped: 1 + 5 + 4, quarantined: 0 });
+    expect((await s.tick()).report).toMatchObject({ fired: 1 + 5, missed: 9, overlapped: 1 + 5 + 4, quarantined: 0 });
 
     const firstFive = [H(69), H(70), H(71), H(72), H(73)];
     const expected: Record<string, string[]> = {
@@ -56,7 +56,7 @@ test.describe('missed-run and overlap policies', () => {
     }
     expect((await s.get('latest-queue_one')).pending_fire_at).toEqual(new Date(H(73)));
     expect((await s.get('catch_up-queue_one')).pending_fire_at).toEqual(new Date(H(73)));
-    expect(await s.get('catch_up-queue_one')).toMatchObject({ skipped: '4' });
+    expect(await s.get('catch_up-queue_one')).toMatchObject({ overlapped: '4' });
 
     // The first occurrences finish: the waiting ones start within the recheck, a second later.
     for (const name of Object.keys(expected)) await s.finish((await s.occurrences(name))[0]?.task_id as string);
@@ -96,8 +96,8 @@ test.describe('missed-run and overlap policies', () => {
       'catch_up-queue_one': [H(1), H(69)],
     };
     for (const [name, fires] of Object.entries(expected)) expect([name, await s.fired(name)]).toEqual([name, fires]);
-    expect(await s.get('catch_up-skip')).toMatchObject({ skipped: '4', pending_fire_at: null });
-    expect(await s.get('catch_up-queue_one')).toMatchObject({ skipped: '3', pending_fire_at: new Date(H(73)) });
+    expect(await s.get('catch_up-skip')).toMatchObject({ overlapped: '4', pending_fire_at: null });
+    expect(await s.get('catch_up-queue_one')).toMatchObject({ overlapped: '3', pending_fire_at: new Date(H(73)) });
   });
 
   test('an occurrence is missed only when more than grace_ms late', async ({ db }) => {
@@ -107,7 +107,7 @@ test.describe('missed-run and overlap policies', () => {
     await s.put('latest', { cron: '*/10 * * * *', queue: 'q', task: 'job', missed: 'latest', grace_ms: 5 * MINUTE });
     // 72 occurrences are due by 12:04; the last one, 12:00, is four minutes late.
     await s.setNow(at(12 * HOUR + 4 * MINUTE));
-    await s.tick();
+    expect(await s.drain()).toBe(1 + 72 + 1);
     expect(await s.fired('strict')).toEqual([at(12 * HOUR)]);
     expect((await s.fired('lenient')).length).toBe(72);
     expect(await s.fired('latest')).toEqual([at(12 * HOUR)]);
@@ -133,9 +133,9 @@ test.describe('missed-run and overlap policies', () => {
       await s.setNow(at(minute * MINUTE));
       reports.push((await s.tick()).report);
     }
-    expect(reports.map((r) => [r.fired, r.skipped])).toEqual([[1, 1], [1, 2], [1, 2]]);
-    expect(await s.get('skip')).toMatchObject({ skipped: '3', pending_fire_at: null });
-    expect(await s.get('queue_one')).toMatchObject({ skipped: '2', pending_fire_at: new Date(at(4 * MINUTE)) });
+    expect(reports.map((r) => [r.fired, r.overlapped])).toEqual([[1, 1], [1, 2], [1, 2]]);
+    expect(await s.get('skip')).toMatchObject({ overlapped: '3', pending_fire_at: null });
+    expect(await s.get('queue_one')).toMatchObject({ overlapped: '2', pending_fire_at: new Date(at(4 * MINUTE)) });
     // Blocked for two minutes, queue_one is rechecked every 10 s (a tenth of that, at most 10 s).
     expect((await s.tick()).next_due_at).toEqual(new Date(at(4 * MINUTE + 10_000)));
 

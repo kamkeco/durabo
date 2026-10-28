@@ -1,7 +1,7 @@
 -- Schedules (E10), part 4: firing, as tick's `schedules` job. Each due schedule is locked, its
 -- occurrences are created as ordinary tasks keyed by schedule and fire time, and the schedule is
 -- advanced, in one transaction, so racing tick callers create each occurrence once.
--- Contract: docs/design/core-contract.md, section 8.
+-- Contract: docs/design/core-contract.md, section 8 (schedules), and E05's rules for tick jobs.
 
 -- What a pass does to one schedule (ripresa.plan_schedule).
 create type ripresa.schedule_plan as (
@@ -9,7 +9,7 @@ create type ripresa.schedule_plan as (
   -- Occurrences to create now, oldest first.
   fires timestamptz[],
   -- Due occurrences not created because an earlier one is unfinished (overlap skip or queue_one).
-  skipped int,
+  overlapped int,
   -- The latest occurrence the missed-run policy dropped, if it dropped any.
   missed_through timestamptz,
   next_fire_at timestamptz,
@@ -48,8 +48,8 @@ begin
   end loop;
 end $$;
 
--- Plans one schedule's pass at p_now: which due occurrences to create (at most 100 a pass), and
--- the schedule's next state. p_prev_done tells whether its latest occurrence has finished (or is
+-- Plans one schedule's pass at p_now: which due occurrences to create (at most 10 a pass, so a
+-- batch of 100 schedules enqueues at most 1,000 tasks), and the schedule's next state. p_prev_done tells whether its latest occurrence has finished (or is
 -- gone). Pure: it writes nothing.
 create function ripresa.plan_schedule(p_s ripresa.schedules, p_prev_done boolean, p_now timestamptz)
 returns ripresa.schedule_plan
@@ -67,7 +67,7 @@ declare
 begin
   v_plan.name := p_s.name;
   v_plan.fires := '{}';
-  v_plan.skipped := 0;
+  v_plan.overlapped := 0;
   v_plan.next_fire_at := p_s.next_fire_at;
   v_plan.last_fire_at := p_s.last_fire_at;
 
@@ -88,14 +88,14 @@ begin
       v_f := v_first;
     end if;
     -- On time: every occurrence up to now.
-    while v_f is not null and v_f <= p_now and cardinality(v_due) < 100 loop
+    while v_f is not null and v_f <= p_now and cardinality(v_due) < 10 loop
       v_due := v_due || v_f;
       v_f := ripresa.schedule_next(p_s, v_f);
     end loop;
-    -- At most 100 a pass: the rest stay due for the next one.
-    if cardinality(v_due) > 100 then
-      v_f := v_due[101];
-      v_due := v_due[1:100];
+    -- At most 10 a pass: the rest stay due for the next one.
+    if cardinality(v_due) > 10 then
+      v_f := v_due[11];
+      v_due := v_due[1:10];
     end if;
     v_plan.next_fire_at := v_f;
     if cardinality(v_due) > 0 then
@@ -113,10 +113,10 @@ begin
     v_queue := v_queue[2:];
   end if;
   if p_s.overlap = 'skip' then
-    v_plan.skipped := cardinality(v_queue);
+    v_plan.overlapped := cardinality(v_queue);
   elsif p_s.overlap = 'queue_one' and cardinality(v_queue) > 0 then
     -- At most one waits, the latest.
-    v_plan.skipped := cardinality(v_queue) - 1;
+    v_plan.overlapped := cardinality(v_queue) - 1;
     v_plan.pending_fire_at := v_queue[cardinality(v_queue)];
     v_plan.pending_since := case when p_s.pending_fire_at is not null and cardinality(v_plan.fires) = 0
                                  then p_s.pending_since else p_now end;
@@ -199,15 +199,16 @@ begin
     last_fire_at = p.last_fire_at,
     last_task_id = coalesce((v_made -> p.name ->> 'task')::uuid, s.last_task_id),
     fired = s.fired + coalesce((v_made -> p.name ->> 'created')::bigint, 0),
-    skipped = s.skipped + p.skipped,
+    overlapped = s.overlapped + p.overlapped,
     missed_through = coalesce(p.missed_through, s.missed_through)
   from unnest(v_plans) as p
   where s.name = p.name;
 
   return jsonb_build_object(
+    'processed', cardinality(v_plans),
     'fired', (select coalesce(sum((m.value ->> 'created')::bigint), 0) from jsonb_each(v_made) as m),
     'existed', (select coalesce(sum((m.value ->> 'existed')::bigint), 0) from jsonb_each(v_made) as m),
-    'skipped', (select coalesce(sum(p.skipped), 0) from unnest(v_plans) as p),
+    'overlapped', (select coalesce(sum(p.overlapped), 0) from unnest(v_plans) as p),
     'missed', (select count(*) from unnest(v_plans) as p where p.missed_through is not null));
 end $$;
 
@@ -240,57 +241,108 @@ begin
   end;
 end $$;
 
--- tick's schedules job: fires due schedules in batches of 100, each batch in one subtransaction.
--- When a batch fails, it is redone one schedule at a time, and the schedules that fail alone are
--- quarantined, so every other schedule keeps firing (design rule 3). Concurrent callers share the
--- work through SKIP LOCKED; no advisory lock is needed. Reports the counts, whether work is left,
--- and next_due_at, the earliest time a schedule is due.
-create function ripresa.tick_schedules(p_now timestamptz, p_budget_end timestamptz) returns jsonb
+-- tick's schedules job, job number 50, in the shape E05 gives every job (contract, "Adding a
+-- job"): under its advisory lock, an index probe finds at most 100 due schedules after the
+-- previous batch's key, locked FOR NO KEY UPDATE SKIP LOCKED; one set-based statement fires the
+-- batch in one subtransaction, and only when it raises are the batch's halves retried, down to the
+-- bad schedule, which is quarantined, so every other schedule keeps firing (design rule 3). It
+-- stops between batches on the wall-clock budget, and before an exception block once it has used
+-- p_subxacts of them, reporting more. Its report has E05's keys and its own counters: fired,
+-- existed, overlapped and missed.
+create function ripresa.tick_schedules(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
+returns jsonb
 language plpgsql
 set timezone_abbreviations = 'Default'
 as $$
 declare
+  v_started timestamptz := clock_timestamp();
   v_names text[];
-  v_name text;
-  v_failed text[] := '{}';
-  v_counts jsonb := jsonb_build_object('fired', 0, 'existed', 0, 'skipped', 0, 'missed', 0);
+  v_dues timestamptz[];
+  v_n int;
+  v_after_due timestamptz := '-infinity';
+  v_after_name text := '';
+  v_oldest timestamptz;
+  v_next timestamptz;
+  v_todo int[];
+  v_lo int;
+  v_hi int;
+  v_counts jsonb := '{"processed": 0, "fired": 0, "existed": 0, "overlapped": 0, "missed": 0}';
   v_quarantined int := 0;
   v_errors int := 0;
+  v_batches int := 0;
+  v_split int := 0;
+  v_subxacts int := 0;
   v_more boolean := false;
-  v_next timestamptz;
 begin
+  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 50) then
+    return '{"skipped": true}'::jsonb;
+  end if;
   loop
-    select coalesce(array_agg(d.name order by d.due_at, d.name), '{}') into v_names
+    -- The next batch: an index probe on schedules_due, after the previous batch's key.
+    select coalesce(array_agg(d.name order by d.due_at, d.name), '{}'),
+           coalesce(array_agg(d.due_at order by d.due_at, d.name), '{}')
+    into v_names, v_dues
     from (
       select s.name, s.due_at from ripresa.schedules as s
-      where s.state = 'active' and s.due_at <= p_now and s.name <> all (v_failed)
+      where s.state = 'active' and s.due_at <= p_now and (s.due_at, s.name) > (v_after_due, v_after_name)
       order by s.due_at, s.name
       limit 100
       for no key update skip locked) as d;
-    exit when cardinality(v_names) = 0;
-    begin
-      v_counts := ripresa.add_counts(v_counts, ripresa.fire_schedules(v_names, p_now));
-    exception when others then
-      foreach v_name in array v_names loop
-        begin
-          v_counts := ripresa.add_counts(v_counts, ripresa.fire_schedules(array[v_name], p_now));
-        exception when others then
-          if ripresa.quarantine_schedule(v_name, sqlstate, sqlerrm, p_now) then
+    v_n := cardinality(v_names);
+    exit when v_n = 0;
+    v_oldest := coalesce(v_oldest, v_dues[1]);
+    v_after_due := v_dues[v_n];
+    v_after_name := v_names[v_n];
+
+    -- One statement for the whole batch; halves, down to single schedules, only when it raises.
+    v_todo := array[1, v_n];
+    while cardinality(v_todo) > 0 loop
+      if v_subxacts >= p_subxacts then
+        v_more := true;
+        exit;
+      end if;
+      v_lo := v_todo[cardinality(v_todo) - 1];
+      v_hi := v_todo[cardinality(v_todo)];
+      v_todo := v_todo[1:cardinality(v_todo) - 2];
+      v_subxacts := v_subxacts + 1;
+      v_batches := v_batches + 1;
+      begin
+        v_counts := ripresa.add_counts(v_counts, ripresa.fire_schedules(v_names[v_lo:v_hi], p_now));
+      exception when others then
+        if v_lo = v_hi then
+          v_subxacts := v_subxacts + 1;
+          if ripresa.quarantine_schedule(v_names[v_lo], sqlstate, sqlerrm, p_now) then
             v_quarantined := v_quarantined + 1;
           else
             v_errors := v_errors + 1;
-            v_failed := v_failed || v_name;
           end if;
-        end;
-      end loop;
-    end;
-    exit when cardinality(v_names) < 100;
+        else
+          if v_lo = 1 and v_hi = v_n then
+            v_split := v_split + 1;
+          end if;
+          -- The left half is processed first.
+          v_todo := v_todo || array[(v_lo + v_hi) / 2 + 1, v_hi, v_lo, (v_lo + v_hi) / 2];
+        end if;
+      end;
+    end loop;
+    exit when v_more or v_n < 100;
     if clock_timestamp() >= p_budget_end then
       v_more := true;
       exit;
     end if;
   end loop;
-  select min(s.due_at) into v_next from ripresa.schedules as s where s.state = 'active';
-  return v_counts || jsonb_build_object('quarantined', v_quarantined, 'errors', v_errors,
-    'more', v_more, 'next_due_at', ripresa.iso(v_next));
+
+  -- When a schedule is next due: the index head.
+  select s.due_at into v_next from ripresa.schedules as s
+  where s.state = 'active' and s.due_at is not null
+  order by s.due_at, s.name
+  limit 1;
+  return jsonb_build_object(
+      'processed', (v_counts ->> 'processed')::int, 'quarantined', v_quarantined, 'errors', v_errors,
+      'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
+      'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
+      'subxacts', v_subxacts,
+      -- The job's own wall-clock time, for the report only.
+      'duration_ms', round(extract(epoch from (clock_timestamp() - v_started)) * 1000, 3))
+    || (v_counts - 'processed');
 end $$;
