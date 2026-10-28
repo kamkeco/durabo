@@ -7,14 +7,16 @@ Status: draft, epic E02. These are the properties Ripresa guarantees, stated pre
 - where possible, a **SQL check**: a query over the engine's tables that returns the violating rows, so it passes when it returns nothing. The E15 workbench runs every state check after each scenario and at random points during fault injection; history checks need the workbench's own records;
 - the **TLA+ property** that model-checks it (see [`specs/`](../../specs/)).
 
-All table and column names are **provisional** until the engine is merged: `ripresa.tasks`, `ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)`, `ripresa.checkpoints (task_id, seq, kind, name, value, created_at, epoch)`, `ripresa.audit (task_id, action, actor, at)`; E06 and E09 tables are placeholders. The `epoch` column on checkpoints is a recommendation of this spec ([OI-13](open-issues.md#oi-13--checkpoints-dont-record-the-writing-epoch)); without it, I2 can only be checked through the workbench's records. Every SQL check assumes no retention (E17) has deleted rows since the scenario started.
+**Executable form.** Every check that needs nothing but the engine's tables and one snapshot is also in [`invariant-catalog.ts`](invariant-catalog.ts), a drop-in replacement for the workbench's `e2e/support/invariant-catalog.ts` (branch `ws/workbench`), with ids `I1`, `I2`, `I4`, `I5`, `I8` and `S`. Those queries were run against the engine at 93add9e on PostgreSQL 17: none returned a row after a scenario covering claim, checkpoints, complete, retry, sleep, release, cancellation, expiry, quarantine and resume, and each query except `I1` check 1 and `I4` check 3 returned rows once a matching corruption was injected. Left out of the catalog: checks that need the workbench's records (I2 immutability, I6), checks that compare with the checking session's clock (the first I4 query), and I3 and I7, whose tables don't exist yet.
+
+Table and column names follow the engine's schema on `ws/engine-core` (commit 93add9e, `sql/ripresa/050_tables.sql`) and stay **provisional** until it is merged: `ripresa.tasks (id, state, epoch, failures, max_attempts, run_at, lease_token, worker_id, cancel_requested, result, error, finished_at, …)`, `ripresa.leases (task_id, expires_at)`, `ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome, error)`, `ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)` and `ripresa.audit (task_id, action, actor, at, …)`. E06 and E09 tables are placeholders. Every SQL check assumes retention (T22) hasn't deleted rows since the scenario started.
 
 ## Summary
 
 | # | Invariant | Kind | SQL check | TLA+ property |
 |---|---|---|---|---|
 | I1 | at most one live lease per task; only the current epoch changes a running task | state + step | yes | `LeaseFencing!AtMostOneLiveLease`, `LeaseFencing!OnlyCurrentEpochWrites` |
-| I2 | no checkpoint commits without the current epoch, checked under the row lock | step | partly (OI-13) | `LeaseFencing!CheckpointsFenced` |
+| I2 | no checkpoint commits without the current epoch, checked under the row lock | step | yes | `LeaseFencing!CheckpointsFenced` |
 | I3 | every wait resolves exactly once with a recorded outcome, and every replay sees it | state + history | yes (E06 tables) | `WaitMailbox!WaitResolvedOnce`, `WaitMailbox!NoLostWakeup`, `WaitMailbox!ReplaySeesOutcome`, `ChildCancel!ParentWokenOnce` |
 | I4 | no task runs before its `run_at` by the database clock | state + history | yes | `LeaseFencing!NoRunBeforeDue` |
 | I5 | epochs only increase; suspending or releasing never uses up a retry | state + step | yes | `LeaseFencing!EpochMonotonic`, `LeaseFencing!FailuresCountOnlyFailures` |
@@ -28,7 +30,7 @@ All table and column names are **provisional** until the engine is merged: `ripr
 **Statement.** For every task, at every commit:
 
 1. at most one attempt has outcome `running`, and one does exactly when the task is `running`; its epoch is the task's `epoch`;
-2. every transition that requires the lease (state-machine §5) commits only if, under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and `lease_expires_at > ripresa.now()`;
+2. every transition that requires the lease (state-machine §5) commits only if, under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`ripresa.leases.expires_at`) is later than `ripresa.now()`;
 3. a takeover (a claim at epoch `e + 1`) is only possible after a transition out of `running` for epoch `e` has committed.
 
 Several workers may *run* the same task at once: a worker cut off by a partition keeps executing after its lease has gone (see [failure-model](failure-model.md)). I1 says only one of them can *change* the task; the others' calls return `lease_lost` and write nothing.
@@ -44,10 +46,10 @@ WHERE outcome = 'running' GROUP BY task_id HAVING count(*) > 1;
 
 -- A running task without its running attempt, a running attempt without a
 -- running task, or a running attempt from another epoch.
-SELECT t.task_id, t.state, t.epoch, a.epoch AS attempt_epoch
+SELECT t.id, t.state, t.epoch, a.epoch AS attempt_epoch
 FROM ripresa.tasks t
 FULL JOIN (SELECT * FROM ripresa.attempts WHERE outcome = 'running') a
-  ON a.task_id = t.task_id
+  ON a.task_id = t.id
 WHERE (t.state = 'running') IS DISTINCT FROM (a.task_id IS NOT NULL)
    OR a.epoch IS DISTINCT FROM CASE WHEN t.state = 'running' THEN t.epoch END;
 ```
@@ -60,7 +62,7 @@ For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lea
 
 **Kind.** Step (fence); history (immutability).
 
-**SQL check**, assuming `checkpoints.epoch` (OI-13) and a server clock that does not run backwards:
+**SQL check**, assuming a server clock that does not run backwards:
 
 ```sql
 -- A checkpoint whose epoch has no attempt, or that was written outside its
@@ -101,9 +103,9 @@ A task leaving `waiting` other than through its wait (cancellation, a deadline, 
 ```sql
 -- A waiting task without exactly one open wait, or an open wait on a task
 -- that is neither waiting nor quarantined.
-SELECT t.task_id FROM ripresa.tasks t
-LEFT JOIN ripresa.waits w ON w.task_id = t.task_id AND w.resolved_at IS NULL
-GROUP BY t.task_id, t.state
+SELECT t.id FROM ripresa.tasks t
+LEFT JOIN ripresa.waits w ON w.task_id = t.id AND w.resolved_at IS NULL
+GROUP BY t.id, t.state
 HAVING (t.state = 'waiting' AND count(w.task_id) <> 1)
     OR (t.state NOT IN ('waiting', 'quarantined') AND count(w.task_id) > 0);
 
@@ -131,20 +133,27 @@ pgtask's protection against lost wake-ups is an undocumented foreign-key lock, a
 **SQL check:**
 
 ```sql
--- A ready task that isn't due, or a current attempt that started early.
-SELECT task_id FROM ripresa.tasks WHERE state = 'ready' AND run_at > ripresa.now();
+-- A ready task that isn't due. Uses the checking session's clock, so it is
+-- only meaningful when that session runs on the scenario's clock (not in the catalog).
+SELECT id FROM ripresa.tasks WHERE state = 'ready' AND run_at > ripresa.now();
 
-SELECT t.task_id FROM ripresa.tasks t
-JOIN ripresa.attempts a ON a.task_id = t.task_id AND a.epoch = t.epoch
+-- A current attempt that started early (catalog I4, check 1).
+SELECT t.id AS task_id, t.run_at, a.started_at FROM ripresa.tasks t
+JOIN ripresa.attempts a ON a.task_id = t.id AND a.epoch = t.epoch
 WHERE t.state = 'running' AND a.started_at < t.run_at;
 
--- Work after a sleep that committed before the wake time.
-SELECT s.task_id, s.seq FROM ripresa.checkpoints s
+-- Work after a sleep that committed before the wake time (checks 2 and 3).
+SELECT s.task_id, s.seq AS sleep_seq, c.seq FROM ripresa.checkpoints s
 JOIN ripresa.checkpoints c ON c.task_id = s.task_id AND c.seq > s.seq
 WHERE s.kind = 'sleep' AND c.created_at < (s.value->>'wake_at')::timestamptz;
+
+SELECT s.task_id, s.seq AS sleep_seq FROM ripresa.checkpoints s
+JOIN ripresa.tasks t ON t.id = s.task_id
+WHERE s.kind = 'sleep' AND t.state = 'succeeded'
+  AND t.finished_at < (s.value->>'wake_at')::timestamptz;
 ```
 
-The last check assumes sequential code: an SDK that runs durable operations concurrently can start a later `seq` beside a sleep. It also assumes the server clock doesn't jump backwards; a backward jump of *d* lets work run up to *d* early (see failure-model).
+The sleep checks assume sequential code: an SDK that runs durable operations concurrently can start a later `seq` beside a sleep. It also assumes the server clock doesn't jump backwards; a backward jump of *d* lets work run up to *d* early (see failure-model).
 
 ## I5 · Epochs only increase; suspensions are free
 
@@ -156,21 +165,21 @@ The last check assumes sequential code: an SDK that runs durable operations conc
 
 ```sql
 -- Attempt epochs are not exactly 1..epoch.
-SELECT t.task_id FROM ripresa.tasks t
+SELECT t.id FROM ripresa.tasks t
 LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
-           FROM ripresa.attempts GROUP BY task_id) a USING (task_id)
+           FROM ripresa.attempts GROUP BY task_id) a ON a.task_id = t.id
 WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
    OR (a.n > 0 AND a.lo <> 1);
 
 -- failures doesn't match the failed and lost attempts (tasks never resumed).
-SELECT t.task_id FROM ripresa.tasks t
+SELECT t.id FROM ripresa.tasks t
 WHERE t.failures <> (SELECT count(*) FROM ripresa.attempts a
-                     WHERE a.task_id = t.task_id AND a.outcome IN ('failed', 'lost'))
+                     WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost'))
   AND NOT EXISTS (SELECT 1 FROM ripresa.audit r
-                  WHERE r.task_id = t.task_id AND r.action = 'resume');
+                  WHERE r.task_id = t.id AND r.action = 'resume');
 
 -- A live task past its budget.
-SELECT task_id FROM ripresa.tasks
+SELECT id FROM ripresa.tasks
 WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
   AND failures >= max_attempts;
 ```
@@ -191,9 +200,9 @@ Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no 
 
 ```sql
 SELECT e.task_id, e.committed FROM wb.enqueues e
-LEFT JOIN ripresa.tasks t USING (task_id)
-WHERE (e.committed AND t.task_id IS NULL)
-   OR (NOT e.committed AND t.task_id IS NOT NULL);
+LEFT JOIN ripresa.tasks t ON t.id = e.task_id
+WHERE (e.committed AND t.id IS NULL)
+   OR (NOT e.committed AND t.id IS NOT NULL);
 ```
 
 Liveness is model-checked (`EventuallyTerminal`, under weak fairness for `tick` and claims) and tested by E15's crash scenarios.
@@ -217,8 +226,8 @@ GROUP BY s.key, k.max_running HAVING count(*) > k.max_running;
 
 -- A slot held by something other than a live running attempt.
 SELECT s.key, s.task_id, s.epoch FROM ripresa.flow_slots s
-LEFT JOIN ripresa.tasks t ON t.task_id = s.task_id AND t.epoch = s.epoch
-WHERE t.task_id IS NULL OR t.state <> 'running';
+LEFT JOIN ripresa.tasks t ON t.id = s.task_id AND t.epoch = s.epoch
+WHERE t.id IS NULL OR t.state <> 'running';
 ```
 
 The second query must return nothing at any commit; a running row whose lease expired is a leak only until the next reaper pass, which the workbench checks by snapshotting expired holders before a `tick` and finding none of them afterwards.
@@ -232,28 +241,42 @@ The second query must return nothing at any commit; a running row whose lease ex
 **SQL check** for the stored side (the SDK side is E14's conformance corpus):
 
 ```sql
-SELECT task_id FROM ripresa.tasks
-WHERE octet_length(payload::text) > 1048576
-   OR jsonb_path_exists(payload, 'strict $.**{64 to last} ? (@.type() == "object" || @.type() == "array")')
-   OR jsonb_path_exists(payload, 'strict $.** ? (@.type() == "number" && @ == @.floor() && (@ > 9007199254740991 || @ < -9007199254740991))')
+-- JSON values: size, depth, integers beyond 2^53 - 1, numbers beyond a double.
+WITH vals (field, row_id, val) AS (
+  SELECT 'tasks.payload', id::text, payload FROM ripresa.tasks
+  UNION ALL SELECT 'tasks.result', id::text, result FROM ripresa.tasks WHERE result IS NOT NULL
+  UNION ALL SELECT 'checkpoints.value', task_id::text || '/' || seq, value FROM ripresa.checkpoints
+)
+SELECT field, row_id FROM vals
+WHERE octet_length(val::text) > 1048576
+   OR jsonb_path_exists(val, 'strict $.**{64 to last} ? (@.type() == "object" || @.type() == "array")')
+   OR jsonb_path_exists(val, 'strict $.** ? (@.type() == "number" && ((@ == @.floor() && (@ > 9007199254740991 || @ < -9007199254740991)) || @ > 1.7976931348623157e308 || @ < -1.7976931348623157e308))');
+
+-- Names, numbers and timestamps of tasks.
+SELECT id AS task_id FROM ripresa.tasks
+WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+   OR task !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
    OR NOT max_attempts BETWEEN 1 AND 1000
-   OR NOT priority BETWEEN -32768 AND 32767
    OR NOT handler_version BETWEEN 1 AND 2147483647
-   OR NOT isfinite(run_at) OR run_at < '1970-01-01' OR run_at >= '10000-01-01';
+   OR NOT isfinite(run_at) OR run_at < '1970-01-01T00:00:00Z' OR run_at > '9999-12-31T00:00:00Z'
+   OR (idempotency_key IS NOT NULL AND octet_length(idempotency_key) NOT BETWEEN 1 AND 512);
 ```
 
-The same JSON conditions apply to `result`, `headers`, checkpoint values and messages, and the error rule (an object with string `type` and `message`, at most 64 KiB) to `error`. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected.
+The catalog adds the header rule (an object of strings, at most 16 KiB), the error rule (an object with string `type` and `message`, at most 64 KiB) for `tasks.error` and `attempts.error`, and checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected.
 
 ## S1–S6 · State predicates
 
-From [state-machine §3](state-machine.md#3-states). One query, empty when all hold:
+From [state-machine §3](state-machine.md#3-states). One query (catalog id `S`), empty when all hold:
 
 ```sql
-SELECT task_id, state FROM ripresa.tasks
-WHERE (state IN ('succeeded', 'failed', 'cancelled')) <> (finished_at IS NOT NULL)  -- S1
-   OR (cancel_requested AND state <> 'running')                                       -- S2 (OI-1)
-   OR (state = 'running' AND (lease_token IS NULL OR lease_expires_at IS NULL))       -- S3
-   OR (state <> 'running' AND (lease_token IS NOT NULL OR lease_expires_at IS NOT NULL)) -- S4 (should)
-   OR (state = 'failed' AND error IS NULL)                                            -- S5
-   OR (state = 'quarantined' AND error IS NULL);                                      -- S6
+SELECT t.id AS task_id, t.state FROM ripresa.tasks t
+LEFT JOIN ripresa.leases l ON l.task_id = t.id
+WHERE (t.state IN ('succeeded', 'failed', 'cancelled')) <> (t.finished_at IS NOT NULL) -- S1
+   OR (t.cancel_requested AND t.state IN ('scheduled', 'ready', 'held', 'waiting'))     -- S2
+   OR (t.state = 'running') <> (t.lease_token IS NOT NULL)                              -- S3
+   OR (t.state = 'running') <> (t.worker_id IS NOT NULL)                                -- S3
+   OR (t.state = 'running') <> (l.task_id IS NOT NULL)                                  -- S4
+   OR (t.state IN ('failed', 'quarantined') AND t.error IS NULL);                       -- S5, S6
 ```
+
+S2 allows the flag on terminal and quarantined tasks: the engine keeps `cancel_requested` as a record after the task leaves `running` (and sets it on an immediate cancel), and only `resume` clears it. What must never happen is the flag on a task that can still be promoted, claimed or woken, where nobody would act on it.
