@@ -5,10 +5,12 @@
 // them, and none of A's may land after B's first. A sync handler, an async handler that blocks the
 // event loop and one that swallows every CancelledError can't be stopped, so A must end itself
 // (exit status 70) before its lease expires; one that swallows only the first cancellation is
-// stopped by the next, and A lives on.
+// stopped by the next, and A lives on; that one also shows a renew that hangs on the silent network
+// (not on a row lock) being cut, and the handler aborted before the lease expires.
 
 import type { FxEntry, TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { enqueue, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const EXIT_STUCK_HANDLER = 70;
@@ -77,12 +79,26 @@ test.describe('python sdk: handlers that outlive their lease', () => {
 
   test('an async handler that swallows the first cancellation is stopped by the next one', { timeout: 90_000 }, async ({ db, fx, network, python }) => {
     const proxy = await network.proxy({ name: 'worker-a' });
-    const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: proxy.url } });
+    const url = new URL(proxy.url);
+    url.searchParams.set('application_name', 'worker-a');
+    const a = await python.worker(ARGS, { name: 'worker-a', env: { RIPRESA_DSN: url.toString() } });
     const id = await enqueue(db, 'stuck', 'swallow_once', { secs: 15 });
     await waitForEffect(fx, id, 'work', { phase: 'start', attempt: 1 });
+    // Once A's renewal connection is up and has renewed, the next renew hangs mid-call.
+    await waitUntil(
+      async () =>
+        (await db.query("select 1 from pg_stat_activity where application_name = 'worker-a' and query like '%ripresa_v1.renew(%' and state = 'idle'"))[0],
+      "worker A's first renew",
+      { timeoutMs: 10_000, intervalMs: 20 },
+    );
 
     proxy.blackhole();
-    await waitForEffect(fx, id, 'work', { phase: 'cancelled', attempt: 1, timeoutMs: 10_000 });
+    const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    // A renew that hangs on a silent network, not on a lock: the watchdog cuts it, and aborts the
+    // handler at 2/3 of the lease, before the lease expires.
+    const cancelled = await waitForEffect(fx, id, 'work', { phase: 'cancelled', attempt: 1, timeoutMs: 10_000 });
+    expect(cancelled.at.getTime()).toBeLessThan(lease.expires_at.getTime());
+    await a.waitForLine(/lease renewal hung for \S+ s; closing its connection/, { timeoutMs: 5_000 });
     await a.waitForLine(new RegExp(`task ${id}: attempt 1 abandoned after losing its lease`), { timeoutMs: 5_000 });
     const b = await python.worker(ARGS, { name: 'worker-b' });
 
