@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, TypeVar, cast, overload
 
 from ._codec import JSON, callable_result_type, decode, encode
 from ._conn import log
-from ._errors import CodecError, NonRetryable, StepTimeout, ValueProfileError, WorkerStopping
+from ._errors import CodecError, NonRetryable, RipresaError, StepTimeout, ValueProfileError, WorkerStopping
 from ._failure import rebuild
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
@@ -31,7 +31,12 @@ from ._run import Run
 T = TypeVar("T")
 wlog = log.getChild("worker")
 _NOT_RETRIED = (NonRetryable, ValueProfileError, CodecError)
-_current_step: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar("ripresa_step", default=None)
+# The step whose function runs in this context: its run, number and name.
+_current_step: contextvars.ContextVar[tuple[Run, int, str] | None] = contextvars.ContextVar(
+    "ripresa_step", default=None
+)
+RESERVED_PREFIX = "ripresa:"
+"""Step names starting with this are the SDK's own checkpoints (``ripresa:race``)."""
 _DEFAULT_RETRY = RetryPolicy.exponential(1.0, max_delay=60.0)
 _NOT_ENVELOPE = 'not a step envelope: expected {"ok": value} or {"error": error object}'
 
@@ -113,11 +118,25 @@ class _Base:
         between repeated steps of the same name: ``{task_id}:{seq}:{step}``. Inside the step's
         body it uses the step's own sequence number; outside, the next one."""
         current = _current_step.get()
-        seq = current[0] if current is not None and current[1] == step else self._run.seq
+        inside = current is not None and current[0] is self._run and current[2] == step
+        seq = current[1] if current is not None and inside else self._run.seq
         return f"{self.task_id}:{seq}:{step}"
 
+    def _outside_step(self, what: str) -> None:
+        """Durable calls belong to the handler: one made inside a step's function is refused before
+        it takes a number, since a replay returns the step's checkpoint without running it."""
+        current = _current_step.get()
+        if current is not None and current[0] is self._run:
+            raise RipresaError(
+                f"{what} can't be called inside the function of step {current[2]!r}: durable calls belong to the"
+                " handler, and a replay returns the step's checkpoint without running its function"
+            )
+
     def _step_args(self, name: str, max_attempts: int) -> None:
+        self._outside_step("ctx.step")
         check_text("step name", name, 255)
+        if name.startswith(RESERVED_PREFIX):
+            raise ValueProfileError("step name", f"names starting with {RESERVED_PREFIX!r} are reserved for the SDK")
         check_int("max_attempts", max_attempts, 1, 1000)
 
     def _retrying(self, name: str, attempt: int, max_attempts: int, exc: Exception, policy: RetryPolicy) -> float:
@@ -196,7 +215,7 @@ class Context(_Base):
         if found is not None:
             return await self._replay(seq, name, found.value, tp)
         policy = retry or _DEFAULT_RETRY
-        token = _current_step.set((seq, name))
+        token = _current_step.set((run, seq, name))
         try:
             try:
                 attempt = 1
@@ -246,12 +265,14 @@ class Context(_Base):
         checkpoints. Nothing after this call runs in the current attempt. Like every durable call,
         it takes its sequence number when called.
         """
+        self._outside_step("ctx.sleep")
         delay_ms = duration_ms("duration", duration)
         check_text("sleep name", name, 255)
         return self._sleep(self._run.reserve(), name, None, delay_ms)
 
     def sleep_until(self, when: datetime, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
         """Suspends the run until ``when``, an aware datetime."""
+        self._outside_step("ctx.sleep_until")
         check_timestamp("when", when)
         check_text("sleep name", name, 255)
         return self._sleep(self._run.reserve(), name, when.astimezone(timezone.utc), None)
@@ -325,7 +346,7 @@ class SyncContext(_Base):
         if found is not None:
             return self._replay(seq, name, found.value, tp)  # type: ignore[no-any-return]
         policy = retry or _DEFAULT_RETRY
-        token = _current_step.set((seq, name))
+        token = _current_step.set((run, seq, name))
         try:
             try:
                 attempt = 1
@@ -368,10 +389,12 @@ class SyncContext(_Base):
 
     def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
         """Suspends the run for ``duration``; see ``Context.sleep``."""
+        self._outside_step("ctx.sleep")
         self._sleep(name, None, duration_ms("duration", duration))
 
     def sleep_until(self, when: datetime, *, name: str = "sleep") -> None:
         """Suspends the run until ``when``, an aware datetime."""
+        self._outside_step("ctx.sleep_until")
         check_timestamp("when", when)
         self._sleep(name, when.astimezone(timezone.utc), None)
 
