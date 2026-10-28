@@ -47,14 +47,20 @@ begin
   o_task := v_task;
 end $$;
 
--- Closes the attempt of a task's current epoch.
+-- Closes the attempt of a task's current epoch. A lease-owned call also records the token it
+-- presented, its operation, its request hash and its response (055_attempt_responses.sql); tick
+-- records none of them.
 create function ripresa.end_attempt(
-  p_task_id uuid, p_epoch bigint, p_outcome text, p_error jsonb, p_now timestamptz)
+  p_task_id uuid, p_epoch bigint, p_outcome text, p_error jsonb, p_now timestamptz,
+  p_lease_token uuid default null, p_operation text default null, p_request_hash bytea default null,
+  p_response_status text default null, p_response_at timestamptz default null)
 returns void
 language sql
 as $$
   update ripresa.attempts as a
-  set ended_at = p_now, outcome = p_outcome, error = p_error
+  set ended_at = p_now, outcome = p_outcome, error = p_error, lease_token = p_lease_token,
+      operation = p_operation, request_hash = p_request_hash, response_status = p_response_status,
+      response_at = p_response_at
   where a.task_id = p_task_id and a.epoch = p_epoch
 $$;
 
@@ -77,41 +83,47 @@ $$;
 
 -- A failed or lost attempt of a running task, locked by the caller. The failure counts; the task
 -- then retries if the error is retryable, attempts remain and the policy retries, or else fails.
--- A task whose cancellation was requested is cancelled instead. Used by fail and by tick.
+-- A task whose cancellation was requested is cancelled instead. Used by fail, which passes its
+-- request hash to record its response, and by tick.
 create function ripresa.fail_attempt(
   p_task ripresa.tasks, p_outcome text, p_error jsonb, p_retryable boolean, p_now timestamptz,
-  out o_status text, out o_retry_at timestamptz)
+  p_request_hash bytea default null, out o_status text, out o_retry_at timestamptz)
 language plpgsql
 as $$
 declare
   v_failures int := p_task.failures + 1;
   v_delay bigint;
 begin
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now);
   update ripresa.tasks as t set failures = v_failures, error = p_error where t.id = p_task.id;
   if p_task.cancel_requested then
     perform ripresa.leave_running(p_task.id, 'cancelled', null, p_now);
     o_status := 'cancelled';
-    return;
-  end if;
-  if p_retryable and v_failures < p_task.max_attempts then
-    v_delay := ripresa.retry_delay_ms(p_task.retry, v_failures);
-  end if;
-  if v_delay is not null then
-    o_retry_at := ripresa.add_ms(p_now, v_delay);
-    -- A retry that would start after the total deadline fails now instead.
-    if p_task.total_deadline_at is not null and o_retry_at >= p_task.total_deadline_at then
-      v_delay := null;
-      o_retry_at := null;
+  else
+    if p_retryable and v_failures < p_task.max_attempts then
+      v_delay := ripresa.retry_delay_ms(p_task.retry, v_failures);
+    end if;
+    if v_delay is not null then
+      o_retry_at := ripresa.add_ms(p_now, v_delay);
+      -- A retry that would start after the total deadline fails now instead.
+      if p_task.total_deadline_at is not null and o_retry_at >= p_task.total_deadline_at then
+        v_delay := null;
+        o_retry_at := null;
+      end if;
+    end if;
+    if v_delay is null then
+      perform ripresa.leave_running(p_task.id, 'failed', null, p_now);
+      o_status := 'failed';
+    else
+      perform ripresa.leave_running(p_task.id,
+        case when o_retry_at <= p_now then 'ready' else 'scheduled' end, o_retry_at, p_now);
+      o_status := 'retry_scheduled';
     end if;
   end if;
-  if v_delay is null then
-    perform ripresa.leave_running(p_task.id, 'failed', null, p_now);
-    o_status := 'failed';
+  if p_request_hash is null then
+    perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now);
   else
-    perform ripresa.leave_running(p_task.id,
-      case when o_retry_at <= p_now then 'ready' else 'scheduled' end, o_retry_at, p_now);
-    o_status := 'retry_scheduled';
+    perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now,
+      p_task.lease_token, 'fail', p_request_hash, o_status, o_retry_at);
   end if;
 end $$;
 
@@ -192,19 +204,25 @@ declare
   v_lock record;
   v_now timestamptz;
   v_result jsonb;
+  v_hash bytea;
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   v_result := ripresa.check_json('result', p_result);
+  v_hash := ripresa.request_hash(jsonb_build_array(v_result));
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    -- A repeat of the call that completed this attempt gets its response again.
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'complete', v_hash)).o_status,
+      'lease_lost');
   end if;
   update ripresa.tasks as t set result = v_result where t.id = p_task_id;
   perform ripresa.leave_running(p_task_id, 'succeeded', null, v_now);
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now,
+    p_lease_token, 'complete', v_hash, 'ok', null);
   return 'ok';
 end $$;
 
@@ -221,6 +239,7 @@ declare
   v_lock record;
   v_now timestamptz;
   v_error jsonb;
+  v_hash bytea;
   v_task ripresa.tasks;
   v_result record;
 begin
@@ -229,15 +248,18 @@ begin
   if p_retryable is null then
     perform ripresa.invalid('retryable', 'must not be null');
   end if;
+  v_hash := ripresa.request_hash(jsonb_build_array(v_error, p_retryable));
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    v_result := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'fail', v_hash);
+    status := coalesce(v_result.o_status, 'lease_lost');
+    retry_at := v_result.o_at;
     return next;
     return;
   end if;
-  v_result := ripresa.fail_attempt(v_task, 'failed', v_error, p_retryable, v_now);
+  v_result := ripresa.fail_attempt(v_task, 'failed', v_error, p_retryable, v_now, v_hash);
   status := v_result.o_status;
   retry_at := v_result.o_retry_at;
   return next;
@@ -253,6 +275,8 @@ as $$
 declare
   v_lock record;
   v_now timestamptz;
+  v_hash bytea := ripresa.request_hash('[]');
+  v_status text;
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
@@ -260,15 +284,16 @@ begin
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'release', v_hash)).o_status,
+      'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'released', null, v_now);
-  if v_task.cancel_requested then
-    perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
-    return 'cancelled';
-  end if;
-  perform ripresa.leave_running(p_task_id, 'ready', null, v_now);
-  return 'ok';
+  v_status := case when v_task.cancel_requested then 'cancelled' else 'ok' end;
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'released', null, v_now,
+    p_lease_token, 'release', v_hash, v_status, null);
+  perform ripresa.leave_running(p_task_id,
+    case when v_task.cancel_requested then 'cancelled' else 'ready' end, null, v_now);
+  return v_status;
 end $$;
 
 create function ripresa_v1.acknowledge_cancel(p_task_id uuid, p_epoch bigint, p_lease_token uuid)
@@ -279,6 +304,7 @@ as $$
 declare
   v_lock record;
   v_now timestamptz;
+  v_hash bytea := ripresa.request_hash('[]');
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
@@ -286,9 +312,12 @@ begin
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'acknowledge_cancel', v_hash)).o_status,
+      'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now,
+    p_lease_token, 'acknowledge_cancel', v_hash, 'cancelled', null);
   perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
   return 'cancelled';
 end $$;
@@ -305,17 +334,22 @@ declare
   v_lock record;
   v_now timestamptz;
   v_reason jsonb;
+  v_hash bytea;
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   v_reason := ripresa.check_error('reason', p_reason);
+  v_hash := ripresa.request_hash(jsonb_build_array(v_reason));
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'quarantine', v_hash)).o_status,
+      'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_reason, v_now);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_reason, v_now,
+    p_lease_token, 'quarantine', v_hash, 'quarantined', null);
   update ripresa.tasks as t set error = v_reason where t.id = p_task_id;
   perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
   return 'quarantined';

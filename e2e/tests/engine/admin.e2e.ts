@@ -192,7 +192,9 @@ test.describe('durable sleep', () => {
     const third = await e.claimOne();
     const until = '2030-01-02T00:00:00.000Z';
     expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
-    expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toMatchObject({ status: 'lease_lost' });
+    // Repeated, as after a lost reply, it gets the same response; any other call is a lost lease.
+    expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
+    expect(await e.sleep(third, 2, 'later', { delayMs: 1 })).toMatchObject({ status: 'lease_lost' });
     expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended', 'suspended']);
   });
 

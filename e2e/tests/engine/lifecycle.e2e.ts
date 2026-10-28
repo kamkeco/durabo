@@ -31,7 +31,7 @@ test.describe('task lifecycle', () => {
     expect(done).toMatchObject({ state: 'succeeded', result: { ok: true }, epoch: '1', failures: 0 });
     expect(done.finished_at?.getTime()).toBe(e.now.getTime());
     expect(await e.attempts(id)).toEqual([{ epoch: '1', outcome: 'succeeded', worker_id: WORKER_A }]);
-    // Completing twice is a lost lease, not a second result.
+    // Completing again with another result is a lost lease, not a second result.
     expect(await e.complete(c, 'again')).toBe('lease_lost');
     expect((await e.task(id)).result).toEqual({ ok: true });
   });
