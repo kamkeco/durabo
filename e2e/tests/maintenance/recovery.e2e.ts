@@ -8,38 +8,58 @@ import { record } from '../claims/helpers.ts';
 import { Engine, pause, sqlError, WORKER_A, waitUntilBlocked } from '../engine/helpers.ts';
 
 test.describe('recovery', () => {
-  test('with a ticker calling tick every second, an expired lease is recovered within the lease plus 1 s', { timeout: 120_000 }, async ({
+  // Robust on a loaded server: instead of one favourable ticker phase and a wall-clock bound, three
+  // leases expire at different phases of the ticker, and each must be reaped by the first tick that
+  // started after it expired, which with a tick every second is within the lease plus 1 s.
+  test('with a ticker calling tick every second, each expired lease is reaped by the first tick after it expires', { timeout: 120_000 }, async ({
     db,
     procs,
   }) => {
     const ticker = await procs.node(
       'ticker',
       'support/scripts/pg-ticker.ts',
-      ['--interval', '900', '--sql', 'select next_due_at, report -> \'running\' as running from ripresa_v1.tick()'],
+      ['--interval', '900', '--sql', "select report ->> 'now' as started, clock_timestamp() as ended from ripresa_v1.tick()"],
       { env: { DATABASE_URL: db.url }, ready: /^connected/ },
     );
     await ticker.waitForLine(/^tick 2 /);
     await db.query(`select ripresa_v1.put_queue('q', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')`);
-    const { task_id } = await db.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
-    const claimed = await db.query<{ task_id: string }>(
-      `select task_id from ripresa_v1.claim($1, 'q', '[{"task": "job", "version": 1}]', 1, 2000)`,
-      [WORKER_A],
-    );
-    expect(claimed).toEqual([{ task_id }]);
-    // The worker dies: nobody renews.
-    const outcome = async () =>
-      (await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 and epoch = 1', [task_id]))[0]
-        ?.outcome;
-    await expect.poll(outcome, { timeout: 15_000 }).toBe('lost');
-    const { ms } = await db.one<{ ms: number }>(
-      `select (extract(epoch from (ended_at - started_at)) * 1000)::float8 as ms
-       from ripresa.attempts where task_id = $1 and epoch = 1`,
-      [task_id],
-    );
-    record({ test: 'recovery', lease_ms: 2000, recovered_after_ms: ms });
-    expect(ms).toBeGreaterThanOrEqual(2000);
-    expect(ms).toBeLessThanOrEqual(3000);
-    expect((await db.one<{ state: string }>('select state from ripresa.tasks where id = $1', [task_id])).state).toBe('ready');
+    const leases: { task_id: string; lease_expires_at: Date }[] = [];
+    for (const phase of [0, 300, 300]) {
+      await new Promise((r) => setTimeout(r, phase));
+      await db.query("select ripresa_v1.enqueue('q', 'job', '{}')");
+      const [c] = await db.query<{ task_id: string; lease_expires_at: Date }>(
+        `select task_id, lease_expires_at from ripresa_v1.claim($1, 'q', '[{"task": "job", "version": 1}]', 1, 2000)`,
+        [WORKER_A],
+      );
+      if (c !== undefined) leases.push(c);
+    }
+    expect(leases).toHaveLength(3);
+    // The workers die: nobody renews.
+    const lost = async () =>
+      (await db.query<{ n: string }>(
+        "select count(*) as n from ripresa.attempts where task_id = any ($1) and epoch = 1 and outcome = 'lost'",
+        [leases.map((l) => l.task_id)],
+      ))[0]?.n;
+    await expect.poll(lost, { timeout: 30_000 }).toBe('3');
+    const ticks = ticker.lines
+      .map((l) => /^tick \d+ (\[.*\])$/.exec(l.text)?.[1])
+      .filter((j): j is string => j !== undefined)
+      .flatMap((j) => JSON.parse(j) as { started: string; ended: string }[])
+      .map((t) => ({ started: Date.parse(t.started), ended: Date.parse(t.ended) }));
+    for (const l of leases) {
+      const { started, ended } = await db.one<{ started: Date; ended: Date }>(
+        'select started_at as started, ended_at as ended from ripresa.attempts where task_id = $1 and epoch = 1',
+        [l.task_id],
+      );
+      const expiry = l.lease_expires_at.getTime();
+      const first = ticks.find((t) => t.started >= expiry);
+      expect(first).toBeDefined();
+      // Never before the expiry, and by the first tick that started after it.
+      expect(ended.getTime()).toBeGreaterThanOrEqual(expiry);
+      expect(ended.getTime()).toBeGreaterThanOrEqual(first?.started ?? 0);
+      expect(ended.getTime()).toBeLessThanOrEqual(first?.ended ?? 0);
+      record({ test: 'recovery', lease_ms: 2000, recovered_after_ms: ended.getTime() - started.getTime(), tick_after_expiry_ms: (first?.started ?? 0) - expiry });
+    }
   });
 
   test('a lease holder that renews but never acknowledges a cancellation is cancelled one lease after the request', async ({

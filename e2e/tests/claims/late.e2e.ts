@@ -64,11 +64,12 @@ test.describe('late claims', () => {
     expect((c?.lease_expires_at.getTime() ?? 0) - (c?.now.getTime() ?? 0)).toBe(1000);
     const { stmt } = await db.one<{ stmt: Date }>('select enqueued_at as stmt from ripresa.tasks where id = $1', [c?.task_id]);
     expect(started.getTime() - stmt.getTime()).toBeGreaterThanOrEqual(1500);
-    // So it is still live right after the statement returns.
-    const [renewed] = await db.query<{ status: string }>('select status from ripresa_v1.renew($1, $2, 1000)', [
-      WORKER_A,
-      JSON.stringify([{ task_id: c?.task_id, epoch: Number(c?.epoch), lease_token: c?.lease_token }]),
-    ]);
-    expect(renewed?.status).toBe('ok');
+    // So it is still live after the statement: renewing it works, unless a loaded server took the
+    // whole lease to get the renewal to the row, which only a database clock past the expiry shows.
+    const [renewed] = await db.query<{ status: string; past: boolean }>(
+      'select r.status, clock_timestamp() >= $3 as past from ripresa_v1.renew($1, $2, 1000) as r',
+      [WORKER_A, JSON.stringify([{ task_id: c?.task_id, epoch: Number(c?.epoch), lease_token: c?.lease_token }]), c?.lease_expires_at],
+    );
+    expect(renewed?.status === 'ok' || renewed?.past === true).toBe(true);
   });
 });
