@@ -46,7 +46,7 @@ const REFUSED: [Record<string, unknown>, string][] = [
   [{ task: 'job', cron: '0 0 * * *' }, 'spec.queue: must be a string matching'],
   [{ queue: 'q', task: 'no spaces', cron: '0 0 * * *' }, 'spec.task: must match'],
   [{ ...job, cron: '0 0 * * *', payload: JSON.parse(nested(65)) }, 'spec.payload: must not nest deeper than 64 levels'],
-  [{ ...job, cron: '0 0 * * *', payload: { n: 2 ** 60 } }, 'spec.payload: numbers must be finite doubles'],
+  [{ ...job, cron: '0 0 * * *', payload: { n: 2 ** 60 } }, 'spec.payload: numbers must be within -9007199254740991..9007199254740991'],
   [{ ...job, cron: '0 0 * * *', options: { run_at: '2030-01-01T00:00:00Z' } }, 'spec.options.run_at: is not a known option'],
   [{ ...job, cron: '0 0 * * *', options: { idempotency_key: 'k' } }, 'spec.options.idempotency_key: is not a known option'],
   [{ ...job, cron: '0 0 * * *', options: { priority: 40_000 } }, 'spec.options.priority: must be an integer from -32768 to 32767'],
@@ -114,6 +114,25 @@ test.describe('schedule validation', () => {
     ]);
     expect(await sqlError(s.preview({ cron: '@yearly' }, 0))).toMatchObject({ code: '22023', message: 'count: must be an integer from 1 to 1000' });
     expect(await sqlError(s.preview({ cron: '@yearly' }, 1001))).toMatchObject({ code: '22023' });
+  });
+
+  test('a number past the value profile\'s bound is refused at declaration, fractions included', async ({ db }) => {
+    const s = await Scheduler.open(db);
+    // JSON text, not JavaScript numbers: a double can't hold 9007199254740991.1.
+    const spec = (n: string) => `{"every_ms": 1000, "queue": "q", "task": "job", "payload": {"n": ${n}}}`;
+    for (const n of ['9007199254740991.1', '-9007199254740991.1', '9007199254740992', '1e16']) {
+      const put = await sqlError(s.e.query('select * from ripresa_v1.put_schedule($1, $2::jsonb)', ['num', spec(n)]));
+      expect([n, put?.code, put?.message]).toEqual([n, '22023', expect.stringMatching(/^spec\.payload: numbers must be within -9007199254740991\.\.9007199254740991/)]);
+      const items = `[{"name": "num", ${spec(n).slice(1)}]`;
+      const reconciled = await sqlError(s.e.query('select * from ripresa_v1.reconcile_schedules($1, $2::jsonb)', ['app', items]));
+      expect([n, reconciled?.code, reconciled?.message]).toEqual([n, '22023', expect.stringMatching(/^schedules\[0\]\.payload: numbers must be within/)]);
+    }
+    expect(await s.list()).toEqual([]);
+    // The bound itself is a number of the profile: declared, and fired with the payload intact.
+    expect((await s.e.one<{ status: string }>('select * from ripresa_v1.put_schedule($1, $2::jsonb)', ['num', spec('9007199254740991')])).status).toBe('created');
+    await s.advance(1000);
+    expect((await s.tick()).report).toMatchObject({ fired: 1, quarantined: 0, errors: 0 });
+    expect(await s.e.query<{ n: string }>("select payload ->> 'n' as n from ripresa.tasks")).toEqual([{ n: '9007199254740991' }]);
   });
 
   test('reconcile_schedules names the item at fault', async ({ db }) => {
