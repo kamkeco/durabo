@@ -18,7 +18,13 @@ create type ripresa.schedule_plan as (
   due_at timestamptz,
   last_fire_at timestamptz,
   -- The schedule's watermark after this pass: the latest occurrence created, dropped or set waiting.
-  handled_through timestamptz
+  handled_through timestamptz,
+  -- What firing it did (ripresa.fire_schedules): the latest task created or found, and how many
+  -- occurrences it created, found and dropped.
+  task uuid,
+  created int,
+  existed int,
+  dropped int
 );
 
 -- The last p_n fire times in [p_from, p_before), oldest first, where p_from is a fire time. It
@@ -221,36 +227,49 @@ as $$
   from (select jsonb_object_keys(p_a) union select jsonb_object_keys(p_b)) as k (key)
 $$;
 
--- Fires a batch of schedules the caller has locked, set-based: one statement plans them all, one
--- creates their occurrences, one advances them. Returns the counts.
+-- Fires a batch of schedules the caller has locked: one statement reads and plans them, each
+-- occurrence is created, oldest first within its schedule, and one statement advances them all.
+-- Every statement reaches the schedules table through the batch's names, so the cost follows the
+-- batch, however many schedules are defined (design rule 4). Returns the counts.
 create function ripresa.fire_schedules(p_names text[], p_now timestamptz) returns jsonb
 language plpgsql
 as $$
 declare
+  v_rows ripresa.schedules[];
   v_plans ripresa.schedule_plan[];
-  v_made jsonb;
+  v_plan ripresa.schedule_plan;
+  v_fire timestamptz;
+  v_occ record;
 begin
-  select coalesce(array_agg(ripresa.plan_schedule(s,
-           t.id is null or t.state in ('succeeded', 'failed', 'cancelled'), p_now) order by s.name), '{}')
-  into v_plans
+  -- Two aggregates of one input: the rows and their plans pair up by position.
+  select coalesce(array_agg(s), '{}'),
+         coalesce(array_agg(ripresa.plan_schedule(s,
+           t.id is null or t.state in ('succeeded', 'failed', 'cancelled'), p_now)), '{}')
+  into v_rows, v_plans
   from ripresa.schedules as s
   left join ripresa.tasks as t on t.id = s.last_task_id
   where s.name = any (p_names) and s.state = 'active';
 
-  select coalesce(jsonb_object_agg(x.name, jsonb_build_object(
-           'task', x.last_task, 'created', x.created, 'existed', x.existed, 'dropped', x.dropped)), '{}')
-  into v_made
-  from (
-    select p.name,
-           (array_agg(e.o_task_id order by f.fire_at desc) filter (where e.o_status <> 'dropped'))[1] as last_task,
-           count(*) filter (where e.o_status = 'created') as created,
-           count(*) filter (where e.o_status = 'existed') as existed,
-           count(*) filter (where e.o_status = 'dropped') as dropped
-    from unnest(v_plans) as p
-    join ripresa.schedules as s on s.name = p.name
-    cross join lateral unnest(p.fires) as f (fire_at)
-    cross join lateral ripresa.create_occurrence(s, f.fire_at, p_now) as e
-    group by p.name) as x;
+  for i in 1 .. cardinality(v_plans) loop
+    v_plan := v_plans[i];
+    v_plan.created := 0;
+    v_plan.existed := 0;
+    v_plan.dropped := 0;
+    foreach v_fire in array v_plan.fires loop
+      v_occ := ripresa.create_occurrence(v_rows[i], v_fire, p_now);
+      case v_occ.o_status
+        when 'created' then
+          v_plan.created := v_plan.created + 1;
+          v_plan.task := v_occ.o_task_id;
+        when 'existed' then
+          v_plan.existed := v_plan.existed + 1;
+          v_plan.task := v_occ.o_task_id;
+        else
+          v_plan.dropped := v_plan.dropped + 1;
+      end case;
+    end loop;
+    v_plans[i] := v_plan;
+  end loop;
 
   update ripresa.schedules as s set
     next_fire_at = p.next_fire_at,
@@ -259,21 +278,23 @@ begin
     due_at = p.due_at,
     last_fire_at = p.last_fire_at,
     handled_through = p.handled_through,
-    last_task_id = coalesce((v_made -> p.name ->> 'task')::uuid, s.last_task_id),
-    fired = s.fired + coalesce((v_made -> p.name ->> 'created')::bigint, 0),
+    last_task_id = coalesce(p.task, s.last_task_id),
+    fired = s.fired + p.created,
     overlapped = s.overlapped + p.overlapped,
-    dropped = s.dropped + coalesce((v_made -> p.name ->> 'dropped')::bigint, 0),
+    dropped = s.dropped + p.dropped,
     missed_through = coalesce(p.missed_through, s.missed_through)
   from unnest(v_plans) as p
-  where s.name = p.name;
+  where s.name = p.name and s.name = any (p_names);
 
-  return jsonb_build_object(
-    'processed', cardinality(v_plans),
-    'fired', (select coalesce(sum((m.value ->> 'created')::bigint), 0) from jsonb_each(v_made) as m),
-    'existed', (select coalesce(sum((m.value ->> 'existed')::bigint), 0) from jsonb_each(v_made) as m),
-    'dropped', (select coalesce(sum((m.value ->> 'dropped')::bigint), 0) from jsonb_each(v_made) as m),
-    'overlapped', (select coalesce(sum(p.overlapped), 0) from unnest(v_plans) as p),
-    'missed', (select count(*) from unnest(v_plans) as p where p.missed_through is not null));
+  return (
+    select jsonb_build_object(
+      'processed', count(*),
+      'fired', coalesce(sum(p.created), 0),
+      'existed', coalesce(sum(p.existed), 0),
+      'dropped', coalesce(sum(p.dropped), 0),
+      'overlapped', coalesce(sum(p.overlapped), 0),
+      'missed', count(*) filter (where p.missed_through is not null))
+    from unnest(v_plans) as p);
 end $$;
 
 -- Handles a schedule that tick couldn't fire. A key another transaction holds (55P03) leaves its
