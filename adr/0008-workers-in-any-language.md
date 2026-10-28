@@ -14,5 +14,5 @@ The SQL protocol `ripresa_v1` is the only interface between the engine and worke
 
 - A complete worker can be written in any language with a PostgreSQL driver; SDKs stay thin.
 - SDKs still own the parts that run user code: replaying checkpoints, detecting nondeterminism, renewing leases on their own connection, and aborting a handler at its local deadline. E14 tests each of these, since a mistake there loses at-least-once or fencing in practice even though the engine is right.
-- Values cross the boundary as JSON within the value profile: no binary data, no integers beyond ±(2⁵³−1). SDKs encode anything else.
+- Values cross the boundary as JSON within the value profile: no binary data, and no number, integer or fraction, beyond ±(2⁵³−1), so that every SDK's decode and encode lands back inside the profile. SDKs encode anything else.
 - Changing the protocol is expensive by design.

@@ -30,9 +30,9 @@ What the engine accepts, every conforming SDK can process (design rule 2, invari
 
 | Value | Rule |
 |---|---|
-| JSON (payload, result, checkpoint value, message) | valid `jsonb`; nesting depth ≤ 64 containers; ≤ 1 MiB as `jsonb` text; integers within ±(2⁵³−1), other numbers finite as doubles (`1e20` is stored as an integer and rejected). SQL `NULL` is stored as JSON `null` |
-| error | a JSON object with at least `type` and `message` strings; ≤ 64 KiB |
-| headers | a JSON object of string to string; ≤ 16 KiB |
+| JSON (payload, result, checkpoint value, message), and the JSON rules every JSON value obeys | valid `jsonb`; nesting depth ≤ 64 containers; every number finite with \|*n*\| ≤ 2⁵³−1, integers and fractions alike (`1e20` and `9007199254740992.0` are rejected); ≤ 1 MiB as `jsonb` renders it (`octet_length(value::text)`). SQL `NULL` is stored as JSON `null`. A double decodes every such number to one that encodes back inside the profile, so an SDK's round trip stays in it |
+| error | a JSON object with at least `type` and `message` strings, under the JSON rules; ≤ 64 KiB as rendered |
+| headers | a JSON object whose every value is a string (an array is not a string); ≤ 16 KiB as rendered |
 | queue and task names | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` |
 | step and wait names | UTF-8 without NUL, 1–255 bytes |
 | idempotency key | UTF-8 without NUL, 1–512 bytes |

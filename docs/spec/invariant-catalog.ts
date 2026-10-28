@@ -127,32 +127,60 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i5--epochs-only-increase-suspensions-are-free`,
   },
   {
+    // The JSON rules are common to every JSON value: depth <= 64 containers; every number, integer
+    // or not, within +-(2^53 - 1); the field's size limit on jsonb's rendering. Headers are read in
+    // strict mode, so an array value is not unwrapped.
     id: 'I8',
     title: 'every stored value is inside the value profile',
     violations: [
-      `WITH vals (field, row_id, val) AS (
-         SELECT 'tasks.payload', id::text, payload FROM ripresa.tasks
-         UNION ALL SELECT 'tasks.result', id::text, result FROM ripresa.tasks WHERE result IS NOT NULL
-         UNION ALL SELECT 'checkpoints.value', task_id::text || '/' || seq, value FROM ripresa.checkpoints
+      `WITH vals (field, row_id, val, max_bytes) AS (
+         SELECT 'tasks.payload', id::text, payload, 1048576 FROM ripresa.tasks
+         UNION ALL SELECT 'tasks.result', id::text, result, 1048576 FROM ripresa.tasks WHERE result IS NOT NULL
+         UNION ALL SELECT 'tasks.headers', id::text, headers, 16384 FROM ripresa.tasks
+         UNION ALL SELECT 'tasks.error', id::text, error, 65536 FROM ripresa.tasks WHERE error IS NOT NULL
+         UNION ALL SELECT 'attempts.error', task_id::text || '/' || epoch, error, 65536
+           FROM ripresa.attempts WHERE error IS NOT NULL
+         UNION ALL SELECT 'checkpoints.value', task_id::text || '/' || seq, value, 1048576 FROM ripresa.checkpoints
        )
        SELECT field, row_id FROM vals
-        WHERE octet_length(val::text) > 1048576
+        WHERE octet_length(val::text) > max_bytes
            OR jsonb_path_exists(val, 'strict $.**{64 to last} ? (@.type() == "object" || @.type() == "array")')
-           OR jsonb_path_exists(val, 'strict $.** ? (@.type() == "number" && ((@ == @.floor() && (@ > 9007199254740991 || @ < -9007199254740991)) || @ > 1.7976931348623157e308 || @ < -1.7976931348623157e308))')`,
-      `SELECT id AS task_id FROM ripresa.tasks
-        WHERE jsonb_typeof(headers) <> 'object'
-           OR octet_length(headers::text) > 16384
-           OR jsonb_path_exists(headers, 'lax $.* ? (@.type() != "string")')`,
-      `WITH errs (field, row_id, err) AS (
-         SELECT 'tasks.error', id::text, error FROM ripresa.tasks WHERE error IS NOT NULL
-         UNION ALL SELECT 'attempts.error', task_id::text || '/' || epoch, error
-           FROM ripresa.attempts WHERE error IS NOT NULL
+           OR jsonb_path_exists(val, 'strict $.** ? (@.type() == "number" && (@ > 9007199254740991 || @ < -9007199254740991))')`,
+      `SELECT id AS task_id, headers FROM ripresa.tasks
+        WHERE jsonb_typeof(headers) IS DISTINCT FROM 'object'
+           OR jsonb_path_exists(headers, 'strict $.* ? (@.type() != "string")', '{}', true)`,
+      `SELECT 'tasks.error' AS field, id::text AS row_id FROM ripresa.tasks
+        WHERE error IS NOT NULL AND (jsonb_typeof(error -> 'type') IS DISTINCT FROM 'string'
+                                     OR jsonb_typeof(error -> 'message') IS DISTINCT FROM 'string')
+       UNION ALL
+       SELECT 'attempts.error', task_id::text || '/' || epoch FROM ripresa.attempts
+        WHERE error IS NOT NULL AND (jsonb_typeof(error -> 'type') IS DISTINCT FROM 'string'
+                                     OR jsonb_typeof(error -> 'message') IS DISTINCT FROM 'string')`,
+      `WITH pol (field, row_id, p) AS (
+         SELECT 'tasks.retry', id::text, retry FROM ripresa.tasks
+         UNION ALL SELECT 'queues.default_retry', name, default_retry FROM ripresa.queues
        )
-       SELECT field, row_id FROM errs
-        WHERE jsonb_typeof(err) IS DISTINCT FROM 'object'
-           OR jsonb_typeof(err->'type') IS DISTINCT FROM 'string'
-           OR jsonb_typeof(err->'message') IS DISTINCT FROM 'string'
-           OR octet_length(err::text) > 65536`,
+       SELECT field, row_id, p FROM pol
+        WHERE NOT CASE
+          WHEN jsonb_typeof(p) IS DISTINCT FROM 'object' THEN false
+          WHEN p = '{"kind": "none"}' THEN true
+          WHEN p ->> 'kind' = 'fixed' THEN
+            p ?& array['kind', 'delay_ms'] AND (SELECT count(*) FROM jsonb_object_keys(p)) = 2
+            AND jsonb_path_exists(p, 'strict $ ? (@.delay_ms == @.delay_ms.floor()
+                  && @.delay_ms >= 0 && @.delay_ms <= 604800000)', '{}', true)
+          WHEN p ->> 'kind' = 'exponential' THEN
+            p ?& array['kind', 'base_ms', 'factor', 'max_ms', 'jitter']
+            AND (SELECT count(*) FROM jsonb_object_keys(p)) = 5
+            AND jsonb_path_exists(p, 'strict $ ? (@.base_ms == @.base_ms.floor()
+                  && @.base_ms >= 0 && @.base_ms <= 604800000 && @.factor >= 1 && @.factor <= 10
+                  && @.max_ms == @.max_ms.floor() && @.max_ms >= 0 && @.max_ms <= 604800000
+                  && @.jitter >= 0 && @.jitter <= 1)', '{}', true)
+          ELSE false END`,
+      `SELECT name, retention_ms, default_max_attempts, default_lease_ms FROM ripresa.queues
+        WHERE name !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+           OR NOT retention_ms BETWEEN 0 AND 3153600000000
+           OR NOT default_max_attempts BETWEEN 1 AND 1000
+           OR NOT default_lease_ms BETWEEN 1000 AND 3600000`,
       `SELECT id AS task_id, queue, task, max_attempts, handler_version, run_at
          FROM ripresa.tasks
         WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
@@ -160,11 +188,13 @@ export const INVARIANTS: readonly Invariant[] = [
            OR NOT max_attempts BETWEEN 1 AND 1000
            OR NOT handler_version BETWEEN 1 AND 2147483647
            OR NOT isfinite(run_at) OR run_at < '1970-01-01T00:00:00Z' OR run_at > '9999-12-31T00:00:00Z'
-           OR (idempotency_key IS NOT NULL AND octet_length(idempotency_key) NOT BETWEEN 1 AND 512)`,
+           OR (idempotency_key IS NOT NULL AND octet_length(idempotency_key) NOT BETWEEN 1 AND 512)
+           OR NOT coalesce(run_ms, 0) BETWEEN 0 AND 3153600000000
+           OR NOT coalesce(progress_ms, 0) BETWEEN 0 AND 3153600000000`,
       `SELECT task_id, seq, kind, name FROM ripresa.checkpoints
         WHERE octet_length(name) NOT BETWEEN 1 AND 255`,
     ],
-    requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.checkpoints'],
+    requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.checkpoints', 'ripresa.queues'],
     source: `${spec}#i8--whatever-the-engine-accepts-every-sdk-can-process`,
   },
   {

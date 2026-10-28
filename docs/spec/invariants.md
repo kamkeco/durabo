@@ -273,23 +273,71 @@ The second query must return nothing at any commit; a running row whose lease ex
 
 ## I8 · Whatever the engine accepts, every SDK can process
 
-**Statement.** Every value stored in a task, checkpoint, message or queue setting satisfies the value profile (contract §4), checked on write; and every conforming SDK decodes and round-trips every value inside the profile (E14). So no stored row can make `claim`, a transition or `tick` fail, or make a conforming worker fail to decode a claimed task (design rule 2).
+**Statement.** Every value stored in a task, attempt, checkpoint, message or queue setting satisfies the value profile (contract §4, [sql-protocol §3](sql-protocol.md#3-value-profile)), checked on write; and every conforming SDK decodes and round-trips every value inside the profile (E14). The JSON rules are common to every JSON value, errors and headers included: at most 64 nested containers; every number finite with |*n*| ≤ 2⁵³ − 1, integers and fractions alike; the size limit of its field measured on jsonb's rendering (`octet_length(value::text)`). A double decodes every such number to a double of no greater magnitude, which encodes back inside the profile, so the profile is closed under an SDK's decode and encode. No stored row can therefore make `claim`, a transition or `tick` fail, or make a conforming worker fail to decode a claimed task, or make a result it echoes back fail `complete` (design rule 2).
 
 **Kind.** State.
 
 **SQL check** for the stored side (the SDK side is E14's conformance corpus):
 
 ```sql
--- JSON values: size, depth, integers beyond 2^53 - 1, numbers beyond a double.
-WITH vals (field, row_id, val) AS (
-  SELECT 'tasks.payload', id::text, payload FROM ripresa.tasks
-  UNION ALL SELECT 'tasks.result', id::text, result FROM ripresa.tasks WHERE result IS NOT NULL
-  UNION ALL SELECT 'checkpoints.value', task_id::text || '/' || seq, value FROM ripresa.checkpoints
+-- The JSON rules, for every JSON value with its field's size limit.
+WITH vals (field, row_id, val, max_bytes) AS (
+  SELECT 'tasks.payload', id::text, payload, 1048576 FROM ripresa.tasks
+  UNION ALL SELECT 'tasks.result', id::text, result, 1048576 FROM ripresa.tasks WHERE result IS NOT NULL
+  UNION ALL SELECT 'tasks.headers', id::text, headers, 16384 FROM ripresa.tasks
+  UNION ALL SELECT 'tasks.error', id::text, error, 65536 FROM ripresa.tasks WHERE error IS NOT NULL
+  UNION ALL SELECT 'attempts.error', task_id::text || '/' || epoch, error, 65536
+    FROM ripresa.attempts WHERE error IS NOT NULL
+  UNION ALL SELECT 'checkpoints.value', task_id::text || '/' || seq, value, 1048576 FROM ripresa.checkpoints
 )
 SELECT field, row_id FROM vals
-WHERE octet_length(val::text) > 1048576
+WHERE octet_length(val::text) > max_bytes
    OR jsonb_path_exists(val, 'strict $.**{64 to last} ? (@.type() == "object" || @.type() == "array")')
-   OR jsonb_path_exists(val, 'strict $.** ? (@.type() == "number" && ((@ == @.floor() && (@ > 9007199254740991 || @ < -9007199254740991)) || @ > 1.7976931348623157e308 || @ < -1.7976931348623157e308))');
+   OR jsonb_path_exists(val, 'strict $.** ? (@.type() == "number" && (@ > 9007199254740991 || @ < -9007199254740991))');
+
+-- Headers: an object whose every value is a string. Strict mode, so an array value
+-- such as {"x": ["y"]} is seen as an array instead of being unwrapped.
+SELECT id AS task_id FROM ripresa.tasks
+WHERE jsonb_typeof(headers) IS DISTINCT FROM 'object'
+   OR jsonb_path_exists(headers, 'strict $.* ? (@.type() != "string")', '{}', true);
+
+-- Errors: an object with string type and message.
+SELECT 'tasks.error' AS field, id::text AS row_id FROM ripresa.tasks
+WHERE error IS NOT NULL AND (jsonb_typeof(error->'type') IS DISTINCT FROM 'string'
+                             OR jsonb_typeof(error->'message') IS DISTINCT FROM 'string')
+UNION ALL
+SELECT 'attempts.error', task_id::text || '/' || epoch FROM ripresa.attempts
+WHERE error IS NOT NULL AND (jsonb_typeof(error->'type') IS DISTINCT FROM 'string'
+                             OR jsonb_typeof(error->'message') IS DISTINCT FROM 'string');
+
+-- Retry policies, stored normalized: exactly the keys of their kind, each number in range.
+WITH pol (field, row_id, p) AS (
+  SELECT 'tasks.retry', id::text, retry FROM ripresa.tasks
+  UNION ALL SELECT 'queues.default_retry', name, default_retry FROM ripresa.queues
+)
+SELECT field, row_id FROM pol
+WHERE NOT CASE
+  WHEN jsonb_typeof(p) IS DISTINCT FROM 'object' THEN false
+  WHEN p = '{"kind": "none"}' THEN true
+  WHEN p->>'kind' = 'fixed' THEN
+    p ?& array['kind', 'delay_ms'] AND (SELECT count(*) FROM jsonb_object_keys(p)) = 2
+    AND jsonb_path_exists(p, 'strict $ ? (@.delay_ms == @.delay_ms.floor()
+          && @.delay_ms >= 0 && @.delay_ms <= 604800000)', '{}', true)
+  WHEN p->>'kind' = 'exponential' THEN
+    p ?& array['kind', 'base_ms', 'factor', 'max_ms', 'jitter']
+    AND (SELECT count(*) FROM jsonb_object_keys(p)) = 5
+    AND jsonb_path_exists(p, 'strict $ ? (@.base_ms == @.base_ms.floor()
+          && @.base_ms >= 0 && @.base_ms <= 604800000 && @.factor >= 1 && @.factor <= 10
+          && @.max_ms == @.max_ms.floor() && @.max_ms >= 0 && @.max_ms <= 604800000
+          && @.jitter >= 0 && @.jitter <= 1)', '{}', true)
+  ELSE false END;
+
+-- Queue settings.
+SELECT name FROM ripresa.queues
+WHERE name !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+   OR NOT retention_ms BETWEEN 0 AND 3153600000000
+   OR NOT default_max_attempts BETWEEN 1 AND 1000
+   OR NOT default_lease_ms BETWEEN 1000 AND 3600000;
 
 -- Names, numbers and timestamps of tasks.
 SELECT id AS task_id FROM ripresa.tasks
@@ -298,10 +346,14 @@ WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
    OR NOT max_attempts BETWEEN 1 AND 1000
    OR NOT handler_version BETWEEN 1 AND 2147483647
    OR NOT isfinite(run_at) OR run_at < '1970-01-01T00:00:00Z' OR run_at > '9999-12-31T00:00:00Z'
-   OR (idempotency_key IS NOT NULL AND octet_length(idempotency_key) NOT BETWEEN 1 AND 512);
+   OR (idempotency_key IS NOT NULL AND octet_length(idempotency_key) NOT BETWEEN 1 AND 512)
+   OR NOT coalesce(run_ms, 0) BETWEEN 0 AND 3153600000000
+   OR NOT coalesce(progress_ms, 0) BETWEEN 0 AND 3153600000000;
 ```
 
-The catalog adds the header rule (an object of strings, at most 16 KiB), the error rule (an object with string `type` and `message`, at most 64 KiB) for `tasks.error` and `attempts.error`, and checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected.
+The catalog adds checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected. Not covered yet: E06's message payloads and wait names, which join the first query when E06's tables settle, and E09's limits.
+
+The engine at 93add9e still accepts fractional numbers beyond 2⁵³ − 1 up to the double range (it tests a number's scale, not its magnitude, so `9007199254740992.0` passes), and an SDK's decode and encode turns such a value into one that `complete` rejects. The profile above is the coordinator's decision; until the engine and the SDK conformance corpus follow it, this check reports those values.
 
 ## S1–S6 · State predicates
 
