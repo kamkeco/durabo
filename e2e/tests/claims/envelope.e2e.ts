@@ -19,12 +19,10 @@ test.describe('the vacuum envelope', () => {
     );
     const autovacuum = (options: string[]) => options.filter((o) => o.startsWith('autovacuum_')).sort();
     expect(rows.map((r) => [r.relname, autovacuum(r.reloptions)])).toEqual([
-      ['leases', ['autovacuum_analyze_scale_factor=0', 'autovacuum_analyze_threshold=500', 'autovacuum_vacuum_scale_factor=0', 'autovacuum_vacuum_threshold=500']],
+      ['leases', ['autovacuum_vacuum_scale_factor=0', 'autovacuum_vacuum_threshold=500']],
       [
         'tasks',
         [
-          'autovacuum_analyze_scale_factor=0.02',
-          'autovacuum_analyze_threshold=1000',
           'autovacuum_vacuum_insert_scale_factor=0.01',
           'autovacuum_vacuum_insert_threshold=1000',
           'autovacuum_vacuum_scale_factor=0.01',

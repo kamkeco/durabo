@@ -11,13 +11,13 @@
 -- dead tuples and long transactions cost in proportion until vacuum catches up. Autovacuum runs
 -- on tasks after 1,000 dead rows plus 1% of the table, and on the narrow leases table after 500,
 -- whatever its size, instead of PostgreSQL's 20%.
+-- Analyze keeps PostgreSQL's defaults: an ANALYZE holds a snapshot while it samples, which would
+-- hold back the pruning that keeps lease renewals HOT, and the claim's plans don't depend on
+-- statistics (force_generic_plan, index probes only).
 alter table ripresa.tasks set (
   autovacuum_vacuum_scale_factor = 0.01, autovacuum_vacuum_threshold = 1000,
-  autovacuum_vacuum_insert_scale_factor = 0.01, autovacuum_vacuum_insert_threshold = 1000,
-  autovacuum_analyze_scale_factor = 0.02, autovacuum_analyze_threshold = 1000);
-alter table ripresa.leases set (
-  autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 500,
-  autovacuum_analyze_scale_factor = 0, autovacuum_analyze_threshold = 500);
+  autovacuum_vacuum_insert_scale_factor = 0.01, autovacuum_vacuum_insert_threshold = 1000);
+alter table ripresa.leases set (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 500);
 
 -- A handler a worker can run: a task name and a handler version.
 create type ripresa.capability as (task text, version int);
