@@ -1,12 +1,14 @@
-// E04: priority with aging. Priority p is a head start of p seconds (contract section 7), so a
-// low-priority task can't starve behind a continuous stream of higher-priority work: it's claimed
-// before everything that becomes ready more than (p' - p) seconds after it.
+// E04: priority with aging. Priority p is a head start of p seconds (contract section 7). The aging
+// bound is a bound on overtaking arrivals, not on waiting time: a task of priority p is never
+// overtaken by a task that became ready more than (32767 - p) s after it, and a task of priority p'
+// overtakes it only if it became ready less than (p' - p) s after it. How long the task then waits
+// also depends on the work ahead of it and on the workers.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
 
 test.describe('aging', () => {
-  test('a priority-0 task behind a continuous stream of priority-10 tasks is claimed within its aging bound', async ({
+  test('a priority-0 task behind a continuous stream of priority-10 tasks is overtaken only by the tasks that became ready within 10 s after it', async ({
     db,
   }) => {
     const e = await Engine.open(db);
@@ -33,7 +35,7 @@ test.describe('aging', () => {
     expect(before.slice(0, 2).map((id) => arrivedAt.get(id))).toEqual([0, 0]);
   });
 
-  test('priority orders tasks that become ready together, and age overtakes priority beyond the head start', async ({
+  test('priority orders tasks that become ready together, and a task that became ready more than the head start earlier is not overtaken', async ({
     db,
   }) => {
     const e = await Engine.open(db);

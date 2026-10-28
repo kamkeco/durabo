@@ -1,9 +1,11 @@
 // E04: a claim costs the same whatever waits behind it. The backlog shapes of
-// research/pgtask/p1_claims.py, each grown to 0, 10k and 1M rows once (generate_series inserts)
-// and measured at each size: claims of 1 and of 10 return the right tasks, no statement they run
-// scans a table, sorts what it read or compiles, and the buffers they touch stay within a small
-// constant. p50s are recorded (e2e/.e2e/hot-path.jsonl), never asserted. Three files run the
-// shapes, so no file runs long: backlogs-*.e2e.ts.
+// research/pgtask/p1_claims.py, each grown to 0, 1k and 10k rows (and 1M with
+// RIPRESA_E2E_HEAVY=1) once with generate_series inserts and measured at each size: claims of 1 and
+// of 10 return the right tasks, no statement they run scans a table, sorts what it read or
+// compiles, the buffers they touch stay within a small constant, and they grow by at most one
+// B-tree level from one nonzero size to the next (1k to 10k by default). p50s are recorded
+// (e2e/.e2e/hot-path.jsonl), never asserted: latency targets are certified on E16's reference
+// environment. Three files run the shapes, so no file runs long: backlogs-*.e2e.ts.
 
 import { expect, test } from '../../fixtures/index.ts';
 import {
@@ -22,9 +24,10 @@ import {
   T0,
 } from './helpers.ts';
 
-// 1M only with RIPRESA_E2E_HEAVY=1: by default the sizes are 0 and 10k, where the index gains
-// its first level, which is all a backlog-dependent cost needs to show.
-const SIZES = HEAVY ? [0, 10_000, 1_000_000] : [0, 10_000];
+// 1M only with RIPRESA_E2E_HEAVY=1. By default 0, 1k and 10k: the growth check compares the nonzero
+// sizes, so 1k against 10k, across which the index gains a level, all a backlog-dependent cost
+// needs to show.
+const SIZES = HEAVY ? [0, 1_000, 10_000, 1_000_000] : [0, 1_000, 10_000];
 const CAPS = [{ task: 'job', version: 2 }];
 const at = (offset: string): string => `${lit(T0)}::timestamptz ${offset}`;
 
@@ -70,7 +73,7 @@ const SHAPES: Shape[] = [
 /** Defines one test per named shape. */
 export function backlogTests(names: readonly string[]): void {
   for (const shape of SHAPES.filter((s) => names.includes(s.name))) {
-    const sizes = HEAVY ? '0, 10k and 1M' : '0 and 10k';
+    const sizes = HEAVY ? '0, 1k, 10k and 1M' : '0, 1k and 10k';
     test(`a claim costs the same over ${sizes} tasks ${shape.name}`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({ db }) => {
       const s = await db.session();
       await s.query(`set ripresa.fake_now = ${lit(T0)}`);
