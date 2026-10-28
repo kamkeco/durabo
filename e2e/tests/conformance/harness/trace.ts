@@ -1,0 +1,170 @@
+// Golden traces: the ripresa_v1 calls a runner made for each task, as recorded on the wire, with
+// everything that legitimately varies between runs or SDKs taken out. Each rule below is listed,
+// with its reason, in conformance/normalization.md; keep the two in step.
+
+import { type ArgText, parseCalls, type Signatures } from './calls.ts';
+import { isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
+import type { WireCall } from './wire.ts';
+
+/** Calls about the session or about time, never about one task's progress (rule 3). */
+const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task']);
+/** Lease-owned calls: (p_task_id, p_epoch, p_lease_token) become one `lease` field (rule 5). */
+const LEASE_ARGS = ['p_task_id', 'p_epoch', 'p_lease_token'];
+/** Arguments that depend on the worker, not the scenario (rule 6). */
+const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq']);
+/** Keys an error object keeps; SDKs may add others, such as stack traces (rule 8). */
+const ERROR_KEYS = ['type', 'message', 'deadline', 'job', 'sqlstate'];
+
+export function normalizeError(value: Json): Json {
+  if (!isObject(value)) return value;
+  return obj(ERROR_KEYS.map((k) => [k, value[k]]));
+}
+
+/** A checkpoint or step value with any error inside normalized: {"error": {...}} keeps ERROR_KEYS. */
+export function normalizeValue(kind: string, value: Json): Json {
+  if (kind === 'step' && isObject(value) && isObject(value.error) && Object.keys(value).length === 1) {
+    return obj([['error', normalizeError(value.error)]]);
+  }
+  return value;
+}
+
+export interface TraceContext {
+  signatures: Signatures;
+  /** Task id → alias. */
+  aliases: Map<string, string>;
+}
+
+interface Lease {
+  alias: string;
+  epoch: string;
+}
+
+function textOf(arg: { value: ArgText } | undefined): string | null | undefined {
+  if (arg === undefined) return undefined;
+  return 'raw' in arg.value ? `<sql ${arg.value.raw}>` : arg.value.text;
+}
+
+function typed(type: string, text: string | null, ctx: TraceContext, leases: Map<string, Lease>): Json {
+  if (text === null) return null;
+  if (text.startsWith('<sql ')) return text;
+  switch (type) {
+    case 'uuid': {
+      const alias = ctx.aliases.get(text);
+      if (alias !== undefined) return alias;
+      const lease = leases.get(text);
+      return lease !== undefined ? `lease ${lease.alias}@${lease.epoch}` : '<uuid>';
+    }
+    case 'bigint': case 'integer': case 'smallint': case 'numeric':
+      return /^-?[0-9]+$/.test(text) ? new Num(text) : text;
+    case 'boolean':
+      return ['t', 'true', '1', 'on', 'yes'].includes(text.toLowerCase());
+    case 'jsonb': case 'json':
+      try {
+        return parseJson(text);
+      } catch {
+        return `<invalid json ${text.slice(0, 60)}>`;
+      }
+    case 'timestamp with time zone': {
+      const t = new Date(text.includes('T') || text.includes(' ') ? text : Number.NaN);
+      return Number.isNaN(t.getTime()) ? text : t.toISOString();
+    }
+    default:
+      return text;
+  }
+}
+
+/** The answer of a call: its status column (or its only column), plus the columns that matter. */
+function answer(call: WireCall, fn: string): Json {
+  if (call.error !== undefined) return obj([['error', call.error.code]]);
+  const result = call.results.at(-1);
+  if (result === undefined || result.rows.length === 0) return null;
+  const row = result.rows[0]!;
+  const col = (name: string): string | null | undefined => {
+    const k = result.columns.indexOf(name);
+    return k < 0 ? undefined : row[k];
+  };
+  if (fn === 'enqueue') return col('created') === 't' ? 'created' : 'exists';
+  const status = col('status');
+  if (status === undefined) return result.columns.length === 1 ? (row[0] ?? null) : `${result.rows.length} rows`;
+  const extras: Array<[string, Json | undefined]> = [];
+  for (const name of ['retry_at', 'wake_at']) {
+    const v = col(name);
+    if (v !== undefined && v !== null) extras.push([name, new Date(v).toISOString()]);
+  }
+  if (fn === 'put_checkpoint' && status !== 'stored') {
+    const v = col('value');
+    if (v !== undefined && v !== null) extras.push(['value', parseJson(v)]);
+  }
+  return extras.length === 0 ? status : obj([['status', status], ...extras]);
+}
+
+/**
+ * Builds each task's trace from the proxy's record. Returns the traces by alias and the leases the
+ * claims handed out (`alias@epoch` by token), which histories don't need but failures print.
+ */
+export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<string, Json[]> {
+  const traces = new Map<string, Json[]>();
+  const leases = new Map<string, Lease>();
+  const push = (alias: string, entry: JsonObject): void => {
+    const list = traces.get(alias) ?? [];
+    list.push(entry);
+    traces.set(alias, list);
+  };
+  for (const call of [...calls].sort((a, b) => a.n - b.n)) {
+    if (!call.done) continue; // rule 9: no answer, so it may never have run
+    if (call.error?.code.startsWith('22')) continue; // rule 10: rejected input
+    for (const parsed of parseCalls(call, ctx.signatures)) {
+      const fn = parsed.fn;
+      if (SESSION_CALLS.has(fn)) continue;
+      const result = call.results.at(-1);
+      if (fn === 'claim') {
+        if (result === undefined || call.error !== undefined) continue;
+        const [id, ep, tok] = ['task_id', 'epoch', 'lease_token'].map((c) => result.columns.indexOf(c));
+        const queue = textOf(parsed.args.get('p_queue')) ?? null;
+        for (const row of result.rows) {
+          const alias = ctx.aliases.get(row[id!] ?? '') ?? '<unknown task>';
+          leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?' });
+          push(alias, obj([['call', 'claim'], ['args', obj([['queue', queue]])], ['result', `${alias}@${row[ep!]}`]]));
+        }
+        continue;
+      }
+      const args: Array<[string, Json]> = [];
+      for (const [name, arg] of parsed.args) {
+        if (LEASE_ARGS.includes(name) || DROPPED_ARGS.has(name)) continue;
+        let value = typed(arg.type, textOf(arg), ctx, leases);
+        if (name === 'p_error' || name === 'p_reason') value = normalizeError(value);
+        if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value);
+        args.push([name.replace(/^p_/, ''), value]);
+      }
+      let alias: string;
+      if (fn === 'enqueue') {
+        const k = result?.columns.indexOf('task_id') ?? -1;
+        alias = ctx.aliases.get(result?.rows[0]?.[k] ?? '') ?? '<unknown task>';
+      } else {
+        const id = textOf(parsed.args.get('p_task_id'));
+        alias = (id !== undefined && id !== null && ctx.aliases.get(id)) || '<no task>';
+      }
+      const entry: Array<[string, Json | undefined]> = [['call', fn]];
+      const epoch = textOf(parsed.args.get('p_epoch'));
+      if (epoch !== undefined) {
+        const token = textOf(parsed.args.get('p_lease_token')) ?? '';
+        const lease = leases.get(token);
+        const genuine = lease !== undefined && lease.alias === alias && lease.epoch === epoch;
+        const status = answer(call, fn);
+        // Rule 7: a stale holder told lease_lost is timing, not behaviour; a forged token isn't.
+        if (genuine && (status === 'lease_lost' || (isObject(status) && status.status === 'lease_lost'))) continue;
+        entry.push(['lease', genuine ? `${alias}@${epoch}` : `${alias}@${epoch} with a token no claim returned`]);
+      }
+      if (fn === 'checkpoints') {
+        // Rule 4: page size and prefetching vary; one entry per run of reads.
+        const last = traces.get(alias)?.at(-1);
+        if (isObject(last) && last.call === 'checkpoints') continue;
+        push(alias, obj([['call', 'checkpoints']]));
+        continue;
+      }
+      entry.push(['args', obj(args)], ['result', answer(call, fn)]);
+      push(alias, obj(entry));
+    }
+  }
+  return traces;
+}
