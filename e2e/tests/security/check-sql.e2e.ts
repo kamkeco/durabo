@@ -57,6 +57,9 @@ test('check-sql catches planted functions that build SQL from their inputs, and 
     `create function ripresa_v1.not_definer() returns int language sql as $$ select 1 $$`,
     `create function ripresa_v1.loose_path() returns int language sql security definer as $$ select 1 $$`,
     `create function ripresa.internal_definer() returns int language sql security definer set search_path = pg_catalog as $$ select 1 $$`,
+    // Planted with PostgreSQL's default privileges, which the install leaves alone: closed again
+    // here, as an upgrade would, but for one grant to PUBLIC.
+    'revoke execute on all functions in schema ripresa, ripresa_v1 from public',
     'grant execute on function ripresa_v1.task(uuid) to public',
     // Safe: static text with USING, EXECUTE in comments and strings, a privilege named execute.
     `create function ripresa.safe_dynamic(p uuid) returns bigint language plpgsql as $body$
@@ -73,6 +76,7 @@ test('check-sql catches planted functions that build SQL from their inputs, and 
          end if;
          return v;
        end $body$`,
+    'revoke execute on function ripresa.safe_dynamic(uuid) from public',
   ];
   for (const [i, sql] of plant.entries()) {
     await db.query(sql).catch((error: Error) => {

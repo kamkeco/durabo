@@ -1,5 +1,10 @@
 -- The end of the install: lock the schemas down and record the installation.
 -- Contract: docs/design/core-contract.md, section 1 and "Roles, privileges and audit".
+--
+-- Every install and upgrade (E17) ends here, so the lock-down is explicit and covers exactly
+-- Ripresa's two schemas: the install leaves the installing role's own default privileges, which
+-- cover everything it creates anywhere in the database, as they were, unless the deployment asks
+-- for that hardening (ripresa.install_harden_defaults, below).
 
 -- PUBLIC can use nothing in Ripresa's schemas: no schema, no table, no function. Clients reach
 -- the API only through the roles configure_grants (960_roles.sql) maps onto their own roles.
@@ -21,16 +26,30 @@ begin
   perform * from ripresa.apply_grants();
 end $$;
 
--- Functions are executable by PUBLIC by default, and a per-schema default can't revoke that: only
--- the installing role's global default can. So no function this role creates in this database
--- later (an upgrade's, or one added by hand) is executable by PUBLIC either. That includes its
--- functions in other schemas of this database: grant those explicitly.
-alter default privileges revoke execute on functions from public;
-alter default privileges revoke all on schemas from public;
+-- Opt-in database-wide hardening, for an owner role that exists only to own Ripresa: with the
+-- install setting ripresa.install_harden_defaults = 'on', the installing role's global default
+-- privileges stop giving PUBLIC EXECUTE on the functions and USAGE on the types it creates later,
+-- in any schema of this database. A per-schema default can't do that (PUBLIC's EXECUTE comes from
+-- the global default), which is why it isn't the default: it changes the role's objects outside
+-- Ripresa too. Without it, a function created later in Ripresa's schemas outside an install or
+-- upgrade is open to PUBLIC until the next configure_grants revokes it (contract, "Roles,
+-- privileges and audit").
+do $$
+declare
+  v_harden text := coalesce(current_setting('ripresa.install_harden_defaults', true), '');
+begin
+  if v_harden not in ('', 'on', 'off') then
+    raise exception using errcode = '22023', message = 'ripresa.install_harden_defaults: must be on or off';
+  end if;
+  if v_harden = 'on' then
+    alter default privileges revoke execute on functions from public;
+    alter default privileges revoke usage on types from public;
+  end if;
+end $$;
 
--- The end-of-install assertion: an install that would leave anything in Ripresa's schemas open to
--- PUBLIC fails. Upgrades (E17) end with the same check; scripts/check-sql.sh and the access-matrix
--- test make it too.
+-- The end-of-install assertion: an install or upgrade that would leave anything in Ripresa's
+-- schemas open to PUBLIC fails (42501). scripts/check-sql.sh and the access-matrix test make the
+-- same check.
 do $$
 declare
   v_open text;
@@ -60,12 +79,6 @@ begin
     from pg_type as t
     where t.typnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
       and has_type_privilege('public', t.oid, 'usage')
-    union all
-    select 'default privileges of ' || current_user
-    where not exists (
-      select 1 from pg_default_acl as d
-      where d.defaclrole = current_user::regrole and d.defaclnamespace = 0 and d.defaclobjtype = 'f'
-        and not exists (select 1 from aclexplode(d.defaclacl) as a where a.grantee = 0))
   ) as x;
   if v_open is not null then
     raise exception using errcode = '42501',

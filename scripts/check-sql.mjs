@@ -8,8 +8,9 @@
 //                dblink). The functions in ALLOW are the exceptions, each with its reason.
 //   definer      Every ripresa_v1 function is SECURITY DEFINER with
 //                search_path = pg_catalog, ripresa, pg_temp; no ripresa function is.
-//   public       PUBLIC holds no privilege on the schemas or anything in them, and the owner's
-//                default privileges give PUBLIC no EXECUTE on functions created later.
+//   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
+//                (The owner's default privileges are the deployment's: the install doesn't
+//                change them unless asked to, so they aren't checked.)
 //
 // Usage: node scripts/check-sql.mjs --url <database url>   check that database's engine
 //        node scripts/check-sql.mjs                        install sql/ripresa into a scratch
@@ -196,11 +197,8 @@ async function check(client) {
       where n.nspname = any ($1)
         and case when c.relkind = 'S' then has_sequence_privilege('public', c.oid, 'usage,select,update') end
      union all
-     select 'default privileges of ' || n.nspowner::regrole::text from pg_namespace n
-      where n.nspname = 'ripresa_v1' and not exists (
-        select 1 from pg_default_acl d
-         where d.defaclrole = n.nspowner and d.defaclnamespace = 0 and d.defaclobjtype = 'f'
-           and not exists (select 1 from aclexplode(d.defaclacl) a where a.grantee = 0))
+     select 'type ' || t.oid::regtype::text from pg_type t join pg_namespace n on n.oid = t.typnamespace
+      where n.nspname = any ($1) and has_type_privilege('public', t.oid, 'usage')
      order by 1`,
     [SCHEMAS],
   );

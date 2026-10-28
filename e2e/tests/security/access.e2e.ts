@@ -212,17 +212,27 @@ test('configure_grants converges, and a function created after install is execut
       { action: 'revoke', grantee: 'PUBLIC', privilege: 'usage', object: 'schema ripresa_v1' },
     ]);
 
-    // A function the owner creates later: PUBLIC can't call it, and neither can any role.
+    // A function the owner creates later, outside an install or upgrade: the install left the
+    // owner's default privileges alone, so PostgreSQL's default gives PUBLIC EXECUTE on it until
+    // the next configure_grants revokes it (or ripresa.install_harden_defaults, an opt-in, closes
+    // that window: install.e2e.ts).
     await db.query(`create function ripresa_v1.added_later() returns int language sql security definer
                     set search_path = pg_catalog, ripresa, pg_temp as $$ select 1 $$`);
     await db.query('create function ripresa.added_later_internal() returns int language sql as $$ select 1 $$');
     const can = (grantee: string, fn: string) =>
       db.one<{ ok: boolean }>("select has_function_privilege($1, $2, 'execute') as ok", [grantee, fn]).then((r) => r.ok);
     for (const grantee of ['public', producer, worker]) {
+      expect(await can(grantee, 'ripresa_v1.added_later()')).toBe(true);
+      expect(await can(grantee, 'ripresa.added_later_internal()')).toBe(true);
+    }
+    expect(await configure(db, {})).toEqual([
+      { action: 'revoke', grantee: 'PUBLIC', privilege: 'execute', object: 'function ripresa.added_later_internal()' },
+      { action: 'revoke', grantee: 'PUBLIC', privilege: 'execute', object: 'function ripresa_v1.added_later()' },
+    ]);
+    for (const grantee of ['public', producer, worker]) {
       expect(await can(grantee, 'ripresa_v1.added_later()')).toBe(false);
       expect(await can(grantee, 'ripresa.added_later_internal()')).toBe(false);
     }
-    expect(await configure(db, {})).toEqual([]);
     expect(await can(worker, 'ripresa_v1.added_later()')).toBe(false);
     // Placing it in the role map is what gives it to a role.
     await db.query("insert into ripresa.role_functions (role, function_name) values ('worker', 'added_later')");
@@ -256,7 +266,7 @@ test('configure_grants converges, and a function created after install is execut
     const audit = await db.query<{ actor: string; details: { mapping: unknown; changes: number } }>(
       "select actor, details from ripresa.audit where action = 'configure_grants' order by at, id",
     );
-    expect(audit.map((a) => a.details.changes)).toEqual([first.length, 0, 3, 0, 1, revoked.length]);
+    expect(audit.map((a) => a.details.changes)).toEqual([first.length, 0, 3, 2, 1, revoked.length]);
     expect(audit.at(-1)).toEqual({ actor: 'ripresa', details: { mapping: { worker: [worker] }, changes: revoked.length, reason: null } });
   });
 });

@@ -91,6 +91,35 @@ test('the install records the source hash it is given, and rejects malformed ins
   });
 });
 
+test("the install leaves the owner's default privileges alone, unless install_harden_defaults asks", { timeout: 120_000 }, async () => {
+  const afterInstall = async (settings: Record<string, string>) =>
+    withScratch(async (scratch) => {
+      await scratch.install(settings);
+      const owner = await scratch.session(true);
+      // The owner's own objects outside Ripresa, created after the install.
+      await owner.query('create schema app');
+      await owner.query('create function app.f() returns int language sql as $$ select 1 $$');
+      await owner.query('create type app.t as (n int)');
+      const { rows } = await owner.query<{ fn: boolean; type: boolean; defaults: number }>(
+        `select has_function_privilege('public', 'app.f()', 'execute') as fn, has_type_privilege('public', 'app.t', 'usage') as type,
+                (select count(*)::int from pg_default_acl d where d.defaclrole = current_user::regrole) as defaults`,
+      );
+      // Ripresa's own schemas are closed either way.
+      const open = await owner.query(
+        `select p.oid::regprocedure::text from pg_proc p
+          where p.pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace) and has_function_privilege('public', p.oid, 'execute')`,
+      );
+      expect(open.rows).toEqual([]);
+      return rows[0];
+    });
+  expect(await afterInstall({})).toEqual({ fn: true, type: true, defaults: 0 });
+  expect(await afterInstall({ 'ripresa.install_harden_defaults': 'on' })).toEqual({ fn: false, type: false, defaults: 2 });
+  await withScratch(async (scratch) => {
+    const err = await sqlError(scratch.install({ 'ripresa.install_harden_defaults': 'yes' }));
+    expect(err).toMatchObject({ code: '22023', message: 'ripresa.install_harden_defaults: must be on or off' });
+  });
+});
+
 test('hello checks the caller protocol and describes the installation', async ({ db }) => {
   const ok = await db.one('select * from ripresa_v1.hello(1, $1)', [
     JSON.stringify({ sdk: 'ripresa-python', version: '0.1.0', future_key: { any: ['thing'] } }),
