@@ -4,7 +4,7 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 
 | Guarantee | What | Scenarios |
 |---|---|---|
-| T1 | At most one live lease per task; only the current epoch changes a running task | `fencing/clock-jumps-back`, `fencing/clock-jumps-forward`, `fencing/paused-past-lease`; pending: `fencing/lost-reply-replayed` |
+| T1 | At most one live lease per task; only the current epoch changes a running task | `fencing/clock-jumps-back`, `fencing/clock-jumps-forward`, `fencing/lost-reply-replayed`, `fencing/paused-past-lease` |
 | T2 | A holder checkpoint commits only through the fence, under the task row lock; first write wins (the resolver half waits for E06) | `fencing/paused-past-lease`, `lifecycle/two-steps`, `recovery/kill-after-checkpoint`, `replay/renamed-step-quarantines`, `replay/unreplayed-checkpoint-quarantines`, `retries/caught-step-failure` |
 | T3 | Fencing holds whatever the clock does; the clock only decides who wins near expiry | `fencing/clock-jumps-back`, `fencing/clock-jumps-forward`, `fencing/paused-past-lease` |
 | T4 | Every wait resolves exactly once, with outcome value, timeout or cancelled | waits for E06 (waits, mailboxes, child workflows): instructions `wait`, `send`, `receive` |
@@ -12,22 +12,22 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 | T6 | A parent waiting for its children is woken exactly once, with every child's result | waits for E06: instruction `spawn` and a child wait |
 | T7 | Cancelling a task cancels every descendant, level by level | waits for E06: instruction `spawn` |
 | T8 | No task runs before its run_at, nor after a durable sleep before its wake time | `codec/timestamps`, `lifecycle/delayed-enqueue`, `lifecycle/run-at-in-the-past`, `recovery/kill-after-sleep`, `sleep/durable-sleep`, `sleep/sleep-until`, `timeouts/enqueue-delay`, `timeouts/sleep-durations` |
-| T9 | Epochs only increase; attempts are numbered 1..epoch; an attempt's outcome is written once | `fencing/clock-jumps-forward`, `fencing/paused-past-lease`, `lifecycle/two-steps`, `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-effect`, `recovery/kill-before-complete`, `recovery/kill-before-step`, `retries/retryable-then-success`, `sleep/durable-sleep` |
+| T9 | Epochs only increase; attempts are numbered 1..epoch; an attempt's outcome is written once | `fencing/clock-jumps-forward`, `fencing/lost-reply-replayed`, `fencing/paused-past-lease`, `lifecycle/two-steps`, `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-effect`, `recovery/kill-before-complete`, `recovery/kill-before-step`, `retries/retryable-then-success`, `sleep/durable-sleep` |
 | T10 | Only failed attempts and lost leases use up max_attempts; suspending or releasing never does | `recovery/kill-after-sleep`, `retries/attempts-exhausted`, `retries/retryable-then-success`, `shutdown/release-running-task`, `sleep/durable-sleep`, `timeouts/sleep-durations`; pending: `recovery/lost-lease-uses-recovery-budget` |
-| T11 | A committed task is never lost: every task finishes, even when every worker crashes | `cancel/requested-then-lease-expires`, `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-complete`, `recovery/kill-after-effect`, `recovery/kill-after-sleep`, `recovery/kill-before-complete`, `recovery/kill-before-step`, `shutdown/idle-worker`, `shutdown/release-running-task`; pending: `fencing/lost-reply-replayed`, `recovery/lost-lease-uses-recovery-budget` |
+| T11 | A committed task is never lost: every task finishes, even when every worker crashes | `cancel/requested-then-lease-expires`, `fencing/lost-reply-replayed`, `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-complete`, `recovery/kill-after-effect`, `recovery/kill-after-sleep`, `recovery/kill-before-complete`, `recovery/kill-before-step`, `shutdown/idle-worker`, `shutdown/release-running-task`; pending: `recovery/lost-lease-uses-recovery-budget` |
 | T12 | A rolled-back enqueue never becomes visible and leaves its idempotency key free | `enqueue/rolled-back` |
 | T13 | Terminal states are stable, except for an administrator's resume and retention | `cancel/finished-task`, `cancel/scheduled-task`, `lifecycle/two-steps`, `recovery/kill-after-complete`, `retries/attempts-exhausted`, `retries/non-retryable` |
 | T14 | Flow-control slots are never over-allocated | waits for E09 (flow control): slot refill and held tasks |
 | T15 | Slots are freed with the attempt, and a dead holder's slot by the first reaper pass | waits for E09 |
 | T16 | A task held by flow control is eventually admitted | waits for E09 |
-| T17 | Every accepted value can be processed by every conforming SDK | `codec/integers-out-of-range`, `codec/integers`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/timestamps`, `codec/unicode`, `timeouts/deadlines`, `timeouts/enqueue-delay`; pending: `codec/fractions-beyond-safe-range`, `codec/timestamp-values` |
+| T17 | Every accepted value can be processed by every conforming SDK | `codec/fractions-beyond-safe-range`, `codec/integers-out-of-range`, `codec/integers`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/timestamps`, `codec/unicode`, `timeouts/deadlines`, `timeouts/enqueue-delay`; pending: `codec/timestamp-values` |
 | T18 | Each state has its predicate (finish time, lease columns, attempts) | `lifecycle/delayed-enqueue`, `lifecycle/empty-handler`, `lifecycle/two-steps`, `replay/renamed-step-quarantines`, `replay/unreplayed-checkpoint-quarantines` |
 | T19 | A pending cancellation ends the task on every exit but complete | `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`; pending: `cancel/forced-one-lease-after-request` |
 | T20 | One bad row never blocks another: tick quarantines it and carries on | no runner behaviour: an engine property, tested by the workbench (E05, E15) |
 | T21 | External side effects are at least once (stated, not guaranteed away) | `fencing/paused-past-lease`, `recovery/kill-after-effect`, `retries/uncaught-step-failure-reruns` |
 | T22 | Notifications are hints: losing or duplicating one costs only latency | waits for E07 (the SDK listener and poll-only mode) |
 | T23 | An idempotent enqueue returns the original task while the key's reservation lives | `enqueue/idempotency-key`, `enqueue/rolled-back` |
-| codec | Codec round trips: Unicode and escapes, integers at ±(2^53 − 1) and beyond, nesting at the depth limit, null versus absent, timestamps | `codec/integers-out-of-range`, `codec/integers`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/timestamps`, `codec/unicode`; pending: `codec/fractions-beyond-safe-range`, `codec/timestamp-values` |
+| codec | Codec round trips: Unicode and escapes, integers at ±(2^53 − 1) and beyond, nesting at the depth limit, null versus absent, timestamps | `codec/fractions-beyond-safe-range`, `codec/integers-out-of-range`, `codec/integers`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/timestamps`, `codec/unicode`; pending: `codec/timestamp-values` |
 | timeouts | Durations of zero, negative, NaN, infinite and huge, in enqueue delays, deadlines and sleeps | `codec/timestamps`, `sleep/sleep-until`, `timeouts/deadlines`, `timeouts/enqueue-delay`, `timeouts/sleep-durations` |
 | retries | Retries, retry delays, exhausted attempts, non-retryable errors, caught and uncaught step failures | `retries/attempts-exhausted`, `retries/caught-step-failure`, `retries/non-retryable`, `retries/retryable-then-success`, `retries/uncaught-step-failure-reruns` |
 | cancellation | Cancelling scheduled, running and finished tasks, on every exit path | `cancel/finished-task`, `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`; pending: `cancel/forced-one-lease-after-request` |
@@ -41,9 +41,7 @@ Written to the coordinator's decisions, which the engine on this branch doesn't 
 | Scenario | Waits for |
 |---|---|
 | `cancel/forced-one-lease-after-request` | forced cancellation (OI-7), from ws/hot-path |
-| `codec/fractions-beyond-safe-range` | the numeric profile (STATUS: numbers, finite with |n| <= 2^53 - 1, fractions too), from the engine fixer |
 | `codec/timestamp-values` | a coordinator decision on how SDKs encode timestamp values inside JSON |
-| `fencing/lost-reply-replayed` | replayed answers for lease-owned calls (OI-15), from the engine fixer |
 | `recovery/lost-lease-uses-recovery-budget` | the recovery budget (STATUS, revised OI-14): losses and max_losses |
 
 ## Fields left out of goldens

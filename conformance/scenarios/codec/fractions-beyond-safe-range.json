@@ -7,10 +7,6 @@
     "codec",
     "T17"
   ],
-  "pending": {
-    "waits_for": "the numeric profile (STATUS: numbers, finite with |n| <= 2^53 - 1, fractions too), from the engine fixer",
-    "reason": "the base engine still accepts any finite fraction"
-  },
   "queues": {
     "q": {
       "default_retry": {

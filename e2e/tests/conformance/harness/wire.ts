@@ -269,8 +269,11 @@ class Connection {
       this.#observe(type, msg.subarray(5));
       if (this.#losing !== undefined && type === 'Z') {
         // The server answered and committed; the client never hears it: its connection just dies.
+        // A clean close, not a reset: node-postgres never noticed a reset that followed the replies
+        // it had already read (ParseComplete, BindComplete, RowDescription), and waited forever
+        // (macOS, Node 24, pg 8.23); a close reaches it as "Connection terminated unexpectedly".
         this.#losing = undefined;
-        this.#client.resetAndDestroy();
+        this.#client.destroy();
         this.#server.destroy();
         return;
       }

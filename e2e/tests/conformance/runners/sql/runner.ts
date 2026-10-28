@@ -90,14 +90,22 @@ class Conflict extends Error {
   }
 }
 
-/** Errors after which the same call is simply sent again: a lost connection, a deadlock, a serialization failure. */
+/**
+ * Errors after which the same call is sent again: a lost connection (the socket's error, such as
+ * ECONNRESET, or the server's class 08 or 57P01), a deadlock, a serialization failure. Every engine
+ * call is its own transaction, and a lease-owned call repeated after its first run committed gets
+ * that run's answer (OI-15, contract section 3), so the repeat is safe even when the first run's
+ * reply was lost.
+ */
 function retriable(error: unknown): boolean {
-  const code = sqlstate(error);
-  return code === undefined || code.startsWith('08') || code === '57P01' || code === '40001' || code === '40P01';
+  if (!(error instanceof pg.DatabaseError)) return true; // the connection failed, not the statement
+  const code = sqlstate(error) ?? '';
+  return code.startsWith('08') || code === '57P01' || code === '40001' || code === '40P01';
 }
 
+/** The SQLSTATE of an error the server sent; undefined for anything else (a socket's ECONNRESET). */
 function sqlstate(error: unknown): string | undefined {
-  return (error as { code?: string }).code;
+  return error instanceof pg.DatabaseError ? error.code : undefined;
 }
 
 export class SqlRunner {
