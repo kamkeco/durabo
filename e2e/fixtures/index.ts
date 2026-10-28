@@ -16,6 +16,7 @@ import { type InvariantFixture, invariantFixture } from './invariants.ts';
 import { type NetworkFixture, networkFixture } from './network.ts';
 import { type ProcessFixture, processFixture } from './processes.ts';
 import { type SessionsFixture, sessionsFixture } from './sessions.ts';
+import { type TypeScriptFixture, typescriptFixture } from './typescript.ts';
 
 export { expect } from 'e2e';
 export type { TestDb } from './db.ts';
@@ -33,7 +34,8 @@ const fixtures = base
   .extend<SessionsFixture>(sessionsFixture) // sessions: step-by-step sessions, lock waits, gates
   .extend<LedgerFixture>(ledgerFixture) // fx: the side-effect ledger
   .extend<InvariantFixture>(invariantFixture) // invariants: SQL invariants, now or in the background
-  .extend<ProcessFixture>(processFixture); // procs: managed process groups
+  .extend<ProcessFixture>(processFixture) // procs: managed process groups
+  .extend<TypeScriptFixture>(typescriptFixture); // typescript: TypeScript SDK workers and scripts
 
 export type RipresaFixtures = DbFixture &
   NetworkFixture &
@@ -41,7 +43,8 @@ export type RipresaFixtures = DbFixture &
   SessionsFixture &
   LedgerFixture &
   InvariantFixture &
-  ProcessFixture;
+  ProcessFixture &
+  TypeScriptFixture;
 
 /** A failing test's error carries what the fixtures saw: process logs, proxy modes, lock waits. */
 export const test = withFailureEvidence(fixtures);

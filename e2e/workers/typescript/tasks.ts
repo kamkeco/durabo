@@ -1,0 +1,203 @@
+// Tasks the TypeScript SDK's e2e tests run. Side effects are recorded in the e2e ledger (e2e.fx,
+// the `fx` fixture), each on its own connection to FX_URL, the way a call to an external API
+// lands, so tests count executions exactly. An effect is named `<task_id>/<step>`, with the phase
+// `done` (or `start`, `end`, `cancelled`) and the epoch as its attempt.
+
+import { setTimeout as delay } from 'node:timers/promises';
+
+import pg from 'pg';
+
+import { connect, type Context, NonRetryableError, rethrowControlFlow } from '../../../sdk/typescript/src/index.ts';
+
+export const app = connect();
+
+const FX_URL = process.env.FX_URL ?? app.url;
+const fxPool = new pg.Pool({ connectionString: FX_URL, max: 4, application_name: 'ripresa-ts-fx' });
+fxPool.on('error', () => undefined);
+
+export async function closeFx(): Promise<void> {
+  await fxPool.end();
+}
+
+/**
+ * Records `<task_id>/<step>` in `phase`; returns how often the task has recorded it. Fenced effects
+ * first check the lease by the local deadline (ctx.ensureLease()), the way production code should
+ * guard an external call.
+ */
+export async function fx(ctx: Context, step: string, phase = 'done', options: { fenced?: boolean; detail?: unknown } = {}): Promise<number> {
+  if (options.fenced !== false) ctx.ensureLease();
+  const effect = `${ctx.taskId}/${step}`;
+  await fxPool.query('select e2e.fx_record($1, $2, $3, $4, $5, $6::jsonb)', [
+    effect, phase, ctx.taskId, ctx.epoch, process.pid, JSON.stringify(options.detail ?? null),
+  ]);
+  const { rows } = await fxPool.query<{ n: number }>('select count(*)::int as n from e2e.fx where effect = $1 and phase = $2', [effect, phase]);
+  return rows[0]?.n ?? 0;
+}
+
+/** A slice of a slow step that doesn't yield: `blocking` sleeps the thread, `busy` spins the CPU. */
+function work(body: string, ms: number): void {
+  if (body === 'blocking') {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } else {
+    const end = performance.now() + ms;
+    while (performance.now() < end) {
+      // spin
+    }
+  }
+}
+
+interface Slow {
+  readonly stepMs: number;
+  readonly body?: 'async' | 'blocking' | 'busy';
+  readonly recordCancel?: boolean;
+}
+
+/** s1, then a slow s2 (awaiting a timer, blocking the event loop, or spinning), then an unstepped s3. */
+export const slow = app.task<Slow, { ok: boolean; epoch: number }>('slow', { queue: 'fencing' }, async (ctx, p) => {
+  await ctx.step('s1', () => fx(ctx, 's1'));
+  await ctx.step('s2', async ({ signal }) => {
+    await fx(ctx, 's2', 'start');
+    const body = p.body ?? 'async';
+    try {
+      if (body === 'async') {
+        const started = Date.now();
+        while (Date.now() - started < p.stepMs) await delay(100, undefined, { signal });
+      } else {
+        work(body, p.stepMs); // the whole step without yielding once
+      }
+    } catch (err) {
+      if (p.recordCancel) await fx(ctx, 's2', 'cancelled', { fenced: false });
+      throw err;
+    }
+    await fx(ctx, 's2', 'end');
+    return 2;
+  });
+  await fx(ctx, 's3');
+  return { ok: true, epoch: ctx.epoch };
+});
+
+/** User code that catches around a durable sleep: swallowing it, converting it, or returning. */
+export const swallow = app.task<{ ms?: number; mode?: 'swallow' | 'convert' | 'return' }, string>('swallow', { queue: 'flow' }, async (ctx, p) => {
+  await ctx.step('t0', () => fx(ctx, 't0'));
+  try {
+    await ctx.sleep(p.ms ?? 1500);
+  } catch (err) {
+    await fx(ctx, 'caught', 'done', { fenced: false, detail: { name: (err as Error).name } });
+    if (p.mode === 'convert') throw new Error('a suspension turned into an error');
+    if (p.mode === 'return') return 'returned early';
+  }
+  try {
+    await ctx.step('after', () => fx(ctx, 'after'));
+  } catch (err) {
+    await fx(ctx, 'caught-after', 'done', { fenced: false, detail: { name: (err as Error).name } });
+  }
+  return 'done';
+});
+
+/** Code that changed between attempts: the replay meets step b where the history has a. */
+export const diverge = app.task<{ ms?: number }, string>('diverge', { queue: 'flow' }, async (ctx, p) => {
+  await ctx.step(ctx.epoch === 1 ? 'a' : 'b', () => 1);
+  await ctx.sleep(p.ms ?? 200);
+  return 'unreachable after the change';
+});
+
+/** The same step name three times, with a replay in the middle: 1, 2, 3 and distinct keys. */
+export const repeat = app.task<{ ms?: number }, number[]>('repeat', { queue: 'flow' }, async (ctx, p) => {
+  const x = (): Promise<number> => ctx.step('x', () => fx(ctx, 'x', 'done', { detail: ctx.idempotencyKey('x') }));
+  const values = [await x(), await x()];
+  await ctx.sleep(p.ms ?? 300);
+  values.push(await x());
+  return values;
+});
+
+/** A step that fails twice before it works, and one that always outlives its timeout. */
+export const retrying = app.task<Record<string, never>, { flaky: number; timedOut: boolean }>('retrying', { queue: 'flow' }, async (ctx) => {
+  const flaky = await ctx.step('flaky', async () => {
+    const n = await fx(ctx, 'flaky');
+    if (n < 3) throw new Error(`attempt ${n} failed`);
+    return n;
+  }, { retry: { maxAttempts: 3, delayMs: 100 } });
+  let timedOut = false;
+  try {
+    await ctx.step('hangs', async ({ signal }) => {
+      await fx(ctx, 'hangs', 'start');
+      await delay(5_000, undefined, { signal });
+      return 0;
+    }, { retry: { maxAttempts: 2, delayMs: 0 }, timeoutMs: 300 });
+  } catch (err) {
+    rethrowControlFlow(err);
+    timedOut = true;
+  }
+  return { flaky, timedOut };
+});
+
+/** A step failure the handler catches and moves past: a replay must see the failure again. */
+export const caught = app.task<{ ms?: number }, string>('caught', { queue: 'flow' }, async (ctx, p) => {
+  let outcome: string;
+  try {
+    outcome = await ctx.step('x', async () => {
+      const n = await fx(ctx, 'x');
+      if (n === 1) throw new Error('the first call fails');
+      return 'success';
+    });
+  } catch (err) {
+    rethrowControlFlow(err);
+    outcome = 'caught';
+  }
+  await ctx.sleep(p.ms ?? 200);
+  await ctx.step('y', () => fx(ctx, 'y'));
+  return outcome;
+});
+
+/** More checkpoints than a page, so the replay prefetches several pages. */
+export const manySteps = app.task<{ n: number }, { total: number; last: number }>('many_steps', { queue: 'flow' }, async (ctx, p) => {
+  let total = 0;
+  for (let i = 0; i < p.n; i += 1) total += await ctx.step(`s${i}`, async () => (await fx(ctx, 's')) * 0 + i);
+  await ctx.sleep(200);
+  const last = await ctx.step('last', () => fx(ctx, 'last'));
+  return { total, last };
+});
+
+/** Sleeps until an absolute time, given as ISO 8601 text with an offset. */
+export const until = app.task<{ at: string }, string>('until', { queue: 'flow' }, async (ctx, p) => {
+  await ctx.step('before', () => fx(ctx, 'before'));
+  await ctx.sleepUntil(p.at);
+  await ctx.step('after', () => fx(ctx, 'after'));
+  return 'woke';
+});
+
+/** Records start and end around a wait; after a release (epoch > 1) it waits `thenMs`. */
+export const hold = app.task<{ ms: number; thenMs?: number; name?: string }, string>('hold', { queue: 'slots' }, async (ctx, p) => {
+  const name = p.name ?? 'hold';
+  await fx(ctx, name, 'start');
+  await delay(ctx.epoch === 1 ? p.ms : (p.thenMs ?? p.ms), undefined, { signal: ctx.signal });
+  await fx(ctx, name, 'end');
+  return 'held';
+});
+
+/** Waits in a step until cancelled; records the abort. */
+export const cancellable = app.task<Record<string, never>, string>('cancellable', { queue: 'basic' }, async (ctx) => {
+  await ctx.step('s1', () => fx(ctx, 's1'));
+  await ctx.step('wait', async ({ signal }) => {
+    await fx(ctx, 'wait', 'start');
+    try {
+      await delay(60_000, undefined, { signal });
+    } catch (err) {
+      await fx(ctx, 'wait', 'cancelled', { fenced: false, detail: { reason: String((signal.reason as Error | undefined)?.name) } });
+      throw err;
+    }
+    return 0;
+  });
+  return 'not cancelled';
+});
+
+export const add = app.task<{ a: number; b: number }, { sum: number }>('add', { queue: 'basic' }, async (ctx, p) => {
+  const sum = await ctx.step('add', () => p.a + p.b);
+  return { sum };
+});
+
+export const fails = app.task<{ nonRetryable?: boolean }, never>('fails', { queue: 'basic', maxAttempts: 2, retry: { kind: 'fixed', delayMs: 0 } }, async (ctx, p) => {
+  await fx(ctx, 'fails');
+  if (p.nonRetryable) throw new NonRetryableError('this payload can never work');
+  throw new Error('boom');
+});

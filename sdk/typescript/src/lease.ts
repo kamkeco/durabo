@@ -157,7 +157,8 @@ export class Leases {
       transition(this.words, lease.slot, lease.gen, DEADLINE);
       return this.state(lease);
     }
-    return REASON_OF[state] ?? 'done';
+    const reason = REASON_OF[state];
+    return reason === undefined ? 'done' : reason;
   }
 
   /** Stops the thread: no more renewals. Waits up to `timeoutMs`, then terminates it. */
