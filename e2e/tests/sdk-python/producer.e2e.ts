@@ -117,6 +117,12 @@ test.describe('python sdk: producers', () => {
     });
   });
 
+  test("a worker on the application's loop gives back its default executor and SIGTERM handler when it stops", { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('producer.py', ['hooks']);
+    expect(run.code).toBe(0);
+    expect(parse(run.stdout)).toEqual({ sum: 3, factory: true, executor: true, sigterm: ['app'] });
+  });
+
   test('migrate installs the engine into an empty database, then refuses another protocol', { timeout: 60_000 }, async ({ python }) => {
     const name = `t_${Date.now()}_pymig${randomBytes(3).toString('hex')}`;
     await admin((c) => c.query(`create database "${name}"`));

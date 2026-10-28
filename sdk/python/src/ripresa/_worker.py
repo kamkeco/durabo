@@ -8,6 +8,7 @@ one dedicated connection in the renewal thread. Nothing else opens connections.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import os
@@ -188,8 +189,11 @@ class Worker:
         ticker: asyncio.Task[None] | None = None
         # Work a handler starts and doesn't await is user code of its attempt too.
         previous_factory = loop.get_task_factory()
+        previous_executor: object = getattr(loop, "_default_executor", None)  # restored when the worker stops
+        default_executor = CountingExecutor(thread_name_prefix="ripresa-default")
         loop.set_task_factory(task_factory(previous_factory))
-        loop.set_default_executor(CountingExecutor(thread_name_prefix="ripresa-default"))
+        loop.set_default_executor(default_executor)
+        previous_signals: dict[signal.Signals, Any] = {}
         try:
             check_protocol((await self.fetch(PROTOCOL_RANGE, ()))[0])
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
@@ -202,6 +206,7 @@ class Worker:
             if self.handle_signals and threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):
                     try:
+                        previous_signals[sig] = getattr(loop, "_signal_handlers", {}).get(sig)
                         loop.add_signal_handler(sig, self._request_stop)
                         signals.append(sig)
                     except (NotImplementedError, RuntimeError):
@@ -217,7 +222,12 @@ class Worker:
             await self._shutdown(ticker)
             for sig in signals:
                 loop.remove_signal_handler(sig)
+                _restore_signal(loop, sig, previous_signals.get(sig))
             loop.set_task_factory(previous_factory)
+            if getattr(loop, "_default_executor", None) is default_executor:
+                with contextlib.suppress(AttributeError):
+                    setattr(loop, "_default_executor", previous_executor)  # noqa: B010 - asyncio has no other way back
+                default_executor.shutdown(wait=False)
 
     # -- database ------------------------------------------------------------------------------
 
@@ -668,3 +678,14 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> A
         return task.fn(ctx, payload)
     finally:
         run.lease.end(work)
+
+
+def _restore_signal(loop: asyncio.AbstractEventLoop, sig: signal.Signals, previous: Any) -> None:
+    """Gives the application back the asyncio signal handler the worker replaced, if it had one."""
+    callback = getattr(previous, "_callback", None)
+    if callback is None or getattr(previous, "_cancelled", False):
+        return
+    try:
+        loop.add_signal_handler(sig, callback, *getattr(previous, "_args", ()))
+    except (NotImplementedError, RuntimeError, ValueError):
+        wlog.warning("could not restore the application's handler for %s", sig.name)

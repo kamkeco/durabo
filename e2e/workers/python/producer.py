@@ -5,6 +5,7 @@ producer.py profile     values outside the value profile, against an unreachable
 producer.py api         enqueue_many, idempotency keys, result, cancel and info
 producer.py mapping     what the engine refuses past the local checks, and transient retries
 producer.py versions    timestamps from other SDKs, a step, a sleep and a typed result (any Python)
+producer.py hooks       a worker on the application's loop gives its executor and SIGTERM handler back
 producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
 """
 
@@ -16,9 +17,11 @@ import json
 import math
 import os
 import shutil
+import signal
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -210,6 +213,28 @@ async def mapping() -> dict[str, Any]:
     return out
 
 
+async def hooks() -> dict[str, Any]:
+    """An application's own default executor and SIGTERM handler on the loop a worker runs on: both
+    are its again once the worker has stopped."""
+    loop = asyncio.get_running_loop()
+    mine = ThreadPoolExecutor(1, thread_name_prefix="app")
+    loop.set_default_executor(mine)
+    terms: list[str] = []
+    loop.add_signal_handler(signal.SIGTERM, terms.append, "app")
+    worker = app.worker(queues=["basic"], concurrency=1, lease=2, poll_interval=0.1)
+    running = asyncio.ensure_future(worker.run())
+    out: dict[str, Any] = {"sum": (await (await add_async.enqueue({"a": 1, "b": 2})).result(timeout=15))["sum"]}
+    worker.stop()
+    await running
+    out["factory"] = loop.get_task_factory() is None
+    out["executor"] = getattr(loop, "_default_executor", None) is mine
+    os.kill(os.getpid(), signal.SIGTERM)
+    await asyncio.sleep(0.2)
+    out["sigterm"] = terms
+    await app.close()
+    return out
+
+
 async def versions() -> dict[str, Any]:
     """On the Python this script runs on, through the worker serving basic and flow: timestamps as
     other SDKs and PostgreSQL write them, a step, a durable sleep_until and a typed result."""
@@ -316,7 +341,8 @@ def main() -> int:
         return migrate(sys.argv[2])
     if command == "migrate_retry":
         return migrate_retry(sys.argv[2], sys.argv[3])
-    scenario = {"tx": tx, "profile": profile, "api": api, "mapping": mapping, "versions": versions}[command]
+    scenarios = {"tx": tx, "profile": profile, "api": api, "mapping": mapping, "versions": versions, "hooks": hooks}
+    scenario = scenarios[command]
     print(json.dumps(asyncio.run(scenario()), default=str))
     return 0
 
