@@ -41,7 +41,13 @@ end $$;
 -- Claims up to p_limit ready tasks of p_queue whose (task, handler_version) is in p_capabilities,
 -- in claim order: claim_rank, then run_at, then id. p_lease_ms defaults to the queue's
 -- default_lease_ms. A paused or unknown queue returns nothing. A head past its start or total
--- deadline is failed instead of claimed, at most 100 per call.
+-- deadline is failed instead of claimed, at most 100 per call. A claim gives up after 100 heads it
+-- couldn't take (another transaction holds them or a row they need, or they are no longer ready),
+-- so locked work can't turn it into a walk of the backlog; its rows then carry more = true, which
+-- tells the caller to claim again at once.
+--
+-- The claimed rows are returned at the end, read back by id, so that every row carries the call's
+-- final more.
 --
 -- Every statement is static, with LIMIT only as the constant 1, planned once per session
 -- (force_generic_plan), never compiled (jit off), and planned without sequential scans, bitmap
@@ -53,7 +59,8 @@ create function ripresa_v1.claim(
 returns table (
   task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text,
   task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int,
-  enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz)
+  enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz,
+  more boolean)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -99,6 +106,13 @@ declare
   v_task ripresa.tasks;
   v_claimed int := 0;
   v_expired int := 0;
+  -- Heads it couldn't take, and whether it gave up on them.
+  v_misses int := 0;
+  v_more boolean := false;
+  -- The claimed tasks, in claim order, with the time each lease runs from and its expiry.
+  v_out uuid[] := '{}';
+  v_out_at timestamptz[] := '{}';
+  v_out_expires timestamptz[] := '{}';
   v_which text;
 begin
   if p_worker_id is null then
@@ -219,26 +233,18 @@ begin
       values (v_task.id, v_task.epoch, p_worker_id, v_at)
       on conflict (task_id, epoch) do nothing;
 
-      task_id := v_task.id;
-      epoch := v_task.epoch;
-      lease_token := v_task.lease_token;
-      lease_expires_at := v_expires;
-      queue := v_task.queue;
-      task := v_task.task;
-      handler_version := v_task.handler_version;
-      payload := v_task.payload;
-      headers := v_task.headers;
-      failures := v_task.failures;
-      max_attempts := v_task.max_attempts;
-      enqueued_at := v_task.enqueued_at;
-      parent_id := v_task.parent_id;
-      root_id := v_task.root_id;
-      deadline_at := least(v_task.attempt_deadline_at, v_task.total_deadline_at);
-      -- The database time the lease runs from: lease_expires_at = now + the lease.
-      now := v_at;
-      return next;
+      v_out := v_out || v_task.id;
+      v_out_at := v_out_at || v_at;
+      v_out_expires := v_out_expires || v_expires;
       v_claimed := v_claimed + 1;
       exit when v_claimed >= p_limit;
+    end if;
+    if not v_got then
+      v_misses := v_misses + 1;
+      if v_misses >= 100 then
+        v_more := true;
+        exit;
+      end if;
     end if;
 
     -- The next head of this routing key, or none.
@@ -261,5 +267,28 @@ begin
       v_h_id[v_j] := v_h_id[v_k];
       v_k := v_k - 1;
     end if;
+  end loop;
+
+  for i in 1 .. v_claimed loop
+    select * into v_task from ripresa.tasks as t where t.id = v_out[i];
+    task_id := v_task.id;
+    epoch := v_task.epoch;
+    lease_token := v_task.lease_token;
+    lease_expires_at := v_out_expires[i];
+    queue := v_task.queue;
+    task := v_task.task;
+    handler_version := v_task.handler_version;
+    payload := v_task.payload;
+    headers := v_task.headers;
+    failures := v_task.failures;
+    max_attempts := v_task.max_attempts;
+    enqueued_at := v_task.enqueued_at;
+    parent_id := v_task.parent_id;
+    root_id := v_task.root_id;
+    deadline_at := least(v_task.attempt_deadline_at, v_task.total_deadline_at);
+    -- The database time the lease runs from: lease_expires_at = now + the lease.
+    now := v_out_at[i];
+    more := v_more;
+    return next;
   end loop;
 end $$;
