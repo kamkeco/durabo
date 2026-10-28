@@ -207,7 +207,7 @@ The envelope as a whole is one JSON value of the profile: at most 1 MiB, and 64 
 ## 6. What an SDK worker does
 
 1. On start, check `protocol_range()` includes the SDK's protocol, then `register_worker`.
-2. Loop: `claim` up to the number of free slots and run each handler. When nothing was claimed, call `tick` and sleep for its report's `due_in_ms` (from the database clock, so it's right under `ripresa.fake_now` too; never subtract a local clock or `statement_timestamp()` from `next_due_at`), a poll interval, or until a notification (E07), whichever comes first.
+2. Loop: `claim` up to the number of free slots and run each handler; when the claimed rows carry `more = true` (the claim gave up on heads another transaction held, section 7), claim again at once for the slots still free. When nothing was claimed, call `tick` and sleep for its report's `due_in_ms` (from the database clock, so it's right under `ripresa.fake_now` too; never subtract a local clock or `statement_timestamp()` from `next_due_at`), a poll interval, or until a notification (E07), whichever comes first.
 3. Call `tick` at least once a second even when busy, so expired leases are reaped while every worker is occupied. Advisory locks inside `tick` keep concurrent callers from doing the same job twice.
 4. Renew every held lease in one `renew` call every `lease_ms / 3`, on its own connection. On `lost`, abort that handler. On `cancel_requested`, abort it and call `acknowledge_cancel`.
 5. Keep a local deadline: a handler whose lease hasn't been renewed successfully for `2 × lease_ms / 3` is aborted, even if `renew` is hanging. Every connection has socket, keepalive and statement timeouts shorter than `lease_ms / 3`.
