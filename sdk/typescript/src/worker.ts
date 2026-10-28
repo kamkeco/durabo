@@ -255,7 +255,10 @@ export class Worker implements Runtime {
         const claimed = claimedTask(row);
         const lease = leases.acquire(claimed.taskId, claimed.epoch, claimed.leaseToken, sentUs);
         const expires = row.lease_expires_at instanceof Date ? row.lease_expires_at.getTime() : Number.NaN;
-        const run = new Run(this, claimed, lease, expires - this.leaseMs);
+        // The database time the lease was computed from: the claimed row's `now` when the engine
+        // reports it (ws/hot-path), otherwise lease_expires_at minus the lease.
+        const now = row.now instanceof Date ? row.now.getTime() : Number.NaN;
+        const run = new Run(this, claimed, lease, Number.isNaN(now) ? expires - this.leaseMs : now);
         const slot: Slot = { run, done: Promise.resolve() };
         this.#running.set(claimed.taskId, slot);
         this.#bySlot.set(lease.slot, slot);

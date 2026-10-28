@@ -2,7 +2,7 @@
 // put_checkpoint that reports `stored` without the stored value.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { enqueue, taskEffects, taskRow, taskState } from './support.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState } from './support.ts';
 
 const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
 
@@ -21,6 +21,29 @@ test.describe('typescript sdk: unexpected histories', () => {
     ];
     const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => [e.attempt, e.detail]);
     expect(seen).toEqual([[1, expected], [2, expected]]);
+  });
+
+  test("a claimed row's `now`, when the engine reports one, is the claim's database time a replayed sleep is compared with", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    // Without `now` (this engine), lease_expires_at minus the lease is used: flow.e2e.ts covers it.
+    // Wrap claim to add `now`, an hour late: a replayed sleep then counts as over at once.
+    const sig = await db.one<{ args: string; result: string }>(
+      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    );
+    const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
+    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
+    await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result.replace(/\)$/, ', now timestamptz)')}
+      language sql security definer set search_path = pg_catalog, ripresa, pg_temp
+      as $$ select c.*, clock_timestamp() + interval '1 hour' from ripresa_v1.claim_unwrapped(${names}) c $$`);
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'repeat', { ms: 60_000 }); // x, x, sleep 60 s, x
+    await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
+
+    // Cancelled while asleep and resumed: the replay finds the wake time before the claim's `now`.
+    expect((await db.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).s).toBe('cancelled');
+    expect((await db.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@2': 1 });
+    expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['suspended', 'succeeded']);
   });
 
   test('a sleep checkpoint without a readable wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {
