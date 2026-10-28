@@ -106,6 +106,19 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
   }
 });
 
+test('unqualified names in a test database mean public, not the schema named like the test role', async ({ db, procs }) => {
+  // The engine's schema is named like the role (ripresa), which "$user" in the default path finds.
+  await db.query('create schema if not exists ripresa');
+  expect(await db.query('show search_path')).toEqual([{ search_path: 'public' }]);
+  await db.query('create table orders (id int)');
+  const where = "select n.nspname from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = 'orders'";
+  expect(await db.query(where)).toEqual([{ nspname: 'public' }]);
+  // Processes under test get the same default.
+  const worker = await procs.node('worker', join(SCRIPTS_DIR, 'pg-query.ts'), ['show search_path'], { env: { DATABASE_URL: db.url } });
+  expect(await worker.waitForExit({ timeoutMs: 20_000 })).toEqual({ code: 0, signal: null });
+  expect(JSON.parse(worker.output('out'))).toEqual([{ search_path: 'public' }]);
+});
+
 test("the stale cleanup keeps an idle database whose run is alive, and drops a crashed run's", async () => {
   // A live test database nobody is connected to: its test is idle, or a fault cut its sessions.
   const live = await createTestDb();

@@ -521,7 +521,16 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     throw error;
   });
   try {
-    await withAdmin((admin) => admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template.name)}`));
+    await withAdmin(async (admin) => {
+      await admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template.name)}`);
+      // The test role is named ripresa, so the default search path ("$user", public) would resolve
+      // unqualified names to the engine's schema. A database's settings aren't copied from its
+      // template, so each test database gets this one here, before anyone connects to it.
+      await admin.query(`alter database ${quoteIdent(name)} set search_path = public`).catch(async (error: unknown) => {
+        await admin.query(`drop database if exists ${quoteIdent(name)} with (force)`).catch(() => {});
+        throw error;
+      });
+    });
   } catch (error) {
     await releaseDb();
     await template.release();
