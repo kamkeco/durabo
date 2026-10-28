@@ -1,0 +1,225 @@
+# Lint and build, check the DCO sign-offs, and run the e2e suite on every supported PostgreSQL
+# major version.
+# Branch protection should require the "CI passed" job, which fails when any required job fails.
+# Nothing here needs secrets or external services.
+name: CI
+
+on:
+  pull_request:
+  # Other branches are covered by their pull requests.
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  E2E_TELEMETRY_DISABLED: '1'
+
+jobs:
+  lint:
+    name: Lint and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        if: hashFiles('sdk/python/pyproject.toml', 'e2e/workers/python/**') != ''
+      - name: Install ShellCheck
+        run: command -v shellcheck >/dev/null || sudo apt-get install -y -qq shellcheck
+      # Includes actionlint, through Docker.
+      - name: Lint every component
+        run: scripts/lint.sh
+      - name: Build the packages that exist
+        run: .github/scripts/build-packages.sh "$RUNNER_TEMP/dist"
+
+  dco:
+    name: DCO sign-off
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A pull request checks its own commits, and a push the commits since the previous head. With
+      # no usable base (a new branch, a force push whose old head is gone, a manual run), every
+      # commit is checked, apart from those already on the default branch when the run is for
+      # another branch.
+      - name: Check that every commit is signed off
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: .github/scripts/dco-check.sh --github
+
+  e2e:
+    name: e2e (PostgreSQL ${{ matrix.postgres }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every PostgreSQL major version still supported upstream: see
+        # https://www.postgresql.org/support/versioning/. 14 reaches end of life in November 2026,
+        # before 1.0 ships, so it isn't tested.
+        # Remove versions when they reach end of life and add new ones when they're released; this
+        # list is the only place to change.
+        postgres: ['15', '16', '17', '18']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}-alpine
+        env:
+          POSTGRES_USER: ripresa
+          POSTGRES_PASSWORD: ripresa
+          POSTGRES_DB: ripresa
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 256m
+          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # The suite uses this server instead of starting ripresa-dev-pg (see scripts/dev-postgres.sh).
+      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure PostgreSQL like the dev database
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: .github/scripts/tune-postgres.sh "$CONTAINER"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      # The Python SDK's tests start Python workers.
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        if: hashFiles('sdk/python/pyproject.toml') != ''
+        with:
+          python-version: '3.13'
+      - name: Run the e2e suite
+        run: scripts/e2e.sh
+      - name: Keep the test output
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-postgres-${{ matrix.postgres }}
+          path: e2e/.e2e/
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
+
+  pgbouncer:
+    name: e2e behind PgBouncer (transaction mode, allowed to fail)
+    # The processes under test reach PostgreSQL through PgBouncer, while the harness's admin work
+    # (the engine template and its lock, CREATE and DROP DATABASE) and the tests' own connections
+    # go to it directly, as e2e/fixtures/db.ts describes. Allowed to fail until poll-only mode,
+    # which works behind a transaction-mode pooler, arrives with E07.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ripresa
+          POSTGRES_PASSWORD: ripresa
+          POSTGRES_DB: ripresa
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 256m
+          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      # Admin work and the tests' own connections: PostgreSQL itself.
+      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      # db.url, which the SDK workers and other processes under test get: PgBouncer.
+      RIPRESA_TEST_POOLER_URL: postgres://ripresa:ripresa@127.0.0.1:6432/postgres
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure PostgreSQL like the dev database
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: .github/scripts/tune-postgres.sh "$CONTAINER"
+      - name: Start PgBouncer in transaction mode
+        run: .github/scripts/start-pgbouncer.sh 5432
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        if: hashFiles('sdk/python/pyproject.toml') != ''
+        with:
+          python-version: '3.13'
+      - name: Run the e2e suite through PgBouncer
+        run: scripts/e2e.sh
+      - name: Show the PgBouncer log
+        if: always()
+        run: cat "$RUNNER_TEMP/pgbouncer/pgbouncer.log" || true
+
+  tla:
+    name: TLA+ models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: No models yet
+        if: hashFiles('scripts/check-tla.sh') == ''
+        run: echo "::notice title=TLA+::scripts/check-tla.sh doesn't exist yet, so there are no TLA+ models to check."
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        if: hashFiles('scripts/check-tla.sh') != ''
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check the TLA+ models
+        if: hashFiles('scripts/check-tla.sh') != ''
+        env:
+          # Use the Java set up above rather than pulling a JRE image.
+          RIPRESA_TLC_LOCAL: '1'
+        run: scripts/check-tla.sh
+
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [lint, dco, e2e, tla]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that every required job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "required jobs: $RESULTS"
+          for result in $RESULTS; do
+            if [ "$result" != success ]; then
+              echo "::error::a required job ended with \"$result\""
+              exit 1
+            fi
+          done
