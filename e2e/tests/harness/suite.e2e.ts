@@ -226,7 +226,8 @@ test('with RIPRESA_TEST_POOLER_URL, only processes under test go through the poo
 
 test("a failing test's error carries what every fixture saw", async (fixtures) => {
   const { db, procs, network, sessions, clock, fx } = fixtures;
-  await procs.node('talker', TICKER, ['--interval', '20'], { ready: 'ready', env: { TICKER_GREETING: 'hello from talker' } });
+  // A slow ticker: nothing here may count on it having ticked by the time the scenario fails.
+  const talker = await procs.node('talker', TICKER, ['--interval', '1000'], { ready: 'ready', env: { TICKER_GREETING: 'hello from talker' } });
   const proxy = await network.proxy({ name: 'pg-a' });
   proxy.blackhole();
   await db.query('create table public.t (id int primary key)');
@@ -237,6 +238,8 @@ test("a failing test's error carries what every fixture saw", async (fixtures) =
   await waiter.expectBlocked({ by: holder });
   await clock.set('2030-01-01T00:00:00Z');
   await fx.record('charge:1');
+  // The evidence shows the output so far: wait for the tick it should show, however long it takes.
+  await talker.waitForLine(/^tick /);
 
   const error = await rejection(
     runWithEvidence(fixtures, async () => {
@@ -245,7 +248,7 @@ test("a failing test's error carries what every fixture saw", async (fixtures) =
   );
   const message = error.message;
   expect(message).toMatch(/^the scenario failed\n\n── evidence ──\n/);
-  expect(message).toMatch(/process talker \(pid \d+, .*ticker\.ts --interval 20\): running/);
+  expect(message).toMatch(/process talker \(pid \d+, .*ticker\.ts --interval 1000\): running/);
   expect(message).toMatch(/out\| tick \d+ \d+/);
   expect(message).toContain('proxy pg-a 127.0.0.1:');
   expect(message).toContain(': blackhole, 0 open');
