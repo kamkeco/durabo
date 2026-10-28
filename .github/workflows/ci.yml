@@ -54,22 +54,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # A pull request checks its own commits, and a push the commits since the previous head. With
+      # no usable base (a new branch, a force push whose old head is gone, a manual run), every
+      # commit is checked, apart from those already on the default branch when the run is for
+      # another branch.
       - name: Check that every commit is signed off
         env:
-          EVENT: ${{ github.event_name }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.event.after }}
-        run: |
-          if [ "$EVENT" = pull_request ]; then
-            .github/scripts/dco-check.sh "$PR_BASE" "$PR_HEAD"
-          elif [ "$EVENT" = push ] && [ -n "${PUSH_BEFORE//0/}" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
-            .github/scripts/dco-check.sh "$PUSH_BEFORE" "$PUSH_AFTER"
-          else
-            # A new branch, a force-push that dropped the old head, or a manual run: check the head commit.
-            .github/scripts/dco-check.sh "${PUSH_AFTER:-$GITHUB_SHA}"
-          fi
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: .github/scripts/dco-check.sh --github
 
   e2e:
     name: e2e (PostgreSQL ${{ matrix.postgres }})
