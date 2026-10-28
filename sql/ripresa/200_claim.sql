@@ -38,6 +38,17 @@ begin
   return v_caps;
 end $$;
 
+-- The database time after taking a row lock: the fake clock on a test session, the wall clock
+-- otherwise, never the statement's start. A claim or a tick batch that runs late judges deadlines
+-- and stamps its transitions with it. Becomes ripresa.fence_now() (005_clock.sql, engine core)
+-- when that's merged: change the body to call it.
+create function ripresa.post_lock_now() returns timestamptz
+language sql volatile
+as $$
+  select case when coalesce(current_setting('ripresa.fake_now', true), '') <> '' then ripresa.now()
+              else clock_timestamp() end
+$$;
+
 -- Claims up to p_limit ready tasks of p_queue whose (task, handler_version) is in p_capabilities,
 -- in claim order: claim_rank, then run_at, then id. p_lease_ms defaults to the queue's
 -- default_lease_ms. A paused or unknown queue returns nothing. A head past its start or total
@@ -65,6 +76,8 @@ as $$
 #variable_conflict use_column
 declare
   v_now timestamptz := ripresa.now();
+  -- The database time after taking a task's lock (see below).
+  v_at timestamptz;
   v_caps ripresa.capability[];
   v_queue ripresa.queues;
   v_lease_ms int;
@@ -112,7 +125,6 @@ begin
     return;
   end if;
   v_lease_ms := coalesce(p_lease_ms, v_queue.default_lease_ms);
-  v_expires := ripresa.add_ms(v_now, v_lease_ms);
 
   select array_agg(c.task order by c.task, c.version), array_agg(c.version order by c.task, c.version)
   into v_cap_task, v_cap_version
@@ -163,11 +175,19 @@ begin
     where t.id = v_h_id[v_j] and t.state = 'ready'
     for no key update skip locked;
 
-    if found and (v_start_deadline <= v_now or v_total_deadline <= v_now) then
+    if found then
+      -- The database time now, after the lock: a claim that runs late (it waited, or an earlier
+      -- part of the calling statement took time) judges deadlines and mints the lease from the
+      -- time it takes the task, never from the statement's start. One assignment, so it becomes
+      -- ripresa.fence_now() when the engine core's 005_clock.sql arrives.
+      v_at := ripresa.post_lock_now();
+    end if;
+
+    if found and (v_start_deadline <= v_at or v_total_deadline <= v_at) then
       -- Past a deadline: fail it as tick would (T18), so no claim reads it again.
-      v_which := case when v_total_deadline <= v_now then 'total' else 'start' end;
+      v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
       update ripresa.tasks as t set
-        state = 'failed', finished_at = v_now,
+        state = 'failed', finished_at = v_at,
         error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
           'message', format('the task passed its %s deadline', v_which))
       where t.ctid = v_ctid;
@@ -180,18 +200,20 @@ begin
         epoch = t.epoch + 1,
         worker_id = p_worker_id,
         lease_token = gen_random_uuid(),
-        started_at = coalesce(t.started_at, v_now),
+        started_at = coalesce(t.started_at, v_at),
         start_deadline_at = null,
-        attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_now, t.run_ms) end,
-        progress_at = v_now,
-        cancel_noticed_at = null
+        attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_at, t.run_ms) end,
+        progress_at = v_at,
+        cancel_requested_at = null,
+        cancel_lease_ms = null
       where t.ctid = v_ctid
       returning t.* into v_task;
+      v_expires := ripresa.add_ms(v_at, v_lease_ms);
       -- An upsert, so a leftover lease row can never make a claim fail.
       insert into ripresa.leases (task_id, expires_at, lease_ms) values (v_task.id, v_expires, v_lease_ms)
       on conflict (task_id) do update set expires_at = excluded.expires_at, lease_ms = excluded.lease_ms;
       insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
-      values (v_task.id, v_task.epoch, p_worker_id, v_now)
+      values (v_task.id, v_task.epoch, p_worker_id, v_at)
       on conflict (task_id, epoch) do nothing;
 
       task_id := v_task.id;

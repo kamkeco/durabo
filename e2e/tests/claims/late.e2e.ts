@@ -1,0 +1,50 @@
+// Engine review, finding 1: a claim that runs late (here an earlier part of the calling statement
+// sleeps) judges deadlines and mints its lease from the time it takes the task, after the lock,
+// never from the statement's start. Real clock: no ripresa.fake_now.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { WORKER_A } from '../engine/helpers.ts';
+
+const CAPS = JSON.stringify([{ task: 'job', version: 1 }]);
+/** A claim that starts 1.5 s after its statement: LATERAL makes it wait for the sleep. */
+const LATE_CLAIM = `
+  select c.* from (select pg_sleep(1.5), 1 as one) as s
+  cross join lateral ripresa_v1.claim($1, 'q', $2, s.one, $3) as c`;
+
+test.describe('late claims', () => {
+  test('a claim that runs past a start deadline fails the task instead of handing it out', async ({ db }) => {
+    const { task_id } = await db.one<{ task_id: string }>(
+      `select task_id from ripresa_v1.enqueue('q', 'job', '{}', '{"deadlines": {"start_ms": 1000}}')`,
+    );
+    const claimed = await db.query(LATE_CLAIM, [WORKER_A, CAPS, 30_000]);
+    expect(claimed).toEqual([]);
+    const task = await db.one<{ state: string; error: { deadline: string } }>(
+      'select state, error from ripresa.tasks where id = $1',
+      [task_id],
+    );
+    expect(task).toMatchObject({ state: 'failed', error: { type: 'deadline_exceeded', deadline: 'start' } });
+  });
+
+  test('a late claim mints a lease that runs from when it took the task', async ({ db }) => {
+    await db.query("select ripresa_v1.enqueue('q', 'job', '{}')");
+    const [c] = await db.query<{ task_id: string; epoch: string; lease_token: string; lease_expires_at: Date }>(LATE_CLAIM, [
+      WORKER_A,
+      CAPS,
+      1000,
+    ]);
+    expect(c).toBeDefined();
+    const { started } = await db.one<{ started: Date }>('select started_at as started from ripresa.attempts where task_id = $1', [
+      c?.task_id,
+    ]);
+    // The lease runs 1 s from the attempt's start, which is after the statement's 1.5 s sleep.
+    expect((c?.lease_expires_at.getTime() ?? 0) - started.getTime()).toBe(1000);
+    const { stmt } = await db.one<{ stmt: Date }>('select enqueued_at as stmt from ripresa.tasks where id = $1', [c?.task_id]);
+    expect(started.getTime() - stmt.getTime()).toBeGreaterThanOrEqual(1500);
+    // So it is still live right after the statement returns.
+    const [renewed] = await db.query<{ status: string }>('select status from ripresa_v1.renew($1, $2, 1000)', [
+      WORKER_A,
+      JSON.stringify([{ task_id: c?.task_id, epoch: Number(c?.epoch), lease_token: c?.lease_token }]),
+    ]);
+    expect(renewed?.status).toBe('ok');
+  });
+});

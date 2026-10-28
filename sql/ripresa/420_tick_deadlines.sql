@@ -27,8 +27,9 @@ language plpgsql
 as $$
 declare
   v_started timestamptz := clock_timestamp();
+  v_items ripresa.tick_item[];
+  v_at timestamptz;
   v_ids uuid[];
-  v_due timestamptz[];
   v_n int;
   v_after_due timestamptz := '-infinity';
   v_after_id uuid := '00000000-0000-0000-0000-000000000000';
@@ -49,23 +50,23 @@ begin
     return ripresa.tick_skipped();
   end if;
   loop
-    select coalesce(array_agg(s.id order by s.due, s.id), '{}'),
-           coalesce(array_agg(s.due order by s.due, s.id), '{}')
-    into v_ids, v_due
-    from (select t.id, least(t.start_deadline_at, t.total_deadline_at) as due
-          from ripresa.tasks as t
-          where t.state in ('scheduled', 'ready', 'held', 'waiting')
-            and (t.start_deadline_at is not null or t.total_deadline_at is not null)
-            and least(t.start_deadline_at, t.total_deadline_at) <= p_now
-            and (least(t.start_deadline_at, t.total_deadline_at), t.id) > (v_after_due, v_after_id)
-          order by least(t.start_deadline_at, t.total_deadline_at), t.id
-          limit 500
-          for no key update skip locked) as s;
-    v_n := cardinality(v_ids);
+    v_items := array(
+      select row(least(t.start_deadline_at, t.total_deadline_at), t.id, null)::ripresa.tick_item
+      from ripresa.tasks as t
+      where t.state in ('scheduled', 'ready', 'held', 'waiting')
+        and (t.start_deadline_at is not null or t.total_deadline_at is not null)
+        and least(t.start_deadline_at, t.total_deadline_at) <= p_now
+        and (least(t.start_deadline_at, t.total_deadline_at), t.id) > (v_after_due, v_after_id)
+      order by least(t.start_deadline_at, t.total_deadline_at), t.id
+      limit 500
+      for no key update skip locked);
+    v_n := cardinality(v_items);
     exit when v_n = 0;
-    v_oldest := coalesce(v_oldest, v_due[1]);
-    v_after_due := v_due[v_n];
-    v_after_id := v_ids[v_n];
+    v_ids := array(select i.id from unnest(v_items) as i);
+    v_oldest := coalesce(v_oldest, (v_items[1]).due);
+    v_after_due := (v_items[v_n]).due;
+    v_after_id := (v_items[v_n]).id;
+    v_at := ripresa.post_lock_now();
 
     v_todo := array[1, v_n];
     while cardinality(v_todo) > 0 loop
@@ -79,7 +80,7 @@ begin
       v_subxacts := v_subxacts + 1;
       v_batches := v_batches + 1;
       begin
-        v_processed := v_processed + ripresa.deadline_rows(v_ids[v_lo:v_hi], p_now);
+        v_processed := v_processed + ripresa.deadline_rows(v_ids[v_lo:v_hi], v_at);
       exception when others then
         if v_lo = v_hi then
           v_subxacts := v_subxacts + 1;

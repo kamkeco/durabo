@@ -14,8 +14,26 @@
 create index tasks_finished on ripresa.tasks (queue, finished_at, id)
   where state in ('succeeded', 'failed', 'cancelled');
 -- Reservations whose task is gone, for the retention job.
-create index idempotency_keys_expiry on ripresa.idempotency_keys (expires_at)
+create index idempotency_keys_expiry on ripresa.idempotency_keys (expires_at, queue, key)
   where expires_at is not null;
+
+-- One row of a batch: its due time, id, and for retention its idempotency key. Batches are read
+-- with ARRAY(SELECT ... ORDER BY ... FOR NO KEY UPDATE SKIP LOCKED), which keeps the index order.
+create type ripresa.tick_item as (due timestamptz, id uuid, key text);
+
+-- p_ts plus p_ms, clamped to the value profile's range like add_ms, but never raising, even for a
+-- corrupt stored timestamp: selectors and next-due computations use it, so one bad row can't fail
+-- a whole job (design rule 3; contract section 8).
+create function ripresa.add_ms_saturating(p_ts timestamptz, p_ms bigint) returns timestamptz
+language sql immutable parallel safe
+as $$
+  select case
+    when p_ts is null or p_ms is null then null
+    when extract(epoch from p_ts) + p_ms / 1000.0 >= extract(epoch from ripresa.max_ts()) then ripresa.max_ts()
+    when extract(epoch from p_ts) + p_ms / 1000.0 <= extract(epoch from ripresa.min_ts()) then ripresa.min_ts()
+    else p_ts + p_ms * interval '1 millisecond'
+  end
+$$;
 
 -- Advisory lock keys: (ripresa.lock_space(), job number), numbers in contract section 8.
 create function ripresa.lock_space() returns int
@@ -120,8 +138,9 @@ language plpgsql
 as $$
 declare
   v_started timestamptz := clock_timestamp();
+  v_items ripresa.tick_item[];
+  v_at timestamptz;
   v_ids uuid[];
-  v_due timestamptz[];
   v_n int;
   v_after_due timestamptz := '-infinity';
   v_after_id uuid := '00000000-0000-0000-0000-000000000000';
@@ -143,20 +162,20 @@ begin
   end if;
   loop
     -- The next batch: an index probe on tasks_scheduled, after the previous batch's key.
-    select coalesce(array_agg(s.id order by s.run_at, s.id), '{}'),
-           coalesce(array_agg(s.run_at order by s.run_at, s.id), '{}')
-    into v_ids, v_due
-    from (select t.id, t.run_at from ripresa.tasks as t
-          where t.state = 'scheduled' and t.run_at <= p_now
-            and (t.run_at, t.id) > (v_after_due, v_after_id)
-          order by t.run_at, t.id
-          limit 500
-          for no key update skip locked) as s;
-    v_n := cardinality(v_ids);
+    v_items := array(
+      select row(t.run_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
+      where t.state = 'scheduled' and t.run_at <= p_now
+        and (t.run_at, t.id) > (v_after_due, v_after_id)
+      order by t.run_at, t.id
+      limit 500
+      for no key update skip locked);
+    v_n := cardinality(v_items);
     exit when v_n = 0;
-    v_oldest := coalesce(v_oldest, v_due[1]);
-    v_after_due := v_due[v_n];
-    v_after_id := v_ids[v_n];
+    v_ids := array(select i.id from unnest(v_items) as i);
+    v_oldest := coalesce(v_oldest, (v_items[1]).due);
+    v_after_due := (v_items[v_n]).due;
+    v_after_id := (v_items[v_n]).id;
+    v_at := ripresa.post_lock_now();
 
     -- One statement for the whole batch; halves, down to single rows, only when it raises.
     v_todo := array[1, v_n];
@@ -171,7 +190,7 @@ begin
       v_subxacts := v_subxacts + 1;
       v_batches := v_batches + 1;
       begin
-        v_processed := v_processed + ripresa.promote_rows(v_ids[v_lo:v_hi], p_now);
+        v_processed := v_processed + ripresa.promote_rows(v_ids[v_lo:v_hi], v_at);
       exception when others then
         if v_lo = v_hi then
           v_subxacts := v_subxacts + 1;

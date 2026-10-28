@@ -68,9 +68,11 @@ create table ripresa.tasks (
   progress_at timestamptz,
   parent_id uuid,
   root_id uuid,
-  -- When tick first saw cancel_requested on the running attempt; one lease later tick cancels the
-  -- task itself if the lease holder hasn't (contract section 2, enforce cancel). Cleared by a claim.
-  cancel_noticed_at timestamptz,
+  -- When cancellation of the running attempt was first requested, and the lease length in force
+  -- then: once cancel_requested_at + cancel_lease_ms has passed, tick cancels the task itself if the
+  -- lease holder hasn't (contract section 2, enforce cancel). Set once by cancel, cleared by a claim.
+  cancel_requested_at timestamptz,
+  cancel_lease_ms int,
   -- The claim order of a ready task. Every transition that sets run_at, enqueued_at or priority
   -- places the task, without knowing about the ready index.
   claim_rank timestamptz not null

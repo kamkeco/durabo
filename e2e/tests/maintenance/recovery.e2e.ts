@@ -1,5 +1,5 @@
 // E05: recovery and the report. Expired leases are recovered within the lease plus 1 s by a
-// ticker process; an unacknowledged cancellation is enforced one lease after tick notices it
+// ticker process; an unacknowledged cancellation is enforced one lease after it was requested
 // (OI-7); jobs skipped because another caller holds their lock are listed (OI-9); and the report
 // carries now and due_in_ms, on the database clock.
 
@@ -40,20 +40,21 @@ test.describe('recovery', () => {
     expect(ms).toBeGreaterThanOrEqual(2000);
     expect(ms).toBeLessThanOrEqual(3000);
     expect((await db.one<{ state: string }>('select state from ripresa.tasks where id = $1', [task_id])).state).toBe('ready');
-    await ticker.terminate();
   });
 
-  test('a lease holder that renews but never acknowledges a cancellation is cancelled one lease after tick notices', async ({
+  test('a lease holder that renews but never acknowledges a cancellation is cancelled one lease after the request', async ({
     db,
   }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     const lease = await e.claimOne('q', { leaseMs: 10_000 });
     expect(await e.cancel(id)).toBe('cancel_requested');
-    expect((await e.tick()).report.running).toMatchObject({ noticed: 1 });
-    // The holder keeps renewing, and keeps being told; tick waits one lease.
+    expect((await e.tick()).report.running).toMatchObject({ processed: 0 });
+    // The holder keeps renewing, and keeps being told; tick waits one lease from the first request,
+    // which neither renewals nor repeated cancels postpone.
     for (let i = 0; i < 3; i++) {
       await e.advance(3000);
+      expect(await e.cancel(id)).toBe('cancel_requested');
       expect((await e.renew([lease]))[0]?.status).toBe('cancel_requested');
       expect((await e.tick()).report.running).toMatchObject({ processed: 0 });
     }
