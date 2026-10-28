@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
-import { backendPidOf, signalBackend } from '../support/backends.ts';
+import { backendPidOf, closeConnection, signalBackend } from '../support/backends.ts';
 import { settlesWithin } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -174,6 +174,7 @@ export async function checkServer(): Promise<{ version: string; url: string; poo
 /** Installs the engine into `database`, one file at a time, in one transaction. */
 export async function installEngine(url: string, sql: EngineSql = engineSql()): Promise<void> {
   const client = new pg.Client({ connectionString: url });
+  client.on('error', () => {});
   await client.connect();
   try {
     await client.query('begin');
@@ -569,10 +570,17 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   const url = workerUrlFor(name);
   // The connect timeout also bounds waiting for a free pool client.
   const pool = new pg.Pool({ connectionString: directUrl, max: 8, connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
-  // An idle connection whose backend dies (a fault test terminated it, a reset proxy) emits
-  // 'error', which would crash the e2e worker without a listener. The next query on it fails
-  // instead, where the test can see it.
+  // A connection whose backend dies (a fault test terminated it, a reset proxy, the forced drop at
+  // teardown) emits 'error', which would crash the e2e worker without a listener: pg-pool listens
+  // only while the connection is idle in the pool, so every connection gets a listener of its own,
+  // checked out or not. The next query on it fails instead, where the test can see it.
   pool.on('error', () => {});
+  pool.on('connect', (client) => client.on('error', () => {}));
+  // The connections checked out right now, so that teardown can close those the test kept.
+  const checkedOut = new Set<pg.PoolClient>();
+  pool.on('acquire', (client) => checkedOut.add(client));
+  pool.on('release', (_error, client) => checkedOut.delete(client));
+  pool.on('remove', (client) => checkedOut.delete(client as pg.PoolClient));
   const sessions = new Set<pg.Client>();
 
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
@@ -636,16 +644,20 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
     async drop(): Promise<void> {
       try {
         // The test's own sessions first: they may hold the locks other connections wait on. pg's
-        // end() drops the socket at once when a statement is in flight.
-        await settlesWithin(Promise.allSettled([...sessions].map((client) => client.end())), TEARDOWN_GRACE_MS);
-        // A pool client stuck on a statement must not hold teardown up: the forced drop ends it.
+        // end() drops the socket at once when a statement is in flight; a session that doesn't
+        // close in time (one in a blackhole) has its socket destroyed.
+        await Promise.allSettled([...sessions].map((client) => closeConnection(client, TEARDOWN_GRACE_MS)));
+        // The pool ends once every connection is back. One the test still has checked out (leaked,
+        // idle in a transaction, stuck on a statement) gets the same grace, and is then closed on
+        // our side, before the forced drop below cuts its backend from under it.
         const poolEnded = pool.end().catch(() => {});
-        await settlesWithin(poolEnded, TEARDOWN_GRACE_MS);
+        if (!(await settlesWithin(poolEnded, TEARDOWN_GRACE_MS))) {
+          await Promise.allSettled([...checkedOut].map((client) => closeConnection(client as unknown as pg.Client, TEARDOWN_GRACE_MS)));
+        }
         if (KEEP) {
           console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
         } else {
           await withAdmin((admin) => admin.query(`drop database if exists ${quoteIdent(name)} with (force)`));
-          await settlesWithin(poolEnded, TEARDOWN_GRACE_MS);
         }
       } finally {
         // A kept database is given up too: the cleanup drops it once it's stale.

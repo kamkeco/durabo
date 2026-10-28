@@ -1,10 +1,13 @@
 // The db fixture under faults: aborted statements whose cancel can't get through, connections a
 // test leaves checked out when its database is dropped, and a run that loses its leases.
 
+import { join } from 'node:path';
+
 import pg from 'pg';
 
 import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
+import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection, waitUntil, within } from '../../support/wait.ts';
 
 async function asAdmin(sql: string): Promise<void> {
@@ -86,4 +89,21 @@ test('a statement aborted while it waits for a pool connection rejects at once a
     () => `every pool connection should be idle: ${db.pool.totalCount} in all, ${db.pool.idleCount} idle, ${db.pool.waitingCount} waiting`,
   );
   expect(await db.one('select 1 as ok')).toEqual({ ok: 1 });
+});
+
+test('dropping a database with pool connections still checked out neither crashes nor hangs', async ({ procs }) => {
+  // A connection error nobody listens for ends the process: in a child, it can't end the runner.
+  const child = await procs.node('leaky-drop', join(SCRIPTS_DIR, 'leaky-drop.ts'), [], { ready: 'ready' });
+  const name = /^ready (\S+)$/m.exec(child.output('out'))?.[1] as string;
+  const exit = await child.waitForExit({ timeoutMs: 20_000 }).catch((error: Error) => error.message);
+  expect(exit, child.tail()).toEqual({ code: 0, signal: null });
+  expect(child.output('out')).toMatch(/^dropped in \d+ ms\ndone$/m);
+  expect(Number(/^dropped in (\d+) ms$/m.exec(child.output('out'))?.[1])).toBeLessThan(5_000);
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  try {
+    expect((await admin.query('select 1 from pg_database where datname = $1', [name])).rowCount).toBe(0);
+  } finally {
+    await admin.end();
+  }
 });
