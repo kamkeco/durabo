@@ -1,0 +1,65 @@
+-- tick, the public function: runs every job once (contract section 8).
+
+-- Puts a job's report under its name; a skipped job also joins the report's skipped list.
+create function ripresa.tick_add(p_report jsonb, p_job text, p_result jsonb) returns jsonb
+language sql immutable
+as $$
+  select p_report || jsonb_build_object(p_job, p_result)
+    || case when p_result -> 'skipped' = 'true'::jsonb
+         then jsonb_build_object('skipped', coalesce(p_report -> 'skipped', '[]') || to_jsonb(p_job))
+         else '{}'::jsonb end
+$$;
+
+-- The subtransactions the jobs so far left for the next one.
+create function ripresa.tick_subxacts_left(p_report jsonb) returns int
+language sql immutable
+as $$
+  select ripresa.tick_max_subxacts() - coalesce(sum((j.value ->> 'subxacts')::int), 0)::int
+  from jsonb_each(p_report) as j
+  where jsonb_typeof(j.value) = 'object'
+$$;
+
+-- Runs every maintenance job once, for about p_max_ms (1 to 60,000) of work in all, and returns
+-- when the next item falls due (never before now; NULL when nothing is pending) and a report of
+-- what each job did. Concurrent callers skip the jobs another caller is running.
+create function ripresa_v1.tick(p_worker_id uuid default null, p_max_ms int default 100)
+returns table (next_due_at timestamptz, report jsonb)
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+set jit = off
+as $$
+#variable_conflict use_column
+declare
+  v_now timestamptz := ripresa.now();
+  v_end timestamptz;
+  v_report jsonb := '{"skipped": []}';
+  v_next timestamptz;
+begin
+  perform ripresa.check_int('max_ms', p_max_ms, 1, 60000);
+  -- The budget is real elapsed time: it bounds tick's own work, and no task logic depends on it.
+  v_end := clock_timestamp() + p_max_ms * interval '1 millisecond';
+
+  -- The jobs, in order, one line each. A new job adds its line here (contract section 8).
+  v_report := ripresa.tick_add(v_report, 'promote',
+    ripresa.tick_promote(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'running',
+    ripresa.tick_running(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'deadlines',
+    ripresa.tick_deadlines(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'retention',
+    ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+
+  -- The earliest next item of the jobs that ran; now when one stopped with work left.
+  select case when bool_or(coalesce((j.value ->> 'more')::boolean, false)) then v_now
+              else min((j.value ->> 'next_due_at')::timestamptz) end
+  into v_next
+  from jsonb_each(v_report) as j
+  where jsonb_typeof(j.value) = 'object';
+  if v_next is not null then
+    v_next := greatest(v_next, v_now);
+  end if;
+  next_due_at := v_next;
+  report := v_report || jsonb_build_object('now', ripresa.iso(v_now),
+    'due_in_ms', case when v_next is not null then ripresa.ms_between(v_now, v_next) end);
+  return next;
+end $$;

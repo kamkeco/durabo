@@ -206,7 +206,7 @@ Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transactio
 
 ### Adding a job
 
-A job is one function in its owner's file range plus one call in `ripresa_v1.tick` (`410_tick_api.sql`); `ripresa.tick_promote` in `400_tick.sql` is the template.
+A job is one function in its owner's file range plus one line in `ripresa_v1.tick` (`490_tick_api.sql`); `ripresa.tick_promote` in `400_tick.sql` is the template.
 
 ```sql
 create function ripresa.tick_<job>(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)

@@ -108,7 +108,7 @@ create index tasks_scheduled on ripresa.tasks (run_at, id) where state = 'schedu
 create index tasks_running on ripresa.tasks (id) where state = 'running';
 -- Start and total deadlines of tasks that aren't running. Running tasks are checked by scanning
 -- the running set.
-create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)))
+create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)), id)
   where state in ('scheduled', 'ready', 'held', 'waiting')
     and (start_deadline_at is not null or total_deadline_at is not null);
 -- Operators look for quarantined tasks.
