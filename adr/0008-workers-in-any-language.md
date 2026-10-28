@@ -1,0 +1,18 @@
+# ADR 0008 · Workers in any language
+
+**Status:** proposed, for acceptance at the E02 review · **Date:** 2026-10-28 · **Epic:** E02
+
+## Context
+
+pgtask keeps its state machine in Rust, so its TypeScript and Go SDKs can only enqueue; running a worker means using Rust or Python. DBOS has an SDK per language, each re-implementing the protocol. Either way, adding a language means re-implementing correctness-critical logic.
+
+## Decision
+
+The SQL protocol `ripresa_v1` is the only interface between the engine and workers. Every transition, fence, retry decision and timer lives in it (ADR 0002), so an SDK needs nothing but a PostgreSQL driver. The protocol is versioned: `protocol_range()` says which versions a schema speaks, a mismatch raises `RP002`, and an incompatible change is a new schema (`ripresa_v2`) installed beside the old one. The value profile (contract §4) guarantees that every value the engine accepts can be decoded by every conforming SDK, and the conformance suite (E14) defines what conforming means.
+
+## Consequences
+
+- A complete worker can be written in any language with a PostgreSQL driver; SDKs stay thin.
+- SDKs still own the parts that run user code: replaying checkpoints, detecting nondeterminism, renewing leases on their own connection, and aborting a handler at its local deadline. E14 tests each of these, since a mistake there loses at-least-once or fencing in practice even though the engine is right.
+- Values cross the boundary as JSON within the value profile: no binary data, no integers beyond ±(2⁵³−1). SDKs encode anything else.
+- Changing the protocol is expensive by design.
