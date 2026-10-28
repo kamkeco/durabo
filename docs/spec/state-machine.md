@@ -80,7 +80,7 @@ Each transition is one transaction. The "Pre" column lists what must hold under 
 | T15 | cancel, request | `running` → `running` | producer, administrator | none | `cancel_requested = true` | unchanged | `cancel_requested` |
 | T16 | acknowledge cancel | `running` → `cancelled` | lease holder | fence | `finished_at`; clear lease | `cancelled` | `cancelled` |
 | T17 | expire | `running` → `scheduled`/`ready` (retry), `failed`, or `cancelled` | `tick` | `state = 'running'` and `lease_expires_at <= now` | `failures += 1`; then exactly as T06/T07, except that `cancel_requested` gives `cancelled` | `lost` | counted in the tick report |
-| T18 | deadline | non-terminal → `failed` | `tick` | a snapshotted deadline has passed by `now` **Proposed (OI-6)** | `error = {"type": "deadline_exceeded", …}`; `finished_at`; clear lease | `lost` if one was `running` | counted in the tick report |
+| T18 | deadline | non-terminal → `failed` (start, total); `running` → as T17 (run, progress) | `tick` | a snapshotted deadline has passed by `now` **Proposed (OI-6)** | `error = {"type": "deadline_exceeded", …}`; `failures += 1` if it was `running`; clear lease; `finished_at` if terminal | `lost` if one was `running` | counted in the tick report |
 | T19 | resume | `quarantined`, `failed`, `cancelled` → `ready` | administrator | none | `run_at = now`; clear `finished_at`, `cancel_requested`; checkpoints kept; `epoch` kept; `failures` reset to 0 **Proposed (OI-5)**; audit row with the actor | none | — |
 | T20 | hold (E09) | `ready` → `held` | flow control | admission refused | — | none | E09 |
 | T21 | admit (E09) | `held` → `ready` | flow control | admission granted | `run_at = now` | none | E09 |
@@ -145,7 +145,7 @@ An attempt row with outcome `running` exists exactly when the task is `running`,
 ## 8. Counters
 
 - `epoch` increases by exactly 1 in T03 and changes nowhere else. It is the fencing token, so it never decreases, not even on resume.
-- `failures` increases by exactly 1 in T06, T07 and T17, and changes nowhere else except T19's proposed reset. Release, sleep, wait, cancellation and quarantine never touch it: suspending or releasing a task never uses up a retry.
+- `failures` increases by exactly 1 in T06, T07, T17 and T18 on a `running` task (every attempt that ends `failed` or `lost`), and changes nowhere else except T19's proposed reset. Release, sleep, wait, cancellation and quarantine never touch it: suspending or releasing a task never uses up a retry.
 - So `failures <= epoch` always (the reset only lowers `failures`), and while `failures < max_attempts` and the task is retryable, a failure schedules a retry.
 
 ## 9. Diagram

@@ -16,6 +16,7 @@ Status: open, epic E02. Each item is a gap or flaw in [`docs/design/core-contrac
 | OI-10 | bounds of `p_limit`, `p_max_ms` and batch sizes | value profile |
 | OI-11 | an idempotent enqueue can return a `task_id` that `task()` no longer knows | API surprise |
 | OI-12 | results and errors that exceed the value profile | at-least-once side effects |
+| OI-13 | checkpoints don't record the writing epoch | testability |
 
 ## OI-1 · Exits from `running` while `cancel_requested`
 
@@ -79,3 +80,7 @@ A key's reservation "outlasts the task's history by the queue's retention", so o
 ## OI-12 · Outcomes that don't fit the value profile
 
 A handler whose result exceeds 1 MiB, or whose error exceeds 64 KiB or isn't an object with `type` and `message`, can't be recorded: `complete` and `fail` raise `22023`. If the SDK only retries, the lease runs out and the side effects run again. **Proposal:** the contract tells SDKs to truncate errors to the profile, and to turn an oversized result into a non-retryable failure with error type `result_too_large`.
+
+## OI-13 · Checkpoints don't record the writing epoch
+
+`checkpoints()` returns `(seq, kind, name, value, created_at)`. Without the epoch of the attempt that wrote each row, invariant I2 (no checkpoint without the current epoch) can only be checked by a workbench that logged every call. **Proposal:** store `epoch` on each checkpoint row (internal; `checkpoints()` may return it too), so [invariants.md I2](invariants.md#i2--checkpoints-are-fenced) is a plain query.
