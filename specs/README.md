@@ -7,7 +7,7 @@ scripts/check-tla.sh                # every check, one at a time: about 8 minute
 scripts/check-tla.sh FlowSlots      # one config, with its witnesses; an unknown name is an error
 ```
 
-The script runs TLC 2.19 (the TLA+ Tools jar in `specs/.tools/`, pinned by SHA-256, git-ignored) on a local Java when one works, and otherwise in Docker on `eclipse-temurin:21-jre` pinned by digest, in a container capped at 1.5 GB and 2 CPUs. Either way the heap is capped (`RIPRESA_TLC_HEAP`, default `1g`) and TLC runs 2 workers (`RIPRESA_TLC_WORKERS`). Each run's output goes to `specs/.out/`.
+The script runs TLC 2.19: the TLA+ Tools jar of release v1.7.4, in `specs/.tools/` (git-ignored). On a machine without it, the script downloads it from that release's own URL, keeps it only if its SHA-256 matches the pinned one, and exits 2 with a message saying what to do when the download fails (offline) or the file doesn't match. It runs on a local Java when one works, and otherwise in Docker on `eclipse-temurin:21-jre` pinned by digest, in a container capped at 1.5 GB and 2 CPUs. Either way the heap is capped (`RIPRESA_TLC_HEAP`, default `1g`) and TLC runs 2 workers (`RIPRESA_TLC_WORKERS`). Each run's output goes to `specs/.out/`.
 
 | Model | Protocol | Correct configs and bounds | Broken variants: what must fail |
 |---|---|---|---|
