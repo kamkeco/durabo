@@ -98,26 +98,35 @@ begin
   v_retry := coalesce(v_retry, v_queue.default_retry);
   v_id := ripresa.uuidv7();
 
+  -- The task is inserted only once its key's reservation points to it, under the reservation's
+  -- lock. A reservation can disappear while this waits for its lock (tick drops expired ones), so
+  -- the protocol repeats until this enqueue holds the reservation or has found its live task.
   if v_key is not null then
-    insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
-    values (p_queue, v_key, v_id, p_now)
-    on conflict (queue, key) do nothing;
-    if not found then
+    loop
+      insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
+      values (p_queue, v_key, v_id, p_now)
+      on conflict (queue, key) do nothing;
+      exit when found;
       select k.task_id, k.expires_at into v_existing, v_expires
       from ripresa.idempotency_keys as k
       where k.queue = p_queue and k.key = v_key
       for update;
-      -- The reservation lives while its task exists, then until expires_at.
-      if exists (select 1 from ripresa.tasks as t where t.id = v_existing)
-         or v_expires > p_now then
-        o_task_id := v_existing;
-        o_created := false;
-        return;
+      if found then
+        -- The reservation lives while its task exists, then until expires_at.
+        if exists (select 1 from ripresa.tasks as t where t.id = v_existing)
+           or v_expires > p_now then
+          o_task_id := v_existing;
+          o_created := false;
+          return;
+        end if;
+        -- It has run out: take it over, under its lock.
+        update ripresa.idempotency_keys as k
+        set task_id = v_id, created_at = p_now, expires_at = null
+        where k.queue = p_queue and k.key = v_key;
+        exit when found;
       end if;
-      update ripresa.idempotency_keys as k
-      set task_id = v_id, created_at = p_now, expires_at = null
-      where k.queue = p_queue and k.key = v_key;
-    end if;
+      -- The reservation was deleted while this waited for it: start again.
+    end loop;
   end if;
 
   insert into ripresa.tasks (

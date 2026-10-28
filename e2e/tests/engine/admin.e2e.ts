@@ -1,7 +1,7 @@
 // Cancellation, idempotency keys, durable sleep, quarantine and administrative resume.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine, WORKER_A, WORKER_B } from './helpers.ts';
+import { Engine, WORKER_A, WORKER_B, waitUntilBlocked } from './helpers.ts';
 
 test.describe('cancellation', () => {
   test('pending tasks cancel at once; a running one at its next renewal', async ({ db }) => {
@@ -94,6 +94,73 @@ test.describe('idempotency keys', () => {
     const again = await enqueue();
     expect(again.created).toBe(true);
     expect(again.task_id).not.toBe(first.task_id);
+  });
+
+  /** A key whose task retention deleted and whose reservation has run out, not yet dropped by tick. */
+  async function expiredReservation(e: Engine) {
+    await e.putQueue('q', { retention_ms: 1000 });
+    const enqueue = () =>
+      e.one<{ task_id: string; created: boolean }>(
+        "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+      );
+    const first = await enqueue();
+    expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
+    await e.advance(1000);
+    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+    await e.advance(1000);
+    const keyed = () =>
+      e.query<{ task_id: string; live: boolean }>(
+        `select k.task_id, exists (select 1 from ripresa.tasks as t where t.id = k.task_id) as live
+         from ripresa.idempotency_keys as k where k.queue = 'q' and k.key = 'k'`,
+      );
+    expect(await keyed()).toEqual([{ task_id: first.task_id, live: false }]);
+    return { first, enqueue, keyed };
+  }
+
+  test('an enqueue waiting on an expired reservation that is deleted meanwhile reserves the key once', async ({ db }) => {
+    const e = await Engine.open(db);
+    const holder = await Engine.open(db);
+    const { first, enqueue, keyed } = await expiredReservation(e);
+
+    // The holder locks the expired reservation; the enqueue finds it taken and waits for its lock.
+    await holder.query('begin');
+    await holder.query("select 1 from ripresa.idempotency_keys where queue = 'q' and key = 'k' for update");
+    const pid = await e.pid();
+    const pending = enqueue();
+    await waitUntilBlocked(db, pid);
+    // Then drops it, as tick does with expired reservations, and commits.
+    await holder.query("delete from ripresa.idempotency_keys where queue = 'q' and key = 'k'");
+    await holder.query('commit');
+
+    const second = await pending;
+    expect(second.created).toBe(true);
+    expect(second.task_id).not.toBe(first.task_id);
+    // Its task holds the reservation, so a repeat finds it rather than creating another.
+    expect(await keyed()).toEqual([{ task_id: second.task_id, live: true }]);
+    expect(await enqueue()).toEqual({ task_id: second.task_id, created: false });
+    const { count } = await e.one<{ count: string }>("select count(*) from ripresa.tasks where idempotency_key = 'k'");
+    expect(count).toBe('1');
+  });
+
+  test('an enqueue waiting on an expired reservation that another enqueue takes over returns that task', async ({ db }) => {
+    const e = await Engine.open(db);
+    const other = await Engine.open(db);
+    const { enqueue, keyed } = await expiredReservation(e);
+    await other.setNow(e.now);
+
+    // Another producer takes the expired reservation over, in a transaction still open.
+    await other.query('begin');
+    const theirs = await other.one<{ task_id: string; created: boolean }>(
+      "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+    );
+    expect(theirs.created).toBe(true);
+    const pid = await e.pid();
+    const pending = enqueue();
+    await waitUntilBlocked(db, pid);
+    await other.query('commit');
+
+    expect(await pending).toEqual({ task_id: theirs.task_id, created: false });
+    expect(await keyed()).toEqual([{ task_id: theirs.task_id, live: true }]);
   });
 });
 
