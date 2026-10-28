@@ -29,9 +29,48 @@ begin
     limit p_limit;
 end $$;
 
--- Stores the result of durable operation p_seq. The first write wins: when p_seq already holds
--- the same kind and name the status is exists, and when it holds another kind or name (the
--- replay diverged) it is conflict; both return the stored value.
+-- Checkpoint kinds and their values. put_checkpoint writes only steps. Every other kind (sleep,
+-- wait, spawn, send, receive, patch, transaction) belongs to the engine: only its own function
+-- writes it, after validating the value's schema, so a replay can trust what it reads back.
+
+-- A step's value: exactly one of {"ok": <value>}, what the step returned, and
+-- {"error": <error object>}, what it raised when the handler survived the failure, so that a
+-- replay raises it again. The whole value is in the value profile.
+create function ripresa.check_step_value(p_field text, p_value jsonb) returns jsonb
+language plpgsql stable parallel safe
+as $$
+begin
+  if jsonb_typeof(p_value) is distinct from 'object' then
+    perform ripresa.invalid(p_field, 'must be {"ok": <value>} or {"error": <error object>}');
+  end if;
+  if not ((p_value ? 'ok' and p_value - 'ok' = '{}'::jsonb)
+          or (p_value ? 'error' and p_value - 'error' = '{}'::jsonb)) then
+    perform ripresa.invalid(p_field, 'must be {"ok": <value>} or {"error": <error object>}');
+  end if;
+  if p_value ? 'error' then
+    perform ripresa.check_error(p_field || '.error', p_value -> 'error');
+  end if;
+  return ripresa.check_json(p_field, p_value);
+end $$;
+
+-- A sleep's value, {"wake_at": "<ISO 8601 with a UTC offset or Z>"} and nothing else: returns the
+-- wake time, or raises 22023.
+create function ripresa.sleep_wake_at(p_field text, p_value jsonb) returns timestamptz
+language plpgsql stable parallel safe
+as $$
+begin
+  if jsonb_typeof(p_value) is distinct from 'object' then
+    perform ripresa.invalid(p_field, 'must be {"wake_at": "<ISO 8601 timestamp with a UTC offset or Z>"}');
+  end if;
+  if not (p_value ? 'wake_at' and p_value - 'wake_at' = '{}'::jsonb) then
+    perform ripresa.invalid(p_field, 'must be {"wake_at": "<ISO 8601 timestamp with a UTC offset or Z>"}');
+  end if;
+  return ripresa.json_timestamp(p_field || '.wake_at', p_value -> 'wake_at');
+end $$;
+
+-- Stores the result of step p_seq. The first write wins: when p_seq already holds the same kind
+-- and name the status is exists, and when it holds another kind or name (the replay diverged) it
+-- is conflict; both return the stored value. p_kind must be step.
 create function ripresa_v1.put_checkpoint(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text,
   p_value jsonb)
@@ -41,22 +80,24 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_value jsonb;
   v_task ripresa.tasks;
   v_stored ripresa.checkpoints;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   perform ripresa.check_seq(p_seq);
-  if p_kind is null or p_kind not in (
-      'step', 'sleep', 'wait', 'spawn', 'send', 'receive', 'patch', 'transaction') then
-    perform ripresa.invalid('kind',
-      'must be one of step, sleep, wait, spawn, send, receive, patch, transaction');
+  if p_kind is distinct from 'step' then
+    perform ripresa.invalid('kind', 'must be step: the engine writes sleep, wait, spawn, send, '
+      || 'receive, patch and transaction checkpoints itself');
   end if;
   perform ripresa.check_text('name', p_name, 255);
-  v_value := ripresa.check_json('value', p_value);
+  v_value := ripresa.check_step_value('value', p_value);
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
     status := 'lease_lost';
     return next;
@@ -83,9 +124,10 @@ end $$;
 
 -- Durable sleep: writes the checkpoint {"wake_at"} for p_seq, sets the task scheduled at wake_at
 -- (ready when that's already past) and releases the lease, in one transaction. Exactly one of
--- p_wake_at and p_delay_ms; a delay counts from ripresa.now(). When p_seq already holds this sleep,
--- its stored wake_at wins. Status: suspended, cancelled (a cancellation was pending), conflict
--- (p_seq holds another operation; nothing changes) or lease_lost.
+-- p_wake_at and p_delay_ms; a delay counts from the fence clock read after the task's row lock.
+-- When p_seq already holds this sleep, its stored wake_at wins. Status: suspended, cancelled (a
+-- cancellation was pending), conflict (p_seq holds another operation; nothing changes),
+-- quarantined (p_seq holds this sleep, but its stored value is corrupt) or lease_lost.
 create function ripresa_v1.sleep(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
   p_wake_at timestamptz default null, p_delay_ms bigint default null)
@@ -95,10 +137,14 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_wake timestamptz;
   v_task ripresa.tasks;
   v_stored ripresa.checkpoints;
+  v_corrupt jsonb;
+  v_hash bytea;
+  v_recorded record;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   perform ripresa.check_seq(p_seq);
@@ -111,10 +157,16 @@ begin
   else
     perform ripresa.check_int('delay_ms', p_delay_ms, 0, ripresa.max_duration_ms());
   end if;
+  v_hash := ripresa.request_hash(jsonb_build_array(p_seq, p_name, ripresa.iso(p_wake_at), p_delay_ms));
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the sleep that ended this attempt gets its response again, wake_at included.
+    v_recorded := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'sleep', v_hash);
+    status := coalesce(v_recorded.o_status, 'lease_lost');
+    wake_at := v_recorded.o_at;
     return next;
     return;
   end if;
@@ -130,16 +182,35 @@ begin
       return next;
       return;
     end if;
-    v_wake := ripresa.check_timestamp('stored wake_at', (v_stored.value ->> 'wake_at')::timestamptz);
+    -- Only this function writes sleeps, but what's stored is checked again before it's trusted:
+    -- corrupt data quarantines the task, rather than raising or waking it at a wrong time.
+    begin
+      v_wake := ripresa.sleep_wake_at(format('checkpoints[%s].value', p_seq), v_stored.value);
+    exception when data_exception then
+      v_corrupt := jsonb_build_object('type', 'corrupt_checkpoint', 'message', sqlerrm,
+        'seq', p_seq, 'kind', 'sleep', 'name', p_name);
+    end;
   end if;
 
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'suspended', null, v_now);
+  if v_corrupt is not null and not v_task.cancel_requested then
+    perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_corrupt, v_now,
+      p_lease_token, 'sleep', v_hash, 'quarantined', null);
+    update ripresa.tasks as t set error = v_corrupt where t.id = p_task_id;
+    perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
+    status := 'quarantined';
+    return next;
+    return;
+  end if;
   if v_task.cancel_requested then
+    perform ripresa.end_attempt(p_task_id, p_epoch, 'suspended', null, v_now,
+      p_lease_token, 'sleep', v_hash, 'cancelled', null);
     perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
     status := 'cancelled';
     return next;
     return;
   end if;
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'suspended', null, v_now,
+    p_lease_token, 'sleep', v_hash, 'suspended', v_wake);
   perform ripresa.leave_running(p_task_id,
     case when v_wake <= v_now then 'ready' else 'scheduled' end, v_wake, v_now);
   status := 'suspended';

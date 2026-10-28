@@ -35,8 +35,8 @@ begin
   return p_value;
 end $$;
 
--- A JSON value: nesting depth at most 64, every number finite as a double and every integer
--- within ±(2^53 − 1), and at most p_max_bytes as jsonb text. SQL NULL becomes JSON null.
+-- A JSON value: nesting depth at most 64, every number within ±(2^53 − 1), and at most
+-- p_max_bytes as jsonb text. SQL NULL becomes JSON null.
 create function ripresa.check_json(p_field text, p_value jsonb, p_max_bytes int default 1048576)
 returns jsonb
 language plpgsql stable parallel safe
@@ -52,16 +52,16 @@ begin
   if jsonb_path_exists(p_value, 'strict $.**{64} ? (@.type() == "object" || @.type() == "array")') then
     perform ripresa.invalid(p_field, 'must not nest deeper than 64 levels');
   end if;
-  -- jsonb keeps numbers as exact decimals and writes 1e400 out in full, so a number without a
-  -- fraction is an integer to every JSON decoder.
-  if exists (
-    select 1
-    from jsonb_path_query(p_value,
-      'strict $.** ? (@.type() == "number" && (@ > 9007199254740991 || @ < -9007199254740991))') as n
-    where scale(n::numeric) = 0 or abs(n::numeric) > 1.7976931348623157e308
-  ) then
+  -- Every number, integer or fraction, within ±(2^53 − 1). An SDK decodes a JSON number to a
+  -- double (JavaScript, Python's float) or an exact integer (Python's int); within the bound the
+  -- double it rounds to is still within it, and encodes back to a number this accepts, so a value
+  -- survives a decode and encode in any SDK. jsonb keeps numbers as exact decimals and writes
+  -- exponents out in full, so 1e20 is the integer 100000000000000000000. Larger exact numbers go
+  -- as strings.
+  if jsonb_path_exists(p_value,
+       'strict $.** ? (@.type() == "number" && (@ > 9007199254740991 || @ < -9007199254740991))') then
     perform ripresa.invalid(p_field,
-      'numbers must be finite doubles, and integers within -9007199254740991..9007199254740991');
+      'numbers must be within -9007199254740991..9007199254740991 (send larger exact numbers as strings)');
   end if;
   return p_value;
 end $$;

@@ -19,7 +19,7 @@ import { type PythonFixture, pythonFixture } from './python.ts';
 import { type SessionsFixture, sessionsFixture } from './sessions.ts';
 
 export { expect } from 'e2e';
-export type { TestDb } from './db.ts';
+export type { QueryOptions, TestDb } from './db.ts';
 export type { Instant, VirtualClock } from './clock.ts';
 export type { FxEntry, Ledger } from './fx.ts';
 export type { Invariant, InvariantChecks, InvariantReport } from './invariants.ts';
