@@ -7,7 +7,6 @@ import pg from 'pg';
 
 import { ADMIN_URL, urlFor } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
-import { createFx } from './support.ts';
 
 function parse(stdout: string): Record<string, unknown> {
   const line = stdout.trim().split('\n').at(-1) ?? '{}';
@@ -60,8 +59,7 @@ test.describe('python sdk: producers', () => {
     });
   });
 
-  test('results, idempotency keys, enqueue_many, cancel and info through the API', { timeout: 60_000 }, async ({ db, python }) => {
-    await createFx(db);
+  test('results, idempotency keys, enqueue_many, cancel and info through the API', { timeout: 60_000 }, async ({ python }) => {
     await python.worker(['--queues', 'basic', '--concurrency', '4']);
     const run = await python.run('producer.py', ['api']);
     expect(run.code).toBe(0);

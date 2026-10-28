@@ -1,19 +1,20 @@
-"""Tasks the Python SDK's e2e tests run. Side effects go to the ``fx`` table on a separate
-connection, the way a call to an external API would, so tests can count executions exactly.
-
-    create table fx (id bigserial primary key, task_id uuid, step text, what text, epoch int,
-                     pid int, value jsonb, t timestamptz not null default clock_timestamp())
+"""Tasks the Python SDK's e2e tests run. Side effects are recorded in the e2e ledger (``e2e.fx``,
+the ``fx`` fixture) through ``e2e/support/fx.py``, each on its own connection to ``FX_URL``, the way
+a call to an external API lands, so tests count executions exactly. An effect is named
+``<task_id>/<step>``, with the phase ``done`` (or ``start``, ``end``, ``cancelled``) and the epoch
+as its attempt.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -21,30 +22,29 @@ import ripresa
 from pydantic import BaseModel
 from ripresa import Context, SyncContext
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "support"))
+import fx as ledger
+
 app = ripresa.App()
 
+FX_URL = os.environ.get("FX_URL") or os.environ["RIPRESA_DSN"]
 _fx_lock = threading.Lock()
-_fx_conn: psycopg.Connection[Any] | None = None
 
 
-def fx(ctx: Context | SyncContext, step: str, what: str, value: Any = None, *, fenced: bool = True) -> int:
-    """Records a side effect and returns how many effects of this step the task has recorded.
+def fx(ctx: Context | SyncContext, step: str, phase: str = "done", detail: Any = None, *, fenced: bool = True) -> int:
+    """Records ``<task_id>/<step>`` in ``phase`` and returns how often the task has recorded it.
 
     ``fenced`` effects first check the lease by the local deadline (``ctx.ensure_lease()``), the
     way production code should guard an external call."""
-    global _fx_conn
+    effect = f"{ctx.task_id}/{step}"
     with _fx_lock:
         if fenced:
             ctx.ensure_lease()
-        if _fx_conn is None or _fx_conn.closed:
-            _fx_conn = psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True)
-        _fx_conn.execute(
-            "insert into fx (task_id, step, what, epoch, pid, value) values (%s, %s, %s, %s, %s, %s)",
-            (ctx.task_id, step, what, ctx.epoch, os.getpid(), json.dumps(value)),
-        )
-        row = _fx_conn.execute(
-            "select count(*) from fx where task_id = %s and step = %s", (ctx.task_id, step)
-        ).fetchone()
+        ledger.record(FX_URL, effect, phase, task_id=str(ctx.task_id), attempt=ctx.epoch, detail=detail)
+        with psycopg.connect(FX_URL, autocommit=True) as conn:
+            row = conn.execute(
+                "select count(*) from e2e.fx where effect = %s and phase = %s", (effect, phase)
+            ).fetchone()
         return int(row[0]) if row else 0
 
 
@@ -61,7 +61,7 @@ def _work(body: str, seconds: float) -> None:
 @app.task("slow", queue="fencing")
 async def slow(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """s1, then a slow s2 (awaiting, blocking the loop, or spinning), then an unstepped s3."""
-    await ctx.step("s1", lambda: fx(ctx, "s1", "exec"))
+    await ctx.step("s1", lambda: fx(ctx, "s1", "done"))
 
     async def s2() -> int:
         fx(ctx, "s2", "start")
@@ -80,13 +80,13 @@ async def slow(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         return 2
 
     await ctx.step("s2", s2)
-    fx(ctx, "s3", "exec")
+    fx(ctx, "s3", "done")
     return {"ok": True, "epoch": ctx.epoch}
 
 
 @app.task("slow_sync", queue="fencing")
 def slow_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
-    ctx.step("s1", lambda: fx(ctx, "s1", "exec"))
+    ctx.step("s1", lambda: fx(ctx, "s1", "done"))
 
     def s2() -> int:
         fx(ctx, "s2", "start")
@@ -95,45 +95,45 @@ def slow_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
         return 2
 
     ctx.step("s2", s2)
-    fx(ctx, "s3", "exec")
+    fx(ctx, "s3", "done")
     return {"ok": True, "epoch": ctx.epoch}
 
 
 @app.task("swallow", queue="flow")
 async def swallow(ctx: Context, p: dict[str, Any]) -> str:
     """User code that catches Exception around a durable sleep."""
-    await ctx.step("t0", lambda: fx(ctx, "t0", "exec"))
+    await ctx.step("t0", lambda: fx(ctx, "t0", "done"))
     try:
         await ctx.sleep(float(p.get("secs", 2.0)))
     except Exception:  # noqa: BLE001 - the point of the test
-        fx(ctx, "swallowed", "exec", fenced=False)
+        fx(ctx, "swallowed", "done", fenced=False)
     try:
-        await ctx.step("after", lambda: fx(ctx, "after", "exec"))
+        await ctx.step("after", lambda: fx(ctx, "after", "done"))
     except Exception:  # noqa: BLE001
-        fx(ctx, "swallowed-after", "exec", fenced=False)
+        fx(ctx, "swallowed-after", "done", fenced=False)
     return "done"
 
 
 @app.task("swallow_sync", queue="flow")
 def swallow_sync(ctx: SyncContext, p: dict[str, Any]) -> str:
-    ctx.step("t0", lambda: fx(ctx, "t0", "exec"))
+    ctx.step("t0", lambda: fx(ctx, "t0", "done"))
     try:
         ctx.sleep(float(p.get("secs", 2.0)))
     except Exception:  # noqa: BLE001 - the point of the test
-        fx(ctx, "swallowed", "exec", fenced=False)
-    ctx.step("after", lambda: fx(ctx, "after", "exec"))
+        fx(ctx, "swallowed", "done", fenced=False)
+    ctx.step("after", lambda: fx(ctx, "after", "done"))
     return "done"
 
 
 @app.task("swallow_base", queue="flow")
 async def swallow_base(ctx: Context, p: dict[str, Any]) -> str:
     """Worse than except Exception: catching BaseException. The next durable call still raises."""
-    await ctx.step("t0", lambda: fx(ctx, "t0", "exec"))
+    await ctx.step("t0", lambda: fx(ctx, "t0", "done"))
     try:
         await ctx.sleep(float(p.get("secs", 1.0)))
     except BaseException:  # noqa: BLE001 - the point of the test
-        fx(ctx, "caught", "exec", fenced=False)
-    await ctx.step("after", lambda: fx(ctx, "after", "exec"))
+        fx(ctx, "caught", "done", fenced=False)
+    await ctx.step("after", lambda: fx(ctx, "after", "done"))
     return "done"
 
 
@@ -150,7 +150,7 @@ async def retrying(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """A step that fails twice before it works, and one that always outlives its timeout."""
 
     async def flaky() -> int:
-        n = fx(ctx, "flaky", "exec")
+        n = fx(ctx, "flaky", "done")
         if n < 3:
             raise ConnectionError(f"attempt {n} failed")
         return n
@@ -171,9 +171,9 @@ async def retrying(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
 
 @app.task("until", queue="flow")
 async def until(ctx: Context, p: dict[str, Any]) -> str:
-    await ctx.step("before", lambda: fx(ctx, "before", "exec"))
+    await ctx.step("before", lambda: fx(ctx, "before", "done"))
     await ctx.sleep_until(datetime.fromisoformat(p["at"].replace("Z", "+00:00")))
-    await ctx.step("after", lambda: fx(ctx, "after", "exec"))
+    await ctx.step("after", lambda: fx(ctx, "after", "done"))
     return "woke"
 
 
@@ -182,18 +182,18 @@ async def many_steps(ctx: Context, p: dict[str, Any]) -> dict[str, int]:
     """More checkpoints than a page, so the replay prefetches several pages."""
     total = 0
     for i in range(int(p["n"])):
-        total += await ctx.step(f"s{i}", lambda i=i: fx(ctx, "s", "exec") and i)
+        total += await ctx.step(f"s{i}", lambda i=i: fx(ctx, "s", "done") and i)
     await ctx.sleep(0.2)
-    last = await ctx.step("last", lambda: fx(ctx, "last", "exec"))
+    last = await ctx.step("last", lambda: fx(ctx, "last", "done"))
     return {"total": total, "last": last}
 
 
 @app.task("repeat", queue="flow")
 async def repeat(ctx: Context, p: dict[str, Any]) -> list[int]:
     """The same step name three times, with a replay in the middle."""
-    values = [await ctx.step("x", lambda: fx(ctx, "x", "exec", ctx.idempotency_key("x"))) for _ in range(2)]
+    values = [await ctx.step("x", lambda: fx(ctx, "x", "done", ctx.idempotency_key("x"))) for _ in range(2)]
     await ctx.sleep(float(p.get("secs", 0.3)))
-    values.append(await ctx.step("x", lambda: fx(ctx, "x", "exec", ctx.idempotency_key("x"))))
+    values.append(await ctx.step("x", lambda: fx(ctx, "x", "done", ctx.idempotency_key("x"))))
     return values
 
 
@@ -242,7 +242,7 @@ async def typed(ctx: Context, order: Order) -> Receipt:
 
 @app.task("fails", queue="basic", max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))
 async def fails(ctx: Context, p: dict[str, Any]) -> None:
-    fx(ctx, "fails", "exec")
+    fx(ctx, "fails", "done")
     if p.get("non_retryable"):
         raise ripresa.NonRetryable("this payload can never work")
     raise RuntimeError("boom")
