@@ -328,7 +328,8 @@ export class Run {
     const row = rows[0];
     switch (row?.status) {
       case 'stored':
-        return row.value ?? null; // as jsonb stores it (its key order too), as a replay reads it
+        // As jsonb stores it (its key order too), as a replay reads it; an envelope is never null.
+        return row.value ?? (JSON.parse(json) as unknown);
       case 'exists':
         return row.value ?? null;
       case 'conflict':
