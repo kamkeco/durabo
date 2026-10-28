@@ -22,5 +22,4 @@ research/*/raw/
 
 # TLA+ tools (downloaded by scripts/check-tla.sh) and TLC output
 specs/.tools/
-specs/states/
-specs/**/*.out
+specs/.out/
