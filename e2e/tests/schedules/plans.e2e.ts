@@ -100,6 +100,10 @@ async function expectBounded(db: TestDb, total: number): Promise<void> {
   // pages include its index maintenance.
   console.log(`${total} definitions: ${JSON.stringify(scans.map((x) => [x.node, x.rows, x.buffers]))}`);
   expect(scans.filter((x) => x.rows > 20 || x.buffers > 200)).toEqual([]);
+  // And no sort over schedules (E05's plan assertion): batches come in the index's order.
+  const sorts = plans.filter(({ plan }) =>
+    nodes(plan).some((n) => n['Relation Name'] === 'schedules') && nodes(plan).some((n) => /Sort/.test(n['Node Type'])));
+  expect(sorts.map((p) => p.query)).toEqual([]);
 }
 
 test.describe('the cost of firing', () => {

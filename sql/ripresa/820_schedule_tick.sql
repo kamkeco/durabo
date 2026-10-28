@@ -372,9 +372,9 @@ begin
     return '{"skipped": true}'::jsonb;
   end if;
   loop
-    -- The next batch: an index probe on schedules_due, after the previous batch's key.
-    select coalesce(array_agg(d.name order by d.due_at, d.name), '{}'),
-           coalesce(array_agg(d.due_at order by d.due_at, d.name), '{}')
+    -- The next batch: an index probe on schedules_due, after the previous batch's key. The
+    -- aggregates read the bounded subquery in the index's order, so nothing sorts.
+    select coalesce(array_agg(d.name), '{}'), coalesce(array_agg(d.due_at), '{}')
     into v_names, v_dues
     from (
       select s.name, s.due_at from ripresa.schedules as s
