@@ -32,46 +32,55 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      # Two fresh checkouts at different paths, built one after the other: the rebuild can't reuse
+      # anything the first build generated, and output that depends on the directory or on the
+      # time of the build shows up as a difference. Only download caches are shared, and the
+      # lockfiles pin what they hold.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rebuild
           persist-credentials: false
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        if: hashFiles('sdk/python/pyproject.toml') != ''
+        if: hashFiles('build/sdk/python/pyproject.toml') != ''
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
       - name: Pin build timestamps to the commit
-        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >>"$GITHUB_ENV"
+        run: echo "SOURCE_DATE_EPOCH=$(git -C build log -1 --format=%ct)" >>"$GITHUB_ENV"
       - name: Build the Python sdist and wheel and the npm packages
-        run: .github/scripts/build-packages.sh dist
-      - name: Build them again and check the two builds are identical
+        run: build/.github/scripts/build-packages.sh dist
+      - name: Build them again from the second checkout and check that the two builds are identical
         run: |
-          .github/scripts/build-packages.sh "$RUNNER_TEMP/rebuild" >/dev/null
-          if ! diff dist/SHA256SUMS "$RUNNER_TEMP/rebuild/SHA256SUMS"; then
+          rebuild/.github/scripts/build-packages.sh "$RUNNER_TEMP/rebuild-dist" >/dev/null
+          if ! diff dist/SHA256SUMS "$RUNNER_TEMP/rebuild-dist/SHA256SUMS"; then
             echo "::error::two builds of the same commit differ, so the packages aren't reproducible"
             exit 1
           fi
       - name: SBOM for the Python SDK
-        if: hashFiles('sdk/python/pyproject.toml') != ''
+        if: hashFiles('build/sdk/python/pyproject.toml') != ''
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
-          path: sdk/python
+          path: build/sdk/python
           format: spdx-json
           output-file: dist/sbom/ripresa-python.spdx.json
           upload-artifact: false
       - name: SBOM for the TypeScript SDK
-        if: hashFiles('sdk/typescript/package.json') != ''
+        if: hashFiles('build/sdk/typescript/package.json') != ''
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
-          path: sdk/typescript
+          path: build/sdk/typescript
           format: spdx-json
           output-file: dist/sbom/ripresa-typescript.spdx.json
           upload-artifact: false
       - name: SBOM for the tools
-        if: hashFiles('tools/**/package.json', 'tools/**/pyproject.toml') != ''
+        if: hashFiles('build/tools/**/package.json', 'build/tools/**/pyproject.toml') != ''
         uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
-          path: tools
+          path: build/tools
           format: spdx-json
           output-file: dist/sbom/ripresa-tools.spdx.json
           upload-artifact: false
