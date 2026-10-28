@@ -156,3 +156,13 @@ test.describe('python sdk: engine answers', () => {
     expect(worker.output()).not.toMatch(/unexpected control flow|sleep returned/);
   });
 });
+
+test.describe('python sdk: StepError retryability', () => {
+  test('a NonRetryable a replay could not raise again stays non-retryable as a StepError', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'local_nonretryable', {}, { max_attempts: 3, retry: { kind: 'fixed', delay_ms: 0 } });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '1', failures: 1, error: { type: 'StepError' } });
+    expect(await fxSummary(fx, id)).toEqual({ 'stop/done@1': 1 });
+  });
+});

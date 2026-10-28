@@ -245,3 +245,18 @@ async def sleep_corrupt(ctx: Context, p: dict[str, Any]) -> str:
         await ctx.step("after", lambda: fx(ctx, "after", "done", fenced=False))
         return f"caught {type(exc).__name__}"
     return "slept"
+
+
+@app.task("local_nonretryable", queue="flow")
+async def local_nonretryable(ctx: Context, p: dict[str, Any]) -> str:
+    """A step raises a NonRetryable whose class is defined in the handler, so it becomes a
+    StepError: uncaught, it still fails the task without a retry."""
+
+    class Stop(ripresa.NonRetryable):
+        pass
+
+    def stop() -> str:
+        fx(ctx, "stop", "done")
+        raise Stop("never retry")
+
+    return await ctx.step("bad", stop)
