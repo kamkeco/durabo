@@ -1,0 +1,110 @@
+// Control flow and replay in the TypeScript SDK: a suspension user code catches, sequence numbers in
+// program order, nondeterminism, step failures, retries and timeouts, paged prefetch, absolute sleeps.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+
+const WORKER = ['--queues', 'flow', '--lease', '2000', '--concurrency', '4', '--poll', '100', '--page', '7'];
+
+test.describe('typescript sdk: control flow', () => {
+  for (const mode of ['swallow', 'convert', 'return'] as const) {
+    test(`try/catch around ctx.sleep can't turn the suspension into a failure or run the next step early (${mode})`, { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+      await typescript.worker(WORKER);
+      const id = await enqueue(db, 'flow', 'swallow', { ms: 1500, mode });
+      const t0 = await waitForEffect(fx, id, 't0');
+
+      // The first attempt suspended, whatever the handler did with the signal afterwards.
+      await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+      const expected: Record<string, number> = { 't0/done@1': 1, 'caught/done@1': 1, 'after/done@2': 1 };
+      if (mode === 'swallow') expected['caught-after/done@1'] = 1; // the next durable call threw too, running nothing
+      expect(await fxSummary(fx, id)).toEqual(expected);
+      const effects = await taskEffects(fx, id);
+      expect(effects.find((e) => e.effect.endsWith('/caught'))?.detail).toEqual({ name: 'Suspended' });
+      if (mode === 'swallow') expect(effects.find((e) => e.effect.endsWith('/caught-after'))?.detail).toEqual({ name: 'Suspended' });
+      // The step after the sleep ran only once the sleep was over, on the database clock.
+      const after = effects.find((e) => e.effect.endsWith('/after'));
+      expect((after?.at.getTime() ?? 0) - t0.at.getTime()).toBeGreaterThan(1400);
+      expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: 'done', error: null });
+      expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
+    });
+  }
+
+  test('repeated step names get distinct identities: step x three times returns 1, 2, 3', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'repeat', { ms: 300 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: [1, 2, 3] });
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@2': 1 });
+    const keys = (await taskEffects(fx, id)).map((e) => e.detail);
+    expect(keys).toEqual([`${id}:0:x`, `${id}:1:x`, `${id}:3:x`]);
+    const checkpoints = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
+      'select seq, kind, name, value from ripresa_v1.checkpoints($1)', [id],
+    );
+    expect(checkpoints.map((c) => [c.seq, c.kind, c.name, c.value])).toEqual([[0, 'step', 'x', 1], [1, 'step', 'x', 2], [2, 'sleep', 'sleep', expect.objectContaining({})], [3, 'step', 'x', 3]]);
+  });
+
+  test('a replay that meets another step at a seq quarantines the task with the difference', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const worker = await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'diverge', { ms: 200 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+
+    const row = await taskRow(db, id);
+    expect(row.error).toMatchObject({
+      type: 'Nondeterminism',
+      seq: 0,
+      replayed: { kind: 'step', name: 'b' },
+      recorded: { kind: 'step', name: 'a', value: 1 },
+    });
+    expect(row.error?.message).toMatch(/replay diverged at seq 0/);
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'quarantined' }]);
+    await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
+  });
+
+  test('a step failure the handler moved past replays as the same failure, without running the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'caught', { ms: 200 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    // Run again, x would succeed and the handler would take the other branch: the replay must not.
+    expect(await taskRow(db, id)).toMatchObject({ result: 'caught', failures: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 1, 'y/done@2': 1 });
+    const failed = await db.one<{ value: { $ripresa: string; error: { message: string } } }>(
+      'select value from ripresa_v1.checkpoints($1) where seq = 0', [id],
+    );
+    expect(failed.value).toMatchObject({ $ripresa: 'step_failed', error: { type: 'Error', message: 'the first call fails' } });
+  });
+
+  test('step retries and timeouts run in-process and are logged', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const worker = await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'retrying', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: { flaky: 3, timedOut: true }, failures: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'flaky/done@1': 3, 'hangs/start@1': 2 });
+    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+: step "flaky" failed \(attempt 1 of 3\): Error: attempt 1 failed; retrying in 100 ms/);
+    expect(worker.output()).toMatch(/step "hangs" failed \(attempt 1 of 2\): StepTimeoutError/);
+  });
+
+  test('a replay prefetches checkpoints in pages and runs each completed step once', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'many_steps', { n: 25 });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: { total: 300, last: 1 } });
+    expect(await fxSummary(fx, id)).toEqual({ 's/done@1': 25, 'last/done@2': 1 });
+  });
+
+  test('sleepUntil wakes at an absolute time on the database clock', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const at = (await db.one<{ at: string }>("select ripresa.iso(clock_timestamp() + interval '2 seconds') as at")).at;
+    const id = await enqueue(db, 'flow', 'until', { at });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    const after = await waitForEffect(fx, id, 'after');
+    expect(after.at.getTime()).toBeGreaterThanOrEqual(Date.parse(at));
+    expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1, 'after/done@2': 1 });
+  });
+});
