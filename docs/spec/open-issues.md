@@ -17,6 +17,9 @@ Status: open, epic E02. Each item is a gap or flaw in [`docs/design/core-contrac
 | OI-11 | an idempotent enqueue can return a `task_id` that `task()` no longer knows | API surprise |
 | OI-12 | results and errors that exceed the value profile | at-least-once side effects |
 | OI-13 | checkpoints don't record the writing epoch | testability |
+| OI-14 | a database outage or failover burns an attempt of every running task | availability |
+| OI-15 | a retried lease-owned call after an ambiguous reply returns `lease_lost` | API correctness |
+| OI-16 | `acknowledge_cancel` without a pending cancellation | gap |
 
 ## OI-1 · Exits from `running` while `cancel_requested`
 
@@ -84,3 +87,15 @@ A handler whose result exceeds 1 MiB, or whose error exceeds 64 KiB or isn't an 
 ## OI-13 · Checkpoints don't record the writing epoch
 
 `checkpoints()` returns `(seq, kind, name, value, created_at)`. Without the epoch of the attempt that wrote each row, invariant I2 (no checkpoint without the current epoch) can only be checked by a workbench that logged every call. **Proposal:** store `epoch` on each checkpoint row (internal; `checkpoints()` may return it too), so [invariants.md I2](invariants.md#i2--checkpoints-are-fenced) is a plain query.
+
+## OI-14 · Outages burn attempts
+
+Leases keep expiring on the database clock while the database is down or failing over, so after an outage longer than `lease_ms` the first `tick` reaps every running task as a lost lease, and tasks on their last attempt fail although nothing went wrong with them ([failure-model](failure-model.md#database-crash-and-failover)). **Proposal:** when reaping, `tick` doesn't count a failure (attempt outcome still `lost`) if the lease's last renewal precedes `pg_postmaster_start_time()`, or if the installation recorded a gap in `tick` activity longer than the lease. The same idea covers a claim whose reply was lost, which also costs an attempt although no handler ran; that one the engine can't detect, so the contract should say it.
+
+## OI-15 · Ambiguous replies
+
+If a connection drops after `COMMIT` reached the server, the SDK doesn't know whether `complete` (or `fail`, `release`, `sleep`, `acknowledge_cancel`) committed. Retrying it returns `lease_lost`, the same answer as a genuine takeover, so the SDK can't tell a finished handler from a fenced one. **Proposal:** when the fence fails and the attempt `(p_task_id, p_epoch)` with the same token already ended with the transition being requested, return that transition's original status (`ok`, `retry_scheduled` with its time, `suspended` with its wake time, and so on). This needs the token on the attempt row.
+
+## OI-16 · `acknowledge_cancel` without a request
+
+The contract doesn't say what `acknowledge_cancel` does when `cancel_requested` is false. **Proposal:** it cancels the task anyway (the lease holder may give up its own task, as it may fail it non-retryably), and the attempt outcome is `cancelled`. The alternative, raising `22023`, turns a benign race into an error.
