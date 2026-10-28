@@ -40,10 +40,14 @@ type Expect =
 
 const SSL_REQUEST = 80877103;
 const GSSENC_REQUEST = 80877104;
+/** A CancelRequest: 16 bytes of binary process id and key, on a connection of its own (review F5). */
+const CANCEL_REQUEST = 80877102;
 const PG_EPOCH_MS = Date.UTC(2000, 0, 1);
 
+/** A NUL-terminated string at `at`, and where the next field starts. Always moves forward. */
 function cstring(buf: Buffer, at: number): [string, number] {
   const end = buf.indexOf(0, at);
+  if (end < 0) return [buf.toString('utf8', at), Math.max(buf.length, at + 1)];
   return [buf.toString('utf8', at, end), end + 1];
 }
 
@@ -84,6 +88,15 @@ class Connection {
   #losing: WireCall | undefined;
   #clock: string | null | undefined = undefined;
   #status = 'I';
+  /** A cancel request's connection: bytes pass through unparsed. */
+  #raw = false;
+  /**
+   * An extended-protocol cycle is open: the client sent Parse, Bind, Describe, Execute, Close or
+   * Flush since its last Sync. The backend isn't idle then, even with every reply in and the last
+   * ReadyForQuery saying idle, and a query injected there would destroy the unnamed statement and
+   * portal (review F3), so the clock waits for the Sync.
+   */
+  #cycleOpen = false;
   #expect: Expect[] = [];
   #statements = new Map<string, { sql: string; oids: number[]; columns?: string[] }>();
   #portals = new Map<string, { sql: string; params: Array<string | null>; columns?: string[] }>();
@@ -117,6 +130,10 @@ class Connection {
   }
 
   #fromClient(chunk: Buffer): void {
+    if (this.#raw) {
+      this.#server.write(chunk);
+      return;
+    }
     this.#cbuf = Buffer.concat([this.#cbuf, chunk]);
     for (;;) {
       if (this.#startup) {
@@ -129,6 +146,13 @@ class Connection {
         if (code === SSL_REQUEST || code === GSSENC_REQUEST) {
           this.#client.write('N'); // no encryption between the runner and the proxy
           continue;
+        }
+        if (code === CANCEL_REQUEST) {
+          // Not a session: forward it as it is, and anything after it, without parsing.
+          this.#raw = true;
+          this.#server.write(Buffer.concat([msg, this.#cbuf]));
+          this.#cbuf = Buffer.alloc(0);
+          return;
         }
         this.#startup = false;
         for (let at = 8; at < msg.length - 1;) {
@@ -154,7 +178,7 @@ class Connection {
   #pump(): void {
     while (!this.#injecting) {
       const target = this.#proxy.clock;
-      if (this.#ready && this.#expect.length === 0 && this.#status === 'I' && this.#clock !== target) {
+      if (this.#ready && this.#expect.length === 0 && this.#status === 'I' && !this.#cycleOpen && this.#clock !== target) {
         const sql = target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`;
         const body = Buffer.from(`${sql}\0`, 'utf8');
         const head = Buffer.alloc(5);
@@ -176,6 +200,8 @@ class Connection {
     if (!this.#ready) return; // authentication
     const type = String.fromCharCode(msg[0]!);
     const body = msg.subarray(5);
+    if ('PBDECH'.includes(type)) this.#cycleOpen = true;
+    else if (type === 'S') this.#cycleOpen = false;
     switch (type) {
       case 'Q': {
         const [sql] = cstring(body, 0);
@@ -245,6 +271,10 @@ class Connection {
   }
 
   #fromServer(chunk: Buffer): void {
+    if (this.#raw) {
+      this.#client.write(chunk);
+      return;
+    }
     this.#sbuf = Buffer.concat([this.#sbuf, chunk]);
     for (;;) {
       if (this.#sbuf.length < 5) return;
