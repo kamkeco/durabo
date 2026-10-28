@@ -44,8 +44,10 @@ end $$;
 -- deadline is failed instead of claimed, at most 100 per call.
 --
 -- Every statement is static, with LIMIT only as the constant 1, planned once per session
--- (force_generic_plan) and never compiled (jit off), so a plan can't change with the parameters
--- or the backlog. e2e/tests/claims checks each one is an index probe.
+-- (force_generic_plan), never compiled (jit off), and planned without sequential scans, bitmap
+-- scans or sorts, so a plan can't change with the parameters, the statistics or the backlog: a
+-- session that planned on an empty table keeps index probes as it fills. e2e/tests/claims checks
+-- each statement is an index probe.
 create function ripresa_v1.claim(
   p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
 returns table (
@@ -56,6 +58,9 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
 set plan_cache_mode = force_generic_plan
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
 as $$
 #variable_conflict use_column
 declare

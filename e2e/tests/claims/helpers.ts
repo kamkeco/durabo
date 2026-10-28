@@ -74,7 +74,7 @@ export function planProblems(statements: StatementPlan[]): string[] {
 /** The plans of every statement `sql` runs, nested ones included, with their buffers. */
 export async function statementPlans(client: pg.Client, sql: string): Promise<StatementPlan[]> {
   const notices: string[] = [];
-  const onNotice = (msg: { message?: string }): void => {
+  const onNotice = (msg: { message?: string | undefined }): void => {
     if (msg.message?.includes('plan:')) notices.push(msg.message);
   };
   client.on('notice', onNotice);

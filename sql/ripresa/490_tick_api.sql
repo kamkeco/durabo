@@ -26,7 +26,11 @@ create function ripresa_v1.tick(p_worker_id uuid default null, p_max_ms int defa
 returns table (next_due_at timestamptz, report jsonb)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
+-- Due work is found with index probes whatever the statistics say (contract section 8).
 set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
 as $$
 #variable_conflict use_column
 declare
