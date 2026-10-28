@@ -137,26 +137,80 @@ begin
   return v_plan;
 end $$;
 
--- Creates one occurrence: an ordinary task, due at its fire time, keyed by schedule and fire time
--- in its queue, with the headers ripresa-schedule and ripresa-fire-at. A key already taken means
--- the occurrence exists (o_created = false).
-create function ripresa.enqueue_occurrence(
+-- Creates one occurrence, by the engine's own route: an ordinary task, due at its fire time, keyed
+-- ripresa:schedule:<name>@<fire time> in its queue, with the headers ripresa-schedule and
+-- ripresa-fire-at. Producers can't use that key or those headers (check_enqueue refuses the
+-- prefixes): this route validates the stored definition with check_enqueue as any enqueue is
+-- validated, then adds them, so a definition damaged by hand is refused (and the schedule
+-- quarantined) rather than enqueued. It never waits. The key's reservation is locked NOWAIT: one another transaction holds
+-- (retention, a task's resume) raises 55P03, and the caller leaves the occurrence due. A missing
+-- reservation is made here, and that insert can't wait either: only this route makes such keys, and
+-- the job's lock runs it one transaction at a time. Status:
+--   created;
+--   existed: the key belongs to this occurrence (its task's headers name this schedule and fire
+--     time), or its reservation outlives a task retention deleted;
+--   dropped: another task holds the key (made before the prefix was reserved, or by hand), so the
+--     occurrence is dropped and the conflict recorded in ripresa.maintenance_errors.
+create function ripresa.create_occurrence(
   p_s ripresa.schedules, p_fire_at timestamptz, p_now timestamptz,
-  out o_task_id uuid, out o_created boolean)
+  out o_task_id uuid, out o_status text)
 language plpgsql
 as $$
 declare
+  v_fire text := ripresa.iso(p_fire_at);
+  v_key text := format('ripresa:schedule:%s@%s', p_s.name, v_fire);
+  v_holder uuid;
+  v_expires timestamptz;
+  v_headers jsonb;
+  r ripresa.enqueue_request;
   v_result record;
 begin
-  v_result := ripresa.enqueue_one('', p_s.queue, p_s.task, p_s.payload,
-    p_s.options || jsonb_build_object(
-      'run_at', ripresa.iso(p_fire_at),
-      'idempotency_key', format('ripresa:schedule:%s@%s', p_s.name, ripresa.iso(p_fire_at)),
-      'headers', coalesce(p_s.options -> 'headers', '{}') || jsonb_build_object(
-        'ripresa-schedule', p_s.name, 'ripresa-fire-at', ripresa.iso(p_fire_at))),
-    p_now);
+  -- Validated in full before anything is locked or written.
+  r := ripresa.check_enqueue('', p_s.queue, p_s.task, p_s.payload,
+    p_s.options || jsonb_build_object('run_at', v_fire), p_now);
+  r.idempotency_key := v_key;
+  r.headers := ripresa.check_headers('options.headers',
+    r.headers || jsonb_build_object('ripresa-schedule', p_s.name, 'ripresa-fire-at', v_fire));
+
+  select k.task_id, k.expires_at into v_holder, v_expires
+  from ripresa.idempotency_keys as k
+  where k.queue = p_s.queue and k.key = v_key
+  for update nowait;
+  if found then
+    select t.headers into v_headers from ripresa.tasks as t where t.id = v_holder;
+    if found then
+      if v_headers ->> 'ripresa-schedule' is not distinct from p_s.name
+         and v_headers ->> 'ripresa-fire-at' is not distinct from v_fire then
+        o_task_id := v_holder;
+        o_status := 'existed';
+        return;
+      end if;
+      insert into ripresa.maintenance_errors (id, at, job, task_id, sqlstate, message)
+      values (ripresa.uuidv7(), p_now, 'schedules', v_holder, '23505', format(
+        'schedule %s: the key of its occurrence at %s is held by task %s, which is not that occurrence; the occurrence is dropped',
+        p_s.name, v_fire, v_holder));
+      o_status := 'dropped';
+      return;
+    end if;
+    if v_expires > p_now then
+      o_task_id := v_holder;
+      o_status := 'existed';
+      return;
+    end if;
+    -- Run out: enqueue_checked takes it over, under the lock held here.
+  else
+    -- A placeholder, which enqueue_checked takes over, under this transaction's own lock.
+    insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
+    values (p_s.queue, v_key, ripresa.uuidv7(), p_now)
+    on conflict (queue, key) do nothing;
+    if not found then
+      raise exception 'ripresa: the key of occurrence % of schedule % was reserved meanwhile', v_fire, p_s.name
+        using errcode = 'lock_not_available';
+    end if;
+  end if;
+  v_result := ripresa.enqueue_checked(r, p_now);
   o_task_id := v_result.o_task_id;
-  o_created := v_result.o_created;
+  o_status := case when v_result.o_created then 'created' else 'existed' end;
 end $$;
 
 -- Sums two reports' counts.
@@ -184,17 +238,18 @@ begin
   where s.name = any (p_names) and s.state = 'active';
 
   select coalesce(jsonb_object_agg(x.name, jsonb_build_object(
-           'task', x.last_task, 'created', x.created, 'existed', x.existed)), '{}')
+           'task', x.last_task, 'created', x.created, 'existed', x.existed, 'dropped', x.dropped)), '{}')
   into v_made
   from (
     select p.name,
-           (array_agg(e.o_task_id order by f.fire_at desc))[1] as last_task,
-           count(*) filter (where e.o_created) as created,
-           count(*) filter (where not e.o_created) as existed
+           (array_agg(e.o_task_id order by f.fire_at desc) filter (where e.o_status <> 'dropped'))[1] as last_task,
+           count(*) filter (where e.o_status = 'created') as created,
+           count(*) filter (where e.o_status = 'existed') as existed,
+           count(*) filter (where e.o_status = 'dropped') as dropped
     from unnest(v_plans) as p
     join ripresa.schedules as s on s.name = p.name
     cross join lateral unnest(p.fires) as f (fire_at)
-    cross join lateral ripresa.enqueue_occurrence(s, f.fire_at, p_now) as e
+    cross join lateral ripresa.create_occurrence(s, f.fire_at, p_now) as e
     group by p.name) as x;
 
   update ripresa.schedules as s set
@@ -207,6 +262,7 @@ begin
     last_task_id = coalesce((v_made -> p.name ->> 'task')::uuid, s.last_task_id),
     fired = s.fired + coalesce((v_made -> p.name ->> 'created')::bigint, 0),
     overlapped = s.overlapped + p.overlapped,
+    dropped = s.dropped + coalesce((v_made -> p.name ->> 'dropped')::bigint, 0),
     missed_through = coalesce(p.missed_through, s.missed_through)
   from unnest(v_plans) as p
   where s.name = p.name;
@@ -215,25 +271,33 @@ begin
     'processed', cardinality(v_plans),
     'fired', (select coalesce(sum((m.value ->> 'created')::bigint), 0) from jsonb_each(v_made) as m),
     'existed', (select coalesce(sum((m.value ->> 'existed')::bigint), 0) from jsonb_each(v_made) as m),
+    'dropped', (select coalesce(sum((m.value ->> 'dropped')::bigint), 0) from jsonb_each(v_made) as m),
     'overlapped', (select coalesce(sum(p.overlapped), 0) from unnest(v_plans) as p),
     'missed', (select count(*) from unnest(v_plans) as p where p.missed_through is not null));
 end $$;
 
--- Quarantines a schedule that tick can't fire, recording the error. If even that fails, records
--- the error in ripresa.maintenance_errors. Warns either way; returns whether it quarantined.
-create function ripresa.quarantine_schedule(p_name text, p_sqlstate text, p_message text, p_now timestamptz)
-returns boolean
+-- Handles a schedule that tick couldn't fire. A key another transaction holds (55P03) leaves its
+-- occurrence due, rechecked a second later: 'contended'. Anything else quarantines the schedule,
+-- recording the error: 'quarantined'. If even that fails, records the error in
+-- ripresa.maintenance_errors: 'error'. Opens at most two exception blocks: one, unless the first
+-- fails.
+create function ripresa.schedule_failed(p_name text, p_sqlstate text, p_message text, p_now timestamptz)
+returns text
 language plpgsql
 as $$
 begin
   begin
+    if p_sqlstate = '55P03' then
+      update ripresa.schedules as s set due_at = ripresa.add_ms(p_now, 1000) where s.name = p_name;
+      return 'contended';
+    end if;
     update ripresa.schedules as s set
       state = 'quarantined', updated_at = p_now,
       error = jsonb_build_object('type', 'maintenance_error', 'message', left(coalesce(p_message, ''), 4000),
         'job', 'schedules', 'sqlstate', p_sqlstate)
     where s.name = p_name;
     raise warning 'ripresa: tick job schedules quarantined schedule %: % (%)', p_name, p_message, p_sqlstate;
-    return true;
+    return 'quarantined';
   exception when others then
     begin
       insert into ripresa.maintenance_errors (id, at, job, task_id, sqlstate, message)
@@ -244,7 +308,7 @@ begin
     end;
     raise warning 'ripresa: tick job schedules could not fire or quarantine schedule %: % (%)',
       p_name, p_message, p_sqlstate;
-    return false;
+    return 'error';
   end;
 end $$;
 
@@ -273,8 +337,10 @@ declare
   v_todo int[];
   v_lo int;
   v_hi int;
-  v_counts jsonb := '{"processed": 0, "fired": 0, "existed": 0, "overlapped": 0, "missed": 0}';
+  v_counts jsonb := '{"processed": 0, "fired": 0, "existed": 0, "overlapped": 0, "dropped": 0, "missed": 0}';
+  v_outcome text;
   v_quarantined int := 0;
+  v_contended int := 0;
   v_errors int := 0;
   v_batches int := 0;
   v_split int := 0;
@@ -315,14 +381,20 @@ begin
       v_batches := v_batches + 1;
       begin
         v_counts := ripresa.add_counts(v_counts, ripresa.fire_schedules(v_names[v_lo:v_hi], p_now));
-      exception when others then
+      exception
+        -- Never caught by a job: the caller runs tick again.
+        when serialization_failure or deadlock_detected then
+          raise;
+        when others then
         if v_lo = v_hi then
-          v_subxacts := v_subxacts + 1;
-          if ripresa.quarantine_schedule(v_names[v_lo], sqlstate, sqlerrm, p_now) then
-            v_quarantined := v_quarantined + 1;
-          else
-            v_errors := v_errors + 1;
-          end if;
+          v_outcome := ripresa.schedule_failed(v_names[v_lo], sqlstate, sqlerrm, p_now);
+          -- Its blocks: one, and a second when the first failed.
+          v_subxacts := v_subxacts + case when v_outcome = 'error' then 2 else 1 end;
+          case v_outcome
+            when 'quarantined' then v_quarantined := v_quarantined + 1;
+            when 'contended' then v_contended := v_contended + 1;
+            else v_errors := v_errors + 1;
+          end case;
         else
           if v_lo = 1 and v_hi = v_n then
             v_split := v_split + 1;
@@ -346,6 +418,7 @@ begin
   limit 1;
   return jsonb_build_object(
       'processed', (v_counts ->> 'processed')::int, 'quarantined', v_quarantined, 'errors', v_errors,
+      'contended', v_contended,
       'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
       'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
       'subxacts', v_subxacts,

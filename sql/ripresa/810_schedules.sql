@@ -127,8 +127,9 @@ begin
   v := ripresa.opt(v_opts, 'headers');
   if v is not null then
     v := ripresa.check_headers(p_field || '.headers', v);
-    if v ? 'ripresa-schedule' or v ? 'ripresa-fire-at' then
-      perform ripresa.invalid(p_field || '.headers', 'ripresa-schedule and ripresa-fire-at are set by the schedule');
+    -- As for enqueue: the engine's own (ripresa-schedule and ripresa-fire-at are the schedule's).
+    if exists (select 1 from jsonb_object_keys(v) as h (name) where starts_with(h.name, 'ripresa-')) then
+      perform ripresa.invalid(p_field || '.headers', 'names starting with ripresa- are reserved');
     end if;
     -- Leave room for the two headers every occurrence gets.
     perform ripresa.check_headers(p_field || '.headers', v || jsonb_build_object(
