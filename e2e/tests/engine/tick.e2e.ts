@@ -133,10 +133,16 @@ test.describe('tick', () => {
     await e.enqueue('q', 'job', {}, { deadlines: { total_ms: 4000 } });
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 4000);
     // After a long pause everything is overdue; tick handles it and the next due time is never past.
+    // The lease ran out during the pause, a gap in tick longer than the lease, so it first gets one
+    // more lease (OI-14, contract section 2), and the pass after that reaps it.
     await e.advance(60_000);
+    const paused = await e.tick();
+    expect(paused.report.running).toMatchObject({ extended: 1 });
+    expect(paused.report.deadlines).toMatchObject({ failed: 1 });
+    expect(paused.next_due_at?.getTime()).toBe(e.now.getTime() + 10_000);
+    await e.advance(10_000);
     const after = await e.tick();
     expect(after.report.running).toMatchObject({ reaped: 1 });
-    expect(after.report.deadlines).toMatchObject({ failed: 1 });
     // The reaped lease retries after the queue's default backoff (1 s, less up to 10% jitter).
     const next = after.next_due_at?.getTime() ?? 0;
     expect(next).toBeGreaterThanOrEqual(e.now.getTime() + 900);
