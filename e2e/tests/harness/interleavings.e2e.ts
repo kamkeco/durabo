@@ -9,7 +9,7 @@ import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { backendPidOf } from '../../support/backends.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
-import { expectBlocked, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
+import { expectBlocked, Sessions, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
 import { rejection, within } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
@@ -207,4 +207,14 @@ test('a failed statement names its session', async ({ sessions }) => {
   const a = await sessions.open('alpha');
   const error = await rejection(a.query('select * from no_such_table'));
   expect(error.message).toContain('alpha: relation "no_such_table" does not exist');
+});
+
+test('a gate made by a second Sessions never takes the key of an open gate', async ({ db, sessions }) => {
+  const a = await sessions.gate('a');
+  await a.open();
+  const b = await new Sessions(db).gate('b');
+  expect(b.key).not.toEqual(a.key);
+  // Gate a is open, and no closed gate shares its key: its participants pass.
+  const participant = await sessions.open('participant');
+  await within(participant.query(a.sql), 5_000, 'passing open gate a');
 });

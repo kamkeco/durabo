@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import type pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
+import { closeConnection } from './backends.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
 import { waitUntil, within } from './wait.ts';
 
@@ -267,6 +268,20 @@ export interface GateOptions {
 }
 
 const GATE_TIMEOUT_MS = 10_000;
+/**
+ * The first key of each gate's reservation: a lock its holder keeps for the gate's whole life, open
+ * or closed, so that no other gate (of another Sessions, or another process) takes its key.
+ */
+const GATE_RESERVATION = 15017;
+
+/** The last gate id handed out per database, shared by every Sessions of this process. */
+const lastGateIds = new Map<string, number>();
+
+function nextGateId(db: TestDb): number {
+  const id = (lastGateIds.get(db.name) ?? 0) + 1;
+  lastGateIds.set(db.name, id);
+  return id;
+}
 
 /**
  * An advisory-lock barrier. The test's holder session takes it exclusively; a participant waits at
@@ -404,7 +419,6 @@ export class Sessions implements EvidenceSource {
   readonly #db: TestDb;
   readonly #sessions: Session[] = [];
   readonly #gates: Gate[] = [];
-  #lastGateId = 0;
 
   constructor(db: TestDb) {
     this.#db = db;
@@ -439,32 +453,47 @@ export class Sessions implements EvidenceSource {
   }
 
   /**
-   * A closed gate, held by its own connection. Its id is reserved before anything is awaited, so
-   * gates made at the same time (`Promise.all`) get distinct keys, and a key another holder already
-   * has on this database is skipped rather than waited for. Gives up after `timeoutMs` (default 10 s).
+   * A closed gate, held by its own connection. Its id comes from a counter that every Sessions of
+   * this process shares per database, taken before anything is awaited, so gates made at the same
+   * time (`Promise.all`) get distinct keys; and the holder reserves its key on the server for the
+   * gate's whole life, open or closed, so a key that another gate (of any Sessions or process) has,
+   * or that anyone else holds, is skipped rather than shared or waited for. Gives up after
+   * `timeoutMs` (default 10 s).
    */
   async gate(label?: string, options: GateOptions = {}): Promise<Gate> {
-    let id = (this.#lastGateId += 1);
+    let id = nextGateId(this.#db);
     const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
     const what = `making gate ${label ?? `gate${id}`}`;
     const holder = await within(this.#db.session(), timeoutMs, what);
-    const take = async (key: number): Promise<boolean> => {
-      const { rows } = await within(
-        holder.query<{ ok: boolean }>('select pg_try_advisory_lock($1, $2) as ok', [GATE_NAMESPACE, key]),
-        timeoutMs,
-        what,
-      );
-      return rows[0]?.ok === true;
-    };
-    for (let tries = 1; !(await take(id)); tries += 1) {
-      if (tries >= 100) throw new Error(`${what}: the next 100 gate keys are all held by someone else`);
-      id = this.#lastGateId += 1;
+    try {
+      // The reservation, then the gate itself, closed; a key reserved or held elsewhere is skipped.
+      const take = async (key: number): Promise<boolean> => {
+        const { rows } = await within(
+          holder.query<{ ok: boolean }>(
+            `select case when not pg_try_advisory_lock($1, $3) then false
+                         when pg_try_advisory_lock($2, $3) then true
+                         else not pg_advisory_unlock($1, $3) end as ok`,
+            [GATE_RESERVATION, GATE_NAMESPACE, key],
+          ),
+          timeoutMs,
+          what,
+        );
+        return rows[0]?.ok === true;
+      };
+      for (let tries = 1; !(await take(id)); tries += 1) {
+        if (tries >= 100) throw new Error(`${what}: the next 100 gate keys are all held by someone else`);
+        id = nextGateId(this.#db);
+      }
+      const name = label ?? `gate${id}`;
+      await holder.query("select set_config('application_name', $1, false)", [`gate:${name}`]);
+      const gate = new Gate(this.#db, name, id, holder);
+      this.#gates.push(gate);
+      return gate;
+    } catch (error) {
+      // A lock taken late on it goes with the connection.
+      await closeConnection(holder);
+      throw error;
     }
-    const name = label ?? `gate${id}`;
-    await holder.query("select set_config('application_name', $1, false)", [`gate:${name}`]);
-    const gate = new Gate(this.#db, name, id, holder);
-    this.#gates.push(gate);
-    return gate;
   }
 
   get all(): readonly Session[] {
