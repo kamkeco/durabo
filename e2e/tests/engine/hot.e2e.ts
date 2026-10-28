@@ -44,7 +44,8 @@ async function expectHotShape(e: Engine): Promise<void> {
   const shape = await e.one<{ indexes: string[]; options: string[] }>(
     `select array(select pg_get_indexdef(i.indexrelid) from pg_index as i
                   where i.indrelid = 'ripresa.leases'::regclass order by 1) as indexes,
-            (select reloptions::text[] from pg_class where oid = 'ripresa.leases'::regclass) as options`,
+            array(select o from pg_class as c, unnest(c.reloptions) as o
+                  where c.oid = 'ripresa.leases'::regclass and o like 'fillfactor=%') as options`,
   );
   // An index definition names its columns, expressions, INCLUDE columns and predicate.
   expect(shape.indexes.length).toBeGreaterThan(0);
