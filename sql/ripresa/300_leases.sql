@@ -1,7 +1,8 @@
 -- Lease-owned transitions (contract section 3). Each one validates its input, then locks the task
--- row FOR NO KEY UPDATE and does nothing but return lease_lost unless the task is running under
--- this epoch and token with an unexpired lease. Everything it writes commits in the same
--- transaction, after the check, under the lock.
+-- row FOR NO KEY UPDATE, reads the fence clock (ripresa.fence_now()) and does nothing but return
+-- lease_lost unless the task is running under this epoch and token with a lease that expires after
+-- that time. Everything it writes commits in the same transaction, after the check, under the lock,
+-- and every time it computes or records comes from that one reading of the clock.
 
 create function ripresa.check_lease_args(p_task_id uuid, p_epoch bigint, p_lease_token uuid)
 returns void
@@ -17,10 +18,11 @@ begin
   end if;
 end $$;
 
--- Locks the task row and returns it when the lease holds, or NULL when the lease is lost.
+-- Locks the task row, then reads the fence clock. Returns that time (o_now), which the caller
+-- uses for everything it decides or records, and the task (o_task) when it is running under this
+-- epoch and token with a lease that expires after o_now; o_task is NULL when the lease is lost.
 create function ripresa.lock_lease(
-  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_now timestamptz)
-returns ripresa.tasks
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, out o_task ripresa.tasks, out o_now timestamptz)
 language plpgsql
 as $$
 declare
@@ -28,28 +30,37 @@ declare
   v_expires timestamptz;
 begin
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if not found
+  -- Read after the lock: a call that waited for the row sees the time it got it, so a lease that
+  -- expired meanwhile stays expired.
+  o_now := ripresa.fence_now();
+  if v_task.id is null
      or v_task.state is distinct from 'running'
      or v_task.epoch is distinct from p_epoch
      or v_task.lease_token is distinct from p_lease_token then
-    return null;
+    return;
   end if;
   -- Whoever writes a lease row holds the task row lock first, as this function now does.
   select l.expires_at into v_expires from ripresa.leases as l where l.task_id = p_task_id;
-  if v_expires is null or v_expires <= p_now then
-    return null;
+  if v_expires is null or v_expires <= o_now then
+    return;
   end if;
-  return v_task;
+  o_task := v_task;
 end $$;
 
--- Closes the attempt of a task's current epoch.
+-- Closes the attempt of a task's current epoch. A lease-owned call also records the token it
+-- presented, its operation, its request hash and its response (055_attempt_responses.sql); tick
+-- records none of them.
 create function ripresa.end_attempt(
-  p_task_id uuid, p_epoch bigint, p_outcome text, p_error jsonb, p_now timestamptz)
+  p_task_id uuid, p_epoch bigint, p_outcome text, p_error jsonb, p_now timestamptz,
+  p_lease_token uuid default null, p_operation text default null, p_request_hash bytea default null,
+  p_response_status text default null, p_response_at timestamptz default null)
 returns void
 language sql
 as $$
   update ripresa.attempts as a
-  set ended_at = p_now, outcome = p_outcome, error = p_error
+  set ended_at = p_now, outcome = p_outcome, error = p_error, lease_token = p_lease_token,
+      operation = p_operation, request_hash = p_request_hash, response_status = p_response_status,
+      response_at = p_response_at
   where a.task_id = p_task_id and a.epoch = p_epoch
 $$;
 
@@ -72,47 +83,54 @@ $$;
 
 -- A failed or lost attempt of a running task, locked by the caller. The failure counts; the task
 -- then retries if the error is retryable, attempts remain and the policy retries, or else fails.
--- A task whose cancellation was requested is cancelled instead. Used by fail and by tick.
+-- A task whose cancellation was requested is cancelled instead. Used by fail, which passes its
+-- request hash to record its response, and by tick.
 create function ripresa.fail_attempt(
   p_task ripresa.tasks, p_outcome text, p_error jsonb, p_retryable boolean, p_now timestamptz,
-  out o_status text, out o_retry_at timestamptz)
+  p_request_hash bytea default null, out o_status text, out o_retry_at timestamptz)
 language plpgsql
 as $$
 declare
   v_failures int := p_task.failures + 1;
   v_delay bigint;
 begin
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now);
   update ripresa.tasks as t set failures = v_failures, error = p_error where t.id = p_task.id;
   if p_task.cancel_requested then
     perform ripresa.leave_running(p_task.id, 'cancelled', null, p_now);
     o_status := 'cancelled';
-    return;
-  end if;
-  if p_retryable and v_failures < p_task.max_attempts then
-    v_delay := ripresa.retry_delay_ms(p_task.retry, v_failures);
-  end if;
-  if v_delay is not null then
-    o_retry_at := ripresa.add_ms(p_now, v_delay);
-    -- A retry that would start after the total deadline fails now instead.
-    if p_task.total_deadline_at is not null and o_retry_at >= p_task.total_deadline_at then
-      v_delay := null;
-      o_retry_at := null;
+  else
+    if p_retryable and v_failures < p_task.max_attempts then
+      v_delay := ripresa.retry_delay_ms(p_task.retry, v_failures);
+    end if;
+    if v_delay is not null then
+      o_retry_at := ripresa.add_ms(p_now, v_delay);
+      -- A retry that would start after the total deadline fails now instead.
+      if p_task.total_deadline_at is not null and o_retry_at >= p_task.total_deadline_at then
+        v_delay := null;
+        o_retry_at := null;
+      end if;
+    end if;
+    if v_delay is null then
+      perform ripresa.leave_running(p_task.id, 'failed', null, p_now);
+      o_status := 'failed';
+    else
+      perform ripresa.leave_running(p_task.id,
+        case when o_retry_at <= p_now then 'ready' else 'scheduled' end, o_retry_at, p_now);
+      o_status := 'retry_scheduled';
     end if;
   end if;
-  if v_delay is null then
-    perform ripresa.leave_running(p_task.id, 'failed', null, p_now);
-    o_status := 'failed';
+  if p_request_hash is null then
+    perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now);
   else
-    perform ripresa.leave_running(p_task.id,
-      case when o_retry_at <= p_now then 'ready' else 'scheduled' end, o_retry_at, p_now);
-    o_status := 'retry_scheduled';
+    perform ripresa.end_attempt(p_task.id, p_task.epoch, p_outcome, p_error, p_now,
+      p_task.lease_token, 'fail', p_request_hash, o_status, o_retry_at);
   end if;
 end $$;
 
 -- Extends every lease in p_leases ([{"task_id", "epoch", "lease_token"}], at most 1,000) to
--- p_lease_ms from now, locking rows in task_id order. Status: ok, lost, or cancel_requested
--- (renewed, but the handler should stop and call acknowledge_cancel).
+-- p_lease_ms from the fence clock read after each row's lock, locking rows in task_id order.
+-- Status: ok, lost, or cancel_requested (renewed, but the handler should stop and call
+-- acknowledge_cancel).
 create function ripresa_v1.renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)
 returns table (task_id uuid, status text, lease_expires_at timestamptz)
 language plpgsql security definer
@@ -120,7 +138,7 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
   v_expires timestamptz;
   v_ids uuid[] := '{}';
   v_epochs bigint[] := '{}';
@@ -154,18 +172,19 @@ begin
   if cardinality(v_ids) <> (select count(distinct x) from unnest(v_ids) as x) then
     perform ripresa.invalid('leases', 'must not name a task twice');
   end if;
-  v_expires := ripresa.add_ms(v_now, p_lease_ms);
 
   for r in
     select l.id, l.epoch, l.token from unnest(v_ids, v_epochs, v_tokens) as l(id, epoch, token)
     order by l.id
   loop
-    v_task := ripresa.lock_lease(r.id, r.epoch, r.token, v_now);
+    v_lock := ripresa.lock_lease(r.id, r.epoch, r.token);
+    v_task := v_lock.o_task;
     task_id := r.id;
     if v_task.id is null then
       status := 'lost';
       lease_expires_at := null;
     else
+      v_expires := ripresa.add_ms(v_lock.o_now, p_lease_ms);
       -- Only expires_at changes, and no index holds it: a HOT update.
       update ripresa.leases as l set expires_at = v_expires where l.task_id = r.id;
       status := case when v_task.cancel_requested then 'cancel_requested' else 'ok' end;
@@ -182,19 +201,28 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_result jsonb;
+  v_hash bytea;
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   v_result := ripresa.check_json('result', p_result);
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(v_result));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    -- A repeat of the call that completed this attempt gets its response again.
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'complete', v_hash)).o_status,
+      'lease_lost');
   end if;
   update ripresa.tasks as t set result = v_result where t.id = p_task_id;
   perform ripresa.leave_running(p_task_id, 'succeeded', null, v_now);
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now,
+    p_lease_token, 'complete', v_hash, 'ok', null);
   return 'ok';
 end $$;
 
@@ -208,8 +236,10 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_error jsonb;
+  v_hash bytea;
   v_task ripresa.tasks;
   v_result record;
 begin
@@ -218,13 +248,18 @@ begin
   if p_retryable is null then
     perform ripresa.invalid('retryable', 'must not be null');
   end if;
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(v_error, p_retryable));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    v_result := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'fail', v_hash);
+    status := coalesce(v_result.o_status, 'lease_lost');
+    retry_at := v_result.o_at;
     return next;
     return;
   end if;
-  v_result := ripresa.fail_attempt(v_task, 'failed', v_error, p_retryable, v_now);
+  v_result := ripresa.fail_attempt(v_task, 'failed', v_error, p_retryable, v_now, v_hash);
   status := v_result.o_status;
   retry_at := v_result.o_retry_at;
   return next;
@@ -238,21 +273,27 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
+  v_hash bytea := ripresa.request_hash('[]');
+  v_status text;
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'release', v_hash)).o_status,
+      'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'released', null, v_now);
-  if v_task.cancel_requested then
-    perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
-    return 'cancelled';
-  end if;
-  perform ripresa.leave_running(p_task_id, 'ready', null, v_now);
-  return 'ok';
+  v_status := case when v_task.cancel_requested then 'cancelled' else 'ok' end;
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'released', null, v_now,
+    p_lease_token, 'release', v_hash, v_status, null);
+  perform ripresa.leave_running(p_task_id,
+    case when v_task.cancel_requested then 'cancelled' else 'ready' end, null, v_now);
+  return v_status;
 end $$;
 
 create function ripresa_v1.acknowledge_cancel(p_task_id uuid, p_epoch bigint, p_lease_token uuid)
@@ -261,15 +302,22 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
+  v_hash bytea := ripresa.request_hash('[]');
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'acknowledge_cancel', v_hash)).o_status,
+      'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now,
+    p_lease_token, 'acknowledge_cancel', v_hash, 'cancelled', null);
   perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
   return 'cancelled';
 end $$;
@@ -283,17 +331,25 @@ language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_reason jsonb;
+  v_hash bytea;
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   v_reason := ripresa.check_error('reason', p_reason);
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(v_reason));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    return 'lease_lost';
+    return coalesce(
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'quarantine', v_hash)).o_status,
+      'lease_lost');
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_reason, v_now);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_reason, v_now,
+    p_lease_token, 'quarantine', v_hash, 'quarantined', null);
   update ripresa.tasks as t set error = v_reason where t.id = p_task_id;
   perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
   return 'quarantined';

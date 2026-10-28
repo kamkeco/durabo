@@ -55,12 +55,54 @@ test.describe('retries', () => {
     for (let i = 0; i < 20; i++) {
       await e.enqueue('q', 'job', i, { retry: { kind: 'exponential', base_ms: 10_000, jitter: 0.5 } });
     }
-    for (const c of await e.claim('q', { limit: 20 })) {
+    const claimed = await e.claim('q', { limit: 20 });
+    expect(claimed).toHaveLength(20);
+    for (const c of claimed) {
       const failed = await e.fail(c);
       const delay = (failed.retry_at as Date).getTime() - e.now.getTime();
       expect(delay).toBeGreaterThan(4999);
       expect(delay).toBeLessThanOrEqual(10_000);
     }
+  });
+
+  test('every jitter the policy accepts, however small, works through claim, fail and tick', async ({ db }) => {
+    const e = await Engine.open(db);
+    // Written as JSON text, so each decimal reaches the engine exactly: 1e-1000 is no double, and
+    // 1e-323 is a subnormal one whose product with random() underflows a double.
+    const jitters = ['1e-1000', '1e-400', '1e-323', '5e-324', '2.2250738585072014e-308', '1e-7', '0.999999999999999999999999', '1'];
+    for (const jitter of jitters) {
+      for (let i = 0; i < 10; i++) {
+        await e.query('select ripresa_v1.enqueue($1, $2, $3, $4)', [
+          'q',
+          'job',
+          JSON.stringify(jitter),
+          `{"max_attempts": 3, "retry": {"kind": "exponential", "base_ms": 1000, "jitter": ${jitter}}}`,
+        ]);
+      }
+    }
+    const tasks = jitters.length * 10;
+    const claimed = await e.claim('q', { limit: 1000, leaseMs: 1000 });
+    expect(claimed).toHaveLength(tasks);
+    for (const c of claimed) {
+      const jitter = Number(c.payload);
+      const failed = await e.fail(c);
+      const delay = (failed.retry_at as Date).getTime() - e.now.getTime();
+      expect({ jitter: c.payload, status: failed.status }).toEqual({ jitter: c.payload, status: 'retry_scheduled' });
+      // Less a random fraction of up to `jitter`, rounded down to a whole millisecond.
+      expect(delay).toBeGreaterThanOrEqual(Math.floor(1000 * (1 - jitter)) - 1);
+      expect(delay).toBeLessThanOrEqual(1000);
+    }
+
+    // The second failure is a lost lease, which tick reaps through the same policy.
+    await e.advance(1000);
+    expect((await e.tick()).report.promote).toMatchObject({ promoted: tasks, quarantined: 0, errors: 0 });
+    expect(await e.claim('q', { limit: 1000, leaseMs: 1000 })).toHaveLength(tasks);
+    await e.advance(1000);
+    expect((await e.tick()).report.running).toMatchObject({ reaped: tasks, quarantined: 0, errors: 0 });
+    const states = await e.query<{ state: string; failures: number; n: string }>(
+      'select state, failures, count(*) as n from ripresa.tasks group by state, failures',
+    );
+    expect(states.every((s) => s.failures === 2 && ['scheduled', 'ready'].includes(s.state))).toBe(true);
   });
 
   test('a non-retryable error fails at once, and kind none never retries', async ({ db }) => {

@@ -34,7 +34,8 @@ async function backendPid(client: pg.Client): Promise<number> {
 }
 
 async function backend(db: TestDb, pid: number): Promise<{ state: string | null } | undefined> {
-  return (await db.query<{ state: string | null }>('select state from pg_stat_activity where pid = $1', [pid]))[0];
+  // This database's only: on the shared server a pid can be reused by another worktree's backend.
+  return (await db.query<{ state: string | null }>('select state from pg_stat_activity where pid = $1 and datname = current_database()', [pid]))[0];
 }
 
 function settledFlag(promise: Promise<unknown>): () => boolean {
