@@ -45,7 +45,7 @@ Background: [`epics/README.md`](../../epics/README.md) (design rules), [E03](../
 | `ready` | due, waiting for a worker | no | yes |
 | `held` | due, but blocked by flow control (E09) | no | no |
 | `running` | an attempt holds the lease | yes | no |
-| `waiting` | suspended on a wait: a message or child results (E06), optionally with a deadline | no | no |
+| `waiting` | suspended on its one open wait: a message or children, optionally with a deadline (§9) | no | no |
 | `quarantined` | can't be processed safely, such as nondeterminism or a row that breaks maintenance; waits for an operator | no | no |
 | `succeeded`, `failed`, `cancelled` | terminal | no | no |
 
@@ -61,9 +61,12 @@ Due `scheduled` tasks become `ready` through `tick`, never inside a claim, so th
 | fail | `running` → `scheduled` or `ready` (retry), or `failed`; `cancelled` if cancellation was requested | lease holder |
 | release | `running` → `ready`, no failure counted (shutdown); `cancelled` if cancellation was requested | lease holder |
 | sleep | `running` → `scheduled` (`ready` if `wake_at` has passed), checkpoint written, no failure counted; `cancelled` if cancellation was requested | lease holder |
-| wait | `running` → `waiting` (E06) | lease holder |
+| wait | `running` → `waiting`: `receive` or `wait_tasks` found nothing to take, so the wait is registered and the lease released (§9) | lease holder |
+| wake | `waiting` → `ready`, `run_at = now`: a message, a child finishing, or the wait's timeout. The outcome is the wait's checkpoint, written in the same transaction | sender, the transaction that finishes a child, `tick` |
+| continue as new | `running` → `ready` (`scheduled` with a delay): the attempt ends `succeeded`, checkpoints are deleted, the payload replaced, `failures = 0` | lease holder |
 | quarantine | `running` → `quarantined` | lease holder, or `tick` |
-| cancel | `scheduled`, `ready`, `held`, `waiting`, `quarantined` → `cancelled` at once; `running` gets `cancel_requested` | producer, administrator |
+| cancel | `scheduled`, `ready`, `held`, `waiting`, `quarantined` → `cancelled` at once (a waiting task's wait resolves as `cancelled`); `running` gets `cancel_requested` | producer, administrator |
+| cascade | the open children of a final task, and children their parent abandoned → `cancelled` at once, or `cancel_requested` when running (§9) | `tick` |
 | acknowledge cancel | `running` → `cancelled` | lease holder |
 | expire | `running` with an expired lease → retry, `failed`, or `cancelled` if cancellation was requested. A lost lease counts as a failure | `tick` |
 | deadline | see **Deadlines** below | `tick` |
@@ -87,7 +90,7 @@ Due `scheduled` tasks become `ready` through `tick`, never inside a claim, so th
 
 A claim never hands out a task past its start or total deadline. `claim` returns `deadline_at`, the earlier of the attempt's run deadline and the total deadline, so a worker can stop in time.
 
-**Engine errors.** Errors the engine writes itself are objects like the ones workers write: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, and for a row `tick` quarantined `{"type": "maintenance_error", "job", "sqlstate", "message"}`.
+**Engine errors.** Errors the engine writes itself are objects like the ones workers write: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, for a row `tick` quarantined `{"type": "maintenance_error", "job", "sqlstate", "message"}`, and for a task the cascade cancelled `{"type": "cancelled", "reason": "parent_finished" | "abandoned", "message"}`.
 
 ## 3. Fencing
 
@@ -137,6 +140,7 @@ Results are rows, so SDKs read named columns. Arguments are typed; options that 
 | `enqueue(p_queue text, p_task text, p_payload jsonb, p_options jsonb default '{}')` | `(task_id uuid, created boolean)` |
 | `enqueue_many(p_items jsonb)` | `setof (idx int, task_id uuid, created boolean)`, in request order, `idx` from 0. Items: `[{"queue", "task", "payload", "options"}]`, `options` optional, at most 1,000. All or nothing; a repeated key within the batch returns the first item's task |
 | `cancel(p_task_id uuid)` | `cancelled`, `cancel_requested`, `already_finished` or `not_found`. Audited |
+| `send(p_target jsonb, p_topic text, p_payload jsonb)` | `(status, task_id)`: `delivered` (it resolved the task's `receive` on the topic and woke it), `queued` (kept in order until a `receive` takes it), `finished` (the task is final; nothing is stored) or `not_found`. `p_target` is `{"task_id"}`, or `{"queue", "idempotency_key"}` for the task holding that key, so a webhook can reach its workflow. Topics are 1–255 bytes. Callable in the producer's own transaction (§9) |
 | `task(p_task_id uuid)` | `(task_id, queue, task, state, result, error, epoch, failures, max_attempts, run_at, enqueued_at, finished_at, cancel_requested)`, no row if unknown (or deleted by retention) |
 
 Enqueue options: `run_at` (ISO 8601 with an offset or `Z`) or `delay_ms`, not both, default now; `priority` (default 0); `max_attempts` and `retry` (default: the queue's); `handler_version` (default 1); `idempotency_key`; `headers`; `deadlines` (`start_ms`, `run_ms`, `total_ms`, `progress_ms`). A task due now starts `ready`, a later one `scheduled`. A queue is created on first use, with the defaults above; an invalid request creates nothing. A top-level task has `root_id` = its own id and no `parent_id`. An idempotency key is scoped to the queue: a repeated enqueue returns the original `task_id` with `created = false` while the key's reservation lives, that is while the task exists and for the queue's `retention_ms` after retention deletes it. Resuming a task reserves its key again.
@@ -154,7 +158,7 @@ Enqueue options: `run_at` (ISO 8601 with an offset or `Z`) or `delay_ms`, not bo
 | `release(p_task_id, p_epoch, p_lease_token)` | `ok`, `cancelled` (cancellation had been requested) or `lease_lost`. The task keeps its place: `run_at` doesn't change |
 | `acknowledge_cancel(p_task_id, p_epoch, p_lease_token)` | `cancelled` or `lease_lost`. Works whether or not cancellation was requested |
 | `quarantine(p_task_id, p_epoch, p_lease_token, p_reason jsonb)` | `quarantined` or `lease_lost`. `p_reason` is an error object, stored as the task's `error` |
-| `tick(p_worker_id uuid default null, p_max_ms int default 100)` | `(next_due_at timestamptz, report jsonb)`: when the next item falls due (never before now; `NULL` when nothing is pending), and what each job did. Jobs: `promote`, `running` (expired leases, run, progress and total deadlines), `deadlines` (start and total deadlines of tasks not running), `retention`. Each runs batches of 100 rows for up to about `p_max_ms` (1–60,000) |
+| `tick(p_worker_id uuid default null, p_max_ms int default 100)` | `(next_due_at timestamptz, report jsonb)`: when the next item falls due (never before now; `NULL` when nothing is pending), and what each job did. Jobs: `promote`, `running` (expired leases, run, progress and total deadlines), `deadlines` (start and total deadlines of tasks not running), `retention`, `waits` (wait timeouts) and `cascade` (cancelling the children of final parents) (§9). Each runs batches of 100 rows for up to about `p_max_ms` (1–60,000) |
 
 ### Durable operations
 
@@ -165,8 +169,13 @@ A durable operation is anything a replay must see the same way: a step, a sleep,
 | `checkpoints(p_task_id uuid, p_after_seq int default -1, p_limit int default 1000)` | `setof (seq, kind, name, value, created_at)`, in `seq` order, `seq > p_after_seq`, `p_limit` 1–1,000. Read without a lease, so workers can prefetch in pages |
 | `put_checkpoint(p_task_id, p_epoch, p_lease_token, p_seq int, p_kind text, p_name text, p_value jsonb)` | `(status, value)`: `stored`; `exists` with the stored value when that `seq` already has the same kind and name (the first write wins); `conflict` with the stored value when it holds a different kind or name; or `lease_lost`. `p_seq` 0–2,147,483,647 |
 | `sleep(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_wake_at timestamptz default null, p_delay_ms bigint default null)` | `(status, wake_at)`: `suspended`, `cancelled` (cancellation had been requested: the task is cancelled instead), `conflict` (`p_seq` holds another kind or name; nothing changes and the lease is kept) or `lease_lost`. Exactly one of `p_wake_at` and `p_delay_ms`; a delay is measured from `ripresa.now()`. Writes the checkpoint `{"wake_at": "<UTC ISO 8601>"}` (kind `sleep`), sets the task `scheduled` at `wake_at` (`ready` if that's already past) and releases the lease, in one transaction. When `p_seq` already holds this sleep, the stored `wake_at` wins |
+| `receive(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_topic text, p_timeout_ms bigint default null)` | `(status, outcome, deadline_at)`: `resolved` (it took the oldest message on the topic, or a timeout of 0 passed: the lease is kept), `exists` (a replay: the stored outcome), `waiting` (suspended and the lease released; `deadline_at` is the timeout, from `ripresa.now()`), `cancelled` (cancellation had been requested: the outcome is `cancelled` and the task is cancelled instead), `conflict` or `lease_lost`. Kind `receive`; the outcome is a wait outcome (§9) |
+| `send(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_target jsonb, p_topic text, p_payload jsonb)` | `(status, value)`: `stored`, `exists` (a replay: nothing is sent again), `conflict` or `lease_lost`. `value` is `{"task_id", "delivery"}`, `delivery` being what the producer `send` returned. Kind `send` |
+| `spawn(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_task text, p_payload jsonb, p_options jsonb default '{}')` | `(status, child_id, created)`: `stored`, `exists` (a replay: the same child), `conflict` or `lease_lost`. Creates the child and checkpoints `{"task_id", "created"}` in one transaction. Options: those of `enqueue`, plus `queue` (default: the caller's). An `idempotency_key` a task already holds records that task with `created = false`, not adopted as a child. Kind `spawn` |
+| `wait_tasks(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_children uuid[], p_mode text default 'all', p_timeout_ms bigint default null, p_options jsonb default '{}')` | as `receive`. `p_children`: 1–1,000 of the caller's own children, each once, in spawn order. `p_mode`: `all` or `first`. Option `cancel_on_timeout` (default true). Kind `wait` (§9) |
+| `continue_as_new(p_task_id, p_epoch, p_lease_token, p_payload jsonb, p_options jsonb default '{}')` | `(status, run_at)`: `continued`, `cancelled` (cancellation had been requested) or `lease_lost`. Ends the run and starts a fresh history for the same task (§9). Options: `handler_version`, `delay_ms`. Not a numbered operation |
 
-Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transaction`. E06, E08 and E11 add their functions under these names: `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`, `transaction_*`, `patched`.
+Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transaction`. `sleep`, `receive`, `send`, `spawn` and `wait_tasks` (kind `wait`) write their own; E08 and E11 add `transaction_*` and `patched`.
 
 ### Administration
 
@@ -184,7 +193,7 @@ Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transactio
 4. Renew every held lease in one `renew` call every `lease_ms / 3`, on its own connection. On `lost`, abort that handler. On `cancel_requested`, abort it and call `acknowledge_cancel`.
 5. Keep a local deadline: a handler whose lease hasn't been renewed successfully for `2 × lease_ms / 3` is aborted, even if `renew` is hanging. Every connection has socket, keepalive and statement timeouts shorter than `lease_ms / 3`.
 6. Before running a handler, load its checkpoints. Replayed operations return their stored values without running the code. `conflict` from `put_checkpoint` or `sleep` means nondeterminism: call `quarantine` with the diff. A payload or checkpoint the SDK can't decode is quarantined the same way, one task at a time, never failing the rest of a claimed batch.
-7. When the handler returns, `complete`. When it raises, `fail`, with `p_retryable = false` for non-retryable errors. After a suspension (`sleep`, a wait) the lease is already released, so do nothing. After `lease_lost`, do nothing.
+7. When the handler returns, `complete`. When it raises, `fail`, with `p_retryable = false` for non-retryable errors. After a suspension (`sleep`, a wait: status `suspended`, `waiting` or `cancelled`) the lease is already released, so do nothing. After `lease_lost`, do nothing. A call that fails with `40001` or `40P01` was rolled back as a whole: retry it.
 8. On shutdown, stop claiming, give handlers a grace period, then `release` what's still running.
 
 ## 7. Open points for E02
@@ -193,4 +202,39 @@ Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transactio
 - Retention of attempts and checkpoints for long-running workflows, decided with E17. `tick` already deletes finished tasks after their queue's `retention_ms`.
 - The exact `tick` report format, decided with E05 and E18.
 - Whether production installs may refuse `ripresa.fake_now`: any session can set it, which moves that session's clock (E15, E20).
-- `tick` takes transaction-scoped advisory locks `(1380536402, 1..4)`; an application using the same keys would make jobs skip (E05).
+- `tick` takes transaction-scoped advisory locks `(1380536402, 1..4)`, and `(1380536402, 10)` and `(1380536402, 11)` for E06's jobs; an application using the same keys would make jobs skip (E05).
+- Whether `put_checkpoint` should refuse the kinds that have their own functions (`sleep`, `receive`, `send`, `spawn`, `wait`), so an SDK can't record a wait outcome the engine never resolved (E06, E11).
+- Resuming a task that was cancelled while waiting replays `{"outcome": "cancelled"}` at that wait, so the workflow sees the cancellation where it waited; a resume that waits again would need the checkpoint dropped (E06, E19).
+
+## 9. Waits, mailboxes and child workflows (E06)
+
+Files `500`–`599`: `500_waits.sql` (tables, the wait primitive, the trigger), `510_mailboxes.sql`, `520_children.sql`, `530_wait_jobs.sql` (tick jobs). This section follows E05's §8 on tick's jobs.
+
+**One wait primitive.** A task waits on one thing at a time: a message on a topic (`receive`) or children (`wait_tasks`). The wait is a row of `ripresa.waits` (task, `seq`, kind `receive` or `wait`, name, the registering attempt's epoch, the topic or the children and mode, `cancel_on_timeout`, `deadline_at`), which exists exactly while its task is `waiting`. It resolves once, with one of three outcomes, written as the checkpoint for its `seq` in the transaction that ends the wait:
+
+| Outcome | Written by | The task |
+|---|---|---|
+| `{"outcome": "value", "value": <v>}` | `send` (`v` is the payload; JSON `null` too), or a child's final transition (`v` is the child results) | `waiting` → `ready` |
+| `{"outcome": "timeout"}` | `tick`'s `waits` job, once `deadline_at <= now` on the database clock | `waiting` → `ready` |
+| `{"outcome": "cancelled"}` | `cancel` | `waiting` → `cancelled` |
+
+A wait function that can resolve at once (a queued message, finished children, a timeout of 0) writes the same checkpoint and keeps the lease. Called while cancellation is requested, it writes `{"outcome": "cancelled"}` and cancels the task, as `sleep` does. A wait ended any other way (a start or total deadline, a maintenance quarantine) is dropped without a checkpoint, so a resumed task waits again. The outcome's checkpoint carries the registering attempt's epoch, and is created when the wait resolves, after that attempt ended.
+
+**Mailboxes.** `ripresa.messages` holds the messages not yet received, per task and topic, in send order: a send takes the next `tasks.mailbox_seq` under the task's row lock, so positions follow commit order. A send to a task whose `receive` waits on that topic puts the message straight into the checkpoint; otherwise it's kept until a `receive` on the topic takes it, the oldest first, so messages that arrive before anyone waits are never lost. A message to a final task isn't stored (`finished`). Retention deletes a task's messages with it.
+
+**The lock protocol.** Every transaction that registers, feeds, resolves or ends a wait first locks the waiting task's row `FOR NO KEY UPDATE`, explicitly, and writes that row in the same transaction:
+
+1. Registration (`receive`, `wait_tasks`) locks it through the fence (§3), then, in a later statement, reads the mailbox or the children: it resolves at once, or inserts the wait and sets the task `waiting`.
+2. `send` locks the target's row and increments its `mailbox_seq`, then, in a later statement, reads its wait: a `receive` on the topic is resolved with the message; otherwise the message is queued.
+3. A child reaching a final state, by any path (a trigger on `ripresa.tasks`), locks its parent's row, then reads the parent's wait and the siblings, and resolves the wait once it's satisfied.
+4. `tick`'s `waits` job locks the rows of due waits `SKIP LOCKED`, and `cancel` locks its task's row, before they resolve or drop the wait.
+
+So on any one task these run one at a time. Under READ COMMITTED, a function that waited for the lock reads with a later statement's snapshot, which holds what the other transaction committed: a message, a wait, a finished child. Under REPEATABLE READ or SERIALIZABLE, the later transaction fails with `40001` instead, because the earlier one updated the very row it locks. A send can't fall between a registration's look at the mailbox and its commit, nor a registration between a send's look at the wait and its commit, in either order, and no wait resolves twice. Nothing depends on the lock a foreign key check takes implicitly. Locks go child first, then parent: nothing locks a child while holding its parent, except a workflow's durable `send` to its own child (sender, then target), which can deadlock with that child finishing; PostgreSQL then aborts one of them with `40P01`, and the SDK retries (§6).
+
+**Child workflows.** `spawn` creates the child as `enqueue` would, on the caller's queue unless `options.queue` says otherwise, with `parent_id` = the caller and `root_id` = the caller's root, and checkpoints it in the same transaction. `wait_tasks` waits for the caller's own children. Mode `all` resolves, once every child is final, with each child's `{"task_id", "state", "result", "error"}` in the order given (spawn order). Mode `first` resolves with the first child to finish, as `{"index", "task_id", "state", "result", "error"}`; the winner is recorded, so a replay gets it whatever the others do later. A child wait suspends the parent like any wait, so children can run on the parent's queue with a single worker slot.
+
+**Ownership.** `spawn` sets `tasks.cascade_pending` on the parent. Once such a task is final (succeeded, failed or cancelled), `tick`'s `cascade` job cancels its open children: at once, or with `cancel_requested` when running, which ends them `cancelled` at their next suspension point, renewal or lease expiry (a `complete` still wins). A cancelled child is a final parent in turn, so the cascade goes one level per batch, following the level it has just cancelled, never by recursion; then it clears the flag. It also cancels the tasks in `ripresa.cancel_queue`: the unfinished children of a child wait that timed out (unless `options.cancel_on_timeout` is false) and of a run that continued as new. Retention doesn't delete a task while `cascade_pending` is set.
+
+**continue_as_new** ends the current run and starts a fresh history for the same logical workflow: the attempt ends `succeeded`, the task's checkpoints are deleted and it becomes `ready` (`scheduled` after `delay_ms`) with the new payload, `failures = 0` and optionally a new `handler_version`. It keeps its id, idempotency key, mailbox, parent and total deadline; `epoch` keeps increasing. The old run's open children are queued for cancellation.
+
+**tick's jobs.** `waits` (advisory lock `(1380536402, 10)`) takes due waits from the index `waits_deadline`. `cascade` (`(1380536402, 11)`) takes final parents from `tasks_cascade`, their open children from `tasks_open_children`, and `cancel_queue`. Both run batches of up to 100 rows locked `SKIP LOCKED` as set-based statements, in one subtransaction per call; only when that raises is one batch redone row by row, quarantining the row that fails. Each reports `processed`, `quarantined`, `errors`, `lag_ms`, `next_due_at` (the head of its index), `more`, `batches`, `split`, `subxacts` and `duration_ms`, plus its own counters: `resolved` for `waits`; `cancelled`, `cancel_requested`, `parents_done` and `dequeued` for `cascade`.
