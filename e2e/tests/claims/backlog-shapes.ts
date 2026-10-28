@@ -12,6 +12,7 @@ import {
   callBuffers,
   claimSql,
   growBacklog,
+  HEAVY,
   lit,
   p50,
   planProblems,
@@ -21,7 +22,9 @@ import {
   T0,
 } from './helpers.ts';
 
-const SIZES = [0, 10_000, 1_000_000];
+// 1M only with RIPRESA_E2E_HEAVY=1: by default the sizes are 0 and 10k, where the index gains
+// its first level, which is all a backlog-dependent cost needs to show.
+const SIZES = HEAVY ? [0, 10_000, 1_000_000] : [0, 10_000];
 const CAPS = [{ task: 'job', version: 2 }];
 const at = (offset: string): string => `${lit(T0)}::timestamptz ${offset}`;
 
@@ -67,7 +70,8 @@ const SHAPES: Shape[] = [
 /** Defines one test per named shape. */
 export function backlogTests(names: readonly string[]): void {
   for (const shape of SHAPES.filter((s) => names.includes(s.name))) {
-    test(`a claim costs the same over 0, 10k and 1M tasks ${shape.name}`, { timeout: 600_000 }, async ({ db }) => {
+    const sizes = HEAVY ? '0, 10k and 1M' : '0 and 10k';
+    test(`a claim costs the same over ${sizes} tasks ${shape.name}`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({ db }) => {
       const s = await db.session();
       await s.query(`set ripresa.fake_now = ${lit(T0)}`);
       await s.query("select ripresa_v1.put_queue('cp', '{}')");
@@ -82,7 +86,7 @@ export function backlogTests(names: readonly string[]): void {
         due10 = rows.map((r) => r.task_id).sort();
       }
       const backlog: Backlog = { ...shape.backlog, queue: 'cp', series: 1 };
-      const sizes: { size: number; buffers1: number; buffers10: number }[] = [];
+      const measured: { size: number; buffers1: number; buffers10: number }[] = [];
       let size = 0;
       for (const target of SIZES) {
         await growBacklog(s, backlog, size, target);
@@ -109,7 +113,7 @@ export function backlogTests(names: readonly string[]): void {
 
         const buffers1 = await callBuffers(s, one);
         const buffers10 = await callBuffers(s, ten);
-        sizes.push({ size, buffers1, buffers10 });
+        measured.push({ size, buffers1, buffers10 });
         record({
           test: 'claim',
           shape: shape.name,
@@ -119,13 +123,17 @@ export function backlogTests(names: readonly string[]): void {
         });
       }
 
-      for (const m of sizes) {
+      for (const m of measured) {
         expect(m.buffers1).toBeLessThanOrEqual(MAX_BUFFERS[1]);
         expect(m.buffers10).toBeLessThanOrEqual(MAX_BUFFERS[10]);
       }
-      const [, small, big] = sizes;
-      expect((big?.buffers1 ?? 0) - (small?.buffers1 ?? 0)).toBeLessThanOrEqual(MAX_GROWTH[1]);
-      expect((big?.buffers10 ?? 0) - (small?.buffers10 ?? 0)).toBeLessThanOrEqual(MAX_GROWTH[10]);
+      // From one size to the next, at most one more B-tree level.
+      for (let i = 1; i < measured.length; i++) {
+        const [small, big] = [measured[i - 1], measured[i]];
+        if (small === undefined || big === undefined || small.size === 0) continue;
+        expect(big.buffers1 - small.buffers1).toBeLessThanOrEqual(MAX_GROWTH[1]);
+        expect(big.buffers10 - small.buffers10).toBeLessThanOrEqual(MAX_GROWTH[10]);
+      }
     });
   }
 }

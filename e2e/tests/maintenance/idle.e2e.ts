@@ -2,11 +2,14 @@
 // about the buffers it touches on an empty database, and none of its statements scans or sorts.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { callBuffers, growBacklog, lit, p50, planProblems, record, statementPlans, T0 } from '../claims/helpers.ts';
+import { callBuffers, growBacklog, HEAVY, lit, p50, planProblems, record, statementPlans, T0 } from '../claims/helpers.ts';
 
 const TICK = 'select * from ripresa_v1.tick()';
+// 1M ready and 1M finished with RIPRESA_E2E_HEAVY=1; 10k of each by default.
+const ROWS = HEAVY ? 1_000_000 : 10_000;
+const LABEL = HEAVY ? '1M' : '10k';
 
-test('an idle tick and next_due_at touch a small constant number of buffers with 1M ready and 1M finished tasks', { timeout: 600_000 }, async ({
+test(`an idle tick and next_due_at touch a small constant number of buffers with ${LABEL} ready and ${LABEL} finished tasks`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({
   db,
 }) => {
   const s = await db.session();
@@ -24,10 +27,10 @@ test('an idle tick and next_due_at touch a small constant number of buffers with
   };
 
   const empty = await measure(0);
-  await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` }, 0, 1_000_000);
-  await growBacklog(s, { queue: 'q', series: 2, state: 'succeeded', version: 1, runAt: `${lit(T0)}::timestamptz - interval '2 hours'` }, 0, 1_000_000);
+  await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` }, 0, ROWS);
+  await growBacklog(s, { queue: 'q', series: 2, state: 'succeeded', version: 1, runAt: `${lit(T0)}::timestamptz - interval '2 hours'` }, 0, ROWS);
   await s.query('vacuum analyze ripresa.tasks');
-  const full = await measure(2_000_000);
+  const full = await measure(2 * ROWS);
 
   expect(empty.problems).toEqual([]);
   expect(full.problems).toEqual([]);

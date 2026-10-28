@@ -27,6 +27,7 @@ Tests are never retried: in a correctness project a flaky pass is a bug report.
 | `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
 | `RIPRESA_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
 | `RIPRESA_E2E_STEPS=<n>` | Run randomised scenarios for this many steps (soaks) |
+| `RIPRESA_E2E_HEAVY=1` | Also run the heavy variants: tests that build more than about 100k rows or run longer than about 60 s, such as the claim backlogs at 1M rows (`tests/claims`) and the idle `tick` at 2M (`tests/maintenance`). By default each of them checks the same property at a small scale. Run heavy files one at a time and never beside another heavy run: `RIPRESA_E2E_HEAVY=1 scripts/e2e.sh tests/claims/backlogs-due.e2e.ts --workers 1` |
 
 Every test gets a fresh database cloned from a template with `sql/ripresa` installed. A test
 database is stale once it's 6 hours old and nobody is connected to it; a template is stale once no

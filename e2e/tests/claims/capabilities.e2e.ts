@@ -9,6 +9,7 @@ import {
   callBuffers,
   claimSql,
   growBacklog,
+  HEAVY,
   lit,
   p50,
   planProblems,
@@ -42,8 +43,10 @@ test.describe('capabilities', () => {
       { queue: 'cp', series: 3, state: 'ready', version: 99, runAt: at },
       { queue: 'cp', series: 4, state: 'ready', version: 1, runAt: at, task: 'mmm' },
     ];
-    await growBacklog(s, served, 0, 100_000);
-    for (const b of unserved) await growBacklog(s, b, 0, 100_000);
+    // 100k a routing key with RIPRESA_E2E_HEAVY=1, 10k by default.
+    const rows = HEAVY ? 100_000 : 10_000;
+    await growBacklog(s, served, 0, rows);
+    for (const b of unserved) await growBacklog(s, b, 0, rows);
     await s.query('vacuum analyze ripresa.tasks');
 
     const expected = Array.from({ length: 10 }, (_, i) => backlogId(1, i + 1));
@@ -64,7 +67,7 @@ test.describe('capabilities', () => {
       const entry = cost[`${v.name}, claim of ${v.limit}`] as Record<string, number>;
       entry.p50_ms = await p50(s, v.sql);
     }
-    record({ test: 'capabilities', backlog: '100k served, 300k unserved', cost });
+    record({ test: 'capabilities', backlog: `${rows} served, ${3 * rows} unserved`, cost });
     for (const limit of [1, 10]) {
       const one = cost[`1 capability, claim of ${limit}`]?.buffers ?? 0;
       const fifty = cost[`50 capabilities, claim of ${limit}`]?.buffers ?? Infinity;

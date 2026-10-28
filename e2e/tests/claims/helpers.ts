@@ -10,6 +10,12 @@ import { fileURLToPath } from 'node:url';
 import type pg from 'pg';
 
 export const T0 = '2030-01-01T00:00:00.000Z';
+/**
+ * RIPRESA_E2E_HEAVY=1 runs the heavy variants: backlogs of 1M rows and more. By default each
+ * property is checked at a small scale (10k rows), where a plan or a cost that grew with the
+ * backlog shows just the same.
+ */
+export const HEAVY = process.env.RIPRESA_E2E_HEAVY === '1';
 export const WORKER = '00000000-0000-4000-8000-0000000000c1';
 
 /** A SQL literal. */
