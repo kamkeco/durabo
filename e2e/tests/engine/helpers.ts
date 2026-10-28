@@ -253,6 +253,91 @@ export class Engine {
 
 export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The seed of a generative test: RIPRESA_E2E_SEED when it's set, so a failure replays, else random. */
+export function seedFromEnv(): number {
+  const fromEnv = process.env.RIPRESA_E2E_SEED;
+  return fromEnv ? Number(fromEnv) >>> 0 : Math.floor(Math.random() * 2 ** 32);
+}
+
+/** A small seeded random generator (mulberry32): the same seed gives the same run. */
+export class Rng {
+  private state: number;
+
+  constructor(readonly seed: number) {
+    this.state = seed >>> 0;
+  }
+
+  /** A number in [0, 1). */
+  next(): number {
+    this.state = (this.state + 0x6d2b79f5) >>> 0;
+    let t = this.state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  /** An integer from lo to hi, both included. */
+  int(lo: number, hi: number): number {
+    return lo + Math.floor(this.next() * (hi - lo + 1));
+  }
+
+  pick<T>(items: readonly T[]): T {
+    return items[this.int(0, items.length - 1)] as T;
+  }
+
+  chance(p: number): boolean {
+    return this.next() < p;
+  }
+}
+
+/** What an SDK in JavaScript makes of a JSON text it decodes and encodes again. */
+export function javascriptRoundTrip(text: string): string {
+  return JSON.stringify(JSON.parse(text));
+}
+
+/**
+ * What Python's json.loads then json.dumps make of a JSON text: a number without a fraction or
+ * exponent is an exact int, any other becomes a float printed by repr (shortest digits, an
+ * exponent below 1e-4 or from 1e16, ".0" on integral values).
+ */
+export function pythonRoundTrip(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i] as string;
+    if (ch === '"') {
+      let j = i + 1;
+      while (text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      const token = (/^-?\d+(\.\d+)?([eE][+-]?\d+)?/.exec(text.slice(i)) as RegExpExecArray)[0];
+      out += pythonNumber(token);
+      i += token.length;
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
+function pythonNumber(token: string): string {
+  if (/^-?\d+$/.test(token)) return BigInt(token).toString();
+  const x = Number(token);
+  if (x === 0) return Object.is(x, -0) ? '-0.0' : '0.0';
+  const [mantissa, exponent] = x.toExponential().split('e') as [string, string];
+  const exp = Number(exponent);
+  const digits = mantissa.replace('-', '').replace('.', '');
+  const sign = x < 0 ? '-' : '';
+  if (exp < -4 || exp >= 16) {
+    const m = digits.length > 1 ? `${digits[0]}.${digits.slice(1)}` : digits;
+    return `${sign}${m}e${exp < 0 ? '-' : '+'}${String(Math.abs(exp)).padStart(2, '0')}`;
+  }
+  if (exp >= digits.length - 1) return `${sign}${digits}${'0'.repeat(exp - digits.length + 1)}.0`;
+  if (exp >= 0) return `${sign}${digits.slice(0, exp + 1)}.${digits.slice(exp + 1)}`;
+  return `${sign}0.${'0'.repeat(-exp - 1)}${digits}`;
+}
+
 /** Every lease-owned function, with what it returns for a lost lease (`lost(name)`). */
 export const LEASE_OWNED: [string, (e: Engine, lease: Lease) => Promise<string>][] = [
   ['renew', async (e, l) => (await e.renew([l]))[0]?.status ?? 'none'],
