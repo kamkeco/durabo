@@ -44,6 +44,8 @@ test.describe('python sdk: producers', () => {
         expect(out[`${state}/trigger/${where}`], `${state} on ${where}`).toEqual(mapped('value'));
       }
     }
+    // -0.0 is 0.0 in jsonb: the largest list of them that fits is measured alike on both sides.
+    expect(out.minus_zeros).toEqual({ bytes: 1_048_575, limit: 1_048_576 });
     // 2030-01-01T00:00:00+01:00:30, sent in UTC: the engine refuses offsets with seconds.
     expect(out.run_at).toBe('2029-12-31T22:59:30+00:00');
     expect(out.retried).toEqual([3]);
@@ -91,6 +93,10 @@ test.describe('python sdk: producers', () => {
       big_float: field('payload'),
       expanded_floats: field('payload'),
       idempotency_key_surrogate: field('idempotency_key'),
+      delay_tiny_negative: field('delay'),
+      delay_huge_float: field('delay'),
+      delay_huge_int: field('delay'),
+      minus_zeros_over: field('payload'),
     });
   });
 

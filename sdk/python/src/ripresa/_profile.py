@@ -68,18 +68,27 @@ def check_int(field: str, value: object, lo: int, hi: int) -> int:
 
 
 def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS) -> int:
-    """A duration given in seconds (int or float) or as a timedelta, as whole milliseconds."""
+    """A duration given in seconds (int or float) or as a timedelta, as whole milliseconds, rounded
+    up. The range is checked before any conversion, so a negative duration never rounds to zero and
+    a huge one raises ``ValueProfileError``, not ``OverflowError``."""
+    outside = f"must be from 0 to {hi} ms"
     if isinstance(value, timedelta):
-        seconds = value.total_seconds()
-    elif isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        if value < timedelta(0) or value > timedelta(milliseconds=hi):
+            raise ValueProfileError(field, outside)
+        return -(-(value // timedelta(microseconds=1)) // 1000)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueProfileError(field, f"expected seconds or a timedelta, got {type(value).__name__}")
-    else:
-        seconds = float(value)
-    if not math.isfinite(seconds):
+    if isinstance(value, int):
+        if not 0 <= value * 1000 <= hi:
+            raise ValueProfileError(field, outside)
+        return value * 1000
+    if not math.isfinite(value):
         raise ValueProfileError(field, "must be finite")
-    ms = math.ceil(seconds * 1000)
-    if not 0 <= ms <= hi:
-        raise ValueProfileError(field, f"{ms} ms is outside 0..{hi} ms")
+    if value < 0 or value > hi / 1000:
+        raise ValueProfileError(field, outside)
+    ms = math.ceil(value * 1000)
+    if ms > hi:
+        raise ValueProfileError(field, outside)
     return ms
 
 
@@ -138,7 +147,10 @@ def _dumps_size(value: Any) -> int:
 
 
 def _plain_extra(number: float) -> int:
-    """How many more bytes jsonb writes for a float than ``json.dumps``, which writes ``repr``."""
+    """How many more bytes jsonb writes for a float than ``json.dumps``, which writes ``repr``: the
+    digits of an exponent written out, and one fewer for ``-0.0``, which jsonb writes ``0.0``."""
+    if number == 0 and math.copysign(1.0, number) < 0:
+        return -1
     text = repr(number)
     if "e" not in text:
         return 0

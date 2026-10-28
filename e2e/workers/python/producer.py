@@ -22,6 +22,7 @@ from typing import Any
 
 import psycopg
 import ripresa
+from ripresa._profile import MAX_JSON_BYTES
 
 from tasks import Order, add_async, add_sync, app, fails, typed, until, when
 
@@ -78,6 +79,11 @@ async def profile() -> dict[str, Any]:
         # jsonb writes 1e-300 out in full: 4,000 of them are 1.2 MB.
         "expanded_floats": lambda: task.enqueue({"a": [1e-300] * 4000}),
         "idempotency_key_surrogate": lambda: task.enqueue({"a": 1}, idempotency_key="k\ud800"),
+        # Checked before any conversion: no rounding to zero, no OverflowError.
+        "delay_tiny_negative": lambda: task.enqueue({"a": 1}, delay=-0.0001),
+        "delay_huge_float": lambda: task.enqueue({"a": 1}, delay=1e308),
+        "delay_huge_int": lambda: task.enqueue({"a": 1}, delay=10**400),
+        "minus_zeros_over": lambda: task.enqueue([-0.0] * (MAX_JSON_BYTES // 5 + 1)),  # type: ignore[arg-type]
     }
     out: dict[str, Any] = {}
     for name, make in cases.items():
@@ -167,6 +173,12 @@ async def mapping() -> dict[str, Any]:
                 if on is not None:
                     await conn.rollback()
     await refused_by_trigger(dsn, out)
+    # jsonb writes -0.0 as 0.0, five bytes with ", ": the largest list that fits is accepted, and
+    # measured the same by PostgreSQL. One more element is refused locally (the "profile" scenario).
+    fits = await add_async.enqueue([-0.0] * (MAX_JSON_BYTES // 5), queue="nobody")  # type: ignore[arg-type]
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        cur = await conn.execute("select octet_length(payload::text) from ripresa.tasks where id = %s", (fits.task_id,))
+        out["minus_zeros"] = {"bytes": (await cur.fetchone() or [None])[0], "limit": MAX_JSON_BYTES}
     seconds = timezone(timedelta(hours=1, seconds=30))
     ref = await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", run_at=datetime(2030, 1, 1, tzinfo=seconds))
     info = await ref.info()
