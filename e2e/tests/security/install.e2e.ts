@@ -1,0 +1,102 @@
+// The installation record and the clock: ripresa.fake_now moves the engine's clock only on a test
+// install, a flag the install records once from a setting the installing session passes, and
+// hello() is the protocol handshake (contract sections 1 and 5).
+
+import { engineSql } from '../../fixtures/db.ts';
+import { expect, test } from '../../fixtures/index.ts';
+import { sqlError, withScratch } from './helpers.ts';
+
+const FUTURE = '2030-01-01T00:00:00.000Z';
+
+test('fake_now moves the clock on a test install, as the harness builds it', async ({ db }) => {
+  const install = await db.one<{ test_install: boolean; source_hash: string | null }>(
+    'select test_install, source_hash from ripresa.installation',
+  );
+  expect(install).toEqual({ test_install: true, source_hash: engineSql().hash });
+
+  const s = await db.session();
+  await s.query("select set_config('ripresa.fake_now', $1, false)", [FUTURE]);
+  const { rows } = await s.query<{ now: Date }>('select ripresa.now() as now');
+  expect(rows[0]?.now.toISOString()).toBe(FUTURE);
+  const task = await s.query<{ task_id: string }>("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+  const enqueued = await s.query<{ enqueued_at: Date }>('select enqueued_at from ripresa_v1.task($1)', [task.rows[0]?.task_id]);
+  expect(enqueued.rows[0]?.enqueued_at.toISOString()).toBe(FUTURE);
+  // A malformed value is still an error there.
+  await s.query("select set_config('ripresa.fake_now', 'soon', false)");
+  expect((await sqlError(s.query('select ripresa.now()')))?.code).toBe('22023');
+});
+
+test('fake_now is ignored outside test installs, which a non-superuser owner can install', { timeout: 120_000 }, async () => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const s = await scratch.session();
+    const install = await s.query<{ test_install: boolean; source_hash: string | null; owner: string; superuser: boolean }>(
+      `select i.test_install, i.source_hash, r.rolname as owner, r.rolsuper as superuser
+         from ripresa.installation i, pg_namespace n join pg_roles r on r.oid = n.nspowner
+        where n.nspname = 'ripresa_v1'`,
+    );
+    expect(install.rows[0]).toEqual({ test_install: false, source_hash: null, owner: scratch.owner, superuser: false });
+
+    for (const value of [FUTURE, '1999-12-31T23:59:59Z', 'not a timestamp']) {
+      await s.query("select set_config('ripresa.fake_now', $1, false)", [value]);
+      const { rows } = await s.query<{ engine: Date; real: Date }>('select ripresa.now() as engine, statement_timestamp() as real');
+      expect(rows[0]?.engine.getTime()).toBe(rows[0]?.real.getTime());
+    }
+    // The engine's writes follow the real clock too: a delayed task isn't due in a faked future.
+    await s.query("select set_config('ripresa.fake_now', $1, false)", [FUTURE]);
+    const task = await s.query<{ task_id: string }>(
+      `select task_id from ripresa_v1.enqueue('q', 'job', '{}', '{"delay_ms": 3600000}')`,
+    );
+    const row = await s.query<{ enqueued_at: Date; state: string }>('select enqueued_at, state from ripresa_v1.task($1)', [
+      task.rows[0]?.task_id,
+    ]);
+    expect(Math.abs((row.rows[0]?.enqueued_at.getTime() ?? 0) - Date.now())).toBeLessThanOrEqual(60_000);
+    const tick = await s.query<{ promoted: number }>("select (report -> 'promote' ->> 'promoted')::int as promoted from ripresa_v1.tick()");
+    expect(tick.rows[0]?.promoted).toBe(0);
+    expect(row.rows[0]?.state).toBe('scheduled');
+  });
+});
+
+test('the install records the source hash it is given, and rejects malformed install settings', { timeout: 120_000 }, async () => {
+  await withScratch(async (scratch) => {
+    const flag = await sqlError(scratch.install({ 'ripresa.install_test': 'maybe' }));
+    expect(flag).toMatchObject({ code: '22023', message: 'ripresa.install_test: must be on or off' });
+    const hash = await sqlError(scratch.install({ 'ripresa.install_source_hash': "x'; drop table y; --" }));
+    expect(hash?.code).toBe('22023');
+    expect(hash?.message).toMatch(/^ripresa\.install_source_hash: must be/);
+
+    await scratch.install({ 'ripresa.install_source_hash': 'abc123', 'ripresa.install_test': 'off' });
+    const s = await scratch.session();
+    const { rows } = await s.query('select protocol, source_hash, test_install from ripresa.installation');
+    expect(rows).toEqual([{ protocol: 1, source_hash: 'abc123', test_install: false }]);
+    // One installation row, ever.
+    const again = await sqlError(s.query('insert into ripresa.installation (protocol, installed_at) values (1, now())'));
+    expect(again?.code).toBe('23505');
+  });
+});
+
+test('hello checks the caller protocol and describes the installation', async ({ db }) => {
+  const ok = await db.one('select * from ripresa_v1.hello(1, $1)', [
+    JSON.stringify({ sdk: 'ripresa-python', version: '0.1.0', future_key: { any: ['thing'] } }),
+  ]);
+  expect(ok).toEqual({ min: 1, max: 1, source_hash: engineSql().hash, test_install: true });
+  expect(await db.one('select * from ripresa_v1.hello(1)')).toEqual(ok);
+  expect(await db.one('select * from ripresa_v1.hello(1, null)')).toEqual(ok);
+
+  for (const protocol of [0, 2, -1, 2147483647]) {
+    const err = await sqlError(db.query('select * from ripresa_v1.hello($1)', [protocol]));
+    expect(err).toMatchObject({ code: 'RP002', message: `protocol: this installation speaks protocols 1 to 1, not ${protocol}` });
+  }
+  const cases: [unknown, string][] = [
+    [null, 'protocol: must not be null'],
+    ['[]', 'client: must be a JSON object'],
+    [JSON.stringify({ sdk: '' }), 'client.sdk: must be text of 1 to 255 bytes'],
+    [JSON.stringify({ version: 7 }), 'client.version: must be a string of 1 to 255 bytes'],
+    [JSON.stringify({ blob: 'x'.repeat(5000) }), 'client: must be at most 4096 bytes as JSON text'],
+  ];
+  for (const [client, message] of cases) {
+    const protocol = message.startsWith('protocol') ? null : 1;
+    const err = await sqlError(db.query('select * from ripresa_v1.hello($1, $2)', [protocol, client]));
+    expect(err).toMatchObject({ code: '22023', message });
+  }
+});

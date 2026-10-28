@@ -26,10 +26,14 @@ revoke all on schema ripresa_v1 from public;
 comment on schema ripresa is 'Ripresa internals: tables, types and helpers. Clients never use this schema.';
 comment on schema ripresa_v1 is 'Ripresa public API, protocol 1.';
 
+-- One row, written by 990_finish.sql from settings the installing session passes (contract
+-- section 1): the source hash, and whether this is a test install, the only kind where
+-- ripresa.fake_now moves the clock.
 create table ripresa.installation (
   protocol int not null,
   source_hash text,
-  installed_at timestamptz not null
+  installed_at timestamptz not null,
+  test_install boolean not null default false
 );
 
 -- The value profile's timestamp range (contract section 4). The upper bound is midnight UTC on
@@ -44,8 +48,9 @@ language sql immutable parallel safe
 as $$ select timestamptz '9999-12-31 00:00:00+00' $$;
 
 -- The database clock: the only clock engine logic reads (design rule 5). It is the start of the
--- current client statement, unless the session sets ripresa.fake_now to a timestamp, which test
--- databases use for virtual time.
+-- current client statement. On a test install a session may set ripresa.fake_now to a timestamp
+-- for virtual time; everywhere else the setting is ignored, so no client can move the engine's
+-- clock (E20). The installation row is read only when the setting is present.
 create function ripresa.now() returns timestamptz
 language plpgsql stable parallel safe
 as $$
@@ -54,6 +59,9 @@ declare
   v_ts timestamptz;
 begin
   if v_fake is null or v_fake = '' then
+    return statement_timestamp();
+  end if;
+  if not exists (select 1 from ripresa.installation as i where i.test_install) then
     return statement_timestamp();
   end if;
   begin

@@ -6,6 +6,47 @@ language sql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$ select 1, 1 $$;
 
+-- The first call an SDK makes on every connection: raises RP002 unless p_protocol is within
+-- protocol_range(), then describes the installation. p_client describes the caller and is only
+-- validated: a JSON object of at most 4 KiB whose known keys, sdk and version, are strings of
+-- 1–255 bytes; other keys are ignored, so a newer SDK can say more to an older engine.
+create function ripresa_v1.hello(p_protocol int, p_client jsonb default '{}')
+returns table (min int, max int, source_hash text, test_install boolean)
+language plpgsql stable security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_range record;
+  v_client jsonb := coalesce(p_client, '{}'::jsonb);
+  v jsonb;
+begin
+  if p_protocol is null then
+    perform ripresa.invalid('protocol', 'must not be null');
+  end if;
+  if jsonb_typeof(v_client) <> 'object' then
+    perform ripresa.invalid('client', 'must be a JSON object');
+  end if;
+  v_client := ripresa.check_json('client', v_client, 4096);
+  v := ripresa.opt(v_client, 'sdk');
+  if v is not null then
+    perform ripresa.json_text('client.sdk', v, 255);
+  end if;
+  v := ripresa.opt(v_client, 'version');
+  if v is not null then
+    perform ripresa.json_text('client.version', v, 255);
+  end if;
+  select r.min, r.max into v_range from ripresa_v1.protocol_range() as r;
+  if p_protocol < v_range.min or p_protocol > v_range.max then
+    raise exception using errcode = 'RP002',
+      message = format('protocol: this installation speaks protocols %s to %s, not %s',
+        v_range.min, v_range.max, p_protocol);
+  end if;
+  return query
+    select v_range.min, v_range.max, i.source_hash, i.test_install
+    from ripresa.installation as i;
+end $$;
+
 create function ripresa.audit(p_action text, p_task_id uuid, p_on_behalf_of text, p_details jsonb)
 returns void
 language sql
