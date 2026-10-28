@@ -24,8 +24,9 @@ function clientOf(session: SqlSession): pg.ClientBase {
   return 'client' in session ? session.client : session;
 }
 
-// Normalised to UTC ISO 8601 with microseconds, whatever the session's TimeZone and DateStyle.
-const ISO = `'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'`;
+// Virtual instants are UTC ISO 8601 with milliseconds, like a JS Date's toISOString(), whatever
+// the session's TimeZone and DateStyle; finer digits are truncated.
+const ISO = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
 
 /** An Instant as an ISO 8601 UTC string, without a database round trip. */
 export function isoInstant(at: Instant): string {
