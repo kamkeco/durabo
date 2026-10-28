@@ -2,7 +2,8 @@
 // research/pgtask/p1_claims.py, each grown to 0, 10k and 1M rows once (generate_series inserts)
 // and measured at each size: claims of 1 and of 10 return the right tasks, no statement they run
 // scans a table, sorts what it read or compiles, and the buffers they touch stay within a small
-// constant. p50s are recorded (e2e/.e2e/hot-path.jsonl), never asserted.
+// constant. p50s are recorded (e2e/.e2e/hot-path.jsonl), never asserted. Three files run the
+// shapes, so no file runs long: backlogs-*.e2e.ts.
 
 import { expect, test } from '../../fixtures/index.ts';
 import {
@@ -63,8 +64,9 @@ const SHAPES: Shape[] = [
   { name: 'waiting', backlog: { state: 'waiting', version: 2, runAt: at("- interval '1 hour'") }, due10: true },
 ];
 
-test.describe('constant-cost claims', () => {
-  for (const shape of SHAPES) {
+/** Defines one test per named shape. */
+export function backlogTests(names: readonly string[]): void {
+  for (const shape of SHAPES.filter((s) => names.includes(s.name))) {
     test(`a claim costs the same over 0, 10k and 1M tasks ${shape.name}`, { timeout: 600_000 }, async ({ db }) => {
       const s = await db.session();
       await s.query(`set ripresa.fake_now = ${lit(T0)}`);
@@ -126,4 +128,4 @@ test.describe('constant-cost claims', () => {
       expect((big?.buffers10 ?? 0) - (small?.buffers10 ?? 0)).toBeLessThanOrEqual(MAX_GROWTH[10]);
     });
   }
-});
+}
