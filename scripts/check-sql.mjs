@@ -1,179 +1,388 @@
-// Static checks on the engine's functions as PostgreSQL stores them (pg_proc), run by
-// scripts/check-sql.sh; docs/security/threat-model.md explains why each rule exists.
+// Static checks on the engine's SQL (E20), run by scripts/check-sql.sh; docs/security/threat-model.md
+// explains why each rule exists.
 //
-//   dynamic-sql  No function runs SQL text built at run time: in PL/pgSQL, every EXECUTE (also
-//                RETURN QUERY EXECUTE, OPEN ... FOR EXECUTE, FOR ... IN EXECUTE) takes exactly one
-//                string literal, with values passed through USING; and no function calls one
-//                that runs SQL given as text (query_to_xml and its kin, ts_stat, ts_rewrite,
-//                dblink). The functions in ALLOW are the exceptions, each with its reason.
+// Every function in ripresa and ripresa_v1, and every DO block in the install files, is read with
+// PostgreSQL's own parser: libpg-query, the server's grammar and PL/pgSQL compiler built to WASM
+// (a dev dependency of e2e/). Nothing is tokenized by hand, so quoting, comments, dollar quotes
+// and SQL-standard bodies read exactly as the server reads them. A body the checker can't read
+// completely is a violation, never a pass.
+//
+//   dynamic-sql  Nothing runs SQL text built at run time. Every dynamic command (EXECUTE,
+//                FOR ... IN EXECUTE, RETURN QUERY EXECUTE, OPEN ... FOR EXECUTE) is one string
+//                literal, values passed with USING, and the SQL inside the literal is checked
+//                like any other. Nothing calls a function that runs SQL given to it, or reads a
+//                relation, cursor, schema or database named by a value (EVALUATORS), or any
+//                function outside pg_catalog and Ripresa's schemas; nothing prepares or executes
+//                a prepared statement, or changes the search_path at run time. The functions in
+//                ALLOW are the exceptions: each with its reason, and only for the exact command
+//                templates listed, filled with variables.
+//   uninspected  A function in another language than SQL and PL/pgSQL, a body or expression the
+//                parser rejects, or a PL/pgSQL statement kind this checker doesn't know.
 //   definer      Every ripresa_v1 function is SECURITY DEFINER with
 //                search_path = pg_catalog, ripresa, pg_temp; no ripresa function is.
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
 //                (The owner's default privileges are the deployment's: the install doesn't
 //                change them unless asked to, so they aren't checked.)
 //
-// Usage: node scripts/check-sql.mjs --url <database url>   check that database's engine
-//        node scripts/check-sql.mjs                        install sql/ripresa into a scratch
-//                                                          database, check it, drop it
+// Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
+//   --url      check that database's engine; without it, install sql/ripresa into a scratch
+//              database, check it and drop it
+//   --sql-dir  the install files whose DO blocks are checked (default sql/ripresa)
 // Exit status: 0 clean, 1 violations (one line each), 2 the check couldn't run.
 
 import { randomBytes } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-// The e2e package has the PostgreSQL driver.
-const pg = createRequire(join(root, 'e2e', 'package.json'))('pg');
+// The e2e package has the PostgreSQL driver and the parser.
+const requireE2e = createRequire(join(root, 'e2e', 'package.json'));
+const pg = requireE2e('pg');
+const parser = requireE2e('libpg-query');
 
 const SCHEMAS = ['ripresa', 'ripresa_v1'];
 const SEARCH_PATH = 'search_path=pg_catalog, ripresa, pg_temp';
+/** Schemas whose functions engine code may call. */
+const TRUSTED = new Set(['pg_catalog', 'ripresa', 'ripresa_v1']);
 
-/** Functions allowed to run dynamic SQL, by signature, and why it's safe. */
+/**
+ * Functions allowed to run dynamic SQL, by signature: why it's safe, and the only commands they
+ * may run, as format() templates whose arguments must all be variables.
+ */
 const ALLOW = {
-  'ripresa.set_privilege(text,text,oid,text,oid)':
-    'GRANT and REVOKE take no parameters. The object is written from an OID by PostgreSQL ' +
-    '(regnamespace, regprocedure, regclass, regtype), the privilege is checked against the fixed list ' +
-    'of its object kind, the role is an existing role name quoted with %I, and every keyword comes ' +
-    'from a fixed list (sql/ripresa/960_roles.sql).',
+  'ripresa.set_privilege(text,text,oid,text,oid)': {
+    why:
+      'GRANT and REVOKE take no parameters, and nothing in the command comes from a client: the object ' +
+      'is written by PostgreSQL from an OID (regnamespace, regprocedure, regclass, regtype), the privilege ' +
+      'is checked against the fixed list of its object kind, the role is an existing role name quoted ' +
+      "with %I or PUBLIC, and its one caller, apply_grants, passes what it read from the catalogs " +
+      '(sql/ripresa/960_roles.sql). Only these templates pass: grant, revoke and revoke grant option.',
+    templates: [/^grant %s on %s to %s$/, /^revoke %s on %s from %s cascade$/, /^revoke grant option for %s on %s from %s cascade$/],
+  },
 };
 
-/** Functions that run SQL given to them as text. */
+/**
+ * pg_catalog functions that run SQL given as text (query_to_xml and its kin, ts_stat, ts_rewrite)
+ * or read whatever relation, cursor, schema or database a value names (table_to_xml and the rest),
+ * so a definer calling them with a client's value runs the client's query as the owner. dblink's
+ * functions (any name starting dblink) count too.
+ */
 const EVALUATORS = new Set([
-  'query_to_xml', 'query_to_xmlschema', 'query_to_xml_and_xmlschema', 'ts_stat', 'ts_rewrite',
-  'dblink', 'dblink_exec', 'dblink_open', 'dblink_send_query',
+  'query_to_xml', 'query_to_xmlschema', 'query_to_xml_and_xmlschema',
+  'table_to_xml', 'table_to_xmlschema', 'table_to_xml_and_xmlschema',
+  'cursor_to_xml', 'cursor_to_xmlschema',
+  'schema_to_xml', 'schema_to_xmlschema', 'schema_to_xml_and_xmlschema',
+  'database_to_xml', 'database_to_xmlschema', 'database_to_xml_and_xmlschema',
+  'ts_stat', 'ts_rewrite',
 ]);
 
-// --- A tokenizer for PL/pgSQL and SQL bodies: comments dropped, literals kept whole ----------
+/** The PL/pgSQL statements this checker reads; any other is uninspected. */
+const STATEMENTS = new Set([
+  'PLpgSQL_stmt_block', 'PLpgSQL_stmt_assign', 'PLpgSQL_stmt_if', 'PLpgSQL_stmt_case', 'PLpgSQL_stmt_loop',
+  'PLpgSQL_stmt_while', 'PLpgSQL_stmt_fori', 'PLpgSQL_stmt_fors', 'PLpgSQL_stmt_forc', 'PLpgSQL_stmt_foreach_a',
+  'PLpgSQL_stmt_exit', 'PLpgSQL_stmt_return', 'PLpgSQL_stmt_return_next', 'PLpgSQL_stmt_return_query',
+  'PLpgSQL_stmt_raise', 'PLpgSQL_stmt_assert', 'PLpgSQL_stmt_execsql', 'PLpgSQL_stmt_dynexecute',
+  'PLpgSQL_stmt_dynfors', 'PLpgSQL_stmt_getdiag', 'PLpgSQL_stmt_open', 'PLpgSQL_stmt_fetch', 'PLpgSQL_stmt_close',
+  'PLpgSQL_stmt_perform', 'PLpgSQL_stmt_call', 'PLpgSQL_stmt_commit', 'PLpgSQL_stmt_rollback',
+]);
 
-function scanQuoted(src, start, backslashes) {
-  let j = start + 1;
-  while (j < src.length) {
-    const ch = src[j];
-    if (backslashes && ch === '\\') {
-      j += 2;
-    } else if (ch === "'") {
-      if (src[j + 1] !== "'") return j + 1;
-      j += 2;
-    } else {
-      j++;
+/** Each PL/pgSQL statement's dynamic command, which must be one string literal. */
+const DYNAMIC = { PLpgSQL_stmt_dynexecute: 'query', PLpgSQL_stmt_dynfors: 'query', PLpgSQL_stmt_return_query: 'dynquery', PLpgSQL_stmt_open: 'dynquery' };
+
+const sval = (node) => node?.String?.sval;
+
+/** Reads one piece of SQL or PL/pgSQL and reports what breaks the rules, as "<rule> <where>: <what>". */
+class Inspector {
+  constructor(where, allow) {
+    this.where = where;
+    this.allow = allow;
+    this.found = [];
+  }
+
+  report(rule, what) {
+    this.found.push(`${rule} ${this.where}: ${what}`);
+  }
+
+  /** Parses SQL statements (the server's default parse mode), or reports why not. */
+  parse(sql, context) {
+    try {
+      return parser.parseSync(sql);
+    } catch (error) {
+      this.report('uninspected', `${context} doesn't parse (${error.message}): ${sql.slice(0, 80)}`);
+      return undefined;
     }
   }
-  return src.length;
+
+  /** Walks a parse tree: function calls, DO blocks, prepared statements, SET search_path. */
+  sql(node, context) {
+    if (Array.isArray(node)) {
+      for (const n of node) this.sql(n, context);
+      return;
+    }
+    if (node === null || typeof node !== 'object') return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'FuncCall') this.call(value, context);
+      else if (key === 'DoStmt') this.doBlock(value, context);
+      else if (key === 'PrepareStmt' || key === 'ExecuteStmt') this.report('dynamic-sql', `${context}: a prepared statement (${key})`);
+      else if (key === 'VariableSetStmt' && value?.name === 'search_path') this.report('dynamic-sql', `${context}: SET search_path at run time`);
+      this.sql(value, context);
+    }
+  }
+
+  call(fc, context) {
+    const names = (fc.funcname ?? []).map(sval);
+    if (names.length === 0 || names.some((n) => typeof n !== 'string')) {
+      this.report('uninspected', `${context}: a function call without a plain name`);
+      return;
+    }
+    const name = names.at(-1);
+    const schema = names.length > 1 ? names.at(-2) : undefined;
+    if (schema !== undefined && !TRUSTED.has(schema)) {
+      this.report('dynamic-sql', `${context}: calls ${names.join('.')}, outside pg_catalog and Ripresa's schemas`);
+    } else if ((schema === undefined || schema === 'pg_catalog') && (EVALUATORS.has(name) || name.startsWith('dblink'))) {
+      this.report('dynamic-sql', `${context}: calls ${name}, which runs SQL or reads data a value names`);
+    } else if (name === 'set_config' && /^\s*search_path\s*$/i.test(fc.args?.[0]?.A_Const?.sval?.sval ?? '')) {
+      this.report('dynamic-sql', `${context}: sets search_path at run time`);
+    }
+  }
+
+  doBlock(stmt, context) {
+    let body;
+    let language = 'plpgsql';
+    for (const arg of stmt.args ?? []) {
+      const d = arg.DefElem;
+      if (d?.defname === 'as') body = sval(d.arg);
+      else if (d?.defname === 'language') language = sval(d.arg);
+    }
+    if (typeof body !== 'string' || language !== 'plpgsql') {
+      this.report('uninspected', `${context}: a DO block in ${language ?? 'an unknown language'}`);
+      return;
+    }
+    this.plpgsql(`create function pg_temp.ripresa_do_block() returns void language plpgsql as ${dollarQuote(body)}`, `${context}, DO block`);
+  }
+
+  /** Reads a CREATE FUNCTION ... LANGUAGE plpgsql statement with the PL/pgSQL compiler. */
+  plpgsql(definition, context) {
+    let parsed;
+    try {
+      parsed = parser.parsePlPgSQLSync(definition);
+    } catch (error) {
+      this.report('uninspected', `${context}: PL/pgSQL that doesn't compile (${error.message})`);
+      return;
+    }
+    const funcs = parsed?.plpgsql_funcs ?? [];
+    if (funcs.length !== 1) {
+      this.report('uninspected', `${context}: expected one PL/pgSQL function, found ${funcs.length}`);
+      return;
+    }
+    this.pl(funcs[0], context);
+  }
+
+  /** Walks a PL/pgSQL tree: every statement kind known, every expression parsed, dynamic commands checked. */
+  pl(node, context) {
+    if (Array.isArray(node)) {
+      for (const n of node) this.pl(n, context);
+      return;
+    }
+    if (node === null || typeof node !== 'object') return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key.startsWith('PLpgSQL_stmt_') && !STATEMENTS.has(key)) {
+        this.report('uninspected', `${context}: PL/pgSQL statement ${key} at line ${value?.lineno ?? '?'}`);
+        continue;
+      }
+      if (key === 'PLpgSQL_expr') {
+        this.expression(value, context);
+        continue;
+      }
+      const dynamic = DYNAMIC[key];
+      if (dynamic !== undefined && value?.[dynamic] !== undefined) {
+        this.dynamic(value[dynamic], `${context}, line ${value.lineno ?? '?'}`);
+        const { [dynamic]: _command, ...rest } = value;
+        this.pl(rest, context);
+        continue;
+      }
+      this.pl(value, context);
+    }
+  }
+
+  /** A PL/pgSQL expression or statement, parsed the way the server parses it. */
+  expression(expr, context) {
+    const query = expr?.query;
+    if (typeof query !== 'string') {
+      this.report('uninspected', `${context}: a PL/pgSQL expression without text`);
+      return;
+    }
+    let sql;
+    switch (expr.parseMode ?? 0) {
+      case 0: // a statement
+        sql = query;
+        break;
+      case 2: // an expression: a SELECT without the keyword
+        sql = `SELECT ${query}`;
+        break;
+      case 3: // assignments: target := expression
+      case 4:
+      case 5: {
+        const m = /^\s*[A-Za-z_][A-Za-z0-9_$]*(\s*\.\s*[A-Za-z_][A-Za-z0-9_$]*)*(\s*\[[^\]]*\])*\s*(:=|=)/.exec(query);
+        if (m === null) {
+          this.report('uninspected', `${context}: an assignment the checker can't read: ${query.slice(0, 80)}`);
+          return;
+        }
+        sql = `SELECT ${query.slice(m[0].length)}`;
+        break;
+      }
+      default:
+        this.report('uninspected', `${context}: a PL/pgSQL expression in parse mode ${expr.parseMode}`);
+        return;
+    }
+    const tree = this.parse(sql, `${context}: the expression`);
+    if (tree !== undefined) this.sql(tree, context);
+  }
+
+  /** A dynamic command: one string literal (whose SQL is checked), or an allowed template. */
+  dynamic(node, context) {
+    const query = node?.PLpgSQL_expr?.query;
+    const tree = typeof query === 'string' ? this.parse(`SELECT ${query}`, `${context}: the dynamic command`) : undefined;
+    if (tree === undefined) {
+      if (typeof query !== 'string') this.report('uninspected', `${context}: a dynamic command without text`);
+      return;
+    }
+    const targets = tree.stmts?.[0]?.stmt?.SelectStmt?.targetList;
+    const value = tree.stmts?.length === 1 && targets?.length === 1 ? targets[0]?.ResTarget?.val : undefined;
+    const literal = value?.A_Const?.sval?.sval;
+    if (typeof literal === 'string') {
+      const inner = this.parse(literal, `${context}: the SQL in the EXECUTE literal`);
+      if (inner !== undefined) this.sql(inner, `${context}, inside the EXECUTE literal`);
+      return;
+    }
+    const fc = value?.FuncCall;
+    const names = (fc?.funcname ?? []).map(sval);
+    const template = fc?.args?.[0]?.A_Const?.sval?.sval;
+    const allowed =
+      this.allow !== undefined &&
+      names.at(-1) === 'format' &&
+      (names.length === 1 || (names.length === 2 && names[0] === 'pg_catalog')) &&
+      typeof template === 'string' &&
+      this.allow.templates.some((t) => t.test(template)) &&
+      fc.args.slice(1).every((a) => a?.ColumnRef !== undefined);
+    if (!allowed) this.report('dynamic-sql', `${context}: EXECUTE of ${query.replace(/\s+/g, ' ').trim()}`);
+  }
 }
 
-export function tokenize(src) {
-  const tokens = [];
-  const n = src.length;
-  let i = 0;
-  while (i < n) {
-    const c = src[i];
-    if (/\s/.test(c)) {
-      i++;
-    } else if (c === '-' && src[i + 1] === '-') {
-      const eol = src.indexOf('\n', i);
-      i = eol === -1 ? n : eol + 1;
-    } else if (c === '/' && src[i + 1] === '*') {
-      let depth = 1;
-      i += 2;
-      while (i < n && depth > 0) {
-        if (src[i] === '/' && src[i + 1] === '*') (depth++, (i += 2));
-        else if (src[i] === '*' && src[i + 1] === '/') (depth--, (i += 2));
-        else i++;
-      }
-    } else if (c === "'") {
-      const end = scanQuoted(src, i, false);
-      tokens.push({ type: 'string', text: src.slice(i, end), at: i });
-      i = end;
-    } else if (c === '$' && /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.test(src.slice(i, i + 65))) {
-      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(src.slice(i, i + 65))[0];
-      const close = src.indexOf(tag, i + tag.length);
-      const end = close === -1 ? n : close + tag.length;
-      tokens.push({ type: 'string', text: src.slice(i, end), at: i });
-      i = end;
-    } else if (c === '"') {
-      let j = i + 1;
-      while (j < n && !(src[j] === '"' && src[j + 1] !== '"')) j += src[j] === '"' ? 2 : 1;
-      tokens.push({ type: 'quoted', text: src.slice(i, j + 1), at: i });
-      i = j + 1;
-    } else if (/[A-Za-z_]/.test(c)) {
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_$]/.test(src[j])) j++;
-      const word = src.slice(i, j);
-      if (src[j] === "'" && /^[EeBbXxNn]$/.test(word)) {
-        const end = scanQuoted(src, j, /^[Ee]$/.test(word));
-        tokens.push({ type: 'string', text: src.slice(i, end), at: i });
-        i = end;
-      } else if (/^[Uu]$/.test(word) && src[j] === '&' && src[j + 1] === "'") {
-        const end = scanQuoted(src, j + 1, false);
-        tokens.push({ type: 'string', text: src.slice(i, end), at: i });
-        i = end;
+/** Dollar-quotes a body with a tag it doesn't contain. */
+function dollarQuote(body) {
+  let tag = 'ripresa_body';
+  while (body.includes(`$${tag}$`)) tag += '_';
+  return `$${tag}$${body}$${tag}$`;
+}
+
+/**
+ * The CREATE FUNCTION the PL/pgSQL compiler reads for an installed function: its body and its
+ * parameters' names and modes as installed. The compiler here has no catalog, so types outside
+ * pg_catalog (Ripresa's composites and their arrays) become text and text[]: types decide only
+ * what a value may hold at run time, never which statements or SQL the body contains.
+ */
+function plpgsqlDefinition(fn) {
+  const typeOf = (t) => (t.catalog ? t.type : t.array ? 'text[]' : 'text');
+  const modes = { i: '', o: 'out ', b: 'inout ', v: 'variadic ', t: 'out ' };
+  const params = (fn.args ?? []).map((a) => `${modes[a.mode] ?? '?'}${a.name ? `"${a.name.replaceAll('"', '""')}" ` : ''}${typeOf(a)}`);
+  const out = (fn.args ?? []).some((a) => ['o', 'b', 't'].includes(a.mode));
+  const result = out ? 'record' : typeOf({ type: fn.rettype, catalog: fn.ret_catalog, array: fn.ret_array });
+  return `create function pg_temp.ripresa_check(${params.join(', ')}) returns ${fn.retset ? 'setof ' : ''}${result} ` +
+    `language plpgsql as ${dollarQuote(fn.src ?? '')}`;
+}
+
+/** Checks one installed function's body. */
+function inspectFunction(fn) {
+  const allow = ALLOW[fn.signature];
+  const ins = new Inspector(fn.signature, allow);
+  if (fn.kind === 'a' || typeof fn.def !== 'string') {
+    ins.report('uninspected', `an aggregate or a function without a definition`);
+  } else if (fn.language === 'plpgsql') {
+    ins.plpgsql(plpgsqlDefinition(fn), 'the body');
+  } else if (fn.language === 'sql') {
+    const tree = ins.parse(fn.def, 'the definition');
+    const create = tree?.stmts?.[0]?.stmt?.CreateFunctionStmt;
+    if (tree !== undefined && create === undefined) {
+      ins.report('uninspected', 'a definition that is not CREATE FUNCTION');
+    } else if (create !== undefined) {
+      if (create.sql_body !== undefined) {
+        // A SQL-standard body (BEGIN ATOMIC or RETURN), parsed with the definition.
+        ins.sql(create.sql_body, 'the body');
       } else {
-        tokens.push({ type: 'word', text: word, lower: word.toLowerCase(), at: i });
-        i = j;
+        const as = (create.options ?? []).find((o) => o.DefElem?.defname === 'as')?.DefElem?.arg;
+        const src = as?.List?.items?.map(sval);
+        if (src === undefined || src.length !== 1 || typeof src[0] !== 'string') {
+          ins.report('uninspected', 'a SQL body the checker can\'t find');
+        } else {
+          const body = ins.parse(src[0], 'the body');
+          if (body !== undefined) ins.sql(body, 'the body');
+        }
       }
-    } else if (c === '|' && src[i + 1] === '|') {
-      tokens.push({ type: 'op', text: '||', at: i });
-      i += 2;
-    } else {
-      tokens.push({ type: 'punct', text: c, at: i });
-      i++;
     }
+  } else {
+    ins.report('uninspected', `language ${fn.language}, which this checker can't read`);
   }
-  return tokens;
+  return ins.found;
 }
 
-const isWord = (t, ...words) => t !== undefined && t.type === 'word' && words.includes(t.lower);
-const isPunct = (t, p) => t !== undefined && t.type === 'punct' && t.text === p;
-
-/** Each dynamic-SQL problem in one function body: { at, what }. */
-export function dynamicSql(src) {
-  const tokens = tokenize(src);
-  const problems = [];
-  for (let k = 0; k < tokens.length; k++) {
-    const t = tokens[k];
-    if (isWord(t, ...EVALUATORS) && isPunct(tokens[k + 1], '(')) {
-      problems.push({ at: t.at, what: `calls ${t.lower}(), which runs SQL given as text` });
-    }
-    if (!isWord(t, 'execute')) continue;
-    // Not a dynamic EXECUTE: a privilege in GRANT or REVOKE, or CREATE TRIGGER's EXECUTE FUNCTION.
-    if (isWord(tokens[k - 1], 'grant', 'revoke') || isPunct(tokens[k - 1], ',')) continue;
-    if (isWord(tokens[k + 1], 'function', 'procedure')) continue;
-    const command = [];
-    let depth = 0;
-    for (let m = k + 1; m < tokens.length; m++) {
-      const u = tokens[m];
-      if (isPunct(u, '(')) depth++;
-      if (isPunct(u, ')')) depth--;
-      if (depth <= 0 && (isPunct(u, ';') || isWord(u, 'using', 'into'))) break;
-      command.push(u);
-    }
-    if (command.length !== 1 || command[0].type !== 'string') {
-      const text = command.map((u) => u.text).join(' ');
-      problems.push({ at: t.at, what: `EXECUTE of ${text.length > 120 ? `${text.slice(0, 117)}...` : text || 'nothing'}` });
-    }
+/** The line a statement starts on, past the whitespace and line comments before it. */
+function lineOf(text, offset) {
+  let i = offset;
+  for (;;) {
+    while (i < text.length && /\s/.test(text[i])) i++;
+    if (!text.startsWith('--', i)) break;
+    const nl = text.indexOf('\n', i);
+    i = nl < 0 ? text.length : nl + 1;
   }
-  return problems;
+  return text.slice(0, i).split('\n').length;
 }
 
-// --- The checks ------------------------------------------------------------------------------
+/**
+ * Checks the DO blocks of the install files: code the install runs once, which pg_proc doesn't
+ * keep. (The install's other statements are static SQL; its functions are checked in pg_proc.)
+ */
+function inspectFiles(dir) {
+  const found = [];
+  for (const file of readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
+    const text = readFileSync(join(dir, file), 'utf8');
+    const ins = new Inspector(file);
+    const tree = ins.parse(text, 'the file');
+    for (const raw of tree?.stmts ?? []) {
+      if (raw.stmt?.DoStmt === undefined) continue;
+      ins.where = `${file} line ${lineOf(text, raw.stmt_location ?? 0)}`;
+      ins.doBlock(raw.stmt.DoStmt, 'a statement');
+    }
+    found.push(...ins.found);
+  }
+  return found;
+}
 
-async function check(client) {
+async function check(client, sqlDir) {
   const violations = [];
   // Every name written schema-qualified, whatever the role's default path.
   await client.query('set search_path = pg_catalog');
   const { rows: fns } = await client.query(
-    `select p.oid::regprocedure::text as signature, n.nspname as schema, l.lanname as language,
-            p.prosrc as src, p.prosecdef as secdef, p.proconfig as config
+    `select p.oid::regprocedure::text as signature, n.nspname as schema, l.lanname as language, p.prokind as kind,
+            case when p.prokind <> 'a' then pg_get_functiondef(p.oid) end as def, p.prosrc as src, p.proretset as retset,
+            format_type(p.prorettype, null) as rettype, rt.typnamespace = 'pg_catalog'::regnamespace as ret_catalog,
+            rt.typcategory = 'A' as ret_array,
+            (select json_agg(json_build_object(
+                      'mode', coalesce(p.proargmodes[a.i], 'i'), 'name', coalesce(p.proargnames[a.i], ''),
+                      'type', format_type(t.oid, null), 'catalog', t.typnamespace = 'pg_catalog'::regnamespace,
+                      'array', t.typcategory = 'A') order by a.i)
+               from unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) with ordinality as a (type, i)
+               join pg_type t on t.oid = a.type) as args,
+            p.prosecdef as secdef, p.proconfig as config
        from pg_proc p join pg_namespace n on n.oid = p.pronamespace join pg_language l on l.oid = p.prolang
+       join pg_type rt on rt.oid = p.prorettype
       where n.nspname = any ($1) order by 2, 1`,
     [SCHEMAS],
   );
   for (const fn of fns) {
-    if ((fn.language === 'plpgsql' || fn.language === 'sql') && !(fn.signature in ALLOW)) {
-      for (const p of dynamicSql(fn.src ?? '')) violations.push(`dynamic-sql ${fn.signature}: ${p.what}`);
-    }
+    violations.push(...inspectFunction(fn));
     if (fn.schema === 'ripresa_v1' && !(fn.secdef && (fn.config ?? []).includes(SEARCH_PATH))) {
       violations.push(`definer ${fn.signature}: must be SECURITY DEFINER with SET ${SEARCH_PATH.replace('=', ' = ')}`);
     }
@@ -181,6 +390,7 @@ async function check(client) {
       violations.push(`definer ${fn.signature}: only ripresa_v1 functions may be SECURITY DEFINER`);
     }
   }
+  violations.push(...inspectFiles(sqlDir));
   const { rows: grants } = await client.query(
     `select 'schema ' || n.nspname as object from pg_namespace n
       where n.nspname = any ($1) and (has_schema_privilege('public', n.oid, 'usage') or has_schema_privilege('public', n.oid, 'create'))
@@ -218,13 +428,25 @@ async function connect(url) {
   return client;
 }
 
+function options(args) {
+  const opts = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const [flag, value] = [args[i], args[i + 1]];
+    if (!['--url', '--sql-dir'].includes(flag) || value === undefined || value === '' || flag.slice(2) in opts) return undefined;
+    opts[flag.slice(2)] = value;
+  }
+  return opts;
+}
+
 async function main() {
-  const args = process.argv.slice(2);
-  if (!(args.length === 0 || (args.length === 2 && args[0] === '--url' && args[1] !== ''))) {
-    console.error('usage: check-sql.sh [--url <database url>]');
+  const opts = options(process.argv.slice(2));
+  if (opts === undefined) {
+    console.error('usage: check-sql.sh [--url <database url>] [--sql-dir <dir>]');
     return 2;
   }
-  let url = args[1];
+  const sqlDir = resolve(opts['sql-dir'] ?? join(root, 'sql', 'ripresa'));
+  await parser.loadModule();
+  let url = opts.url;
   let scratch;
   const admin = process.env.RIPRESA_TEST_ADMIN_URL ?? 'postgresql://ripresa:ripresa@127.0.0.1:55440/postgres';
   if (url === undefined) {
@@ -250,11 +472,11 @@ async function main() {
   }
   try {
     const client = await connect(url);
-    const { checked, violations } = await check(client).finally(() => client.end());
+    const { checked, violations } = await check(client, sqlDir).finally(() => client.end());
     const where = scratch === undefined ? new URL(url).pathname.slice(1) : 'a scratch install of sql/ripresa';
     for (const v of violations) console.log(`check-sql: ${v}`);
     console.log(`check-sql: ${checked} functions in ${where}: ${violations.length === 0 ? 'ok' : `${violations.length} violations`}`);
-    for (const [fn, why] of Object.entries(ALLOW)) console.log(`check-sql: allowed dynamic SQL in ${fn}: ${why}`);
+    for (const [fn, { why }] of Object.entries(ALLOW)) console.log(`check-sql: allowed dynamic SQL in ${fn}: ${why}`);
     return violations.length === 0 ? 0 : 1;
   } finally {
     if (scratch !== undefined) {

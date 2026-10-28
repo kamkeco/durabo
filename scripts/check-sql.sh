@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
-# Static checks on the engine's SQL functions (E20): no dynamic SQL built from inputs, every
-# ripresa_v1 function SECURITY DEFINER with a fixed search_path, nothing for PUBLIC. The rules and
-# the allow-list are in scripts/check-sql.mjs; docs/security/threat-model.md explains them.
+# Static checks on the engine's SQL functions and install DO blocks (E20), read with PostgreSQL's
+# own parser (libpg-query, an e2e dev dependency): no dynamic SQL built from inputs, every
+# ripresa_v1 function SECURITY DEFINER with a fixed search_path, nothing for PUBLIC, and nothing
+# the parser can't read. The rules and the allow-list are in scripts/check-sql.mjs;
+# docs/security/threat-model.md explains them.
 #
 #   scripts/check-sql.sh                    install sql/ripresa into a scratch database, check it, drop it
 #   scripts/check-sql.sh --url <url>        check the engine installed in that database
+#   ... --sql-dir <dir>                     check the DO blocks of these install files (default sql/ripresa)
 #
 # Exit status: 0 clean, 1 violations (one line each), 2 the check couldn't run. CI runs it as a
 # step of its own; the e2e suite runs it too (e2e/tests/security/check-sql.e2e.ts), so a full
@@ -28,11 +31,12 @@ if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number); proce
   fi
 fi
 
-if [ ! -d "$root/e2e/node_modules/pg" ]; then
+if [ ! -d "$root/e2e/node_modules/pg" ] || [ ! -d "$root/e2e/node_modules/libpg-query" ]; then
   (cd "$root/e2e" && npm ci --no-audit --no-fund --silent) || { echo "check-sql: npm ci failed in e2e/" >&2; exit 2; }
 fi
 
-if [ "${1:-}" != "--url" ] && [ -z "${RIPRESA_TEST_ADMIN_URL:-}" ] && ! "$root/scripts/dev-postgres.sh" >/dev/null; then
+case " $* " in *" --url "*) has_url=1 ;; *) has_url=0 ;; esac
+if [ "$has_url" = 0 ] && [ -z "${RIPRESA_TEST_ADMIN_URL:-}" ] && ! "$root/scripts/dev-postgres.sh" >/dev/null; then
   echo "check-sql: could not start ripresa-dev-pg; set RIPRESA_TEST_ADMIN_URL or pass --url" >&2
   exit 2
 fi
