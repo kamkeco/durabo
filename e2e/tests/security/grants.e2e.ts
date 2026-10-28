@@ -7,11 +7,12 @@ import type pg from 'pg';
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { waitUntilBlocked } from '../engine/helpers.ts';
-import { sqlError, withRoles } from './helpers.ts';
+import { quoteIdent, sqlError, withRoles } from './helpers.ts';
 
 interface Change {
   action: string;
   grantee: string;
+  privilege: string | null;
   object: string;
 }
 
@@ -58,11 +59,105 @@ test('two concurrent replacements of a role mapping run one after the other; the
 
     // The second call converged from the first one's mapping: it revoked a, not old.
     expect(changes.filter((c) => c.object === 'schema ripresa_v1')).toEqual([
-      { action: 'revoke', grantee: a, object: 'schema ripresa_v1' },
-      { action: 'grant', grantee: b, object: 'schema ripresa_v1' },
+      { action: 'revoke', grantee: a, privilege: 'usage', object: 'schema ripresa_v1' },
+      { action: 'grant', grantee: b, privilege: 'usage', object: 'schema ripresa_v1' },
     ]);
     expect(await producers(db)).toEqual([b]);
     expect([await canEnqueue(db, old), await canEnqueue(db, a), await canEnqueue(db, b)]).toEqual([false, false, true]);
+  });
+});
+
+test('configure_grants revokes every privilege the mapping does not give: CREATE, writes, columns, sequences, types and grant options', async ({ db }) => {
+  await withRoles(db, ['producer', 'other', 'downstream'], async (roles) => {
+    const [producer, other, downstream] = [roles.producer ?? '', roles.other ?? '', roles.downstream ?? ''];
+    const q = quoteIdent;
+    await configure(db, { producer: [producer] });
+    const enqueue = 'ripresa_v1.enqueue(text, text, jsonb, jsonb)';
+
+    // A careless or compromised DBA session hands out more than the mapping says.
+    await db.query(`grant create on schema ripresa_v1 to ${q(producer)}`);
+    await db.query(`grant usage, create on schema ripresa to ${q(other)}`);
+    await db.query(`grant usage on schema ripresa_v1 to ${q(other)}`);
+    await db.query(`grant execute on function ${enqueue} to ${q(producer)} with grant option`);
+    const s = await db.session();
+    await s.query(`set role ${q(producer)}`);
+    await s.query(`grant execute on function ${enqueue} to ${q(downstream)}`);
+    await s.query('reset role');
+    await db.query('create table ripresa_v1.extra (n int)');
+    await db.query(`grant insert, update on ripresa_v1.extra to ${q(producer)}`);
+    await db.query(`grant select on ripresa_v1.extra to ${q(other)} with grant option`);
+    await s.query(`set role ${q(other)}`);
+    await s.query(`grant select on ripresa_v1.extra to ${q(downstream)}`);
+    await s.query('reset role');
+    await db.query(`grant truncate, references, trigger, delete on ripresa.tasks to ${q(producer)}`);
+    await db.query(`grant select (payload), update (state) on ripresa.tasks to ${q(other)}`);
+    await db.query(`grant update (state) on ripresa.tasks to ${q(downstream)} with grant option`);
+    await db.query('create sequence ripresa.extra_seq');
+    await db.query(`grant usage, update on sequence ripresa.extra_seq to ${q(other)}`);
+    await db.query(`grant usage on type ripresa.tasks to ${q(other)}`);
+    await db.query(`grant execute on function ripresa.now() to ${q(other)}`);
+
+    const changes = await configure(db, {});
+    // Grant options go first, and with them what their holders granted.
+    const options = changes.filter((c) => c.action === 'revoke grant option');
+    expect(changes.slice(0, options.length)).toEqual(options);
+    expect(options).toEqual([
+      { action: 'revoke grant option', grantee: downstream, privilege: 'update', object: 'table ripresa.tasks' },
+      { action: 'revoke grant option', grantee: other, privilege: 'select', object: 'table ripresa_v1.extra' },
+      { action: 'revoke grant option', grantee: producer, privilege: 'execute', object: 'function ripresa_v1.enqueue(text,text,jsonb,jsonb)' },
+    ]);
+    const made = (c: Change) => changes.some((x) => JSON.stringify(x) === JSON.stringify(c));
+    expect(made({ action: 'revoke', grantee: other, privilege: 'select', object: 'columns of table ripresa.tasks' })).toBe(true);
+    expect(made({ action: 'revoke', grantee: producer, privilege: 'create', object: 'schema ripresa_v1' })).toBe(true);
+    expect(made({ action: 'revoke', grantee: other, privilege: 'usage', object: 'type ripresa.tasks' })).toBe(true);
+    expect(changes.filter((c) => c.action === 'grant')).toEqual([]);
+
+    const held = await db.one(
+      `select has_schema_privilege($1, 'ripresa_v1', 'create') as v1_create,
+              has_function_privilege($1, $4, 'execute') as producer_enqueue,
+              has_function_privilege($1, $4, 'execute with grant option') as producer_grant_option,
+              has_function_privilege($3, $4, 'execute') as downstream_enqueue,
+              has_table_privilege($1, 'ripresa_v1.extra', 'insert,update') as producer_writes,
+              has_table_privilege($1, 'ripresa.tasks', 'truncate,references,trigger,delete') as producer_tasks,
+              has_table_privilege($2, 'ripresa_v1.extra', 'select') as other_extra,
+              has_table_privilege($3, 'ripresa_v1.extra', 'select') as downstream_extra,
+              has_schema_privilege($2, 'ripresa', 'usage') or has_schema_privilege($2, 'ripresa', 'create') as other_schema,
+              has_any_column_privilege($2, 'ripresa.tasks', 'select,update') as other_columns,
+              has_any_column_privilege($3, 'ripresa.tasks', 'update') as downstream_columns,
+              has_sequence_privilege($2, 'ripresa.extra_seq', 'usage,update') as other_sequence,
+              has_type_privilege($2, 'ripresa.tasks', 'usage') as other_type,
+              has_function_privilege($2, 'ripresa.now()', 'execute') as other_internal`,
+      [producer, other, downstream, enqueue],
+    );
+    expect(held).toEqual({
+      v1_create: false,
+      producer_enqueue: true,
+      producer_grant_option: false,
+      downstream_enqueue: false,
+      producer_writes: false,
+      producer_tasks: false,
+      other_extra: false,
+      downstream_extra: false,
+      other_schema: false,
+      other_columns: false,
+      downstream_columns: false,
+      other_sequence: false,
+      other_type: false,
+      other_internal: false,
+    });
+    expect(await configure(db, {})).toEqual([]);
+
+    // An object another role owns can't be made exact by the owner: configure_grants fails and
+    // changes nothing.
+    await db.query('create function ripresa_v1.not_ours() returns int language sql as $$ select 1 $$');
+    await db.query(`alter function ripresa_v1.not_ours() owner to ${q(other)}`);
+    const err = await sqlError(configure(db, { producer: [] }));
+    expect(err).toMatchObject({ code: '42501' });
+    expect(err?.message).toContain('function ripresa_v1.not_ours()');
+    expect(await producers(db)).toEqual([producer]);
+    await db.query('drop function ripresa_v1.not_ours()');
+    await db.query('drop table ripresa_v1.extra');
+    await db.query('drop sequence ripresa.extra_seq');
   });
 });
 

@@ -31,10 +31,11 @@ const SEARCH_PATH = 'search_path=pg_catalog, ripresa, pg_temp';
 
 /** Functions allowed to run dynamic SQL, by signature, and why it's safe. */
 const ALLOW = {
-  'ripresa.set_privilege(boolean,text,oid,oid)':
+  'ripresa.set_privilege(text,text,oid,text,oid)':
     'GRANT and REVOKE take no parameters. The object is written from an OID by PostgreSQL ' +
-    '(regprocedure, regclass, regnamespace), the role is an existing role name quoted with %I, ' +
-    'and every keyword comes from a fixed list (sql/ripresa/960_roles.sql).',
+    '(regnamespace, regprocedure, regclass, regtype), the privilege is checked against the fixed list ' +
+    'of its object kind, the role is an existing role name quoted with %I, and every keyword comes ' +
+    'from a fixed list (sql/ripresa/960_roles.sql).',
 };
 
 /** Functions that run SQL given to them as text. */

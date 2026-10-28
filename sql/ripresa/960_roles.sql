@@ -84,67 +84,209 @@ create table ripresa.grants_lock (
 );
 insert into ripresa.grants_lock default values;
 
--- The one place Ripresa runs dynamic SQL, allow-listed by name in scripts/check-sql.sh. GRANT and
--- REVOKE take no parameters, so the object and the role must be written into the statement: the
--- object as the text PostgreSQL itself produces from an OID (regprocedure or regclass:
--- schema-qualified and quoted), the role as an existing role's name quoted with %I, or PUBLIC
--- (only ever revoked) when p_grantee is 0. Every keyword comes from a fixed list.
-create function ripresa.set_privilege(p_grant boolean, p_kind text, p_object oid, p_grantee oid)
+-- The privileges each kind of object in Ripresa's schemas can carry, as aclexplode names them: the
+-- fixed list set_privilege writes into GRANT and REVOKE.
+create function ripresa.privileges_of(p_kind text) returns text[]
+language sql immutable parallel safe
+as $$
+  select case p_kind
+    when 'schema' then array['USAGE', 'CREATE']
+    when 'function' then array['EXECUTE']
+    when 'table' then array['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER', 'MAINTAIN']
+    when 'sequence' then array['USAGE', 'SELECT', 'UPDATE']
+    when 'type' then array['USAGE']
+  end
+$$;
+
+-- The one place Ripresa runs dynamic SQL, allow-listed by name in scripts/check-sql.mjs. GRANT and
+-- REVOKE take no parameters, so the object, the privilege and the role must be written into the
+-- statement, and none of them is text a client supplied: the object is the text PostgreSQL itself
+-- produces from an OID (regnamespace, regprocedure, regclass or regtype: quoted, and qualified
+-- unless the fixed search_path finds that very object), the privilege a keyword checked against
+-- the fixed list of the object's kind, and the role an existing role's name quoted with %I, or
+-- PUBLIC (only ever revoked from) when p_grantee is 0. Every other word comes from a fixed list.
+-- apply_grants, its only caller, passes OIDs and privilege names it read from the catalogs.
+create function ripresa.set_privilege(p_action text, p_kind text, p_object oid, p_privilege text, p_grantee oid)
 returns void
 language plpgsql
 as $$
 declare
-  v_role name;
-  v_privilege text;
+  v_role text;
   v_target text;
 begin
-  if p_grantee = 0 and p_grant then
-    raise exception 'ripresa.set_privilege: never grants to PUBLIC';
-  end if;
-  if p_grantee <> 0 then
-    select r.rolname into v_role from pg_roles as r where r.oid = p_grantee;
+  if p_grantee = 0 then
+    if p_action = 'grant' then
+      raise exception 'ripresa.set_privilege: never grants to PUBLIC';
+    end if;
+    v_role := 'public';
+  else
+    select format('%I', r.rolname) into v_role from pg_roles as r where r.oid = p_grantee;
     if v_role is null then
       raise exception 'ripresa.set_privilege: no role with oid %', p_grantee;
     end if;
   end if;
-  case p_kind
-    when 'function' then
-      v_privilege := 'execute';
-      v_target := 'function ' || p_object::regprocedure::text;
-    when 'view' then
-      v_privilege := 'select';
-      v_target := 'table ' || p_object::regclass::text;
-    when 'schema' then
-      v_privilege := 'usage';
-      v_target := 'schema ' || p_object::regnamespace::text;
-    else
-      raise exception 'ripresa.set_privilege: unknown kind %', p_kind;
-  end case;
-  if p_grant then
-    execute format('grant %s on %s to %I', v_privilege, v_target, v_role);
-  elsif p_grantee = 0 then
-    execute format('revoke %s on %s from public', v_privilege, v_target);
-  else
-    execute format('revoke %s on %s from %I', v_privilege, v_target, v_role);
+  if not coalesce(p_privilege = any (ripresa.privileges_of(p_kind)), false) then
+    raise exception 'ripresa.set_privilege: % is not a privilege of a %', p_privilege, p_kind;
   end if;
+  v_target := case p_kind
+    when 'schema' then 'schema ' || p_object::regnamespace::text
+    when 'function' then 'routine ' || p_object::regprocedure::text
+    when 'table' then 'table ' || p_object::regclass::text
+    when 'sequence' then 'sequence ' || p_object::regclass::text
+    when 'type' then 'type ' || p_object::regtype::text
+  end;
+  case p_action
+    when 'grant' then
+      execute format('grant %s on %s to %s', p_privilege, v_target, v_role);
+    when 'revoke' then
+      execute format('revoke %s on %s from %s cascade', p_privilege, v_target, v_role);
+    when 'revoke grant option' then
+      execute format('revoke grant option for %s on %s from %s cascade', p_privilege, v_target, v_role);
+    else
+      raise exception 'ripresa.set_privilege: unknown action %', p_action;
+  end case;
 end $$;
 
--- Makes the privileges on ripresa_v1 exactly what the mapping says: each mapped role gets USAGE
--- on the schema and EXECUTE on its Ripresa roles' functions, observers SELECT on every view, and
--- everything else granted there to anyone but the owner, PUBLIC included, is revoked. Rows for
--- roles that no longer exist are forgotten. Returns each change: action (grant, revoke or
--- forget), grantee, and the object.
+-- Every privilege held on an object in Ripresa's schemas: schemas, functions and procedures,
+-- relations, sequences, columns (kind 'column', object the relation) and types. Array and
+-- multirange types are left out: PostgreSQL checks their element's or range's privileges instead.
+create function ripresa.present_privileges()
+returns table (kind text, object oid, owner oid, grantor oid, grantee oid, privilege text, grantable boolean)
+language sql stable
+as $$
+  select 'schema', n.oid, n.nspowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
+  from pg_namespace as n
+  cross join lateral aclexplode(n.nspacl) as a
+  where n.nspname in ('ripresa', 'ripresa_v1')
+  union all
+  select 'function', p.oid, p.proowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
+  from pg_proc as p
+  cross join lateral aclexplode(p.proacl) as a
+  where p.pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+  union all
+  select case when c.relkind = 'S' then 'sequence' else 'table' end, c.oid, c.relowner,
+         a.grantor, a.grantee, a.privilege_type, a.is_grantable
+  from pg_class as c
+  cross join lateral aclexplode(c.relacl) as a
+  where c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
+  union all
+  select 'column', c.oid, c.relowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
+  from pg_class as c
+  join pg_attribute as att on att.attrelid = c.oid and att.attnum > 0 and not att.attisdropped
+  cross join lateral aclexplode(att.attacl) as a
+  where c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+  union all
+  select 'type', t.oid, t.typowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
+  from pg_type as t
+  cross join lateral aclexplode(t.typacl) as a
+  where t.typnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    and t.typtype <> 'm'
+    and not (t.typelem <> 0 and t.typsubscript = 'array_subscript_handler'::regproc)
+$$;
+
+-- How configure_grants names an object: schema-qualified, whatever the search_path.
+create function ripresa.object_label(p_kind text, p_object oid) returns text
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+  select case p_kind
+    when 'schema' then 'schema ' || p_object::regnamespace::text
+    when 'function' then 'function ' || p_object::regprocedure::text
+    when 'type' then 'type ' || p_object::regtype::text
+    when 'sequence' then 'sequence ' || p_object::regclass::text
+    else (select case c.relkind when 'v' then 'view ' when 'm' then 'materialized view '
+                                when 'f' then 'foreign table ' else 'table ' end
+          from pg_class as c where c.oid = p_object) || p_object::regclass::text
+  end
+$$;
+
+-- What makes the privileges in Ripresa's schemas exactly what the mapping says, in three stages
+-- that apply_grants runs one after the other, reading the catalogs again before each:
+--   1. no one but an object's owner keeps a grant option: revoking one cascades to whatever its
+--      holder granted with it, so every privilege left was granted by the owner;
+--   2. no one but the owner keeps a column privilege: revoking the relation's privilege of the
+--      same type revokes it on every column (stage 3 grants back a wanted relation privilege);
+--   3. each mapped role holds USAGE on ripresa_v1, EXECUTE on its Ripresa roles' functions and,
+--      for observers, SELECT on the views there; every other privilege anyone but the owner
+--      holds, PUBLIC's included, is revoked, and every wanted one that's missing is granted.
+-- When it returns nothing, the privileges are exact.
+create function ripresa.privilege_changes()
+returns table (stage int, action text, kind text, object oid, privilege text, grantee oid, grantee_name text, label text)
+language sql stable
+as $$
+  with present as (
+    select * from ripresa.present_privileges() as x where x.grantee <> x.owner
+  ),
+  mapped as (
+    select g.role, ro.oid as grantee
+    from ripresa.role_grantees as g join pg_roles as ro on ro.rolname = g.grantee
+  ),
+  wanted as (
+    select m.grantee, 'function'::text as kind, p.oid as object, 'EXECUTE'::text as privilege
+    from mapped as m
+    join ripresa.role_functions as f on f.role = m.role
+    join pg_proc as p on p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = f.function_name
+    union
+    select m.grantee, 'table', c.oid, 'SELECT'
+    from mapped as m
+    join pg_class as c on c.relnamespace = 'ripresa_v1'::regnamespace and c.relkind in ('v', 'm')
+    where m.role = 'observer'
+    union
+    select m.grantee, 'schema', 'ripresa_v1'::regnamespace::oid, 'USAGE' from mapped as m
+  ),
+  changes as (
+    select 1 as stage, 'revoke grant option' as action,
+           case when p.kind = 'column' then 'table' else p.kind end as kind, p.object, p.privilege, p.grantee
+    from present as p where p.grantable
+    union
+    select 2, 'revoke', 'table', p.object, p.privilege, p.grantee
+    from present as p where p.kind = 'column'
+    union
+    select 3, 'revoke', p.kind, p.object, p.privilege, p.grantee
+    from present as p
+    where p.kind <> 'column'
+      and not exists (select 1 from wanted as w
+                      where (w.grantee, w.kind, w.object, w.privilege) = (p.grantee, p.kind, p.object, p.privilege))
+    union
+    select 3, 'grant', w.kind, w.object, w.privilege, w.grantee
+    from wanted as w
+    where not exists (select 1 from present as p
+                      where (p.grantee, p.kind, p.object, p.privilege) = (w.grantee, w.kind, w.object, w.privilege))
+  )
+  select c.stage, c.action, c.kind, c.object, c.privilege, c.grantee,
+         case when c.grantee = 0 then 'PUBLIC'
+              else (select ro.rolname::text from pg_roles as ro where ro.oid = c.grantee) end,
+         case when c.stage = 2 then 'columns of ' else '' end || ripresa.object_label(c.kind, c.object)
+  from changes as c
+$$;
+
+-- Makes every privilege in Ripresa's schemas exactly what the mapping says (privilege_changes),
+-- and fails (42501) when it can't: an object there that the owner doesn't own, whose privileges
+-- only its own owner can change, or anything left over afterwards. Rows for roles that no longer
+-- exist are forgotten first. Returns each change: action (grant, revoke, revoke grant option or
+-- forget), grantee, privilege (lowercase; null for forget), and the object.
 create function ripresa.apply_grants()
-returns table (action text, grantee text, object text)
+returns table (action text, grantee text, privilege text, object text)
 language plpgsql
 as $$
 #variable_conflict use_column
 declare
-  v_schema oid := 'ripresa_v1'::regnamespace;
   v_owner oid;
+  v_problem text;
   r record;
 begin
-  select n.nspowner into v_owner from pg_namespace as n where n.oid = v_schema;
+  select n.nspowner into v_owner from pg_namespace as n where n.nspname = 'ripresa_v1';
+  select string_agg(x.label, ', ' order by x.label) into v_problem from (
+    select distinct ripresa.object_label(case when p.kind = 'column' then 'table' else p.kind end, p.object) as label
+    from ripresa.present_privileges() as p where p.owner <> v_owner) as x;
+  if v_problem is not null then
+    raise exception using errcode = '42501',
+      message = format('configure_grants: these objects in Ripresa''s schemas belong to another role than its owner %s, '
+                       'so their privileges can''t be made exact: %s', v_owner::regrole, v_problem),
+      hint = 'Give them to the owner (ALTER ... OWNER TO), then call configure_grants again.';
+  end if;
+
   for r in
     delete from ripresa.role_grantees as g
     where not exists (select 1 from pg_roles as ro where ro.rolname = g.grantee)
@@ -152,67 +294,32 @@ begin
   loop
     action := 'forget';
     grantee := r.grantee;
+    privilege := null;
     object := 'role ' || r.role;
     return next;
   end loop;
 
-  for r in
-    with mapped as (
-      select g.role, ro.oid as grantee
-      from ripresa.role_grantees as g join pg_roles as ro on ro.rolname = g.grantee
-    ),
-    wanted as (
-      select m.grantee, 'function' as kind, p.oid as object
-      from mapped as m
-      join ripresa.role_functions as f on f.role = m.role
-      join pg_proc as p on p.pronamespace = v_schema and p.proname = f.function_name
-      union
-      select m.grantee, 'view', c.oid
-      from mapped as m join pg_class as c on c.relnamespace = v_schema and c.relkind in ('v', 'm')
-      where m.role = 'observer'
-      union
-      select m.grantee, 'schema', v_schema from mapped as m
-    ),
-    present as (
-      select a.grantee, 'function' as kind, p.oid as object
-      from pg_proc as p cross join lateral aclexplode(p.proacl) as a
-      where p.pronamespace = v_schema and a.privilege_type = 'EXECUTE'
-      union
-      select a.grantee, 'view', c.oid
-      from pg_class as c cross join lateral aclexplode(c.relacl) as a
-      where c.relnamespace = v_schema and a.privilege_type = 'SELECT'
-      union
-      select a.grantee, 'schema', n.oid
-      from pg_namespace as n cross join lateral aclexplode(n.nspacl) as a
-      where n.oid = v_schema and a.privilege_type = 'USAGE'
-    ),
-    changes as (
-      select false as grant_it, p.* from present as p
-      where p.grantee <> v_owner and not exists (
-        select 1 from wanted as w where (w.grantee, w.kind, w.object) = (p.grantee, p.kind, p.object))
-      union all
-      select true, w.* from wanted as w
-      where not exists (
-        select 1 from present as p where (p.grantee, p.kind, p.object) = (w.grantee, w.kind, w.object))
-    )
-    select c.grant_it, c.kind, c.object, c.grantee,
-           case when c.grantee = 0 then 'PUBLIC' else (select ro.rolname from pg_roles as ro where ro.oid = c.grantee) end
-             as grantee_name,
-           case c.kind
-             when 'function' then 'function ' || c.object::regprocedure::text
-             when 'view' then 'view ' || c.object::regclass::text
-             else 'schema ' || c.object::regnamespace::text
-           end as label
-    from changes as c
-    -- Revokes before grants, then functions and views before the schema's USAGE.
-    order by c.grant_it, c.kind = 'schema', 5, 6
-  loop
-    perform ripresa.set_privilege(r.grant_it, r.kind, r.object, r.grantee);
-    action := case when r.grant_it then 'grant' else 'revoke' end;
-    grantee := r.grantee_name;
-    object := r.label;
-    return next;
+  for v_stage in 1 .. 3 loop
+    for r in
+      select * from ripresa.privilege_changes() as c where c.stage = v_stage
+      -- Revokes before grants, the schema's last, then by grantee and object.
+      order by c.action = 'grant', c.kind = 'schema', c.grantee_name, c.label, c.privilege
+    loop
+      perform ripresa.set_privilege(r.action, r.kind, r.object, r.privilege, r.grantee);
+      action := r.action;
+      grantee := r.grantee_name;
+      privilege := lower(r.privilege);
+      object := r.label;
+      return next;
+    end loop;
   end loop;
+
+  select string_agg(format('%s %s on %s for %s', c.action, lower(c.privilege), c.label, c.grantee_name), '; ')
+  into v_problem from ripresa.privilege_changes() as c;
+  if v_problem is not null then
+    raise exception using errcode = '42501',
+      message = format('configure_grants: the privileges in Ripresa''s schemas did not converge: %s', v_problem);
+  end if;
 end $$;
 
 -- Maps Ripresa's roles onto the deployment's roles and applies the result (contract, "Roles,
@@ -223,7 +330,7 @@ end $$;
 -- existing role, not the owner and not a predefined pg_ role; at most 100 per Ripresa role.
 -- Options: on_behalf_of (1–255 bytes) and reason (1–1,000 bytes). Audited. Owner only.
 create function ripresa_v1.configure_grants(p_mapping jsonb, p_options jsonb default '{}')
-returns table (action text, grantee text, object text)
+returns table (action text, grantee text, privilege text, object text)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -284,6 +391,7 @@ begin
   for r in select * from ripresa.apply_grants() loop
     action := r.action;
     grantee := r.grantee;
+    privilege := r.privilege;
     object := r.object;
     v_changes := v_changes + 1;
     return next;

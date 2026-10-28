@@ -197,8 +197,8 @@ test('configure_grants converges, and a function created after install is execut
     const worker = roles.worker ?? '';
     const first = await configure(db, { producer: [producer], worker: [worker] });
     expect(first.filter((c) => c.object === 'schema ripresa_v1')).toEqual([
-      { action: 'grant', grantee: producer, object: 'schema ripresa_v1' },
-      { action: 'grant', grantee: worker, object: 'schema ripresa_v1' },
+      { action: 'grant', grantee: producer, privilege: 'usage', object: 'schema ripresa_v1' },
+      { action: 'grant', grantee: worker, privilege: 'usage', object: 'schema ripresa_v1' },
     ]);
     expect(await configure(db, {})).toEqual([]);
 
@@ -207,9 +207,9 @@ test('configure_grants converges, and a function created after install is execut
     await db.query('grant execute on function ripresa_v1.hello(int, jsonb) to public');
     await db.query('grant usage on schema ripresa_v1 to public');
     expect(await configure(db, {})).toEqual([
-      { action: 'revoke', grantee: 'PUBLIC', object: 'function ripresa_v1.hello(integer,jsonb)' },
-      { action: 'revoke', grantee: producer, object: 'function ripresa_v1.resume(uuid,jsonb)' },
-      { action: 'revoke', grantee: 'PUBLIC', object: 'schema ripresa_v1' },
+      { action: 'revoke', grantee: 'PUBLIC', privilege: 'execute', object: 'function ripresa_v1.hello(integer,jsonb)' },
+      { action: 'revoke', grantee: producer, privilege: 'execute', object: 'function ripresa_v1.resume(uuid,jsonb)' },
+      { action: 'revoke', grantee: 'PUBLIC', privilege: 'usage', object: 'schema ripresa_v1' },
     ]);
 
     // A function the owner creates later: PUBLIC can't call it, and neither can any role.
@@ -226,7 +226,7 @@ test('configure_grants converges, and a function created after install is execut
     expect(await can(worker, 'ripresa_v1.added_later()')).toBe(false);
     // Placing it in the role map is what gives it to a role.
     await db.query("insert into ripresa.role_functions (role, function_name) values ('worker', 'added_later')");
-    expect(await configure(db, {})).toEqual([{ action: 'grant', grantee: worker, object: 'function ripresa_v1.added_later()' }]);
+    expect(await configure(db, {})).toEqual([{ action: 'grant', grantee: worker, privilege: 'execute', object: 'function ripresa_v1.added_later()' }]);
     expect(await can(worker, 'ripresa_v1.added_later()')).toBe(true);
     expect(await can(producer, 'ripresa_v1.added_later()')).toBe(false);
 
