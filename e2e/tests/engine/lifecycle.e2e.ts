@@ -187,4 +187,36 @@ test.describe('task lifecycle', () => {
     const { count } = await e.one<{ count: string }>('select count(*) from ripresa.tasks');
     expect(count).toBe('2');
   });
+
+  test('enqueue_many rejects an invalid item before it locks or writes anything, even behind a held key', async ({ db }) => {
+    const e = await Engine.open(db);
+    const holder = await Engine.open(db);
+    const many = 'select * from ripresa_v1.enqueue_many($1)';
+    const keyed = { queue: 'b', task: 'job', payload: 1, options: { idempotency_key: 'k' } };
+    await e.query(many, [JSON.stringify([keyed])]);
+    // Another producer's open transaction holds the key's reservation: it enqueued the same key.
+    await holder.query('begin');
+    expect(await holder.query(many, [JSON.stringify([keyed])])).toMatchObject([{ idx: 0, created: false }]);
+
+    // Waiting for that lock would end in 55P03 here, not 22023.
+    await e.query("set lock_timeout = '500ms'");
+    const batch = [
+      { queue: 'new-queue', task: 'job', payload: 0 },
+      keyed,
+      { queue: 'b', task: 'job', payload: 2, options: { priority: 32768 } },
+    ];
+    const err = await sqlError(e.query(many, [JSON.stringify(batch)]));
+    expect({ code: err?.code, message: err?.message }).toEqual({
+      code: '22023',
+      message: expect.stringMatching(/^items\[2\]\.options\.priority: /),
+    });
+    await e.query('reset lock_timeout');
+    await holder.query('rollback');
+
+    // Nothing was written, not even the queue the first item would have created.
+    const state = await e.one<{ queues: string[]; tasks: string }>(
+      'select (select array_agg(name order by name) from ripresa.queues) as queues, (select count(*) from ripresa.tasks) as tasks',
+    );
+    expect(state).toEqual({ queues: ['b'], tasks: '1' });
+  });
 });
