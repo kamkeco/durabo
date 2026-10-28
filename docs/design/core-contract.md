@@ -31,8 +31,8 @@ Background: [`epics/README.md`](../../epics/README.md) (design rules), [E03](../
 - **Time** comes from the database server through two clocks. Engine logic never calls `now()`, `current_timestamp` or `clock_timestamp()` directly: the only other wall-clock reads are inside `uuidv7()` and `tick`'s own work budget. Workers never send their own clock, except an absolute sleep `wake_at` or `run_at` the user asked for.
   - `ripresa.now()` is the start of the client statement (`statement_timestamp()`). It selects work and reports: which tasks a claim or `tick` looks at, an enqueue's `enqueued_at` and `run_at`, queue, worker and audit times, and `tick`'s `now` and `next_due_at`.
   - `ripresa.fence_now()` is the database's current time (`clock_timestamp()`), read once by a function right after it takes the task row lock it decides under, and again after each row's lock in a batch. Every expiry check, eligibility check and newly computed lease or due time uses that reading: whether a lease has expired, a renewed lease's expiry, a retry's `retry_at`, a sleep's `wake_at`. So does every time recorded for a transition under a task's row lock: an attempt's `ended_at`, a task's `finished_at` and `progress_at`, a checkpoint's `created_at`. A call that waited for a row lock while a lease expired therefore finds the lease expired; and since a task's transitions are serialized by its row lock, the times recorded for them are in transition order whenever the database clock is monotonic.
-  - Both honour `ripresa.fake_now` only on a test install: there a session sets it to a timestamp within the value profile for virtual time (E15), and both clocks return it, so virtual time never mixes with real time.
-- **Errors.** Expected outcomes are return values, never exceptions: `lease_lost`, `exists`, `cancel_requested` and the like. Exceptions are for invalid input (SQLSTATE `22023`, with a message `<field>: <problem>`, such as `options.priority: must be an integer from -32768 to 32767` or `items[3].payload: ...`), and for the codes below. Invalid input is rejected before anything is locked or written.
+  - Both honour `ripresa.fake_now` only on a test install: there a session sets it to a timestamp within the value profile for virtual time (E15), and both clocks return it, so virtual time never mixes with real time. `ripresa.fence_now()` takes no arguments, returns `timestamptz` and is `VOLATILE`; it returns `ripresa.now()` when that differs from `statement_timestamp()` (a fake clock is in effect), else `clock_timestamp()`, so it inherits `ripresa.now()`'s test-install gate. Its signature is stable: every stream's lease-owned functions (E06, E08, E11) call it after their task row lock.
+- **Errors.** Expected outcomes are return values, never exceptions: `lease_lost`, `exists`, `conflict`, `cancel_requested` and the like. Exceptions are for invalid input (SQLSTATE `22023`, with a message `<field>: <problem>`, such as `options.priority: must be an integer from -32768 to 32767` or `items[3].payload: ...`), and for the codes below. Invalid input is rejected before anything is locked or written.
 
   | SQLSTATE | Meaning |
   |---|---|
@@ -52,6 +52,8 @@ Background: [`epics/README.md`](../../epics/README.md) (design rules), [E03](../
   | `22008` | a `timestamptz` beyond PostgreSQL's range, such as year 294277 |
 
   SDKs validate arguments client-side against the value profile, so they rarely send such input, and map these codes to the same value-profile error as `22023`. A typed `timestamptz` (`sleep`'s `p_wake_at`) without an offset would be read in the session's time zone, so SDKs always send ISO 8601 with an offset or `Z`.
+
+  PostgreSQL can also abort a caller's transaction with `40001` (a serialization failure: engine functions called inside a `REPEATABLE READ` or `SERIALIZABLE` transaction that meets a concurrent change) or `40P01` (a deadlock: one transaction making lease-owned calls on several tasks in a different order than another). Retrying means rolling back and rerunning the whole transaction with a fresh snapshot, never resending a statement inside the aborted transaction. A lease-owned call rerun that way after its first run committed gets its recorded response (section 3).
 
 ## 2. Task states
 
@@ -176,7 +178,7 @@ Enqueue options: `run_at` (ISO 8601 with an offset or `Z`) or `delay_ms`, not bo
 
 ### Durable operations
 
-A durable operation is anything a replay must see the same way: a step, a sleep, a wait, a spawn, a message. Each has a **sequence number**, its position among the run's durable operations (0, 1, 2, …), assigned by the SDK in program order. The checkpoint for `seq` stores the operation's `kind` and `name` beside its value, so a replay that reaches `seq` with a different kind or name has diverged.
+A durable operation is anything a replay must see the same way: a step, a sleep, a wait, a spawn, a message. Each has a **sequence number**, its position among the run's durable operations (0, 1, 2, …), assigned by the SDK in program order. The checkpoint for `seq` stores the operation's `kind` and `name` beside its value, so a replay that reaches `seq` with a different kind or name has diverged. Every durable-operation call is lease-owned, and when its `seq` holds another kind or name it returns `conflict` and changes nothing, keeping the lease: `put_checkpoint`, `sleep`, and the calls E06, E08 and E11 add.
 
 | Function | Returns |
 |---|---|
@@ -208,7 +210,7 @@ The envelope as a whole is one JSON value of the profile: at most 1 MiB, and 64 
 3. Call `tick` at least once a second even when busy, so expired leases are reaped while every worker is occupied. Advisory locks inside `tick` keep concurrent callers from doing the same job twice.
 4. Renew every held lease in one `renew` call every `lease_ms / 3`, on its own connection. On `lost`, abort that handler. On `cancel_requested`, abort it and call `acknowledge_cancel`.
 5. Keep a local deadline: a handler whose lease hasn't been renewed successfully for `2 × lease_ms / 3` is aborted, even if `renew` is hanging. Every connection has socket, keepalive and statement timeouts shorter than `lease_ms / 3`.
-6. Before running a handler, load its checkpoints. Replayed operations return their stored values without running the code: a step's `{"ok": value}` returns the value and its `{"error": error}` raises the error again. `conflict` from `put_checkpoint` or `sleep` means nondeterminism: call `quarantine` with the diff. A payload or checkpoint the SDK can't decode is quarantined the same way, one task at a time, never failing the rest of a claimed batch.
+6. Before running a handler, load its checkpoints. Replayed operations return their stored values without running the code: a step's `{"ok": value}` returns the value and its `{"error": error}` raises the error again. `conflict` from any durable-operation call (`put_checkpoint`, `sleep`, and those E06, E08 and E11 add) means nondeterminism: call `quarantine` with the diff. A payload or checkpoint the SDK can't decode is quarantined the same way, one task at a time, never failing the rest of a claimed batch.
 7. When the handler returns, `complete`. When it raises, `fail`, with `p_retryable = false` for non-retryable errors. After a suspension (`sleep`, a wait) the lease is already released, so do nothing. After `lease_lost`, do nothing.
 8. On shutdown, stop claiming, give handlers a grace period, then `release` what's still running.
 
@@ -217,5 +219,8 @@ The envelope as a whole is one JSON value of the profile: at most 1 MiB, and 64 
 - Whether `held` needs its own index, decided with E04 and E09.
 - Retention of attempts and checkpoints for long-running workflows, decided with E17. `tick` already deletes finished tasks after their queue's `retention_ms`.
 - The exact `tick` report format, decided with E05 and E18.
-- Whether production installs may refuse `ripresa.fake_now`: any session can set it, which moves that session's clock (E15, E20).
+- `ripresa.fake_now` is honoured only on test installs (section 1); the gate on the protected installation record is the notifications-and-security stream's (E15, E20).
+- Rerun as a new task, in E03's scope, is deferred: protocol 1 has `resume` (a retry from the task's checkpoints) and no rerun yet.
+- Lost leases charged to a separate recovery budget (the revised OI-14) are planned as a follow-up; until then a lost lease counts as a failure against `max_attempts`, as section 2 says.
+- Parent and child retention belongs to E06: before child workflows ship, retention must not delete a parent, or a result a waiter needs, while live children or waiters depend on it (engine review, finding 11).
 - `tick` takes transaction-scoped advisory locks `(1380536402, 1..4)`; an application using the same keys would make jobs skip (E05).
