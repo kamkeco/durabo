@@ -351,8 +351,7 @@ export class Worker implements Runtime {
       if (flow !== null) {
         await this.#after(run, flow, abandoned);
       } else if (!outcome.ok) {
-        await run.flushFailures({ except: outcome.error }); // the failures it survived, not the one it threw
-        await this.#fail(run, outcome.error);
+        await this.#fail(run, outcome.error, true);
       } else {
         let result: string;
         try {
@@ -412,7 +411,9 @@ export class Worker implements Runtime {
 
   /**
    * Before a cancellation is acknowledged or the task released, the step failures the handler
-   * survived are checkpointed, so a resumed run replays them. False if the lease went meanwhile.
+   * survived are checkpointed, so a resumed run replays them. False if they couldn't be: the lease
+   * went, or the writes failed. The task isn't handed back without its history then (re-review
+   * R3-2): its lease runs out instead.
    */
   async #flushHalted(run: Run): Promise<boolean> {
     try {
@@ -423,8 +424,8 @@ export class Worker implements Runtime {
         this.logger.warn(`task ${run.taskId}: the lease went before its step failures were checkpointed (${err.message})`, { taskId: run.taskId });
         return false;
       }
-      this.logger.warn(`task ${run.taskId}: checkpointing its step failures failed (${describe(err)}); handing it back without them`, { taskId: run.taskId });
-      return true;
+      this.logger.error(`task ${run.taskId}: checkpointing its step failures failed (${describe(err)}); not handing it back without them: its lease will run out`, { taskId: run.taskId });
+      return false;
     }
   }
 
@@ -454,7 +455,14 @@ export class Worker implements Runtime {
     }
   }
 
-  async #fail(run: Run, error: unknown): Promise<void> {
+  /**
+   * Reports a failure. The step failures the handler survived are checkpointed first, whatever made
+   * the attempt fail (re-review R3-2); with `thrown`, `error` is what the handler threw, and a step
+   * failure that propagated out of it isn't checkpointed, so a retry runs that step again. If they
+   * can't be checkpointed nothing is reported: this throws, and the lease runs out.
+   */
+  async #fail(run: Run, error: unknown, thrown = false): Promise<void> {
+    await run.flushFailures(thrown ? { except: error } : {});
     const retryable = !guard(
       () => error instanceof NonRetryableError || error instanceof ValueProfileError || (error instanceof StepError && error.retryable === false),
       false,

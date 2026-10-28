@@ -6,6 +6,7 @@
 import { parseArgs } from 'node:util';
 
 import { app, closeFx } from './tasks.ts';
+import './tasks-more.ts';
 
 const { values } = parseArgs({
   options: {
