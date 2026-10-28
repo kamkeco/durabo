@@ -140,4 +140,62 @@ test.describe('checkpoints', () => {
       expect({ job, quarantined: report[job]?.quarantined ?? 0, errors: report[job]?.errors }).toEqual({ job, quarantined: 0, errors: 0 });
     }
   });
+
+  test("put_checkpoint checks what's stored before returning it: a corrupt checkpoint quarantines the task, on the exists and conflict paths", async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    /** A task whose seq 0 holds this checkpoint, as a bug or a manual edit could leave it. */
+    const claimedWith = async (kind: string, name: string, value: unknown) => {
+      const id = await e.enqueue('q', 'job', {});
+      await e.query(
+        `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+         values ($1, 0, $2, $3, $4, 0, $5)`,
+        [id, kind, name, JSON.stringify(value), e.now],
+      );
+      const c = await e.claimOne();
+      expect(c.task_id).toBe(id);
+      return c;
+    };
+    const corruptSteps: unknown[] = [{}, { ok: 1, extra: 2 }, { error: 'boom' }, { error: { type: 'E' } }, 'x', [1], null, { ok: 9007199254740992 }];
+    // [stored kind, stored name, the call's name, corrupt values]: the same kind and name is the
+    // exists path; another name or another kind is the conflict path.
+    const paths: [string, string, string, unknown[]][] = [
+      ['step', 's', 's', corruptSteps],
+      ['step', 's', 'other', corruptSteps],
+      ['sleep', 's', 's', [{}, { wake_at: 'tomorrow' }, 'wake', { wake_at: '2030-01-02T00:00:00Z', extra: 1 }]],
+    ];
+    for (const [kind, name, callName, values] of paths) {
+      for (const value of values) {
+        const what = { kind, name, callName, value };
+        const c = await claimedWith(kind, name, value);
+        const result = await e.putCheckpoint(c, 0, 'step', callName, { ok: 2 });
+        expect({ ...what, result }).toEqual({ ...what, result: { status: 'quarantined', value: null } });
+        const error = { type: 'corrupt_checkpoint', seq: 0, kind, name, message: expect.stringMatching(/^checkpoints\[0\]\.value/) };
+        expect({ ...what, task: await e.task(c.task_id) }).toMatchObject({ ...what, task: { state: 'quarantined', failures: 0, error } });
+        expect({ ...what, attempts: await e.attempts(c.task_id) }).toEqual({ ...what, attempts: [expect.objectContaining({ outcome: 'quarantined' })] });
+        const { leases } = await e.one<{ leases: string }>('select count(*) as leases from ripresa.leases where task_id = $1', [c.task_id]);
+        expect({ ...what, leases }).toEqual({ ...what, leases: '0' });
+        // The quarantine ended the attempt, so it's recorded: a repeat gets it again, another call
+        // gets lease_lost, and the lease is gone.
+        expect({ ...what, repeat: await e.putCheckpoint(c, 0, 'step', callName, { ok: 2 }) }).toEqual({ ...what, repeat: result });
+        expect({ ...what, other: (await e.putCheckpoint(c, 0, 'step', callName, { ok: 3 })).status }).toEqual({ ...what, other: 'lease_lost' });
+        expect({ ...what, renew: (await e.renew([c]))[0]?.status }).toEqual({ ...what, renew: 'lost' });
+        // The raw read returns what's stored, as it is: SDKs decode it defensively.
+        expect({ ...what, raw: (await e.checkpoints(c.task_id)).map((r) => r.value) }).toEqual({ ...what, raw: [value] });
+      }
+    }
+
+    // Valid stored values are returned as before.
+    const valid = await claimedWith('step', 's', { ok: 1 });
+    expect(await e.putCheckpoint(valid, 0, 'step', 's', { ok: 2 })).toEqual({ status: 'exists', value: { ok: 1 } });
+    expect(await e.putCheckpoint(valid, 0, 'step', 'other', { ok: 2 })).toEqual({ status: 'conflict', value: { ok: 1 } });
+    await e.complete(valid);
+    const sleeping = await claimedWith('sleep', 'nap', { wake_at: '2030-01-02T00:00:00Z' });
+    expect(await e.putCheckpoint(sleeping, 0, 'step', 'nap', { ok: 2 })).toEqual({
+      status: 'conflict',
+      value: { wake_at: '2030-01-02T00:00:00Z' },
+    });
+    expect((await e.task(sleeping.task_id)).state).toBe('running');
+  });
 });

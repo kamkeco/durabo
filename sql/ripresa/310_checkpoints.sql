@@ -68,9 +68,45 @@ begin
   return ripresa.json_timestamp(p_field || '.wake_at', p_value -> 'wake_at');
 end $$;
 
+-- Checks a checkpoint's value against its kind's schema, raising a data exception (22023) when it
+-- doesn't fit: a step's envelope, a sleep's {"wake_at"}. The kinds whose functions later epics add
+-- (E06, E08, E11) are held to the JSON profile here; each epic replaces this function to check its
+-- kinds' schemas too.
+create function ripresa.check_checkpoint_value(p_field text, p_kind text, p_value jsonb)
+returns void
+language plpgsql stable
+as $$
+begin
+  case p_kind
+    when 'step' then
+      perform ripresa.check_step_value(p_field, p_value);
+    when 'sleep' then
+      perform ripresa.sleep_wake_at(p_field, p_value);
+    else
+      perform ripresa.check_json(p_field, p_value);
+  end case;
+end $$;
+
+-- A stored checkpoint, checked against its kind's schema before a lease-owned call returns it or
+-- acts on it. NULL when it's valid; else the error that quarantines the task, which names the
+-- checkpoint but not its value: {"type": "corrupt_checkpoint", "message", "seq", "kind", "name"}.
+create function ripresa.corrupt_checkpoint(p_stored ripresa.checkpoints) returns jsonb
+language plpgsql stable
+as $$
+begin
+  perform ripresa.check_checkpoint_value(
+    format('checkpoints[%s].value', p_stored.seq), p_stored.kind, p_stored.value);
+  return null;
+exception when data_exception then
+  return jsonb_build_object('type', 'corrupt_checkpoint', 'message', sqlerrm,
+    'seq', p_stored.seq, 'kind', p_stored.kind, 'name', p_stored.name);
+end $$;
+
 -- Stores the result of step p_seq. The first write wins: when p_seq already holds the same kind
 -- and name the status is exists, and when it holds another kind or name (the replay diverged) it
--- is conflict; both return the stored value. p_kind must be step.
+-- is conflict; both return the stored value, once it has passed its kind's schema. A stored value
+-- that doesn't quarantines the task instead (quarantined, and the lease is released). p_kind must
+-- be step.
 create function ripresa_v1.put_checkpoint(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text,
   p_value jsonb)
@@ -85,6 +121,7 @@ declare
   v_value jsonb;
   v_task ripresa.tasks;
   v_stored ripresa.checkpoints;
+  v_corrupt jsonb;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   perform ripresa.check_seq(p_seq);
@@ -99,7 +136,15 @@ begin
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the call that quarantined the task over a corrupt checkpoint gets that response
+    -- again. Its arguments, the value included, are hashed only when such a call ended the attempt.
+    if exists (select 1 from ripresa.attempts as a
+               where a.task_id = p_task_id and a.epoch = p_epoch and a.lease_token = p_lease_token
+                 and a.operation = 'put_checkpoint') then
+      status := (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'put_checkpoint',
+        ripresa.request_hash(jsonb_build_array(p_seq, p_kind, p_name, v_value)))).o_status;
+    end if;
+    status := coalesce(status, 'lease_lost');
     return next;
     return;
   end if;
@@ -117,6 +162,19 @@ begin
     return;
   end if;
   select * into v_stored from ripresa.checkpoints as c where c.task_id = p_task_id and c.seq = p_seq;
+  -- What's stored is checked against its kind's schema before it's returned: a corrupt value
+  -- quarantines the task, at the time read after the lock, rather than reaching a replay.
+  v_corrupt := ripresa.corrupt_checkpoint(v_stored);
+  if v_corrupt is not null then
+    perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_corrupt, v_now,
+      p_lease_token, 'put_checkpoint',
+      ripresa.request_hash(jsonb_build_array(p_seq, p_kind, p_name, v_value)), 'quarantined', null);
+    update ripresa.tasks as t set error = v_corrupt where t.id = p_task_id;
+    perform ripresa.leave_running(p_task_id, 'quarantined', null, v_now);
+    status := 'quarantined';
+    return next;
+    return;
+  end if;
   status := case when v_stored.kind = p_kind and v_stored.name = p_name then 'exists' else 'conflict' end;
   value := v_stored.value;
   return next;
