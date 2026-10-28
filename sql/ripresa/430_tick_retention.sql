@@ -200,8 +200,9 @@ as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(4, 'retention', p_subxacts, false, p_now, '{"deleted": 0, "history": 0}');
   v_clear boolean := ripresa.tick_deferred_next(4) is null;
-  -- Rows touched this call (rule f): each queue visited counts four (its probes), each candidate
-  -- two (the task and its reservation), each row of history one.
+  -- Rows touched this call (rule f): each queue visited counts twenty (its half-dozen probes and
+  -- statements, so one batch's worth is 25 queues), each candidate two (the task and its
+  -- reservation), each row of history one.
   v_units int := 0;
   v_history int;
   v_ids uuid[];
@@ -265,7 +266,7 @@ begin
       exit;
     end if;
     v_stop := v_queue;
-    v_units := v_units + 4;
+    v_units := v_units + 20;
     select q.retention_ms into v_retention from ripresa.queues as q where q.name = v_queue;
     -- A scalar cutoff, so it bounds the index scan.
     v_cutoff := ripresa.add_ms(p_now, -v_retention);
