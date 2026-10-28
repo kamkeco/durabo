@@ -4,6 +4,13 @@
 #   scripts/e2e.sh tests/engine            one directory
 #   scripts/e2e.sh --grep "fenced"         by title
 # Any argument is passed to `e2e run`. It is the only test suite: Ripresa has no unit tests.
+#
+# Environment (e2e/README.md has the details):
+#   RIPRESA_TEST_ADMIN_URL=<url>  use this PostgreSQL 16+ admin URL instead of the ripresa-dev-pg container
+#   RIPRESA_TEST_POOLER_URL=<url> hand processes under test the test database through this pooler
+#   RIPRESA_E2E_KEEP_DB=1         keep each test's database afterwards; its name is printed
+#   RIPRESA_E2E_LOGS=1            echo the output of every process a test starts, live
+#   RIPRESA_E2E_SEED=<n>          replay a randomised scenario; RIPRESA_E2E_STEPS=<n> runs it longer
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,7 +27,11 @@ if ! node -e 'const [a, b, c] = process.versions.node.split(".").map(Number); pr
   fi
 fi
 
-"$root/scripts/dev-postgres.sh"
+if [ -z "${RIPRESA_TEST_ADMIN_URL:-}" ] && ! "$root/scripts/dev-postgres.sh"; then
+  echo "e2e: could not start the ripresa-dev-pg container with scripts/dev-postgres.sh: is Docker running?" >&2
+  echo "     Or point RIPRESA_TEST_ADMIN_URL at a PostgreSQL 16+ server." >&2
+  exit 2
+fi
 
 # The project is private: send the framework no usage telemetry.
 export E2E_TELEMETRY_DISABLED=1
@@ -29,4 +40,7 @@ cd "$root/e2e"
 if [ ! -d node_modules ] || [ package-lock.json -nt node_modules ]; then
   npm ci --no-audit --no-fund --silent
 fi
+# One clear line instead of every test failing when PostgreSQL is unreachable; drops stale test
+# databases left by crashed runs and templates of old engine sources.
+node support/preflight.ts || exit 2
 exec npx --no-install e2e run "$@"
