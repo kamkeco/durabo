@@ -1,0 +1,19 @@
+{
+  "name": "ripresa-e2e",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.22.3 || >=24.8.0"
+  },
+  "scripts": {
+    "test": "e2e run",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "@types/pg": "^8.23.1",
+    "e2e": "0.21.3",
+    "pg": "^8.23.1",
+    "typescript": "^5.9.3"
+  }
+}

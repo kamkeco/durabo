@@ -1,0 +1,21 @@
+# Empryo and editor state
+.empryo/
+.DS_Store
+
+# Workstream worktrees, when they live inside the checkout
+.worktrees/
+
+# Node
+node_modules/
+.e2e/
+
+# Python
+.venv/
+venv/
+__pycache__/
+pycache/
+
+# Research: third-party checkouts and raw GitHub dumps.
+# research/fetch-sources.sh re-creates research/src.
+research/src/
+research/*/raw/
