@@ -55,7 +55,7 @@ WHERE (t.state = 'running') IS DISTINCT FROM (a.task_id IS NOT NULL)
    OR a.epoch IS DISTINCT FROM CASE WHEN t.state = 'running' THEN t.epoch END;
 ```
 
-For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lease_token)` and result. After a run, every call that returned something other than `lease_lost` must have used the epoch current when it committed, and every call made with an older epoch must have returned `lease_lost` with the task row and checkpoints unchanged (compare `xmin` and the checkpoint set before and after).
+For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lease_token)`, arguments and result. After a run, every call that returned something other than `lease_lost` must have used the epoch current when it committed, or (OI-15, once built) be a replayed acknowledgement: a retry with the same token, operation and arguments as a call that committed, whose reply repeats that call's response exactly and which wrote nothing. Every other call made with an older epoch must have returned `lease_lost`. Neither may change the task row or the checkpoints (compare `xmin` and the checkpoint set before and after). For (4) the workbench also records each call's start time on the database clock and the lease expiry in force then: a call that started at or after that expiry must have returned `lease_lost`.
 
 ## I2 · Checkpoints are fenced, or resolve one registered wait
 

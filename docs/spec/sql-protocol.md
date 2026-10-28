@@ -18,7 +18,7 @@ Status: draft, epic E02. A reference for SDK authors, derived from the core cont
 |---|---|---|---|
 | `22023` | every function, before locking or writing anything | an argument or option is invalid or outside the value profile; message `<field>: <problem>`, e.g. `options.priority: must be an integer from -32768 to 32767`, `items[3].payload: …` | a bug in the caller; don't retry unchanged |
 | `RP001` | admission (E09) | queue full | back off, or fail the producer's request |
-| `RP002` | **Open** (OI-17) | protocol mismatch | — |
+| `RP002` | `hello` (OI-17, built on `ws/notify-security`) | protocol mismatch: the caller speaks a protocol this schema doesn't | upgrade the SDK or the schema; an SDK that never calls `hello` gets no check |
 | `42501` | PostgreSQL | the role may not call the API (E20) | configuration |
 | `08xxx`, `57P01`, socket errors | the connection | the outcome of the call is unknown if `COMMIT` may have been sent | retry reads and `put_checkpoint`; for other lease-owned calls see [OI-15](open-issues.md#oi-15--ambiguous-replies) |
 | `57014` | PostgreSQL | the caller's `statement_timeout` fired; the call rolled back | retry |
@@ -51,6 +51,7 @@ Retry delay after the *n*-th failure: `fixed` waits `delay_ms`; `exponential` wa
 
 | Function | Returns | Statuses and notes |
 |---|---|---|
+| `hello(p_protocol int, p_client jsonb default '{}')` | `(min int, max int, source_hash text, test_install boolean)` | OI-17: the first call an SDK makes on every connection. Stateless (nothing kept in the session, so poolers don't matter). `RP002` when `p_protocol` is outside the range; `22023` when it is `NULL` or `p_client` is invalid |
 | `protocol_range()` | `(min int, max int)` | `(1, 1)` |
 | `put_queue(p_name text, p_options jsonb default '{}')` | `(name, paused, retention_ms bigint, default_max_attempts int, default_retry jsonb, default_lease_ms int, created_at, updated_at)` | creates the queue or changes only the options given. Options (default): `paused` (false), `retention_ms` (604,800,000), `default_max_attempts` (5), `default_retry` (exponential: 1,000 ms base, factor 2, max 300,000 ms, jitter 0.1), `default_lease_ms` (30,000) |
 | `enqueue(p_queue text, p_task text, p_payload jsonb, p_options jsonb default '{}')` | `(task_id uuid, created boolean)` | T01. Options: `run_at` or `delay_ms` (not both; default now), `priority` (0), `max_attempts` and `retry` (the queue's), `handler_version` (1), `idempotency_key`, `headers`, `deadlines` (`start_ms`, `run_ms`, `total_ms`, `progress_ms`). Creates the queue on first use. With a live reservation for `(queue, idempotency_key)`, returns the original id with `created = false` and writes nothing |
@@ -99,8 +100,9 @@ E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`
 
 ## 8. Guarantees a caller may rely on
 
-- A function that returned a status other than `lease_lost` made its writes atomically, under the fence, in the caller's transaction (I1, I2).
-- `lease_lost` and `lost` mean nothing was written. They also come back for a call that did commit if it is retried after an ambiguous failure ([OI-15](open-issues.md#oi-15--ambiguous-replies)).
+- A lease-owned function that returned a status other than `lease_lost` either made its writes atomically, under the fence, in the caller's transaction (I1, I2), or (OI-15, decided, not yet built) is a retry of a call that did so: its replay record matched the attempt's token, the operation and the arguments, and the reply repeats the original response exactly as a read-only acknowledgement, writing nothing and conferring no authority. Until OI-15 is built, such a retry gets `lease_lost`.
+- `lease_lost` and `lost` mean nothing was written by this call.
+- A lease whose expiry has passed by `fence_now()` is never extended again (I1(4)): every call that starts after it gets `lease_lost`, on a monotonic database clock.
 - A stored checkpoint never changes, so every replay of a `seq` sees the same value (I2, I3).
 - Nothing runs before its `run_at` or a sleep's `wake_at` by the database clock (I4); only failed attempts and lost leases use up `max_attempts` (I5).
 - External side effects are at least once ([failure model](failure-model.md)).
@@ -109,9 +111,7 @@ E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`
 
 | Point | Where |
 |---|---|
-| No protocol-1 function receives the caller's protocol, so nothing can raise `RP002`; SDKs check `protocol_range()` themselves | [OI-17](open-issues.md#oi-17--nothing-raises-rp002) |
-| The inner format of `tick`'s report | contract §7, E05, E18 |
-| Signatures and statuses of the E06, E08, E09 and E11 functions, including what `wait` returns when cancellation is pending | E06, E08, E09, E11; OI-1 |
-| Retried lease-owned calls after an ambiguous reply | OI-15 |
-| `ripresa.fake_now` is honoured in any session | OI-8 |
-| Results and errors that don't fit the profile: SDK guidance | OI-12 |
+| The inner format of `tick`'s report (a job whose advisory lock is taken reports `{"skipped": true}`, OI-9) | contract §7, E05, E18 |
+| Signatures and statuses of the E06, E08, E09 and E11 functions (E06's are on `ws/waits`, contract §9) | E06, E08, E09, E11 |
+| The replay records of retried lease-owned calls: decided, not yet built | OI-15 |
+| The recovery budget (`losses`, `max_losses`, `reset_epoch`): decided, a planned follow-up | OI-14 |

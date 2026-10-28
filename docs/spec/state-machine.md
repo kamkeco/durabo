@@ -81,12 +81,17 @@ Each transition is one transaction. The "Pre" column lists what must hold under 
 | T14 | cancel, immediate | `scheduled`, `ready`, `held`, `quarantined` → `cancelled` (`waiting`: T11c) | producer, administrator | none | `finished_at`; `cancel_requested = true` as a record; audit row | none | `cancelled` |
 | T15 | cancel, request | `running` → `running` | producer, administrator | none | `cancel_requested = true`; audit row | unchanged | `cancel_requested` |
 | T16 | acknowledge cancel | `running` → `cancelled` | lease holder | fence (with or without a pending request) | `finished_at`; clear lease | `cancelled` | `cancelled` |
-| T17 | expire | `running` → `scheduled`/`ready` (retry), `failed`, or `cancelled` | `tick` | lease expiry `<= now` | `failures += 1`; `error = {"type": "lease_expired", …}`; then as T06/T07 | `lost` | counted in the tick report |
+| T17 | expire | `running` → `scheduled`/`ready` (retry), `failed`, or `cancelled` | `tick` (`SKIP LOCKED`) | lease expiry `<= now` | `failures += 1`; `error = {"type": "lease_expired", …}`; then as T06/T07. Planned (revised OI-14): see below | `lost` | counted in the tick report |
 | T18 | deadline | see below | `tick` | a deadline has passed by `now` | `error = {"type": "deadline_exceeded", "deadline", …}` | `failed` if one was `running` | counted in the tick report |
 | T19 | resume | `quarantined`, `failed`, `cancelled` → `ready` | administrator | none | `run_at = now`; `failures = 0`; clear `result`, `finished_at`, `cancel_requested`, the start and total deadlines; reserve the idempotency key again; `error` (the record of why the task stopped), checkpoints, attempts and `epoch` kept; audit row with the state it left, the cleared `failures` and the prior `error` | none | `resumed`, `not_resumable` or `not_found` |
 | T20 | hold (E09) | `ready` → `held` | flow control | admission refused | — | none | E09 |
 | T21 | admit (E09) | `held` → `ready` | flow control | admission granted | `run_at = now` | none | E09 |
-| T22 | retention | terminal → deleted | `tick` | `finished_at + queue.retention_ms <= now` | delete the task, its attempts and checkpoints; the idempotency reservation stays for another `retention_ms` | deleted | counted in the tick report |
+| T22 | retention | terminal → deleted | `tick` | `finished_at + queue.retention_ms <= now`; and (E06) no live ancestor and no unresolved wait of its parent still needs it | delete the task, its attempts and checkpoints; the idempotency reservation stays for another `retention_ms` | deleted | counted in the tick report |
+| T23 | enforce cancellation (OI-7) | `running` → `cancelled` | `tick` (`SKIP LOCKED`) | `cancel_requested`; `cancel_requested_at + lease_ms <= now`, with the `lease_ms` in force when cancellation was requested; renewals since don't postpone it | end the attempt (once); `finished_at`; clear lease; release flow-control slots (E09); no failure counted | `cancelled` | counted in the tick report |
+
+T15 records `cancel_requested_at` the first time only; a repeated `cancel` changes nothing. T23 bounds a cancelled task that keeps renewing to about one lease plus the time until a `tick` pass can lock its row; it can't stop side effects of a handler that ignores the abort (A4).
+
+**Planned: the recovery budget** (revised OI-14, a follow-up after round 2; not implemented): T17 charges a lost lease to `losses`, against `max_losses` (snapshotted at enqueue from a queue default, proposed 10, bounds 1–1,000), never to `failures`. When it reaps, the order is: a requested cancellation ends the task `cancelled`; then a passed total deadline fails it; otherwise the loss is charged, and the task is retried after the recovery backoff, which is independent of the handler's retry policy (so `retry: none` doesn't disable crash recovery), or, with the recovery budget exhausted, quarantined with error type `recovery_budget_exhausted`. The attempt's outcome stays `lost` and its slots are released. Run and progress deadlines (T18) then count as handler failures (`deadline_exceeded`), while start and total deadlines fail the task terminally. T19 resets both counters and records `reset_epoch = epoch`; the epoch itself never goes back.
 
 T18 by deadline (contract §2): **start** (from the first `run_at` until the first claim) fails a task that is not running, with no attempt involved; **run** (from each claim) and **progress** (from the claim, then each newly stored checkpoint) end a running attempt as a failure, `failures += 1`, retried per the policy, like T06/T07; **total** (from enqueue) fails the task without retry, or cancels it if cancellation was requested, ending a running attempt with `failures += 1`.
 
@@ -115,15 +120,15 @@ The fence is contract §3. Every lease-owned function (T04–T10, T12, T16, `put
 
 **Two clocks.** `ripresa.now()` is `statement_timestamp()`, fixed when the client's statement began, before any lock wait; the engine uses it only to *select* work (which rows a claim or a `tick` job looks at) and to *report* (`next_due_at`, the tick report). `ripresa.fence_now()` is the current database time, sampled after the function has locked the task's row. Every expiry check, every eligibility check, every newly computed lease expiry or due time, and every timestamp recorded for a transition (an attempt's `started_at` and `ended_at`, a checkpoint's `created_at`, `finished_at`, a `run_at` set to now) comes from `fence_now()`. So a call that waited for the lock checks expiry when it got the lock, not when it began waiting: a renewal that waited past its lease's expiry fails instead of reviving the lease, and a claim never hands out a lease that expired while it waited. Transactions on one task take its row lock one at a time, so on a clock that doesn't run backwards their samples increase in commit order, which is what I2's and I4's timestamp checks rely on.
 
-**The lock fences, the clock arbitrates.** A lease can only be taken over through T17 or T18, which need the same row lock and commit the change out of `running` before a waiting call reads the row; the waiting call then sees `state ≠ 'running'` or a new epoch and fails the fence. The clock only decides who wins between the holder and `tick` near the end of the lease; it never lets two epochs write, whatever it does. [`specs/LeaseFencing.tla`](../../specs/LeaseFencing.tla) checks fencing with backward clock jumps allowed, and expiry and timing on a monotonic clock.
+**The lock fences, the clock arbitrates.** A lease can only be taken over through T17, T18 or T23, which need the same row lock and commit the change out of `running` before a waiting call reads the row; the waiting call then sees `state ≠ 'running'` or a new epoch and fails the fence. The clock only decides who wins between the holder and `tick` near the end of the lease; it never lets two epochs write, whatever it does. [`specs/LeaseFencing.tla`](../../specs/LeaseFencing.tla) checks fencing with backward clock jumps allowed, and expiry and timing on a monotonic clock.
 
 An expired lease is lost even before T17 runs: a fenced call at `fence_now() >= expires_at` returns `lease_lost`, and no renewal extends the lease again. The task stays `running` with a dead lease until a `tick` pass reaps it, and nobody can write to it meanwhile. That is the first pass after the expiry that can lock the row: one that finds it held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the window is about one tick interval only while nothing holds the row, and a pass's time budget can leave rows to the next pass (contract §6 step 3; invariant I6).
 
 ## 6. Pending cancellation
 
-`cancel_requested` is set by T15 on a running task, and by T14 as a record; only resume (T19) clears it, so a terminal or quarantined task may carry it as a note that cancellation was asked for. It is never set on a `scheduled`, `ready`, `held` or `waiting` task (invariant S2), because every exit from `running` with the flag set ends terminal or quarantined. The contract now settles every lease-holder exit: `complete` → `succeeded` (the work is done and its result kept; the cancellation lost the race); `fail`, `release`, `sleep` → `cancelled` with status `cancelled`; `acknowledge_cancel` and expiry → `cancelled`; a total deadline → `cancelled`. Two exits remain open (OI-1): **quarantine** (proposed: `quarantined`, flag cleared, request kept in the audit trail) and the E06 **wait** functions (proposed: `cancelled`, status `cancelled`, as `sleep`).
+`cancel_requested` is set by T15 on a running task, and by T14 as a record; only resume (T19) clears it, so a terminal or quarantined task may carry it as a note that cancellation was asked for. It is never set on a `scheduled`, `ready`, `held` or `waiting` task (invariant S2), because every exit from `running` with the flag set ends terminal or quarantined. The contract now settles every lease-holder exit: `complete` → `succeeded` (the work is done and its result kept; the cancellation lost the race); `fail`, `release`, `sleep` → `cancelled` with status `cancelled`; `acknowledge_cancel` and expiry → `cancelled`; a total deadline → `cancelled`; the E06 **wait** functions → `cancelled` with the `cancelled` outcome written as a holder checkpoint, as `sleep` (contract §9). One exit remains open (OI-1): **quarantine** (proposed: `quarantined`, flag cleared, request kept in the audit trail).
 
-Cancellation relies on the worker cooperating: a worker that keeps renewing and never acknowledges keeps the task `running` indefinitely. OI-7 proposes that `renew` stop extending a lease once the cancellation is one lease period old.
+Cancellation no longer depends on the worker cooperating (OI-7, decided): T15 records `cancel_requested_at` once, and one lease after it (the `lease_ms` in force at the request) T23 cancels the task under its row lock, whether or not the holder keeps renewing. Renewals keep reporting `cancel_requested` meanwhile, so a cooperating worker acknowledges first (T16).
 
 ## 7. Attempts
 
@@ -137,7 +142,7 @@ One row per claim, created by T03 with outcome `running`. The outcome changes ex
 | T09 sleep | `suspended` |
 | T10 wait | `waiting` |
 | T12, T13 quarantine | `quarantined` |
-| T16 acknowledge cancel | `cancelled` |
+| T16 acknowledge cancel; T23 enforce cancellation | `cancelled` |
 | T17 expire | `lost` |
 
 An attempt with outcome `running` exists exactly when the task is `running`, and it is the one with `epoch = tasks.epoch`. A task's attempts have epochs `1..epoch` without gaps, until T22 deletes them all.
@@ -147,6 +152,7 @@ An attempt with outcome `running` exists exactly when the task is `running`, and
 - `epoch` increases by exactly 1 in T03 and changes nowhere else. It is the fencing token, so it never decreases, not even on resume.
 - `failures` increases by exactly 1 whenever an attempt ends `failed` or `lost` (T06, T07, T17, T18 on a running task), and changes nowhere else except T19, which sets it to 0. Release, sleep, wait, cancellation and quarantine never touch it: suspending or releasing a task never uses up a retry.
 - So `failures <= epoch` always, and a failure schedules a retry while `failures < max_attempts` and the task is retryable.
+- Planned (revised OI-14, not implemented): `failures` counts `failed` attempts only and `losses` counts `lost` ones, against `max_losses`; T19 resets both and sets `reset_epoch = epoch`, so `failures + losses <= epoch - reset_epoch` (I5).
 
 ## 9. Diagram
 
@@ -164,13 +170,14 @@ stateDiagram-v2
     running --> ready: T06 retry (no delay), T08 release, T09 sleep (past), T17 expire
     running --> failed: T07 fail, T17 expire, T18 deadline
     running --> waiting: T10 wait (E06)
-    waiting --> ready: T11 wake (E06)
+    waiting --> ready: T11a value, T11b timeout (E06)
+    waiting --> cancelled: T11c cancel (E06)
+    waiting --> quarantined: T11d drop, then T13 (E06)
     running --> quarantined: T12, T13
-    running --> cancelled: T16 ack, cancellation pending on any exit but complete
+    running --> cancelled: T16 ack, T23 enforced, cancellation pending on any exit but complete
     scheduled --> cancelled: T14
     ready --> cancelled: T14
     held --> cancelled: T14
-    waiting --> cancelled: T14
     quarantined --> cancelled: T14
     quarantined --> ready: T19 resume
     failed --> ready: T19 resume
