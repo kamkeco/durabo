@@ -41,10 +41,9 @@ create table ripresa.tasks (
   epoch bigint not null default 0 check (epoch >= 0),
   -- Failed attempts and lost leases: the only things that use up attempts.
   failures int not null default 0 check (failures >= 0),
-  -- The lease. Renewals change only lease_expires_at, which no index contains, so they are HOT.
+  -- The lease holder and token, set by the claim. The expiry lives in ripresa.leases.
   worker_id uuid,
   lease_token uuid,
-  lease_expires_at timestamptz,
   cancel_requested boolean not null default false,
   result jsonb,
   error jsonb,
@@ -61,15 +60,25 @@ create table ripresa.tasks (
   parent_id uuid,
   root_id uuid,
   constraint tasks_lease_iff_running check (
-    (state = 'running') = (lease_token is not null and lease_expires_at is not null and worker_id is not null))
-) with (fillfactor = 70);
+    (state = 'running') = (lease_token is not null and worker_id is not null))
+) with (fillfactor = 90);
+
+-- Lease expiry, one row per running task: the running set, bounded by worker concurrency.
+-- Renewals update only expires_at, which no index holds, so they are HOT updates. A renewal batch
+-- updates every running task on a page in one transaction, and the old versions can't be pruned
+-- until it commits, so a page needs as much free space as live rows: hence the narrow row and
+-- the fillfactor below 50.
+create table ripresa.leases (
+  task_id uuid primary key references ripresa.tasks (id) on delete cascade,
+  expires_at timestamptz not null
+) with (fillfactor = 40);
 
 -- The claim's index: ready tasks per queue in claim order. E04 replaces it.
 create index tasks_ready on ripresa.tasks (queue, priority desc, run_at, id) where state = 'ready';
 -- Promotion: scheduled tasks by due time.
 create index tasks_scheduled on ripresa.tasks (run_at, id) where state = 'scheduled';
--- The running set, bounded by worker concurrency. It holds no lease column, so renewals stay HOT.
-create index tasks_running on ripresa.tasks (queue) where state = 'running';
+-- The running set, bounded by worker concurrency, for the reaper. Renewals don't touch tasks.
+create index tasks_running on ripresa.tasks (id) where state = 'running';
 -- Start and total deadlines of tasks that aren't running. Running tasks are checked by scanning
 -- the running set.
 create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)))

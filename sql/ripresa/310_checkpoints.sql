@@ -67,7 +67,9 @@ begin
   on conflict (task_id, seq) do nothing;
   if found then
     -- Durable progress, for the progress deadline. progress_at is in no index: a HOT update.
-    update ripresa.tasks as t set progress_at = v_now where t.id = p_task_id;
+    if v_task.progress_ms is not null then
+      update ripresa.tasks as t set progress_at = v_now where t.id = p_task_id;
+    end if;
     status := 'stored';
     value := v_value;
     return next;

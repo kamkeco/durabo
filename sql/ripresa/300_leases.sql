@@ -25,13 +25,18 @@ language plpgsql
 as $$
 declare
   v_task ripresa.tasks;
+  v_expires timestamptz;
 begin
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
   if not found
      or v_task.state is distinct from 'running'
      or v_task.epoch is distinct from p_epoch
-     or v_task.lease_token is distinct from p_lease_token
-     or not (v_task.lease_expires_at > p_now) then
+     or v_task.lease_token is distinct from p_lease_token then
+    return null;
+  end if;
+  -- Whoever writes a lease row holds the task row lock first, as this function now does.
+  select l.expires_at into v_expires from ripresa.leases as l where l.task_id = p_task_id;
+  if v_expires is null or v_expires <= p_now then
     return null;
   end if;
   return v_task;
@@ -54,15 +59,15 @@ create function ripresa.leave_running(
 returns void
 language sql
 as $$
+  delete from ripresa.leases as l where l.task_id = p_task_id;
   update ripresa.tasks as t set
     state = p_state,
     run_at = coalesce(p_run_at, t.run_at),
     finished_at = case when p_state in ('succeeded', 'failed', 'cancelled') then p_now end,
     worker_id = null,
     lease_token = null,
-    lease_expires_at = null,
     attempt_deadline_at = null
-  where t.id = p_task_id
+  where t.id = p_task_id;
 $$;
 
 -- A failed or lost attempt of a running task, locked by the caller. The failure counts; the task
@@ -161,8 +166,8 @@ begin
       status := 'lost';
       lease_expires_at := null;
     else
-      -- Only lease_expires_at changes, and no index holds it: a HOT update.
-      update ripresa.tasks as t set lease_expires_at = v_expires where t.id = r.id;
+      -- Only expires_at changes, and no index holds it: a HOT update.
+      update ripresa.leases as l set expires_at = v_expires where l.task_id = r.id;
       status := case when v_task.cancel_requested then 'cancel_requested' else 'ok' end;
       lease_expires_at := v_expires;
     end if;

@@ -68,9 +68,10 @@ language sql stable
 as $$
   select least(
     (select min(t.run_at) from ripresa.tasks as t where t.state = 'scheduled'),
-    (select min(least(t.lease_expires_at, t.attempt_deadline_at, t.total_deadline_at,
+    (select min(least(l.expires_at, t.attempt_deadline_at, t.total_deadline_at,
                       case when t.progress_ms is not null then ripresa.add_ms(t.progress_at, t.progress_ms) end))
-     from ripresa.tasks as t where t.state = 'running'),
+     from ripresa.tasks as t join ripresa.leases as l on l.task_id = t.id
+     where t.state = 'running'),
     (select min(least(t.start_deadline_at, t.total_deadline_at))
      from ripresa.tasks as t
      where t.state in ('scheduled', 'ready', 'held', 'waiting')

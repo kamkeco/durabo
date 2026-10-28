@@ -94,20 +94,23 @@ begin
       epoch = t.epoch + 1,
       worker_id = p_worker_id,
       lease_token = gen_random_uuid(),
-      lease_expires_at = v_expires,
       started_at = coalesce(t.started_at, v_now),
       start_deadline_at = null,
       attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_now, t.run_ms) end,
       progress_at = v_now
     where t.id = v_id
     returning t.* into v_task;
+    -- An upsert, so a leftover lease row can never make a claim fail.
+    insert into ripresa.leases (task_id, expires_at) values (v_task.id, v_expires)
+    on conflict (task_id) do update set expires_at = excluded.expires_at;
     insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
-    values (v_task.id, v_task.epoch, p_worker_id, v_now);
+    values (v_task.id, v_task.epoch, p_worker_id, v_now)
+    on conflict (task_id, epoch) do nothing;
 
     task_id := v_task.id;
     epoch := v_task.epoch;
     lease_token := v_task.lease_token;
-    lease_expires_at := v_task.lease_expires_at;
+    lease_expires_at := v_expires;
     queue := v_task.queue;
     task := v_task.task;
     handler_version := v_task.handler_version;

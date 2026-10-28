@@ -31,9 +31,10 @@ begin
     if v_task.state = 'running' then
       perform ripresa.end_attempt(p_task_id, v_task.epoch, 'quarantined', v_error, p_now);
     end if;
+    delete from ripresa.leases as l where l.task_id = p_task_id;
     update ripresa.tasks as t set
       state = 'quarantined', error = v_error, worker_id = null, lease_token = null,
-      lease_expires_at = null, attempt_deadline_at = null
+      attempt_deadline_at = null
     where t.id = p_task_id;
     raise warning 'ripresa: tick job % quarantined task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
     return true;
@@ -105,7 +106,26 @@ end $$;
 
 -- One running task, locked by the caller: reaps an expired lease or enforces a deadline.
 -- Returns what it did, or NULL when the task needs nothing.
-create function ripresa.tick_running_row(p_task ripresa.tasks, p_now timestamptz) returns text
+create function ripresa.tick_running_row(p_task_id uuid, p_now timestamptz) returns text
+language plpgsql
+as $$
+declare
+  v_error jsonb;
+  v_result record;
+  v_task ripresa.tasks;
+  v_expires timestamptz;
+begin
+  select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+  if v_task.state is distinct from 'running' then
+    return null;
+  end if;
+  select l.expires_at into v_expires from ripresa.leases as l where l.task_id = p_task_id;
+  return ripresa.tick_running_task(v_task, v_expires, p_now);
+end $$;
+
+create function ripresa.tick_running_task(
+  p_task ripresa.tasks, p_lease_expires_at timestamptz, p_now timestamptz)
+returns text
 language plpgsql
 as $$
 declare
@@ -120,7 +140,7 @@ begin
     perform ripresa.leave_running(p_task.id,
       case when p_task.cancel_requested then 'cancelled' else 'failed' end, null, p_now);
     return 'deadline_total';
-  elsif p_task.lease_expires_at <= p_now then
+  elsif p_lease_expires_at is null or p_lease_expires_at <= p_now then
     v_result := ripresa.fail_attempt(p_task, 'lost', jsonb_build_object('type', 'lease_expired',
       'message', 'the lease expired before the attempt finished'), true, p_now);
     return 'reaped';
@@ -149,34 +169,36 @@ declare
   v_more boolean := false;
   v_batch int;
   v_last_id uuid := '00000000-0000-0000-0000-000000000000';
-  v_task ripresa.tasks;
   v_what text;
+  r record;
 begin
   if not pg_try_advisory_xact_lock(ripresa.lock_space(), 2) then
     return jsonb_build_object('skipped', true);
   end if;
   loop
     v_batch := 0;
-    for v_task in
-      select t.* from ripresa.tasks as t
+    -- Running tasks without a lease row are found too, and reaped as lost.
+    for r in
+      select t.id from ripresa.tasks as t
+      left join ripresa.leases as l on l.task_id = t.id
       where t.state = 'running' and t.id > v_last_id
-        and (t.lease_expires_at <= p_now or t.attempt_deadline_at <= p_now
+        and (l.expires_at is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
              or t.total_deadline_at <= p_now
              or (t.progress_ms is not null and ripresa.add_ms(t.progress_at, t.progress_ms) <= p_now))
       order by t.id
       limit 100
-      for no key update skip locked
+      for no key update of t skip locked
     loop
       v_batch := v_batch + 1;
-      v_last_id := v_task.id;
+      v_last_id := r.id;
       begin
-        v_what := ripresa.tick_running_row(v_task, p_now);
+        v_what := ripresa.tick_running_row(r.id, p_now);
         if v_what is not null then
           v_counts := jsonb_set(v_counts, array[v_what],
             to_jsonb(coalesce((v_counts ->> v_what)::int, 0) + 1));
         end if;
       exception when others then
-        if ripresa.quarantine_row(v_task.id, 'running', sqlstate, sqlerrm, p_now) then
+        if ripresa.quarantine_row(r.id, 'running', sqlstate, sqlerrm, p_now) then
           v_quarantined := v_quarantined + 1;
         else
           v_errors := v_errors + 1;
