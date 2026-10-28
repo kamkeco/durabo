@@ -108,3 +108,31 @@ test.describe('python sdk: stored values', () => {
     expect(await taskRow(db, id)).toMatchObject({ epoch: '2', result: { first: seen, replay: seen } });
   });
 });
+
+test.describe('python sdk: exact step failures', () => {
+  test('a survived failure looks the same on replay, or is a StepError on both runs; hostile exceptions too', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'exact_failures', { secs: 0.3 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const row = await taskRow(db, id);
+    expect(row.epoch).toBe('2');
+    const { first, replay } = row.result as { first: Record<string, Record<string, unknown>>; replay: Record<string, Record<string, unknown>> };
+    expect(replay).toEqual(first);
+    const stepError = (type: string) => ({ type: 'ripresa._errors.StepError', step_error: true, str: expect.stringContaining(`${type}: `) });
+    expect(first.tuple_args).toMatchObject({ ...stepError('builtins.ValueError'), str: "builtins.ValueError: ('x', 'y')" });
+    expect(first.neg_zero).toMatchObject({ ...stepError('builtins.ValueError'), str: 'builtins.ValueError: -0.0' });
+    expect(first.hostile_args).toMatchObject({ ...stepError('tasks_replay.BrokenArgs'), str: 'tasks_replay.BrokenArgs: (the exception could not be read)' });
+    expect(first.hostile_str).toMatchObject(stepError('tasks_replay.BrokenStr'));
+    expect(first.open_missing).toMatchObject({ type: 'builtins.FileNotFoundError', filename: "'/nonexistent/ripresa-e2e'", step_error: false });
+    expect(first.chained).toMatchObject({ type: 'builtins.ValueError', str: 'outer', cause: "KeyError: 'missing'", step_error: false });
+    expect(first.hostile_rebuild).toMatchObject({ type: 'tasks_replay.BrokenRebuild', str: 'r', step_error: false });
+    // Each step ran once, in epoch 1, and each failure was checkpointed: epoch 2 raised them again.
+    const names = ['tuple_args', 'neg_zero', 'open_missing', 'chained', 'hostile_args', 'hostile_str', 'hostile_rebuild'];
+    expect(await fxSummary(fx, id)).toEqual(Object.fromEntries(names.map((n) => [`${n}/done@1`, 1])));
+    const rows = await checkpoints(db, id);
+    expect(rows.slice(0, names.length).map((c) => `${c.seq} ${c.name}`)).toEqual(names.map((n, i) => `${i} ${n}`));
+    expect(rows[4]?.value).toMatchObject({ error: { type: 'StepError', module: 'ripresa._errors', args: ['tasks_replay.BrokenArgs', '(the exception could not be read)'] } });
+    expect(rows[2]?.value).toMatchObject({ error: { type: 'FileNotFoundError', slots: expect.arrayContaining([['filename', '/nonexistent/ripresa-e2e']]) } });
+    expect(rows[3]?.value).toMatchObject({ error: { type: 'ValueError', cause: { type: 'KeyError', args: ['missing'] }, suppress_context: true } });
+  });
+});

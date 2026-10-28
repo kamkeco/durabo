@@ -139,3 +139,94 @@ async def stored_form(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     first = await ctx.step("seen", lambda: seen)
     await ctx.sleep(float(p.get("secs", 0.2)))
     return {"first": first, "replay": seen}
+
+
+class BrokenArgs(Exception):
+    """Reading its args raises."""
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "args":
+            raise RuntimeError("hostile args getter")
+        return super().__getattribute__(name)
+
+
+class BrokenStr(Exception):
+    """Its str() raises a BaseException."""
+
+    def __str__(self) -> str:
+        raise SystemExit("hostile __str__")
+
+
+class BrokenRebuild(Exception):
+    """Built once by the step; building it again, as a rebuild does, raises a BaseException."""
+
+    built = 0
+
+    def __init__(self, *args: object) -> None:
+        BrokenRebuild.built += 1
+        if BrokenRebuild.built > 1:
+            raise KeyboardInterrupt("hostile constructor")
+        super().__init__(*args)
+
+
+def _chained() -> None:
+    try:
+        {}["missing"]  # raises KeyError
+    except KeyError as exc:
+        raise ValueError("outer") from exc
+
+
+def _open_missing() -> None:
+    with open("/nonexistent/ripresa-e2e", encoding="utf-8"):
+        pass
+
+
+def _raises(exc: BaseException) -> None:
+    raise exc
+
+
+_FAILING: dict[str, Any] = {
+    "tuple_args": lambda: _raises(ValueError(("x", "y"))),
+    "neg_zero": lambda: _raises(ValueError(-0.0)),
+    "open_missing": _open_missing,
+    "chained": _chained,
+    "hostile_args": lambda: _raises(BrokenArgs("b")),
+    "hostile_str": lambda: _raises(BrokenStr("s")),
+    "hostile_rebuild": lambda: _raises(BrokenRebuild("r")),
+}
+
+
+def _counted_failure(ctx: Context, name: str) -> None:
+    fx(ctx, name, "done")
+    _FAILING[name]()
+
+
+def _observed(exc: Exception) -> dict[str, Any]:
+    """What the handler sees of an exception."""
+    cls = type(exc)
+    cause = exc.__cause__
+    return {
+        "type": f"{cls.__module__}.{cls.__qualname__}",
+        "str": str(exc),
+        "args": repr(exc.args),
+        "vars": repr(vars(exc)),
+        "filename": repr(getattr(exc, "filename", None)),
+        "cause": None if cause is None else f"{type(cause).__qualname__}: {cause}",
+        "step_error": isinstance(exc, ripresa.StepError),
+    }
+
+
+@app.task("exact_failures", queue="flow")
+async def exact_failures(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Step failures the handler survives, then a sleep: what the handler sees of each is the same on
+    the first run and on the replay. Exceptions a replay can't rebuild exactly (tuple args, a negative
+    zero) or can't even read (hostile getters) are StepErrors on both runs, and each is recorded."""
+    seen: dict[str, Any] = {}
+    for name in _FAILING:
+        try:
+            await ctx.step(name, functools.partial(_counted_failure, ctx, name))
+        except Exception as exc:  # noqa: BLE001 - observed
+            seen[name] = _observed(exc)
+    first = await ctx.step("seen", lambda: seen)
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return {"first": first, "replay": seen}

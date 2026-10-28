@@ -35,9 +35,10 @@ from ._errors import (
     Suspended,
     WorkerStopping,
 )
-from ._failure import bounded, clean_json, rebuild, step_failure
+from ._failure import bounded, clean_json
 from ._lease import Lease
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
+from ._stepfail import survived
 
 wlog = log.getChild("worker")
 C = TypeVar("C")
@@ -184,21 +185,18 @@ class Run:
         """A step raised; returns what the handler gets. If the handler survives it, the failure is
         checkpointed before the handler's next durable operation or its completion (``flush``), so
         a replay raises it again instead of running the step; if it ends the handler, it isn't, and
-        a retry runs the step. A failure a replay couldn't raise again (its class can't be imported,
-        or rebuilt) becomes a ``StepError`` now already, so the first run and every replay agree."""
-        error = step_failure(exc)
-        if rebuild(error) is not None:
-            self._failed[seq] = (name, error)
-            return exc
-        original = f"{error.get('module')}.{error.get('type')}"
-        substitute = StepError(original, str(error.get("message", "")))
-        wlog.warning(
-            "task %s: step %r failed with %s, which a replay couldn't raise again (its class can't be imported"
-            " or rebuilt): the handler gets a StepError instead, now and on every replay",
-            self.task_id, name, original,
-        )  # fmt: skip
-        self._failed[seq] = (name, step_failure(substitute))
-        return substitute
+        a retry runs the step. A failure a replay couldn't raise again exactly (its class can't be
+        imported, or the rebuilt exception differs from it) becomes a ``StepError`` now already, so
+        the first run and every replay agree. Never raises, whatever ``exc`` does."""
+        record, delivered = survived(exc)
+        self._failed[seq] = (name, record)
+        if delivered is not exc:
+            wlog.warning(
+                "task %s: step %r failed with %s, which a replay couldn't raise again exactly: the handler gets a"
+                " StepError instead, now and on every replay",
+                self.task_id, name, cast("StepError", delivered).type_name,
+            )  # fmt: skip
+        return delivered
 
     async def flush(self) -> None:
         """Checkpoints the step failures the handler has survived so far, in seq order, once each

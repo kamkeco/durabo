@@ -24,9 +24,9 @@ from typing import Any, NamedTuple, TypeVar, cast, overload
 from ._codec import JSON, callable_result_type, decode, encode
 from ._conn import log
 from ._errors import CodecError, NonRetryable, RipresaError, StepTimeout, ValueProfileError, WorkerStopping
-from ._failure import rebuild
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
+from ._stepfail import rebuild
 
 T = TypeVar("T")
 wlog = log.getChild("worker")
@@ -217,6 +217,8 @@ class Context(_Base):
         if found is not None:
             return await self._replay(seq, name, found.value, tp)
         policy = retry or _DEFAULT_RETRY
+        plain: JSON = None
+        substitute: Exception | None = None
         token = _current_step.set((run, seq, name))
         try:
             try:
@@ -235,12 +237,14 @@ class Context(_Base):
                         attempt += 1
                 plain = encode(value, f"step {name!r}")
             except Exception as exc:
-                raised = run.step_failed(seq, name, exc)
-                if raised is exc:
+                delivered = run.step_failed(seq, name, exc)
+                if delivered is exc:
                     raise
-                raise raised from exc
+                substitute = delivered
         finally:
             _current_step.reset(token)
+        if substitute is not None:
+            raise substitute  # outside the except block, so with no context or cause, as on replay
         stored = await run.store(seq, "step", name, {"ok": plain})
         return await self._replay(seq, name, stored, tp)
 
@@ -425,6 +429,8 @@ class SyncContext(_Base):
         if found is not None:
             return self._replay(seq, name, found.value, tp)  # type: ignore[no-any-return]
         policy = retry or _DEFAULT_RETRY
+        plain: JSON = None
+        substitute: Exception | None = None
         token = _current_step.set((run, seq, name))
         try:
             try:
@@ -443,12 +449,14 @@ class SyncContext(_Base):
                         attempt += 1
                 plain = encode(value, f"step {name!r}")
             except Exception as exc:
-                raised = run.step_failed(seq, name, exc)
-                if raised is exc:
+                delivered = run.step_failed(seq, name, exc)
+                if delivered is exc:
                     raise
-                raise raised from exc
+                substitute = delivered
         finally:
             _current_step.reset(token)
+        if substitute is not None:
+            raise substitute  # outside the except block, so with no context or cause, as on replay
         stored = self._call(run.store(seq, "step", name, {"ok": plain}))
         return self._replay(seq, name, stored, tp)  # type: ignore[no-any-return]
 

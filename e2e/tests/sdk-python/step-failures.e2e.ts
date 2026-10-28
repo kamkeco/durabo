@@ -40,7 +40,7 @@ test.describe('python sdk: step failures', () => {
         error: { type: 'ValueError', module: 'builtins', message: 'the first call fails', args: ['the first call fails'] },
       });
       expect(rows[1]?.value).toMatchObject({
-        error: { type: 'OrderRejected', module: 'tasks', message: r.slice(r.indexOf('order ')), attrs: { order_id: 'o-1', reason: 'out of stock' } },
+        error: { type: 'OrderRejected', module: 'tasks', message: r.slice(r.indexOf('order ')), attrs: [['order_id', 'o-1'], ['reason', 'out of stock']] },
       });
       expect(rows[2]?.value).toEqual({ ok: x });
     });
