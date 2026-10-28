@@ -319,6 +319,8 @@ Collision risk: advisory locks are database-wide, so an application that takes a
 
 It scans the running set, which worker concurrency bounds, for expired leases (`reaped`), run, progress and total deadlines (`deadline_run`, `deadline_progress`, `deadline_total`) and cancellations due for enforcement (`cancelled`), in the precedence of section 2. A run or progress deadline counts as a handler failure (`deadline_exceeded`, retried by the policy); a start or total deadline fails the task terminally. An expired lease is always reaped: never extended or revived.
 
+**Requesting a cancellation.** `ripresa.request_cancel(p_task_id uuid, p_now timestamptz)` is the only way to set `cancel_requested`, for `cancel` and for every other stream (E06's cascade included). It is called under the task's row lock with the fence time read after that lock, and records the first request's time (`cancel_requested_at`) and the lease length in force then (`cancel_lease_ms`, from the lease row; 0 without a lease); a repeat changes neither, so nothing postpones the enforced cancellation. A CHECK (`tasks_cancel_request_whole`) refuses `cancel_requested` without both, so a writer that forgets them fails at once instead of having a live lease cancelled early. `tick` enforces the cancellation at `cancel_requested_at + cancel_lease_ms` (T23), not from when it first saw the request.
+
 ## 9. Open points for E02
 
 - Retention of attempts and checkpoints for long-running workflows, decided with E17. `tick` already deletes finished tasks after their queue's `retention_ms`.

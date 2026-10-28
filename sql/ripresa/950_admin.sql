@@ -54,16 +54,13 @@ begin
     return 'already_finished';
   end if;
   if v_task.state = 'running' then
-    -- The first request starts the clock of the enforced cancellation (E05, OI-7); a repeated
-    -- cancel or a renewal never postpones it.
-    update ripresa.tasks as t set cancel_requested = true,
-      cancel_requested_at = coalesce(t.cancel_requested_at, v_now),
-      cancel_lease_ms = coalesce(t.cancel_lease_ms,
-        (select l.lease_ms from ripresa.leases as l where l.task_id = p_task_id))
-    where t.id = p_task_id;
+    -- The first request starts the clock of the enforced cancellation (E05, OI-7), from the fence
+    -- time after the lock; a repeated cancel or a renewal never postpones it.
+    perform ripresa.request_cancel(p_task_id, ripresa.fence_now());
     v_status := 'cancel_requested';
   else
-    update ripresa.tasks as t set state = 'cancelled', cancel_requested = true, finished_at = v_now
+    perform ripresa.request_cancel(p_task_id, ripresa.fence_now());
+    update ripresa.tasks as t set state = 'cancelled', finished_at = v_now
     where t.id = p_task_id;
     v_status := 'cancelled';
   end if;

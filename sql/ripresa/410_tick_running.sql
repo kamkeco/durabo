@@ -1,18 +1,34 @@
 -- Job 2, running: the running set, which worker concurrency bounds. Expired leases (T17), run,
 -- progress and total deadlines (T18), and enforced cancellations (OI-7). Contract sections 2 and 8.
 
--- When tick enforces a running task's cancellation: one lease (the length in force at the
--- request) after it was first requested; NULL without a request.
-create function ripresa.cancel_due_at(
-  p_requested boolean, p_requested_at timestamptz, p_lease_ms int, p_now timestamptz)
+-- Requests the cancellation of a running task (contract section 8): the only way to set
+-- cancel_requested. Called under the task's row lock, with the fence time read after that lock.
+-- The first request records when it was made and the lease length in force then (0 without a
+-- lease); a repeat changes neither, so nothing postpones the enforced cancellation (OI-7, T23).
+create function ripresa.request_cancel(p_task_id uuid, p_now timestamptz) returns void
+language sql
+as $$
+  update ripresa.tasks as t set
+    cancel_requested = true,
+    cancel_requested_at = coalesce(t.cancel_requested_at, p_now),
+    cancel_lease_ms = coalesce(t.cancel_lease_ms,
+      (select l.lease_ms from ripresa.leases as l where l.task_id = t.id), 0)
+  where t.id = p_task_id
+$$;
+
+-- A request always carries its time and lease, so a writer that sets cancel_requested any other
+-- way fails at once instead of having the task cancelled early.
+alter table ripresa.tasks add constraint tasks_cancel_request_whole
+  check (not cancel_requested or (cancel_requested_at is not null and cancel_lease_ms is not null));
+
+-- When tick enforces a running task's cancellation: one lease (the length in force at the request)
+-- after the request (T23); NULL without a request. The CHECK above makes the request's time and
+-- lease always present, so a missing one never makes a cancellation due early: it is never due.
+create function ripresa.cancel_due_at(p_requested boolean, p_requested_at timestamptz, p_lease_ms int)
 returns timestamptz
 language sql immutable
 as $$
-  select case
-    when not p_requested then null
-    when p_requested_at is null or p_lease_ms is null then p_now
-    else ripresa.add_ms_saturating(p_requested_at, p_lease_ms)
-  end
+  select case when p_requested then ripresa.add_ms_saturating(p_requested_at, p_lease_ms) end
 $$;
 
 -- running's set-based statement for one batch of locked running tasks. Decides each row's fate
@@ -36,7 +52,7 @@ begin
         when l.task_id is null or l.expires_at <= p_now then
           case when not t.cancel_requested and t.total_deadline_at <= p_now then 'deadline_total'
                else 'reaped' end
-        when ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now) <= p_now
+        when ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms) <= p_now
           then 'cancelled'
         when t.total_deadline_at <= p_now then 'deadline_total'
         when t.attempt_deadline_at <= p_now then 'deadline_run'
@@ -131,7 +147,7 @@ begin
   return least(
     (select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
               case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
-              ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)))
+              ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms)))
      from ripresa.tasks as t
      left join ripresa.leases as l on l.task_id = t.id
      where t.state = 'running'
@@ -170,7 +186,7 @@ begin
       v_items := array(
         select row(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
                 case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
-                ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)
+                ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms)
               ), t.id, null)::ripresa.tick_item
         from ripresa.tasks as t
         left join ripresa.leases as l on l.task_id = t.id
@@ -178,7 +194,7 @@ begin
           and (l.task_id is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
                or t.total_deadline_at <= p_now
                or (t.progress_ms is not null and ripresa.add_ms_saturating(t.progress_at, t.progress_ms) <= p_now)
-               or ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now) <= p_now)
+               or ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms) <= p_now)
           and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
                                       where d.job = 2 and d.task_id = t.id))
         order by t.id
