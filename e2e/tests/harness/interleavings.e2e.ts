@@ -5,7 +5,8 @@ import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
-import { rejection } from '../../support/wait.ts';
+import { expectBlocked } from '../../support/sessions.ts';
+import { rejection, waitUntil } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
 const byNumber = (a: number, b: number): number => a - b;
@@ -89,6 +90,29 @@ test('a process waits at a gate until the test opens it', async ({ db, sessions,
   await gate.open();
   expect(await participant.waitForExit()).toEqual({ code: 0, signal: null });
   expect(JSON.parse(participant.output('out'))).toEqual([{ status: 'passed' }]);
+});
+
+test("a worker process's backend can be asserted blocked, and a db.session() client adopted", async ({ db, sessions, procs }) => {
+  await db.query('create table jobs (id int primary key, state text not null)');
+  await db.query("insert into jobs values (1, 'ready')");
+  const holder = await sessions.adopt(await db.session(), 'holder');
+  await holder.begin();
+  await holder.query('select * from jobs where id = 1 for update');
+
+  const url = new URL(db.url);
+  url.searchParams.set('application_name', 'claimer');
+  const claimer = await procs.node('claimer', PG_QUERY, ["update jobs set state = 'running' where id = 1 returning state"], {
+    env: { DATABASE_URL: url.toString() },
+  });
+  const { pid } = await waitUntil(
+    async () => (await db.query<{ pid: number }>("select pid from pg_stat_activity where application_name = 'claimer'"))[0],
+    'the claimer should connect',
+  );
+  await expectBlocked(db, pid, { by: holder, on: 'transactionid' });
+
+  await holder.commit();
+  expect(await claimer.waitForExit()).toEqual({ code: 0, signal: null });
+  expect(JSON.parse(claimer.output('out'))).toEqual([{ state: 'running' }]);
 });
 
 test('forced orders replay a lost update, and a row lock prevents it', async ({ db, sessions }) => {

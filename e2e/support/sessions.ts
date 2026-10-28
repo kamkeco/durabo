@@ -66,6 +66,40 @@ function describeState(state: BackendState | undefined): string {
   return `${state.state ?? 'unknown state'}, ${wait}${blockers}; last statement: ${(state.query ?? '').slice(0, 200)}`;
 }
 
+export interface BlockedOptions {
+  /** The lock's wait_event: 'transactionid', 'tuple', 'relation', 'advisory', ... Default: any lock. */
+  readonly on?: string;
+  /** The session or backend pid that must be among the blockers (pg_blocking_pids). */
+  readonly by?: Session | number;
+  /** Default 5 s. */
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Waits until backend `pid` is blocked on a heavyweight lock (wait_event_type = 'Lock'), and
+ * returns its state; throws with its actual state after the timeout. Works for any backend: a
+ * worker process's, found in pg_stat_activity, as well as a session's.
+ */
+export async function expectBlocked(db: TestDb, pid: number, options: BlockedOptions = {}, label = `backend ${pid}`): Promise<BackendState> {
+  const byPid = typeof options.by === 'number' ? options.by : options.by?.pid;
+  const holder = typeof options.by === 'object' ? `${options.by.label} (pid ${byPid})` : `pid ${byPid}`;
+  const want = `${options.on === undefined ? 'a lock' : `a ${options.on} lock`}${byPid === undefined ? '' : ` held by ${holder}`}`;
+  let last: BackendState | undefined;
+  return waitUntil(
+    async () => {
+      last = await backendState(db, pid);
+      if (last === undefined) throw new Error(`${label} has no backend: its connection is gone`);
+      const blocked =
+        last.waitEventType === 'Lock' &&
+        (options.on === undefined || last.waitEvent === options.on) &&
+        (byPid === undefined || last.blockedBy.includes(byPid));
+      return blocked ? last : undefined;
+    },
+    () => `${label} is not blocked on ${want}: ${describeState(last)}`,
+    { timeoutMs: options.timeoutMs ?? 5_000, intervalMs: 10 },
+  );
+}
+
 /** A statement sent but not awaited yet. Await it for its rows. */
 export class Pending<R extends pg.QueryResultRow = Record<string, unknown>> implements PromiseLike<R[]> {
   readonly sql: string;
@@ -163,26 +197,8 @@ export class Session {
    * optionally a given kind (`on`: 'transactionid', 'tuple', 'advisory', ...) held by a given
    * session or pid (`by`). Throws, with the session's actual state, when it isn't by `timeoutMs`.
    */
-  async expectBlocked(options: { on?: string; by?: Session | number; timeoutMs?: number } = {}): Promise<BackendState> {
-    const byPid = typeof options.by === 'number' ? options.by : options.by?.pid;
-    let last: BackendState | undefined;
-    const want = [
-      options.on === undefined ? 'a lock' : `a ${options.on} lock`,
-      byPid === undefined ? '' : ` held by ${typeof options.by === 'object' ? `${options.by.label} (pid ${byPid})` : `pid ${byPid}`}`,
-    ].join('');
-    return waitUntil(
-      async () => {
-        last = await this.state();
-        if (last === undefined) throw new Error(`${this.label} (pid ${this.pid}) has no backend: its connection is gone`);
-        const blocked =
-          last.waitEventType === 'Lock' &&
-          (options.on === undefined || last.waitEvent === options.on) &&
-          (byPid === undefined || last.blockedBy.includes(byPid));
-        return blocked ? last : undefined;
-      },
-      () => `${this.label} (pid ${this.pid}) is not blocked on ${want}: ${describeState(last)}`,
-      { timeoutMs: options.timeoutMs ?? 5_000, intervalMs: 10 },
-    );
+  expectBlocked(options: BlockedOptions = {}): Promise<BackendState> {
+    return expectBlocked(this.#db, this.pid, options, `${this.label} (pid ${this.pid})`);
   }
 
   /** True when this session is blocked on a lock right now. */
@@ -290,6 +306,14 @@ export class Sessions implements EvidenceSource {
       "select pg_backend_pid() as pid, set_config('application_name', $1, false)",
       [label],
     );
+    const session = new Session(this.#db, label, client, (rows[0] as { pid: number }).pid);
+    this.#sessions.push(session);
+    return session;
+  }
+
+  /** Wraps a client the test already has (from db.session()), to drive and inspect it the same way. */
+  async adopt(client: pg.Client, label: string): Promise<Session> {
+    const { rows } = await client.query<{ pid: number }>('select pg_backend_pid() as pid');
     const session = new Session(this.#db, label, client, (rows[0] as { pid: number }).pid);
     this.#sessions.push(session);
     return session;

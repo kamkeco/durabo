@@ -160,7 +160,10 @@ test('a stalled statement resumes after a takeover', async ({ db, sessions }) =>
 ```
 
 `gate.sql` is `select pg_advisory_xact_lock_shared(15015, <id>)`: a process can run it at the
-point it should wait. Gates use two-key advisory locks, which never collide with the engine's
+point it should wait. `expectBlocked(db, pid, { by, on })` from `support/sessions.ts` asserts the
+same about any backend, such as a worker process's (find its pid in `pg_stat_activity`, by the
+`application_name` you gave its URL), and `sessions.adopt(client, label)` wraps a `db.session()`
+client the test already has. Gates use two-key advisory locks, which never collide with the engine's
 single-key ones. Each session is named in `pg_stat_activity.application_name`, and a failing test
 shows what each one was running and waiting on.
 
