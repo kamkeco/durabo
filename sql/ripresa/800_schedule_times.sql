@@ -50,6 +50,32 @@ begin
   return v_name;
 end $$;
 
+-- After a change of PostgreSQL's time-zone data (an upgrade, or the system's tzdata when
+-- PostgreSQL uses it): drops the names it no longer has from ripresa.time_zones, so declarations
+-- refuse them, and returns them with the schedules still using them, which tick quarantines at their
+-- next fire. Names it gained are added when first used. Run by the owner, in each database.
+create function ripresa.refresh_time_zones()
+returns table (time_zone text, schedules text[])
+language plpgsql
+as $$
+#variable_conflict use_column
+begin
+  return query
+    with gone as (
+      delete from ripresa.time_zones as z
+      where not exists (select 1 from pg_catalog.pg_timezone_names as n where n.name = z.name)
+      returning z.name)
+    select g.name, array(select s.name from ripresa.schedules as s where s.time_zone = g.name order by s.name)
+    from gone as g
+    order by g.name;
+end $$;
+
+-- Whether a stored time zone still resolves: for the error that quarantines a schedule whose zone
+-- the time-zone data no longer has. Reads the whole time-zone directory: for failures only.
+create function ripresa.zone_resolves(p_name text) returns boolean
+language sql stable
+as $$ select exists (select 1 from pg_catalog.pg_timezone_names as n where n.name = p_name) $$;
+
 -- A parsed cron expression: each field's allowed values, sorted, and whether the day-of-month and
 -- day-of-week fields were written as '*', which decides how the two combine.
 create type ripresa.cron_spec as (

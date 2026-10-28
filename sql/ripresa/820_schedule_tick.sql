@@ -310,8 +310,9 @@ end $$;
 -- Handles a schedule that tick couldn't fire. A full queue (RP001) or a key another transaction
 -- holds (55P03) isn't the schedule's fault: it stays active with its occurrence due, rechecked
 -- after a tenth of the time the occurrence has been due, 1 to 10 seconds: 'backpressure' or
--- 'contended'. Anything else quarantines the schedule,
--- recording the error: 'quarantined'. When its row can't even be updated, it is parked
+-- 'contended'. Anything else quarantines the schedule, recording the error: 'quarantined' (a
+-- time zone the time-zone data no longer has gets an error saying so). When its row can't even
+-- be updated, it is parked
 -- (ripresa.schedule_parked: passed over until a backoff of 1 s, doubling to an hour, runs out) and
 -- the error recorded in ripresa.maintenance_errors: 'parked'; failing that too, 'error'. Opens at
 -- most two exception blocks: the second only when the first fails. 40001 and 40P01 propagate.
@@ -322,6 +323,11 @@ as $$
 begin
   begin
     delete from ripresa.schedule_parked as k where k.name = p_name;
+    if p_sqlstate = '22023' and not ripresa.zone_resolves((select s.time_zone from ripresa.schedules as s where s.name = p_name)) then
+      p_message := format('time_zone %s no longer resolves in PostgreSQL''s time-zone data (%s): give the schedule a zone that does, '
+        || 'after ripresa.refresh_time_zones() if the data changed', quote_literal(
+          (select s.time_zone from ripresa.schedules as s where s.name = p_name)), p_message);
+    end if;
     if p_sqlstate in ('RP001', '55P03') then
       update ripresa.schedules as s set
         due_at = ripresa.add_ms(p_now, least(greatest(ripresa.ms_between(
