@@ -41,12 +41,13 @@ export interface ProxyOptions {
   readonly mode?: ProxyMode;
 }
 
+type Side = 'client' | 'upstream';
+
 interface Pair {
   readonly client: net.Socket;
   readonly upstream: net.Socket;
-  /** A side that closed while the proxy was in blackhole, which the other side mustn't learn yet. */
-  clientGone: boolean;
-  upstreamGone: boolean;
+  /** Sides that closed or reset while the proxy was in blackhole, which the other side mustn't learn yet. */
+  readonly gone: { client?: 'closed' | 'reset'; upstream?: 'closed' | 'reset' };
 }
 
 function clock(at: number): string {
@@ -144,9 +145,14 @@ export class FaultProxy implements EvidenceSource {
       } else if (mode === 'blackhole') {
         pair.client.pause();
         pair.upstream.pause();
-      } else if (pair.clientGone || pair.upstreamGone) {
-        // The partition healed and one side is gone: the other side's host answers with an RST.
-        this.#drop(pair, true);
+      } else if (pair.gone.client !== undefined || pair.gone.upstream !== undefined) {
+        // The partition healed: what one side did meanwhile reaches the other now.
+        this.#pairs.delete(pair);
+        for (const side of ['client', 'upstream'] as const) {
+          const other = side === 'client' ? pair.upstream : pair.client;
+          if (pair.gone[side] === 'reset') rst(other);
+          else if (pair.gone[side] === 'closed') other.destroySoon();
+        }
       } else {
         pair.client.resume();
         pair.upstream.resume();
@@ -202,20 +208,23 @@ export class FaultProxy implements EvidenceSource {
     }
     this.#stats.accepted += 1;
     const upstream = net.connect({ host: this.target.host, port: this.target.port, noDelay: true });
-    const pair: Pair = { client, upstream, clientGone: false, upstreamGone: false };
+    const pair: Pair = { client, upstream, gone: {} };
     this.#pairs.add(pair);
     if (this.#mode === 'blackhole') {
       client.pause();
       upstream.pause();
     }
     upstream.on('error', () => {});
-    this.#forward(pair, client, upstream, 'bytesToTarget');
-    this.#forward(pair, upstream, client, 'bytesFromTarget');
+    this.#forward(pair, 'client');
+    this.#forward(pair, 'upstream');
     client.on('close', (hadError) => this.#sideClosed(pair, 'client', hadError));
     upstream.on('close', (hadError) => this.#sideClosed(pair, 'upstream', hadError));
   }
 
-  #forward(pair: Pair, from: net.Socket, to: net.Socket, counter: 'bytesToTarget' | 'bytesFromTarget'): void {
+  #forward(pair: Pair, side: Side): void {
+    const from = side === 'client' ? pair.client : pair.upstream;
+    const to = side === 'client' ? pair.upstream : pair.client;
+    const counter = side === 'client' ? 'bytesToTarget' : 'bytesFromTarget';
     from.on('data', (chunk: Buffer) => {
       this.#stats[counter] += chunk.length;
       if (!to.write(chunk)) {
@@ -225,16 +234,20 @@ export class FaultProxy implements EvidenceSource {
         });
       }
     });
-    // Only reached while data flows: a paused socket doesn't read its FIN.
-    from.on('end', () => to.end());
+    // A paused socket still reads its FIN when nothing is buffered, so 'end' can come in blackhole.
+    from.on('end', () => {
+      if (this.#mode === 'blackhole') pair.gone[side] ??= 'closed';
+      else to.end();
+    });
   }
 
-  #sideClosed(pair: Pair, side: 'client' | 'upstream', hadError: boolean): void {
+  #sideClosed(pair: Pair, side: Side, hadError: boolean): void {
     if (!this.#pairs.has(pair)) return;
-    if (side === 'client') pair.clientGone = true;
-    else pair.upstreamGone = true;
     // In blackhole, the other side mustn't learn about it until the partition heals.
-    if (this.#mode === 'blackhole') return;
+    if (this.#mode === 'blackhole') {
+      pair.gone[side] ??= hadError ? 'reset' : 'closed';
+      return;
+    }
     this.#pairs.delete(pair);
     const other = side === 'client' ? pair.upstream : pair.client;
     // A reset travels on as a reset; a clean close as a clean close, once pending data is out.
