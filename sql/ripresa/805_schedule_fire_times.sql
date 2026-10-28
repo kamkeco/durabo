@@ -132,7 +132,7 @@ declare
   v_abs interval := case when v_offset < interval '0' then -v_offset else v_offset end;
 begin
   return to_char(v_local, case when date_trunc('second', v_local) = v_local
-                               then 'YYYY-MM-DD"T"HH24:MI:SS' else 'YYYY-MM-DD"T"HH24:MI:SS.MS' end)
+                               then 'YYYY-MM-DD"T"HH24:MI:SS' else 'YYYY-MM-DD"T"HH24:MI:SS.US' end)
     || case when v_offset < interval '0' then '-' else '+' end
     || to_char(v_abs, case when extract(second from v_abs) = 0 then 'HH24:MI' else 'HH24:MI:SS' end);
 end $$;

@@ -136,6 +136,15 @@ test.describe('schedule validation', () => {
     expect(await s.e.query<{ n: string }>("select payload ->> 'n' as n from ripresa.tasks")).toEqual([{ n: '9007199254740991' }]);
   });
 
+  test('a preview keeps the microseconds of a fire time in its local time', async ({ db }) => {
+    const s = await Scheduler.open(db);
+    const spec = { every_ms: 60_000, anchor: '2030-01-01T00:00:00.123456Z', time_zone: 'Asia/Kolkata' };
+    expect(await s.e.query('select ripresa.iso(fire_at) as fire_at, local_time from ripresa_v1.preview_schedule($1, 2, $2)', [JSON.stringify(spec), '2030-01-01T00:00:00Z'])).toEqual([
+      { fire_at: '2030-01-01T00:00:00.123456Z', local_time: '2030-01-01T05:30:00.123456+05:30' },
+      { fire_at: '2030-01-01T00:01:00.123456Z', local_time: '2030-01-01T05:31:00.123456+05:30' },
+    ]);
+  });
+
   test('reconcile_schedules names the item at fault', async ({ db }) => {
     const s = await Scheduler.open(db);
     const ok = { name: 'a', ...job, cron: '0 0 * * *' };
