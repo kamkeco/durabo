@@ -28,6 +28,21 @@
 -- A wait row exists exactly while its task is waiting: registration inserts it as the task enters
 -- waiting, and every way out deletes it in the transaction that moves the task.
 
+-- The responses E06's lease-owned calls record when they end an attempt (OI-15), added to the
+-- engine's list of known (operation, status) pairs: the engine's pairs, unchanged, plus E06's.
+alter table ripresa.attempts
+  drop constraint attempts_response_known,
+  add constraint attempts_response_known check (
+    (operation, response_status) in (
+      ('complete', 'ok'), ('fail', 'retry_scheduled'), ('fail', 'failed'), ('fail', 'cancelled'),
+      ('release', 'ok'), ('release', 'cancelled'), ('acknowledge_cancel', 'cancelled'),
+      ('quarantine', 'quarantined'), ('sleep', 'suspended'), ('sleep', 'cancelled'),
+      ('sleep', 'quarantined'),
+      ('receive', 'waiting'), ('receive', 'cancelled'), ('receive', 'quarantined'),
+      ('wait_tasks', 'waiting'), ('wait_tasks', 'cancelled'), ('wait_tasks', 'quarantined'),
+      ('send', 'quarantined'), ('spawn', 'quarantined'),
+      ('continue_as_new', 'continued'), ('continue_as_new', 'cancelled')));
+
 -- Per-task message counter: the position of the next message, so a task's messages keep the
 -- order in which their sends committed. It also makes every send write the task row (see above).
 alter table ripresa.tasks add column mailbox_seq bigint not null default 0;
@@ -239,6 +254,8 @@ begin
   if v_state is distinct from 'waiting' then
     return;
   end if;
+  -- The resolution's time: sampled after the parent's row lock (contract section 3).
+  p_now := ripresa.fence_now();
   -- New statements under the lock: the wait and the siblings as committed before it was granted.
   select * into v_wait from ripresa.waits as w where w.task_id = p_parent_id;
   if not found or v_wait.kind <> 'wait' or not (p_child_id = any (v_wait.children)) then
@@ -276,12 +293,12 @@ begin
     if found and new.state = 'cancelled' then
       insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at, written_by)
       values (v_wait.task_id, v_wait.seq, v_wait.kind, v_wait.name, '{"outcome": "cancelled"}',
-              v_wait.epoch, ripresa.now(), 'resolver')
+              v_wait.epoch, ripresa.fence_now(), 'resolver')
       on conflict (task_id, seq) do nothing;
     end if;
   end if;
   if new.parent_id is not null and new.state in ('succeeded', 'failed', 'cancelled') then
-    perform ripresa.child_finished(new.parent_id, new.id, ripresa.now());
+    perform ripresa.child_finished(new.parent_id, new.id, null);
   end if;
   return null;
 end $$;
@@ -489,7 +506,8 @@ end $$;
 
 -- A replay found a corrupt checkpoint (see replayed): the running task, whose lease the caller
 -- holds, is quarantined with {"type": "corrupt_checkpoint", "seq", "kind", "message"}.
-create function ripresa.quarantine_corrupt(p_task ripresa.tasks, p_seq int, p_kind text, p_now timestamptz)
+create function ripresa.quarantine_corrupt(p_task ripresa.tasks, p_seq int, p_kind text, p_now timestamptz,
+  p_lease_token uuid, p_operation text, p_hash bytea)
 returns void
 language plpgsql
 as $$
@@ -497,7 +515,8 @@ declare
   v_error jsonb := jsonb_build_object('type', 'corrupt_checkpoint', 'seq', p_seq, 'kind', p_kind,
     'message', format('the %s checkpoint stored at seq %s doesn''t have the engine''s schema', p_kind, p_seq));
 begin
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'quarantined', v_error, p_now);
+  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'quarantined', v_error, p_now,
+    p_lease_token, p_operation, p_hash, 'quarantined', null);
   update ripresa.tasks as t set error = v_error where t.id = p_task.id;
   perform ripresa.leave_running(p_task.id, 'quarantined', null, p_now);
 end $$;
@@ -533,7 +552,8 @@ end $$;
 -- over from an earlier run can't survive this, but if one did, the new wait replaces it.
 create function ripresa.suspend(
   p_task ripresa.tasks, p_seq int, p_kind text, p_name text, p_topic text, p_children uuid[],
-  p_mode text, p_cancel_on_timeout boolean, p_deadline timestamptz, p_now timestamptz)
+  p_mode text, p_cancel_on_timeout boolean, p_deadline timestamptz, p_now timestamptz,
+  p_lease_token uuid, p_operation text, p_hash bytea)
 returns void
 language plpgsql
 as $$
@@ -547,20 +567,24 @@ begin
     topic = excluded.topic, children = excluded.children, mode = excluded.mode,
     cancel_on_timeout = excluded.cancel_on_timeout, deadline_at = excluded.deadline_at,
     created_at = excluded.created_at;
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'waiting', null, p_now);
+  -- The response is recorded, so a repeat after a lost reply gets it again (OI-15).
+  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'waiting', null, p_now,
+    p_lease_token, p_operation, p_hash, 'waiting', p_deadline);
   perform ripresa.leave_running(p_task.id, 'waiting', null, p_now);
 end $$;
 
 -- A wait function called while cancellation is requested: the wait resolves as cancelled, its
 -- checkpoint written, and the task is cancelled instead of suspending, as sleep does.
 create function ripresa.cancel_at_wait(
-  p_task ripresa.tasks, p_seq int, p_kind text, p_name text, p_now timestamptz)
+  p_task ripresa.tasks, p_seq int, p_kind text, p_name text, p_now timestamptz,
+  p_lease_token uuid, p_operation text, p_hash bytea)
 returns void
 language plpgsql
 as $$
 begin
   insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
   values (p_task.id, p_seq, p_kind, p_name, '{"outcome": "cancelled"}', p_task.epoch, p_now);
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'cancelled', null, p_now);
+  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'cancelled', null, p_now,
+    p_lease_token, p_operation, p_hash, 'cancelled', null);
   perform ripresa.leave_running(p_task.id, 'cancelled', null, p_now);
 end $$;

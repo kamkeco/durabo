@@ -213,11 +213,12 @@ export class Ctx {
   async step<T>(name: string, fn: () => Promise<T>): Promise<T> {
     const seq = this.seq++;
     const cp = this.#replayed(seq, 'step', name);
-    if (cp) return cp.value as T;
+    if (cp) return (cp.value as { ok: T }).ok;
     const value = await fn();
-    const r = await this.e.putCheckpoint(this.lease, seq, 'step', name, value ?? null);
+    // A step's checkpoint is the envelope {"ok": value} (contract section 5).
+    const r = await this.e.putCheckpoint(this.lease, seq, 'step', name, { ok: value ?? null });
     if (r.status === 'lease_lost') throw new Suspended('lease_lost');
-    return r.value as T;
+    return (r.value as { ok: T }).ok;
   }
 
   async receive(name: string, topic: string, timeoutMs: number | null = null): Promise<Outcome> {

@@ -74,7 +74,10 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
+  v_lock record;
+  v_recorded record;
+  v_hash bytea;
   v_opts jsonb;
   v_queue text;
   v_task ripresa.tasks;
@@ -91,15 +94,20 @@ begin
     v_queue := ripresa.json_name('options.queue', v_opts -> 'queue');
   end if;
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(p_seq, p_name, p_task, p_payload, p_options));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the call that ended this attempt gets its response again (OI-15).
+    v_recorded := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'spawn', v_hash);
+    status := coalesce(v_recorded.o_status, 'lease_lost');
     return next;
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'spawn', p_name);
   if v_replay.o_status = 'corrupt' then
-    perform ripresa.quarantine_corrupt(v_task, p_seq, 'spawn', v_now);
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'spawn', v_now, p_lease_token, 'spawn', v_hash);
     status := 'quarantined';
     return next;
     return;
@@ -142,7 +150,7 @@ end $$;
 -- children (1 to 1,000, each once) in spawn order. p_mode all: the outcome's value is every
 -- child's {"task_id", "state", "result", "error"} in that order, once all are final. first: the
 -- first child to finish, with its "index" in p_children; the winner is recorded, so a replay gets
--- the same one however the others end. p_timeout_ms (NULL: none) from ripresa.now(); a timeout
+-- the same one however the others end. p_timeout_ms (NULL: none) from the post-lock time; a timeout
 -- cancels the children that haven't finished unless options.cancel_on_timeout is false.
 -- Status as for receive: resolved, exists, waiting, cancelled, conflict or lease_lost.
 create function ripresa_v1.wait_tasks(
@@ -155,7 +163,10 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
+  v_lock record;
+  v_recorded record;
+  v_hash bytea;
   v_opts jsonb;
   v_cancel boolean := true;
   v_task ripresa.tasks;
@@ -184,15 +195,22 @@ begin
     v_cancel := ripresa.json_bool('options.cancel_on_timeout', v_opts -> 'cancel_on_timeout');
   end if;
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(p_seq, p_name, p_children, p_mode, p_timeout_ms, v_opts));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the call that ended this attempt gets its response again (OI-15).
+    v_recorded := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'wait_tasks', v_hash);
+    status := coalesce(v_recorded.o_status, 'lease_lost');
+    outcome := case when v_recorded.o_status = 'cancelled' then '{"outcome": "cancelled"}'::jsonb end;
+    deadline_at := v_recorded.o_at;
     return next;
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'wait', p_name);
   if v_replay.o_status = 'corrupt' then
-    perform ripresa.quarantine_corrupt(v_task, p_seq, 'wait', v_now);
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'wait', v_now, p_lease_token, 'wait_tasks', v_hash);
     status := 'quarantined';
     return next;
     return;
@@ -215,7 +233,7 @@ begin
     perform ripresa.invalid('children', format('%s is not a child of this task', v_stranger));
   end if;
   if v_task.cancel_requested then
-    perform ripresa.cancel_at_wait(v_task, p_seq, 'wait', p_name, v_now);
+    perform ripresa.cancel_at_wait(v_task, p_seq, 'wait', p_name, v_now, p_lease_token, 'wait_tasks', v_hash);
     status := 'cancelled';
     outcome := '{"outcome": "cancelled"}';
     return next;
@@ -247,7 +265,7 @@ begin
     end if;
   end if;
   perform ripresa.suspend(v_task, p_seq, 'wait', p_name, null, p_children, p_mode, v_cancel,
-    v_deadline, v_now);
+    v_deadline, v_now, p_lease_token, 'wait_tasks', v_hash);
   status := 'waiting';
   deadline_at := v_deadline;
   return next;
@@ -289,7 +307,10 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
+  v_lock record;
+  v_recorded record;
+  v_hash bytea;
   v_payload jsonb;
   v_opts jsonb;
   v_version int;
@@ -307,27 +328,35 @@ begin
     v_delay := ripresa.json_int('options.delay_ms', v_opts -> 'delay_ms', 0, ripresa.max_duration_ms());
   end if;
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(v_payload, v_opts));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the call that ended this attempt gets its response again (OI-15).
+    v_recorded := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'continue_as_new', v_hash);
+    status := coalesce(v_recorded.o_status, 'lease_lost');
+    run_at := v_recorded.o_at;
     return next;
     return;
   end if;
   if v_task.cancel_requested then
-    perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now);
+    perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now,
+      p_lease_token, 'continue_as_new', v_hash, 'cancelled', null);
     perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
     status := 'cancelled';
     return next;
     return;
   end if;
-  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now);
+  v_run_at := ripresa.add_ms(v_now, v_delay);
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now,
+    p_lease_token, 'continue_as_new', v_hash, 'continued', v_run_at);
   delete from ripresa.checkpoints as c where c.task_id = p_task_id;
   delete from ripresa.wait_results as r where r.task_id = p_task_id;
   insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
   select t.id, 'abandoned', p_task_id, v_now from ripresa.tasks as t
   where t.parent_id = p_task_id and t.state not in ('succeeded', 'failed', 'cancelled')
   on conflict (task_id) do nothing;
-  v_run_at := ripresa.add_ms(v_now, v_delay);
   perform ripresa.leave_running(p_task_id,
     case when v_run_at <= v_now then 'ready' else 'scheduled' end, v_run_at, v_now);
   update ripresa.tasks as t set

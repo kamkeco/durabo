@@ -152,7 +152,7 @@ test.describe('no lost wake-ups', () => {
           const claimed = await w.claim('q', { caps: [{ task: 'racer', version: 1 }], limit: 10 });
           if (claimed.length === 0) await pause(5);
           for (const c of claimed) {
-            const step = await w.putCheckpoint(c, 0, 'step', 'request', 'sent');
+            const step = await w.putCheckpoint(c, 0, 'step', 'request', { ok: 'sent' });
             if (step.status === 'stored') {
               ready.push(c.task_id);
               for (const resolve of idle.splice(0)) resolve();

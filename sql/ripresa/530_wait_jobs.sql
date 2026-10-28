@@ -93,6 +93,8 @@ as $$
 declare
   v_count int;
 begin
+  -- The caller locked the rows: the expiry check and the writes use the time sampled after.
+  p_now := ripresa.fence_now();
   with resolved as (
     delete from ripresa.waits as w
     using ripresa.tasks as t
@@ -332,7 +334,8 @@ declare
   v_queue record;
   v_done uuid[];
 begin
-  v_result := ripresa.cancel_tasks(v_victims, 'parent_finished', p_now);
+  -- Transitions take their time from after the row locks (contract section 3).
+  v_result := ripresa.cancel_tasks(v_victims, 'parent_finished', ripresa.fence_now());
   o_cancelled := v_result.o_cancelled;
   o_requested := v_result.o_requested;
   select coalesce(array_agg(t.id), '{}') into o_frontier from ripresa.tasks as t
@@ -343,7 +346,7 @@ begin
   update ripresa.tasks as p set cascade_pending = false where p.id = any (v_done);
   get diagnostics o_parents_done = row_count;
   v_queue := ripresa.cascade_queue();
-  v_result := ripresa.cancel_tasks(v_queue.o_tasks, 'abandoned', p_now);
+  v_result := ripresa.cancel_tasks(v_queue.o_tasks, 'abandoned', ripresa.fence_now());
   o_cancelled := o_cancelled + v_result.o_cancelled;
   o_requested := o_requested + v_result.o_requested;
   delete from ripresa.cancel_queue as q where q.task_id = any (v_queue.o_entries);

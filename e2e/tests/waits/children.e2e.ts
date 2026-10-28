@@ -163,7 +163,7 @@ test.describe('child workflows', () => {
     const id = await e.enqueue('q', 'parent', { run: 1 }, { idempotency_key: 'entity-1', retry: { kind: 'fixed', delay_ms: 0 } });
     const p = await e.claimOne('q', { caps: CHILD_CAPS });
     const kid = (await spawn(e, p, 0, 'spawn', 'child', {})).child_id as string;
-    await e.putCheckpoint(p, 1, 'step', 's', 1);
+    expect((await e.putCheckpoint(p, 1, 'step', 's', { ok: 1 })).status).toBe('stored');
     await send(e, id, 'inbox', { m: 1 });
     await e.fail(p);
     const p2 = await e.claimOne('q', { caps: [{ task: 'parent', version: 1 }] });

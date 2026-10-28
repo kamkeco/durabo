@@ -57,6 +57,8 @@ begin
   if v_state in ('succeeded', 'failed', 'cancelled') then
     return 'finished';
   end if;
+  -- The resolution's time: sampled after the target's row lock (contract section 3).
+  p_now := ripresa.fence_now();
   -- 2. Write the row: the message's position in the task's mailbox.
   update ripresa.tasks as t set mailbox_seq = t.mailbox_seq + 1 where t.id = p_task_id
   returning t.mailbox_seq into v_position;
@@ -125,7 +127,10 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
+  v_lock record;
+  v_recorded record;
+  v_hash bytea;
   v_target jsonb;
   v_payload jsonb;
   v_task ripresa.tasks;
@@ -148,15 +153,20 @@ begin
              t.id desc
     for no key update;
   end if;
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(p_seq, p_name, v_target, p_topic, v_payload));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the call that ended this attempt gets its response again (OI-15).
+    v_recorded := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'send', v_hash);
+    status := coalesce(v_recorded.o_status, 'lease_lost');
     return next;
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'send', p_name);
   if v_replay.o_status = 'corrupt' then
-    perform ripresa.quarantine_corrupt(v_task, p_seq, 'send', v_now);
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'send', v_now, p_lease_token, 'send', v_hash);
     status := 'quarantined';
     return next;
     return;
@@ -179,7 +189,7 @@ end $$;
 -- Takes the oldest message on p_topic as the outcome of durable operation p_seq (kind receive):
 -- {"outcome": "value", "value": <payload>}. When none is queued, the task waits for one (T10): it
 -- registers the wait, moves to waiting and gives up its lease, in this transaction; a send, the
--- timeout (from ripresa.now(), resolved by tick) or a cancel later writes the outcome and wakes it.
+-- timeout (from the time sampled after the row lock, resolved by tick) or a cancel later writes the outcome and wakes it.
 -- Status: resolved (the outcome is known now and the lease is kept: a message, or a timeout of 0),
 -- exists (a replay: the stored outcome), waiting (suspended; deadline_at is the timeout, or NULL),
 -- cancelled (cancellation was requested: the outcome is cancelled and the task is cancelled
@@ -193,7 +203,10 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_now timestamptz;
+  v_lock record;
+  v_recorded record;
+  v_hash bytea;
   v_task ripresa.tasks;
   v_replay record;
   v_position bigint;
@@ -206,15 +219,22 @@ begin
   perform ripresa.check_text('topic', p_topic, 255);
   perform ripresa.check_timeout('timeout_ms', p_timeout_ms);
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_hash := ripresa.request_hash(jsonb_build_array(p_seq, p_name, p_topic, p_timeout_ms));
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
-    status := 'lease_lost';
+    -- A repeat of the call that ended this attempt gets its response again (OI-15).
+    v_recorded := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'receive', v_hash);
+    status := coalesce(v_recorded.o_status, 'lease_lost');
+    outcome := case when v_recorded.o_status = 'cancelled' then '{"outcome": "cancelled"}'::jsonb end;
+    deadline_at := v_recorded.o_at;
     return next;
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'receive', p_name);
   if v_replay.o_status = 'corrupt' then
-    perform ripresa.quarantine_corrupt(v_task, p_seq, 'receive', v_now);
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'receive', v_now, p_lease_token, 'receive', v_hash);
     status := 'quarantined';
     return next;
     return;
@@ -226,7 +246,7 @@ begin
     return;
   end if;
   if v_task.cancel_requested then
-    perform ripresa.cancel_at_wait(v_task, p_seq, 'receive', p_name, v_now);
+    perform ripresa.cancel_at_wait(v_task, p_seq, 'receive', p_name, v_now, p_lease_token, 'receive', v_hash);
     status := 'cancelled';
     outcome := '{"outcome": "cancelled"}';
     return next;
@@ -257,7 +277,8 @@ begin
       return;
     end if;
   end if;
-  perform ripresa.suspend(v_task, p_seq, 'receive', p_name, p_topic, null, null, true, v_deadline, v_now);
+  perform ripresa.suspend(v_task, p_seq, 'receive', p_name, p_topic, null, null, true, v_deadline, v_now,
+    p_lease_token, 'receive', v_hash);
   status := 'waiting';
   deadline_at := v_deadline;
   return next;
