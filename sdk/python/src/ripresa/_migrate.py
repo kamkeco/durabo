@@ -28,7 +28,9 @@ _STATE: Final = (
     " exists (select 1 from pg_namespace where nspname in ('ripresa', 'ripresa_v1')) as has_schema"
 )
 _HAS_INSTALLATION_ROW: Final = "select count(*) as n from ripresa.installation"
-_RECORD: Final = "insert into ripresa.installation (protocol, source_hash, installed_at) values (%s, %s, statement_timestamp())"
+_RECORD: Final = (
+    "insert into ripresa.installation (protocol, source_hash, installed_at) values (%s, %s, statement_timestamp())"
+)
 
 
 def sql_dir(explicit: str | os.PathLike[str] | None = None) -> Path:

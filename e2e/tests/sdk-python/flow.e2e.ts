@@ -26,6 +26,37 @@ test.describe('python sdk: control flow', () => {
     });
   }
 
+  test('after a suspension, every further durable call raises without running anything', { timeout: 60_000 }, async ({ db, python }) => {
+    await createFx(db);
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'swallow_base', { secs: 1 });
+
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    // The handler caught BaseException around the sleep and called a step: the step didn't run
+    // in attempt 1. It ran once, in attempt 2, after the sleep.
+    expect(await fxSummary(db, id)).toEqual({ 't0/exec@1': 1, 'caught/exec@1': 1, 'after/exec@2': 1 });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: 'done' });
+  });
+
+  test('a replay that meets another step at a seq quarantines the task with the difference', { timeout: 60_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'diverge', { secs: 0.2 });
+
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+
+    expect((await taskRow(db, id)).error).toMatchObject({
+      type: 'Nondeterminism',
+      seq: 0,
+      replayed: { kind: 'step', name: 'b' },
+      recorded: { kind: 'step', name: 'a', value: 1 },
+    });
+    await worker.waitForOutput(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
+    const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 order by epoch', [id]);
+    expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
+  });
+
   test('repeated step names get distinct identities, across a replay', { timeout: 60_000 }, async ({ db, python }) => {
     await createFx(db);
     await python.worker(WORKER);

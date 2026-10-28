@@ -62,7 +62,10 @@ def _to_plain(value: object, path: str) -> JSON:
         return str(value)
     if isinstance(value, (set, frozenset)):
         raise ValueProfileError(path, "sets have no stable order; pass a sorted list")
-    raise ValueProfileError(path, f"{_type_name(subject)} is not supported by the JSON codec; use a pydantic model, a dataclass or plain JSON")
+    raise ValueProfileError(
+        path,
+        f"{_type_name(subject)} is not supported by the JSON codec; use a pydantic model, a dataclass or plain JSON",
+    )
 
 
 def _type_name(value: object) -> str:
@@ -79,7 +82,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
         return None
     origin = typing.get_origin(tp)
     args = typing.get_args(tp)
-    if origin is Union or (hasattr(types, "UnionType") and origin is getattr(types, "UnionType")):
+    if origin is Union or (hasattr(types, "UnionType") and origin is types.UnionType):
         if value is None and type(None) in args:
             return None
         errors: list[str] = []

@@ -96,7 +96,9 @@ class Run:
             await self.load(seq)
         found = self._checkpoints.get(seq)
         if found is not None and (found.kind != kind or found.name != name):
-            await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name, "value": _preview(found.value)})
+            await self.diverged(
+                seq, kind, name, {"kind": found.kind, "name": found.name, "value": _preview(found.value)}
+            )
         return seq, found
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:

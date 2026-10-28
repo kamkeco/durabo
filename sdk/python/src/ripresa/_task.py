@@ -120,7 +120,9 @@ class SyncTask(Generic[P, R]):
     def __init__(self, task: Task[P, R]) -> None:
         self.task = task
 
-    def enqueue(self, payload: P, *, conn: psycopg.Connection[Any] | None = None, **options: Unpack[EnqueueOptions]) -> SyncTaskRef[R]:
+    def enqueue(
+        self, payload: P, *, conn: psycopg.Connection[Any] | None = None, **options: Unpack[EnqueueOptions]
+    ) -> SyncTaskRef[R]:
         """Enqueues one task; with ``conn``, inside the caller's open transaction."""
         return self.task.app.sync.enqueue_many([self.task.item(payload, **options)], conn=conn)[0]
 

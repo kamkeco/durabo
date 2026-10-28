@@ -30,14 +30,35 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from ._codec import decode, encode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
 from ._context import Context, SyncContext
-from ._errors import Cancelled, CodecError, ControlFlow, LeaseLost, NonRetryable, Nondeterminism, Suspended, ValueProfileError, WorkerStopping
+from ._errors import (
+    Cancelled,
+    CodecError,
+    ControlFlow,
+    LeaseLost,
+    Nondeterminism,
+    NonRetryable,
+    Suspended,
+    ValueProfileError,
+    WorkerStopping,
+)
 from ._lease import Keeper, Lease
 from ._migrate import check_protocol
 from ._profile import MAX_ERROR_BYTES, check_int, check_name, lease_ms
 from ._run import Run
 from ._sql import (
-    ACKNOWLEDGE_CANCEL, CLAIM, COMPLETE, FAIL, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER, RELEASE, TICK,
-    ClaimedTask, error_object, first,
+    ACKNOWLEDGE_CANCEL,
+    CLAIM,
+    COMPLETE,
+    FAIL,
+    HEARTBEAT_WORKER,
+    PROTOCOL_RANGE,
+    QUARANTINE,
+    REGISTER_WORKER,
+    RELEASE,
+    TICK,
+    ClaimedTask,
+    error_object,
+    first,
 )  # fmt: skip
 
 if TYPE_CHECKING:
@@ -129,7 +150,13 @@ class Worker:
         self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
         kwargs = {"autocommit": True, **self._kwargs}
         self._pool = AsyncConnectionPool(
-            self.app.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, timeout=10.0, name="ripresa-worker"
+            self.app.dsn,
+            kwargs=kwargs,
+            min_size=1,
+            max_size=self.pool_size,
+            open=False,
+            timeout=10.0,
+            name="ripresa-worker",
         )
         await self._pool.open(wait=True, timeout=30.0)
         signals: list[signal.Signals] = []
@@ -303,7 +330,7 @@ class Worker:
                 except ControlFlow as flow:
                     await self._after(run, flow)
                 return
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - whatever a handler raises fails the task
                 if run.halt is not None:
                     await self._after(run, run.halt)
                 else:
@@ -342,15 +369,21 @@ class Worker:
         try:
             rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(err), retryable))
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
-            wlog.error("task %s failed (%s: %s) and reporting it failed too: %s", run.task_id, type(exc).__name__, exc, db_exc)
+            wlog.error(
+                "task %s failed (%s: %s) and reporting it failed too: %s", run.task_id, type(exc).__name__, exc, db_exc
+            )
             return
         row = rows[0] if rows else {}
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
         tid, attempt = run.task_id, run.claimed.epoch
         if status == "retry_scheduled":
-            wlog.warning("task %s failed on attempt %d (%s: %s); retry at %s", tid, attempt, type(exc).__name__, exc, retry_at)
+            wlog.warning(
+                "task %s failed on attempt %d (%s: %s); retry at %s", tid, attempt, type(exc).__name__, exc, retry_at
+            )
         elif status == "failed":
-            wlog.error("task %s failed for good on attempt %d: %s: %s", tid, attempt, type(exc).__name__, exc, exc_info=exc)
+            wlog.error(
+                "task %s failed for good on attempt %d: %s: %s", tid, attempt, type(exc).__name__, exc, exc_info=exc
+            )
         elif status == "cancelled":
             wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
         else:
@@ -363,7 +396,9 @@ class Worker:
             wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, exc)
             return None
         if status == "lease_lost":
-            wlog.warning("task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch)
+            wlog.warning(
+                "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch
+            )
         return status
 
     async def _quarantine_unknown(self, claimed: ClaimedTask) -> None:
@@ -429,8 +464,8 @@ class Worker:
             ticker.cancel()
         try:
             await self.fetch(HEARTBEAT_WORKER, (self.worker_id, True), retries=0)
-        except Exception:  # noqa: BLE001 - best effort while stopping
-            pass
+        except Exception as exc:  # noqa: BLE001 - best effort while stopping
+            wlog.debug("final heartbeat failed: %s", exc)
         if self._keeper is not None:
             await asyncio.get_running_loop().run_in_executor(None, self._keeper.stop)
         if self._pool is not None:

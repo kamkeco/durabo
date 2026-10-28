@@ -58,6 +58,40 @@ test.describe('python sdk: leases', () => {
     expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
   });
 
+  test('a hanging renew: the local deadline aborts the handler before the lease expires', { timeout: 90_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 4, body: 'async', record_cancel: true });
+    await waitForFx(db, id, { step: 's2', what: 'start', epoch: 1 });
+
+    // Hold the task row: every renew blocks on it (and times out), the way it would hang on a
+    // partitioned network. Reads aren't blocked, so the last lease the engine granted is visible.
+    const blocker = await db.session();
+    await blocker.query('begin');
+    await blocker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+    const { rows } = await blocker.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    const expiresAt = rows[0]?.expires_at;
+    if (!expiresAt) throw new Error('no lease row');
+
+    const cancelled = await waitForFx(db, id, { step: 's2', what: 'cancelled', epoch: 1 }, 5_000);
+    expect(cancelled.t.getTime()).toBeLessThan(expiresAt.getTime());
+    await worker.waitForOutput(/lease not renewed for \S+ s \(2\/3 of the lease\); aborting its handler/);
+    await worker.waitForOutput(/lease renewal failed/);
+    await blocker.query('rollback');
+
+    // The engine reaps the expired lease and the same worker runs the task again from s1's checkpoint.
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await fxSummary(db, id)).toEqual({
+      's1/exec@1': 1,
+      's2/start@1': 1,
+      's2/cancelled@1': 1,
+      's2/start@2': 1,
+      's2/end@2': 1,
+      's3/exec@2': 1,
+    });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
+  });
+
   test('SIGSTOP past the lease, then SIGCONT: the paused worker writes nothing after the takeover', { timeout: 90_000 }, async ({ db, python }) => {
     await createFx(db);
     const workers = await Promise.all([python.worker(WORKER), python.worker(WORKER)]);

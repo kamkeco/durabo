@@ -106,6 +106,7 @@ class Keeper:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._conn: psycopg.Connection[Any] | None = None
+        self._dropped = False
         self._in_flight_since: float | None = None
         self._threads = [
             threading.Thread(target=self._renew_loop, name="ripresa-renewer", daemon=True),
@@ -163,7 +164,9 @@ class Keeper:
     def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
         """One renew call; also returns when it was sent, after any reconnection."""
         conn = self._connection()
-        payload = json.dumps([{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases])
+        payload = json.dumps(
+            [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
+        )
         cur = conn.cursor(row_factory=dict_row)
         sent = time.monotonic()
         self._in_flight_since = sent
@@ -188,26 +191,26 @@ class Keeper:
                 if lease.mark("cancel_requested") and lease.take_abort():
                     wlog.info("cancellation requested for task %s; aborting its handler", lease.task_id)
                     self._on_abort(lease)
-            elif lease.mark("lost") or lease.reason == "lost":
-                if lease.take_abort():
-                    wlog.warning("lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
-                    self._on_abort(lease)
+            elif (lease.mark("lost") or lease.reason == "lost") and lease.take_abort():
+                wlog.warning("lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
+                self._on_abort(lease)
 
     def _connection(self) -> psycopg.Connection[Any]:
         if self._conn is None or self._conn.closed:
-            reconnecting = self._conn is not None
             self._conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)
-            if reconnecting:
+            if self._dropped:
+                self._dropped = False
                 wlog.warning("renewal connection re-established")
         return self._conn
 
     def _drop(self) -> None:
         conn, self._conn = self._conn, None
+        self._dropped = True
         if conn is not None:
             try:
                 conn.close()
-            except Exception:  # noqa: BLE001 - the connection is already broken
-                pass
+            except Exception as exc:  # noqa: BLE001 - the connection is already broken
+                wlog.debug("closing the broken renewal connection: %s", exc)
 
     # -- the watchdog --------------------------------------------------------------------------
 

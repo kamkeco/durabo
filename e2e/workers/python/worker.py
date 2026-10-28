@@ -10,6 +10,7 @@ import argparse
 import logging
 
 import ripresa
+
 from tasks import app
 
 

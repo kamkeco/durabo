@@ -1,17 +1,17 @@
 """Ripresa: durable execution on plain PostgreSQL.
 
-    import ripresa
+import ripresa
 
-    app = ripresa.App("postgresql://...")
+app = ripresa.App("postgresql://...")
 
-    @app.task("greet", queue="default")
-    async def greet(ctx: ripresa.Context, name: str) -> str:
-        text = await ctx.step("compose", lambda: f"hello {name}")
-        await ctx.sleep(5)
-        return text
+@app.task("greet", queue="default")
+async def greet(ctx: ripresa.Context, name: str) -> str:
+    text = await ctx.step("compose", lambda: f"hello {name}")
+    await ctx.sleep(5)
+    return text
 
-    ref = await greet.enqueue("world")      # type-checked against the handler
-    await app.worker(concurrency=8).run()   # in a worker process
+ref = await greet.enqueue("world")      # type-checked against the handler
+await app.worker(concurrency=8).run()   # in a worker process
 """
 
 from ._app import App, SyncApp

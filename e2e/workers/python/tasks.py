@@ -15,7 +15,6 @@ import time
 from typing import Any
 
 import psycopg
-
 import ripresa
 from ripresa import Context, SyncContext
 
@@ -40,7 +39,9 @@ def fx(ctx: Context | SyncContext, step: str, what: str, value: Any = None, *, f
             "insert into fx (task_id, step, what, epoch, pid, value) values (%s, %s, %s, %s, %s, %s)",
             (ctx.task_id, step, what, ctx.epoch, os.getpid(), json.dumps(value)),
         )
-        row = _fx_conn.execute("select count(*) from fx where task_id = %s and step = %s", (ctx.task_id, step)).fetchone()
+        row = _fx_conn.execute(
+            "select count(*) from fx where task_id = %s and step = %s", (ctx.task_id, step)
+        ).fetchone()
         return int(row[0]) if row else 0
 
 
@@ -62,11 +63,16 @@ async def slow(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     async def s2() -> int:
         fx(ctx, "s2", "start")
         started = time.monotonic()
-        while time.monotonic() - started < float(p["step_secs"]):
-            if p.get("body", "async") == "async":
-                await asyncio.sleep(0.1)
-            else:
-                _work(p["body"], 0.1)
+        try:
+            while time.monotonic() - started < float(p["step_secs"]):
+                if p.get("body", "async") == "async":
+                    await asyncio.sleep(0.1)
+                else:
+                    _work(p["body"], 0.1)
+        except asyncio.CancelledError:
+            if p.get("record_cancel"):
+                fx(ctx, "s2", "cancelled", fenced=False)
+            raise
         fx(ctx, "s2", "end")
         return 2
 
@@ -114,6 +120,26 @@ def swallow_sync(ctx: SyncContext, p: dict[str, Any]) -> str:
         fx(ctx, "swallowed", "exec", fenced=False)
     ctx.step("after", lambda: fx(ctx, "after", "exec"))
     return "done"
+
+
+@app.task("swallow_base", queue="flow")
+async def swallow_base(ctx: Context, p: dict[str, Any]) -> str:
+    """Worse than except Exception: catching BaseException. The next durable call still raises."""
+    await ctx.step("t0", lambda: fx(ctx, "t0", "exec"))
+    try:
+        await ctx.sleep(float(p.get("secs", 1.0)))
+    except BaseException:  # noqa: BLE001 - the point of the test
+        fx(ctx, "caught", "exec", fenced=False)
+    await ctx.step("after", lambda: fx(ctx, "after", "exec"))
+    return "done"
+
+
+@app.task("diverge", queue="flow")
+async def diverge(ctx: Context, p: dict[str, Any]) -> str:
+    """Code that changed between attempts: the replay meets step b where the history has a."""
+    await ctx.step("a" if ctx.epoch == 1 else "b", lambda: 1)
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return "unreachable after the change"
 
 
 @app.task("repeat", queue="flow")

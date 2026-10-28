@@ -28,11 +28,16 @@ dev = [
     "pydantic>=2.7",
     "mypy>=1.13",
     "pyright>=1.1.390",
+    "ruff==0.17.3",
 ]
 
 [build-system]
 requires = ["uv_build>=0.8,<0.12"]
 build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
 
 # Type checkers, not tests: `uv run mypy` and `uv run pyright` must both be clean on the package and
 # on the examples, which use the API the way an application would.

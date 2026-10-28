@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -28,6 +29,11 @@ from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
 
 if TYPE_CHECKING:
+    if sys.version_info >= (3, 11):
+        from typing import Self
+    else:
+        from typing_extensions import Self
+
     from ._worker import Worker
 
 R = TypeVar("R")
@@ -41,7 +47,9 @@ class App:
     SQL files (default: ``RIPRESA_SQL_DIR`` or the repository's ``sql/ripresa``).
     """
 
-    def __init__(self, dsn: str | None = None, *, pool_size: int = 4, sql_dir: str | os.PathLike[str] | None = None) -> None:
+    def __init__(
+        self, dsn: str | None = None, *, pool_size: int = 4, sql_dir: str | os.PathLike[str] | None = None
+    ) -> None:
         resolved = dsn or os.environ.get("RIPRESA_DSN")
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
@@ -104,7 +112,9 @@ class App:
             await pool.open(wait=True, timeout=30)
         return self._pool
 
-    async def _rows(self, sql: Any, params: tuple[Any, ...], conn: psycopg.AsyncConnection[Any] | None = None) -> list[dict[str, Any]]:
+    async def _rows(
+        self, sql: Any, params: tuple[Any, ...], conn: psycopg.AsyncConnection[Any] | None = None
+    ) -> list[dict[str, Any]]:
         if conn is not None:
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(sql, params)
@@ -136,7 +146,9 @@ class App:
         if not items:
             return []
         rows = await self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
-        return [TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)]
+        return [
+            TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
+        ]
 
     async def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         """Cancels a task: at once unless it's running, when its handler is asked to stop."""
@@ -168,7 +180,7 @@ class App:
         if pool is not None:
             await pool.close()
 
-    async def __aenter__(self) -> App:
+    async def __aenter__(self) -> Self:
         return self
 
     async def __aexit__(self, *exc: object) -> None:
@@ -186,13 +198,20 @@ class SyncApp:
         if self._pool is None:
             kwargs = {"autocommit": True, **connect_kwargs(self.app.dsn, Limits.for_producer(), "ripresa-client")}
             pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
-                self.app.dsn, kwargs=kwargs, min_size=1, max_size=self.app.pool_size, open=False, name="ripresa-client-sync"
+                self.app.dsn,
+                kwargs=kwargs,
+                min_size=1,
+                max_size=self.app.pool_size,
+                open=False,
+                name="ripresa-client-sync",
             )
             pool.open(wait=True, timeout=30)
             self._pool = pool
         return self._pool
 
-    def _rows(self, sql: Any, params: tuple[Any, ...], conn: psycopg.Connection[Any] | None = None) -> list[dict[str, Any]]:
+    def _rows(
+        self, sql: Any, params: tuple[Any, ...], conn: psycopg.Connection[Any] | None = None
+    ) -> list[dict[str, Any]]:
         if conn is not None:
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(sql, params)
@@ -208,11 +227,16 @@ class SyncApp:
             conn.execute("set statement_timeout = 0")
             return migrate_sync(conn, self.app._sql_dir or sql_dir())  # pyright: ignore[reportPrivateUsage]
 
-    def enqueue_many(self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None) -> list[SyncTaskRef[R]]:
+    def enqueue_many(
+        self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None
+    ) -> list[SyncTaskRef[R]]:
         if not items:
             return []
         rows = self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
-        return [SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type) for i, row in enumerate(rows)]
+        return [
+            SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type)
+            for i, row in enumerate(rows)
+        ]
 
     def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         return cast("CancelOutcome", first(self._rows(CANCEL, (_uuid(task_id),))[0]))
@@ -241,7 +265,7 @@ class SyncApp:
         if pool is not None:
             pool.close()
 
-    def __enter__(self) -> SyncApp:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *exc: object) -> None:

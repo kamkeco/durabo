@@ -115,7 +115,9 @@ def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
         if isinstance(item, (dict, list)):
             if depth > MAX_DEPTH:
                 raise ValueProfileError(field, f"nesting deeper than {MAX_DEPTH}")
-            children = cast("dict[str, object]", item).values() if isinstance(item, dict) else cast("list[object]", item)
+            children = (
+                cast("dict[str, object]", item).values() if isinstance(item, dict) else cast("list[object]", item)
+            )
             stack.extend((child, depth + 1) for child in children)
         elif isinstance(item, bool) or item is None or isinstance(item, str):
             continue
@@ -159,9 +161,16 @@ class RetryPolicy:
 
     @classmethod
     def exponential(
-        cls, base: float | timedelta = 1.0, *, factor: float = 2.0, max_delay: float | timedelta = 300.0, jitter: float = 0.2
+        cls,
+        base: float | timedelta = 1.0,
+        *,
+        factor: float = 2.0,
+        max_delay: float | timedelta = 300.0,
+        jitter: float = 0.2,
     ) -> RetryPolicy:
-        return cls(kind="exponential", delay=_seconds(base), factor=factor, max_delay=_seconds(max_delay), jitter=jitter)
+        return cls(
+            kind="exponential", delay=_seconds(base), factor=factor, max_delay=_seconds(max_delay), jitter=jitter
+        )
 
     def to_json(self, field: str = "retry") -> dict[str, Any]:
         if self.kind == "none":

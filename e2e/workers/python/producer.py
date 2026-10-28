@@ -1,9 +1,9 @@
 """Producer scenarios for the e2e tests. Each prints one JSON object on stdout.
 
-    producer.py tx          enqueue inside the caller's transaction, rolled back and committed
-    producer.py profile     values outside the value profile, against an unreachable database
-    producer.py api         enqueue_many, idempotency keys, result, cancel and info
-    producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
+producer.py tx          enqueue inside the caller's transaction, rolled back and committed
+producer.py profile     values outside the value profile, against an unreachable database
+producer.py api         enqueue_many, idempotency keys, result, cancel and info
+producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
 """
 
 from __future__ import annotations
@@ -17,8 +17,8 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import psycopg
-
 import ripresa
+
 from tasks import add_async, add_sync, app, fails
 
 

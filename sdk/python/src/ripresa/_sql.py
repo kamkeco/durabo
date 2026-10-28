@@ -47,7 +47,9 @@ PUT_CHECKPOINT: Final = "select * from ripresa_v1.put_checkpoint(%s, %s, %s, %s,
 SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
 
 CancelOutcome = Literal["cancelled", "cancel_requested", "already_finished", "not_found"]
-TaskState = Literal["scheduled", "ready", "held", "running", "waiting", "quarantined", "succeeded", "failed", "cancelled"]
+TaskState = Literal[
+    "scheduled", "ready", "held", "running", "waiting", "quarantined", "succeeded", "failed", "cancelled"
+]
 TERMINAL: Final = frozenset({"succeeded", "failed", "cancelled"})
 
 
@@ -158,4 +160,3 @@ def error_object(exc: BaseException, limit: int = 60_000) -> dict[str, JSON]:
     if room > 0:
         err["traceback"] = tb if len(tb) <= room else "…" + tb[-room:]
     return err
-
