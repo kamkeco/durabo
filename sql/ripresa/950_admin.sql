@@ -47,14 +47,70 @@ begin
     from ripresa.installation as i;
 end $$;
 
+-- Records an administrative action (contract section 9): the authenticated caller (session_user,
+-- whatever role SECURITY DEFINER runs as) and who it says it acts for: the function's
+-- on_behalf_of option, else the session's ripresa.on_behalf_of setting (1–255 bytes), which also
+-- attributes actions without such an option, like put_queue. Details never hold payloads,
+-- results, errors or checkpoint values (E20).
 create function ripresa.audit(p_action text, p_task_id uuid, p_on_behalf_of text, p_details jsonb)
 returns void
-language sql
+language plpgsql
 as $$
+declare
+  v_on_behalf_of text := p_on_behalf_of;
+begin
+  if v_on_behalf_of is null then
+    v_on_behalf_of := nullif(current_setting('ripresa.on_behalf_of', true), '');
+    if v_on_behalf_of is not null then
+      perform ripresa.check_text('ripresa.on_behalf_of', v_on_behalf_of, 255);
+    end if;
+  end if;
   insert into ripresa.audit (id, at, actor, on_behalf_of, action, task_id, details)
-  values (ripresa.uuidv7(), ripresa.now(), session_user, p_on_behalf_of, p_action, p_task_id,
-          coalesce(p_details, '{}'))
-$$;
+  values (ripresa.uuidv7(), ripresa.now(), session_user, v_on_behalf_of, p_action, p_task_id,
+          coalesce(p_details, '{}'));
+end $$;
+
+-- put_queue (100_queues.sql) changes queue settings; this trigger audits every change, so the
+-- function needn't know about auditing. Only settings count: creating a queue with defaults (as
+-- enqueue does) or a call that changes nothing isn't recorded, and neither will be columns added
+-- later that aren't settings.
+create function ripresa.audit_queue_settings() returns trigger
+language plpgsql
+as $$
+declare
+  v_changes jsonb := '{}';
+begin
+  if old.paused is distinct from new.paused then
+    v_changes := v_changes || jsonb_build_object('paused', jsonb_build_object('from', old.paused, 'to', new.paused));
+  end if;
+  if old.retention_ms is distinct from new.retention_ms then
+    v_changes := v_changes || jsonb_build_object('retention_ms',
+      jsonb_build_object('from', old.retention_ms, 'to', new.retention_ms));
+  end if;
+  if old.default_max_attempts is distinct from new.default_max_attempts then
+    v_changes := v_changes || jsonb_build_object('default_max_attempts',
+      jsonb_build_object('from', old.default_max_attempts, 'to', new.default_max_attempts));
+  end if;
+  if old.default_retry is distinct from new.default_retry then
+    v_changes := v_changes || jsonb_build_object('default_retry',
+      jsonb_build_object('from', old.default_retry, 'to', new.default_retry));
+  end if;
+  if old.default_lease_ms is distinct from new.default_lease_ms then
+    v_changes := v_changes || jsonb_build_object('default_lease_ms',
+      jsonb_build_object('from', old.default_lease_ms, 'to', new.default_lease_ms));
+  end if;
+  perform ripresa.audit('put_queue', null, null, jsonb_build_object('queue', new.name, 'changes', v_changes));
+  return null;
+end $$;
+
+create trigger queues_audit_settings
+  after update on ripresa.queues
+  for each row when (old.paused is distinct from new.paused
+                     or old.retention_ms is distinct from new.retention_ms
+                     or old.default_max_attempts is distinct from new.default_max_attempts
+                     or old.default_retry is distinct from new.default_retry
+                     or old.default_lease_ms is distinct from new.default_lease_ms)
+  execute function ripresa.audit_queue_settings();
 
 -- A task's status; no row when the task is unknown.
 create function ripresa_v1.task(p_task_id uuid)
@@ -73,19 +129,33 @@ $$;
 
 -- Cancels a task: at once unless it's running, when its lease holder sees cancel_requested at its
 -- next renewal. Quarantined tasks cancel at once too. Audited.
+-- Options: on_behalf_of (who asked, 1–255 bytes), reason (1–1,000 bytes).
 -- Status: cancelled, cancel_requested, already_finished or not_found.
-create function ripresa_v1.cancel(p_task_id uuid)
+create function ripresa_v1.cancel(p_task_id uuid, p_options jsonb default '{}')
 returns text
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 declare
   v_now timestamptz := ripresa.now();
+  v_opts jsonb;
+  v jsonb;
+  v_on_behalf_of text;
+  v_reason text;
   v_task ripresa.tasks;
   v_status text;
 begin
   if p_task_id is null then
     perform ripresa.invalid('task_id', 'must not be null');
+  end if;
+  v_opts := ripresa.check_options('options', p_options, array['on_behalf_of', 'reason']);
+  v := ripresa.opt(v_opts, 'on_behalf_of');
+  if v is not null then
+    v_on_behalf_of := ripresa.json_text('options.on_behalf_of', v, 255);
+  end if;
+  v := ripresa.opt(v_opts, 'reason');
+  if v is not null then
+    v_reason := ripresa.json_text('options.reason', v, 1000);
   end if;
   select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
   if not found then
@@ -102,8 +172,8 @@ begin
     where t.id = p_task_id;
     v_status := 'cancelled';
   end if;
-  perform ripresa.audit('cancel', p_task_id, null,
-    jsonb_build_object('from', v_task.state, 'status', v_status));
+  perform ripresa.audit('cancel', p_task_id, v_on_behalf_of,
+    jsonb_build_object('from', v_task.state, 'status', v_status, 'reason', v_reason));
   return v_status;
 end $$;
 
@@ -151,8 +221,9 @@ begin
   -- A resumed task holds its idempotency key again.
   update ripresa.idempotency_keys as k set expires_at = null
   where k.task_id = p_task_id and k.expires_at is not null;
+  -- Not the task's error: workers write it, and it may quote the payload.
   perform ripresa.audit('resume', p_task_id, v_on_behalf_of, jsonb_build_object(
-    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures, 'error', v_task.error));
+    'from', v_task.state, 'reason', v_reason, 'failures', v_task.failures));
   return 'resumed';
 end $$;
 
