@@ -201,12 +201,13 @@ test('the email is sent once', async ({ fx, procs }) => {
 });
 ```
 
-The fixture creates `fx` and `fx_record()` in the test database. Workers record each effect on
+The fixture creates `e2e.fx` and `e2e.fx_record()` in the test database (in their own schema, so
+a table a test makes for itself never collides with them). Workers record each effect on
 their own autocommit connection to `fx.url` (the test database, directly: never through a proxy,
 never inside the worker's transaction), so the record lands the way an external API call would:
 
-- SQL, from anything: `select fx_record('email:order-42')`, or with phase, task, attempt, pid and
-  detail: `select fx_record('task-1/s2', 'start', 'task-1', 3, 4242, '{"try": 1}')`;
+- SQL, from anything: `select e2e.fx_record('email:order-42')`, or with phase, task, attempt, pid
+  and detail: `select e2e.fx_record('task-1/s2', 'start', 'task-1', 3, 4242, '{"try": 1}')`;
 - Python: `fx.record(url, 'email:order-42')` or `await fx.record_async(...)` from `support/fx.py`;
 - Node: `recordEffect(url, 'email:order-42')` from `support/ledger.ts`.
 

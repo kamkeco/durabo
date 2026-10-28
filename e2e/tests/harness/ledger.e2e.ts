@@ -94,3 +94,14 @@ test('an effect lands in fx even when the transaction around it rolls back', asy
   expect(await db.query("select to_regclass('orders') as t")).toEqual([{ t: null }]);
   await fx.expectExactlyOnce('charge:order-1');
 });
+
+test("the ledger lives in its own schema, so a test's own fx table doesn't collide with it", async ({ db, fx }) => {
+  // The Python SDK's tests create a research-style public.fx of their own.
+  await db.query('create table fx (id bigserial primary key, task_id uuid, step text, what text)');
+  await db.query("insert into fx (step, what) values ('s1', 'exec')");
+  await fx.record('charge:3');
+  await fx.expectExactlyOnce('charge:3');
+  expect(await db.query('select step, what from fx')).toEqual([{ step: 's1', what: 'exec' }]);
+  expect(await db.query("select e2e.fx_record('email:3') > 0 as ok")).toEqual([{ ok: true }]);
+  await fx.expectExactlyOnce('email:3');
+});

@@ -1,4 +1,4 @@
-"""Record side effects in the e2e ledger (the fx table) from a Python process.
+"""Record side effects in the e2e ledger (the e2e.fx table) from a Python process.
 
 Each call opens its own autocommit connection, so the record lands even while the caller's own
 connections are partitioned or its transaction rolls back, the way an external API call would.
@@ -23,7 +23,7 @@ from typing import Any
 
 import psycopg
 
-_SQL = "select fx_record(%s::text, %s::text, %s::text, %s::bigint, %s::int, %s::jsonb)"
+_SQL = "select e2e.fx_record(%s::text, %s::text, %s::text, %s::bigint, %s::int, %s::jsonb)"
 
 
 def _params(effect: str, phase: str, task_id: str | None, attempt: int | None, detail: Any) -> tuple[Any, ...]:

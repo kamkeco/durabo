@@ -4,9 +4,12 @@
 // through a fault proxy, never inside the worker's transaction), the way an external API call
 // lands even while the worker is partitioned or its transaction rolls back.
 //
-// From any process:   select fx_record('charge:order-42')                  -- phase 'done'
-//                     select fx_record('task-1/s2', 'start', 'task-1', 3)  -- effect, phase, task, attempt
+// From any process:   select e2e.fx_record('charge:order-42')                  -- phase 'done'
+//                     select e2e.fx_record('task-1/s2', 'start', 'task-1', 3)  -- effect, phase, task, attempt
 // From Python:        support/fx.py         From Node: recordEffect() below.
+//
+// The table lives in its own schema, e2e, so it never collides with a table a test creates itself
+// (the Python SDK's tests have their own public.fx) or with the engine's objects.
 
 import pg from 'pg';
 
@@ -15,7 +18,8 @@ import { EVIDENCE, type EvidenceSource } from './evidence.ts';
 import { waitUntil } from './wait.ts';
 
 export const FX_DDL = `
-create table if not exists public.fx (
+create schema if not exists e2e;
+create table if not exists e2e.fx (
   id      bigint generated always as identity primary key,
   effect  text not null,                 -- what happened, e.g. 'charge:order-42' or '<task>/<step>'
   phase   text not null default 'done',  -- 'done', or 'start', 'end', 'cancelled' for long effects
@@ -26,13 +30,13 @@ create table if not exists public.fx (
   detail  jsonb,
   at      timestamptz not null default clock_timestamp()
 );
-create index if not exists fx_effect on public.fx (effect, phase);
+create index if not exists fx_effect on e2e.fx (effect, phase);
 
-create or replace function public.fx_record(
+create or replace function e2e.fx_record(
   p_effect text, p_phase text default 'done', p_task_id text default null,
   p_attempt bigint default null, p_pid int default null, p_detail jsonb default null
 ) returns bigint language sql as $$
-  insert into public.fx (effect, phase, task_id, attempt, pid, detail)
+  insert into e2e.fx (effect, phase, task_id, attempt, pid, detail)
   values (p_effect, coalesce(p_phase, 'done'), p_task_id, p_attempt, p_pid, p_detail)
   returning id
 $$;
@@ -66,7 +70,7 @@ export interface FxFilter {
   readonly taskId?: string;
 }
 
-const RECORD_SQL = 'select fx_record($1::text, $2::text, $3::text, $4::bigint, $5::int, $6::jsonb) as id';
+const RECORD_SQL = 'select e2e.fx_record($1::text, $2::text, $3::text, $4::bigint, $5::int, $6::jsonb) as id';
 
 /** Records an effect on its own connection to `url`: usable from any Node process. */
 export async function recordEffect(url: string, effect: string, options: RecordOptions = {}): Promise<number> {
@@ -140,7 +144,7 @@ export class Ledger implements EvidenceSource {
     return this.#db.url;
   }
 
-  /** Creates the fx table and fx_record(); the fixture does it before the test starts. */
+  /** Creates e2e.fx and e2e.fx_record(); the fixture does it before the test starts. */
   async install(): Promise<void> {
     await this.#db.query(FX_DDL);
   }
@@ -154,7 +158,7 @@ export class Ledger implements EvidenceSource {
   async entries(effect?: string, filter: FxFilter = {}): Promise<FxEntry[]> {
     const phase = filter.phase ?? (effect === undefined ? '*' : 'done');
     const rows = await this.#db.query<FxRow>(
-      `select id, effect, phase, task_id, attempt, pid, source, detail, at from fx
+      `select id, effect, phase, task_id, attempt, pid, source, detail, at from e2e.fx
         where ($1::text is null or effect = $1) and ($2::text = '*' or phase = $2)
           and ($3::text is null or task_id = $3)
         order by id`,
@@ -224,10 +228,10 @@ export class Ledger implements EvidenceSource {
 
   async [EVIDENCE](): Promise<string> {
     const rows = await this.#db.query<FxRow>(
-      'select id, effect, phase, task_id, attempt, pid, source, detail, at from fx order by id desc limit 12',
+      'select id, effect, phase, task_id, attempt, pid, source, detail, at from e2e.fx order by id desc limit 12',
     );
     if (rows.length === 0) return '';
-    const { total } = (await this.#db.query<{ total: string }>('select count(*) as total from fx'))[0] as { total: string };
+    const { total } = (await this.#db.query<{ total: string }>('select count(*) as total from e2e.fx'))[0] as { total: string };
     const recent = rows.reverse().map(toEntry);
     return `fx ledger: ${total} entr${total === '1' ? 'y' : 'ies'}; latest:\n  ${recent.map((e) => `${JSON.stringify(e.effect)} ${describeEntry(e)}`).join('\n  ')}`;
   }
