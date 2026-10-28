@@ -125,7 +125,7 @@ test('an effect lands in fx even when the transaction around it rolls back', asy
 });
 
 test("the ledger lives in its own schema, so a test's own fx table doesn't collide with it", async ({ db, fx }) => {
-  // The Python SDK's tests create a research-style fx table of their own.
+  // A research-style fx table a test makes for itself.
   await db.query('create table public.fx (id bigserial primary key, task_id uuid, step text, what text)');
   await db.query("insert into public.fx (step, what) values ('s1', 'exec')");
   await fx.record('charge:3');
