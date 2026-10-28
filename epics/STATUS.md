@@ -15,14 +15,15 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 |---|---|---|---|---|
 | Foundation | `ws/foundation` | `main` | E01 | review found 4 blockers and 1 should-fix; all fixed; re-review under way |
 | Engine core | `ws/engine-core` | `main` | E03, with a basic claim and `tick` that E04 and E05 replace | review found 8 blockers and 5 should-fix, each reproduced (the statement-start clock lets an expired lease be renewed; two live tasks sharing one idempotency key; a producer transaction stalling every `tick`; accepted values that later throw; a numeric profile not closed under JSON round trips); being fixed. Claim and `tick` findings went to `ws/hot-path` |
-| Workbench | `ws/workbench` | `main` | E15, first slice: process, network, race, clock, ledger and invariant fixtures | review found 7 harness bugs, each reproduced (a gate race, teardown and wait hangs, cleanup that can drop a live database, a ledger false pass, a cross-database backend lookup, a pooler assertion); being fixed |
+| Workbench | `ws/workbench` | `main` | E15, first slice: process, network, race, clock, ledger and invariant fixtures | review found 7 harness bugs, each reproduced (a gate race, teardown and wait hangs, cleanup that can drop a live database, a ledger false pass, a cross-database backend lookup, a pooler assertion); all 9 findings fixed in 10 commits, each of 1–7 with a regression test (68 pass, 1 skip); re-review under way, with trial merges into every branch that builds on the harness |
 | Specification | `ws/spec` | `main` | E02 | review found 5 blockers and 6 should-fix (invariants that flag legal behaviour or miss corruption, wrong failure-model guarantees, a lease model that still passes with expiry removed, a runner that accepts a deadlocked model); being fixed |
 | Python SDK | `ws/python-sdk` | `main` | E12, first slice: client, worker, leases, steps and sleep | review found lease-safety blockers (handlers that ignore cancellation wrote effects 2.2–2.7 s after a takeover; a late claim reply ran a task another worker had finished), a replay bug with caught step failures, error reports that fail, and value-profile gaps; being fixed |
 | Hot path | `ws/hot-path` | `int/round1` | E04, E05, plus the engine review's claim and `tick` findings | building |
 | Waits | `ws/waits` | `int/round1` | E06 | built (7 commits, 39 new tests, 151 on the branch); in review |
-| Notifications and security | `ws/notify-security` | `int/round1` | E07 (SQL side), E20 | building |
+| Notifications and security | `ws/notify-security` | `int/round1` | E07 (SQL side), E20 | built (11 commits, 24 new tests, 136 on the branch); in review. Notifications cost 1–9% of enqueue throughput alone but 20–39% on the saturated VM, so the review measures NOTIFY's commit-time lock |
 | TypeScript SDK | `ws/typescript-sdk` | `int/round1` | E13, first slice mirroring the Python one | building |
 | Schedules | `ws/schedules` | `int/round1` | E10 | building |
+| Conformance | `ws/conformance` | `int/round1` | E14, first slice: scenario format, runner protocol, SQL reference runner, golden histories and wire-observed traces, the engine core's guarantees | building |
 
 `int/round1` is `main` plus `ws/engine-core` and `ws/workbench`, merged before their reviews finished (112 of 112 e2e tests pass on it), so round 2 didn't have to wait for the reviews. Review fixes reach the round-2 branches through `main`. File ranges keep the round-2 streams apart: the hot path owns `sql/ripresa/200–299` and `400–499`, waits `500–599`, notifications `600–699` and security `950–999`.
 
@@ -59,6 +60,10 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 - **The specification's scope:** E02 is the reviewed core spec for E03. Its E06, E07 and E09 parts stay provisional until those epics land and revalidate them. The eight ADRs are accepted once the review's corrections are made.
 - `tick`'s report keeps `now` and gains `due_in_ms`, so SDKs compute idle waits correctly under virtual time (`ws/hot-path`). `ripresa.installation.source_hash` is recorded from the installer (`ws/notify-security`).
 - `spec` is an allowed commit type, for specification and TLA+ work.
+- **Notifications and roles at merge:** the coordinator renumbers the contract's new sections (ws/notify-security's 8 and 9 collide with ws/hot-path and ws/waits) and places every `ripresa_v1` function other branches add in `ripresa.role_functions` and the access-matrix test, which fails on any function it doesn't know.
+- **Result notifications** may become opt-in per task (an enqueue option, plus a producer call that opts in later: listen, then mark, then read, serialized on the task row), because NOTIFY serializes every notifying commit in the cluster. Decided after the review's measurements.
+- **`on_behalf_of`:** every administrative function takes it explicitly, falling back to the session setting `ripresa.on_behalf_of`; `put_queue` gains it once `ws/engine-core` merges. It is the caller's unauthenticated claim; `session_user` is the authenticated identity.
+- **Scenarios before goldens:** conformance scenarios follow these decisions; where the engine doesn't implement one yet, the scenario stays pending instead of recording current behaviour.
 - The eight ADRs will be marked accepted when `ws/spec` merges, unless the review disagrees.
 
 ## Incidents
@@ -70,4 +75,5 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 
 - **Merge order:** the workbench, the engine core, the foundation and the spec into `main` as their reviews pass; then the Python SDK; then each round-2 branch merges `main` and goes to review.
 - **Follow-ups queued:** the recovery budget; spawn writing the child row twice (`enqueue_one` takes no parent argument); a waits test at a million waiting tasks; rerun-as-new.
-- **Round 3**, as capacity frees up: the Python SDK's second slice (the E07 listener and safety poll, the E06 wait and child APIs, the rest of E12); E08 transactional steps; E14 conformance suite; E16 benchmarks; E17 migrations.
+- **Round 3**, as capacity frees up: the Python SDK's second slice (the E07 listener and safety poll, the E06 wait and child APIs, the rest of E12), once its review fixes merge; E08 transactional steps, once the engine fixes merge; E16 benchmarks; E17 migrations; E18's SQL side. E14 started first, because E13 depends on it and both SDKs are moving.
+- **Capacity:** the Docker VM (Rancher Desktop) has 2 of the Mac's 8 cores and 4 GB, and every suite and review shares it; timing tests degrade when several run at once.
