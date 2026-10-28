@@ -413,6 +413,22 @@ export const failureShapes = app.task<Record<string, never>, unknown[]>('failure
   return seen;
 });
 
+/** A step function that tries durable calls of its own: it returns how each was refused. */
+export const nested = app.task<Record<string, never>, string[]>('nested', { queue: 'flow' }, async (ctx) => {
+  return ctx.step('outer', async () => {
+    const told: string[] = [];
+    for (const call of [() => ctx.step('inner', () => 1), () => ctx.sleep(10), () => ctx.sleepUntil(new Date())]) {
+      try {
+        await call();
+        told.push('ran');
+      } catch (err) {
+        told.push(`${(err as Error).name}: ${(err as Error).message}`);
+      }
+    }
+    return told;
+  });
+});
+
 /** A durable sleep of `ms`, then a return. */
 export const nap = app.task<{ ms: number }, string>('nap', { queue: 'flow' }, async (ctx, p) => {
   await ctx.sleep(p.ms);
@@ -490,6 +506,9 @@ export const raceRefusals = app.task<Record<string, never>, string[]>('race_refu
   await tryIt(() => ctx.race([Promise.resolve(1)]));
   await tryIt(() => ctx.race('not an array' as unknown as []));
   await tryIt(() => ctx.step('outer', () => ctx.race([ctx.step('inner', () => 1)])));
+  const twice = ctx.step('twice', () => 2);
+  await tryIt(() => ctx.race([twice, twice]));
+  await twice;
   await ctx.step('after', () => 'after');
   return refused;
 });
