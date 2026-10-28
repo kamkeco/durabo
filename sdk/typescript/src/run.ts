@@ -6,6 +6,7 @@
 // every durable call throws it again without running anything.
 
 import type { Lease } from './lease.ts';
+import { ABANDONED, IDLE, WORKING } from './lease-shared.ts';
 import { Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, Suspended, WorkerStopping } from './errors.ts';
 import type { Logger } from './log.ts';
 import { encodeJson, type JsonValue, MAX_ERROR_BYTES, utf8Bytes } from './profile.ts';
@@ -69,6 +70,8 @@ export class Run {
   readonly #waiters: Array<{ readonly ready: () => boolean; readonly resolve: () => void }> = [];
   /** Set when the worker makes the run's final call: no durable call may start after that. */
   #closed = false;
+  /** The handler settled: step functions still running were left behind (abandoned). */
+  #handlerSettled = false;
 
   constructor(rt: Runtime, claimed: ClaimedTask, lease: Lease, claimedAtMs: number) {
     this.rt = rt;
@@ -108,14 +111,25 @@ export class Run {
   /** Sets the halt (the first wins) and fires the handler's AbortSignal. */
   stop(flow: ControlFlow): ControlFlow {
     if (this.halt === null) this.halt = flow;
+    this.#publish();
     if (!this.controller.signal.aborted) this.controller.abort(this.halt);
     return this.halt;
   }
 
   /**
+   * Tells the lease thread what user code runs: none; code the lease is renewed for (the handler,
+   * not aborted, and its step functions); or only aborted code, or step functions the settled
+   * handler left behind, which the lease isn't renewed for: they have until the current lease
+   * deadline to settle, or the process exits (stuckHandler).
+   */
+  #publish(): void {
+    this.lease.setRunning(this.#live === 0 ? IDLE : this.halt === null && !this.#handlerSettled ? WORKING : ABANDONED);
+  }
+
+  /**
    * Starts user code (the handler, a step's function) in a microtask of its own, right after a
    * synchronous lease check, and counts it as running until it settles, even once the run gave up
-   * on it: while any runs, the lease thread kills the process at the lease deadline (unless
+   * on it: while any runs, the lease thread ends the process at the lease deadline (unless
    * stuckHandler is warn) and the lease slot, with its generation, isn't reused.
    */
   invoke<T>(fn: () => T | PromiseLike<T>, body: boolean): Promise<T> {
@@ -123,11 +137,12 @@ export class Run {
       this.check();
       this.#live += 1;
       if (body) this.#bodies += 1;
-      if (this.#live === 1) this.lease.setRunning(true);
+      this.#publish();
       const leave = (): void => {
         this.#live -= 1;
         if (body) this.#bodies -= 1;
-        if (this.#live === 0) this.lease.setRunning(false);
+        else this.#handlerSettled = true;
+        this.#publish();
         this.#notify();
       };
       let result: Promise<T>;
@@ -253,9 +268,13 @@ export class Run {
     }
   }
 
-  /** The engine let go of the lease (sleep, quarantine): stop renewing it, then stop the run. */
+  /**
+   * The engine let go of the lease (sleep, quarantine): stop renewing it, then stop the run. Another
+   * worker may run the task at once, so user code still running gets SUSPENSION_GRACE_MS to settle.
+   */
   ended(flow: ControlFlow): ControlFlow {
     this.lease.mark('done');
+    this.lease.startGrace();
     return this.stop(flow);
   }
 

@@ -8,8 +8,8 @@ import type pg from 'pg';
 
 import { describe, type Logger } from './log.ts';
 import {
-  ACTIVE, DEADLINE, DONE, FINISHING, FREE, type FromKeeper, genOf, type KeeperInit, LOST, monoUs, REASON_OF, type Reason,
-  sharedBytes, sharedLeases, stateOf, STOPPING, type StuckHandler, type ToKeeper, transition, watched, word,
+  ACTIVE, DEADLINE, DONE, EXIT_LEASE_THREAD_FAILED, FINISHING, FREE, type FromKeeper, genOf, IDLE, type KeeperInit, LOST, monoUs, REASON_OF,
+  type Reason, sharedBytes, sharedLeases, stateOf, STOPPING, type StuckHandler, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched, word,
 } from './lease-shared.ts';
 
 /** One claimed task's lease, as this process knows it. */
@@ -71,9 +71,22 @@ export class Lease {
     return Number(monoUs() - Atomics.load(this.#leases.renewed, this.slot)) / 1000;
   }
 
-  /** Whether the handler function runs: the lease thread watches running handlers past their lease. */
-  setRunning(on: boolean): void {
-    Atomics.store(this.#leases.running, this.slot, on ? 1 : 0);
+  /**
+   * What user code runs (IDLE, WORKING, ABANDONED): the lease thread renews and watches by it. Only
+   * while the slot is this lease's: slots are reused on this thread, so the check can't go stale.
+   */
+  setRunning(what: number): void {
+    if (this.#mine()) Atomics.store(this.#leases.running, this.slot, what);
+  }
+
+  /** The engine let go of the lease (a suspension): user code has SUSPENSION_GRACE_MS to settle. */
+  startGrace(): void {
+    const until = monoUs() + BigInt(SUSPENSION_GRACE_MS * 1000);
+    if (this.#mine()) Atomics.compareExchange(this.#leases.grace, this.slot, 0n, until);
+  }
+
+  #mine(): boolean {
+    return genOf(Atomics.load(this.#leases.words, this.slot)) === (this.gen & 0x0fffffff);
   }
 }
 
@@ -92,6 +105,7 @@ export class Leases {
   readonly words: Int32Array;
   readonly running: Int32Array;
   readonly renewed: BigInt64Array;
+  readonly grace: BigInt64Array;
   readonly leaseMs: number;
   readonly #deadlineUs: bigint;
   readonly #options: LeasesOptions;
@@ -108,7 +122,7 @@ export class Leases {
     this.leaseMs = options.leaseMs;
     this.#deadlineUs = BigInt(Math.floor((options.leaseMs * 2000) / 3));
     this.#buffer = new SharedArrayBuffer(sharedBytes(options.slots));
-    ({ words: this.words, running: this.running, renewed: this.renewed } = sharedLeases(this.#buffer, options.slots));
+    ({ words: this.words, running: this.running, renewed: this.renewed, grace: this.grace } = sharedLeases(this.#buffer, options.slots));
     this.#gens = new Array<number>(options.slots).fill(0);
     for (let slot = options.slots - 1; slot >= 0; slot -= 1) this.#free.push(slot);
   }
@@ -128,7 +142,7 @@ export class Leases {
       this.#onStopped = resolve;
     });
     thread.on('message', (message: FromKeeper) => this.#receive(message));
-    // Fatal unless stop() asked for it; the thread usually kills the process itself first.
+    // Fatal unless stop() asked for it; the thread usually ends the process itself first (status 71).
     thread.on('error', (err) => fatal(`the lease thread failed (${describe(err)})`));
     thread.on('exit', (code) => {
       if (!this.#stopRequested) fatal(`the lease thread exited with code ${code}`);
@@ -149,6 +163,8 @@ export class Leases {
     const gen = ((this.#gens[slot] ?? 0) + 1) & 0x0fffffff;
     this.#gens[slot] = gen;
     Atomics.store(this.renewed, slot, sentAtUs);
+    Atomics.store(this.grace, slot, 0n);
+    Atomics.store(this.running, slot, IDLE);
     Atomics.store(this.words, slot, word(gen, ACTIVE));
     this.#post({ t: 'add', slot, gen, taskId, epoch, token });
     return new Lease(this, slot, gen, taskId, epoch);
@@ -210,6 +226,10 @@ export class Leases {
       case 'log':
         log[message.level](message.message, message.fields);
         break;
+      case 'exit':
+        // The lease thread ends the process (it said why on stderr); from here when this thread is free.
+        process.exit(message.code);
+        break;
       case 'stopped':
         this.#onStopped?.();
         break;
@@ -217,13 +237,14 @@ export class Leases {
   }
 }
 
-/** Without the lease thread no lease is renewed or watched: the process must go, at once. */
+/** Without the lease thread no lease is renewed or watched: the process must go, at once (status 71). */
 function fatal(what: string): void {
   try {
-    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${what}; killing the process: without it no lease is renewed or watched\n`);
-  } finally {
-    process.kill(process.pid, 'SIGKILL');
+    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${what}; exiting the process with status ${EXIT_LEASE_THREAD_FAILED}: without it no lease is renewed or watched\n`);
+  } catch {
+    // stderr is gone: exit all the same
   }
+  process.exit(EXIT_LEASE_THREAD_FAILED);
 }
 
 /** The settings the lease thread can receive: functions (a password callback...) can't cross threads. */

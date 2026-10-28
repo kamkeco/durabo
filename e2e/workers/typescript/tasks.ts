@@ -267,6 +267,44 @@ export const stubborn = app.task<{ spinMs?: number }, string>('stubborn', { queu
   }
 });
 
+/**
+ * A step that times out after 50 ms while its function never settles and ignores its signal (epoch
+ * 1); the handler catches the timeout and returns 1. Later attempts' functions return at once.
+ */
+export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zombie', { queue: 'stuck' }, async (ctx) => {
+  try {
+    await ctx.step('hangs', async () => {
+      await fx(ctx, 'hangs', 'start', { fenced: false });
+      if (ctx.epoch === 1) await new Promise(() => undefined);
+      return 0;
+    }, { timeoutMs: 50 });
+  } catch (err) {
+    rethrowControlFlow(err);
+    await fx(ctx, 'caught', 'done', { fenced: false, detail: (err as Error).name });
+  }
+  return 1;
+});
+
+/**
+ * Catches the suspension of ctx.sleep and runs on, unfenced, for `ms`, recording a tick every
+ * 100 ms (epoch 1); on later attempts the sleep is over and the handler returns.
+ */
+export const sleepless = app.task<{ ms: number }, string>('sleepless', { queue: 'stuck' }, async (ctx, p) => {
+  try {
+    await ctx.sleep(100);
+  } catch (err) {
+    if (ctx.epoch > 1) throw err;
+    await fx(ctx, 'caught', 'done', { fenced: false, detail: (err as Error).name });
+    const end = Date.now() + p.ms;
+    while (Date.now() < end) {
+      await fx(ctx, 'tick', 'done', { fenced: false });
+      await delay(100);
+    }
+    await fx(ctx, 'end', 'done', { fenced: false });
+  }
+  return 'woke';
+});
+
 /** A step whose function ignores its signal (epoch 1); a later attempt records the takeover. */
 export const escaped = app.task<{ waitMs?: number }, string>('escaped', { queue: 'stuck' }, async (ctx, p) => {
   if (ctx.epoch > 1) {

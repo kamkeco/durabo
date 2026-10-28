@@ -218,8 +218,10 @@ test.describe('typescript sdk: control flow', () => {
   });
 
   test('a handler that fails while a step still runs hands the task back only once the step is done', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
-    await typescript.worker(WORKER);
-    const id = await enqueue(db, 'flow', 'straggler', { ms: 1500 });
+    // The lease isn't renewed for b once the handler has failed (abandoned.e2e.ts): b has the rest
+    // of the current lease, at least 2/3 of 4 s minus a renewal interval, and needs 600 ms.
+    await typescript.worker(WORKER.map((arg, i) => (WORKER[i - 1] === '--lease' ? '4000' : arg)));
+    const id = await enqueue(db, 'flow', 'straggler', { ms: 600 });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
 
     // Attempt 1 failed with a while b ran on; b finished and checkpointed before attempt 2 started.

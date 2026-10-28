@@ -33,8 +33,8 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
       await sleep(300);
       const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
       const exit = await a.waitForExit({ timeoutMs: 15_000 });
-      expect(exit.signal).toBe('SIGKILL');
-      expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; killing the process/);
+      expect(exit).toMatchObject({ code: 70, signal: null }); // the stuck-handler exit status
+      expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
       const last = (await taskEffects(fx, id)).filter((e) => e.pid === a.pid).at(-1);
       expect(last?.at.getTime()).toBeLessThan(lease.expires_at.getTime());
 
@@ -54,8 +54,8 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
       const id = await enqueue(db, 'stuck', 'stubborn', kind === 'blocks the event loop' ? { spinMs: 15_000 } : {});
       await waitForEffect(fx, id, 'start', { attempt: 1 });
       const exit = await a.waitForExit({ timeoutMs: 10_000 });
-      expect(exit.signal).toBe('SIGKILL');
-      expect(a.output()).toMatch(/the lease thread failed \(Error: injected lease thread crash\); killing the process/);
+      expect(exit).toMatchObject({ code: 71, signal: null }); // the lease-thread-failure exit status
+      expect(a.output()).toMatch(/the lease thread failed \(Error: injected lease thread crash\); exiting the process with status 71/);
       const gone = await dbNow(db);
 
       await typescript.worker(stuck(2000), { name: 'ts-healthy' });
@@ -73,9 +73,9 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     await waitForEffect(fx, id, 'start', { attempt: 1 });
     a.signal('SIGTERM');
     const exit = await a.waitForExit({ timeoutMs: 15_000 });
-    expect(exit.signal).toBe('SIGKILL');
+    expect(exit).toMatchObject({ code: 70, signal: null });
     expect(a.output()).toMatch(/not released, its handler still runs/);
-    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; killing the process/);
+    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
     expect(a.output()).not.toMatch(/worker exited|stopped$/m); // run() never returned
 
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
@@ -89,8 +89,8 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   test('a crashed lease thread kills an idle worker too', { timeout: 60_000 }, async ({ typescript }) => {
     const a = await typescript.worker(stuck(2000), { name: 'ts-crashing', env: crashKeeper('start', 300) });
     const exit = await a.waitForExit({ timeoutMs: 10_000 });
-    expect(exit.signal).toBe('SIGKILL');
-    expect(a.output()).toMatch(/the lease thread failed \(Error: injected lease thread crash\); killing the process/);
+    expect(exit).toMatchObject({ code: 71, signal: null }); // the lease-thread-failure exit status
+    expect(a.output()).toMatch(/the lease thread failed \(Error: injected lease thread crash\); exiting the process with status 71/);
   });
 
   test('a step function that ignores its signal after the handler unwound gets the process killed before a takeover', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
@@ -101,8 +101,8 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
 
     proxy.blackhole(); // renewals hang: the step and the handler give up, the step's function runs on
     const exit = await a.waitForExit({ timeoutMs: 15_000 });
-    expect(exit.signal).toBe('SIGKILL');
-    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; killing the process/);
+    expect(exit).toMatchObject({ code: 70, signal: null }); // the stuck-handler exit status
+    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
 
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');

@@ -1,0 +1,66 @@
+// Work that was aborted or abandoned keeps no lease alive: once only such code runs, the lease isn't
+// renewed, and code still running at the lease deadline, or 1 s after a suspension, ends the
+// process with status 70 (stuckHandler 'exit').
+
+import { expect, test } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
+
+const stuck = (lease: number, ...more: string[]): string[] => ['--queues', 'stuck', '--lease', String(lease), '--concurrency', '1', '--poll', '100', '--abandon', '500', ...more];
+
+test.describe('typescript sdk: aborted and abandoned work', () => {
+  test('a timed-out step whose function never settles, after the handler returned: no renewal, status 70 at the lease deadline, retried elsewhere', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(2000), { name: 'ts-zombie' });
+    const id = await enqueue(db, 'stuck', 'timeout_zombie', {});
+    await waitForEffect(fx, id, 'caught', { attempt: 1 });
+
+    // The handler returned 1 while the step's function runs on: the lease isn't renewed any more.
+    await sleep(300);
+    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await sleep(800); // more than a renewal interval (lease / 3)
+    const second = (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0];
+    if (second !== undefined) expect(second.expires_at.getTime()).toBe(first.expires_at.getTime());
+
+    const exit = await a.waitForExit({ timeoutMs: 10_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    expect((await taskEffects(fx, id)).find((e) => e.effect.endsWith('/caught'))?.detail).toBe('StepTimeoutError');
+
+    // The lease expires and another worker runs the task again.
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'hangs/start@1': 1, 'caught/done@1': 1, 'hangs/start@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test('a handler still running 1 s after its suspension ends the process with status 70, long before its lease deadline', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(20_000), { name: 'ts-sleepless' });
+    const id = await enqueue(db, 'stuck', 'sleepless', { ms: 10_000 });
+    const caught = await waitForEffect(fx, id, 'caught', { attempt: 1 });
+    expect(caught.detail).toBe('Suspended');
+
+    const exit = await a.waitForExit({ timeoutMs: 10_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/its handler still runs 1 s after the engine let go of the lease \(a suspension\); exiting the process with status 70/);
+    // Its code ran on for about the grace, not until the 20 s lease's deadline.
+    const ticks = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/tick'));
+    expect((ticks.at(-1)?.at.getTime() ?? 0) - caught.at.getTime()).toBeLessThan(1_500);
+    expect(ticks.length).toBeGreaterThan(3);
+
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect((await fxSummary(fx, id))['end/done@1']).toBeUndefined();
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(20_000, '--stuck', 'warn'), { name: 'ts-warned' });
+    const id = await enqueue(db, 'stuck', 'sleepless', { ms: 1_800 });
+    await a.waitForLine(/its handler still runs 1 s after the engine let go of the lease \(a suspension\); it may now run alongside another worker \(stuckHandler: 'warn'\)/, { timeoutMs: 10_000 });
+    await waitForEffect(fx, id, 'end', { attempt: 1 });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+
+    expect(a.running).toBe(true);
+    expect((await fxSummary(fx, id))['end/done@1']).toBe(1);
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+});

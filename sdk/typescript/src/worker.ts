@@ -49,7 +49,8 @@ export interface WorkerOptions {
   /**
    * A handler still running at its local lease deadline after it was aborted (it ignores its
    * AbortSignal, or blocks the event loop) could run alongside the worker that takes the task over.
-   * `exit` (the default) kills the process with SIGKILL from the lease thread first; `warn` only
+   * `exit` (the default) ends the process with status 70 from the lease thread first, also when it
+   * still runs 1 s after a suspension (the engine let go of the lease); `warn` only
    * logs it, at your risk: external effects then need idempotency keys or fencing tokens.
    */
   readonly stuckHandler?: StuckHandler;
@@ -334,7 +335,7 @@ export class Worker implements Runtime {
       if (abandoned) {
         this.logger.error(
           `task ${run.taskId}: ${outcome.abandoned ? 'the handler' : 'a step\'s function'} ignored its AbortSignal for ${this.abandonAfterMs} ms; ` +
-            (this.stuckHandler === 'exit' ? 'the process will be killed if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),
+            (this.stuckHandler === 'exit' ? 'the process will exit (status 70) if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),
           { taskId: run.taskId, epoch: claimed.epoch },
         );
       }
@@ -507,7 +508,7 @@ export class Worker implements Runtime {
 
   /**
    * Code that ignored its abort (its task not released, decision E) keeps the lease thread
-   * running: it kills the process at that lease's deadline unless the code settles first, so run()
+   * running: it ends the process (status 70) at that lease's deadline unless the code settles first, so run()
    * never returns while unprotected user code runs. With stuckHandler: warn, the wait ends at the
    * lease deadline, with an error.
    */
@@ -518,7 +519,7 @@ export class Worker implements Runtime {
     const tasks = [...live].map((r) => r.taskId).join(', ');
     const settled = Promise.all([...live].map((r) => r.settled()));
     if (this.stuckHandler === 'exit') {
-      this.logger.error(`stopping: code of task ${tasks} still runs after its abort; the process will be killed at its lease deadline unless it stops`);
+      this.logger.error(`stopping: code of task ${tasks} still runs after its abort; the process will exit (status 70) at its lease deadline unless it stops`);
       await settled;
       return;
     }

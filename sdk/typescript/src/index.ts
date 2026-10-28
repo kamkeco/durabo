@@ -20,4 +20,5 @@ export { ConsoleLogger, type ConsoleLoggerOptions, type LogFields, type Logger, 
 export { type MigrateOptions, sqlDir } from './migrate.ts';
 export { encodeJson, type JsonValue, PROTOCOL, type RetryPolicy } from './profile.ts';
 export type { CancelOutcome, TaskInfo, TaskState } from './sql.ts';
+export { EXIT_LEASE_THREAD_FAILED, EXIT_STUCK_HANDLER, type StuckHandler } from './lease-shared.ts';
 export { Worker, type WorkerOptions } from './worker.ts';

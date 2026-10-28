@@ -70,11 +70,20 @@ export function monoMs(): number {
   return Number(process.hrtime.bigint() / 1000n) / 1000;
 }
 
+/** No user code of the slot's run runs. */
+export const IDLE = 0;
+/** User code runs that the lease is renewed for: the handler, not aborted, and its step functions. */
+export const WORKING = 1;
+/** Only aborted user code runs, or step functions a settled handler left behind: never renewed for. */
+export const ABANDONED = 2;
+
 export interface SharedLeases {
   readonly words: Int32Array;
-  /** 1 while the slot's handler function runs (until its promise settles, even if abandoned). */
+  /** IDLE, WORKING or ABANDONED: user code runs until its promise settles, even once given up on. */
   readonly running: Int32Array;
   readonly renewed: BigInt64Array;
+  /** Monotonic microseconds by which user code must have settled once the engine let go of the lease (a suspension); 0 if none. */
+  readonly grace: BigInt64Array;
 }
 
 export function sharedLeases(buffer: SharedArrayBuffer, slots: number): SharedLeases {
@@ -82,12 +91,22 @@ export function sharedLeases(buffer: SharedArrayBuffer, slots: number): SharedLe
     words: new Int32Array(buffer, 0, slots),
     running: new Int32Array(buffer, slots * 4, slots),
     renewed: new BigInt64Array(buffer, slots * 8, slots),
+    grace: new BigInt64Array(buffer, slots * 16, slots),
   };
 }
 
 export function sharedBytes(slots: number): number {
-  return slots * 16;
+  return slots * 24;
 }
+
+/**
+ * Exit statuses, shared with the Python SDK: user code still runs at its local lease deadline, or
+ * past the grace after a suspension (stuckHandler 'exit'); the lease thread failed.
+ */
+export const EXIT_STUCK_HANDLER = 70;
+export const EXIT_LEASE_THREAD_FAILED = 71;
+/** How long user code may run on after the engine let go of its lease (a suspension). */
+export const SUSPENSION_GRACE_MS = 1000;
 
 /** What the lease thread does when a handler still runs at its local lease deadline. */
 export type StuckHandler = 'exit' | 'warn';
@@ -133,4 +152,5 @@ export type FromKeeper =
   | { readonly t: 'abort'; readonly slot: number; readonly gen: number; readonly reason: Reason }
   | { readonly t: 'removed'; readonly slot: number; readonly gen: number }
   | { readonly t: 'log'; readonly level: 'debug' | 'info' | 'warn' | 'error'; readonly message: string; readonly fields?: Record<string, unknown> }
+  | { readonly t: 'exit'; readonly code: number }
   | { readonly t: 'stopped' };

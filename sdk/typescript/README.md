@@ -126,26 +126,40 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   renew without an answer after `0.9 × lease / 3` has its socket destroyed. Lease states live in a
   `SharedArrayBuffer`, so the main thread checks them synchronously before every durable call, even
   when the thread's messages wait behind a blocked event loop. The thread failing (an uncaught
-  exception, an exit nobody asked for) kills the process at once, from the thread itself if the
-  main thread is blocked: nothing else would renew leases or kill a stuck handler.
+  exception, an exit nobody asked for) ends the process at once with status 71, from the thread
+  itself if the main thread is blocked: nothing else would renew leases or stop a stuck handler.
 - **Before user code starts**, at least half the lease must remain (a late claim reply, a slow
   prefetch); otherwise the task is dropped unrun and the reaper retries it.
 - **The attempt's user code** is the handler and every step function it started, including attempts
   a step gave up on (a timeout, an abort) and steps the handler didn't await: each counts as running
   until its promise settles. The task isn't completed, failed or handed back while any runs, and its
   lease slot isn't reused.
+- **Renewal stops for aborted and abandoned work:** a lease is renewed for the handler until it's
+  aborted (a step timeout aborts only that attempt; a lost lease, a cancellation or a stop abort the
+  handler) or settles, and for the step functions it starts meanwhile. Aborted code, and step
+  functions a settled handler left behind (one that outlived its step's timeout, a step nobody
+  awaited), keep no lease alive: they have until the current lease deadline to settle.
 - **Stuck handlers:** a handler or a step function can ignore its `AbortSignal`, and synchronous code
-  can't be preempted. If an aborted attempt's code still runs at its local lease deadline, the lease
-  thread kills the process (`SIGKILL`), so none of it runs once another worker can take over; `stuckHandler:
-  'warn'` only logs it, at your risk. Short of that, after a takeover every durable call of the old
-  attempt fails without running anything once it yields: external effects still need idempotency
-  keys or the fencing token.
+  can't be preempted. If such code still runs at its local lease deadline, the process exits with
+  status 70, so none of it runs once another worker can take over, and the task is retried
+  elsewhere once its lease expires. A suspension (a sleep) hands the task back at once, and another
+  worker may resume it right away: if the handler catches the suspension and still runs 1 s later,
+  the process exits the same way. External effects in that second that `ctx.ensureLease()`, an
+  idempotency key or the fencing token don't guard may overlap the next attempt. `stuckHandler:
+  'warn'` only logs, at your risk. Short of an exit, every durable call of an aborted or suspended
+  attempt fails without running anything.
+- **Exit statuses,** shared with the Python SDK: 70 when user code still runs at its local lease
+  deadline or 1 s after a suspension (`stuckHandler: 'exit'`), 71 when the lease thread fails; let
+  your supervisor restart the worker. A worker thread can't end the process itself: the lease
+  thread asks the main thread, then has the inspector run `process.exit` there (which interrupts
+  synchronous code; stderr then also says `Waiting for the debugger to disconnect...`), and sends
+  `SIGKILL` if the process is still there, all within the lease's last 250 ms.
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives handlers `shutdownGraceMs`, aborts the rest
   and releases their leases without using attempts. A second signal skips the grace period. Code
   that ignores the abort for `abandonAfterMs` isn't released (another worker could run the task
   beside it): its lease runs out, and `run()` doesn't return while it runs. The lease thread stays
-  up and kills the process at that lease's deadline unless the code stops first (with `stuckHandler:
-  'warn'`, `run()` returns at the deadline, logging that the code runs on unfenced).
+  up and ends the process (status 70) at that lease's deadline unless the code stops first (with
+  `stuckHandler: 'warn'`, `run()` returns at the deadline, logging that the code runs on unfenced).
 - **Connections:** a pool of `poolSize` (default `min(concurrency, 4) + 1`) plus one in the lease
   thread; the producer API has its own pool (4). Every connection has a connect timeout, a client-side
   query timeout, `statement_timeout`, `idle_in_transaction_session_timeout` and TCP keepalives, all
@@ -174,6 +188,9 @@ quote whatever your code put in it.
   wake-ups, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and Deno, a lint rule
   for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
 - `result()` polls.
+- The attempt's user code, for renewal and the exit rules, is the handler and the step functions it
+  starts. Timers, promises outside steps that nobody awaits, and threads or processes your code
+  starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops them.
 
 ## Development
 

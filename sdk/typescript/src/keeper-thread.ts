@@ -13,11 +13,15 @@
 // words (synchronously, before every durable call) and from 'abort' messages (to fire the
 // handler's AbortSignal once its event loop runs).
 //
-// This thread failing is fatal to the process: nothing else renews leases or kills a stuck
+// A lease is renewed only for work that wasn't aborted or abandoned (the `running` word): code
+// that ignores its abort, or step functions a settled handler left behind, have until the current
+// lease deadline to settle.
+//
+// This thread failing is fatal to the process: nothing else renews leases or stops a stuck
 // handler, so a handler could run on after another worker took its task over. An uncaught
-// exception, an unhandled rejection or an exit that `stop` didn't ask for kills the process from
-// here at once, even while a synchronous handler blocks the main thread (which also kills it when
-// it sees the thread go, in case this thread couldn't).
+// exception, an unhandled rejection or an exit that `stop` didn't ask for ends the process from
+// here at once with status 71, even while a synchronous handler blocks the main thread (which also
+// exits when it sees the thread go, in case this thread couldn't). See exitProcess.
 
 import { writeSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
@@ -25,8 +29,8 @@ import { parentPort, workerData } from 'node:worker_threads';
 import pg from 'pg';
 
 import {
-  CANCEL_REQUESTED, DEADLINE, type FromKeeper, genOf, type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases,
-  stateOf, type ToKeeper, transition, watched,
+  ABANDONED, ACTIVE, CANCEL_REQUESTED, DEADLINE, EXIT_LEASE_THREAD_FAILED, EXIT_STUCK_HANDLER, FINISHING, type FromKeeper, genOf, IDLE,
+  type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases, stateOf, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched,
 } from './lease-shared.ts';
 import { isTransient, sqlstate, transientDelay } from './dberrors.ts';
 import { describeThrown } from './safe.ts';
@@ -43,12 +47,19 @@ interface Held {
 const init = workerData as KeeperInit;
 const port = parentPort;
 if (port === null) throw new Error('keeper-thread.ts runs as a worker thread');
-const { words, running, renewed } = sharedLeases(init.buffer, init.slots);
+const { words, running, renewed, grace } = sharedLeases(init.buffer, init.slots);
 const intervalMs = init.leaseMs / 3;
 const callTimeoutMs = intervalMs * 0.9;
 const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
-// A handler still running this long after the last renewal was sent could outlive the lease.
-const stuckUs = BigInt(Math.floor((init.leaseMs - Math.min(250, init.leaseMs / 10)) * 1000));
+// A handler still running this long after the last renewal was sent could outlive the lease. The
+// margin left before the lease deadline is what exitProcess may spend.
+const marginMs = Math.min(250, init.leaseMs / 10);
+const stuckUs = BigInt(Math.floor((init.leaseMs - marginMs) * 1000));
+/** The steps of exitProcess: the main thread's own exit, then the inspector's, then SIGKILL. */
+const exitStepMs = Math.max(20, Math.floor(marginMs / 3));
+// Lets this thread run code in the main thread even while synchronous code blocks it (absent from
+// Node builds without the inspector: exitProcess then goes from the message to SIGKILL).
+const inspector = await import('node:inspector').catch(() => undefined);
 const held = new Map<number, Held>();
 /** Removed leases whose handler still runs: watched until it settles, then their slot is freed. */
 const zombies = new Set<number>();
@@ -57,10 +68,35 @@ let client: pg.Client | undefined;
 let dropped = false;
 let stopping = false;
 let wake: (() => void) | undefined;
+let exiting = false;
 
 function fatal(what: string): void {
+  exitProcess(EXIT_LEASE_THREAD_FAILED, `the lease thread failed (${what}); exiting the process with status ${EXIT_LEASE_THREAD_FAILED}: without it no lease is renewed or watched`);
+}
+
+/**
+ * Ends the whole process with `code`, whatever the main thread is doing. A worker thread can't
+ * exit the process itself: it asks the main thread (which exits at once if its event loop is
+ * free), then has the inspector run process.exit there (which interrupts synchronous code, even an
+ * Atomics.wait), and kills the process with SIGKILL if it's still there. This thread blocks until
+ * then: nothing else of it may run. Within the margin before the lease deadline.
+ */
+function exitProcess(code: number, line: string): void {
+  if (exiting) return;
+  exiting = true;
   try {
-    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: the lease thread failed (${what}); killing the process: without it no lease is renewed or watched\n`);
+    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${line}\n`);
+  } catch {
+    // stderr is gone: exit all the same
+  }
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  try {
+    port?.postMessage({ t: 'exit', code } satisfies FromKeeper);
+    Atomics.wait(pause, 0, 0, exitStepMs);
+    const session = inspector === undefined ? undefined : new inspector.Session();
+    session?.connectToMainThread();
+    session?.post('Runtime.evaluate', { expression: `process.exit(${code})` });
+    Atomics.wait(pause, 0, 0, exitStepMs);
   } finally {
     process.kill(process.pid, 'SIGKILL');
   }
@@ -69,7 +105,7 @@ function fatal(what: string): void {
 process.on('uncaughtException', (err) => fatal(describeThrown(err)));
 process.on('unhandledRejection', (err) => fatal(describeThrown(err)));
 process.on('exit', () => {
-  if (!stopping) fatal('it exited without being asked to');
+  if (!stopping && !exiting) fatal('it exited without being asked to');
 });
 
 function post(message: FromKeeper): void {
@@ -92,7 +128,7 @@ port.on('message', (message: ToKeeper) => {
       break;
     case 'remove': {
       const lease = held.get(message.slot);
-      if (lease !== undefined && lease.gen === message.gen && Atomics.load(running, message.slot) === 1) {
+      if (lease !== undefined && lease.gen === message.gen && Atomics.load(running, message.slot) !== IDLE) {
         zombies.add(message.slot); // its handler ignored the abort: keep watching it
         break;
       }
@@ -119,11 +155,15 @@ const watchdog = setInterval(() => {
       log('error', `task ${lease.taskId}: lease not renewed for ${seconds} s (2/3 of the lease); aborting its handler`, { taskId: lease.taskId, epoch: lease.epoch });
       post({ t: 'abort', slot: lease.slot, gen: lease.gen, reason: 'deadline' });
     }
-    if (Atomics.load(running, lease.slot) === 1 && now - since >= stuckUs) stuck(lease, now - since);
+    if (Atomics.load(running, lease.slot) !== IDLE) {
+        const until = Atomics.load(grace, lease.slot);
+      if (now - since >= stuckUs) stuck(lease, `lease not renewed for ${(Number(now - since) / 1e6).toFixed(2)} s and its handler still runs after the abort`);
+      else if (until !== 0n && now >= until) stuck(lease, `its handler still runs ${SUSPENSION_GRACE_MS / 1000} s after the engine let go of the lease (a suspension)`);
+    }
   }
   for (const slot of zombies) {
     const lease = held.get(slot);
-    if (lease === undefined || Atomics.load(running, slot) === 1) continue;
+    if (lease === undefined || Atomics.load(running, slot) !== IDLE) continue;
     zombies.delete(slot);
     held.delete(slot);
     post({ t: 'removed', slot, gen: lease.gen });
@@ -131,15 +171,15 @@ const watchdog = setInterval(() => {
 }, 50);
 
 /**
- * The handler still runs at its local lease deadline, after it was aborted: another worker may take
- * the task over at any moment. By default the whole process goes (SIGKILL: nothing more of the
- * handler runs, even if it blocks the main thread); `stuckHandler: 'warn'` only says so.
+ * User code still runs at its local lease deadline, after it was aborted or abandoned, or past the
+ * grace after a suspension: another worker may run the task at any moment. By default the whole
+ * process exits with status 70 (nothing more of it runs, even if it blocks the main thread);
+ * `stuckHandler: 'warn'` only says so.
  */
-function stuck(lease: Held, sinceUs: bigint): void {
-  const what = `task ${lease.taskId} (epoch ${lease.epoch}): lease not renewed for ${(Number(sinceUs) / 1e6).toFixed(2)} s and its handler still runs after the abort`;
+function stuck(lease: Held, why: string): void {
+  const what = `task ${lease.taskId} (epoch ${lease.epoch}): ${why}`;
   if (init.stuckHandler === 'exit') {
-    writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${what}; killing the process (stuckHandler: 'exit') before another worker can take over\n`);
-    process.kill(process.pid, 'SIGKILL');
+    exitProcess(EXIT_STUCK_HANDLER, `${what}; exiting the process with status ${EXIT_STUCK_HANDLER} (stuckHandler: 'exit') before another worker can take over`);
     return;
   }
   if (warned.has(lease)) return;
@@ -232,6 +272,17 @@ function apply(leases: readonly Held[], rows: ReadonlyArray<{ task_id: string; s
   }
 }
 
+/**
+ * Renewed only for work that may go on: not while only aborted code or abandoned step functions run
+ * (the main thread's word), nor while the handler runs after a cancellation or a stop it may not
+ * have seen yet. With no user code running, the worker's own calls keep it renewed.
+ */
+function forWork(slot: number, state: number): boolean {
+  const what = Atomics.load(running, slot);
+  if (what === ABANDONED) return false;
+  return what === IDLE || state === ACTIVE || state === FINISHING;
+}
+
 async function renewLoop(): Promise<void> {
   let nextUs = monoUs();
   let failures = 0;
@@ -240,7 +291,7 @@ async function renewLoop(): Promise<void> {
     if (stopping) break;
     const leases = [...held.values()].filter((l) => {
       const state = current(l);
-      return state !== undefined && renewable(state);
+      return state !== undefined && renewable(state) && forWork(l.slot, state);
     });
     if (leases.length === 0) {
       nextUs = monoUs() + BigInt(Math.floor(Math.min(intervalMs, 200) * 1000));

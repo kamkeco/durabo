@@ -1,7 +1,7 @@
 // A TypeScript SDK worker for the e2e tests: the tasks of tasks.ts, until SIGTERM or SIGINT.
 //
 //   node worker.ts [--queues a,b] [--lease ms] [--concurrency n] [--poll ms] [--grace ms]
-//                  [--abandon ms] [--page n] [--debug-values]
+//                  [--abandon ms] [--page n] [--debug-values] [--stuck exit|warn]
 
 import { parseArgs } from 'node:util';
 
@@ -17,6 +17,7 @@ const { values } = parseArgs({
     abandon: { type: 'string', default: '5000' },
     page: { type: 'string', default: '500' },
     'debug-values': { type: 'boolean', default: false },
+    stuck: { type: 'string', default: 'exit' },
   },
 });
 
@@ -29,6 +30,7 @@ const worker = app.worker({
   abandonAfterMs: Number(values.abandon),
   checkpointPage: Number(values.page),
   debugValues: values['debug-values'],
+  stuckHandler: values.stuck === 'warn' ? 'warn' : 'exit',
 });
 
 await worker.run();
