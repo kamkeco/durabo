@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import pg from 'pg';
 
-import { ADMIN_URL } from '../../fixtures/db.ts';
+import { ADMIN_URL, cleanupStaleDatabases } from '../../fixtures/db.ts';
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection, waitUntil, within } from '../../support/wait.ts';
@@ -105,5 +105,99 @@ test('dropping a database with pool connections still checked out neither crashe
     expect((await admin.query('select 1 from pg_database where datname = $1', [name])).rowCount).toBe(0);
   } finally {
     await admin.end();
+  }
+});
+
+const LEASE_OWNER = join(SCRIPTS_DIR, 'lease-owner.ts');
+
+/** The backends holding a lease on database `name`: shared locks (15016, hashtext(name)), see fixtures/db.ts. */
+async function leaseHolders(name: string): Promise<number[]> {
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  try {
+    const { rows } = await admin.query<{ pid: number }>(
+      `select pid from pg_locks
+        where locktype = 'advisory' and mode = 'ShareLock' and granted and objsubid = 2
+          and classid = 15016 and objid = hashtext($1)::oid
+          and database = (select oid from pg_database where datname = current_database())`,
+      [name],
+    );
+    return rows.map((row) => row.pid);
+  } finally {
+    await admin.end();
+  }
+}
+
+/** Ends the lease connection holding database `name`'s lease (a paused owner's), and waits until the lease is gone. */
+async function cutLeaseConnection(name: string): Promise<void> {
+  const holders = await leaseHolders(name);
+  expect(holders).toHaveLength(1);
+  await asAdmin(`select pg_terminate_backend(${holders[0]})`);
+  await waitUntil(async () => ((await leaseHolders(name)).length === 0 ? true : undefined), `the lease on ${name} should be gone`);
+}
+
+async function databaseExists(name: string): Promise<boolean> {
+  const admin = new pg.Client({ connectionString: ADMIN_URL });
+  await admin.connect();
+  try {
+    return (await admin.query('select 1 from pg_database where datname = $1', [name])).rowCount === 1;
+  } finally {
+    await admin.end();
+  }
+}
+
+test("the stale cleanup keeps a live run's idle database while that run's lease connection is cut", async ({ procs }) => {
+  const owner = await procs.node('owner', LEASE_OWNER, [], { ready: 'ready', stdin: true });
+  const name = /^ready (\S+)$/m.exec(owner.output('out'))?.[1] as string;
+  try {
+    // The owner is alive but stopped dead, and its leases went with its lease connection.
+    owner.pause();
+    await cutLeaseConnection(name);
+    // Old enough (olderThanMs 0), idle and unleased: only the owner's being alive keeps it.
+    expect(await cleanupStaleDatabases({ olderThanMs: 0, only: (n) => n === name, wait: true })).toEqual([]);
+    expect(await databaseExists(name)).toBe(true);
+
+    // Back, the owner takes its lease again, finds its database as it was, and goes on.
+    owner.resume();
+    await waitUntil(async () => ((await leaseHolders(name)).length === 1 ? true : undefined), 'the owner should take its lease back');
+    owner.write('query\n');
+    const queried = await owner.waitForLine(/^(ok|error .*)$/);
+    expect(queried.text).toBe('ok');
+    owner.write('drop\n');
+    expect((await owner.waitForLine(/^(dropped|error .*)$/, { after: queried.seq + 1 })).text).toBe('dropped');
+    expect(await owner.waitForExit()).toEqual({ code: 0, signal: null });
+    expect(owner.output('err')).not.toContain('lost the lease');
+  } finally {
+    if (owner.running) await owner.kill();
+    await asAdmin(`drop database if exists "${name}" with (force)`);
+  }
+});
+
+test('a run whose database was replaced while its lease connection was cut fails loudly and leaves it alone', async ({ procs }) => {
+  const owner = await procs.node('owner', LEASE_OWNER, [], { ready: 'ready', stdin: true });
+  const name = /^ready (\S+)$/m.exec(owner.output('out'))?.[1] as string;
+  try {
+    owner.pause();
+    await cutLeaseConnection(name);
+    // Meanwhile a cleanup that can't see the owner (an older harness's, one on another host) drops
+    // the idle database, and another is created under its name.
+    await asAdmin(`drop database "${name}"`);
+    await asAdmin(`create database "${name}"`);
+
+    // Back, the owner takes its lease again, finds another database, and says so.
+    owner.resume();
+    await owner.waitForLine(`lost the lease on database ${name} when its lease connection was cut, and the database was dropped and another created under its name`);
+    owner.write('query\n');
+    const queried = await owner.waitForLine(/^(ok|error .*)$/);
+    expect(queried.text).toMatch(new RegExp(`^error e2e: lost the lease on database ${name} `));
+    owner.write('drop\n');
+    const dropped = await owner.waitForLine(/^(dropped|error .*)$/, { after: queried.seq + 1 });
+    expect(dropped.text).toMatch(new RegExp(`^error e2e: lost the lease on database ${name} `));
+    expect(await owner.waitForExit()).toEqual({ code: 0, signal: null });
+    // The database under that name now isn't the owner's, and the owner left it alone.
+    expect(await databaseExists(name)).toBe(true);
+  } finally {
+    if (owner.running) await owner.kill();
+    await asAdmin(`drop database if exists "${name}" with (force)`);
   }
 });
