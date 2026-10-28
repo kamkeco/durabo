@@ -11,6 +11,7 @@ import logging
 
 import ripresa
 
+import tasks_replay  # noqa: F401 - registers its tasks on the app
 from tasks import app
 
 

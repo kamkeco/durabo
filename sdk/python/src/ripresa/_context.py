@@ -1,6 +1,8 @@
 """The durable API handlers use: ``Context`` for async handlers, ``SyncContext`` for sync ones.
 
-Every durable call takes the next sequence number in program order. On replay it returns the
+Every durable call takes the next sequence number in program order, synchronously when it is made:
+``ctx.step(...)`` checks its arguments, reserves its number and returns a coroutine, so whatever
+order coroutines are scheduled in, the numbers follow the calls. On replay it returns the
 checkpointed value without running anything; otherwise it runs, checkpoints, and returns the value
 *decoded from the checkpoint*, so a first run and a replay see exactly the same thing.
 """
@@ -131,7 +133,7 @@ class Context(_Base):
     """The durable API of an async handler."""
 
     @overload
-    async def step(
+    def step(
         self,
         name: str,
         fn: Callable[[], Awaitable[T]],
@@ -140,10 +142,10 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         timeout: float | None = None,
         returns: Any = None,
-    ) -> T: ...
+    ) -> Coroutine[Any, Any, T]: ...
 
     @overload
-    async def step(
+    def step(
         self,
         name: str,
         fn: Callable[[], T],
@@ -152,9 +154,9 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         timeout: float | None = None,
         returns: Any = None,
-    ) -> T: ...
+    ) -> Coroutine[Any, Any, T]: ...
 
-    async def step(
+    def step(
         self,
         name: str,
         fn: Callable[[], Any],
@@ -163,17 +165,33 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         timeout: float | None = None,
         returns: Any = None,
-    ) -> Any:
+    ) -> Coroutine[Any, Any, Any]:
         """Runs ``fn`` once and checkpoints its result; replays return the checkpoint.
 
         ``fn`` may be sync or async; sync code runs on the event loop, so use ``asyncio.to_thread``
         for blocking work. ``max_attempts`` retries in-process after ``retry`` delays (default
         exponential from 1 s). ``timeout`` (seconds) fails an attempt with ``StepTimeout``.
         ``returns`` is the type to decode the result into; by default the annotation of ``fn``.
+
+        The call itself checks its arguments and takes the step's sequence number, in program
+        order; the coroutine it returns runs the step when awaited (or scheduled as a task).
         """
         self._step_args(name, max_attempts)
+        seq = self._run.reserve()
+        return self._step(seq, name, fn, max_attempts, retry, timeout, returns)
+
+    async def _step(
+        self,
+        seq: int,
+        name: str,
+        fn: Callable[[], Any],
+        max_attempts: int,
+        retry: RetryPolicy | None,
+        timeout: float | None,
+        returns: Any,
+    ) -> Any:
         run = self._run
-        seq, found = await run.begin("step", name)
+        found = await run.lookup(seq, "step", name)
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
             return await self._replay(seq, name, found.value, tp)
@@ -221,22 +239,25 @@ class Context(_Base):
             await self._run.unreplayable(seq, name, inner)
         await self._run.undecodable(f"checkpoint {seq} (step {name!r})", CodecError(_NOT_ENVELOPE))
 
-    async def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
+    def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
         """Suspends the run for ``duration`` (seconds or a timedelta), measured by the database.
 
         The worker gives the task back; it resumes on any worker after the delay, replaying its
-        checkpoints. Nothing after this call runs in the current attempt.
+        checkpoints. Nothing after this call runs in the current attempt. Like every durable call,
+        it takes its sequence number when called.
         """
-        await self._sleep(name, None, duration_ms("duration", duration))
+        delay_ms = duration_ms("duration", duration)
+        check_text("sleep name", name, 255)
+        return self._sleep(self._run.reserve(), name, None, delay_ms)
 
-    async def sleep_until(self, when: datetime, *, name: str = "sleep") -> None:
+    def sleep_until(self, when: datetime, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
         """Suspends the run until ``when``, an aware datetime."""
         check_timestamp("when", when)
-        await self._sleep(name, when.astimezone(timezone.utc), None)
-
-    async def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         check_text("sleep name", name, 255)
-        seq, found = await self._run.begin("sleep", name)
+        return self._sleep(self._run.reserve(), name, when.astimezone(timezone.utc), None)
+
+    async def _sleep(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
+        found = await self._run.lookup(seq, "sleep", name)
         if found is None:
             await self._run.suspend(seq, name, wake_at, delay_ms)
         else:
@@ -298,7 +319,8 @@ class SyncContext(_Base):
         that is abandoned (not killed) when it times out."""
         self._step_args(name, max_attempts)
         run = self._run
-        seq, found = self._call(run.begin("step", name))
+        seq = run.reserve()
+        found = self._call(run.lookup(seq, "step", name))
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
             return self._replay(seq, name, found.value, tp)  # type: ignore[no-any-return]
@@ -355,7 +377,8 @@ class SyncContext(_Base):
 
     def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         check_text("sleep name", name, 255)
-        seq, found = self._call(self._run.begin("sleep", name))
+        seq = self._run.reserve()
+        found = self._call(self._run.lookup(seq, "sleep", name))
         if found is None:
             self._call(self._run.suspend(seq, name, wake_at, delay_ms))
         else:

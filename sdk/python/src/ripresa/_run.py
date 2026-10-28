@@ -1,14 +1,17 @@
 """One attempt of one task: replay state, sequence numbers and the fenced durable calls.
 
 Shared by ``Context`` (async handlers) and ``SyncContext`` (sync handlers); its coroutines always run
-on the worker's event loop. Durable operations get sequence numbers 0, 1, 2, ... in program order;
-a checkpoint at ``seq`` that holds another kind or name means the code diverged, and the task is
-quarantined with the difference.
+on the worker's event loop. Durable operations get sequence numbers 0, 1, 2, ... in program order:
+each is reserved synchronously when the call is made, before anything awaits, so the order the
+calls' coroutines first run in (``asyncio.as_completed`` schedules them in any order) doesn't
+matter. A checkpoint at ``seq`` that holds another kind or name means the code diverged, and the
+task is quarantined with the difference.
 """
 
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -59,7 +62,8 @@ class Run:
         self.rt = rt
         self.claimed = claimed
         self.lease = lease
-        self.seq = 0
+        self.seq = 0  # the next sequence number to reserve
+        self._seq_lock = threading.Lock()  # a sync handler's own threads may make durable calls
         self.halt: ControlFlow | None = None
         self.dropped = False  # admit() refused to start the handler
         # The database's time at the claim: from the claim itself once the engine returns it,
@@ -125,18 +129,27 @@ class Run:
                 self._more = False
             wlog.debug("task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
 
-    async def begin(self, kind: str, name: str) -> tuple[int, Checkpoint | None]:
-        """Takes the next sequence number; returns the checkpoint to replay, if there is one."""
+    def reserve(self) -> int:
+        """Takes the next sequence number, synchronously, when a durable call is made: in program
+        order, whenever its coroutine first runs. The call's arguments are checked before, so a
+        refused call takes none. Safe from any thread."""
         self.check()
-        seq = self.seq  # in program order: taken before anything awaits
-        self.seq += 1
+        with self._seq_lock:
+            seq = self.seq
+            self.seq += 1
+        return seq
+
+    async def lookup(self, seq: int, kind: str, name: str) -> Checkpoint | None:
+        """Once the call reserved at ``seq`` runs: the checkpoint to replay, if there is one. The
+        failures the handler survived so far are checkpointed first."""
+        self.check()
         await self.flush()
         if seq > self._loaded_through:
             await self.load(seq)
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
         if found is not None and (found.kind != kind or found.name != name):
             await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
-        return seq, found
+        return found
 
     async def returned(self) -> None:
         """The handler returned. If its history still holds operations it didn't replay (the code
