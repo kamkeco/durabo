@@ -5,6 +5,7 @@ import pg from 'pg';
 import { clientConfig, producerLimits, resolveUrl } from './conn.ts';
 import type { Context } from './context.ts';
 import { RipresaError, ResultTimeoutError, TaskCancelledError, TaskFailedError, ValueProfileError } from './errors.ts';
+import { borrowed, owned } from './dberrors.ts';
 import { childLogger, ConsoleLogger, describe, type Logger } from './log.ts';
 import { migrate, type MigrateOptions } from './migrate.ts';
 import {
@@ -108,11 +109,17 @@ export class TaskHandle<P, R> {
     if (options.deadlines !== undefined) deadlinesJson('deadlines', options.deadlines);
   }
 
-  /** Enqueues one task. With `client`, inside your transaction: a rollback removes the task. */
+  /**
+   * Enqueues one task. With `client`, inside your transaction: a rollback removes the task, and a
+   * serialization failure or deadlock (40001, 40P01) is yours to retry, with the whole transaction.
+   */
   async enqueue(payload: P, options: EnqueueOptions = {}): Promise<TaskRef<R>> {
     const item = this.item(payload, options);
-    const query = options.client ?? this.app.pool;
-    const { rows } = await query.query<{ task_id: string; created: boolean }>(ENQUEUE, [item.queue, item.task, item.payload, item.options]);
+    const params = [item.queue, item.task, item.payload, item.options];
+    const client = options.client;
+    const { rows } = client === undefined
+      ? await owned(() => this.app.pool.query<{ task_id: string; created: boolean }>(ENQUEUE, params))
+      : await borrowed(() => client.query<{ task_id: string; created: boolean }>(ENQUEUE, params));
     const row = rows[0];
     if (row === undefined) throw new RipresaError('enqueue returned no row');
     return new TaskRef<R>(this.app, row.task_id, row.created);
@@ -207,7 +214,7 @@ export class App {
     client.on('error', () => undefined);
     await client.connect();
     try {
-      const installed = await migrate(client, options);
+      const installed = await owned(() => migrate(client, options)); // one transaction, rerun whole
       childLogger(this.logger, 'client').info(installed ? 'installed the Ripresa engine' : 'the Ripresa engine is installed and compatible');
       return installed;
     } finally {
@@ -220,20 +227,22 @@ export class App {
     if (items.length === 0) return [];
     if (items.length > MAX_BATCH) throw new ValueProfileError('items', `at most ${MAX_BATCH} per call (got ${items.length})`);
     const body = `[${items.map((it) => `{"queue":${JSON.stringify(it.queue)},"task":${JSON.stringify(it.task)},"payload":${it.payload},"options":${it.options}}`).join(',')}]`;
-    const query = options.client ?? this.pool;
-    const { rows } = await query.query<{ idx: number; task_id: string; created: boolean }>(ENQUEUE_MANY, [body]);
+    const client = options.client;
+    const { rows } = client === undefined
+      ? await owned(() => this.pool.query<{ idx: number; task_id: string; created: boolean }>(ENQUEUE_MANY, [body]))
+      : await borrowed(() => client.query<{ idx: number; task_id: string; created: boolean }>(ENQUEUE_MANY, [body]));
     return rows.map((row) => new TaskRef<unknown>(this, row.task_id, row.created));
   }
 
   /** `cancelled` at once, `cancel_requested` for a running task, `already_finished` or `not_found`. */
   async cancel(taskId: string): Promise<CancelOutcome> {
-    const { rows } = await this.pool.query<{ status: CancelOutcome }>(CANCEL, [taskId]);
+    const { rows } = await owned(() => this.pool.query<{ status: CancelOutcome }>(CANCEL, [taskId]));
     return rows[0]?.status ?? 'not_found';
   }
 
   /** What the engine knows about a task, or null (unknown, or deleted by retention). */
   async info(taskId: string): Promise<TaskInfo | null> {
-    const { rows } = await this.pool.query<Record<string, unknown>>(TASK, [taskId]);
+    const { rows } = await owned(() => this.pool.query<Record<string, unknown>>(TASK, [taskId]));
     const row = rows[0];
     return row === undefined ? null : taskInfo(row);
   }

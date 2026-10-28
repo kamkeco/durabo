@@ -14,17 +14,24 @@ export class RipresaError extends Error {
   override name = 'RipresaError';
 }
 
-/** A value or an argument outside the engine's value profile, caught before any round trip. */
+/**
+ * A value or an argument outside the engine's value profile: caught client-side before any round
+ * trip, or rejected by the engine or PostgreSQL (`sqlstate` 22023, 22P02, 22P05, 22021, 22003,
+ * 22007 or 22008).
+ */
 export class ValueProfileError extends RipresaError {
   override name = 'ValueProfileError';
   /** The field, with the path to the bad value: `payload.items[3].price`. */
   readonly field: string;
   readonly problem: string;
+  /** The SQLSTATE, when the database rejected the value; absent for client-side checks. */
+  declare readonly sqlstate?: string;
 
-  constructor(field: string, problem: string) {
+  constructor(field: string, problem: string, sqlstate?: string) {
     super(`${field}: ${problem}`);
     this.field = field;
     this.problem = problem;
+    if (sqlstate !== undefined) Object.defineProperty(this, 'sqlstate', { value: sqlstate, enumerable: true, writable: false, configurable: true });
   }
 }
 

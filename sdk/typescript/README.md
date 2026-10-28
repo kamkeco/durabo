@@ -53,6 +53,11 @@ console.log(await ref.result(120_000));
   from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z inclusive, fraction included; sent in UTC.
   A task's `codec: { encode, decode }` can map or validate payloads (a throwing `decode` quarantines
   the task).
+- Engine errors: input the engine or PostgreSQL rejects (SQLSTATE 22023, 22P02, 22P05, 22021, 22003,
+  22007, 22008) is a `ValueProfileError` with its `sqlstate`. A serialization failure or deadlock
+  (40001, 40P01) reruns the SDK's own call (its own transaction) up to 5 times, 50 ms to 800 ms
+  apart, in the producer API, the worker, the lease thread and `migrate`; with `client`, it's raised
+  at once: your transaction is aborted, and rerunning all of it is yours to do.
 - `app.migrate()` installs `sql/ripresa` (read from the repository for now, or `RIPRESA_SQL_DIR`) when
   the database has no Ripresa; refuses a partial or foreign install and an unsupported protocol.
 

@@ -58,6 +58,21 @@ test.describe('typescript sdk: producers', () => {
     expect(by['year 0070']).toMatch(/options\.runAt: must be from 1970-01-01T00:00:00Z/);
   });
 
+  test('engine SQLSTATEs: rejected input is a ValueProfileError; 40001 and 40P01 rerun an SDK-owned call, never a caller\'s transaction', { timeout: 60_000 }, async ({ typescript }) => {
+    const out = lastJson((await typescript.run('producer.ts', ['sqlstates'])).stdout) as Array<Record<string, unknown>>;
+    expect(out).toHaveLength(18);
+    for (const row of out) {
+      const code = row.code as string;
+      if (code.startsWith('40')) {
+        // The SDK's own call is rerun with a fresh transaction; the caller's is theirs to retry.
+        const expected = row.via === 'pool' ? { ok: true, calls: 2 } : { name: 'error', sqlstate: code, profile: false, calls: 1 };
+        expect(row, `${code} via ${String(row.via)}`).toMatchObject(expected);
+      } else {
+        expect(row, `${code} via ${String(row.via)}`).toMatchObject({ name: 'ValueProfileError', sqlstate: code, profile: true, calls: 1 });
+      }
+    }
+  });
+
   test('array holes are stored as null and an own __proto__ key stays a key, in payloads and headers', { timeout: 60_000 }, async ({ typescript }) => {
     const out = lastJson((await typescript.run('producer.ts', ['shapes'])).stdout) as Array<{ case: string; payload?: unknown; headers?: unknown; name?: string }>;
     const by = Object.fromEntries(out.map((r) => [r.case, r]));

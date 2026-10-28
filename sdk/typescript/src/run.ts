@@ -364,6 +364,9 @@ export class Run {
       case 'conflict':
         this.lease.restore(previous);
         return this.diverged(seq, 'sleep', name, null);
+      case 'quarantined': // the checkpoint at seq is this sleep's but isn't a valid sleep: the engine quarantined the task
+        this.rt.logger.error(`task ${id} quarantined by the engine: the sleep checkpoint at seq ${seq} is corrupt`, { taskId: id, epoch: this.claimed.epoch });
+        throw this.ended(new Quarantined(id, `task ${id}: the sleep checkpoint at seq ${seq} is corrupt`));
       case 'lease_lost':
         return this.lose('sleep');
       default:

@@ -112,6 +112,35 @@ test.describe('typescript sdk: workers', () => {
     expect(worker.running).toBe(true);
   });
 
+  test('a worker reruns engine calls aborted by 40001 or 40P01, and turns rejected input into a ValueProfileError', { timeout: 60_000 }, async ({ db, typescript }) => {
+    // A trigger raises `code` on the first `times` inserts into a table, counting every insert.
+    const inject = async (table: string, code: string, times: number, message = 'injected'): Promise<void> => {
+      await db.query(`create sequence if not exists public.rp_${table}`);
+      await db.query(`create or replace function public.rp_${table}() returns trigger language plpgsql as $$
+        begin
+          if nextval('public.rp_${table}') <= ${times} then raise exception '${message}' using errcode = '${code}'; end if;
+          return new;
+        end $$`);
+      await db.query(`create or replace trigger rp_${table} before insert on ripresa.${table} for each row execute function public.rp_${table}()`);
+    };
+    const inserts = async (table: string): Promise<number> => Number((await db.one<{ n: string }>(`select last_value as n from public.rp_${table}`)).n);
+    await inject('attempts', '40P01', 1); // the claim's
+    await inject('checkpoints', '40001', 1); // the step's
+    const worker = await typescript.worker(['--queues', 'basic']);
+    const id = await enqueue(db, 'basic', 'add', { a: 2, b: 3 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: { sum: 5 }, failures: 0 });
+    expect([await inserts('attempts'), await inserts('checkpoints')]).toEqual([2, 2]);
+    expect(worker.output()).toMatch(/database call aborted \(SQLSTATE 40P01\); rerunning it/);
+    expect(worker.output()).toMatch(/database call aborted \(SQLSTATE 40001\); rerunning it/);
+
+    // Now every checkpoint is rejected as invalid input: a ValueProfileError, so no retry.
+    await inject('checkpoints', '22023', 1_000_000, 'p_value: rejected for the test');
+    const bad = await enqueue(db, 'basic', 'add', { a: 1, b: 1 }, { max_attempts: 3 });
+    await expect.poll(() => taskState(db, bad), { timeout: 20_000 }).toBe('failed');
+    expect(await taskRow(db, bad)).toMatchObject({ failures: 1, error: { type: 'ValueProfileError', message: 'p_value: rejected for the test' } });
+  });
+
   test('a worker whose slots are all busy still ticks: an expired lease is reaped', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     const busy = await enqueue(db, 'slots', 'hold', { ms: 30_000 });
     await typescript.worker(['--queues', 'slots', '--concurrency', '1']);

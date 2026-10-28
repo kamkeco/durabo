@@ -28,6 +28,7 @@ import {
   CANCEL_REQUESTED, DEADLINE, type FromKeeper, genOf, type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases,
   stateOf, type ToKeeper, transition, watched,
 } from './lease-shared.ts';
+import { isTransient, sqlstate, transientDelay } from './dberrors.ts';
 import { describeThrown } from './safe.ts';
 import { RENEW } from './sql.ts';
 
@@ -255,7 +256,13 @@ async function renewLoop(): Promise<void> {
       nextUs = sentUs + BigInt(Math.floor(intervalMs * 1000));
     } catch (err) {
       failures += 1;
-      log('warn', `lease renewal failed (attempt ${failures}): ${err instanceof Error ? err.message : String(err)}; reconnecting`);
+      if (isTransient(err)) {
+        // A serialization failure or deadlock aborted the renew's transaction: rerun it, same connection.
+        log('warn', `lease renewal aborted (SQLSTATE ${sqlstate(err)}, attempt ${failures}); rerunning it`);
+        nextUs = monoUs() + BigInt(Math.floor(Math.min(transientDelay(Math.min(failures, 5)), intervalMs / 3) * 1000));
+        continue;
+      }
+      log('warn', `lease renewal failed (attempt ${failures}): ${describeThrown(err)}; reconnecting`);
       drop();
       nextUs = monoUs() + BigInt(Math.floor(Math.min(100 * failures, intervalMs / 3) * 1000));
     }

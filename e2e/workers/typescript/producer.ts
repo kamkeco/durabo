@@ -1,10 +1,10 @@
 // Producer scenarios for the e2e tests; each prints one JSON line last.
 //
-//   node producer.ts rollback|commit|profile|shapes|many|results|migrate
+//   node producer.ts rollback|commit|profile|shapes|sqlstates|many|results|migrate
 
 import pg from 'pg';
 
-import { connect, type EnqueueOptions, RipresaError } from '../../../sdk/typescript/src/index.ts';
+import { connect, type EnqueueOptions, RipresaError, ValueProfileError } from '../../../sdk/typescript/src/index.ts';
 import { add, app, closeFx, hold } from './tasks.ts';
 
 const command = process.argv[2];
@@ -116,6 +116,53 @@ async function shapes(): Promise<void> {
   out(results);
 }
 
+/**
+ * Each SQLSTATE the engine documents, raised once by a trigger on ripresa.tasks, against an enqueue
+ * on the SDK's pool and on a caller's client in a transaction: what was thrown, and how many times
+ * the insert ran.
+ */
+async function sqlstates(): Promise<void> {
+  const admin = new pg.Client(app.url);
+  await admin.connect();
+  await admin.query('create sequence public.rp_injected');
+  const results = [];
+  for (const code of ['22023', '22P02', '22P05', '22021', '22003', '22007', '22008', '40001', '40P01']) {
+    for (const via of ['pool', 'client'] as const) {
+      await admin.query(`create or replace function public.rp_inject() returns trigger language plpgsql as $$
+        begin
+          if nextval('public.rp_injected') = 1 then raise exception 'injected: %', '${code}' using errcode = '${code}'; end if;
+          return new;
+        end $$`);
+      await admin.query('alter sequence public.rp_injected restart with 1');
+      await admin.query('drop trigger if exists rp_inject on ripresa.tasks');
+      await admin.query('create trigger rp_inject before insert on ripresa.tasks for each row execute function public.rp_inject()');
+      let outcome: Record<string, unknown>;
+      const client = new pg.Client(app.url);
+      await client.connect();
+      try {
+        if (via === 'pool') {
+          await add.enqueue({ a: 1, b: 1 });
+        } else {
+          await client.query('begin');
+          await add.enqueue({ a: 1, b: 1 }, { client });
+          await client.query('commit');
+        }
+        outcome = { ok: true };
+      } catch (err) {
+        if (via === 'client') await client.query('rollback');
+        outcome = { ...failure(err), sqlstate: (err as { sqlstate?: unknown; code?: unknown }).sqlstate ?? (err as { code?: unknown }).code, profile: err instanceof ValueProfileError };
+      } finally {
+        await client.end();
+      }
+      const calls = (await admin.query<{ n: string }>('select case when is_called then last_value else 0 end as n from public.rp_injected')).rows[0]?.n;
+      results.push({ code, via, ...outcome, calls: Number(calls) });
+    }
+  }
+  await admin.query('drop trigger rp_inject on ripresa.tasks');
+  await admin.end();
+  out(results);
+}
+
 async function many(): Promise<void> {
   const refs = await app.enqueueMany([
     add.item({ a: 1, b: 1 }, { idempotencyKey: 'k1' }),
@@ -156,6 +203,7 @@ const commands: Record<string, () => Promise<void>> = {
   commit: () => inTransaction('commit'),
   profile,
   shapes,
+  sqlstates,
   many,
   results,
   migrate,

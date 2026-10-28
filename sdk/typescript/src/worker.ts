@@ -11,6 +11,7 @@ import pg from 'pg';
 import type { App, TaskHandle } from './app.ts';
 import { clientConfig, isConnectionError, SDK_NAME, SDK_VERSION, workerLimits } from './conn.ts';
 import { Context } from './context.ts';
+import { isTransient, mapDbError, sqlstate, TRANSIENT_RETRIES, transientDelay } from './dberrors.ts';
 import { Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, Suspended, ValueProfileError, WorkerStopping } from './errors.ts';
 import { Leases } from './lease.ts';
 import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
@@ -177,21 +178,33 @@ export class Worker implements Runtime {
   }
 
   /**
-   * Runs one statement on the pool. Connection failures and statement timeouts are logged and
-   * retried, which is safe for every lease-owned call (they are fenced, and a repeated checkpoint
-   * returns `exists`). Claims and ticks pass `retries = 0`.
+   * Runs one statement on the pool: one engine call, one transaction. Connection failures and
+   * statement timeouts are logged and retried, which is safe for every lease-owned call (they are
+   * fenced, a repeated checkpoint returns `exists`, and OI-15 returns a finished attempt's recorded
+   * response); claims and ticks pass `retries = 0`. A serialization failure or a deadlock aborted
+   * the transaction: it is rerun, every call alike (dberrors.ts). Rejected input throws a
+   * ValueProfileError.
    */
   async fetch<T extends Record<string, unknown>>(sql: string, params: unknown[], retries = 3): Promise<T[]> {
     const pool = this.#pool;
     if (pool === undefined) throw new Error('the worker is not running');
-    for (let attempt = 0; ; attempt += 1) {
+    let reruns = 0;
+    for (let attempt = 0; ; ) {
       try {
         return (await pool.query<T>(sql, params)).rows;
       } catch (err) {
-        const retryable = isConnectionError(err) || (err as { code?: unknown }).code === '57014';
-        if (!retryable || attempt >= retries) throw err;
-        this.logger.warn(`database call failed (${describe(err)}); reconnecting, retry ${attempt + 1} of ${retries}`);
-        await sleep(200 * (attempt + 1));
+        if (isTransient(err) && reruns < TRANSIENT_RETRIES) {
+          reruns += 1;
+          const delay = transientDelay(reruns);
+          this.logger.warn(`database call aborted (SQLSTATE ${sqlstate(err)}); rerunning it in ${delay} ms, rerun ${reruns} of ${TRANSIENT_RETRIES}`);
+          await sleep(delay);
+          continue;
+        }
+        const retryable = isConnectionError(err) || sqlstate(err) === '57014';
+        if (!retryable || attempt >= retries) throw mapDbError(err);
+        attempt += 1;
+        this.logger.warn(`database call failed (${describe(err)}); reconnecting, retry ${attempt} of ${retries}`);
+        await sleep(200 * attempt);
       }
     }
   }
