@@ -45,7 +45,7 @@ test.describe('python sdk: control flow', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
 
     expect((await taskRow(db, id)).error).toMatchObject({
-      type: 'Nondeterminism',
+      type: 'nondeterminism',
       seq: 0,
       replayed: { kind: 'step', name: 'b' },
       recorded: { kind: 'step', name: 'a' },
@@ -64,7 +64,7 @@ test.describe('python sdk: control flow', () => {
       const id = await enqueue(db, 'flow', 'shrink', { secs: 0.2 });
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
       expect((await taskRow(db, id)).error).toMatchObject({
-        type: 'Nondeterminism',
+        type: 'nondeterminism',
         seq: 1,
         replayed: { kind: 'return' },
         recorded: { kind: 'step', name: 'b' },
@@ -83,7 +83,7 @@ test.describe('python sdk: control flow', () => {
 
     await expect.poll(() => taskState(db, bad), { timeout: 15_000 }).toBe('quarantined');
     await expect.poll(() => taskState(db, good), { timeout: 15_000 }).toBe('succeeded');
-    expect((await taskRow(db, bad)).error).toMatchObject({ type: 'CodecError', message: expect.stringMatching(/payload.*missing field 'cents'/) });
+    expect((await taskRow(db, bad)).error).toMatchObject({ type: 'undecodable_checkpoint', message: expect.stringMatching(/payload.*missing field 'cents'/) });
     expect((await taskRow(db, good)).result).toMatchObject({ sum: 5 });
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: can't decode the payload/);
   });

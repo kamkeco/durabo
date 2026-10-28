@@ -126,3 +126,24 @@ class Nondeterminism(Quarantined):
 
 class WorkerStopping(ControlFlow):
     """The worker is shutting down and released the task; it will run again elsewhere."""
+
+
+# The ``type`` the database stores for an error the SDK made (STATUS: conformance conventions): one
+# snake_case vocabulary, shared with the TypeScript SDK, in task errors, quarantine reasons and step
+# failure records. The classes keep their Python names; a user's exception is stored with its class's.
+NONDETERMINISM = "nondeterminism"
+UNDECODABLE_CHECKPOINT = "undecodable_checkpoint"  # a payload or a checkpoint this code can't decode
+UNKNOWN_TASK = "unknown_task"  # no handler for the claimed task
+VALUE_PROFILE = "value_profile"
+STEP_TIMEOUT = "step_timeout"
+SDK_ERROR_TYPES: dict[type[BaseException], str] = {ValueProfileError: VALUE_PROFILE, StepTimeout: STEP_TIMEOUT}
+"""The stored type of each SDK exception class a task error or a step failure record can hold."""
+SDK_ERROR_CLASSES: dict[str, type[Exception]] = {VALUE_PROFILE: ValueProfileError, STEP_TIMEOUT: StepTimeout}
+"""The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
+
+
+def stored_type(cls: type) -> str:
+    """The ``type`` an exception of class ``cls`` is stored with: the shared name of an SDK-made
+    error, the class's qualified name otherwise."""
+    shared = SDK_ERROR_TYPES.get(cls)
+    return shared if shared is not None else str(cls.__qualname__)

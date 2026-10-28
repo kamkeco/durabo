@@ -34,6 +34,7 @@ from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
 from ._context import Context, SyncContext
 from ._dberrors import call_async
 from ._errors import (
+    UNKNOWN_TASK,
     Cancelled,
     CodecError,
     ControlFlow,
@@ -539,7 +540,7 @@ class Worker:
         return status
 
     async def _quarantine_unknown(self, claimed: ClaimedTask) -> None:
-        reason = {"type": "UnknownTask", "message": f"worker {self.worker_id} has no handler for task {claimed.task!r}"}
+        reason = {"type": UNKNOWN_TASK, "message": f"worker {self.worker_id} has no handler for task {claimed.task!r}"}
         wlog.error("task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
         await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)))
 

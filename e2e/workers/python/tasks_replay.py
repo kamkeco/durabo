@@ -260,3 +260,31 @@ async def local_nonretryable(ctx: Context, p: dict[str, Any]) -> str:
         raise Stop("never retry")
 
     return await ctx.step("bad", stop)
+
+
+def _out_of_profile() -> dict[str, int]:
+    return {"n": 2**60}  # beyond 2**53 - 1: the value profile refuses the step's value
+
+
+@app.task("sdk_errors", queue="flow")
+async def sdk_errors(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
+    """Survives a step timeout and a step whose value the profile refuses, then sleeps: the replay
+    raises both again from their records, which carry the SDK's shared types. With ``fail``, a step
+    timeout after the sleep ends the handler, so the task's error is the SDK's too."""
+
+    async def hangs() -> None:
+        await asyncio.sleep(5)
+
+    seen: dict[str, str] = {}
+    for name, call in (
+        ("timeout", lambda: ctx.step("hangs", hangs, timeout=0.1)),
+        ("profile", lambda: ctx.step("big", _out_of_profile)),
+    ):
+        try:
+            await call()
+        except (ripresa.StepTimeout, ripresa.ValueProfileError) as exc:
+            seen[name] = type(exc).__name__
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    if p.get("fail"):
+        await ctx.step("hangs_again", hangs, timeout=0.1)
+    return seen

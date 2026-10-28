@@ -100,7 +100,7 @@ test.describe('python sdk: step failures', () => {
     await db.query(`update ripresa.checkpoints set value = jsonb_set(value, '{error,type}', '"GoneError"') where task_id = $1 and seq = 0`, [id]);
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     const row = await taskRow(db, id);
-    expect(row.error).toMatchObject({ type: 'Nondeterminism', seq: 0, recorded: { error: { module: 'builtins', type: 'GoneError' } } });
+    expect(row.error).toMatchObject({ type: 'nondeterminism', seq: 0, recorded: { error: { module: 'builtins', type: 'GoneError' } } });
     expect(row.error?.message).toBe("replay diverged at seq 0: step 'flaky' failed with builtins.GoneError, which this code can't raise again (the class can't be imported)");
     expect(await fxSummary(fx, id)).toEqual({ 'flaky/done@1': 1, 'rejects/done@1': 1 });
   });

@@ -28,7 +28,7 @@ import psycopg
 
 from ._codec import JSON
 from ._dberrors import db_message
-from ._errors import NonRetryable, StepError
+from ._errors import SDK_ERROR_CLASSES, NonRetryable, StepError, stored_type
 from ._failure import CUT, bounded, clean_text, traceback_of
 from ._profile import MAX_SAFE_INT
 
@@ -161,7 +161,7 @@ def _traceback(exc: BaseException) -> str:
 
 
 def _record(seen: _Seen, traceback: str | None) -> dict[str, JSON]:
-    err: dict[str, JSON] = {"type": seen.cls.__qualname__, "message": clean_text(seen.message)}
+    err: dict[str, JSON] = {"type": stored_type(seen.cls), "message": clean_text(seen.message)}
     err["module"] = seen.cls.__module__
     if _exact(list(seen.args)):
         err["args"] = list(seen.args)
@@ -236,7 +236,7 @@ def rebuild(error: Mapping[str, JSON], depth: int = 0) -> Exception | None:
     from its ``args`` when that gives the recorded message, otherwise an instance of a subclass of
     it created without calling ``__init__``; with the recorded attributes, data descriptors and
     cause chain. None when the class (or a cause's) can't be imported or the exception rebuilt."""
-    cls = _importable(error.get("module"), error.get("type"))
+    cls = _sdk_class(error) or _importable(error.get("module"), error.get("type"))
     if cls is None:
         return None
     message = error.get("message")
@@ -336,6 +336,14 @@ def _restore(exc: BaseException, state: list[tuple[str, object]]) -> bool:
         except BaseException:  # noqa: BLE001 - read-only: the record-time check sees the difference
             return False
     return True
+
+
+def _sdk_class(error: Mapping[str, JSON]) -> type[Exception] | None:
+    """The SDK's class for a record of an SDK-made error, stored with its shared type
+    (``step_timeout``): records made before the shared types name the class itself."""
+    name = error.get("type")
+    cls = SDK_ERROR_CLASSES.get(name) if isinstance(name, str) else None
+    return cls if cls is not None and error.get("module", cls.__module__) == cls.__module__ else None
 
 
 def _importable(module: JSON, qualname: JSON) -> type[Exception] | None:

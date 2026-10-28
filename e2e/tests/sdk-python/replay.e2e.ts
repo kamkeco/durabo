@@ -87,7 +87,7 @@ test.describe('python sdk: ctx.race', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     const row = await taskRow(db, id);
     expect(row.error).toMatchObject({
-      type: 'Nondeterminism',
+      type: 'nondeterminism',
       seq: 2,
       replayed: { kind: 'step', name: 'ripresa:race' },
       recorded: { note: 'the race recorded call 1 as its winner, and the code passes 1 calls' },
@@ -164,5 +164,21 @@ test.describe('python sdk: StepError retryability', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
     expect(await taskRow(db, id)).toMatchObject({ epoch: '1', failures: 1, error: { type: 'StepError' } });
     expect(await fxSummary(fx, id)).toEqual({ 'stop/done@1': 1 });
+  });
+
+  test('errors the SDK makes are stored with the shared snake_case types, and replay as its own classes', { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(WORKER);
+    const ok = await enqueue(db, 'flow', 'sdk_errors', { secs: 0.2 });
+    const failing = await enqueue(db, 'flow', 'sdk_errors', { secs: 0.2, fail: true }, { max_attempts: 1 });
+
+    await expect.poll(() => taskState(db, ok), { timeout: 20_000 }).toBe('succeeded');
+    // Epoch 2 caught both again, rebuilt from their records as the SDK's classes.
+    expect(await taskRow(db, ok)).toMatchObject({ epoch: '2', result: { timeout: 'StepTimeout', profile: 'ValueProfileError' } });
+    const rows = await checkpoints(db, ok);
+    expect(rows[0]?.value).toMatchObject({ error: { type: 'step_timeout', module: 'ripresa._errors', message: 'step timed out after 0.1 s' } });
+    expect(rows[1]?.value).toMatchObject({ error: { type: 'value_profile', module: 'ripresa._errors' } });
+
+    await expect.poll(() => taskState(db, failing), { timeout: 20_000 }).toBe('failed');
+    expect((await taskRow(db, failing)).error).toMatchObject({ type: 'step_timeout', message: 'step timed out after 0.1 s', module: 'ripresa._errors' });
   });
 });

@@ -44,7 +44,7 @@ test.describe('python sdk: error reports', () => {
       await python.worker(WORKER);
       const id = await enqueue(db, 'basic', 'big_result', { floats }, FIVE_ATTEMPTS);
       await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('failed');
-      expect(await taskRow(db, id)).toMatchObject({ failures: 1, epoch: '1', error: { type: 'ValueProfileError' } });
+      expect(await taskRow(db, id)).toMatchObject({ failures: 1, epoch: '1', error: { type: 'value_profile' } });
       // Checked before the round trip, measured as jsonb writes it: 1e-300 is 302 bytes there.
       expect((await taskRow(db, id)).error?.message).toMatch(/^result: \d+ bytes as JSON, more than 1048576$/);
       expect(await fxSummary(fx, id)).toEqual({ 'big_result/done@1': 1 });

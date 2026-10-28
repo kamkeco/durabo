@@ -25,6 +25,8 @@ from psycopg.types.json import Jsonb
 from ._codec import JSON, parse_datetime
 from ._conn import log
 from ._errors import (
+    NONDETERMINISM,
+    UNDECODABLE_CHECKPOINT,
     Cancelled,
     CodecError,
     ControlFlow,
@@ -176,7 +178,7 @@ class Run:
                 f" {found.kind} {found.name!r} there"
             )
             reason = {
-                "type": "Nondeterminism",
+                "type": NONDETERMINISM,
                 "message": message[:4000],
                 "seq": found.seq,
                 "replayed": {"kind": "return"},
@@ -329,7 +331,7 @@ class Run:
         error or the logs."""
         message = f"replay diverged at seq {seq}: the code ran {kind} {name!r}, the history has {recorded}"
         reason = {
-            "type": "Nondeterminism",
+            "type": NONDETERMINISM,
             "message": message[:4000],
             "seq": seq,
             "replayed": {"kind": kind, "name": name},
@@ -347,7 +349,7 @@ class Run:
             " which this code can't raise again (the class can't be imported)"
         )
         reason = {
-            "type": "Nondeterminism",
+            "type": NONDETERMINISM,
             "message": message[:4000],
             "seq": seq,
             "replayed": {"kind": "step", "name": name},
@@ -357,9 +359,9 @@ class Run:
 
     async def undecodable(self, what: str, exc: Exception) -> NoReturn:
         """A payload or checkpoint this code can't decode: quarantine this task alone (core
-        contract, section 6), so the rest of a claimed batch carries on."""
+        contract, section 6, ``undecodable_checkpoint``), so the rest of a claimed batch carries on."""
         message = f"can't decode the {what}: {exc}"
-        await self.quarantine({"type": type(exc).__name__, "message": message[:4000]}, Quarantined(message))
+        await self.quarantine({"type": UNDECODABLE_CHECKPOINT, "message": message[:4000]}, Quarantined(message))
 
     async def quarantine(self, reason: dict[str, Any], flow: Quarantined) -> NoReturn:
         wlog.error("task %s quarantined: %s", self.task_id, reason["message"])

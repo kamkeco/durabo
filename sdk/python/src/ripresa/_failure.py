@@ -15,6 +15,7 @@ import psycopg
 
 from ._codec import JSON
 from ._dberrors import db_message
+from ._errors import stored_type
 from ._profile import MAX_ERROR_BYTES, json_size
 
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
@@ -130,12 +131,13 @@ def _cut(err: dict[str, JSON], key: str, limit: int, *, keep_tail: bool) -> None
 
 
 def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dict[str, JSON]:
-    """The error object a worker reports for an exception: its type, message and module, and as
-    much of its traceback as fits in ``limit`` bytes of jsonb text."""
+    """The error object a worker reports for an exception: its type (an SDK-made error's shared
+    name, ``value_profile`` say), message and module, and as much of its traceback as fits in
+    ``limit`` bytes of jsonb text."""
     cls = type(exc)
     message = db_message(exc) if isinstance(exc, psycopg.Error) else message_of(exc)
     err: dict[str, JSON] = {
-        "type": clean_text(cls.__qualname__),
+        "type": clean_text(stored_type(cls)),
         "message": clean_text(message or cls.__name__),
         "module": clean_text(cls.__module__),
         "traceback": clean_text(traceback_of(exc)),
@@ -147,7 +149,7 @@ def minimal_error(exc: BaseException, refused: BaseException) -> dict[str, JSON]
     """What a worker reports when the engine refused an exception's full error object."""
     why = clean_text(describe(refused))
     return {
-        "type": clean_text(type(exc).__qualname__)[:200] or "Error",
+        "type": clean_text(stored_type(type(exc)))[:200] or "Error",
         "message": f"the engine refused this error's full report ({why[:1000]})",
     }
 
