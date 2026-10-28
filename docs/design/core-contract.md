@@ -40,6 +40,19 @@ Background: [`epics/README.md`](../../epics/README.md) (design rules), [E03](../
   | `RP001` | queue full: admission limit reached (E09) |
   | `RP002` | protocol mismatch: the caller speaks a protocol this schema doesn't |
 
+  Not every invalid input yields `22023`. Arguments are typed, and PostgreSQL decodes them before a function body runs, so input it can't decode fails with its own SQLSTATE, with nothing locked or written:
+
+  | SQLSTATE | Input |
+  |---|---|
+  | `22P02` | text that isn't JSON; a malformed `uuid`; a `bigint` or `int` argument that isn't an integer |
+  | `22P05` | `\u0000` in JSON text, which `jsonb` can't hold |
+  | `22021` | a NUL byte, or bytes that aren't UTF-8, in text |
+  | `22003` | an `int` or `bigint` argument beyond its type; a JSON number beyond `numeric`'s range, such as `1e-20000` |
+  | `22007` | a malformed `timestamptz` |
+  | `22008` | a `timestamptz` beyond PostgreSQL's range, such as year 294277 |
+
+  SDKs validate arguments client-side against the value profile, so they rarely send such input, and map these codes to the same value-profile error as `22023`. A typed `timestamptz` (`sleep`'s `p_wake_at`) without an offset would be read in the session's time zone, so SDKs always send ISO 8601 with an offset or `Z`.
+
 ## 2. Task states
 
 | State | Meaning | Lease | Claimable |

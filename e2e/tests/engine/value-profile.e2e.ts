@@ -195,6 +195,29 @@ test.describe('value profile', () => {
     expect(counts).toEqual({ tasks: '1', queues: ['q'], workers: '0' });
   });
 
+  test("input PostgreSQL can't decode fails before the function runs, with PostgreSQL's own SQLSTATE", async ({ db }) => {
+    const e = await Engine.open(db);
+    // Typed arguments are decoded before a function body runs, so these never reach the engine's
+    // checks: SDKs validate them client-side and map these codes to their value-profile error.
+    const DECODING: [string, string, unknown[], string][] = [
+      ['JSON text with \\u0000', ENQ, ['q', 'job', '{"a": "\\u0000"}', '{}'], '22P05'],
+      ['text that is not JSON', ENQ, ['q', 'job', '{"a": ', '{}'], '22P02'],
+      ['a JSON number past numeric', ENQ, ['q', 'job', '[1e-20000]', '{}'], '22003'],
+      ['text with a NUL byte', ENQ, ['q', 'job\u0000', '{}', '{}'], '22021'],
+      ['a uuid that is not one', COMPLETE, ['x', 1, TOKEN, '1'], '22P02'],
+      ['an epoch that is not an integer', COMPLETE, [ID, '1.5', TOKEN, '1'], '22P02'],
+      ['an int argument beyond int', CLAIM, [WORKER_A, 'q', j(CAPS), '2147483648', 10_000], '22003'],
+      ['a timestamp that is not one', SLEEP, [ID, 1, TOKEN, 0, 'nap', 'not a time', null], '22007'],
+      ['a timestamp beyond PostgreSQL', SLEEP, [ID, 1, TOKEN, 0, 'nap', '294277-01-01T00:00:00Z', null], '22008'],
+    ];
+    for (const [label, sql, params, code] of DECODING) {
+      const err = await sqlError(e.query(sql, params));
+      expect({ label, code: err?.code }).toEqual({ label, code });
+    }
+    const { tasks } = await e.one<{ tasks: string }>('select count(*) as tasks from ripresa.tasks');
+    expect(tasks).toBe('0');
+  });
+
   test('a fake clock outside the profile is rejected', async ({ db }) => {
     const e = await Engine.open(db);
     for (const value of ['infinity', 'not a time', '10000-01-01T00:00:00Z', '1969-12-31T00:00:00Z']) {
