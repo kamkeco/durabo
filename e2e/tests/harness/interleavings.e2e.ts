@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import pg from 'pg';
 
 import { ADMIN_URL } from '../../fixtures/db.ts';
-import { expect, test } from '../../fixtures/index.ts';
-import { backendPidOf } from '../../support/backends.ts';
+import { expect, test, type TestDb } from '../../fixtures/index.ts';
+import { backendPidOf, closeConnection } from '../../support/backends.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
-import { expectBlocked, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
+import { expectBlocked, Sessions, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
 import { rejection, within } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
@@ -207,4 +207,74 @@ test('a failed statement names its session', async ({ sessions }) => {
   const a = await sessions.open('alpha');
   const error = await rejection(a.query('select * from no_such_table'));
   expect(error.message).toContain('alpha: relation "no_such_table" does not exist');
+});
+
+test('a gate made by a second Sessions never takes the key of an open gate', async ({ db, sessions }) => {
+  const a = await sessions.gate('a');
+  await a.open();
+  const b = await new Sessions(db).gate('b');
+  expect(b.key).not.toEqual(a.key);
+  // Gate a is open, and no closed gate shares its key: its participants pass.
+  const participant = await sessions.open('participant');
+  await within(participant.query(a.sql), 5_000, 'passing open gate a');
+});
+
+test('a gate whose holder goes silent gives up on time, and isOpen stays true to the server', async ({ db, network, sessions }) => {
+  // The gate's holder connects through a proxy; everything else connects directly.
+  const proxy = await network.proxy({ name: 'holder', url: db.directUrl });
+  const opened: pg.Client[] = [];
+  const proxied: TestDb = {
+    ...db,
+    async session() {
+      const client = new pg.Client({ connectionString: proxy.url, connectionTimeoutMillis: 5_000 });
+      client.on('error', () => {});
+      opened.push(client);
+      await client.connect();
+      return client;
+    },
+  };
+  try {
+    const gate = await new Sessions(proxied).gate('silent');
+    await gate.open();
+    proxy.blackhole();
+    const started = Date.now();
+    const error = await rejection(within(gate.close({ timeoutMs: 20 }), 10_000, 'closing a gate whose holder is silent'));
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(error.message).toContain('gate silent: no answer from its holder');
+    // The partition heals: whatever the old holder sent arrives now, and must change nothing.
+    proxy.pass();
+    await gate.open();
+    expect(gate.isOpen).toBe(true);
+    const participant = await sessions.open('participant');
+    await within(participant.query(gate.sql), 5_000, 'passing the gate isOpen calls open');
+    // And it still works.
+    await gate.close({ timeoutMs: 5_000 });
+    const passing = participant.start(gate.sql);
+    await gate.waitForWaiters(1);
+    expect(passing.settled).toBe(false);
+    await gate.open();
+    await within(passing, 5_000, 'passing the gate opened again');
+  } finally {
+    proxy.pass();
+    await Promise.all(opened.map((client) => closeConnection(client)));
+  }
+});
+
+test('a gate call gives up at its deadline even while it waits for an earlier one', async ({ sessions }) => {
+  const gate = await sessions.gate('busy');
+  await gate.open();
+  // A participant inside a transaction past the gate: close() waits for it.
+  const inside = await sessions.open('inside');
+  await inside.begin();
+  await inside.query(gate.sql);
+  const slow = rejection(gate.close({ timeoutMs: 1_200 }));
+  const started = Date.now();
+  const quick = await rejection(gate.close({ timeoutMs: 20 }));
+  expect(Date.now() - started).toBeLessThan(600);
+  expect(quick.message).toBe('closing gate busy did not get its turn within 20 ms: an earlier open() or close() was still running');
+  expect((await slow).message).toBe(`gate busy did not close within 1200 ms: participants still inside a transaction past it: pid ${inside.pid}`);
+  expect(gate.isOpen).toBe(true);
+  await inside.rollback();
+  await gate.close({ timeoutMs: 5_000 });
+  expect(gate.isOpen).toBe(false);
 });

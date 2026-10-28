@@ -14,8 +14,9 @@ import { randomBytes } from 'node:crypto';
 import type pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
+import { backendPidOf, closeConnection, destroySocket, signalBackend } from './backends.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
-import { waitUntil, within } from './wait.ts';
+import { settlesWithin, waitUntil, within } from './wait.ts';
 
 /**
  * The first key of every gate's `pg_advisory_lock(int, int)`. Two-key advisory locks live apart
@@ -262,11 +263,35 @@ export class Session {
 }
 
 export interface GateOptions {
-  /** Give up after this many milliseconds. Default 10 s. */
+  /**
+   * Give up after this many milliseconds, counted from the call: the wait for an earlier open() or
+   * close() counts too. Default 10 s.
+   */
   readonly timeoutMs?: number;
 }
 
 const GATE_TIMEOUT_MS = 10_000;
+/**
+ * How long past its deadline open() or close() waits for the holder to answer, before it calls the
+ * outcome unknown (a holder in a blackhole): the server's own lock timeout answers well within it.
+ */
+const ANSWER_MARGIN_MS = 500;
+/** How long replacing a holder that gave no answer may take before the gate counts as broken. */
+const REPLACE_TIMEOUT_MS = 10_000;
+/**
+ * The first key of each gate's reservation: a lock its holder keeps for the gate's whole life, open
+ * or closed, so that no other gate (of another Sessions, or another process) takes its key.
+ */
+const GATE_RESERVATION = 15017;
+
+/** The last gate id handed out per database, shared by every Sessions of this process. */
+const lastGateIds = new Map<string, number>();
+
+function nextGateId(db: TestDb): number {
+  const id = (lastGateIds.get(db.name) ?? 0) + 1;
+  lastGateIds.set(db.name, id);
+  return id;
+}
 
 /**
  * An advisory-lock barrier. The test's holder session takes it exclusively; a participant waits at
@@ -276,15 +301,23 @@ const GATE_TIMEOUT_MS = 10_000;
  *
  * `open()` and `close()` are safe to repeat and to call at the same time: they run one at a time,
  * in call order, and opening an open gate (or closing a closed one) does nothing. Each gives up
- * after its `timeoutMs` (default 10 s).
+ * after its `timeoutMs` (default 10 s) counted from the call, and one that gives up while it waits
+ * for an earlier call never runs. A holder that doesn't answer at all (its connection is in a
+ * blackhole) leaves the outcome unknown: the call fails, and before the next one runs the holder is
+ * replaced. The old holder's backend is terminated, which gives its locks up, so the gate is open
+ * then, and isOpen says so.
  */
 export class Gate {
   readonly label: string;
   readonly id: number;
-  readonly #holder: pg.Client;
+  #holder: pg.Client;
   readonly #db: TestDb;
   #open = false;
   #queue: Promise<unknown> = Promise.resolve();
+  /** Settles once a holder that gave no answer has been replaced. Never rejects. */
+  #replacing: Promise<void> = Promise.resolve();
+  /** Why the gate is broken, when a holder couldn't be replaced: every later call fails with it. */
+  #broken: Error | undefined;
 
   constructor(db: TestDb, label: string, id: number, holder: pg.Client) {
     this.#db = db;
@@ -349,14 +382,9 @@ export class Gate {
 
   /** Lets every waiter through, and every later arrival until `close()`. Does nothing when open. */
   open(options: GateOptions = {}): Promise<void> {
-    return this.#inTurn(async () => {
+    return this.#inTurn('opening', options, async (deadline) => {
       if (this.#open) return;
-      const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
-      const { rows } = await within(
-        this.#holder.query<{ ok: boolean }>('select pg_advisory_unlock($1, $2) as ok', [...this.key]),
-        timeoutMs,
-        `opening gate ${this.label}`,
-      );
+      const { rows } = await this.#ask((holder) => holder.query<{ ok: boolean }>('select pg_advisory_unlock($1, $2) as ok', [...this.key]), deadline, 'opening');
       if (rows[0]?.ok !== true) throw new Error(`gate ${this.label}: the holder did not hold it`);
       this.#open = true;
     });
@@ -368,18 +396,14 @@ export class Gate {
    * Does nothing when closed.
    */
   close(options: GateOptions = {}): Promise<void> {
-    return this.#inTurn(async () => {
+    const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
+    return this.#inTurn('closing', options, async (deadline) => {
       if (!this.#open) return;
-      const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
-      const ms = Math.max(1, Math.ceil(timeoutMs));
+      const ms = Math.max(1, Math.ceil(deadline - Date.now()));
       try {
         // One implicit transaction: SET LOCAL bounds this wait only, and on a lock timeout the lock
         // isn't taken, so the gate is still open and nothing is left behind.
-        await within(
-          this.#holder.query(`set local lock_timeout = ${ms}; select pg_advisory_lock(${GATE_NAMESPACE}, ${this.id})`),
-          ms + 5_000,
-          `closing gate ${this.label}`,
-        );
+        await this.#ask((holder) => holder.query(`set local lock_timeout = ${ms}; select pg_advisory_lock(${GATE_NAMESPACE}, ${this.id})`), deadline, 'closing');
       } catch (error) {
         if ((error as { code?: string }).code !== '55P03') throw error;
         const inside = await this.inside().catch((): number[] => []);
@@ -391,11 +415,79 @@ export class Gate {
     });
   }
 
-  /** Runs open() and close() one at a time, in call order, so each sees the state the last one left. */
-  #inTurn(step: () => Promise<void>): Promise<void> {
-    const run = this.#queue.then(step);
-    this.#queue = run.catch(() => {});
-    return run;
+  /**
+   * Runs open() and close() one at a time, in call order, so each sees the state the last one left
+   * (and a holder replaced, if it gave no answer). A call still waiting for its turn at its deadline
+   * gives up, and never runs.
+   */
+  #inTurn(what: string, options: GateOptions, step: (deadline: number) => Promise<void>): Promise<void> {
+    const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
+    let started = false;
+    let gaveUp = false;
+    const turn = this.#queue.then(async () => {
+      await this.#replacing;
+      if (gaveUp) return;
+      started = true;
+      if (this.#broken !== undefined) throw this.#broken;
+      await step(deadline);
+    });
+    this.#queue = turn.catch(() => {});
+    let timer: NodeJS.Timeout | undefined;
+    const inLine = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        if (started) return;
+        gaveUp = true;
+        reject(new Error(`${what} gate ${this.label} did not get its turn within ${timeoutMs} ms: an earlier open() or close() was still running`));
+      }, timeoutMs);
+    });
+    return Promise.race([turn, inLine]).finally(() => clearTimeout(timer));
+  }
+
+  /**
+   * Runs `query` on the holder and waits for the answer until `deadline`, and ANSWER_MARGIN_MS more.
+   * No answer by then and the outcome is unknown: the call fails, and the holder is replaced before
+   * the next one runs, so that its statement can't take or give the lock later, behind isOpen's back.
+   */
+  async #ask<T>(query: (holder: pg.Client) => Promise<T>, deadline: number, what: string): Promise<T> {
+    const old = this.#holder;
+    const answer = query(old);
+    const waitMs = Math.max(0, deadline - Date.now()) + ANSWER_MARGIN_MS;
+    if (await settlesWithin(answer, waitMs)) return answer;
+    this.#replacing = this.#replace(old);
+    throw new Error(
+      `gate ${this.label}: no answer from its holder within ${waitMs} ms while ${what} it, so whether that happened is unknown; ` +
+        'the holder is being replaced, which leaves the gate open',
+    );
+  }
+
+  /** Cuts a holder that gave no answer off on both sides, and takes the gate's reservation on a new one. */
+  async #replace(old: pg.Client): Promise<void> {
+    try {
+      const pid = backendPidOf(old);
+      destroySocket(old);
+      if (pid !== undefined) {
+        // Its statement may still be on its way: ending the backend gives up whatever it holds or takes.
+        await signalBackend(this.#db.directUrl, pid, 'terminate').catch(() => false);
+        await waitUntil(
+          async (signal) => ((await this.#db.query('select 1 from pg_stat_activity where pid = $1', [pid], { signal })).length === 0 ? true : undefined),
+          `the old holder of gate ${this.label} (pid ${pid}) should end`,
+          { timeoutMs: REPLACE_TIMEOUT_MS },
+        );
+      }
+      const holder = await within(this.#db.session(), REPLACE_TIMEOUT_MS, `connecting a new holder for gate ${this.label}`);
+      const { rows } = await within(
+        holder.query<{ ok: boolean }>('select pg_try_advisory_lock($1, $2) as ok', [GATE_RESERVATION, this.id]),
+        REPLACE_TIMEOUT_MS,
+        `reserving gate ${this.label} again`,
+      );
+      if (rows[0]?.ok !== true) throw new Error('its key is reserved by someone else now');
+      await holder.query("select set_config('application_name', $1, false)", [`gate:${this.label}`]);
+      this.#holder = holder;
+      this.#open = true;
+    } catch (error) {
+      this.#broken = new Error(`gate ${this.label} is broken: its holder gave no answer, and replacing it failed: ${(error as Error).message}`);
+    }
   }
 }
 
@@ -404,7 +496,6 @@ export class Sessions implements EvidenceSource {
   readonly #db: TestDb;
   readonly #sessions: Session[] = [];
   readonly #gates: Gate[] = [];
-  #lastGateId = 0;
 
   constructor(db: TestDb) {
     this.#db = db;
@@ -439,32 +530,47 @@ export class Sessions implements EvidenceSource {
   }
 
   /**
-   * A closed gate, held by its own connection. Its id is reserved before anything is awaited, so
-   * gates made at the same time (`Promise.all`) get distinct keys, and a key another holder already
-   * has on this database is skipped rather than waited for. Gives up after `timeoutMs` (default 10 s).
+   * A closed gate, held by its own connection. Its id comes from a counter that every Sessions of
+   * this process shares per database, taken before anything is awaited, so gates made at the same
+   * time (`Promise.all`) get distinct keys; and the holder reserves its key on the server for the
+   * gate's whole life, open or closed, so a key that another gate (of any Sessions or process) has,
+   * or that anyone else holds, is skipped rather than shared or waited for. Gives up after
+   * `timeoutMs` (default 10 s).
    */
   async gate(label?: string, options: GateOptions = {}): Promise<Gate> {
-    let id = (this.#lastGateId += 1);
+    let id = nextGateId(this.#db);
     const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
     const what = `making gate ${label ?? `gate${id}`}`;
     const holder = await within(this.#db.session(), timeoutMs, what);
-    const take = async (key: number): Promise<boolean> => {
-      const { rows } = await within(
-        holder.query<{ ok: boolean }>('select pg_try_advisory_lock($1, $2) as ok', [GATE_NAMESPACE, key]),
-        timeoutMs,
-        what,
-      );
-      return rows[0]?.ok === true;
-    };
-    for (let tries = 1; !(await take(id)); tries += 1) {
-      if (tries >= 100) throw new Error(`${what}: the next 100 gate keys are all held by someone else`);
-      id = this.#lastGateId += 1;
+    try {
+      // The reservation, then the gate itself, closed; a key reserved or held elsewhere is skipped.
+      const take = async (key: number): Promise<boolean> => {
+        const { rows } = await within(
+          holder.query<{ ok: boolean }>(
+            `select case when not pg_try_advisory_lock($1, $3) then false
+                         when pg_try_advisory_lock($2, $3) then true
+                         else not pg_advisory_unlock($1, $3) end as ok`,
+            [GATE_RESERVATION, GATE_NAMESPACE, key],
+          ),
+          timeoutMs,
+          what,
+        );
+        return rows[0]?.ok === true;
+      };
+      for (let tries = 1; !(await take(id)); tries += 1) {
+        if (tries >= 100) throw new Error(`${what}: the next 100 gate keys are all held by someone else`);
+        id = nextGateId(this.#db);
+      }
+      const name = label ?? `gate${id}`;
+      await holder.query("select set_config('application_name', $1, false)", [`gate:${name}`]);
+      const gate = new Gate(this.#db, name, id, holder);
+      this.#gates.push(gate);
+      return gate;
+    } catch (error) {
+      // A lock taken late on it goes with the connection.
+      await closeConnection(holder);
+      throw error;
     }
-    const name = label ?? `gate${id}`;
-    await holder.query("select set_config('application_name', $1, false)", [`gate:${name}`]);
-    const gate = new Gate(this.#db, name, id, holder);
-    this.#gates.push(gate);
-    return gate;
   }
 
   get all(): readonly Session[] {
