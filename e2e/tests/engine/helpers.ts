@@ -278,10 +278,13 @@ export async function snapshot(e: Engine, id: string) {
   );
 }
 
-/** Waits until the database clock has passed a task's lease expiry. */
-export async function waitUntilLeaseExpired(db: TestDb, taskId: string): Promise<void> {
+/** Waits until the database clock has passed a task's lease expiry, as `session` sees the lease. */
+export async function waitUntilLeaseExpired(
+  session: { query<R extends pg.QueryResultRow>(text: string, params?: unknown[]): Promise<R[]> },
+  taskId: string,
+): Promise<void> {
   for (let i = 0; i < 500; i++) {
-    const rows = await db.query<{ past: boolean }>(
+    const rows = await session.query<{ past: boolean }>(
       'select clock_timestamp() > l.expires_at as past from ripresa.leases as l where l.task_id = $1',
       [taskId],
     );

@@ -4,26 +4,7 @@
 // and a call that waited computes and records its times from when it got the lock.
 
 import { expect, test } from '../../fixtures/index.ts';
-import type { TestDb } from '../../fixtures/index.ts';
-import {
-  Engine,
-  LEASE_OWNED,
-  type Lease,
-  lost,
-  pause,
-  snapshot,
-  waitUntilBlocked,
-  waitUntilLeaseExpired,
-} from './helpers.ts';
-
-/** Whether the task's lease is still live on the database clock. */
-async function leaseLive(db: TestDb, taskId: string): Promise<boolean> {
-  const rows = await db.query<{ live: boolean }>(
-    'select l.expires_at > clock_timestamp() as live from ripresa.leases as l where l.task_id = $1',
-    [taskId],
-  );
-  return rows[0]?.live ?? false;
-}
+import { Engine, LEASE_OWNED, type Lease, lost, pause, snapshot, waitUntilBlocked, waitUntilLeaseExpired } from './helpers.ts';
 
 test.describe('fence clock', () => {
   for (const [name, call] of LEASE_OWNED) {
@@ -32,8 +13,7 @@ test.describe('fence clock', () => {
       const holder = await Engine.openRealClock(db);
       await e.putQueue('q', { default_retry: { kind: 'fixed', delay_ms: 0 } });
       const id = await e.enqueue('q', 'job', {});
-      const a = await e.claimOne('q', { leaseMs: 1000 });
-      const before = await snapshot(e, id);
+      const a = await e.claimOne('q', { leaseMs: 60_000 });
       const pidA = await e.pid();
 
       // While A's lease is live, another session holds the task row, and A's call waits for it.
@@ -41,10 +21,13 @@ test.describe('fence clock', () => {
       await holder.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
       const pending = call(e, a);
       await waitUntilBlocked(db, pidA);
-      expect(await leaseLive(db, id)).toBe(true);
-
-      // The database clock passes the expiry while A waits. Nothing reaps the lease.
-      await waitUntilLeaseExpired(db, id);
+      // The lease now runs out 200 ms after A's call started waiting, so A's statement began while
+      // it was live however slowly this runs. The database clock passes it; nothing reaps it.
+      await holder.query("update ripresa.leases set expires_at = clock_timestamp() + interval '200 milliseconds' where task_id = $1", [
+        id,
+      ]);
+      const before = await snapshot(holder, id);
+      await waitUntilLeaseExpired(holder, id);
       await holder.query('commit');
 
       expect(await pending).toBe(lost(name));
