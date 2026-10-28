@@ -301,24 +301,60 @@ test.describe('value profile', () => {
     expect(failed.status).toBe('retry_scheduled');
     expect(await e.sleep(old!, 0, 'end', { wakeAt: '9999-12-31T00:00:00Z' })).toMatchObject({ status: 'suspended' });
 
-    // At the very end of the profile's range everything still processes: leases and retries clamp.
-    await e.setNow('9999-12-31T00:00:00Z');
-    const tick = await e.tick();
-    expect(tick.report.promote).toMatchObject({ errors: 0, quarantined: 0 });
+    // Within a lease of the end of the range everything still processes: computed times clamp to
+    // the bound, so a lease ends there, shorter than asked, and so do retries and sleeps.
+    const END = '9999-12-31T00:00:00.000Z';
+    await e.setNow('9999-12-30T23:30:00Z');
+    const near = await e.tick();
+    expect(near.report.promote).toMatchObject({ promoted: 2, errors: 0, quarantined: 0 });
+    // The first task's 100-year total deadline passed long ago.
+    expect(near.report.deadlines).toMatchObject({ failed: 1, errors: 0, quarantined: 0 });
+    for (const n of ['a', 'b', 'c']) await e.query(ENQ, [queue, task, j(n), j({ handler_version: 2_147_483_647 })]);
     const late = await e.claim(queue, { caps, limit: 10, leaseMs: 3_600_000 });
-    expect(late.length).toBeGreaterThan(0);
-    for (const c of late) expect(c.lease_expires_at.toISOString()).toBe('9999-12-31T00:00:00.000Z');
+    expect(late.map((c) => c.payload)).toEqual([3, 'a', 'b', 'c']);
+    for (const c of late) expect(c.lease_expires_at.toISOString()).toBe(END);
+    const renewed = await e.renew(late, 3_600_000);
+    expect(renewed.map((r) => [r.status, r.lease_expires_at?.toISOString()])).toEqual(late.map(() => ['ok', END]));
+    const [three, a, b, c] = late;
+    expect(await e.complete(three!, 'done before the end')).toBe('ok');
+    const retried = await e.fail(a!);
+    expect(retried.status).toBe('retry_scheduled');
+    expect(retried.retry_at!.getTime()).toBeLessThanOrEqual(Date.parse(END));
+    expect(await e.sleep(b!, 0, 'nap', { delayMs: 3_600_000 })).toEqual({ status: 'suspended', wake_at: new Date(END) });
+
+    // At the bound itself no lease can be live: one that ends at the bound is over. The running
+    // task's lease is lost, and tick reaps it, promotes what falls due at the bound and quarantines
+    // nothing. Ready tasks stay ready: there is no time left to run them in.
+    await e.setNow(END);
+    expect((await e.renew([c!], 3_600_000))[0]?.status).toBe('lost');
+    expect(await e.complete(c!, 'too late')).toBe('lease_lost');
     const end = await e.tick();
+    expect(end.report.running).toMatchObject({ reaped: 1 });
+    expect(end.report.promote).toMatchObject({ promoted: 4 });
     for (const job of ['promote', 'running', 'deadlines', 'retention']) {
-      expect({ job, errors: end.report[job]?.errors }).toEqual({ job, errors: 0 });
+      const { errors, quarantined = 0 } = end.report[job] ?? {};
+      expect({ job, errors, quarantined }).toEqual({ job, errors: 0, quarantined: 0 });
     }
-    const bounds = await e.one<{ bad: string }>(
-      `select count(*) as bad from ripresa.tasks
-       where run_at > '9999-12-31 00:00:00+00' or total_deadline_at > '9999-12-31 00:00:00+00'
-          or state = 'quarantined'`,
-    );
-    expect(bounds.bad).toBe('0');
+    const states = await e.query<{ state: string; n: string }>('select state, count(*) as n from ripresa.tasks group by state order by state');
+    expect(states).toEqual([
+      { state: 'failed', n: '1' },
+      { state: 'ready', n: '5' },
+      { state: 'succeeded', n: '1' },
+    ]);
   });
+
+  test(
+    'at the end of the range a claim mints no lease, since none could be live, and ready tasks stay ready',
+    { skip: "needs ws/hot-path's claim (200): a claim never mints a lease that is already over" },
+    async ({ db }) => {
+      const e = await Engine.open(db, '9999-12-31T00:00:00.000Z');
+      const id = await e.enqueue('q', 'job', {});
+      expect(await e.claim('q', { leaseMs: 1000 })).toEqual([]);
+      expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '0', failures: 0 });
+      const { report } = await e.tick();
+      expect(report.running).toMatchObject({ errors: 0, quarantined: 0 });
+    },
+  );
 
   test('an accepted value survives an SDK round trip: claimed, decoded, encoded and completed as the result', async ({
     db,

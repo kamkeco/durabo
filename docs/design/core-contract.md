@@ -131,7 +131,7 @@ What the engine accepts, every SDK can process (design rule 2). Each function va
 | queue and task names | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` |
 | step and wait names | any UTF-8 text without NUL, 1–255 bytes |
 | idempotency key | any UTF-8 text without NUL, 1–512 bytes |
-| timestamps | finite, from `1970-01-01T00:00:00Z` to `9999-12-31T00:00:00Z` inclusive, so every time zone still shows a year SDK date types can hold. In JSON options, ISO 8601 text with a UTC offset or `Z`. Times the engine computes (leases, retries, deadlines, delayed `run_at`) are clamped to the upper bound |
+| timestamps | finite, from `1970-01-01T00:00:00Z` to `9999-12-31T00:00:00Z` inclusive, so every time zone still shows a year SDK date types can hold. In JSON options, ISO 8601 text with a UTC offset or `Z`. Times the engine computes (leases, retries, deadlines, delayed `run_at`, sleeps) are clamped to the upper bound, and every time stored for a task, its lease and its attempts is within the range, by CHECK constraint too. **The upper horizon:** within a lease of the upper bound, `claim` and `renew` grant a lease that ends at the bound, shorter than asked, as `lease_expires_at` shows; at the bound itself no lease can be live, since one that ends there is already over: `claim` mints none and leaves ready tasks ready, `renew` returns `lost` and every other lease-owned call `lease_lost`, while `tick` still reaps, promotes and fails what falls due |
 | durations (`*_ms`) | integers from 0 to 3,153,600,000,000 (100 years) |
 | lease | 1,000 to 3,600,000 ms |
 | `max_attempts` | 1 to 1,000 |
