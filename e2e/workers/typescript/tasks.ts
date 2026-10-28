@@ -378,6 +378,20 @@ export const surviveThenFail = app.task<{ wait?: boolean }, string>('survive_the
   return seen;
 });
 
+/** A durable sleep of `ms`, then a return. */
+export const nap = app.task<{ ms: number }, string>('nap', { queue: 'flow' }, async (ctx, p) => {
+  await ctx.sleep(p.ms);
+  return 'awake';
+});
+
+/** A step value whose keys jsonb reorders: each run records the key order it saw, then sleeps once. */
+export const keyOrder = app.task<Record<string, never>, string[]>('key_order', { queue: 'flow' }, async (ctx) => {
+  const value = await ctx.step('obj', () => ({ name: 'x', b: 1, aa: 2 }));
+  await fx(ctx, 'keys', 'done', { fenced: false, detail: Object.keys(value) });
+  await ctx.sleep(100);
+  return Object.keys(value);
+});
+
 /** Promise.race of a slow and a fast step, then a sleep. */
 export const race = app.task<Record<string, never>, string>('race', { queue: 'flow' }, async (ctx) => {
   await Promise.race([

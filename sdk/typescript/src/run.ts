@@ -380,7 +380,8 @@ export class Run {
     switch (row?.status) {
       case 'stored':
         // As jsonb stores it (its key order too), as a replay reads it; an envelope is never null.
-        return row.value ?? (JSON.parse(json) as unknown);
+        // Without it, read the row back: the sent text has another key order (re-review R6).
+        return row.value ?? (await this.#readBack(seq));
       case 'exists':
         return row.value ?? null;
       case 'conflict':
@@ -390,6 +391,16 @@ export class Run {
       default:
         throw new RipresaError(`put_checkpoint returned ${String(row?.status)}`);
     }
+  }
+
+  /** The value of the checkpoint at `seq`, as jsonb stores it. */
+  async #readBack(seq: number): Promise<unknown> {
+    const rows = await this.rt.fetch<{ seq: number; value: unknown }>(CHECKPOINTS, [this.taskId, seq - 1, 1]);
+    const row = rows[0];
+    if (row === undefined || Number(row.seq) !== seq || row.value === null || row.value === undefined) {
+      throw new RipresaError(`task ${this.taskId}: put_checkpoint stored seq ${seq} without returning it, and it can't be read back`);
+    }
+    return row.value;
   }
 
   /** Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease. */

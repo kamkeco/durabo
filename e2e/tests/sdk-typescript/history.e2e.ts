@@ -1,0 +1,41 @@
+// Histories the engine returns in an unexpected form: a sleep checkpoint without a wake time, and a
+// put_checkpoint that reports `stored` without the stored value.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { enqueue, taskEffects, taskRow, taskState } from './support.ts';
+
+const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
+
+test.describe('typescript sdk: unexpected histories', () => {
+  test('a sleep checkpoint without a readable wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const ids = [await enqueue(db, 'flow', 'nap', { ms: 1500 }), await enqueue(db, 'flow', 'nap', { ms: 1500 })];
+    await typescript.worker(WORKER);
+    for (const id of ids) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('scheduled');
+    await db.query(`update ripresa.checkpoints set value = '{}'::jsonb where task_id = $1 and seq = 0`, [ids[0]]);
+    await db.query(`update ripresa.checkpoints set value = '{"wake_at": "soon"}'::jsonb where task_id = $1 and seq = 0`, [ids[1]]);
+
+    for (const id of ids) {
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+      expect((await taskRow(db, id)).error?.message).toMatch(/^can't decode the checkpoint 0 \(sleep "sleep"\)/);
+    }
+  });
+
+  test("a put_checkpoint that doesn't return the stored value: the first run reads it back, so it sees the replay's key order", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    // Rename the engine's function and wrap it, nulling the value it returns with `stored`.
+    await db.query('alter function ripresa_v1.put_checkpoint(uuid, bigint, uuid, int, text, text, jsonb) rename to put_checkpoint_unwrapped');
+    await db.query(`
+      create function ripresa_v1.put_checkpoint(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_kind text, p_name text, p_value jsonb)
+      returns table (status text, value jsonb) language sql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+        select o.status, case when o.status = 'stored' then null else o.value end
+        from ripresa_v1.put_checkpoint_unwrapped(p_task_id, p_epoch, p_lease_token, p_seq, p_kind, p_name, p_value) o
+      $$`);
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'key_order', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    // jsonb orders keys by length, then bytes: both runs see b, aa, name.
+    const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/keys')).map((e) => [e.attempt, e.detail]);
+    expect(seen).toEqual([[1, ['b', 'aa', 'name']], [2, ['b', 'aa', 'name']]]);
+    expect((await taskRow(db, id)).result).toEqual(['b', 'aa', 'name']);
+  });
+});

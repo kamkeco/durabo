@@ -281,8 +281,11 @@ export class Context {
     const { seq, found } = await run.begin('sleep', name);
     if (found !== undefined) {
       // Replayed: the sleep is over, unless the task runs again before its wake-up (a resumed task).
-      const stored = (found.value as { wake_at?: unknown } | null)?.wake_at;
+      const value = found.value;
+      const stored = typeof value === 'object' && value !== null && Object.hasOwn(value, 'wake_at') ? (value as { wake_at: unknown }).wake_at : undefined;
       const wake = typeof stored === 'string' ? Date.parse(stored) : Number.NaN;
+      // A record without a readable wake time isn't a sleep that ended: quarantine (re-review R5).
+      if (Number.isNaN(wake)) return run.undecodable(`checkpoint ${seq} (sleep ${JSON.stringify(name)})`, new Error('not {"wake_at": a timestamp}'));
       if (!(wake > run.claimedAtMs)) return;
     }
     // Steps still running (not awaited, or abandoned after a timeout) finish and checkpoint first,
