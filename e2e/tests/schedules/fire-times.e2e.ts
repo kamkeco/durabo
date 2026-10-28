@@ -1,0 +1,192 @@
+// Fire times: Ripresa computes them in SQL with PostgreSQL's time-zone database. These tests compare
+// every fire time over ten years (2016–2025) in 24 time zones with croner, an independent cron
+// implementation on Node's time-zone data, reconciled with Ripresa's daylight-saving rules
+// (oracle.ts explains how). Random expressions are seeded: RIPRESA_E2E_SEED replays them.
+
+import { expect, test } from '../../fixtures/index.ts';
+import type { TestDb } from '../../fixtures/index.ts';
+import { resolveSeed, Rng, SEED_ENV } from '../../support/random.ts';
+import { DAY, HOUR, MINUTE } from './helpers.ts';
+import { cronerFires, isFixedTime, localTime, offsetMs, reconcile, type Transition, transitions } from './oracle.ts';
+
+const START = Date.parse('2016-01-01T00:00:00Z');
+const END = Date.parse('2026-01-01T00:00:00Z');
+
+// Northern and southern daylight saving at 01:00, 02:00 and 03:00, at midnight (Havana, Santiago,
+// Asuncion, Sao Paulo until 2019, Tehran until 2022, Cairo), 30-minute (Lord Howe) and 2-hour
+// (Troll) shifts, quarter-hour offsets, Ramadan suspensions (Casablanca), zones that dropped
+// daylight saving (Sao Paulo, Mexico City, Tehran, Apia) or moved their offset (Volgograd, Almaty),
+// and zones without any (Phoenix, Kolkata).
+const ZONES = [
+  'America/New_York', 'America/Los_Angeles', 'America/Phoenix', 'America/Havana',
+  'America/Sao_Paulo', 'America/Santiago', 'America/Asuncion', 'America/St_Johns',
+  'America/Mexico_City', 'Europe/London', 'Europe/Berlin', 'Europe/Dublin', 'Europe/Volgograd',
+  'Asia/Tehran', 'Asia/Jerusalem', 'Asia/Almaty', 'Asia/Kolkata', 'Asia/Kathmandu',
+  'Australia/Sydney', 'Australia/Lord_Howe', 'Pacific/Chatham', 'Africa/Cairo', 'Antarctica/Troll',
+  'Africa/Casablanca',
+];
+
+// Fixed-time expressions every zone runs over the whole decade: the hours most zones change at.
+const FIXED = ['30 2 * * *', '30 1 * * *', '0 0 * * *'];
+
+const iso = (t: number) => new Date(t).toISOString();
+
+/** Ripresa's fire times of `expr` in `zone`, after `from` and before `to`: preview_schedule, in pages. */
+async function sqlFires(db: TestDb, expr: string, zone: string, from: number, to: number): Promise<number[]> {
+  const spec = JSON.stringify({ cron: expr, time_zone: zone });
+  const fires: number[] = [];
+  let after = iso(from);
+  for (;;) {
+    const rows = await db.query<{ fire_at: Date }>('select fire_at from ripresa_v1.preview_schedule($1, 1000, $2)', [spec, after]);
+    for (const row of rows) {
+      if (row.fire_at.getTime() >= to) return fires;
+      fires.push(row.fire_at.getTime());
+    }
+    const last = rows[rows.length - 1];
+    if (rows.length < 1000 || last === undefined) return fires;
+    after = last.fire_at.toISOString();
+  }
+}
+
+/** Where two fire-time lists first differ, with the neighbouring fire times; null when they agree. */
+function difference(zone: string, expr: string, ours: number[], theirs: number[]): string | null {
+  const n = Math.max(ours.length, theirs.length);
+  for (let i = 0; i < n; i += 1) {
+    if (ours[i] === theirs[i]) continue;
+    const show = (list: number[]) =>
+      list.slice(Math.max(0, i - 2), i + 3).map((t) => `${iso(t)} (${localTime(zone, t)})`).join(', ') || 'none';
+    return `${zone} "${expr}": fire #${i} differs (${ours.length} vs ${theirs.length} fires)\n    ripresa: ${show(ours)}\n    croner:  ${show(theirs)}`;
+  }
+  return null;
+}
+
+/**
+ * Both time-zone databases must describe the zone the same way, or a difference would be the data,
+ * not the algorithm: the offset every 6 hours, and at each transition and the second before it.
+ */
+async function sameZoneData(db: TestDb, zone: string, zoneTransitions: Transition[]): Promise<string | null> {
+  const probes = zoneTransitions.flatMap((t) => [t.at - 1000, t.at]);
+  for (let t = START - DAY; t <= END + DAY; t += 6 * HOUR) probes.push(t);
+  const rows = await db.query<{ at: Date; offset: number }>(
+    `select p.at, (extract(epoch from (p.at at time zone $1) - (p.at at time zone 'UTC')) * 1000)::float8 as offset
+       from unnest($2::timestamptz[]) as p (at)`,
+    [zone, probes.map(iso)],
+  );
+  for (const row of rows) {
+    const node = offsetMs(zone, row.at.getTime());
+    if (node !== row.offset) {
+      return `${zone} at ${row.at.toISOString()}: PostgreSQL's offset is ${row.offset} ms, Node's ${node} ms`;
+    }
+  }
+  return null;
+}
+
+/** A random cron field of values from `min` to `max`; `count` is how many values it allows. */
+function randomTimeField(rng: Rng, min: number, max: number, near: number[]): { text: string; count: number } {
+  const value = () => (near.length > 0 && rng.bool(0.6) ? rng.pick(near) : rng.int(min, max));
+  const kind = rng.weighted([['one', 6], ['two', 3], ['step', 1]] as const);
+  if (kind === 'one') return { text: String(value()), count: 1 };
+  if (kind === 'two') {
+    const a = value();
+    const b = value();
+    return a === b ? { text: String(a), count: 1 } : { text: `${Math.min(a, b)},${Math.max(a, b)}`, count: 2 };
+  }
+  const lo = rng.int(min, max - 1);
+  const step = rng.int(Math.ceil((max - lo) / 2), max - lo);
+  return { text: `${lo}-${max}/${step}`, count: Math.floor((max - lo) / step) + 1 };
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const DAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+
+/**
+ * A random expression with lists, ranges, steps, names and the day-of-month/day-of-week rule, at
+ * most two fire times a day, its hours drawn mostly from those zones change at.
+ */
+function randomCron(rng: Rng): string {
+  for (;;) {
+    const seconds = rng.bool(0.3) ? randomTimeField(rng, 0, 59, [0, 30, 59]) : null;
+    const minute = randomTimeField(rng, 0, 59, [0, 15, 30, 45, 59]);
+    const hour = randomTimeField(rng, 0, 23, [0, 1, 2, 3, 23]);
+    if ((seconds?.count ?? 1) * minute.count * hour.count > 2) continue;
+    const dom = rng.weighted([
+      ['*', 6], [String(rng.int(1, 31)), 1], [`${rng.int(1, 10)}-${rng.int(11, 31)}`, 1], [`*/${rng.int(2, 10)}`, 1],
+      [`1,15,${rng.int(28, 31)}`, 1],
+    ] as const);
+    const month = rng.weighted([
+      ['*', 6], [`${rng.pick(MONTHS.slice(0, 6))},${rng.pick(MONTHS.slice(6))}`, 2], ['MAR-NOV', 1], [`${rng.int(1, 4)}-12/3`, 1],
+    ] as const);
+    const dow = rng.weighted([
+      ['*', 6], ['MON-FRI', 1], [rng.pick(['0', '7', 'sun', 'SAT', '5']), 1], [`${rng.pick(DAYS)},${rng.pick(DAYS)}`, 1], ['*/2', 1],
+    ] as const);
+    return [seconds?.text, minute.text, hour.text, dom, month, dow].filter((part) => part !== undefined).join(' ');
+  }
+}
+
+test.describe('fire times', () => {
+  test('agree with croner on every fire time over ten years in 24 time zones', { timeout: 300_000 }, async ({ db }) => {
+    const { seed } = resolveSeed();
+    const rng = new Rng(seed);
+    console.log(`fire-time property test: seed ${seed}; replay with ${SEED_ENV}=${seed}`);
+    const failures: string[] = [];
+    let compared = 0;
+    for (const zone of ZONES) {
+      const zoneTransitions = transitions(zone, START - 2 * DAY, END + 2 * DAY);
+      const dataProblem = await sameZoneData(db, zone, zoneTransitions);
+      if (dataProblem !== null) throw new Error(`the time-zone databases disagree, so the comparison would test the data: ${dataProblem}`);
+      const zoneRng = rng.fork(zone);
+      for (const expr of [...FIXED, randomCron(zoneRng), randomCron(zoneRng)]) {
+        const raw = cronerFires(expr, zone, START, END);
+        const expected = reconcile(expr, raw, zoneTransitions, START, END);
+        if (isFixedTime(expr)) {
+          const changed = difference(zone, expr, expected, raw);
+          if (changed !== null) failures.push(`croner's fixed-time rules no longer match Ripresa's: ${changed}`);
+        }
+        const problem = difference(zone, expr, await sqlFires(db, expr, zone, START, END), expected);
+        if (problem !== null) failures.push(problem);
+        compared += expected.length;
+      }
+    }
+    expect(failures.map((failure) => `${failure}\n    (seed ${seed})`)).toEqual([]);
+    expect(compared).toBeGreaterThan(300_000);
+  });
+
+  test('agree with croner around every clock change of the decade, minute by minute', { timeout: 300_000 }, async ({ db }) => {
+    const failures: string[] = [];
+    let windows = 0;
+    for (const zone of ZONES) {
+      const zoneTransitions = transitions(zone, START - 2 * DAY, END + 2 * DAY);
+      const cases: { expr: string; from: number; to: number }[] = [];
+      for (const t of zoneTransitions.filter((x) => x.at > START && x.at < END)) {
+        // The local times the change skips or repeats, and one in the middle of them.
+        const lo = t.at + Math.min(t.before, t.after);
+        const mid = lo + Math.abs(t.after - t.before) / 2;
+        const at = (wall: number) => new Date(wall).toISOString();
+        const fixed = (wall: number) => `${at(wall).slice(17, 19)} ${Number(at(wall).slice(14, 16))} ${Number(at(wall).slice(11, 13))} * * *`;
+        cases.push(
+          { expr: '*/5 * * * *', from: t.at - 2 * HOUR, to: t.at + 2 * HOUR },
+          { expr: '*/30 * * * * *', from: t.at - 20 * MINUTE, to: t.at + 20 * MINUTE },
+          { expr: '0 10,40 * * * *', from: t.at - 3 * HOUR, to: t.at + 3 * HOUR },
+          { expr: fixed(lo), from: t.at - DAY, to: t.at + DAY },
+          { expr: fixed(mid), from: t.at - DAY, to: t.at + DAY },
+        );
+      }
+      const rows = await db.query<{ i: number; fire_at: Date }>(
+        `select w.i::int as i, p.fire_at
+           from unnest($1::jsonb[], $2::timestamptz[]) with ordinality as w (spec, after, i)
+           cross join lateral ripresa_v1.preview_schedule(w.spec, 1000, w.after) as p
+          order by w.i, p.fire_at`,
+        [cases.map((c) => JSON.stringify({ cron: c.expr, time_zone: zone })), cases.map((c) => iso(c.from))],
+      );
+      cases.forEach((c, index) => {
+        const ours = rows.filter((row) => row.i === index + 1 && row.fire_at.getTime() < c.to).map((row) => row.fire_at.getTime());
+        const raw = cronerFires(c.expr, zone, c.from, c.to);
+        const problem = difference(zone, `${c.expr}" from ${iso(c.from)} "`, ours, reconcile(c.expr, raw, zoneTransitions, c.from, c.to));
+        if (problem !== null) failures.push(problem);
+      });
+      windows += cases.length;
+    }
+    expect(failures).toEqual([]);
+    expect(windows).toBeGreaterThan(1500);
+  });
+});
