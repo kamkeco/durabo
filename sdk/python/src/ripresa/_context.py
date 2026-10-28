@@ -37,6 +37,8 @@ _current_step: contextvars.ContextVar[tuple[Run, int, str] | None] = contextvars
 )
 RESERVED_PREFIX = "ripresa:"
 """Step names starting with this are the SDK's own checkpoints (``ripresa:race``)."""
+RACE = "ripresa:race"
+"""The step checkpoint ``ctx.race`` writes: ``{"ok": index of the winner}``."""
 _DEFAULT_RETRY = RetryPolicy.exponential(1.0, max_delay=60.0)
 _NOT_ENVELOPE = 'not a step envelope: expected {"ok": value} or {"error": error object}'
 
@@ -197,7 +199,7 @@ class Context(_Base):
         """
         self._step_args(name, max_attempts)
         seq = self._run.reserve()
-        return self._step(seq, name, fn, max_attempts, retry, timeout, returns)
+        return self._run.register(self._step(seq, name, fn, max_attempts, retry, timeout, returns))
 
     async def _step(
         self,
@@ -268,14 +270,14 @@ class Context(_Base):
         self._outside_step("ctx.sleep")
         delay_ms = duration_ms("duration", duration)
         check_text("sleep name", name, 255)
-        return self._sleep(self._run.reserve(), name, None, delay_ms)
+        return self._run.register(self._sleep(self._run.reserve(), name, None, delay_ms))
 
     def sleep_until(self, when: datetime, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
         """Suspends the run until ``when``, an aware datetime."""
         self._outside_step("ctx.sleep_until")
         check_timestamp("when", when)
         check_text("sleep name", name, 255)
-        return self._sleep(self._run.reserve(), name, when.astimezone(timezone.utc), None)
+        return self._run.register(self._sleep(self._run.reserve(), name, when.astimezone(timezone.utc), None))
 
     async def _sleep(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         found = await self._run.lookup(seq, "sleep", name)
@@ -283,6 +285,83 @@ class Context(_Base):
             await self._run.suspend(seq, name, wake_at, delay_ms)
         else:
             await self._run.resleep(seq, name, found)
+
+    def race(self, *calls: Awaitable[T]) -> Coroutine[Any, Any, T]:
+        """Settles like the first of ``calls`` to settle, chosen once: the winner's index is
+        checkpointed (a step named ``ripresa:race``), and a replay waits for that same call,
+        whichever settles first then. ``asyncio.wait(return_when=FIRST_COMPLETED)`` and
+        ``asyncio.as_completed`` over durable calls may pick another winner on a replay, where
+        replayed calls settle at once, so use this instead (``asyncio.gather`` and ``TaskGroup``
+        don't depend on order and are fine).
+
+        ``calls`` are what this context's durable calls returned (``ctx.step``, ``ctx.sleep``,
+        ``ctx.race``), not started yet, or tasks running them. The race runs the coroutines as
+        tasks; the losers run on and checkpoint as usual (pass a task to await a loser later). A
+        failed winner makes the race raise its exception. Like every durable call, the race takes
+        its sequence number when called, after those of its calls.
+        """
+        self._outside_step("ctx.race")
+        run = self._run
+        if not calls:
+            raise ValueProfileError("ctx.race", "takes one or more durable calls")
+        seen: set[int] = set()
+        for i, call in enumerate(calls):
+            coro = call.get_coro() if isinstance(call, asyncio.Task) else call
+            if coro not in run.calls:
+                raise ValueProfileError(
+                    f"ctx.race calls[{i}]",
+                    "must be what a durable call of this context returned (ctx.step, ctx.sleep, ctx.race), or a task"
+                    " running it",
+                )
+            if id(coro) in seen:
+                raise ValueProfileError(f"ctx.race calls[{i}]", "is passed twice")
+            seen.add(id(coro))
+            if not isinstance(call, asyncio.Task) and _started(call):
+                raise ValueProfileError(f"ctx.race calls[{i}]", "has started already: pass the task running it")
+        return run.register(self._race(run.reserve(), calls))
+
+    async def _race(self, seq: int, calls: tuple[Awaitable[T], ...]) -> T:
+        run = self._run
+        loop = asyncio.get_running_loop()
+        futures: list[asyncio.Future[T]] = []
+        for call in calls:
+            if isinstance(call, asyncio.Task):
+                futures.append(call)
+            else:
+                owned = loop.create_task(cast("Coroutine[Any, Any, T]", call))
+                owned.add_done_callback(_retrieved)  # a loser's failure isn't "never retrieved"
+                futures.append(owned)
+        try:
+            found = await run.lookup(seq, "step", RACE)
+            if found is None:
+                done, _ = await asyncio.wait(futures, return_when=asyncio.FIRST_COMPLETED)
+                winner = next(i for i, future in enumerate(futures) if future in done)  # the first of a tie
+                run.check()  # the run stopped while waiting (a suspension, a lost lease): decide nothing
+                stored = await run.store(seq, "step", RACE, {"ok": winner})
+            else:
+                stored = found.value
+        except asyncio.CancelledError:
+            for future, call in zip(futures, calls):
+                if future is not call:
+                    future.cancel()  # the handler is aborted: so is the work the race started
+            raise
+        outcome, index = _envelope(stored)
+        if outcome != "ok" or not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            what = f"checkpoint {seq} (step {RACE!r})"
+            await run.undecodable(what, CodecError('not {"ok": the index of the winner}'))
+        if index >= len(futures):
+            note = f"the race recorded call {index} as its winner, and the code passes {len(futures)} calls"
+            await run.diverged(seq, "step", RACE, {"kind": "step", "name": RACE, "note": note})
+        return await futures[index]
+
+
+def _started(call: object) -> bool:
+    return inspect.getcoroutinestate(cast("Coroutine[Any, Any, Any]", call)) != inspect.CORO_CREATED
+
+
+def _retrieved(future: asyncio.Future[Any]) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 async def _invoke(run: Run, fn: Callable[[], Any], timeout: float | None) -> Any:

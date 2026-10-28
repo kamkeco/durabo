@@ -13,10 +13,11 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
+import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, NoReturn, Protocol, cast
+from typing import Any, NoReturn, Protocol, TypeVar, cast
 
 from psycopg.types.json import Jsonb
 
@@ -39,6 +40,7 @@ from ._lease import Lease
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
 
 wlog = log.getChild("worker")
+C = TypeVar("C")
 
 
 class Runtime(Protocol):
@@ -64,6 +66,7 @@ class Run:
         self.lease = lease
         self.seq = 0  # the next sequence number to reserve
         self._seq_lock = threading.Lock()  # a sync handler's own threads may make durable calls
+        self.calls: weakref.WeakSet[Any] = weakref.WeakSet()  # what durable calls returned: what ctx.race takes
         self.halt: ControlFlow | None = None
         self.dropped = False  # admit() refused to start the handler
         # The database's time at the claim: from the claim itself once the engine returns it,
@@ -138,6 +141,11 @@ class Run:
             seq = self.seq
             self.seq += 1
         return seq
+
+    def register(self, call: C) -> C:
+        """Remembers the coroutine a durable call returns, so ``ctx.race`` can tell it from others."""
+        self.calls.add(call)
+        return call
 
     async def lookup(self, seq: int, kind: str, name: str) -> Checkpoint | None:
         """Once the call reserved at ``seq`` runs: the checkpoint to replay, if there is one. The

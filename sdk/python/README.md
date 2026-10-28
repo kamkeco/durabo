@@ -69,6 +69,23 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 - `await ctx.step(name, fn, *, max_attempts=1, retry=None, timeout=None, returns=None)`: runs `fn`
   once and checkpoints its result; a replay returns the checkpoint without running `fn`. The first
   run also returns the value decoded from its checkpoint, so both see the same thing.
+- Durable calls take their sequence number **when they are made**, in program order: `ctx.step`,
+  `ctx.sleep` and `ctx.race` check their arguments, take the number and return a coroutine, which
+  runs the call when awaited or scheduled (`asyncio.gather`, `create_task`, `TaskGroup`). A call
+  its checks refuse takes no number. Durable calls belong to the handler: one made inside a step's
+  function raises `RipresaError` (a replay returns the step's checkpoint without running it). Step
+  names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
+- `await ctx.race(call, ...)`: settles like the first of these durable calls to settle (what
+  `ctx.step`, `ctx.sleep` or `ctx.race` of the same context returned, not started yet, or a task
+  running it), and records the winner's index as a step checkpoint named `ripresa:race`,
+  `{"ok": index}`, at its own number, taken at the call after its calls' numbers. A replay waits for
+  the recorded winner, whatever settles first then; code that passes fewer calls than the recorded
+  index is nondeterministic. A failed winner raises its exception. The race runs coroutines as
+  tasks; the losers run on and checkpoint as usual (pass a task to await a loser afterwards).
+- **Order-dependent combinators over durable calls are unsupported:**
+  `asyncio.wait(return_when=FIRST_COMPLETED)` may pick another winner on a replay, where replayed
+  calls settle at once, and `asyncio.as_completed` may yield them in another order; use `ctx.race`.
+  `asyncio.gather` and `TaskGroup` don't depend on order and are fine.
 - **Step failures.** A step's checkpoint is `{"ok": value}` or `{"error": error}`. A failure the
   handler survives (it catches what the step raised) is checkpointed before the handler's next
   durable operation or its completion, and a replay raises it again without running `fn`, so

@@ -77,3 +77,52 @@ def nested_durable_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, str]:
     out["reserved"] = _refused(lambda: ctx.step("ripresa:mine", lambda: 1))
     out["next"] = ctx.step("next", lambda: "ran")
     return out
+
+
+async def _after(ctx: Context, name: str, secs: float) -> str:
+    await asyncio.sleep(secs)
+    fx(ctx, name, "done")
+    return name
+
+
+async def _boom(ctx: Context) -> str:
+    fx(ctx, "boom", "done")
+    raise ValueError("boom")
+
+
+@app.task("race", queue="flow")
+async def race(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """ctx.race over a slow step (a task, awaited after the race) and a fast one; then a race whose
+    winner fails; then a sleep. The replay replays every step at once, so the first call in the list
+    would settle first there: the race waits for the recorded winner instead."""
+    slow = asyncio.create_task(ctx.step("slow", functools.partial(_after, ctx, "slow", 0.5)))
+    winner = await ctx.race(slow, ctx.step("fast", functools.partial(_after, ctx, "fast", 0)))
+    loser = await slow
+    late = asyncio.create_task(ctx.step("late", functools.partial(_after, ctx, "late", 0.3)))
+    try:
+        failed = await ctx.race(ctx.step("boom", functools.partial(_boom, ctx)), late)
+    except ValueError as exc:
+        failed = f"caught {exc}"
+    await late
+    foreign = asyncio.sleep(0)
+    refused = {
+        "empty": _refused(lambda: ctx.race()),
+        "foreign": _refused(lambda: ctx.race(foreign)),
+    }
+    foreign.close()
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return {"winner": winner, "loser": loser, "failed": failed, "refused": refused}
+
+
+@app.task("race_shrinks", queue="flow")
+async def race_shrinks(ctx: Context, p: dict[str, Any]) -> str:
+    """A race its second call won, replayed by code that passes it one call: nondeterminism."""
+    first = asyncio.create_task(ctx.step("a", functools.partial(_after, ctx, "a", 0.3)))
+    second = ctx.step("b", functools.partial(_after, ctx, "b", 0))
+    calls: list[Any] = [first, second] if ctx.epoch == 1 else [first]
+    if ctx.epoch > 1:
+        second.close()
+    winner = await ctx.race(*calls)
+    await first
+    await ctx.sleep(0.2)
+    return winner

@@ -59,3 +59,38 @@ test.describe('python sdk: replay', () => {
     expect((await checkpoints(db, sync)).map((c) => `${c.seq} ${c.name}`)).toEqual(['0 outer_sync', '1 next']);
   });
 });
+
+test.describe('python sdk: ctx.race', () => {
+  test('the winner is recorded as ripresa:race and a replay waits for it; a failed winner raises', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'race', { secs: 0.3 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const refusal = (field: string) => `ValueProfileError(${field})`;
+    expect(await taskRow(db, id)).toMatchObject({
+      epoch: '2',
+      result: { winner: 'fast', loser: 'slow', failed: 'caught boom', refused: { empty: refusal('ctx.race'), foreign: refusal('ctx.race calls[0]') } },
+    });
+    // Every step ran once, in epoch 1; the losers ran on and checkpointed as usual.
+    expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1, 'late/done@1': 1, 'boom/done@1': 1 });
+    const rows = await checkpoints(db, id);
+    expect(rows.map((c) => `${c.seq} ${c.kind} ${c.name}`)).toEqual([
+      '0 step slow', '1 step fast', '2 step ripresa:race', '3 step late', '4 step boom', '5 step ripresa:race', '6 sleep sleep',
+    ]);
+    expect(rows[2]?.value).toEqual({ ok: 1 });
+    expect(rows[4]?.value).toMatchObject({ error: { type: 'ValueError', message: 'boom' } });
+    expect(rows[5]?.value).toEqual({ ok: 0 });
+  });
+
+  test('a recorded winner the replaying code no longer passes is nondeterminism', { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'race_shrinks', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    const row = await taskRow(db, id);
+    expect(row.error).toMatchObject({
+      type: 'Nondeterminism',
+      seq: 2,
+      replayed: { kind: 'step', name: 'ripresa:race' },
+      recorded: { note: 'the race recorded call 1 as its winner, and the code passes 1 calls' },
+    });
+  });
+});
