@@ -7,6 +7,22 @@ import { enqueue, taskEffects, taskRow, taskState } from './support.ts';
 const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
 
 test.describe('typescript sdk: unexpected histories', () => {
+  test('step failures replay as native errors, and those JSON would change (-0, getters, shared objects) are StepErrors on both runs', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'failure_shapes', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    const step = (message: string): Record<string, unknown> => ({ name: 'StepError', message, native: true, negativeZero: false, hasList: false, alias: null });
+    const expected = [
+      { name: 'Error', message: 'plain', native: true, negativeZero: false, hasList: false, alias: null },
+      step('negative zero'),
+      step('array getter'),
+      step('aliases'),
+    ];
+    const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => [e.attempt, e.detail]);
+    expect(seen).toEqual([[1, expected], [2, expected]]);
+  });
+
   test('a sleep checkpoint without a readable wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {
     const ids = [await enqueue(db, 'flow', 'nap', { ms: 1500 }), await enqueue(db, 'flow', 'nap', { ms: 1500 })];
     await typescript.worker(WORKER);

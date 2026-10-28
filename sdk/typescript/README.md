@@ -73,9 +73,12 @@ console.log(await ref.result(120_000));
   running the step, and the handler sees what it saw the first time. A thrown string, safe number,
   boolean or `null` stays itself. Built-in errors, Ripresa's and classes registered with
   `registerError(Class, name?)` keep their class, name, message, own enumerable properties (exact
-  JSON values only), `cause` and `errors`. Anything else (an unregistered class, a symbol, a
-  `Date` property, a getter, a cycle, over 64 KiB) reaches the handler as a `StepError` (`type`,
-  `message`) on the first run too, with a warning naming the class to register. A checkpointed
+  JSON values only), `cause` and `errors`. A replay rebuilds them as native errors of their class
+  without running its constructor, so private fields (`#x`) and other state the constructor sets
+  don't come back: keep what a handler reads in public properties. Anything else (an unregistered
+  class, a symbol, a `Date` property, a getter, a cycle, an object two properties share, `-0`,
+  over 64 KiB) reaches the handler as a `StepError` (`type`, `message`; not retried if the original
+  was a `NonRetryableError`) on the first run too, with a warning naming the class to register. A checkpointed
   failure whose class isn't registered any more quarantines the task (nondeterminism). A failure
   that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
 - A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.

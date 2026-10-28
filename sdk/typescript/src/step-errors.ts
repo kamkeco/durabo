@@ -147,6 +147,8 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
   if (typeof name !== 'string' || typeof message !== 'string') throw new Inexact('a name or message that isn\'t a string');
   const out: Rec = { type: exact(name, 0, seen) as string, message: exact(message, 0, seen) as string, class: key };
   const properties: Array<[string, string]> = [];
+  /** Objects met in any property: one met twice is shared, and a replay would make two copies. */
+  const visited = new Set<object>();
   for (const k of Reflect.ownKeys(obj)) {
     if (typeof k === 'symbol') throw new Inexact('a property keyed by a symbol');
     const d = Object.getOwnPropertyDescriptor(obj, k) as PropertyDescriptor;
@@ -173,15 +175,18 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
     } else if (!d.enumerable) {
       throw new Inexact(`${label} isn't enumerable`);
     } else {
-      properties.push([k, JSON.stringify(exact(d.value, 0, new Set()))]);
+      properties.push([k, JSON.stringify(exact(d.value, 0, new Set(), visited))]);
     }
   }
   if (properties.length > 0) out.properties = properties;
   return out;
 }
 
-/** `value` if JSON carries it exactly (same types, same structure); throws Inexact otherwise. */
-function exact(value: unknown, level: number, seen: Set<object>): JsonValue {
+/**
+ * `value` if JSON carries it exactly (same types, same structure, no shared objects, no -0);
+ * throws Inexact otherwise. `seen` holds the path (cycles), `visited` everything met (sharing).
+ */
+function exact(value: unknown, level: number, seen: Set<object>, visited: Set<object> = new Set()): JsonValue {
   switch (typeof value) {
     case 'string':
       if (value.includes('\u0000') || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value)) {
@@ -190,6 +195,7 @@ function exact(value: unknown, level: number, seen: Set<object>): JsonValue {
       return value;
     case 'number':
       if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Inexact('a number JSON can\'t carry exactly');
+      if (Object.is(value, -0)) throw new Inexact('-0, which JSON carries as 0');
       return value;
     case 'boolean':
       return value;
@@ -202,13 +208,17 @@ function exact(value: unknown, level: number, seen: Set<object>): JsonValue {
   const obj = value as object;
   if (level >= MAX_DEPTH) throw new Inexact(`properties nested deeper than ${MAX_DEPTH}`);
   if (seen.has(obj)) throw new Inexact('a cycle in a property');
+  if (visited.has(obj)) throw new Inexact('an object or array held twice (a replay would make two copies)');
   seen.add(obj);
+  visited.add(obj);
   const proto = Object.getPrototypeOf(obj) as unknown;
   if (Array.isArray(obj) && proto === Array.prototype) {
     const out: JsonValue[] = [];
     for (let i = 0; i < obj.length; i += 1) {
-      if (!Object.hasOwn(obj, i)) throw new Inexact('a sparse array in a property');
-      out.push(exact((obj as unknown[])[i], level + 1, seen));
+      const d = Object.getOwnPropertyDescriptor(obj, i);
+      if (d === undefined) throw new Inexact('a sparse array in a property');
+      if (!('value' in d)) throw new Inexact('an array element that is a getter');
+      out.push(exact(d.value, level + 1, seen, visited));
     }
     if (Reflect.ownKeys(obj).length !== obj.length + 1) throw new Inexact('an array with extra properties');
     seen.delete(obj);
@@ -219,7 +229,7 @@ function exact(value: unknown, level: number, seen: Set<object>): JsonValue {
   for (const k of Reflect.ownKeys(obj)) {
     const d = typeof k === 'string' ? Object.getOwnPropertyDescriptor(obj, k) : undefined;
     if (d === undefined || !('value' in d) || !d.enumerable) throw new Inexact('an object with a getter, a symbol key or a hidden property');
-    Object.defineProperty(out, k, { value: exact(d.value, level + 1, seen), enumerable: true, writable: true, configurable: true });
+    Object.defineProperty(out, k, { value: exact(d.value, level + 1, seen, visited), enumerable: true, writable: true, configurable: true });
   }
   seen.delete(obj);
   return out;
@@ -240,7 +250,11 @@ export function rebuildFailure(rec: unknown, depth = 0): unknown {
   if (cls === undefined) throw new Unrebuildable(`its class ${typeof key === 'string' ? bounded(key, 200) : '?'} isn't registered (registerError)`);
   const type = typeof r.type === 'string' ? r.type : 'Error';
   const message = typeof r.message === 'string' ? r.message : '';
-  const err = Object.create(cls.prototype as object) as Error;
+  // A native error (util.types.isNativeError) of the class, without running its constructor (re-review
+  // R1): own enumerable properties, message, cause and errors come back; private fields can't.
+  const proto = cls.prototype as object;
+  const native = proto === Error.prototype || Object.prototype.isPrototypeOf.call(Error.prototype, proto);
+  const err = (native ? Reflect.construct(Error, [], cls) : Object.create(proto)) as Error;
   const define = (k: string, v: unknown, enumerable: boolean): void => {
     Object.defineProperty(err, k, { value: v, writable: true, configurable: true, enumerable });
   };

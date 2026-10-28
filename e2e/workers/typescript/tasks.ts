@@ -4,6 +4,7 @@
 // `done` (or `start`, `end`, `cancelled`) and the epoch as its attempt.
 
 import { setTimeout as delay } from 'node:timers/promises';
+import { types } from 'node:util';
 
 import pg from 'pg';
 
@@ -375,6 +376,40 @@ export const surviveThenFail = app.task<{ wait?: boolean }, string>('survive_the
     if (p.wait === true) await delay(10_000, undefined, { signal: ctx.signal });
     throw new Error('the handler failed');
   }
+  return seen;
+});
+
+/**
+ * Step failures JSON can't carry exactly (a -0, an array element that's a getter, an object held by
+ * two properties) and a plain Error, each caught; each run records what the handler saw, then sleeps.
+ */
+export const failureShapes = app.task<Record<string, never>, unknown[]>('failure_shapes', { queue: 'flow' }, async (ctx) => {
+  const shared = { k: 1 };
+  const makers: Array<() => unknown> = [
+    () => new Error('plain'),
+    () => Object.assign(new Error('negative zero'), { n: -0 }),
+    () => {
+      const list = [0];
+      let reads = 0;
+      Object.defineProperty(list, 0, { get: () => (reads += 1), enumerable: true });
+      return Object.assign(new Error('array getter'), { list });
+    },
+    () => Object.assign(new Error('aliases'), { a: shared, b: shared }),
+  ];
+  const seen: unknown[] = [];
+  for (const [i, make] of makers.entries()) {
+    try {
+      await ctx.step(`f${i}`, () => {
+        throw make();
+      });
+    } catch (err) {
+      rethrowControlFlow(err);
+      const e = err as Error & { n?: number; list?: unknown; a?: unknown; b?: unknown };
+      seen.push({ name: e.name, message: e.message, native: types.isNativeError(e), negativeZero: Object.is(e.n, -0), hasList: e.list !== undefined, alias: e.a === undefined ? null : e.a === e.b });
+    }
+  }
+  await fx(ctx, 'seen', 'done', { fenced: false, detail: seen });
+  await ctx.sleep(100);
   return seen;
 });
 
