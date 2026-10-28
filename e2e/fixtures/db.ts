@@ -28,8 +28,9 @@ import { settlesWithin, sleep } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
+/** RIPRESA_TEST_ADMIN_URL, or the server scripts/dev-postgres.sh looks for: 127.0.0.1:55440 (RIPRESA_DEV_PG_PORT). */
 export const ADMIN_URL =
-  process.env.RIPRESA_TEST_ADMIN_URL ?? 'postgresql://ripresa:ripresa@127.0.0.1:55440/postgres';
+  process.env.RIPRESA_TEST_ADMIN_URL ?? `postgresql://ripresa:ripresa@127.0.0.1:${process.env.RIPRESA_DEV_PG_PORT || '55440'}/postgres`;
 /** A pooler in front of the server, for the processes under test; undefined when they connect directly. */
 export const POOLER_URL = process.env.RIPRESA_TEST_POOLER_URL || undefined;
 
@@ -131,8 +132,8 @@ async function connectAdmin(applicationName = 'ripresa-e2e'): Promise<pg.Client>
   } catch (error) {
     const hint =
       process.env.RIPRESA_TEST_ADMIN_URL === undefined
-        ? 'scripts/e2e.sh starts it with scripts/dev-postgres.sh, which needs Docker running; ' +
-          'or point RIPRESA_TEST_ADMIN_URL at another PostgreSQL 16+ server'
+        ? 'scripts/e2e.sh uses whatever answers there, and starts the ripresa-dev-pg container only when nothing ' +
+          'does and Docker is available; or point RIPRESA_TEST_ADMIN_URL at another PostgreSQL 16+ server'
         : 'check RIPRESA_TEST_ADMIN_URL';
     const failure = new Error(`cannot reach the test PostgreSQL at ${redactUrl(ADMIN_URL)}: ${reasonOf(error)}. ${hint}.`);
     if (isPermanent(error)) unreachable = failure;

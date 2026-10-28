@@ -14,14 +14,18 @@ scripts/e2e.sh --grep "fenced"        # by title
 cd e2e && npm run typecheck           # type-check the tests and fixtures
 ```
 
-`scripts/e2e.sh` switches to Node 24, starts the shared `ripresa-dev-pg` container (PostgreSQL 17
-on 127.0.0.1:55440), and runs a preflight: it names the server, or stops the run with one line when
-the server can't be reached, and drops stale test databases. Any other argument goes to `e2e run`.
-Tests are never retried: in a correctness project a flaky pass is a bug report.
+`scripts/e2e.sh` switches to Node 24, finds the shared server, and runs a preflight: it names the
+server, or stops the run with one line when the server can't be reached, and drops stale test
+databases. Any other argument goes to `e2e run`. The server is whatever answers at 127.0.0.1:55440,
+wherever it runs: a PostgreSQL installed on the machine, or a container. Only when nothing answers
+there and Docker is available does `scripts/dev-postgres.sh` start the `ripresa-dev-pg` container
+(PostgreSQL 17, user and password `ripresa`); with neither, the run stops and says so. Tests are
+never retried: in a correctness project a flaky pass is a bug report.
 
 | Variable | Effect |
 |---|---|
-| `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; the container isn't started |
+| `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; nothing is looked for, or started, at 127.0.0.1:55440 |
+| `RIPRESA_DEV_PG_PORT` | Look for the default server on this port of 127.0.0.1 instead of 55440 (the container, when it's started, listens there) |
 | `RIPRESA_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
 | `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. Its lease is given up, so the stale cleanup drops it after 6 hours |
 | `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
