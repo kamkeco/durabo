@@ -29,7 +29,7 @@ from ._errors import (
     Suspended,
     WorkerStopping,
 )
-from ._failure import step_failure
+from ._failure import bounded, clean_json, step_failure
 from ._lease import Lease
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
 
@@ -228,6 +228,7 @@ class Run:
 
     async def quarantine(self, reason: dict[str, Any], flow: Quarantined) -> NoReturn:
         wlog.error("task %s quarantined: %s", self.task_id, reason["message"])
+        reason = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile, always
         rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))
         if first(rows[0] if rows else None) == "lease_lost":
             self.lose("quarantine")

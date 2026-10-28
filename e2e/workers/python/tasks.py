@@ -407,6 +407,21 @@ async def typed(ctx: Context, order: Order) -> Receipt:
     return Receipt(order_id=doubled.order_id, total=doubled.cents, lines=[order.cents, order.cents])
 
 
+@app.task("bad_error", queue="basic")
+async def bad_error(ctx: Context, p: dict[str, Any]) -> None:
+    """An exception whose report needs cleaning: a NUL, a lone surrogate, or 160 KB of emoji."""
+    fx(ctx, "bad_error", "done")
+    messages = {"nul": "nul\0error", "surrogate": "lone \ud800 surrogate", "emoji": "😀" * 40_000}
+    raise ripresa.NonRetryable(messages[p["kind"]])
+
+
+@app.task("big_result", queue="basic")
+async def big_result(ctx: Context, p: dict[str, Any]) -> list[Any]:
+    """A result over the value profile's 1 MiB: as strings, or as numbers jsonb writes out in full."""
+    fx(ctx, "big_result", "done")
+    return [1e-300] * 4000 if p.get("floats") else ["x" * 1024] * 1100
+
+
 @app.task("fails", queue="basic", max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))
 async def fails(ctx: Context, p: dict[str, Any]) -> None:
     fx(ctx, "fails", "done")

@@ -41,9 +41,10 @@ from ._errors import (
     ValueProfileError,
     WorkerStopping,
 )
+from ._failure import error_object, minimal_error
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._migrate import check_protocol
-from ._profile import MAX_BATCH, MAX_ERROR_BYTES, check_int, check_name, lease_ms
+from ._profile import MAX_BATCH, check_int, check_name, lease_ms
 from ._run import Run
 from ._sql import (
     ACKNOWLEDGE_CANCEL,
@@ -57,7 +58,6 @@ from ._sql import (
     RELEASE,
     TICK,
     ClaimedTask,
-    error_object,
     first,
 )  # fmt: skip
 
@@ -373,7 +373,20 @@ class Worker:
                 else:
                     final = await self._fail(run, exc)
                 return
-            status = await self._finish_call(run, COMPLETE, (Jsonb(result),))
+            try:
+                status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result))))[0])
+            except psycopg.DataError as refused:
+                # The engine refused the result: no retry can change that (spec issue OI-12).
+                why = refused.diag.message_primary or str(refused)
+                final = await self._fail(run, ValueProfileError("result", f"the engine refused it: {why}"))
+                return
+            except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
+                wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, exc)
+                status = None
+            if status == "lease_lost":
+                wlog.warning(
+                    "task %s: the lease was lost before its result was recorded (epoch %d)", run.task_id, claimed.epoch
+                )
             final = status == "ok"
             if status == "ok":
                 wlog.info("task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
@@ -410,9 +423,15 @@ class Worker:
     async def _fail(self, run: Run, exc: Exception) -> bool:
         """Reports a handler's exception; True when that ended the task."""
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
-        err = error_object(exc, limit=MAX_ERROR_BYTES // 2)
         try:
-            rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(err), retryable))
+            try:
+                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(error_object(exc)), retryable))
+            except psycopg.DataError as refused:
+                # Never expected (the error object is cleaned and bounded), never fatal either.
+                wlog.error(
+                    "task %s: the engine refused its error report (%s); reporting a minimal one", run.task_id, refused
+                )
+                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(minimal_error(exc, refused)), retryable))
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
             wlog.error(
                 "task %s failed (%s: %s) and reporting it failed too: %s", run.task_id, type(exc).__name__, exc, db_exc

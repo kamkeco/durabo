@@ -145,18 +145,3 @@ class ClaimedTask:
     def fence(self) -> tuple[uuid.UUID, int, Any]:
         """``(p_task_id, p_epoch, p_lease_token)`` for lease-owned calls."""
         return (self.task_id, self.epoch, self.lease_token)
-
-
-def error_object(exc: BaseException, limit: int = 60_000) -> dict[str, JSON]:
-    """The engine's error JSON for an exception: type, message, and as much traceback as fits."""
-    import traceback
-
-    message = str(exc) or type(exc).__name__
-    if len(message) > 8_000:
-        message = message[:8_000] + "…"
-    err: dict[str, JSON] = {"type": type(exc).__qualname__, "message": message, "module": type(exc).__module__}
-    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    room = limit - len(message) - 200
-    if room > 0:
-        err["traceback"] = tb if len(tb) <= room else "…" + tb[-room:]
-    return err

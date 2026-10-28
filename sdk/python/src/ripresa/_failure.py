@@ -87,6 +87,39 @@ def _cut(err: dict[str, JSON], key: str, limit: int, *, keep_tail: bool) -> None
     fits(lo)
 
 
+def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dict[str, JSON]:
+    """The error object a worker reports for an exception: its type, message and module, and as
+    much of its traceback as fits in ``limit`` bytes of jsonb text."""
+    cls = type(exc)
+    err: dict[str, JSON] = {
+        "type": clean_text(cls.__qualname__),
+        "message": clean_text(message_of(exc) or cls.__name__),
+        "module": clean_text(cls.__module__),
+        "traceback": clean_text(traceback_of(exc)),
+    }
+    return bounded(err, limit)
+
+
+def minimal_error(exc: BaseException, refused: BaseException) -> dict[str, JSON]:
+    """What a worker reports when the engine refused an exception's full error object."""
+    why = clean_text(f"{type(refused).__name__}: {message_of(refused)}")
+    return {
+        "type": clean_text(type(exc).__qualname__)[:200] or "Error",
+        "message": f"the engine refused this error's full report ({why[:1000]})",
+    }
+
+
+def clean_json(value: JSON) -> JSON:
+    """A copy of a JSON value with every string and key cleaned as ``clean_text`` does."""
+    if isinstance(value, str):
+        return clean_text(value)
+    if isinstance(value, list):
+        return [clean_json(item) for item in cast("list[object]", value)]
+    if isinstance(value, dict):
+        return {clean_text(str(key)): clean_json(item) for key, item in cast("dict[object, JSON]", value).items()}
+    return value
+
+
 def step_failure(exc: Exception) -> dict[str, JSON]:
     """The error object a step failure is checkpointed with."""
     cls = type(exc)

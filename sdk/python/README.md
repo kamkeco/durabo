@@ -119,6 +119,12 @@ pool_size=None, threads=None, stuck_handler="exit")`:
   lost lease and runs again elsewhere); run workers under a supervisor that restarts them.
   `stuck_handler="warn"` logs CRITICAL instead and lets the handler run on, at your risk. The
   watchdog is a Python thread: C code that holds the GIL longer than the margin delays it.
+- **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
+  `ValueProfileError` or a `CodecError`), reported as an error object with its type, message,
+  module and as much of its traceback as fits. Reports never fail: NUL and lone surrogates become
+  U+FFFD, the object is cut to the engine's 64 KiB (UTF-8 bytes of its JSON) with a "…" marker,
+  and should the engine still refuse it, a minimal one is reported. A result outside the value
+  profile (over 1 MiB, say) fails the task without a retry (spec issue OI-12).
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
   then aborts them and releases their leases without using up attempts. A second signal skips the
   grace period. A handler still running 5 s after the abort keeps its lease unreleased: it is no
