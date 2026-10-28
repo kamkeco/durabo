@@ -1,0 +1,184 @@
+-- Queues and retry policies.
+
+-- A retry policy, validated and normalized with every key present:
+--   {"kind": "none"}                         never retry
+--   {"kind": "fixed", "delay_ms"}            the same delay before every retry
+--   {"kind": "exponential", "base_ms", "factor", "max_ms", "jitter"}
+--       delay = min(max_ms, base_ms × factor^(failures − 1)), less up to jitter × delay at random.
+--       factor defaults to 2, max_ms to 7 days and jitter to 0.
+-- Every delay is at most 7 days.
+create function ripresa.check_retry(p_field text, p_value jsonb) returns jsonb
+language plpgsql stable parallel safe
+as $$
+declare
+  v_kind text;
+  v jsonb;
+  v_base bigint;
+  v_factor numeric := 2;
+  v_max bigint := ripresa.max_retry_delay_ms();
+  v_jitter numeric := 0;
+begin
+  if p_value is null or jsonb_typeof(p_value) <> 'object' then
+    perform ripresa.invalid(p_field, 'must be a retry policy object with a "kind"');
+  end if;
+  if jsonb_typeof(p_value -> 'kind') = 'string' then
+    v_kind := p_value ->> 'kind';
+  end if;
+  if v_kind = 'none' then
+    perform ripresa.check_options(p_field, p_value, array['kind']);
+    return '{"kind": "none"}'::jsonb;
+  elsif v_kind = 'fixed' then
+    perform ripresa.check_options(p_field, p_value, array['kind', 'delay_ms']);
+    return jsonb_build_object('kind', 'fixed', 'delay_ms',
+      ripresa.json_int(p_field || '.delay_ms', ripresa.opt(p_value, 'delay_ms'), 0, ripresa.max_retry_delay_ms()));
+  elsif v_kind = 'exponential' then
+    perform ripresa.check_options(p_field, p_value, array['kind', 'base_ms', 'factor', 'max_ms', 'jitter']);
+    v_base := ripresa.json_int(p_field || '.base_ms', ripresa.opt(p_value, 'base_ms'), 0, ripresa.max_retry_delay_ms());
+    v := ripresa.opt(p_value, 'factor');
+    if v is not null then
+      v_factor := ripresa.json_number(p_field || '.factor', v, 1, 10);
+    end if;
+    v := ripresa.opt(p_value, 'max_ms');
+    if v is not null then
+      v_max := ripresa.json_int(p_field || '.max_ms', v, 0, ripresa.max_retry_delay_ms());
+    end if;
+    v := ripresa.opt(p_value, 'jitter');
+    if v is not null then
+      v_jitter := ripresa.json_number(p_field || '.jitter', v, 0, 1);
+    end if;
+    return jsonb_build_object('kind', 'exponential', 'base_ms', v_base, 'factor', v_factor,
+      'max_ms', v_max, 'jitter', v_jitter);
+  end if;
+  perform ripresa.invalid(p_field || '.kind', 'must be "none", "fixed" or "exponential"');
+  return null;
+end $$;
+
+-- The delay before the retry that follows failure number p_failures (1 for the first), or NULL
+-- when the policy never retries. It reads a policy that ripresa.check_retry normalized; anything
+-- else raises, which tick turns into a quarantine.
+create function ripresa.retry_delay_ms(p_retry jsonb, p_failures int) returns bigint
+language plpgsql volatile
+as $$
+declare
+  v_kind text := p_retry ->> 'kind';
+  v_base float8;
+  v_factor float8;
+  v_max float8;
+  v_jitter float8;
+  v_exp float8;
+  v_delay float8;
+begin
+  if v_kind = 'none' then
+    return null;
+  elsif v_kind = 'fixed' then
+    v_delay := (p_retry ->> 'delay_ms')::float8;
+    if v_delay is null or v_delay < 0 or v_delay > ripresa.max_retry_delay_ms() then
+      raise exception 'corrupt retry policy: %', p_retry;
+    end if;
+    return v_delay::bigint;
+  elsif v_kind = 'exponential' then
+    v_base := (p_retry ->> 'base_ms')::float8;
+    v_factor := (p_retry ->> 'factor')::float8;
+    v_max := (p_retry ->> 'max_ms')::float8;
+    v_jitter := (p_retry ->> 'jitter')::float8;
+    if v_base is null or v_base < 0 or v_base > ripresa.max_retry_delay_ms()
+       or v_factor is null or v_factor < 1 or v_factor > 10
+       or v_max is null or v_max < 0 or v_max > ripresa.max_retry_delay_ms()
+       or v_jitter is null or v_jitter < 0 or v_jitter > 1 then
+      raise exception 'corrupt retry policy: %', p_retry;
+    end if;
+    if v_base = 0 or v_max = 0 then
+      v_delay := 0;
+    else
+      -- Compare logarithms, so factor^(failures − 1) is never computed when it would pass max_ms.
+      v_exp := greatest(p_failures - 1, 0) * ln(v_factor);
+      if v_exp >= ln(v_max / v_base) then
+        v_delay := v_max;
+      else
+        v_delay := v_base * exp(v_exp);
+      end if;
+    end if;
+    v_delay := v_delay * (1 - v_jitter * random());
+    return least(greatest(floor(v_delay), 0), ripresa.max_retry_delay_ms())::bigint;
+  end if;
+  raise exception 'corrupt retry policy: %', p_retry;
+end $$;
+
+-- The queue, created with default settings on first use.
+create function ripresa.ensure_queue(p_name text) returns ripresa.queues
+language plpgsql
+as $$
+declare
+  v_queue ripresa.queues;
+  v_now timestamptz;
+begin
+  select * into v_queue from ripresa.queues as q where q.name = p_name;
+  if not found then
+    v_now := ripresa.now();
+    insert into ripresa.queues (name, created_at, updated_at) values (p_name, v_now, v_now)
+    on conflict (name) do nothing;
+    select * into v_queue from ripresa.queues as q where q.name = p_name;
+  end if;
+  return v_queue;
+end $$;
+
+-- Creates or configures a queue. Options that aren't given keep their current value, or the
+-- default for a new queue.
+create function ripresa_v1.put_queue(p_name text, p_options jsonb default '{}')
+returns table (
+  name text, paused boolean, retention_ms bigint, default_max_attempts int,
+  default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz)
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_opts jsonb;
+  v jsonb;
+  v_now timestamptz := ripresa.now();
+  v_paused boolean;
+  v_retention bigint;
+  v_max_attempts int;
+  v_retry jsonb;
+  v_lease int;
+begin
+  perform ripresa.check_name('name', p_name);
+  v_opts := ripresa.check_options('options', p_options,
+    array['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms']);
+  v := ripresa.opt(v_opts, 'paused');
+  if v is not null then
+    v_paused := ripresa.json_bool('options.paused', v);
+  end if;
+  v := ripresa.opt(v_opts, 'retention_ms');
+  if v is not null then
+    v_retention := ripresa.json_int('options.retention_ms', v, 0, ripresa.max_duration_ms());
+  end if;
+  v := ripresa.opt(v_opts, 'default_max_attempts');
+  if v is not null then
+    v_max_attempts := ripresa.json_int('options.default_max_attempts', v, 1, 1000);
+  end if;
+  v := ripresa.opt(v_opts, 'default_retry');
+  if v is not null then
+    v_retry := ripresa.check_retry('options.default_retry', v);
+  end if;
+  v := ripresa.opt(v_opts, 'default_lease_ms');
+  if v is not null then
+    v_lease := ripresa.json_int('options.default_lease_ms', v, 1000, 3600000);
+  end if;
+
+  insert into ripresa.queues as q (name, created_at, updated_at) values (p_name, v_now, v_now)
+  on conflict (name) do nothing;
+  update ripresa.queues as q set
+    paused = coalesce(v_paused, q.paused),
+    retention_ms = coalesce(v_retention, q.retention_ms),
+    default_max_attempts = coalesce(v_max_attempts, q.default_max_attempts),
+    default_retry = coalesce(v_retry, q.default_retry),
+    default_lease_ms = coalesce(v_lease, q.default_lease_ms),
+    updated_at = v_now
+  where q.name = p_name;
+
+  return query
+    select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
+           q.default_lease_ms, q.created_at, q.updated_at
+    from ripresa.queues as q where q.name = p_name;
+end $$;
