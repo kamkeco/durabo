@@ -74,6 +74,22 @@ class UserError extends Error {
   }
 }
 
+/**
+ * A durable-operation call answered `conflict`: its seq holds another kind or name. Any of them can
+ * (contract section 5, "Durable operations"), and it always means nondeterminism (step 6).
+ */
+class Conflict extends Error {
+  readonly seq: number;
+  readonly kind: string;
+  readonly name: string;
+  constructor(seq: number, kind: string, name: string) {
+    super(`conflict at operation ${seq}`);
+    this.seq = seq;
+    this.kind = kind;
+    this.name = name;
+  }
+}
+
 /** Errors after which the same call is simply sent again: a lost connection, a deadlock, a serialization failure. */
 function retriable(error: unknown): boolean {
   const code = sqlstate(error);
@@ -301,9 +317,6 @@ export class SqlRunner {
               await at('after_effect', op, name);
               if ('ok' in outcome) {
                 const r = await this.putStep(lease, s, name!, outcome.ok, abort.signal);
-                if (r.status === 'conflict') {
-                  return this.diverged(lease, s, 'step', name!, (await this.loadCheckpoints(lease.taskId)).get(s)!);
-                }
                 if (r.status === 'exists') outcome = { ok: r.value }; // the first write wins
                 values.push([name!, r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : encodeTagged(ins.returns ?? null, 'returns') ?? 'null']);
                 await at('after_checkpoint', op, name);
@@ -369,6 +382,9 @@ export class SqlRunner {
     } catch (error) {
       if (error instanceof UserError) return this.fail(lease, attempt, error, abort.signal);
       if (error instanceof Stop) return this.stopped(lease, error.outcome);
+      if (error instanceof Conflict) {
+        return this.diverged(lease, error.seq, error.kind, error.name, (await this.loadCheckpoints(lease.taskId)).get(error.seq));
+      }
       throw error;
     }
   }
@@ -422,19 +438,24 @@ export class SqlRunner {
     return { ok: `{"ok":${encodeTagged(ins.returns ?? null, 'returns') ?? 'null'}}` };
   }
 
-  /** put_checkpoint for a step. The first write wins: on `exists` the stored value is the step's value. */
+  /**
+   * put_checkpoint for a step, live or a caught failure's. The first write wins: on `exists` the
+   * stored value is the step's value. `conflict` throws Conflict, `lease_lost` stops the handler.
+   */
   async putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal): Promise<{ status: string; value: string }> {
     if (signal.aborted) throw signal.reason as Error;
     const [taskId, epoch, token] = this.leaseArgs(lease);
     const [row] = await this.call<{ status: string; value: string }>(
       'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [taskId, epoch, token, seq, 'step', name, value]);
     if (row!.status === 'lease_lost') throw new Stop('lease_lost');
+    if (row!.status === 'conflict') throw new Conflict(seq, 'step', name);
     return row!;
   }
 
   /** Step 6: a replay that reaches `seq` with another kind or name diverged; quarantine with the diff. */
-  async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint): Promise<HandlerOutcome> {
-    const reason = { type: 'nondeterminism', message: `operation ${seq}: the handler ran ${kind} "${name}", the history has ${stored.kind} "${stored.name}"` };
+  async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint | undefined): Promise<HandlerOutcome> {
+    const has = stored === undefined ? 'another operation' : `${stored.kind} "${stored.name}"`;
+    const reason = { type: 'nondeterminism', message: `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}` };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
@@ -467,13 +488,13 @@ export class SqlRunner {
     const [row] = (await this.call<{ status: string; wake_at: string | null }>(
       'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, args.wakeAt, args.delay])) as [{ status: string; wake_at: string | null }];
     if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
-    if (row.status === 'conflict') {
-      const stored = (await this.loadCheckpoints(lease.taskId)).get(seq)!;
-      return this.diverged(lease, seq, 'sleep', name, stored);
-    }
+    if (row.status === 'conflict') throw new Conflict(seq, 'sleep', name); // nothing changed; the lease is kept
     if (row.status === 'lease_lost') return 'lease_lost';
-    this.running.delete(lease.taskId); // the lease ended with the call
-    if (row.status === 'cancelled') return 'cancelled';
+    // Every other answer ended the lease: suspended, cancelled (a cancellation was pending) or
+    // quarantined (the stored sleep at this seq is corrupt; the engine quarantined the task).
+    if (!['suspended', 'cancelled', 'quarantined'].includes(row.status)) throw new Error(`sleep answered ${row.status}`);
+    this.running.delete(lease.taskId);
+    if (row.status !== 'suspended') return row.status as HandlerOutcome;
     await this.protocol.killPoint('after_sleep', { task_id: lease.taskId, attempt, op, name });
     return 'suspended';
   }
