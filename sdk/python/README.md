@@ -103,9 +103,16 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   `ripresa.StepError` (`type_name`, `message`, cut at 2,000 characters) instead, on the first run
   already and on every replay, with a warning in the log, so both runs take the same branch. A
   recorded class that is gone since (removed or renamed) quarantines the task as nondeterministic. A
-  failure that ends the handler isn't checkpointed: a retry runs the step again.
+  failure that ends the handler isn't checkpointed: a retry runs the step again. A `StepError`
+  standing for a `NonRetryable` is non-retryable too (`retryable=False`). The fields beyond `type`
+  and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `suppress_context`, `traceback`) are
+  this SDK's own encoding; conformance compares type, message and retryability only.
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
-  clock decides when the task wakes, on any worker. Nothing after a sleep runs before its wake
+  clock decides when the task wakes, on any worker. A sleep first waits for the attempt's other
+  code still running (a step it didn't await, a task it started; see Workers) and checkpoints the
+  failures survived meanwhile, then hands the task back. Its `Suspended` unwinds the handler; one
+  that catches it and runs on gets a second before the process ends (exit status 70), and
+  unguarded external effects made in that second may overlap the next attempt. Nothing after a sleep runs before its wake
   time: a replay that meets the sleep earlier (a task cancelled while asleep and resumed, say),
   judged by the database's time at the claim, suspends again until that same time.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
