@@ -10,8 +10,9 @@ begin
     raise exception using errcode = '22023',
       message = format('Ripresa needs a UTF8 database, this one is %s', current_setting('server_encoding'));
   end if;
-  if current_setting('server_version_num')::int < 160000 then
-    raise exception using errcode = '22023', message = 'Ripresa needs PostgreSQL 16 or later';
+  if current_setting('server_version_num')::int < 150000 then
+    raise exception using errcode = '22023',
+      message = format('Ripresa supports PostgreSQL 15 to 18, this server is %s', current_setting('server_version'));
   end if;
 end $$;
 

@@ -14,14 +14,18 @@ scripts/e2e.sh --grep "fenced"        # by title
 cd e2e && npm run typecheck           # type-check the tests and fixtures
 ```
 
-`scripts/e2e.sh` switches to Node 24, starts the shared `ripresa-dev-pg` container (PostgreSQL 17
-on 127.0.0.1:55440), and runs a preflight: it names the server, or stops the run with one line when
-the server can't be reached, and drops stale test databases. Any other argument goes to `e2e run`.
-Tests are never retried: in a correctness project a flaky pass is a bug report.
+`scripts/e2e.sh` switches to Node 24, finds the shared server, and runs a preflight: it names the
+server, or stops the run with one line when the server can't be reached, and drops stale test
+databases. Any other argument goes to `e2e run`. The server is whatever answers at 127.0.0.1:55440,
+wherever it runs: a PostgreSQL installed on the machine, or a container. Only when nothing answers
+there and Docker is available does `scripts/dev-postgres.sh` start the `ripresa-dev-pg` container
+(PostgreSQL 17, user and password `ripresa`); with neither, the run stops and says so. Tests are
+never retried: in a correctness project a flaky pass is a bug report.
 
 | Variable | Effect |
 |---|---|
-| `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; the container isn't started |
+| `RIPRESA_TEST_ADMIN_URL` | An admin URL for another PostgreSQL 16+ server; nothing is looked for, or started, at 127.0.0.1:55440 |
+| `RIPRESA_DEV_PG_PORT` | Look for the default server on this port of 127.0.0.1 instead of 55440 (the container, when it's started, listens there) |
 | `RIPRESA_TEST_POOLER_URL` | A pooler (PgBouncer) in front of that server: `db.url`, which processes under test get, goes through it. Administration and the test's own connections stay direct |
 | `RIPRESA_E2E_KEEP_DB=1` | Keep each test's database after the test, for inspection; its name is printed. Its lease is given up, so the stale cleanup drops it after 6 hours |
 | `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
@@ -37,6 +41,14 @@ clone; a run that dies loses its leases with its connection. The preflight drops
 once it's 6 hours old, no live run holds its lease and nobody is connected to it, and a template
 once no live run holds its lease and no run has used it for 6 hours; never the current template.
 So a live run's database is never dropped for being idle, nor for a fault having cut its sessions.
+
+A live run can lose its lease connection too, and it fails closed. Each test database names its
+owner (pid and host) in its comment, and the cleanup keeps one whose owner is a live process on its
+host, lease or not. The run's handles on its databases wait while it takes the leases back on a new
+connection, and it checks each database is still the one it leased (by oid): one that was dropped,
+or replaced by another of the same name, fails every later use of its handle, and the test with
+it at teardown, with an `e2e: lost the lease on database ...` error; and that name is never
+dropped.
 
 ## Layout
 
@@ -109,7 +121,11 @@ test('enqueue returns a task id', async ({ db }) => {
 
 `db.url` is the database's URL for worker processes, `db.query` and `db.one` run on a small pool.
 Given `{ signal }` as a third argument, a statement is cancelled on the server when the signal
-aborts (pg_cancel_backend from a separate connection) and its connection leaves the pool.
+aborts (pg_cancel_backend from a separate connection, with a 2 s deadline of its own), and half a
+second later its connection is dropped, never returned to the pool, whether the cancel got through
+or not; the call rejects. Aborted while it waits for a pool connection, the call rejects at once.
+Every pool connection has an error listener, checked out or not, and teardown closes the
+connections a test still has checked out before its forced drop, so neither crashes the worker.
 
 With `RIPRESA_TEST_POOLER_URL` set (for example a PgBouncer in transaction mode), `db.url` reaches
 the test database through the pooler: the pooler URL with the database name substituted, so the
@@ -191,8 +207,9 @@ test('a stalled statement resumes after a takeover', async ({ db, sessions }) =>
 `gate.sql` is `select pg_advisory_xact_lock_shared(15015, <id>)`: a process can run it at the
 point it should wait. `expectBlocked(db, pid, { by, on })` from `support/sessions.ts` asserts the
 same about any backend, such as a worker process's, and `sessions.adopt(client, label)` wraps a
-`db.session()` client the test already has. Gates use two-key advisory locks, which never collide
-with the engine's single-key ones. Each session is named in `pg_stat_activity.application_name`,
+`db.session()` client the test already has. Gates use two-key advisory locks (15015, and the
+reservation (15017, id) a gate's holder keeps for its whole life), which never collide with the
+engine's single-key ones. Each session is named in `pg_stat_activity.application_name`,
 and a failing test shows what each one was running and waiting on.
 
 To find a process's backend, give it a name of its own and look in the test database only: every
@@ -211,11 +228,16 @@ await expectBlocked(db, pid, { by: holder, on: 'transactionid' });
 Any query of your own on `pg_stat_activity` or `pg_locks` needs the same filter
 (`datname = current_database()`, or `database = ...` for `pg_locks`).
 
-Gates made at once (`Promise.all`) get distinct keys. `open()` and `close()` are safe to repeat and
-to call at the same time (they apply one at a time, in call order), and each gives up after
-`{ timeoutMs }` (default 10 s). `close()` waits for participants still inside a transaction past
-the gate (`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays
-open.
+A gate's key is one no other live gate has, made at the same time (`Promise.all`), by another
+`Sessions` or by another process: ids come from a counter shared per database, and each gate's
+holder reserves its key for the gate's whole life. `open()` and `close()` are safe to repeat and to
+call at the same time (they apply one at a time, in call order), and each gives up after
+`{ timeoutMs }` (default 10 s) counted from the call: one still waiting for an earlier call then
+never runs. `close()` waits for participants still inside a transaction past the gate
+(`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays open. A
+holder that doesn't answer at all (its connection is in a blackhole) fails the call half a second
+past its deadline, since whether it happened is unknown, and is replaced before the next call: its
+backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says.
 
 ### `clock`: virtual time
 
@@ -290,9 +312,12 @@ exist. A watch still running at teardown fails the test if it saw a violation.
 Every query of a check has a deadline (`{ statementTimeoutMs }`, default 30 s): one still running
 after it, blocked on a lock say, makes its invariant fail as "could not be checked" instead of
 hanging. A watch connects with a 10 s timeout, and neither `watch.stop()` nor teardown waits on a
-lock: the check in flight is cancelled from another connection (its backend terminated if that
-isn't enough) and counts for nothing. So a failed scenario whose session still holds a lock tears
-down at once, although the db fixture ends that session only after the invariants fixture.
+lock, or on the network: the check in flight is cancelled from another connection (its backend
+terminated if that isn't enough), each such connection has a 2 s deadline on our side, and then
+the watch's own connection is dropped on our side; the cancelled check counts for nothing. So a
+failed scenario whose session still holds a lock tears down at once, although the db fixture ends
+that session only after the invariants fixture, and `watch.stop()` returns within about 9 s even
+with every connection in a blackhole.
 
 ### Randomised scenarios
 

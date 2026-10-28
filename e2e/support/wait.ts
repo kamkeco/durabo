@@ -100,8 +100,9 @@ export async function waitUntil<T>(
     if (Date.now() >= deadline) break;
     await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
   }
-  const elapsed = Date.now() - started;
   const what = typeof describe === 'string' ? describe : await describeWithin(describe);
+  // After the description, which can take a while itself: the message gives the whole wait.
+  const elapsed = Date.now() - started;
   const cause = lastError === undefined ? '' : `; last error: ${(lastError as Error)?.message ?? String(lastError)}`;
   const stuck = abandonedAfterMs === undefined ? '' : `; the last probe was still running after ${abandonedAfterMs} ms and was abandoned`;
   throw new Error(`timed out after ${elapsed} ms: ${what}${cause}${stuck}`);

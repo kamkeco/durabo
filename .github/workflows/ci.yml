@@ -75,10 +75,11 @@ jobs:
       fail-fast: false
       matrix:
         # Every PostgreSQL major version still supported upstream: see
-        # https://www.postgresql.org/support/versioning/. 14 reaches end of life in November 2026.
+        # https://www.postgresql.org/support/versioning/. 14 reaches end of life in November 2026,
+        # before 1.0 ships, so it isn't tested.
         # Remove versions when they reach end of life and add new ones when they're released; this
         # list is the only place to change.
-        postgres: ['14', '15', '16', '17', '18']
+        postgres: ['15', '16', '17', '18']
     services:
       postgres:
         image: postgres:${{ matrix.postgres }}-alpine

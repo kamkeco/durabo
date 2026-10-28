@@ -128,9 +128,12 @@ begin
 end $$;
 
 -- Extends every lease in p_leases ([{"task_id", "epoch", "lease_token"}], at most 1,000) to
--- p_lease_ms from the fence clock read after each row's lock, locking rows in task_id order.
--- Status: ok, lost, or cancel_requested (renewed, but the handler should stop and call
--- acknowledge_cancel).
+-- p_lease_ms from the fence clock read after each row's lock. Rows are locked, and returned, in
+-- descending task_id order: a child's final transition (E06) locks the child and then its parent,
+-- and a child's UUIDv7 usually sorts after its parent's, since it's made later, so the two orders
+-- usually agree. Ids made in the same millisecond sort at random, so renew can still deadlock with
+-- such a transition; that 40P01 is retried (contract section 3). Status: ok, lost, or
+-- cancel_requested (renewed, but the handler should stop and call acknowledge_cancel).
 create function ripresa_v1.renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)
 returns table (task_id uuid, status text, lease_expires_at timestamptz)
 language plpgsql security definer
@@ -175,7 +178,7 @@ begin
 
   for r in
     select l.id, l.epoch, l.token from unnest(v_ids, v_epochs, v_tokens) as l(id, epoch, token)
-    order by l.id
+    order by l.id desc
   loop
     v_lock := ripresa.lock_lease(r.id, r.epoch, r.token);
     v_task := v_lock.o_task;
@@ -204,19 +207,21 @@ declare
   v_lock record;
   v_now timestamptz;
   v_result jsonb;
-  v_hash bytea;
+  -- The result, however large, isn't hashed: a repeat compares it with the task's result.
+  v_hash bytea := ripresa.request_hash('[]');
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   v_result := ripresa.check_json('result', p_result);
-  v_hash := ripresa.request_hash(jsonb_build_array(v_result));
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    -- A repeat of the call that completed this attempt gets its response again.
+    -- A repeat of the call that completed this attempt, with a result equal as jsonb, gets its
+    -- response again.
     return coalesce(
-      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'complete', v_hash)).o_status,
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'complete', v_hash,
+        p_result => v_result)).o_status,
       'lease_lost');
   end if;
   update ripresa.tasks as t set result = v_result where t.id = p_task_id;
@@ -248,12 +253,14 @@ begin
   if p_retryable is null then
     perform ripresa.invalid('retryable', 'must not be null');
   end if;
-  v_hash := ripresa.request_hash(jsonb_build_array(v_error, p_retryable));
+  -- The error isn't hashed: a repeat compares it with the attempt's error.
+  v_hash := ripresa.request_hash(jsonb_build_array(p_retryable));
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
-    v_result := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'fail', v_hash);
+    v_result := ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'fail', v_hash,
+      p_error => v_error);
     status := coalesce(v_result.o_status, 'lease_lost');
     retry_at := v_result.o_at;
     return next;
@@ -334,18 +341,19 @@ declare
   v_lock record;
   v_now timestamptz;
   v_reason jsonb;
-  v_hash bytea;
+  -- The reason isn't hashed: a repeat compares it with the attempt's error.
+  v_hash bytea := ripresa.request_hash('[]');
   v_task ripresa.tasks;
 begin
   perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
   v_reason := ripresa.check_error('reason', p_reason);
-  v_hash := ripresa.request_hash(jsonb_build_array(v_reason));
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
     return coalesce(
-      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'quarantine', v_hash)).o_status,
+      (ripresa.recorded_response(p_task_id, p_epoch, p_lease_token, 'quarantine', v_hash,
+        p_error => v_reason)).o_status,
       'lease_lost');
   end if;
   perform ripresa.end_attempt(p_task_id, p_epoch, 'quarantined', v_reason, v_now,
