@@ -42,9 +42,15 @@ test.describe('typescript sdk: leases', () => {
     expect(resumed.pid).not.toBe(first.pid);
     await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
 
-    // s1 completed before the crash: its checkpoint is replayed, never re-run.
-    expect(await fxSummary(fx, id)).toEqual(RESUMED);
-    expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
+    // s1 completed before the crash: its checkpoint is replayed, never re-run. Under load a later
+    // attempt can lose its lease for real too (the re-review saw one): then the run that succeeded
+    // is a later epoch, and only that one finished s2 and ran s3.
+    const row = await taskRow(db, id);
+    const final = (row.result as { epoch: number }).epoch;
+    if (final === 2) expect(await fxSummary(fx, id)).toEqual(RESUMED);
+    const summary = await fxSummary(fx, id);
+    expect(Object.entries(summary).filter(([k]) => !k.startsWith('s2/start@'))).toEqual([['s1/done@1', 1], [`s2/end@${final}`, 1], [`s3/done@${final}`, 1]]);
+    expect(row).toMatchObject({ failures: final - 1, result: { ok: true } });
   });
 
   test('SIGSTOP past the lease, then SIGCONT: the paused worker writes nothing after the takeover', { timeout: 90_000 }, async ({ db, fx, typescript }) => {
