@@ -43,7 +43,13 @@ test.describe('aging', () => {
     const plain = await e.enqueue('q', 'job', 'plain', { priority: 0 });
     const background = await e.enqueue('q', 'job', 'background', { priority: -1 });
     // old waited 11 s: more than urgent's 10 s head start.
-    const claimed = await e.claim('q', { limit: 10 });
+    const claimed = await e.claim('q', { limit: 10, leaseMs: 5000 });
     expect(claimed.map((c) => c.task_id)).toEqual([old, urgent, plain, background]);
+    // Each row carries the database time its lease runs from: here the virtual clock.
+    for (const c of claimed) {
+      const row = c as unknown as { now: Date; lease_expires_at: Date };
+      expect(row.now.getTime()).toBe(e.now.getTime());
+      expect(row.lease_expires_at.getTime() - row.now.getTime()).toBe(5000);
+    }
   });
 });

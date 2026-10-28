@@ -64,7 +64,7 @@ create function ripresa_v1.claim(
 returns table (
   task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text,
   task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int,
-  enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz)
+  enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -231,6 +231,8 @@ begin
       parent_id := v_task.parent_id;
       root_id := v_task.root_id;
       deadline_at := least(v_task.attempt_deadline_at, v_task.total_deadline_at);
+      -- The database time the lease runs from: lease_expires_at = now + the lease.
+      now := v_at;
       return next;
       v_claimed := v_claimed + 1;
       exit when v_claimed >= p_limit;

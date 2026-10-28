@@ -27,7 +27,7 @@ test.describe('late claims', () => {
 
   test('a late claim mints a lease that runs from when it took the task', async ({ db }) => {
     await db.query("select ripresa_v1.enqueue('q', 'job', '{}')");
-    const [c] = await db.query<{ task_id: string; epoch: string; lease_token: string; lease_expires_at: Date }>(LATE_CLAIM, [
+    const [c] = await db.query<{ task_id: string; epoch: string; lease_token: string; lease_expires_at: Date; now: Date }>(LATE_CLAIM, [
       WORKER_A,
       CAPS,
       1000,
@@ -36,8 +36,10 @@ test.describe('late claims', () => {
     const { started } = await db.one<{ started: Date }>('select started_at as started from ripresa.attempts where task_id = $1', [
       c?.task_id,
     ]);
-    // The lease runs 1 s from the attempt's start, which is after the statement's 1.5 s sleep.
-    expect((c?.lease_expires_at.getTime() ?? 0) - started.getTime()).toBe(1000);
+    // The lease runs 1 s from the attempt's start, which is after the statement's 1.5 s sleep, and
+    // the claim returns that time as now.
+    expect(c?.now.getTime()).toBe(started.getTime());
+    expect((c?.lease_expires_at.getTime() ?? 0) - (c?.now.getTime() ?? 0)).toBe(1000);
     const { stmt } = await db.one<{ stmt: Date }>('select enqueued_at as stmt from ripresa.tasks where id = $1', [c?.task_id]);
     expect(started.getTime() - stmt.getTime()).toBeGreaterThanOrEqual(1500);
     // So it is still live right after the statement returns.
