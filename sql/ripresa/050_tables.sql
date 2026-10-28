@@ -1,0 +1,168 @@
+-- Shared tables: queues, tasks, attempts, checkpoints, idempotency keys, workers and the audit log.
+-- Every bound the value profile sets is also a CHECK constraint, as a second line of defence.
+
+create table ripresa.queues (
+  name text primary key,
+  paused boolean not null default false,
+  -- How long a finished task's history is kept (E17), and how long an idempotency key stays
+  -- reserved after that.
+  retention_ms bigint not null default 604800000
+    check (retention_ms between 0 and 3153600000000),
+  default_max_attempts int not null default 5
+    check (default_max_attempts between 1 and 1000),
+  default_retry jsonb not null
+    default '{"kind": "exponential", "base_ms": 1000, "factor": 2, "max_ms": 300000, "jitter": 0.1}',
+  default_lease_ms int not null default 30000
+    check (default_lease_ms between 1000 and 3600000),
+  created_at timestamptz not null,
+  updated_at timestamptz not null
+);
+
+create table ripresa.tasks (
+  id uuid primary key,
+  queue text not null references ripresa.queues (name),
+  task text not null,
+  state text not null check (state in (
+    'scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined',
+    'succeeded', 'failed', 'cancelled')),
+  priority smallint not null default 0,
+  -- When the task is due: for a scheduled task the time it becomes ready, for a ready one its
+  -- place in the claim order.
+  run_at timestamptz not null
+    check (run_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  handler_version int not null default 1 check (handler_version >= 1),
+  payload jsonb not null,
+  headers jsonb not null default '{}',
+  idempotency_key text,
+  max_attempts int not null check (max_attempts between 1 and 1000),
+  -- The retry policy, normalized and snapshotted at enqueue (ripresa.check_retry).
+  retry jsonb not null,
+  -- Claims so far: the fencing token.
+  epoch bigint not null default 0 check (epoch >= 0),
+  -- Failed attempts and lost leases: the only things that use up attempts.
+  failures int not null default 0 check (failures >= 0),
+  -- The lease holder and token, set by the claim. The expiry lives in ripresa.leases.
+  worker_id uuid,
+  lease_token uuid,
+  cancel_requested boolean not null default false,
+  result jsonb,
+  error jsonb,
+  enqueued_at timestamptz not null,
+  started_at timestamptz,
+  finished_at timestamptz,
+  -- Deadlines on the database clock. start_deadline_at is cleared by the first claim.
+  start_deadline_at timestamptz,
+  total_deadline_at timestamptz,
+  run_ms bigint check (run_ms between 0 and 3153600000000),
+  progress_ms bigint check (progress_ms between 0 and 3153600000000),
+  attempt_deadline_at timestamptz,
+  progress_at timestamptz,
+  parent_id uuid,
+  root_id uuid,
+  constraint tasks_lease_iff_running check (
+    (state = 'running') = (lease_token is not null and worker_id is not null))
+) with (fillfactor = 90);
+
+-- Lease expiry, one row per running task: the running set, bounded by worker concurrency.
+-- Renewals update only expires_at, which no index holds, so they are HOT updates while the page
+-- has room for the new version:
+-- - A renewal batch updates every running task on a page in one transaction, and the old versions
+--   can't be pruned until it commits, so a page needs more free space than live rows.
+-- - Pruning waits for older snapshots in this database, and for transactions with an xid in any
+--   database (PostgreSQL doesn't recompute the horizon while the oldest running xid stays). While
+--   one holds it back, a page at fillfactor F absorbs about (100 - F) / F renewal rounds before a
+--   row moves to another page, so roughly F% of renewals stop being HOT.
+-- Hence a narrow row and the lowest fillfactor: 15 rows a page, a few pages for 1,000 leases.
+create table ripresa.leases (
+  task_id uuid primary key references ripresa.tasks (id) on delete cascade,
+  expires_at timestamptz not null
+) with (fillfactor = 10);
+
+-- The claim's index: ready tasks per queue in claim order. E04 replaces it.
+create index tasks_ready on ripresa.tasks (queue, priority desc, run_at, id) where state = 'ready';
+-- Promotion: scheduled tasks by due time.
+create index tasks_scheduled on ripresa.tasks (run_at, id) where state = 'scheduled';
+-- The running set, bounded by worker concurrency, for the reaper. Renewals don't touch tasks.
+create index tasks_running on ripresa.tasks (id) where state = 'running';
+-- Start and total deadlines of tasks that aren't running. Running tasks are checked by scanning
+-- the running set.
+create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)))
+  where state in ('scheduled', 'ready', 'held', 'waiting')
+    and (start_deadline_at is not null or total_deadline_at is not null);
+-- Operators look for quarantined tasks.
+create index tasks_quarantined on ripresa.tasks (queue) where state = 'quarantined';
+
+-- One row per claim.
+create table ripresa.attempts (
+  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  epoch bigint not null,
+  worker_id uuid not null,
+  started_at timestamptz not null,
+  ended_at timestamptz,
+  outcome text not null default 'running' check (outcome in (
+    'running', 'succeeded', 'failed', 'lost', 'released', 'suspended', 'waiting',
+    'cancelled', 'quarantined')),
+  error jsonb,
+  primary key (task_id, epoch)
+);
+
+-- Durable operations, by sequence number. The first write for a seq wins.
+create table ripresa.checkpoints (
+  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  seq int not null check (seq >= 0),
+  kind text not null check (kind in (
+    'step', 'sleep', 'wait', 'spawn', 'send', 'receive', 'patch', 'transaction')),
+  name text not null,
+  value jsonb not null,
+  epoch bigint not null,
+  created_at timestamptz not null,
+  primary key (task_id, seq)
+);
+
+-- Idempotency reservations, scoped to a queue. A reservation has no foreign key: it lives while
+-- its task exists, and once retention removes the task, until expires_at.
+create table ripresa.idempotency_keys (
+  queue text not null,
+  key text not null,
+  task_id uuid not null,
+  created_at timestamptz not null,
+  expires_at timestamptz,
+  primary key (queue, key)
+);
+create index idempotency_keys_task on ripresa.idempotency_keys (task_id);
+
+create table ripresa.workers (
+  id uuid primary key,
+  queues text[] not null default '{}',
+  capabilities jsonb not null default '[]',
+  sdk text,
+  host text,
+  pid bigint,
+  draining boolean not null default false,
+  registered_at timestamptz not null,
+  last_seen_at timestamptz not null
+);
+
+-- Administrative transitions, with who made them.
+create table ripresa.audit (
+  id uuid primary key,
+  at timestamptz not null,
+  -- The database role that called (session_user).
+  actor text not null,
+  -- Who the caller says it acts for, such as a person behind an admin tool.
+  on_behalf_of text,
+  action text not null,
+  task_id uuid,
+  details jsonb not null default '{}'
+);
+create index audit_task on ripresa.audit (task_id);
+
+-- Rows that a maintenance job could neither process nor quarantine (design rule 6: never silent).
+create table ripresa.maintenance_errors (
+  id uuid primary key,
+  at timestamptz not null,
+  job text not null,
+  task_id uuid,
+  sqlstate text,
+  message text
+);
