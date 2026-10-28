@@ -67,6 +67,25 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     });
   }
 
+  test('SIGTERM with a handler that ignores its abort: run() never returns, the process dies at the lease deadline', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker([...stuck(2000), '--grace', '0'], { name: 'ts-stopping' });
+    const id = await enqueue(db, 'stuck', 'stubborn', {});
+    await waitForEffect(fx, id, 'start', { attempt: 1 });
+    a.signal('SIGTERM');
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit.signal).toBe('SIGKILL');
+    expect(a.output()).toMatch(/not released, its handler still runs/);
+    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; killing the process/);
+    expect(a.output()).not.toMatch(/worker exited|stopped$/m); // run() never returned
+
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    const takeover = await waitForEffect(fx, id, 'start', { attempt: 2 });
+    const old = (await taskEffects(fx, id)).filter((e) => e.pid === a.pid);
+    expect(old.every((e) => e.at.getTime() < takeover.at.getTime())).toBe(true);
+    expect((await attempts(db, id))[0]).toMatchObject({ epoch: 1, outcome: 'lost' });
+  });
+
   test('a crashed lease thread kills an idle worker too', { timeout: 60_000 }, async ({ typescript }) => {
     const a = await typescript.worker(stuck(2000), { name: 'ts-crashing', env: crashKeeper('start', 300) });
     const exit = await a.waitForExit({ timeoutMs: 10_000 });

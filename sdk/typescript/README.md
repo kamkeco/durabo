@@ -124,8 +124,11 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   attempt fails without running anything once it yields: external effects still need idempotency
   keys or the fencing token.
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives handlers `shutdownGraceMs`, aborts the rest
-  and releases their leases without using attempts (a handler that ignores the abort isn't released:
-  its lease runs out). A second signal skips the grace period.
+  and releases their leases without using attempts. A second signal skips the grace period. Code
+  that ignores the abort for `abandonAfterMs` isn't released (another worker could run the task
+  beside it): its lease runs out, and `run()` doesn't return while it runs. The lease thread stays
+  up and kills the process at that lease's deadline unless the code stops first (with `stuckHandler:
+  'warn'`, `run()` returns at the deadline, logging that the code runs on unfenced).
 - **Connections:** a pool of `poolSize` (default `min(concurrency, 4) + 1`) plus one in the lease
   thread; the producer API has its own pool (4). Every connection has a connect timeout, a client-side
   query timeout, `statement_timeout`, `idle_in_transaction_session_timeout` and TCP keepalives, all

@@ -172,6 +172,11 @@ export class Run {
     return this.#live;
   }
 
+  /** Resolves once none of this run's user code runs any more. */
+  settled(): Promise<void> {
+    return this.#until(() => this.#live === 0);
+  }
+
   /** No user code of this run runs and no durable call is in flight. */
   get isQuiet(): boolean {
     return this.#live === 0 && this.#steps === 0 && this.#sleeps === 0;

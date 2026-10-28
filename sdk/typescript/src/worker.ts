@@ -84,6 +84,8 @@ export class Worker implements Runtime {
   readonly #caps: Array<{ task: string; version: number }>;
   readonly #running = new Map<string, Slot>();
   readonly #bySlot = new Map<number, Slot>();
+  /** Runs over whose code still runs after their abort: the lease thread watches them until it settles. */
+  readonly #zombies = new Set<Run>();
   readonly #wake = new Wakeup();
   readonly #force = new Wakeup();
   readonly #tickWake = new Wakeup();
@@ -349,6 +351,10 @@ export class Worker implements Runtime {
       this.#leases?.release(run.lease);
       this.#running.delete(claimed.taskId);
       this.#bySlot.delete(run.lease.slot);
+      if (run.live > 0) {
+        this.#zombies.add(run);
+        void run.settled().then(() => this.#zombies.delete(run));
+      }
       this.#wake.wake();
     }
   }
@@ -469,6 +475,7 @@ export class Worker implements Runtime {
       slot.run.flow();
     }
     if (leftover.length > 0) await within(Promise.allSettled(leftover.map((s) => s.done)), this.abandonAfterMs + 5_000);
+    await this.#awaitStragglers();
     this.#tickWake.wake();
     await ticker;
     try {
@@ -479,6 +486,28 @@ export class Worker implements Runtime {
     await this.#leases?.stop();
     await this.#pool?.end().catch(() => undefined);
     this.logger.info(`worker ${this.workerId} stopped`);
+  }
+
+  /**
+   * Code that ignored its abort (its task not released, decision E) keeps the lease thread
+   * running: it kills the process at that lease's deadline unless the code settles first, so run()
+   * never returns while unprotected user code runs. With stuckHandler: warn, the wait ends at the
+   * lease deadline, with an error.
+   */
+  async #awaitStragglers(): Promise<void> {
+    const live = new Set<Run>(this.#zombies);
+    for (const slot of this.#running.values()) if (slot.run.live > 0) live.add(slot.run);
+    if (live.size === 0) return;
+    const tasks = [...live].map((r) => r.taskId).join(', ');
+    const settled = Promise.all([...live].map((r) => r.settled()));
+    if (this.stuckHandler === 'exit') {
+      this.logger.error(`stopping: code of task ${tasks} still runs after its abort; the process will be killed at its lease deadline unless it stops`);
+      await settled;
+      return;
+    }
+    this.logger.error(`stopping: code of task ${tasks} still runs after its abort; waiting until its lease deadline (stuckHandler: warn)`);
+    await within(settled, this.leaseMs);
+    if ([...live].some((r) => r.live > 0)) this.logger.error(`stopped while code of task ${tasks} still runs, unfenced (stuckHandler: warn)`);
   }
 }
 
