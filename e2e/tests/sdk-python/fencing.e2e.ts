@@ -58,6 +58,27 @@ test.describe('python sdk: leases', () => {
     expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
   });
 
+  test('dropped connections: the worker reconnects, keeps its lease and runs every step once', { timeout: 90_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 3, body: 'async' });
+    await waitForFx(db, id, { step: 's2', what: 'start', epoch: 1 });
+
+    // Every connection of the worker (its pool and its renewal connection, opened at the first
+    // renewal) dies at once.
+    const workerBackends = "from pg_stat_activity where datname = current_database() and application_name = 'ripresa-worker'";
+    await expect.poll(async () => (await db.one<{ n: number }>(`select count(*)::int as n ${workerBackends}`)).n).toBeGreaterThanOrEqual(2);
+    const killed = await db.query<{ ok: boolean }>(`select pg_terminate_backend(pid) as ok ${workerBackends}`);
+    expect(killed.length).toBeGreaterThanOrEqual(2);
+
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await fxSummary(db, id)).toEqual({ 's1/exec@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/exec@1': 1 });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: { ok: true, epoch: 1 } });
+    // Never silent: the failure and the recovery are both logged.
+    expect(worker.output()).toMatch(/WARNING ripresa\.worker: lease renewal failed/);
+    expect(worker.output()).toMatch(/WARNING ripresa\.worker: renewal connection re-established/);
+  });
+
   test('a hanging renew: the local deadline aborts the handler before the lease expires', { timeout: 90_000 }, async ({ db, python }) => {
     await createFx(db);
     const worker = await python.worker(WORKER);

@@ -12,11 +12,13 @@ import json
 import os
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 import psycopg
 import ripresa
+from pydantic import BaseModel
 from ripresa import Context, SyncContext
 
 app = ripresa.App()
@@ -214,6 +216,28 @@ async def hold(ctx: Context, p: dict[str, Any]) -> str:
     await asyncio.sleep(float(p["secs"] if ctx.epoch == 1 else p.get("then_secs", p["secs"])))
     fx(ctx, p.get("name", "hold"), "end")
     return "held"
+
+
+@dataclass
+class Order:
+    order_id: str
+    cents: int
+    placed: datetime
+
+
+class Receipt(BaseModel):
+    order_id: str
+    total: int
+    lines: list[int]
+
+
+@app.task("typed", queue="basic")
+async def typed(ctx: Context, order: Order) -> Receipt:
+    """A dataclass payload, a dataclass step value and a pydantic result."""
+    assert isinstance(order, Order) and isinstance(order.placed, datetime)
+    doubled = await ctx.step("double", lambda: Order(order.order_id, order.cents * 2, order.placed), returns=Order)
+    assert isinstance(doubled, Order) and isinstance(doubled.placed, datetime)
+    return Receipt(order_id=doubled.order_id, total=doubled.cents, lines=[order.cents, order.cents])
 
 
 @app.task("fails", queue="basic", max_attempts=2, retry=ripresa.RetryPolicy.fixed(0))

@@ -13,13 +13,13 @@ import json
 import math
 import os
 import sys
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import psycopg
 import ripresa
 
-from tasks import add_async, add_sync, app, fails
+from tasks import Order, add_async, add_sync, app, fails, typed
 
 
 async def tx() -> dict[str, Any]:
@@ -86,6 +86,10 @@ async def api() -> dict[str, Any]:
     again = await add_async.enqueue({"a": 9, "b": 9}, idempotency_key="k-1")
     out["idempotency"] = {"same": first.task_id == again.task_id, "created": [first.created, again.created]}
     out["sync_result"] = add_sync.sync.enqueue({"a": 20, "b": 22}).result(timeout=15)
+    receipt = await (await typed.enqueue(Order("o-1", 21, datetime(2026, 1, 1, tzinfo=timezone.utc)))).result(
+        timeout=15
+    )
+    out["typed"] = {"class": type(receipt).__name__, "total": receipt.total, "lines": receipt.lines}
     try:
         await (await fails.enqueue({"non_retryable": True})).result(timeout=15)
     except ripresa.TaskFailed as exc:

@@ -2,7 +2,7 @@
 // left free slots idle behind a blocked batch), graceful shutdown, cancellation and retries.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { createFx, enqueue, fxRows, fxSummary, seconds, taskRow, taskState, waitForFx } from './support.ts';
+import { createFx, dbNow, enqueue, fxRows, fxSummary, seconds, taskRow, taskState, waitForFx } from './support.ts';
 
 test.describe('python sdk: worker', () => {
   test('one worker serves several queues; sync handlers run in its thread pool', { timeout: 60_000 }, async ({ db, python }) => {
@@ -32,6 +32,24 @@ test.describe('python sdk: worker', () => {
     expect(Math.abs(seconds(aStart.t, bStart.t))).toBeLessThan(0.3);
     expect(seconds(bEnd.t, cStart.t)).toBeLessThan(0.5);
     expect(await fxRows(db, a)).toHaveLength(1); // A is still running
+  });
+
+  test("a busy worker still ticks every second: a dead worker's task is reaped while every slot is taken", { timeout: 60_000 }, async ({ db, python }) => {
+    await createFx(db);
+    const args = ['--queues', 'slots', '--lease', '2', '--concurrency', '1', '--poll', '0.2'];
+    const workers = await Promise.all([python.worker(args), python.worker(args)]);
+    const x = await enqueue(db, 'slots', 'hold', { name: 'X', secs: 30 });
+    const y = await enqueue(db, 'slots', 'hold', { name: 'Y', secs: 30 });
+    const yStart = await waitForFx(db, y, { step: 'Y', what: 'start' });
+    await waitForFx(db, x, { step: 'X', what: 'start' });
+
+    workers.find((w) => w.pid === yStart.pid)?.kill();
+    const killedAt = await dbNow(db);
+    // The survivor is busy with X and never idles, so only its once-a-second tick can reap Y.
+    await expect.poll(async () => (await taskRow(db, y)).failures, { timeout: 6_000 }).toBe(1);
+    expect(seconds(killedAt, await dbNow(db))).toBeLessThanOrEqual(3.5);
+    expect(await taskRow(db, y)).toMatchObject({ state: 'ready', failures: 1 });
+    expect(await taskState(db, x)).toBe('running');
   });
 
   test('SIGTERM releases running tasks after the grace period without using an attempt', { timeout: 60_000 }, async ({ db, python }) => {

@@ -188,7 +188,7 @@ class Worker:
 
     # -- database ------------------------------------------------------------------------------
 
-    async def fetch(self, sql: Any, params: tuple[Any, ...], retries: int = 2) -> list[dict[str, Any]]:
+    async def fetch(self, sql: Any, params: tuple[Any, ...], retries: int = 3) -> list[dict[str, Any]]:
         """Runs one statement on the pool. Connection failures are logged and retried, which is
         safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
         ``exists``. Claims pass ``retries=0``."""

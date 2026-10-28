@@ -69,6 +69,7 @@ test.describe('python sdk: producers', () => {
       many: [{ sum: 3 }, { sum: 7 }],
       idempotency: { same: true, created: [true, false] },
       sync_result: { sum: 42 },
+      typed: { class: 'Receipt', total: 42, lines: [21, 21] },
       failed: { type: 'NonRetryable', message: 'this payload can never work' },
       timeout: true,
       cancel: 'cancelled',
