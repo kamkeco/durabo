@@ -94,8 +94,10 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 - Durable operations are numbered in program order. A replay that meets a different operation at
   a number quarantines the task, with the difference in its error. So does a payload or a
   checkpoint the handler's types can't decode: only that task, the rest of a claimed batch runs.
-  Diagnostics name the seq, kinds, names and fields, never values: no payload, result or
-  checkpoint value reaches a task's error or the logs.
+  A handler that returns while its history still holds operations it didn't replay (code that
+  dropped its last operations) has diverged too: it is quarantined, not completed. Diagnostics
+  name the seq, kinds, names and fields, never values: no payload, result or checkpoint value
+  reaches a task's error or the logs.
 - Control flow (`Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism`, `WorkerStopping`) are
   `BaseException` subclasses: `except Exception` can't swallow them, and after one has been raised
   every further durable call in that attempt raises it again without running anything.

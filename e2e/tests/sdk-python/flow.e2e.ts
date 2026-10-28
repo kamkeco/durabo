@@ -58,6 +58,23 @@ test.describe('python sdk: control flow', () => {
     expect(attempts.map((a) => a.outcome)).toEqual(['suspended', 'quarantined']);
   });
 
+  for (const page of [500, 1]) {
+    test(`a replay that returns before the end of its history is quarantined, not completed (page ${page})`, { timeout: 60_000 }, async ({ db, python }) => {
+      const worker = await python.worker([...WORKER, '--page', String(page)]);
+      const id = await enqueue(db, 'flow', 'shrink', { secs: 0.2 });
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+      expect((await taskRow(db, id)).error).toMatchObject({
+        type: 'Nondeterminism',
+        seq: 1,
+        replayed: { kind: 'return' },
+        recorded: { kind: 'step', name: 'b' },
+        message: "replay diverged at seq 1: the handler returned, the history has step 'b' there",
+      });
+      expect((await taskRow(db, id)).result).toBeNull();
+      await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 1: the handler returned/);
+    });
+  }
+
   test('a payload the handler type rejects quarantines that task alone; the rest of the batch runs', { timeout: 60_000 }, async ({ db, python }) => {
     const worker = await python.worker(['--queues', 'basic', '--concurrency', '2', '--poll', '0.1']);
     // One claim takes both: the dataclass payload misses its fields, the other one is fine.

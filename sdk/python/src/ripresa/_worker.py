@@ -353,6 +353,7 @@ class Worker:
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
                     value = await loop.run_in_executor(self._executor, call)
                 run.check()
+                await run.returned()  # no recorded operation left unreplayed
                 result = encode(value, "result")
                 await run.flush()  # a step failure the handler survived, before the completion
             except ControlFlow as flow:

@@ -145,6 +145,17 @@ async def diverge(ctx: Context, p: dict[str, Any]) -> str:
     return "unreachable after the change"
 
 
+@app.task("shrink", queue="flow")
+async def shrink(ctx: Context, p: dict[str, Any]) -> str:
+    """Code that dropped its last operations between attempts: the replay returns before the end
+    of its history."""
+    await ctx.step("a", lambda: 1)
+    if ctx.epoch == 1:
+        await ctx.step("b", lambda: 2)
+        await ctx.sleep(float(p.get("secs", 0.2)))
+    return "returned with history left"
+
+
 @app.task("retrying", queue="flow")
 async def retrying(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """A step that fails twice before it works, and one that always outlives its timeout."""

@@ -137,6 +137,27 @@ class Run:
             await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
         return seq, found
 
+    async def returned(self) -> None:
+        """The handler returned. If its history still holds operations it didn't replay (the code
+        dropped them), it diverged from that history: quarantine instead of completing. Checkpoints
+        are paged, so this looks one page ahead."""
+        await self.load(self.seq)
+        later = sorted(seq for seq in self._checkpoints if seq >= self.seq)
+        if later:
+            found = self._checkpoints[later[0]]
+            message = (
+                f"replay diverged at seq {found.seq}: the handler returned, the history has"
+                f" {found.kind} {found.name!r} there"
+            )
+            reason = {
+                "type": "Nondeterminism",
+                "message": message[:4000],
+                "seq": found.seq,
+                "replayed": {"kind": "return"},
+                "recorded": {"kind": found.kind, "name": found.name},
+            }
+            await self.quarantine(reason, Nondeterminism(message))
+
     def step_failed(self, seq: int, name: str, exc: Exception) -> None:
         """A step raised. If the handler survives it, the failure is checkpointed before the
         handler's next durable operation or its completion (``flush``), so a replay raises it again
