@@ -15,7 +15,7 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 |---|---|---|---|---|
 | Foundation | `ws/foundation` | `main` | E01 | review found 4 blockers and 1 should-fix; being fixed |
 | Engine core | `ws/engine-core` | `main` | E03, with a basic claim and `tick` that E04 and E05 replace | built (9 commits, 56 e2e tests); in review |
-| Workbench | `ws/workbench` | `main` | E15, first slice: process, network, race, clock, ledger and invariant fixtures | built (17 commits, 57 harness tests); in review |
+| Workbench | `ws/workbench` | `main` | E15, first slice: process, network, race, clock, ledger and invariant fixtures | review found 7 harness bugs, each reproduced (a gate race, teardown and wait hangs, cleanup that can drop a live database, a ledger false pass, a cross-database backend lookup, a pooler assertion); being fixed |
 | Specification | `ws/spec` | `main` | E02 | built (15 commits; TLC finds no violation in 4 models and catches all 7 broken variants); in review |
 | Python SDK | `ws/python-sdk` | `main` | E12, first slice: client, worker, leases, steps and sleep | built (28 SDK tests, 140 on the branch; merged the engine core and the workbench); in review |
 | Hot path | `ws/hot-path` | `int/round1` | E04, E05 | building |
