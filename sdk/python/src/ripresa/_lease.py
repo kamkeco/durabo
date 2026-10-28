@@ -266,11 +266,16 @@ class Keeper:
                 self._on_abort(lease)
 
     def _connection(self) -> psycopg.Connection[Any]:
+        """The renewal connection, opened at the first renewal and after a failure. Each opening
+        is logged with its backend pid: the renewer's report that it is working."""
         if self._conn is None or self._conn.closed:
             self._conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)
+            pid = self._conn.info.backend_pid
             if self._dropped:
                 self._dropped = False
-                wlog.warning("renewal connection re-established")
+                wlog.warning("renewal connection re-established (backend pid %d)", pid)
+            else:
+                wlog.info("lease renewal connected (backend pid %d)", pid)
         return self._conn
 
     def _drop(self) -> None:

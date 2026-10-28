@@ -56,11 +56,14 @@ test.describe('python sdk: leases', () => {
     const id = await enqueue(db, 'fencing', 'slow', { step_secs: 3, body: 'async' });
     await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
 
-    // Every connection of the worker (its pool and its renewal connection, opened at the first
-    // renewal) dies at once.
-    const workerBackends = "from pg_stat_activity where datname = current_database() and application_name = 'ripresa-worker'";
-    await expect.poll(async () => (await db.one<{ n: number }>(`select count(*)::int as n ${workerBackends}`)).n).toBeGreaterThanOrEqual(2);
-    const killed = await db.query<{ ok: boolean }>(`select pg_terminate_backend(pid) as ok ${workerBackends}`);
+    // The renewer opens its connection at the first renewal and reports it with its backend pid.
+    // Once it has, every connection of the worker (its pool and the renewer's) dies at once.
+    const connected = await worker.waitForLine(/lease renewal connected \(backend pid (\d+)\)/);
+    const renewer = Number(connected.match[1]);
+    const killed = await db.query<{ pid: number; ok: boolean }>(
+      "select pid, pg_terminate_backend(pid) as ok from pg_stat_activity where datname = current_database() and application_name = 'ripresa-worker'",
+    );
+    expect(killed.filter((k) => k.ok).map((k) => k.pid)).toContain(renewer);
     expect(killed.length).toBeGreaterThanOrEqual(2);
 
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
