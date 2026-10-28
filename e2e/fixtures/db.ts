@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
-import { backendPidOf, closeConnection, signalBackend } from '../support/backends.ts';
+import { backendPidOf, closeConnection, destroySocket, signalBackend } from '../support/backends.ts';
 import { settlesWithin, sleep } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -218,7 +218,9 @@ export async function installEngine(url: string, sql: EngineSql = engineSql()): 
 // or is another one by now, loses its lease for good: every later use of its handle fails, loudly,
 // its teardown included, and this run never drops that name. Each test database also names its
 // owner in its comment (pid and host), and the cleanup leaves one alone whose owner is a live
-// process on its own host, lease or not.
+// process on its own host, lease or not. Teardown checks the database and drops it on the lease
+// connection itself (dropLeased), so no cleanup can take the lease between the check and the drop,
+// and a lease connection lost in between can't send the drop.
 
 const LEASE_NAMESPACE = 15016;
 /** How long taking a lease back waits for a cleanup that holds it, before the lease counts as lost. */
@@ -238,6 +240,8 @@ interface Lease {
 
 const leases = new Map<string, Lease>();
 let leaseClient: Promise<pg.Client> | undefined;
+/** Settles once a lease connection has ended, after its 'end' handler started any recovery. */
+const leaseConnectionEnded = new WeakMap<pg.Client, Promise<void>>();
 
 function leaseConnection(): Promise<pg.Client> {
   if (leaseClient !== undefined) return leaseClient;
@@ -247,6 +251,7 @@ function leaseConnection(): Promise<pg.Client> {
       leaseClient = undefined;
       if (leases.size > 0) recoverLeases();
     });
+    leaseConnectionEnded.set(client, new Promise((resolve) => client.once('end', () => resolve())));
     return client;
   });
   leaseClient = connecting;
@@ -382,6 +387,68 @@ function giveBackLease(lease: Lease): Promise<void> {
 async function ensureLeased(lease: Lease): Promise<void> {
   if (lease.recovering !== undefined) await lease.recovering;
   if (lease.lost !== undefined) throw lease.lost;
+}
+
+/** True when `error` says the connection is gone or unusable, rather than that its statement failed. */
+function connectionGone(error: unknown): boolean {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code !== 'string' || code.startsWith('08') || code.startsWith('57P');
+}
+
+/** The oid of database $2, and whether this backend holds lease ($1, hashtext($2)) right now. */
+const LEASE_CHECK_SQL = `select (select oid::int8 from pg_database where datname = $2) as oid,
+         exists (select 1 from pg_locks
+                  where locktype = 'advisory' and pid = pg_backend_pid() and granted and objsubid = 2
+                    and classid = $1::int::oid and objid = hashtext($2)::oid
+                    and database = (select oid from pg_database where datname = current_database())) as held`;
+
+/**
+ * Drops the test database `lease` is on, from the lease connection that holds the lease: there it
+ * checks that this very backend holds the lease and that the database is still the one leased (its
+ * oid), and sends the DROP. No cleanup can take the lease between the two, and a connection lost in
+ * between can't send the DROP at all: no other connection ever sends it. A database dropped or
+ * replaced meanwhile loses its lease, and this throws. A connection lost before the DROP is sent is
+ * waited out (its leases are taken back) and the check made again; one lost after it throws, since
+ * whether the DROP is still on its way is unknown, and the database is left to the stale cleanup.
+ */
+async function dropLeased(lease: Lease): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    await ensureLeased(lease);
+    const client = await leaseClient?.catch(() => undefined);
+    let sent = false;
+    try {
+      if (client === undefined) throw new Error('no lease connection');
+      const { rows } = await client.query<{ oid: string | null; held: boolean }>(LEASE_CHECK_SQL, [LEASE_NAMESPACE, lease.name]);
+      const row = rows[0];
+      if (row?.held === true) {
+        if (row.oid === null || Number(row.oid) !== lease.oid) {
+          loseLease(lease, 'the database was dropped, or replaced, meanwhile');
+          throw lease.lost;
+        }
+        sent = true;
+        await client.query(`drop database if exists ${quoteIdent(lease.name)} with (force)`);
+        return;
+      }
+      // Not held on this connection: a new one, still taking the leases back.
+    } catch (error) {
+      if (lease.lost !== undefined) throw lease.lost;
+      if (client !== undefined && !connectionGone(error)) throw error;
+      // The connection went, and the lease with it: once it's taken back (or lost), we know whose
+      // database this is.
+      if (client !== undefined) {
+        destroySocket(client);
+        await settlesWithin(leaseConnectionEnded.get(client) ?? Promise.resolve(), TEARDOWN_GRACE_MS);
+      }
+      await ensureLeased(lease);
+      if (sent) {
+        throw new Error(
+          `e2e: the lease connection was lost while dropping test database ${lease.name} (${reasonOf(error)}); its lease was taken back, ` +
+            'but whether that DROP is still on its way is unknown, so it is not sent again: the stale cleanup will drop the database',
+        );
+      }
+    }
+    if (attempt >= 3) throw new Error(`e2e: could not drop test database ${lease.name}: its lease connection kept changing`);
+  }
 }
 
 /** What a test database's comment says about who owns it. */
@@ -667,17 +734,19 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   try {
     await withAdmin(async (admin) => {
       await admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template.name)}`);
+      // Which database it is: what a lease taken back later, and the drop, check.
+      lease.oid = await oidOf(admin, name);
       try {
+        if (lease.oid === undefined) throw new Error(`test database ${name} vanished as soon as it was created`);
         // The test role is named ripresa, so the default search path ("$user", public) would resolve
         // unqualified names to the engine's schema. A database's settings aren't copied from its
         // template, so each test database gets this one here, before anyone connects to it.
         await admin.query(`alter database ${quoteIdent(name)} set search_path = public`);
-        // Who owns it, for the cleanup, and which database it is, for a lease taken back later.
+        // Who owns it, for the cleanup.
         await admin.query(`comment on database ${quoteIdent(name)} is '${ownerNote()}'`);
-        lease.oid = await oidOf(admin, name);
-        if (lease.oid === undefined) throw new Error(`test database ${name} vanished as soon as it was created`);
       } catch (error) {
-        await admin.query(`drop database if exists ${quoteIdent(name)} with (force)`).catch(() => {});
+        // Dropped as at teardown: from the lease connection, once checked to be the one created.
+        if (lease.oid !== undefined) await dropLeased(lease).catch(() => {});
         throw error;
       }
     });
@@ -782,14 +851,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
         if (KEEP) {
           console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
         } else {
-          await withAdmin(async (admin) => {
-            // The same check as a lease taken back makes, for a lost lease connection not noticed yet.
-            if ((await oidOf(admin, name)) !== lease.oid) {
-              loseLease(lease, 'the database was dropped, or replaced, meanwhile');
-              throw lease.lost;
-            }
-            await admin.query(`drop database if exists ${quoteIdent(name)} with (force)`);
-          });
+          await dropLeased(lease);
         }
       } finally {
         // A kept database is given up too: the cleanup drops it once it's stale.

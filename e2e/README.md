@@ -47,7 +47,10 @@ host, lease or not. The run's handles on its databases wait while it takes the l
 connection, and it checks each database is still the one it leased (by oid): one that was dropped,
 or replaced by another of the same name, fails every later use of its handle, and the test with
 it at teardown, with an `e2e: lost the lease on database ...` error; and that name is never
-dropped.
+dropped. Teardown checks the database and drops it on the lease connection itself, so no cleanup
+can take the lease between the check and the drop, and a lease connection lost in between can't
+send the drop at all: the drop is never sent from any other connection. When the connection is
+lost after the drop was sent, whether it ran is unknown: teardown fails, and doesn't send it again.
 
 ## Layout
 

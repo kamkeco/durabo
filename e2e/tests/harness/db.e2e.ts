@@ -10,14 +10,19 @@ import { expect, test, type TestDb } from '../../fixtures/index.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection, waitUntil, within } from '../../support/wait.ts';
 
-async function asAdmin(sql: string): Promise<void> {
+async function asAdmin<R extends pg.QueryResultRow = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<R[]> {
   const admin = new pg.Client({ connectionString: ADMIN_URL });
   await admin.connect();
   try {
-    await admin.query(sql);
+    return (await admin.query<R>(sql, params)).rows;
   } finally {
     await admin.end();
   }
+}
+
+/** The oid of database `name`, or undefined when there is none. */
+async function oidOf(name: string): Promise<string | undefined> {
+  return (await asAdmin<{ oid: string }>('select oid::int8 as oid from pg_database where datname = $1', [name]))[0]?.oid;
 }
 
 /** Waits until `count` statements on `table` wait for a lock, watching from `observer`. */
@@ -169,6 +174,38 @@ test("the stale cleanup keeps a live run's idle database while that run's lease 
     expect(owner.output('err')).not.toContain('lost the lease');
   } finally {
     if (owner.running) await owner.kill();
+    await asAdmin(`drop database if exists "${name}" with (force)`);
+  }
+});
+
+test('a teardown whose lease connection is cut between its check and its drop never drops the replacement', async ({ procs }) => {
+  const dropper = await procs.node('dropper', join(SCRIPTS_DIR, 'drop-race.ts'), [], { ready: 'holding the drop', stdin: true });
+  const name = /^ready (\S+)$/m.exec(dropper.output('out'))?.[1] as string;
+  try {
+    // Its checks passed and its DROP not sent yet, the owner is stopped dead, and its lease
+    // connection cut.
+    dropper.pause();
+    await cutLeaseConnection(name);
+    // A cleanup that can't see the owner alive (its comment names another host, as from inside a
+    // container) collects the idle database, and another is created under its name.
+    await asAdmin(`comment on database "${name}" is 'ripresa e2e test database; owner pid ${dropper.pid} on another-host.invalid'`);
+    await waitUntil(
+      async () => ((await asAdmin('select 1 from pg_stat_activity where datname = $1', [name])).length === 0 ? true : undefined),
+      `nobody should be connected to ${name} any more`,
+    );
+    expect(await cleanupStaleDatabases({ olderThanMs: 0, only: (n) => n === name, wait: true })).toEqual([name]);
+    await asAdmin(`create database "${name}"`);
+    const replacement = await oidOf(name);
+
+    // Back, the owner sends its DROP: it must fail, loudly, and the replacement must stay.
+    dropper.resume();
+    dropper.write('go\n');
+    const outcome = await dropper.waitForLine(/^(dropped|error .*)$/);
+    expect(outcome.text).toMatch(new RegExp(`^error e2e: lost the lease on database ${name} .* another created under its name`));
+    expect(await dropper.waitForExit()).toEqual({ code: 0, signal: null });
+    expect(await oidOf(name)).toBe(replacement);
+  } finally {
+    if (dropper.running) await dropper.kill();
     await asAdmin(`drop database if exists "${name}" with (force)`);
   }
 });
