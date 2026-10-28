@@ -1,0 +1,161 @@
+"""The ``ripresa_v1`` calls this SDK makes (protocol 1), and the rows they return.
+
+Static SQL only; every value travels as a bound parameter. Functions that return a single status
+are selected with ``select * from``, so a scalar and a one-column record read the same way.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, fields
+from datetime import datetime, timedelta
+from typing import Any, Final, Literal
+
+from ._codec import JSON
+from ._profile import (
+    RetryPolicy,
+    check_headers,
+    check_int,
+    check_text,
+    check_timestamp,
+    duration_ms,
+)
+
+PROTOCOL_RANGE: Final = "select * from ripresa_v1.protocol_range()"
+ENQUEUE: Final = "select task_id, created from ripresa_v1.enqueue(%s, %s, %s, %s)"
+ENQUEUE_MANY: Final = "select idx, task_id, created from ripresa_v1.enqueue_many(%s) order by idx"
+CANCEL: Final = "select * from ripresa_v1.cancel(%s)"
+TASK: Final = "select * from ripresa_v1.task(%s)"
+REGISTER_WORKER: Final = "select ripresa_v1.register_worker(%s, %s)"
+HEARTBEAT_WORKER: Final = "select ripresa_v1.heartbeat_worker(%s, %s)"
+CLAIM: Final = "select * from ripresa_v1.claim(%s, %s, %s, %s, %s)"
+RENEW: Final = "select task_id, status, lease_expires_at from ripresa_v1.renew(%s, %s, %s)"
+COMPLETE: Final = "select * from ripresa_v1.complete(%s, %s, %s, %s)"
+FAIL: Final = "select * from ripresa_v1.fail(%s, %s, %s, %s, %s)"
+RELEASE: Final = "select * from ripresa_v1.release(%s, %s, %s)"
+ACKNOWLEDGE_CANCEL: Final = "select * from ripresa_v1.acknowledge_cancel(%s, %s, %s)"
+QUARANTINE: Final = "select * from ripresa_v1.quarantine(%s, %s, %s, %s)"
+# The wait until next_due_at is computed by the database, so the worker never compares clocks.
+TICK: Final = (
+    "select t.next_due_at, t.report,"
+    " extract(epoch from t.next_due_at - statement_timestamp())::float8 as due_in"
+    " from ripresa_v1.tick(%s, %s) t"
+)
+CHECKPOINTS: Final = "select seq, kind, name, value, created_at from ripresa_v1.checkpoints(%s, %s, %s)"
+PUT_CHECKPOINT: Final = "select * from ripresa_v1.put_checkpoint(%s, %s, %s, %s, %s, %s, %s)"
+SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
+
+CancelOutcome = Literal["cancelled", "cancel_requested", "already_finished", "not_found"]
+TaskState = Literal["scheduled", "ready", "held", "running", "waiting", "quarantined", "succeeded", "failed", "cancelled"]
+TERMINAL: Final = frozenset({"succeeded", "failed", "cancelled"})
+
+
+def first(row: Mapping[str, Any] | None) -> Any:
+    """The first column of a row: the status of a status-returning function."""
+    if row is None:
+        return None
+    return next(iter(row.values()))
+
+
+def enqueue_options(
+    *,
+    version: int,
+    run_at: datetime | None = None,
+    delay: float | timedelta | None = None,
+    priority: int | None = None,
+    max_attempts: int | None = None,
+    retry: RetryPolicy | None = None,
+    idempotency_key: str | None = None,
+    headers: Mapping[str, str] | None = None,
+) -> dict[str, JSON]:
+    """The ``p_options`` object of ``enqueue``, validated against the value profile."""
+    opts: dict[str, JSON] = {"handler_version": check_int("handler_version", version, 1, 2_147_483_647)}
+    if run_at is not None and delay is not None:
+        raise ValueError("pass run_at or delay, not both")
+    if run_at is not None:
+        opts["run_at"] = check_timestamp("run_at", run_at)
+    if delay is not None:
+        opts["delay_ms"] = duration_ms("delay", delay)
+    if priority is not None:
+        opts["priority"] = check_int("priority", priority, -32_768, 32_767)
+    if max_attempts is not None:
+        opts["max_attempts"] = check_int("max_attempts", max_attempts, 1, 1000)
+    if retry is not None:
+        opts["retry"] = retry.to_json()
+    if idempotency_key is not None:
+        opts["idempotency_key"] = check_text("idempotency_key", idempotency_key, 512)
+    if headers:
+        opts["headers"] = check_headers("headers", headers)
+    return opts
+
+
+@dataclass(frozen=True)
+class TaskInfo:
+    """What ``ripresa_v1.task`` says about a task. ``result`` and ``error`` are plain JSON."""
+
+    task_id: uuid.UUID
+    queue: str
+    task: str
+    state: TaskState
+    result: JSON
+    error: JSON
+    epoch: int
+    failures: int
+    max_attempts: int
+    run_at: datetime | None
+    enqueued_at: datetime | None
+    finished_at: datetime | None
+    cancel_requested: bool
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> TaskInfo:
+        values: dict[str, Any] = {f.name: row.get(f.name) for f in fields(cls)}
+        return cls(**values)
+
+
+@dataclass(frozen=True)
+class ClaimedTask:
+    """One row of ``ripresa_v1.claim``."""
+
+    task_id: uuid.UUID
+    epoch: int
+    lease_token: Any
+    lease_expires_at: datetime | None
+    queue: str
+    task: str
+    handler_version: int
+    payload: JSON
+    headers: JSON
+    failures: int
+    max_attempts: int
+    enqueued_at: datetime | None
+    parent_id: uuid.UUID | None
+    root_id: uuid.UUID | None
+    deadline_at: datetime | None
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> ClaimedTask:
+        values: dict[str, Any] = {f.name: row.get(f.name) for f in fields(cls)}
+        return cls(**values)
+
+    @property
+    def fence(self) -> tuple[uuid.UUID, int, Any]:
+        """``(p_task_id, p_epoch, p_lease_token)`` for lease-owned calls."""
+        return (self.task_id, self.epoch, self.lease_token)
+
+
+def error_object(exc: BaseException, limit: int = 60_000) -> dict[str, JSON]:
+    """The engine's error JSON for an exception: type, message, and as much traceback as fits."""
+    import traceback
+
+    message = str(exc) or type(exc).__name__
+    if len(message) > 8_000:
+        message = message[:8_000] + "…"
+    err: dict[str, JSON] = {"type": type(exc).__qualname__, "message": message, "module": type(exc).__module__}
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    room = limit - len(message) - 200
+    if room > 0:
+        err["traceback"] = tb if len(tb) <= room else "…" + tb[-room:]
+    return err
+

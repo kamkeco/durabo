@@ -1,0 +1,161 @@
+"""One attempt of one task: replay state, sequence numbers and the fenced durable calls.
+
+Shared by ``Context`` (async handlers) and ``SyncContext`` (sync handlers); its coroutines always run
+on the worker's event loop. Durable operations get sequence numbers 0, 1, 2, ... in program order;
+a checkpoint at ``seq`` that holds another kind or name means the code diverged, and the task is
+quarantined with the difference.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, NoReturn, Protocol
+
+from psycopg.types.json import Jsonb
+
+from ._codec import JSON
+from ._conn import log
+from ._errors import Cancelled, ControlFlow, LeaseLost, Nondeterminism, RipresaError, Suspended, WorkerStopping
+from ._lease import Lease
+from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
+
+wlog = log.getChild("worker")
+
+
+class Runtime(Protocol):
+    """What a run needs from its worker."""
+
+    checkpoint_page: int
+
+    async def fetch(self, sql: Any, params: tuple[Any, ...]) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    seq: int
+    kind: str
+    name: str
+    value: JSON
+
+
+class Run:
+    def __init__(self, rt: Runtime, claimed: ClaimedTask, lease: Lease) -> None:
+        self.rt = rt
+        self.claimed = claimed
+        self.lease = lease
+        self.seq = 0
+        self.halt: ControlFlow | None = None
+        self._checkpoints: dict[int, Checkpoint] = {}
+        self._loaded_through = -1
+        self._more = True
+
+    @property
+    def task_id(self) -> uuid.UUID:
+        return self.claimed.task_id
+
+    def check(self) -> None:
+        """Raises the run's control flow, if any: after a suspension, a lost lease, a cancellation
+        request or a shutdown, no durable call may run anything. Safe from any thread."""
+        if self.halt is not None:
+            raise type(self.halt)(*self.halt.args)
+        reason = self.lease.state()
+        if reason is None:
+            return
+        exc: ControlFlow
+        if reason in ("lost", "deadline"):
+            exc = LeaseLost(f"task {self.task_id}: the lease is lost ({reason})")
+        elif reason == "cancel_requested":
+            exc = Cancelled(f"task {self.task_id}: cancellation requested")
+        else:
+            exc = WorkerStopping(f"task {self.task_id}: the worker is shutting down")
+        self.halt = exc
+        raise exc
+
+    async def load(self, upto: int) -> None:
+        """Loads checkpoint pages until ``upto`` is covered or there are no more."""
+        page = self.rt.checkpoint_page
+        while self._more and self._loaded_through < upto:
+            rows = await self.rt.fetch(CHECKPOINTS, (self.task_id, self._loaded_through, page))
+            for row in rows:
+                seq = int(row["seq"])
+                self._checkpoints[seq] = Checkpoint(seq, row["kind"], row["name"], row["value"])
+                self._loaded_through = max(self._loaded_through, seq)
+            if len(rows) < page:
+                self._more = False
+
+    async def begin(self, kind: str, name: str) -> tuple[int, Checkpoint | None]:
+        """Takes the next sequence number; returns the checkpoint to replay, if there is one."""
+        self.check()
+        seq = self.seq
+        self.seq += 1
+        if seq > self._loaded_through:
+            await self.load(seq)
+        found = self._checkpoints.get(seq)
+        if found is not None and (found.kind != kind or found.name != name):
+            await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name, "value": _preview(found.value)})
+        return seq, found
+
+    async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
+        """Writes the checkpoint for ``seq``; returns the value that won (the first write wins)."""
+        self.check()
+        rows = await self.rt.fetch(PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)))
+        row: Mapping[str, Any] = rows[0] if rows else {}
+        status = row.get("status", first(row))
+        if status == "stored":
+            return value
+        if status == "exists":
+            return row.get("value")
+        if status == "conflict":
+            await self.diverged(seq, kind, name, {"value": _preview(row.get("value"))})
+        if status == "lease_lost":
+            self.lose("put_checkpoint")
+        raise RipresaError(f"put_checkpoint returned {status!r}")
+
+    async def suspend(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> NoReturn:
+        """Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease."""
+        self.check()
+        rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms))
+        row: Mapping[str, Any] = rows[0] if rows else {}
+        status = row.get("status", first(row))
+        if status == "suspended":
+            exc = Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}")
+            self.halt = exc
+            raise exc
+        if status == "lease_lost":
+            self.lose("sleep")
+        raise RipresaError(f"sleep returned {status!r}")
+
+    def lose(self, where: str) -> NoReturn:
+        self.lease.mark("lost")
+        wlog.warning("task %s: %s found the lease lost (epoch %d)", self.task_id, where, self.claimed.epoch)
+        exc = LeaseLost(f"task {self.task_id}: the lease is lost ({where})")
+        self.halt = exc
+        raise exc
+
+    async def diverged(self, seq: int, kind: str, name: str, recorded: dict[str, Any]) -> NoReturn:
+        """Nondeterminism: quarantine the task with the difference, then unwind."""
+        message = f"replay diverged at seq {seq}: the code ran {kind} {name!r}, the history has {recorded}"
+        reason = {
+            "type": "Nondeterminism",
+            "message": message[:4000],
+            "seq": seq,
+            "replayed": {"kind": kind, "name": name},
+            "recorded": recorded,
+        }
+        wlog.error("task %s quarantined: %s", self.task_id, message)
+        rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))
+        if first(rows[0] if rows else None) == "lease_lost":
+            self.lose("quarantine")
+        exc = Nondeterminism(message)
+        self.halt = exc
+        raise exc
+
+
+def _preview(value: JSON, limit: int = 2000) -> JSON:
+    """A checkpoint value small enough to put in a quarantine reason."""
+    text = json.dumps(value, ensure_ascii=False, default=str)
+    return value if len(text) <= limit else text[:limit] + "…"

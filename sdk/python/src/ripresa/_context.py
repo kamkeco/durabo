@@ -1,0 +1,291 @@
+"""The durable API handlers use: ``Context`` for async handlers, ``SyncContext`` for sync ones.
+
+Every durable call takes the next sequence number in program order. On replay it returns the
+checkpointed value without running anything; otherwise it runs, checkpoints, and returns the value
+*decoded from the checkpoint*, so a first run and a replay see exactly the same thing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import contextvars
+import inspect
+import random
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine
+from datetime import datetime, timedelta
+from typing import Any, TypeVar, cast, overload
+
+from ._codec import callable_result_type, decode, encode
+from ._conn import log
+from ._errors import CodecError, NonRetryable, StepTimeout, ValueProfileError, WorkerStopping
+from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
+from ._run import Run
+
+T = TypeVar("T")
+wlog = log.getChild("worker")
+_NOT_RETRIED = (NonRetryable, ValueProfileError, CodecError)
+_current_step: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar("ripresa_step", default=None)
+_DEFAULT_RETRY = RetryPolicy.exponential(1.0, max_delay=60.0)
+
+
+class _Base:
+    def __init__(self, run: Run) -> None:
+        self._run = run
+
+    @property
+    def task_id(self) -> uuid.UUID:
+        return self._run.claimed.task_id
+
+    @property
+    def task(self) -> str:
+        return self._run.claimed.task
+
+    @property
+    def queue(self) -> str:
+        return self._run.claimed.queue
+
+    @property
+    def epoch(self) -> int:
+        """The claim number: 1 for the first attempt, and the fencing token."""
+        return self._run.claimed.epoch
+
+    @property
+    def failures(self) -> int:
+        """Failed attempts and lost leases so far."""
+        return self._run.claimed.failures
+
+    @property
+    def headers(self) -> dict[str, str]:
+        headers = self._run.claimed.headers
+        return dict(cast("dict[str, str]", headers)) if isinstance(headers, dict) else {}
+
+    @property
+    def lease_valid(self) -> bool:
+        """False once this attempt may no longer act: the lease is lost or about to be, the task
+        is being cancelled, the run suspended, or the worker is stopping."""
+        return self._run.halt is None and self._run.lease.state() is None
+
+    def ensure_lease(self) -> None:
+        """Raises ``LeaseLost`` (or the run's other control flow) unless this attempt still holds
+        its lease by the local deadline. Call it right before an external side effect: after a
+        pause (SIGSTOP, a GC stall, a partition) it fails before the effect, not after."""
+        self._run.check()
+
+    def idempotency_key(self, step: str) -> str:
+        """A key for an external call that is stable across retries of the same step and distinct
+        between repeated steps of the same name: ``{task_id}:{seq}:{step}``. Inside the step's
+        body it uses the step's own sequence number; outside, the next one."""
+        current = _current_step.get()
+        seq = current[0] if current is not None and current[1] == step else self._run.seq
+        return f"{self.task_id}:{seq}:{step}"
+
+    def _step_args(self, name: str, max_attempts: int) -> None:
+        check_text("step name", name, 255)
+        check_int("max_attempts", max_attempts, 1, 1000)
+
+    def _retrying(self, name: str, attempt: int, max_attempts: int, exc: Exception, policy: RetryPolicy) -> float:
+        delay = policy.delay_for(attempt, random.random())
+        wlog.warning(
+            "task %s: step %r failed (attempt %d of %d): %s: %s; retrying in %.2f s",
+            self.task_id, name, attempt, max_attempts, type(exc).__name__, exc, delay,
+        )  # fmt: skip
+        return delay
+
+
+class Context(_Base):
+    """The durable API of an async handler."""
+
+    @overload
+    async def step(
+        self,
+        name: str,
+        fn: Callable[[], Awaitable[T]],
+        *,
+        max_attempts: int = 1,
+        retry: RetryPolicy | None = None,
+        timeout: float | None = None,
+        returns: Any = None,
+    ) -> T: ...
+
+    @overload
+    async def step(
+        self,
+        name: str,
+        fn: Callable[[], T],
+        *,
+        max_attempts: int = 1,
+        retry: RetryPolicy | None = None,
+        timeout: float | None = None,
+        returns: Any = None,
+    ) -> T: ...
+
+    async def step(
+        self,
+        name: str,
+        fn: Callable[[], Any],
+        *,
+        max_attempts: int = 1,
+        retry: RetryPolicy | None = None,
+        timeout: float | None = None,
+        returns: Any = None,
+    ) -> Any:
+        """Runs ``fn`` once and checkpoints its result; replays return the checkpoint.
+
+        ``fn`` may be sync or async; sync code runs on the event loop, so use ``asyncio.to_thread``
+        for blocking work. ``max_attempts`` retries in-process after ``retry`` delays (default
+        exponential from 1 s). ``timeout`` (seconds) fails an attempt with ``StepTimeout``.
+        ``returns`` is the type to decode the result into; by default the annotation of ``fn``.
+        """
+        self._step_args(name, max_attempts)
+        run = self._run
+        seq, found = await run.begin("step", name)
+        tp = returns if returns is not None else callable_result_type(fn)
+        if found is not None:
+            return decode(found.value, tp, f"step {name!r}")
+        policy = retry or _DEFAULT_RETRY
+        token = _current_step.set((seq, name))
+        try:
+            attempt = 1
+            while True:
+                run.check()
+                try:
+                    value = await _invoke(fn, timeout)
+                    break
+                except _NOT_RETRIED:
+                    raise
+                except Exception as exc:
+                    if attempt >= max_attempts:
+                        raise
+                    await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
+                    attempt += 1
+        finally:
+            _current_step.reset(token)
+        stored = await run.store(seq, "step", name, encode(value, f"step {name!r}"))
+        return decode(stored, tp, f"step {name!r}")
+
+    async def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
+        """Suspends the run for ``duration`` (seconds or a timedelta), measured by the database.
+
+        The worker gives the task back; it resumes on any worker after the delay, replaying its
+        checkpoints. Nothing after this call runs in the current attempt.
+        """
+        await self._sleep(name, None, duration_ms("duration", duration))
+
+    async def sleep_until(self, when: datetime, *, name: str = "sleep") -> None:
+        """Suspends the run until ``when``, an aware datetime."""
+        check_timestamp("when", when)
+        await self._sleep(name, when, None)
+
+    async def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
+        check_text("sleep name", name, 255)
+        seq, found = await self._run.begin("sleep", name)
+        if found is None:
+            await self._run.suspend(seq, name, wake_at, delay_ms)
+
+
+async def _invoke(fn: Callable[[], Any], timeout: float | None) -> Any:
+    if timeout is None:
+        result = fn()
+        return await result if inspect.isawaitable(result) else result
+    deadline = time.monotonic() + timeout
+    try:
+        if inspect.iscoroutinefunction(fn):
+            return await asyncio.wait_for(fn(), timeout)
+        ctx = contextvars.copy_context()
+        result = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, ctx.run, fn), timeout)
+        if inspect.isawaitable(result):
+            result = await asyncio.wait_for(result, max(0.0, deadline - time.monotonic()))
+        return result
+    except asyncio.TimeoutError:
+        raise StepTimeout(f"step timed out after {timeout} s") from None
+
+
+class SyncContext(_Base):
+    """The durable API of a synchronous handler, which runs in the worker's thread pool."""
+
+    def __init__(self, run: Run, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__(run)
+        self._loop = loop
+
+    def _call(self, coro: Coroutine[Any, Any, T]) -> T:
+        try:
+            future = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        except RuntimeError:
+            coro.close()
+            raise WorkerStopping("the worker's event loop is gone") from None
+        return future.result()
+
+    def step(
+        self,
+        name: str,
+        fn: Callable[[], T],
+        *,
+        max_attempts: int = 1,
+        retry: RetryPolicy | None = None,
+        timeout: float | None = None,
+        returns: Any = None,
+    ) -> T:
+        """Runs ``fn`` once and checkpoints its result; replays return the checkpoint. See
+        ``Context.step``. ``fn`` must be synchronous; with ``timeout`` it runs in a helper thread
+        that is abandoned (not killed) when it times out."""
+        self._step_args(name, max_attempts)
+        run = self._run
+        seq, found = self._call(run.begin("step", name))
+        tp = returns if returns is not None else callable_result_type(fn)
+        if found is not None:
+            return decode(found.value, tp, f"step {name!r}")  # type: ignore[no-any-return]
+        policy = retry or _DEFAULT_RETRY
+        token = _current_step.set((seq, name))
+        try:
+            attempt = 1
+            while True:
+                run.check()
+                try:
+                    value = _invoke_sync(fn, timeout)
+                    break
+                except _NOT_RETRIED:
+                    raise
+                except Exception as exc:
+                    if attempt >= max_attempts:
+                        raise
+                    time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
+                    attempt += 1
+        finally:
+            _current_step.reset(token)
+        stored = self._call(run.store(seq, "step", name, encode(value, f"step {name!r}")))
+        return decode(stored, tp, f"step {name!r}")  # type: ignore[no-any-return]
+
+    def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
+        """Suspends the run for ``duration``; see ``Context.sleep``."""
+        self._sleep(name, None, duration_ms("duration", duration))
+
+    def sleep_until(self, when: datetime, *, name: str = "sleep") -> None:
+        """Suspends the run until ``when``, an aware datetime."""
+        check_timestamp("when", when)
+        self._sleep(name, when, None)
+
+    def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
+        check_text("sleep name", name, 255)
+        seq, found = self._call(self._run.begin("sleep", name))
+        if found is None:
+            self._call(self._run.suspend(seq, name, wake_at, delay_ms))
+
+
+_helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-step")
+
+
+def _invoke_sync(fn: Callable[[], T], timeout: float | None) -> T:
+    if timeout is None:
+        result = fn()
+    else:
+        future = _helpers.submit(contextvars.copy_context().run, fn)
+        try:
+            result = future.result(timeout)
+        except concurrent.futures.TimeoutError:
+            raise StepTimeout(f"step timed out after {timeout} s") from None
+    if inspect.isawaitable(result):
+        raise TypeError("a synchronous handler's step must be synchronous; use an async handler for async steps")
+    return result

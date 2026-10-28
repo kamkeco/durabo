@@ -1,0 +1,99 @@
+"""Exceptions.
+
+Two families:
+
+* Ordinary errors (``RipresaError`` and friends) are ``Exception`` subclasses, raised to callers.
+* Control flow (``ControlFlow`` and its subclasses) are ``BaseException`` subclasses that the
+  worker uses to unwind a handler: a suspension, a cancellation, a lost lease, nondeterminism, a
+  shutdown. ``except Exception`` can't swallow them, and once one has been raised in a run, every
+  further durable call in that run raises it again without running anything.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+class RipresaError(Exception):
+    """Base class for Ripresa's ordinary errors."""
+
+
+class ValueProfileError(RipresaError, ValueError):
+    """A value is outside the engine's value profile, detected before any round trip.
+
+    ``field`` names the offending argument or option, like the engine's SQLSTATE 22023 errors.
+    """
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(f"{field}: {message}")
+        self.field = field
+
+
+class CodecError(RipresaError, ValueError):
+    """A JSON value can't be decoded into the declared payload, result or step type."""
+
+
+class ProtocolMismatch(RipresaError):
+    """The database speaks a protocol range that doesn't include this SDK's protocol."""
+
+
+class NotInstalled(RipresaError):
+    """The database has no Ripresa engine installed; call ``migrate()`` first."""
+
+
+class TaskFailed(RipresaError):
+    """The awaited task ended in ``failed``. ``error`` is the engine's error object."""
+
+    def __init__(self, task_id: object, error: dict[str, Any] | None) -> None:
+        err = error or {}
+        super().__init__(f"task {task_id} failed: {err.get('type', 'Error')}: {err.get('message', '')}")
+        self.task_id = task_id
+        self.error = err
+
+
+class TaskCancelled(RipresaError):
+    """The awaited task ended in ``cancelled``."""
+
+    def __init__(self, task_id: object) -> None:
+        super().__init__(f"task {task_id} was cancelled")
+        self.task_id = task_id
+
+
+class TaskNotFound(RipresaError):
+    """No task has this id."""
+
+
+class ResultTimeout(RipresaError, TimeoutError):
+    """``result(timeout=...)`` ran out of time before the task finished."""
+
+
+class StepTimeout(RipresaError, TimeoutError):
+    """A step ran longer than its ``timeout``. Counts as a failed step attempt."""
+
+
+class NonRetryable(Exception):
+    """Raise this (or a subclass) from a handler or step to fail the task without retrying."""
+
+
+class ControlFlow(BaseException):
+    """Base of the exceptions the worker uses to unwind a handler. Never catch these."""
+
+
+class Suspended(ControlFlow):
+    """The run suspended (a durable sleep); the task resumes later from its checkpoints."""
+
+
+class Cancelled(ControlFlow):
+    """Cancellation of the task was requested; the worker acknowledges it."""
+
+
+class LeaseLost(ControlFlow):
+    """This worker no longer holds the task's lease; another attempt may already be running."""
+
+
+class Nondeterminism(ControlFlow):
+    """The code diverged from the checkpoints it is replaying; the task is quarantined."""
+
+
+class WorkerStopping(ControlFlow):
+    """The worker is shutting down and released the task; it will run again elsewhere."""

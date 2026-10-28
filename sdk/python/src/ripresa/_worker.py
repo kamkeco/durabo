@@ -1,0 +1,429 @@
+"""The worker: claims tasks, runs handlers, keeps leases (core contract, section 6).
+
+Connection use is bounded and fixed: one pool of ``pool_size`` connections (default
+``min(concurrency, 4) + 1``) on the event loop for claims, ticks, checkpoints and transitions, plus
+one dedicated connection in the renewal thread. Nothing else opens connections.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import functools
+import os
+import signal
+import socket
+import threading
+import time
+import uuid
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool, PoolTimeout
+
+from ._codec import decode, encode
+from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
+from ._context import Context, SyncContext
+from ._errors import Cancelled, CodecError, ControlFlow, LeaseLost, NonRetryable, Nondeterminism, Suspended, ValueProfileError, WorkerStopping
+from ._lease import Keeper, Lease
+from ._migrate import check_protocol
+from ._profile import MAX_ERROR_BYTES, check_int, check_name, lease_ms
+from ._run import Run
+from ._sql import (
+    ACKNOWLEDGE_CANCEL, CLAIM, COMPLETE, FAIL, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER, RELEASE, TICK,
+    ClaimedTask, error_object, first,
+)  # fmt: skip
+
+if TYPE_CHECKING:
+    from ._app import App
+
+wlog = log.getChild("worker")
+_RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
+
+
+@dataclass
+class _Slot:
+    claimed: ClaimedTask
+    lease: Lease
+    runner: asyncio.Future[None] | None = None
+    handler: asyncio.Future[Any] | None = None
+
+
+class Worker:
+    """Runs an app's handlers. ``await worker.run()`` until SIGTERM/SIGINT or ``stop()``.
+
+    * ``queues``: the queues to serve (default: every queue a registered task names);
+    * ``concurrency``: handlers running at once; free slots are filled with one batch claim, and a
+      freed slot is refilled at once;
+    * ``lease``: seconds (or a timedelta) each claim holds a task; renewed every ``lease / 3``;
+    * ``poll_interval``: the longest idle wait between claims, in seconds;
+    * ``shutdown_grace``: how long running handlers get to finish after SIGTERM before their
+      leases are released (a second signal skips it);
+    * ``pool_size``: connections on the event loop; ``threads``: threads for sync handlers.
+    """
+
+    def __init__(
+        self,
+        app: App,
+        *,
+        queues: Sequence[str] | None = None,
+        concurrency: int = 10,
+        lease: float | timedelta = 30.0,
+        poll_interval: float = 1.0,
+        shutdown_grace: float = 30.0,
+        pool_size: int | None = None,
+        threads: int | None = None,
+        worker_id: uuid.UUID | None = None,
+        handle_signals: bool = True,
+        checkpoint_page: int = 500,
+    ) -> None:
+        self.app = app
+        names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
+        self.queues = [check_name("queue", q) for q in names]
+        self.concurrency = check_int("concurrency", concurrency, 1, 100_000)
+        self.lease_ms = lease_ms("lease", lease)
+        self.poll_interval = max(0.01, poll_interval)
+        self.shutdown_grace = max(0.0, shutdown_grace)
+        self.pool_size = pool_size or min(self.concurrency, 4) + 1
+        self.threads = threads or self.concurrency
+        self.worker_id = worker_id or uuid.uuid4()
+        self.handle_signals = handle_signals
+        self.checkpoint_page = checkpoint_page
+        self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
+        self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
+        self._running: dict[uuid.UUID, _Slot] = {}
+        self._stopping = False
+        self._forced = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake: asyncio.Event | None = None
+        self._force: asyncio.Event | None = None
+        self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
+        self._keeper: Keeper | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._last_tick = 0.0
+
+    # -- public --------------------------------------------------------------------------------
+
+    def run_sync(self) -> None:
+        """Runs the worker on a new event loop until it stops."""
+        asyncio.run(self.run())
+
+    def stop(self) -> None:
+        """Requests a graceful stop; a second call skips the grace period. Thread-safe."""
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._request_stop)
+            except RuntimeError:
+                pass
+
+    async def run(self) -> None:
+        self._loop = loop = asyncio.get_running_loop()
+        self._wake, self._force = asyncio.Event(), asyncio.Event()
+        self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
+        kwargs = {"autocommit": True, **self._kwargs}
+        self._pool = AsyncConnectionPool(
+            self.app.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, timeout=10.0, name="ripresa-worker"
+        )
+        await self._pool.open(wait=True, timeout=30.0)
+        signals: list[signal.Signals] = []
+        ticker: asyncio.Task[None] | None = None
+        try:
+            check_protocol((await self.fetch(PROTOCOL_RANGE, ()))[0])
+            info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
+                    "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
+            await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
+            self._keeper = Keeper(self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe)
+            self._keeper.start()
+            if self.handle_signals and threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    try:
+                        loop.add_signal_handler(sig, self._request_stop)
+                        signals.append(sig)
+                    except (NotImplementedError, RuntimeError):
+                        pass
+            wlog.info(
+                "worker %s started: queues=%s concurrency=%d lease=%.1fs connections=%d+1",
+                self.worker_id, ",".join(self.queues), self.concurrency, self.lease_ms / 1000, self.pool_size,
+            )  # fmt: skip
+            ticker = asyncio.ensure_future(self._tick_loop())
+            await self._claim_loop()
+        finally:
+            await self._shutdown(ticker)
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+
+    # -- database ------------------------------------------------------------------------------
+
+    async def fetch(self, sql: Any, params: tuple[Any, ...], retries: int = 2) -> list[dict[str, Any]]:
+        """Runs one statement on the pool. Connection failures are logged and retried, which is
+        safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
+        ``exists``. Claims pass ``retries=0``."""
+        assert self._pool is not None
+        attempt = 0
+        while True:
+            try:
+                async with self._pool.connection() as conn:
+                    cur = conn.cursor(row_factory=dict_row)
+                    await cur.execute(sql, params)
+                    return await cur.fetchall()
+            except _RETRYABLE_DB as exc:
+                if attempt >= retries:
+                    raise
+                attempt += 1
+                wlog.warning("database call failed (%s); reconnecting, retry %d of %d", exc, attempt, retries)
+                await asyncio.sleep(0.2 * attempt)
+
+    # -- claiming ------------------------------------------------------------------------------
+
+    async def _claim_loop(self) -> None:
+        assert self._wake is not None
+        start, backoff = 0, 0.0
+        while not self._stopping:
+            free = self.concurrency - len(self._running)
+            if free <= 0:
+                await self._wait(None)
+                continue
+            self._wake.clear()
+            try:
+                claimed = await self._claim(free, start)
+                backoff = 0.0
+            except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
+                backoff = min(max(0.1, backoff * 2), 5.0)
+                wlog.warning("claim failed: %s; retrying in %.1f s", exc, backoff)
+                await self._wait(backoff)
+                continue
+            start = (start + 1) % len(self.queues)
+            if claimed:
+                continue
+            await self._wait(await self._idle_tick())
+
+    async def _claim(self, free: int, start: int) -> int:
+        assert self._keeper is not None
+        count = 0
+        for i in range(len(self.queues)):
+            queue = self.queues[(start + i) % len(self.queues)]
+            sent = time.monotonic()
+            rows = await self.fetch(CLAIM, (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms), retries=0)
+            for row in rows:
+                claimed = ClaimedTask.from_row(row)
+                lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
+                slot = _Slot(claimed, lease)
+                self._running[claimed.task_id] = slot
+                self._keeper.add(lease)
+                slot.runner = asyncio.ensure_future(self._execute(slot))
+            count += len(rows)
+            if count >= free or self._stopping:
+                break
+        return count
+
+    async def _wait(self, timeout: float | None) -> None:
+        assert self._wake is not None
+        try:
+            await asyncio.wait_for(self._wake.wait(), timeout)
+        except asyncio.TimeoutError:
+            pass
+        self._wake.clear()
+
+    async def _tick(self) -> float | None:
+        self._last_tick = time.monotonic()
+        rows = await self.fetch(TICK, (self.worker_id, 100), retries=0)
+        due_in = rows[0].get("due_in") if rows else None
+        return None if due_in is None else float(due_in)
+
+    async def _idle_tick(self) -> float:
+        try:
+            due_in = await self._tick()
+        except Exception as exc:  # noqa: BLE001 - logged; the next poll retries
+            wlog.warning("tick failed: %s", exc)
+            return self.poll_interval
+        return self.poll_interval if due_in is None else min(self.poll_interval, max(0.01, due_in))
+
+    async def _tick_loop(self) -> None:
+        """At least one tick a second even when every slot is busy, and a heartbeat every 5 s."""
+        beat = 0.0
+        while True:
+            await asyncio.sleep(max(0.05, self._last_tick + 1.0 - time.monotonic()))
+            try:
+                if time.monotonic() - self._last_tick >= 0.95:
+                    await self._tick()
+                if time.monotonic() - beat >= 5.0:
+                    beat = time.monotonic()
+                    await self.fetch(HEARTBEAT_WORKER, (self.worker_id, self._stopping), retries=0)
+            except Exception as exc:  # noqa: BLE001 - logged and retried next second
+                self._last_tick = time.monotonic()
+                wlog.warning("tick or heartbeat failed: %s", exc)
+
+    # -- running a handler ---------------------------------------------------------------------
+
+    async def _execute(self, slot: _Slot) -> None:
+        claimed, lease = slot.claimed, slot.lease
+        run = Run(self, claimed, lease)
+        task = self.app.tasks.get(claimed.task)
+        loop = asyncio.get_running_loop()
+        try:
+            try:
+                if task is None:
+                    await self._quarantine_unknown(claimed)
+                    return
+                await run.load(0)
+                payload = decode(claimed.payload, task.payload_type, "payload")
+                wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
+                value: Any
+                if task.is_async:
+                    handler: asyncio.Future[Any] = asyncio.ensure_future(task.fn(Context(run), payload))
+                    slot.handler = handler
+                    value = await handler
+                else:
+                    call = functools.partial(contextvars.copy_context().run, task.fn, SyncContext(run, loop), payload)
+                    value = await loop.run_in_executor(self._executor, call)
+                run.check()
+                result = encode(value, "result")
+            except ControlFlow as flow:
+                await self._after(run, flow)
+                return
+            except asyncio.CancelledError:
+                if run.halt is None and lease.reason is None:
+                    await self._finish_call(run, RELEASE, ())
+                    raise
+                try:
+                    run.check()
+                except ControlFlow as flow:
+                    await self._after(run, flow)
+                return
+            except Exception as exc:
+                if run.halt is not None:
+                    await self._after(run, run.halt)
+                else:
+                    await self._fail(run, exc)
+                return
+            status = await self._finish_call(run, COMPLETE, (Jsonb(result),))
+            if status == "ok":
+                wlog.info("task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
+        finally:
+            assert self._keeper is not None and self._wake is not None
+            self._keeper.remove(claimed.task_id)
+            self._running.pop(claimed.task_id, None)
+            self._wake.set()
+
+    async def _after(self, run: Run, flow: ControlFlow) -> None:
+        tid = run.task_id
+        if isinstance(flow, Suspended):
+            wlog.debug("task %s suspended: %s", tid, flow)
+        elif isinstance(flow, Cancelled):
+            if await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
+                wlog.info("task %s cancelled", tid)
+        elif isinstance(flow, WorkerStopping):
+            if await self._finish_call(run, RELEASE, ()) == "ok":
+                wlog.info("task %s released for another worker (shutdown)", tid)
+        elif isinstance(flow, LeaseLost):
+            wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
+        elif not isinstance(flow, Nondeterminism):
+            wlog.error("task %s: unexpected control flow %r", tid, flow)
+
+    async def _fail(self, run: Run, exc: Exception) -> None:
+        retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
+        err = error_object(exc, limit=MAX_ERROR_BYTES // 2)
+        try:
+            rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(err), retryable))
+        except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
+            wlog.error("task %s failed (%s: %s) and reporting it failed too: %s", run.task_id, type(exc).__name__, exc, db_exc)
+            return
+        row = rows[0] if rows else {}
+        status, retry_at = row.get("status", first(row)), row.get("retry_at")
+        tid, attempt = run.task_id, run.claimed.epoch
+        if status == "retry_scheduled":
+            wlog.warning("task %s failed on attempt %d (%s: %s); retry at %s", tid, attempt, type(exc).__name__, exc, retry_at)
+        elif status == "failed":
+            wlog.error("task %s failed for good on attempt %d: %s: %s", tid, attempt, type(exc).__name__, exc, exc_info=exc)
+        else:
+            wlog.warning("task %s failed on attempt %d but the lease was already lost (%s)", tid, attempt, status)
+
+    async def _finish_call(self, run: Run, sql: Any, extra: tuple[Any, ...]) -> Any:
+        try:
+            status = first((await self.fetch(sql, (*run.claimed.fence, *extra)))[0])
+        except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
+            wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, exc)
+            return None
+        if status == "lease_lost":
+            wlog.warning("task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch)
+        return status
+
+    async def _quarantine_unknown(self, claimed: ClaimedTask) -> None:
+        reason = {"type": "UnknownTask", "message": f"worker {self.worker_id} has no handler for task {claimed.task!r}"}
+        wlog.error("task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
+        await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)))
+
+    # -- aborting and stopping -----------------------------------------------------------------
+
+    def _abort_threadsafe(self, lease: Lease) -> None:
+        loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._abort, lease)
+            except RuntimeError:
+                pass
+
+    def _abort(self, lease: Lease) -> None:
+        slot = self._running.get(lease.task_id)
+        if slot is None or slot.lease is not lease:
+            return
+        if slot.handler is not None and not slot.handler.done():
+            slot.handler.cancel()
+        elif slot.runner is not None and slot.handler is None and lease.reason in ("lost", "deadline"):
+            wlog.warning("task %s: its sync handler keeps running until its next durable call", lease.task_id)
+
+    def _request_stop(self) -> None:
+        assert self._wake is not None and self._force is not None
+        if self._stopping:
+            if not self._forced:
+                self._forced = True
+                wlog.warning("second stop request: releasing running tasks now")
+                self._force.set()
+            return
+        self._stopping = True
+        wlog.info("stopping: no more claims; %d running handlers get %.1f s", len(self._running), self.shutdown_grace)
+        self._wake.set()
+
+    async def _shutdown(self, ticker: asyncio.Task[None] | None) -> None:
+        self._stopping = True
+        loop = asyncio.get_running_loop()
+        runners: list[asyncio.Future[Any]] = [s.runner for s in self._running.values() if s.runner is not None]
+        if runners and self._force is not None:
+            force: asyncio.Future[Any] = asyncio.ensure_future(self._force.wait())
+            deadline = loop.time() + self.shutdown_grace
+            while not force.done():
+                pending = {r for r in runners if not r.done()}
+                remaining = deadline - loop.time()
+                if not pending or remaining <= 0:
+                    break
+                await asyncio.wait({*pending, force}, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            force.cancel()
+        leftover = [s for s in self._running.values() if s.runner is not None and not s.runner.done()]
+        for slot in leftover:
+            slot.lease.mark("stopping")
+            slot.lease.take_abort()
+            target = slot.handler if slot.handler is not None and not slot.handler.done() else slot.runner
+            if target is not None:
+                target.cancel()
+        if leftover:
+            await asyncio.wait([s.runner for s in leftover if s.runner is not None], timeout=5.0)
+        if ticker is not None:
+            ticker.cancel()
+        try:
+            await self.fetch(HEARTBEAT_WORKER, (self.worker_id, True), retries=0)
+        except Exception:  # noqa: BLE001 - best effort while stopping
+            pass
+        if self._keeper is not None:
+            await asyncio.get_running_loop().run_in_executor(None, self._keeper.stop)
+        if self._pool is not None:
+            await self._pool.close()
+        if self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        wlog.info("worker %s stopped", self.worker_id)

@@ -1,0 +1,194 @@
+"""The engine's value profile (core contract, section 4), enforced before the round trip.
+
+The engine validates every value on write; checking here too turns a server error into a clear
+local one that names the field, and keeps a bad value out of the caller's transaction.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal, cast
+
+from ._errors import ValueProfileError
+
+MAX_JSON_BYTES = 1 << 20
+MAX_ERROR_BYTES = 64 << 10
+MAX_HEADERS_BYTES = 16 << 10
+MAX_DEPTH = 64
+MAX_SAFE_INT = 2**53 - 1
+MAX_DURATION_MS = 3_153_600_000_000
+MAX_RETRY_DELAY_MS = 7 * 24 * 3600 * 1000
+MIN_LEASE_MS, MAX_LEASE_MS = 1_000, 3_600_000
+
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_LAST = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+
+
+def check_name(field: str, value: object) -> str:
+    """Queue and task names: ``^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$``."""
+    if not isinstance(value, str) or _NAME.fullmatch(value) is None:
+        raise ValueProfileError(field, f"{value!r} is not a valid name (letters, digits, '.', '_', ':', '-'; 1-128)")
+    return value
+
+
+def check_text(field: str, value: object, max_bytes: int) -> str:
+    """Step, wait names (255 bytes) and idempotency keys (512 bytes): UTF-8 text without NUL."""
+    if not isinstance(value, str):
+        raise ValueProfileError(field, f"expected a string, got {type(value).__name__}")
+    size = len(value.encode("utf-8", errors="strict"))
+    if size == 0 or size > max_bytes:
+        raise ValueProfileError(field, f"must be 1 to {max_bytes} bytes of UTF-8, got {size}")
+    if "\x00" in value:
+        raise ValueProfileError(field, "must not contain NUL")
+    return value
+
+
+def check_int(field: str, value: object, lo: int, hi: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueProfileError(field, f"expected an integer, got {type(value).__name__}")
+    if not lo <= value <= hi:
+        raise ValueProfileError(field, f"{value} is outside {lo}..{hi}")
+    return value
+
+
+def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS) -> int:
+    """A duration given in seconds (int or float) or as a timedelta, as whole milliseconds."""
+    if isinstance(value, timedelta):
+        seconds = value.total_seconds()
+    elif isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError(field, f"expected seconds or a timedelta, got {type(value).__name__}")
+    else:
+        seconds = float(value)
+    if not math.isfinite(seconds):
+        raise ValueProfileError(field, "must be finite")
+    ms = math.ceil(seconds * 1000)
+    if not 0 <= ms <= hi:
+        raise ValueProfileError(field, f"{ms} ms is outside 0..{hi} ms")
+    return ms
+
+
+def lease_ms(field: str, value: float | timedelta) -> int:
+    ms = duration_ms(field, value)
+    if not MIN_LEASE_MS <= ms <= MAX_LEASE_MS:
+        raise ValueProfileError(field, f"a lease must be 1 s to 1 h, got {ms} ms")
+    return ms
+
+
+def check_timestamp(field: str, value: object) -> str:
+    """An aware datetime from 1970 to 9999, as an ISO 8601 string."""
+    if not isinstance(value, datetime):
+        raise ValueProfileError(field, f"expected a datetime, got {type(value).__name__}")
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueProfileError(field, "must be timezone-aware: the worker's local time zone is not a clock we trust")
+    if not _EPOCH <= value <= _LAST:
+        raise ValueProfileError(field, "must be between 1970-01-01 and 9999-12-31")
+    return value.isoformat()
+
+
+def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not isinstance(item, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueProfileError(field, "headers map strings to strings")
+        out[key] = item
+    if json_size(out) > MAX_HEADERS_BYTES:
+        raise ValueProfileError(field, f"at most {MAX_HEADERS_BYTES} bytes")
+    return out
+
+
+def json_size(value: Any) -> int:
+    """Approximately the size of the value as ``jsonb`` text, which uses ', ' and ': '."""
+    return len(json.dumps(value, ensure_ascii=False, separators=(", ", ": "), allow_nan=False).encode("utf-8"))
+
+
+def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
+    """Depth, numbers and size of an already JSON-compatible value."""
+    stack: list[tuple[object, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > MAX_DEPTH:
+                raise ValueProfileError(field, f"nesting deeper than {MAX_DEPTH}")
+            children = cast("dict[str, object]", item).values() if isinstance(item, dict) else cast("list[object]", item)
+            stack.extend((child, depth + 1) for child in children)
+        elif isinstance(item, bool) or item is None or isinstance(item, str):
+            continue
+        elif isinstance(item, int):
+            if abs(item) > MAX_SAFE_INT:
+                raise ValueProfileError(field, f"integer {item} is outside ±(2^53-1)")
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueProfileError(field, f"number {item} is not finite")
+            if item.is_integer() and abs(item) > MAX_SAFE_INT:
+                raise ValueProfileError(field, f"integer {item:.0f} is outside ±(2^53-1)")
+        else:
+            raise ValueProfileError(field, f"{type(item).__name__} is not a JSON value")
+    size = json_size(value)
+    if size > max_bytes:
+        raise ValueProfileError(field, f"{size} bytes as JSON, more than {max_bytes}")
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """How long to wait before each retry. Maps to the engine's retry policy JSON.
+
+    ``none()`` retries without delay, ``fixed(delay)`` waits ``delay`` seconds each time, and
+    ``exponential(base, ...)`` waits ``base * factor ** (n - 1)`` seconds, capped at ``max_delay``,
+    with up to ``jitter`` of it removed at random. The same policy drives step retries in-process.
+    """
+
+    kind: Literal["none", "fixed", "exponential"] = "exponential"
+    delay: float = 1.0
+    factor: float = 2.0
+    max_delay: float = 300.0
+    jitter: float = 0.2
+
+    @classmethod
+    def none(cls) -> RetryPolicy:
+        return cls(kind="none", delay=0.0)
+
+    @classmethod
+    def fixed(cls, delay: float | timedelta) -> RetryPolicy:
+        return cls(kind="fixed", delay=_seconds(delay))
+
+    @classmethod
+    def exponential(
+        cls, base: float | timedelta = 1.0, *, factor: float = 2.0, max_delay: float | timedelta = 300.0, jitter: float = 0.2
+    ) -> RetryPolicy:
+        return cls(kind="exponential", delay=_seconds(base), factor=factor, max_delay=_seconds(max_delay), jitter=jitter)
+
+    def to_json(self, field: str = "retry") -> dict[str, Any]:
+        if self.kind == "none":
+            return {"kind": "none"}
+        if self.kind == "fixed":
+            return {"kind": "fixed", "delay_ms": duration_ms(f"{field}.delay", self.delay, MAX_RETRY_DELAY_MS)}
+        if not 1 <= self.factor <= 10:
+            raise ValueProfileError(f"{field}.factor", "must be 1 to 10")
+        if not 0 <= self.jitter <= 1:
+            raise ValueProfileError(f"{field}.jitter", "must be 0 to 1")
+        return {
+            "kind": "exponential",
+            "base_ms": duration_ms(f"{field}.base", self.delay, MAX_RETRY_DELAY_MS),
+            "factor": self.factor,
+            "max_ms": duration_ms(f"{field}.max_delay", self.max_delay, MAX_RETRY_DELAY_MS),
+            "jitter": self.jitter,
+        }
+
+    def delay_for(self, failures: int, rand: float) -> float:
+        """Seconds to wait after ``failures`` failed attempts (1, 2, ...); ``rand`` in [0, 1)."""
+        if self.kind == "none":
+            return 0.0
+        if self.kind == "fixed":
+            return self.delay
+        raw = min(self.max_delay, self.delay * self.factor ** max(0, failures - 1))
+        return raw * (1 - self.jitter * rand)
+
+
+def _seconds(value: float | timedelta) -> float:
+    return value.total_seconds() if isinstance(value, timedelta) else float(value)
