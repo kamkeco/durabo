@@ -66,7 +66,7 @@ Due `scheduled` tasks become `ready` through `tick`, never inside a claim, so th
 | cancel | `scheduled`, `ready`, `held`, `waiting`, `quarantined` → `cancelled` at once; `running` gets `cancel_requested` | producer, administrator |
 | acknowledge cancel | `running` → `cancelled` | lease holder |
 | enforce cancel | `running` → `cancelled`, attempt outcome `cancelled`, lease revoked: one lease (`lease_ms`) after `tick` first saw the task's `cancel_requested`, for a lease holder that keeps renewing but never acknowledges (OI-7). Its later calls get `lease_lost` | `tick` |
-| expire | `running` with an expired lease → retry, `failed`, or `cancelled` if cancellation was requested. A lost lease counts as a failure. Exception, after an outage (OI-14): a lease that expired after the `running` job last ran, when that was more than one lease (`lease_ms`) ago, is extended to one lease from now instead, so a live worker can renew it and only a dead one is reaped and charged | `tick` |
+| expire | `running` with an expired lease → retry, `failed`, or `cancelled` if cancellation was requested. A lost lease counts as a failure, charged in one place (`ripresa.running_rows`) so it can move to a recovery budget of its own | `tick` |
 | deadline | see **Deadlines** below | `tick`; a claim fails the start or total deadline of a `ready` task it meets (section 7) |
 | resume | `quarantined`, `failed`, `cancelled` → `ready` now, keeping checkpoints, with `failures = 0` and no start or total deadline | administrator |
 | retention | a finished task whose queue's `retention_ms` has passed since `finished_at` is deleted with its attempts and checkpoints | `tick` |
@@ -181,7 +181,7 @@ Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transactio
 
 1. On start, check `protocol_range()` includes the SDK's protocol, then `register_worker`.
 2. Loop: `claim` up to the number of free slots and run each handler. When nothing was claimed, call `tick` and sleep for its report's `due_in_ms` (from the database clock, so it's right under `ripresa.fake_now` too; never subtract a local clock or `statement_timestamp()` from `next_due_at`), a poll interval, or until a notification (E07), whichever comes first.
-3. Call `tick` at least once a second even when busy, so expired leases are reaped while every worker is occupied. Advisory locks inside `tick` keep concurrent callers from doing the same job twice. After reconnecting from an outage, call `tick` before `renew`: the first `tick` after a gap longer than a lease extends the leases that ran out during it (section 2, expire), and a `renew` that comes first finds its lease expired.
+3. Call `tick` at least once a second even when busy, so expired leases are reaped while every worker is occupied. Advisory locks inside `tick` keep concurrent callers from doing the same job twice.
 4. Renew every held lease in one `renew` call every `lease_ms / 3`, on its own connection. On `lost`, abort that handler. On `cancel_requested`, abort it and call `acknowledge_cancel`.
 5. Keep a local deadline: a handler whose lease hasn't been renewed successfully for `2 × lease_ms / 3` is aborted, even if `renew` is hanging. Every connection has socket, keepalive and statement timeouts shorter than `lease_ms / 3`.
 6. Before running a handler, load its checkpoints. Replayed operations return their stored values without running the code. `conflict` from `put_checkpoint` or `sleep` means nondeterminism: call `quarantine` with the diff. A payload or checkpoint the SDK can't decode is quarantined the same way, one task at a time, never failing the rest of a claimed batch.
@@ -269,7 +269,7 @@ Collision risk: advisory locks are database-wide, so an application that takes a
 
 ### The `running` job
 
-It scans the running set, which worker concurrency bounds, for expired leases, run, progress and total deadlines, and cancellations. It records when it last ran (`ripresa.tick_jobs`). A lease that expired after that, when it was more than the lease's `lease_ms` ago, ran out during a gap in `tick` (an outage or a failover) and is extended to one lease from now, reported as `extended`; the next pass reaps it if nobody renewed it. A running task with `cancel_requested` is noticed (`cancel_noticed_at`) and, one lease later, cancelled (`cancelled`).
+It scans the running set, which worker concurrency bounds, for expired leases (`reaped`), run, progress and total deadlines (`deadline_run`, `deadline_progress`, `deadline_total`), and cancellations. An expired lease is always reaped: its attempt ends `lost`, the task is fenced and the loss is charged as a failure. A running task with `cancel_requested` is noticed (`noticed`, `cancel_noticed_at`) and, one lease (`lease_ms`) later, cancelled if its holder still hasn't acknowledged (`cancelled`, attempt outcome `cancelled`, error `{"type": "cancel_enforced"}`, no failure charged); the holder's later calls get `lease_lost`.
 
 ## 9. Open points for E02
 

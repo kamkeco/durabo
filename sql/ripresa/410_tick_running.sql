@@ -1,6 +1,19 @@
 -- Job 2, running: the running set, which worker concurrency bounds. Expired leases (T17), run,
--- progress and total deadlines (T18), enforced cancellations (OI-7), and leases that ran out
--- during a gap in tick (OI-14). Contract sections 2 and 8.
+-- progress and total deadlines (T18), and enforced cancellations (OI-7). Contract sections 2 and 8.
+
+-- When tick enforces a running task's cancellation: one lease after it noticed the request, now
+-- when it hasn't noticed it yet (it notices it then), NULL without a request.
+create function ripresa.cancel_due_at(
+  p_requested boolean, p_noticed_at timestamptz, p_lease_ms int, p_now timestamptz)
+returns timestamptz
+language sql stable
+as $$
+  select case
+    when not p_requested then null
+    when p_noticed_at is null or p_lease_ms is null then p_now
+    else ripresa.add_ms(p_noticed_at, p_lease_ms)
+  end
+$$;
 
 -- Adds the counters of p_add to p_counts.
 create function ripresa.tick_add_counts(p_counts jsonb, p_add jsonb) returns jsonb
@@ -13,9 +26,9 @@ $$;
 
 -- running's set-based statement for one batch of locked running tasks. Decides each row's fate
 -- from its own columns and lease, then ends attempts, drops or extends leases and moves tasks in
--- one statement. Returns the count of each outcome: deadline_total, reaped, extended, cancelled,
+-- one statement. Returns the count of each outcome: deadline_total, reaped, cancelled,
 -- deadline_run, deadline_progress, noticed.
-create function ripresa.running_rows(p_ids uuid[], p_now timestamptz, p_last_run timestamptz)
+create function ripresa.running_rows(p_ids uuid[], p_now timestamptz)
 returns jsonb
 language plpgsql
 as $$
@@ -27,13 +40,9 @@ begin
       t.total_deadline_at, l.lease_ms,
       case
         when t.total_deadline_at <= p_now then 'deadline_total'
-        when l.task_id is null then 'reaped'
-        -- It ran out after the job last ran, more than one lease ago: during a gap in tick, so
-        -- its worker may be alive. One more lease from now (OI-14).
-        when l.expires_at <= p_now and l.expires_at > p_last_run
-             and ripresa.add_ms(p_last_run, l.lease_ms) < p_now then 'extended'
-        when l.expires_at <= p_now then 'reaped'
-        when t.cancel_requested and ripresa.add_ms(t.cancel_noticed_at, l.lease_ms) <= p_now then 'cancelled'
+        when l.task_id is null or l.expires_at <= p_now then 'reaped'
+        when t.cancel_requested and t.cancel_noticed_at is not null
+             and ripresa.add_ms(t.cancel_noticed_at, l.lease_ms) <= p_now then 'cancelled'
         when t.attempt_deadline_at <= p_now then 'deadline_run'
         when t.progress_ms is not null and ripresa.add_ms(t.progress_at, t.progress_ms) <= p_now
           then 'deadline_progress'
@@ -43,11 +52,24 @@ begin
     left join ripresa.leases as l on l.task_id = t.id
     where t.id = any (p_ids) and t.state = 'running'
   ),
-  -- Rows that leave running, with their error and, for a retryable failure, the retry delay.
+  -- What each row is charged: one failure for a failed attempt, nothing for an enforced
+  -- cancellation.
+  c as (
+    select d.*,
+      case d.what
+        when 'cancelled' then d.failures
+        -- THE LOST-LEASE CHARGE (contract section 2, expire): a reaped lease counts as a failure.
+        -- Kept in this one place so it can move to a recovery budget of its own.
+        when 'reaped' then d.failures + 1
+        else d.failures + 1
+      end as failures_after
+    from d
+  ),
+  -- Rows that leave running, with their error and, for a retryable failure, the retry time.
   -- Materialized once: retry_delay_ms draws the jitter.
   f as materialized (
-    select d.id, d.epoch, d.what, d.cancel_requested, d.total_deadline_at,
-      case d.what
+    select c.id, c.epoch, c.what, c.cancel_requested, c.total_deadline_at, c.failures_after,
+      case c.what
         when 'deadline_total' then jsonb_build_object('type', 'deadline_exceeded', 'deadline', 'total',
           'message', 'the task passed its total deadline')
         when 'reaped' then jsonb_build_object('type', 'lease_expired',
@@ -59,15 +81,15 @@ begin
         when 'cancelled' then jsonb_build_object('type', 'cancel_enforced',
           'message', 'the lease holder did not acknowledge the cancellation within one lease')
       end as error,
-      case when d.what in ('reaped', 'deadline_run', 'deadline_progress') and not d.cancel_requested
-             and d.failures + 1 < d.max_attempts
-        then ripresa.add_ms(p_now, ripresa.retry_delay_ms(d.retry, d.failures + 1)) end as retry_at
-    from d
-    where d.what in ('deadline_total', 'reaped', 'deadline_run', 'deadline_progress', 'cancelled')
+      case when c.what in ('reaped', 'deadline_run', 'deadline_progress') and not c.cancel_requested
+             and c.failures_after < c.max_attempts
+        then ripresa.add_ms(p_now, ripresa.retry_delay_ms(c.retry, c.failures_after)) end as retry_at
+    from c
+    where c.what in ('deadline_total', 'reaped', 'deadline_run', 'deadline_progress', 'cancelled')
   ),
   -- A retry due at or after the total deadline fails now instead.
   h as (
-    select f.id, f.epoch, f.what, f.cancel_requested, f.error,
+    select f.id, f.epoch, f.what, f.cancel_requested, f.error, f.failures_after,
       case when f.total_deadline_at is null or f.retry_at < f.total_deadline_at then f.retry_at end as retry_at
     from f
   ),
@@ -82,10 +104,6 @@ begin
   dropped as (
     delete from ripresa.leases as l using h where l.task_id = h.id
   ),
-  extended as (
-    update ripresa.leases as l set expires_at = ripresa.add_ms(p_now, l.lease_ms)
-    from d where l.task_id = d.id and d.what = 'extended'
-  ),
   noticed as (
     update ripresa.tasks as t set cancel_noticed_at = p_now
     from d where t.id = d.id and d.what = 'noticed'
@@ -99,7 +117,7 @@ begin
         else 'scheduled' end,
       run_at = coalesce(h.retry_at, t.run_at),
       finished_at = case when h.retry_at is null then p_now end,
-      failures = t.failures + case when h.what = 'cancelled' then 0 else 1 end,
+      failures = h.failures_after,
       error = h.error,
       worker_id = null,
       lease_token = null,
@@ -118,7 +136,6 @@ language plpgsql
 as $$
 declare
   v_started timestamptz := clock_timestamp();
-  v_last_run timestamptz;
   v_ids uuid[];
   v_n int;
   v_after_id uuid := '00000000-0000-0000-0000-000000000000';
@@ -140,7 +157,6 @@ begin
   if not ripresa.tick_lock(2) then
     return ripresa.tick_skipped();
   end if;
-  select j.last_run_at into v_last_run from ripresa.tick_jobs as j where j.job = 'running';
   loop
     -- The next batch of due running tasks. Running tasks without a lease row are due too.
     select coalesce(array_agg(s.id order by s.id), '{}'), min(s.due)
@@ -148,7 +164,7 @@ begin
     from (select t.id,
             least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
               case when t.progress_ms is not null then ripresa.add_ms(t.progress_at, t.progress_ms) end,
-              case when t.cancel_requested then coalesce(ripresa.add_ms(t.cancel_noticed_at, l.lease_ms), p_now) end
+              ripresa.cancel_due_at(t.cancel_requested, t.cancel_noticed_at, l.lease_ms, p_now)
             ) as due
           from ripresa.tasks as t
           left join ripresa.leases as l on l.task_id = t.id
@@ -156,8 +172,7 @@ begin
             and (l.task_id is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
                  or t.total_deadline_at <= p_now
                  or (t.progress_ms is not null and ripresa.add_ms(t.progress_at, t.progress_ms) <= p_now)
-                 or (t.cancel_requested and (t.cancel_noticed_at is null
-                     or ripresa.add_ms(t.cancel_noticed_at, l.lease_ms) <= p_now)))
+                 or ripresa.cancel_due_at(t.cancel_requested, t.cancel_noticed_at, l.lease_ms, p_now) <= p_now)
           order by t.id
           limit 500
           for no key update of t skip locked) as s;
@@ -179,7 +194,7 @@ begin
       v_batches := v_batches + 1;
       begin
         v_counts := ripresa.tick_add_counts(v_counts,
-          ripresa.running_rows(v_ids[v_lo:v_hi], p_now, v_last_run));
+          ripresa.running_rows(v_ids[v_lo:v_hi], p_now));
       exception when others then
         if v_lo = v_hi then
           v_subxacts := v_subxacts + 1;
@@ -203,13 +218,10 @@ begin
     end if;
   end loop;
 
-  insert into ripresa.tick_jobs (job, last_run_at) values ('running', p_now)
-  on conflict (job) do update set last_run_at = excluded.last_run_at;
-
   -- When the next running task falls due: the running set is bounded, so a scan of it.
   select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
            case when t.progress_ms is not null then ripresa.add_ms(t.progress_at, t.progress_ms) end,
-           case when t.cancel_requested then coalesce(ripresa.add_ms(t.cancel_noticed_at, l.lease_ms), p_now) end))
+           ripresa.cancel_due_at(t.cancel_requested, t.cancel_noticed_at, l.lease_ms, p_now)))
   into v_next
   from ripresa.tasks as t
   left join ripresa.leases as l on l.task_id = t.id

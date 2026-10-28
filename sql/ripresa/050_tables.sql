@@ -91,8 +91,8 @@ create table ripresa.tasks (
 create table ripresa.leases (
   task_id uuid primary key references ripresa.tasks (id) on delete cascade,
   expires_at timestamptz not null,
-  -- The length the last claim or renewal granted: "one lease" for tick's outage extension and
-  -- enforced cancellation (contract section 8).
+  -- The length the last claim or renewal granted: "one lease" for tick's enforced cancellation
+  -- (contract section 2).
   lease_ms int not null default 30000 check (lease_ms between 1000 and 3600000)
 ) with (fillfactor = 10);
 

@@ -17,13 +17,6 @@ create index tasks_finished on ripresa.tasks (queue, finished_at, id)
 create index idempotency_keys_expiry on ripresa.idempotency_keys (expires_at)
   where expires_at is not null;
 
--- When each job last ran, on the database clock. The running job uses its own row to tell a gap
--- in tick (an outage) from a dead worker.
-create table ripresa.tick_jobs (
-  job text primary key,
-  last_run_at timestamptz not null
-);
-
 -- Advisory lock keys: (ripresa.lock_space(), job number), numbers in contract section 8.
 create function ripresa.lock_space() returns int
 language sql immutable parallel safe
