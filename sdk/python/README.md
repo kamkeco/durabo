@@ -59,6 +59,15 @@ producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.res
 - `await ctx.step(name, fn, *, max_attempts=1, retry=None, timeout=None, returns=None)`: runs `fn`
   once and checkpoints its result; a replay returns the checkpoint without running `fn`. The first
   run also returns the value decoded from its checkpoint, so both see the same thing.
+- **Step failures.** A step's checkpoint is `{"ok": value}` or `{"error": error}`. A failure the
+  handler survives (it catches what the step raised) is checkpointed before the handler's next
+  durable operation or its completion, and a replay raises it again without running `fn`, so
+  `except SomeError` takes the branch it took the first time. The exception is rebuilt from its
+  importable class and its args; when the constructor doesn't take its args back, it is an
+  instance of a subclass of that class made without calling `__init__`, with the recorded args,
+  attributes (those that are plain JSON) and message. A recorded class that can't be imported on
+  replay (one defined inside a function, say) quarantines the task as nondeterministic. A failure
+  that ends the handler isn't checkpointed: a retry runs the step again.
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
   clock decides when the task wakes, on any worker.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.

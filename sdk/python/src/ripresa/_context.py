@@ -19,9 +19,10 @@ from collections.abc import Awaitable, Callable, Coroutine
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple, TypeVar, cast, overload
 
-from ._codec import callable_result_type, decode, encode
+from ._codec import JSON, callable_result_type, decode, encode
 from ._conn import log
 from ._errors import CodecError, NonRetryable, StepTimeout, ValueProfileError, WorkerStopping
+from ._failure import rebuild
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
 
@@ -30,6 +31,19 @@ wlog = log.getChild("worker")
 _NOT_RETRIED = (NonRetryable, ValueProfileError, CodecError)
 _current_step: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar("ripresa_step", default=None)
 _DEFAULT_RETRY = RetryPolicy.exponential(1.0, max_delay=60.0)
+_NOT_ENVELOPE = 'not a step envelope: expected {"ok": value} or {"error": error object}'
+
+
+def _envelope(value: JSON) -> tuple[str, JSON]:
+    """Which side of a step envelope ``value`` is ("ok" or "error") and what it holds; ("", None)
+    when it isn't one."""
+    if isinstance(value, dict):
+        envelope = cast("dict[str, JSON]", value)
+        if len(envelope) == 1 and "ok" in envelope:
+            return "ok", envelope["ok"]
+        if len(envelope) == 1 and isinstance(envelope.get("error"), dict):
+            return "error", envelope["error"]
+    return "", None
 
 
 class FencingToken(NamedTuple):
@@ -162,33 +176,48 @@ class Context(_Base):
         seq, found = await run.begin("step", name)
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
-            return await self._decode(seq, name, found.value, tp)
+            return await self._replay(seq, name, found.value, tp)
         policy = retry or _DEFAULT_RETRY
         token = _current_step.set((seq, name))
         try:
-            attempt = 1
-            while True:
-                run.check()
-                try:
-                    value = await _invoke(run, fn, timeout)
-                    break
-                except _NOT_RETRIED:
-                    raise
-                except Exception as exc:
-                    if attempt >= max_attempts or policy.kind == "none":
+            try:
+                attempt = 1
+                while True:
+                    run.check()
+                    try:
+                        value = await _invoke(run, fn, timeout)
+                        break
+                    except _NOT_RETRIED:
                         raise
-                    await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
-                    attempt += 1
+                    except Exception as exc:
+                        if attempt >= max_attempts or policy.kind == "none":
+                            raise
+                        await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
+                        attempt += 1
+                plain = encode(value, f"step {name!r}")
+            except Exception as exc:
+                run.step_failed(seq, name, exc)
+                raise
         finally:
             _current_step.reset(token)
-        stored = await run.store(seq, "step", name, encode(value, f"step {name!r}"))
-        return await self._decode(seq, name, stored, tp)
+        stored = await run.store(seq, "step", name, {"ok": plain})
+        return await self._replay(seq, name, stored, tp)
 
-    async def _decode(self, seq: int, name: str, value: Any, tp: Any) -> Any:
-        try:
-            return decode(value, tp, f"step {name!r}")
-        except CodecError as exc:
-            await self._run.undecodable(f"checkpoint {seq} (step {name!r})", exc)
+    async def _replay(self, seq: int, name: str, value: JSON, tp: Any) -> Any:
+        """What a step's checkpoint says: the value of ``{"ok": value}``, decoded; the exception of
+        ``{"error": error}``, raised again."""
+        outcome, inner = _envelope(value)
+        if outcome == "ok":
+            try:
+                return decode(inner, tp, f"step {name!r}")
+            except CodecError as exc:
+                await self._run.undecodable(f"checkpoint {seq} (step {name!r})", exc)
+        if outcome == "error":
+            failure = rebuild(cast("dict[str, JSON]", inner))
+            if failure is not None:
+                raise failure
+            await self._run.unreplayable(seq, name, inner)
+        await self._run.undecodable(f"checkpoint {seq} (step {name!r})", CodecError(_NOT_ENVELOPE))
 
     async def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
         """Suspends the run for ``duration`` (seconds or a timedelta), measured by the database.
@@ -268,33 +297,46 @@ class SyncContext(_Base):
         seq, found = self._call(run.begin("step", name))
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
-            return self._decode(seq, name, found.value, tp)  # type: ignore[no-any-return]
+            return self._replay(seq, name, found.value, tp)  # type: ignore[no-any-return]
         policy = retry or _DEFAULT_RETRY
         token = _current_step.set((seq, name))
         try:
-            attempt = 1
-            while True:
-                run.check()
-                try:
-                    value = _invoke_sync(run, fn, timeout)
-                    break
-                except _NOT_RETRIED:
-                    raise
-                except Exception as exc:
-                    if attempt >= max_attempts or policy.kind == "none":
+            try:
+                attempt = 1
+                while True:
+                    run.check()
+                    try:
+                        value = _invoke_sync(run, fn, timeout)
+                        break
+                    except _NOT_RETRIED:
                         raise
-                    time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
-                    attempt += 1
+                    except Exception as exc:
+                        if attempt >= max_attempts or policy.kind == "none":
+                            raise
+                        time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
+                        attempt += 1
+                plain = encode(value, f"step {name!r}")
+            except Exception as exc:
+                run.step_failed(seq, name, exc)
+                raise
         finally:
             _current_step.reset(token)
-        stored = self._call(run.store(seq, "step", name, encode(value, f"step {name!r}")))
-        return self._decode(seq, name, stored, tp)  # type: ignore[no-any-return]
+        stored = self._call(run.store(seq, "step", name, {"ok": plain}))
+        return self._replay(seq, name, stored, tp)  # type: ignore[no-any-return]
 
-    def _decode(self, seq: int, name: str, value: Any, tp: Any) -> Any:
-        try:
-            return decode(value, tp, f"step {name!r}")
-        except CodecError as exc:
-            self._call(self._run.undecodable(f"checkpoint {seq} (step {name!r})", exc))
+    def _replay(self, seq: int, name: str, value: JSON, tp: Any) -> Any:
+        outcome, inner = _envelope(value)
+        if outcome == "ok":
+            try:
+                return decode(inner, tp, f"step {name!r}")
+            except CodecError as exc:
+                self._call(self._run.undecodable(f"checkpoint {seq} (step {name!r})", exc))
+        if outcome == "error":
+            failure = rebuild(cast("dict[str, JSON]", inner))
+            if failure is not None:
+                raise failure
+            self._call(self._run.unreplayable(seq, name, inner))
+        self._call(self._run.undecodable(f"checkpoint {seq} (step {name!r})", CodecError(_NOT_ENVELOPE)))
 
     def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
         """Suspends the run for ``duration``; see ``Context.sleep``."""

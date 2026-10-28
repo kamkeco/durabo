@@ -346,6 +346,7 @@ class Worker:
                     value = await loop.run_in_executor(self._executor, call)
                 run.check()
                 result = encode(value, "result")
+                await run.flush()  # a step failure the handler survived, before the completion
             except ControlFlow as flow:
                 final = await self._after(run, flow)
                 return

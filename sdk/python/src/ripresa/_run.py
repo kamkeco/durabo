@@ -13,7 +13,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, NoReturn, Protocol
+from typing import Any, NoReturn, Protocol, cast
 
 from psycopg.types.json import Jsonb
 
@@ -29,6 +29,7 @@ from ._errors import (
     Suspended,
     WorkerStopping,
 )
+from ._failure import step_failure
 from ._lease import Lease
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
 
@@ -60,6 +61,7 @@ class Run:
         self.halt: ControlFlow | None = None
         self.dropped = False  # admit() refused to start the handler
         self._checkpoints: dict[int, Checkpoint] = {}
+        self._failed: list[tuple[int, str, dict[str, JSON]]] = []  # step failures not checkpointed yet
         self._loaded_through = -1
         self._more = True
 
@@ -119,6 +121,7 @@ class Run:
     async def begin(self, kind: str, name: str) -> tuple[int, Checkpoint | None]:
         """Takes the next sequence number; returns the checkpoint to replay, if there is one."""
         self.check()
+        await self.flush()
         seq = self.seq
         self.seq += 1
         if seq > self._loaded_through:
@@ -129,6 +132,19 @@ class Run:
                 seq, kind, name, {"kind": found.kind, "name": found.name, "value": _preview(found.value)}
             )
         return seq, found
+
+    def step_failed(self, seq: int, name: str, exc: Exception) -> None:
+        """A step raised. If the handler survives it, the failure is checkpointed before the
+        handler's next durable operation or its completion (``flush``), so a replay raises it again
+        instead of running the step; if it ends the handler, it isn't, and a retry runs the step."""
+        self._failed.append((seq, name, step_failure(exc)))
+
+    async def flush(self) -> None:
+        """Checkpoints the step failures the handler has survived so far, in order."""
+        while self._failed:
+            seq, name, error = self._failed[0]
+            await self.store(seq, "step", name, {"error": error})
+            del self._failed[0]
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins)."""
@@ -183,6 +199,24 @@ class Run:
             "seq": seq,
             "replayed": {"kind": kind, "name": name},
             "recorded": recorded,
+        }
+        await self.quarantine(reason, Nondeterminism(message))
+
+    async def unreplayable(self, seq: int, name: str, error: JSON) -> NoReturn:
+        """A checkpointed step failure whose exception class can't be imported (or instantiated):
+        without it the replay can't take the branch the first run took, so this is nondeterminism."""
+        err = cast("dict[str, Any]", error) if isinstance(error, dict) else {}
+        recorded = {key: _preview(err.get(key), 500) for key in ("module", "type", "message")}
+        message = (
+            f"replay diverged at seq {seq}: step {name!r} failed with {recorded['module']}.{recorded['type']},"
+            " which this code can't raise again (the class can't be imported)"
+        )
+        reason = {
+            "type": "Nondeterminism",
+            "message": message[:4000],
+            "seq": seq,
+            "replayed": {"kind": "step", "name": name},
+            "recorded": {"error": recorded},
         }
         await self.quarantine(reason, Nondeterminism(message))
 

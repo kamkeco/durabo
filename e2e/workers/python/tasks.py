@@ -169,6 +169,98 @@ async def retrying(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"flaky": got, "timed_out": timed_out}
 
 
+class OrderRejected(Exception):
+    """Its constructor doesn't take its args back, so a replay rebuilds it without __init__."""
+
+    def __init__(self, order_id: str, reason: str) -> None:
+        super().__init__(f"order {order_id}: {reason}")
+        self.order_id = order_id
+        self.reason = reason
+
+
+def _flaky(ctx: Context | SyncContext) -> str:
+    if fx(ctx, "flaky", "done") == 1:
+        raise ValueError("the first call fails")
+    return "success"
+
+
+def _rejects(ctx: Context | SyncContext) -> str:
+    if fx(ctx, "rejects", "done") == 1:
+        raise OrderRejected("o-1", "out of stock")
+    return "accepted"
+
+
+@app.task("caught", queue="flow")
+async def caught(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Step failures the handler survives, then a sleep: the replay raises them again without
+    running the steps, so the handler takes the branches it took the first time."""
+    try:
+        x = await ctx.step("flaky", lambda: _flaky(ctx))
+    except ValueError as exc:
+        x = f"caught {type(exc).__name__}: {exc}"
+    try:
+        r = await ctx.step("rejects", lambda: _rejects(ctx))
+    except OrderRejected as exc:
+        r = f"rejected {exc.order_id} ({exc.reason}): {exc}"
+    y = await ctx.step("branch", lambda: x)
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return {"x": x, "r": r, "y": y}
+
+
+@app.task("caught_sync", queue="flow")
+def caught_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
+    try:
+        x = ctx.step("flaky", lambda: _flaky(ctx))
+    except ValueError as exc:
+        x = f"caught {type(exc).__name__}: {exc}"
+    try:
+        r = ctx.step("rejects", lambda: _rejects(ctx))
+    except OrderRejected as exc:
+        r = f"rejected {exc.order_id} ({exc.reason}): {exc}"
+    y = ctx.step("branch", lambda: x)
+    ctx.sleep(float(p.get("secs", 0.2)))
+    return {"x": x, "r": r, "y": y}
+
+
+@app.task("caught_last", queue="flow")
+async def caught_last(ctx: Context, p: dict[str, Any]) -> str:
+    """The handler survives its last step's failure and completes."""
+
+    def fails() -> str:
+        fx(ctx, "fails", "done")
+        raise ValueError("always")
+
+    try:
+        return await ctx.step("fails", fails)
+    except ValueError:
+        return "caught"
+
+
+@app.task("caught_local", queue="flow")
+async def caught_local(ctx: Context, p: dict[str, Any]) -> str:
+    """A survived step failure whose class can't be imported: the replay can't raise it again."""
+
+    class LocalError(Exception):
+        pass
+
+    def fails() -> str:
+        fx(ctx, "fails", "done")
+        raise LocalError("defined inside the handler")
+
+    try:
+        await ctx.step("fails", fails)
+    except LocalError:
+        pass
+    await ctx.sleep(0.2)
+    return "unreachable: the replay is quarantined"
+
+
+@app.task("uncaught", queue="flow")
+async def uncaught(ctx: Context, p: dict[str, Any]) -> str:
+    """A step failure that ends the handler: not checkpointed, so the retry runs the step again."""
+    return await ctx.step("flaky", lambda: _flaky(ctx))
+
+
 @app.task("until", queue="flow")
 async def until(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.step("before", lambda: fx(ctx, "before", "done"))

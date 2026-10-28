@@ -48,7 +48,7 @@ test.describe('python sdk: control flow', () => {
       type: 'Nondeterminism',
       seq: 0,
       replayed: { kind: 'step', name: 'b' },
-      recorded: { kind: 'step', name: 'a', value: 1 },
+      recorded: { kind: 'step', name: 'a', value: { ok: 1 } },
     });
     await worker.waitForLine(/ERROR ripresa\.worker: task \S+ quarantined: replay diverged at seq 0/);
     const attempts = await db.query<{ outcome: string }>('select outcome from ripresa.attempts where task_id = $1 order by epoch', [id]);
