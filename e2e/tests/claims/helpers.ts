@@ -162,9 +162,17 @@ export function backlogId(series: number, g: number): string {
   return `00000000-0000-7000-${series.toString(16).padStart(4, '0')}-${g.toString(16).padStart(12, '0')}`;
 }
 
-/** Inserts rows from + 1 to to of a backlog, straight into ripresa.tasks. */
+/**
+ * Inserts rows from + 1 to to of a backlog, straight into ripresa.tasks, 100,000 rows a statement:
+ * a longer transaction would hold back pruning in the whole cluster, and with it HOT renewals.
+ */
 export async function growBacklog(client: pg.Client, b: Backlog, from: number, to: number): Promise<void> {
-  if (to <= from) return;
+  for (let start = from; start < to; start += 100_000) {
+    await insertBacklog(client, b, start, Math.min(to, start + 100_000));
+  }
+}
+
+async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: number): Promise<void> {
   const finished = b.state === 'succeeded';
   await client.query(`
     insert into ripresa.tasks (id, queue, task, state, priority, run_at, handler_version, payload,
