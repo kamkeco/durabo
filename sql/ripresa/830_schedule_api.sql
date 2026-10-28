@@ -79,8 +79,13 @@ begin
     due_at = v_next,
     updated_at = v_now
   where s.name = p_name;
+  -- The audit names the fields that changed, never their values: a definition holds the payload
+  -- and the headers.
   perform ripresa.audit('put_schedule', null, null, jsonb_build_object(
-    'schedule', p_name, 'status', 'updated', 'owner', p_def.owner, 'from', v_old.spec, 'state', v_old.state));
+    'schedule', p_name, 'status', 'updated', 'owner', p_def.owner, 'state', v_old.state,
+    'changed', (select coalesce(jsonb_agg(k.key order by k.key), '[]')
+                from (select jsonb_object_keys(v_old.spec) union select jsonb_object_keys(p_def.spec)) as k (key)
+                where v_old.spec -> k.key is distinct from p_def.spec -> k.key)));
   return 'updated';
 end $$;
 
@@ -255,8 +260,9 @@ begin
       due_at = least(s.next_fire_at, case when s.pending_fire_at is not null then v_now end)
     where s.name = p_name;
   end if;
+  -- A quarantine's message can quote values: the audit keeps its SQLSTATE only.
   perform ripresa.audit('resume_schedule', null, v_opts.o_on_behalf_of, jsonb_build_object(
-    'schedule', p_name, 'from', v_s.state, 'reason', v_opts.o_reason, 'error', v_s.error));
+    'schedule', p_name, 'from', v_s.state, 'reason', v_opts.o_reason, 'sqlstate', v_s.error ->> 'sqlstate'));
   return 'resumed';
 end $$;
 

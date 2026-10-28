@@ -286,7 +286,7 @@ Each schedule keeps a **handled-through watermark**, the latest fire time it has
 | `preview_schedule(p_spec jsonb, p_count int default 10, p_after timestamptz default null)` | `setof (fire_at, local_time)`: the first `p_count` (1–1,000) fire times of a definition after `p_after` (default now), validated as by `put_schedule` but without `queue` and `task`, storing nothing. `local_time` is ISO 8601 with the zone's offset at that instant |
 | `next_fire_times(p_name text, p_count int default 10)` | `setof (fire_at, local_time)`: a schedule's next occurrences, from its next fire time, or from now when it isn't active |
 
-The audit rows have `task_id` NULL and the schedule's name in `details.schedule`.
+The audit rows have `task_id` NULL and the schedule's name in `details.schedule`, with safe metadata only: the owner, the state, the status, the operator's `reason`, the names of the fields an update changed (`changed`), and for a resume the quarantine's `sqlstate`. Never a value: not the definition, its payload or headers, nor a quarantine's message, which can quote values.
 
 ### The `schedules` job
 
