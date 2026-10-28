@@ -133,7 +133,7 @@ Results are rows, so SDKs read named columns. Arguments are typed; options that 
 
 | Function | Returns |
 |---|---|
-| `hello(p_protocol int, p_client jsonb default '{}')` | `(min int, max int, source_hash text, test_install boolean)`: the protocol range and the installation record. The first call an SDK makes on every connection. Raises `RP002` when `p_protocol` is outside the range, `22023` when it's `NULL`. `p_client` describes the caller and is only validated: a JSON object of at most 4 KiB whose known keys `sdk` and `version` are strings of 1–255 bytes; other keys are ignored, so a newer SDK can say more to an older engine |
+| `hello(p_protocol int, p_client jsonb default '{}')` | `(min int, max int, source_hash text, test_install boolean)`: the protocol range and the installation record. The first call an SDK makes on every connection. Stateless: it keeps nothing in the session, so it works the same through any pooler. Raises `RP002` when `p_protocol` is outside the range, `22023` when it's `NULL`. `p_client` describes the caller and is only validated: a JSON object of at most 4 KiB whose known keys `sdk` and `version` are strings of 1–255 bytes; other keys are ignored, so a newer SDK can say more to an older engine |
 | `protocol_range()` | `(min int, max int)`, now `(1, 1)` |
 
 ### Producers
@@ -248,7 +248,7 @@ A completion that commits before step 2's snapshot is visible to the read; one t
 
 **When the queue is full.** PostgreSQL keeps every notification in one queue for the whole cluster until the slowest listener in any database has read it (a session that LISTENs and then sits in a long transaction holds it back), and a commit that has notifications to add to a full queue fails. Two separate outcomes:
 
-- *Suppressed hints.* Above half full (`ripresa.notify_queue_limit()`), the triggers send nothing; work waits for the safety poll. Latency only.
+- *Suppressed hints.* Above half full (`ripresa.notify_queue_limit()`), the triggers send nothing; work waits for the safety poll. Latency only. The e2e suite checks this path by lowering the limit: filling the real queue takes gigabytes in a queue every database on the server shares, which a shared test server can't spare.
 - *Commit failure.* The check isn't atomic with the commit: a transaction that notified below half can still find the queue full when it commits, if it stays open long enough or other applications fill the queue meanwhile (8 GB by default; `max_notify_queue_pages` on PostgreSQL 17). Its commit then fails with SQLSTATE `54000` and the whole transaction rolls back, the task transitions included: nothing is half done, and the caller retries it like any failed commit. To rule it out for a queue, turn its notifications off.
 
 **Switches.** For deployments where notifications cost more than their latency is worth: `configure_notifications` turns wake-ups and result notifications off (or on again) for the installation or one queue. A queue's notifications go out only while both its switch and the installation's are on; both default to on. The work is then found by polling: the claim loop and `tick`'s `next_due_at`. Transactions that will be PREPAREd (two-phase commit) can't NOTIFY at all, so queues they enqueue into, or finish tasks of, need their switches off.
@@ -274,6 +274,8 @@ A deployment role can hold several Ripresa roles. Clients never touch tables: ev
 | Function | Returns |
 |---|---|
 | `configure_grants(p_mapping jsonb, p_options jsonb default '{}')` | `setof (action text, grantee text, object text)`: each change made, `grant`, `revoke` or `forget` (a mapped role that no longer exists). `p_mapping`: `{"producer": [role names], "worker": [...], "observer": [...], "administrator": [...]}`; a key that's present replaces that role's list, an absent key keeps it. A name must be an existing role, not the owner and not a predefined `pg_` role; at most 100 per role. Options: `on_behalf_of`, `reason`. Owner only. Audited |
+
+**Migrations and default privileges.** Default privileges belong to the role that creates an object, so the install's revocation of PUBLIC's `EXECUTE` covers only functions the owner creates. Run migrations as the owner (log in as it, or `SET ROLE` to it), so new objects are owned by it and covered. A migration that creates functions as another role must revoke PUBLIC's `EXECUTE` on them itself, or give that role the same default (`ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`), then reassign them to the owner and run `configure_grants('{}')`. The install ends by asserting that PUBLIC holds no privilege in either schema and that the owner's default privileges give it none, and fails otherwise (`42501`); E17's upgrades end with the same assertion, and `scripts/check-sql.sh` makes it too.
 
 `configure_grants` makes the privileges on `ripresa_v1` exactly what the mapping says: each mapped role gets `USAGE` on the schema and `EXECUTE` on its Ripresa roles' functions (observers also `SELECT` on the views), and anything else granted there to anyone but the owner, PUBLIC included, is revoked. Run it after every install, and with `'{}'` after every upgrade, which re-applies the stored mapping to new functions.
 

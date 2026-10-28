@@ -3,8 +3,9 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
+import { Engine } from '../engine/helpers.ts';
 import { sqlError } from '../security/helpers.ts';
-import { Listener } from './helpers.ts';
+import { ALL_WAKE_CHANNELS, Listener, resultChannel } from './helpers.ts';
 
 test('a ping reaches the listener that LISTENs on its channel, even with notifications off', async ({ db }) => {
   const listener = await Listener.open(db);
@@ -60,4 +61,24 @@ test('queue_channels maps every queue to one of 64 wake shards, in request order
   expect(twoDims).toMatchObject({ code: '22023', message: 'queues: must be an array of at most 1000 queue names' });
   const noTask = await sqlError(db.query('select * from ripresa_v1.result_channel(null)'));
   expect(noTask).toMatchObject({ code: '22023', message: 'task_id: must not be null' });
+});
+
+test('above the notification queue limit nothing is sent, and the work still flows', async ({ db }) => {
+  // Filling PostgreSQL's notification queue for real would take gigabytes (8 GB by default, a
+  // server-start setting) in a queue that every database on the server shares, other worktrees'
+  // suites included. So the limit moves instead: at 0, the queue is always past it.
+  await db.query(`create or replace function ripresa.notify_queue_limit() returns double precision
+                  language sql immutable parallel safe as $$ select 0::double precision $$`);
+  const e = await Engine.open(db);
+  const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
+  const id = await e.enqueue('q', 'job', {});
+  await listener.listen([await resultChannel(db, id)]);
+  expect(await e.complete(await e.claimOne('q'))).toBe('ok');
+  await e.enqueue('q', 'job', {}, { delay_ms: 1_000 });
+  await e.advance(1_000);
+  await e.tick();
+  // Pings ignore the limit: the drain's fence still arrives, and nothing else does.
+  expect(await listener.drain(e.client)).toEqual([]);
+  expect((await e.task(id)).state).toBe('succeeded');
+  expect(await e.claim('q')).toHaveLength(1);
 });

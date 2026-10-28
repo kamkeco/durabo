@@ -19,6 +19,46 @@ revoke all on all sequences in schema ripresa_v1 from public;
 alter default privileges revoke execute on functions from public;
 alter default privileges revoke all on schemas from public;
 
+-- The end-of-install assertion: an install that would leave anything in Ripresa's schemas open to
+-- PUBLIC fails. Upgrades (E17) end with the same check; scripts/check-sql.sh and the access-matrix
+-- test make it too.
+do $$
+declare
+  v_open text;
+begin
+  select string_agg(x.object, ', ' order by x.object) into v_open from (
+    select 'schema ' || n.nspname as object
+    from pg_namespace as n
+    where n.nspname in ('ripresa', 'ripresa_v1')
+      and (has_schema_privilege('public', n.oid, 'usage') or has_schema_privilege('public', n.oid, 'create'))
+    union all
+    select 'function ' || p.oid::regprocedure::text
+    from pg_proc as p
+    where p.pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+      and has_function_privilege('public', p.oid, 'execute')
+    union all
+    select 'relation ' || c.oid::regclass::text
+    from pg_class as c
+    where c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+      and case
+            when c.relkind in ('r', 'p', 'v', 'm', 'f')
+              then has_table_privilege('public', c.oid, 'select,insert,update,delete,truncate,references,trigger')
+            when c.relkind = 'S'
+              then has_sequence_privilege('public', c.oid, 'usage,select,update')
+          end
+    union all
+    select 'default privileges of ' || current_user
+    where not exists (
+      select 1 from pg_default_acl as d
+      where d.defaclrole = current_user::regrole and d.defaclnamespace = 0 and d.defaclobjtype = 'f'
+        and not exists (select 1 from aclexplode(d.defaclacl) as a where a.grantee = 0))
+  ) as x;
+  if v_open is not null then
+    raise exception using errcode = '42501',
+      message = format('install: PUBLIC must have no privilege in Ripresa''s schemas, but has: %s', v_open);
+  end if;
+end $$;
+
 -- The installation record, from settings the installing session passes with set_config(...,
 -- true) inside the install transaction:
 --   ripresa.install_test         'on' marks a test install, where ripresa.fake_now moves the clock
