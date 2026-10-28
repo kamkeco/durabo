@@ -1,0 +1,126 @@
+-- Push wake-ups (E07): notifications without payloads, sent at commit when work becomes
+-- claimable and when a task finishes. Contract: docs/design/core-contract.md, section 8.
+--
+-- A notification is only a hint. A worker that misses one still finds the work through claim and
+-- tick's next_due_at (the safety poll), so nothing here may make the transaction that triggers it
+-- fail, and nothing here is needed for correctness.
+--
+-- Channels (lowercase, so LISTEN needs no quoting; the payload is always empty):
+--   ripresa_wake_<shard>       work became claimable on a queue of this shard (0 to 63)
+--   ripresa_result_<32 hex>    this task finished: succeeded, failed or cancelled
+--   ripresa_ping_<suffix>      listener health checks, sent only by ping_listener
+--
+-- Triggers on ripresa.tasks send them, so every function that makes one of these transitions,
+-- including those added later (E06 waits, E09 slots), notifies without calling anything.
+-- PostgreSQL drops a notification that duplicates one already pending in the same transaction
+-- (same channel and payload, across subtransactions), so a transaction sends at most one per
+-- channel: one wake-up per shard however many tasks it readies. e2e/tests/notify measures it.
+
+-- The switches, one row per scope: '*' for the installation, or a queue name (never '*'). A
+-- missing row means on. A queue's notifications go out only while both its row and the
+-- installation's allow them.
+create table ripresa.notify_settings (
+  scope text primary key,
+  wake boolean not null default true,
+  results boolean not null default true,
+  updated_at timestamptz not null
+);
+
+-- Above this share of PostgreSQL's notification queue, wake-ups and result notifications stop
+-- until it drains. The queue is shared by the whole cluster and holds every notification until
+-- the slowest listener (in any database) has read it; when it fills, every commit that notifies
+-- fails. Stopping at half keeps a stuck listener elsewhere from ever failing an enqueue here.
+create function ripresa.notify_queue_limit() returns double precision
+language sql immutable parallel safe
+as $$ select 0.5::double precision $$;
+
+-- Wake shards: a constant of protocol 1.
+create function ripresa.wake_shards() returns int
+language sql immutable parallel safe
+as $$ select 64 $$;
+
+-- The wake channel of a queue: its shard is a 64-bit hash of the name (the hash PostgreSQL's hash
+-- partitioning keeps stable across versions) modulo the shard count.
+create function ripresa.wake_channel(p_queue text) returns text
+language sql immutable parallel safe
+as $$
+  select 'ripresa_wake_'
+    || ((hashtextextended(p_queue, 0) & 9223372036854775807) % ripresa.wake_shards())::text
+$$;
+
+create function ripresa.result_channel(p_task_id uuid) returns text
+language sql immutable parallel safe
+as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
+
+-- Whether notifications of a kind ('wake' or 'results') go out for a queue now.
+create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean
+language plpgsql stable
+as $$
+declare
+  v_on boolean;
+begin
+  select coalesce(bool_and(case when p_kind = 'wake' then s.wake else s.results end), true)
+  into v_on
+  from ripresa.notify_settings as s
+  where s.scope = any (array['*', p_queue]);
+  return v_on;
+end $$;
+
+-- Wakes the queue's shard: the task became ready (inserted ready, promoted, released, retried at
+-- once, resumed, or woken from a wait). The triggers' WHEN clauses pick the rows, so other
+-- updates never enter this function.
+create function ripresa.notify_ready() returns trigger
+language plpgsql
+as $$
+begin
+  if ripresa.notify_enabled(new.queue, 'wake')
+     and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+    perform pg_notify(ripresa.wake_channel(new.queue), '');
+  end if;
+  return null;
+end $$;
+
+-- Tells a client waiting for this task's result that it finished.
+create function ripresa.notify_finished() returns trigger
+language plpgsql
+as $$
+begin
+  if ripresa.notify_enabled(new.queue, 'results')
+     and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+    perform pg_notify(ripresa.result_channel(new.id), '');
+  end if;
+  return null;
+end $$;
+
+-- A queue's ready tasks become claimable again when it's unpaused.
+create function ripresa.notify_unpaused() returns trigger
+language plpgsql
+as $$
+begin
+  if ripresa.notify_enabled(new.name, 'wake')
+     and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+    perform pg_notify(ripresa.wake_channel(new.name), '');
+  end if;
+  return null;
+end $$;
+
+create trigger tasks_notify_ready_insert
+  after insert on ripresa.tasks
+  for each row when (new.state = 'ready')
+  execute function ripresa.notify_ready();
+
+create trigger tasks_notify_ready
+  after update of state on ripresa.tasks
+  for each row when (new.state = 'ready' and old.state <> 'ready')
+  execute function ripresa.notify_ready();
+
+create trigger tasks_notify_finished
+  after update of state on ripresa.tasks
+  for each row when (new.state in ('succeeded', 'failed', 'cancelled')
+                     and old.state not in ('succeeded', 'failed', 'cancelled'))
+  execute function ripresa.notify_finished();
+
+create trigger queues_notify_unpaused
+  after update of paused on ripresa.queues
+  for each row when (old.paused and not new.paused)
+  execute function ripresa.notify_unpaused();
