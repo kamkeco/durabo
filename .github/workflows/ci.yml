@@ -129,12 +129,10 @@ jobs:
 
   pgbouncer:
     name: e2e behind PgBouncer (transaction mode, allowed to fail)
-    # Allowed to fail until poll-only mode, which works behind a transaction-mode pooler, arrives with
-    # E07. It fails earlier today: e2e/fixtures/db.ts derives every URL from RIPRESA_TEST_ADMIN_URL,
-    # so its admin work goes through the pooler too. PgBouncer keeps a server connection to the
-    # engine template open, so cloning it fails with "source database ... is being accessed by
-    # other users", and its session advisory lock can't work in transaction mode. Once the fixtures
-    # take a separate URL for test connections, point that at port 6432 and the admin URL at 5432.
+    # The processes under test reach PostgreSQL through PgBouncer, while the harness's admin work
+    # (the engine template and its lock, CREATE and DROP DATABASE) and the tests' own connections
+    # go to it directly, as e2e/fixtures/db.ts describes. Allowed to fail until poll-only mode,
+    # which works behind a transaction-mode pooler, arrives with E07.
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -154,7 +152,10 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:6432/postgres
+      # Admin work and the tests' own connections: PostgreSQL itself.
+      RIPRESA_TEST_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      # db.url, which the SDK workers and other processes under test get: PgBouncer.
+      RIPRESA_TEST_POOLER_URL: postgres://ripresa:ripresa@127.0.0.1:6432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
