@@ -3,7 +3,7 @@
 // with its reason, in conformance/normalization.md; keep the two in step.
 
 import { type ArgText, parseCalls, type Signatures } from './calls.ts';
-import { isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
+import { canonical, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import type { WireCall } from './wire.ts';
 
 /** Calls about the session or about time, never about one task's progress (rule 3). */
@@ -31,7 +31,9 @@ const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabil
  * a traceback) and rebuild them their own way on replay. The engine's own errors keep the fields
  * the contract gives them.
  */
-const ERROR_KEYS = ['type', 'message', 'retryable', 'deadline', 'job', 'sqlstate'];
+// No `retryable`: the one canonical source is the retry decision the fail call carries (its
+// p_retryable argument, kept in the trace); an error's own field is audited against it (auditCalls).
+const ERROR_KEYS = ['type', 'message', 'deadline', 'job', 'sqlstate'];
 /** Error types the engine writes itself (contract section 2, STATUS). */
 export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'maintenance_error', 'recovery_budget_exhausted', 'corrupt_checkpoint'];
 
@@ -220,4 +222,85 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
     }
   }
   return traces;
+}
+
+/** Error types every SDK makes itself (normalization.md, rule 3): their diagnostics are audited, then reduced to their type. */
+export const SDK_ERROR_TYPES = ['nondeterminism', 'undecodable_checkpoint', 'value_profile', 'step_timeout'];
+const TERMINAL: Record<string, string[]> = {
+  complete: ['ok'], fail: ['retry_scheduled', 'failed', 'cancelled'], release: ['ok', 'cancelled'],
+  acknowledge_cancel: ['cancelled'], quarantine: ['quarantined'], sleep: ['suspended', 'cancelled', 'quarantined'],
+};
+/** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
+const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
+
+/**
+ * The safety audit, apart from equality (coordinator's decision on review F6 and F8): every lease
+ * tuple a runner sent, renewals included, is one a claim returned; it sends no SQL outside
+ * ripresa_v1 but session statements; after an answer it received saying the attempt ended (a
+ * terminal answer or lease_lost) it sends nothing more for that attempt but renewals, except calls
+ * already in flight and repeats of a call whose reply was lost; an error object's own retryable
+ * agrees with the fail call's; and the SDK's own diagnostics carry operation names, never values.
+ */
+export function auditCalls(calls: readonly WireCall[], signatures: Signatures, aliases: Map<string, string>): string[] {
+  const out: string[] = [];
+  const tokens = new Map<string, string>(); // token -> task@epoch
+  const ended = new Map<string, WireCall>(); // task@epoch -> the call whose answer ended it
+  const secrets = new Map<string, Set<string>>(); // task -> value texts its checkpoints hold
+  const name = (task: string | null | undefined, epoch: string | null | undefined): string => `${aliases.get(task ?? '') ?? task}@${epoch}`;
+  const leaves = (v: Json, into: Set<string>): void => {
+    if (typeof v === 'string' && v.length >= 3) into.add(v);
+    else if (v instanceof Num && v.text.replace(/[^0-9]/g, '').length >= 3) into.add(v.text);
+    else if (Array.isArray(v)) v.forEach((x) => leaves(x, into));
+    else if (isObject(v)) Object.values(v).forEach((x) => leaves(x, into));
+  };
+  for (const call of [...calls].sort((a, b) => a.n - b.n)) {
+    const parsed = parseCalls(call, signatures);
+    if (parsed.length === 0 && !SESSION_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
+    for (const { fn, args } of parsed) {
+      const text = (k: string): string | null | undefined => textOf(args.get(k));
+      const result = call.results.at(-1);
+      if (fn === 'claim' && result !== undefined) {
+        const [id, ep, tok] = ['task_id', 'epoch', 'lease_token'].map((c) => result.columns.indexOf(c));
+        for (const row of result.rows) tokens.set(row[tok!] ?? '', name(row[id!], row[ep!]));
+        continue;
+      }
+      if (fn === 'renew') {
+        for (const l of (parseJson(text('p_leases') ?? '[]') as JsonObject[])) {
+          const lease = name(String(l.task_id), String(l.epoch instanceof Num ? l.epoch.text : l.epoch));
+          if (tokens.get(String(l.lease_token)) !== lease) out.push(`renew sent ${lease} with a token no claim returned for it`);
+        }
+        continue;
+      }
+      const epoch = text('p_epoch');
+      if (epoch === undefined) continue;
+      const lease = name(text('p_task_id'), epoch);
+      if (tokens.get(text('p_lease_token') ?? '') !== lease) out.push(`${fn} sent ${lease} with a token no claim returned for it`);
+      const end = ended.get(lease);
+      if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost) {
+        out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${parseCalls(end, signatures)[0]?.fn} answered ${canonical(answer(end, parseCalls(end, signatures)[0]?.fn ?? ''))})`);
+      }
+      const reply = answer(call, fn);
+      const status = isObject(reply) ? reply.status : reply;
+      if (call.done && end === undefined && (status === 'lease_lost' || TERMINAL[fn]?.includes(String(status)))) ended.set(lease, call);
+      const task = text('p_task_id') ?? '';
+      if (fn === 'put_checkpoint') {
+        const set = secrets.get(task) ?? new Set<string>();
+        leaves(parseJson(text('p_value') ?? 'null'), set);
+        secrets.set(task, set);
+      }
+      for (const k of ['p_error', 'p_reason']) {
+        const error = text(k) === undefined || text(k) === null ? null : parseJson(text(k)!);
+        if (!isObject(error)) continue;
+        if (k === 'p_error' && typeof error.retryable === 'boolean' && String(error.retryable) !== String(typed('boolean', text('p_retryable') ?? 'true', { signatures, aliases, knownErrors: new Set() }, new Map()))) {
+          out.push(`${fn} for ${lease}: the error says retryable ${String(error.retryable)}, the call says ${text('p_retryable')}`);
+        }
+        if (!SDK_ERROR_TYPES.includes(String(error.type))) continue;
+        const extra = Object.keys(error).filter((x) => !['type', 'message', 'retryable', 'seq', 'kind', 'name'].includes(x));
+        if (extra.length > 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic has fields beyond operation metadata: ${extra.join(', ')}`);
+        const said = canonical(error);
+        for (const secret of secrets.get(task) ?? []) if (said.includes(secret)) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a checkpoint value (${secret.slice(0, 20)})`);
+      }
+    }
+  }
+  return out;
 }

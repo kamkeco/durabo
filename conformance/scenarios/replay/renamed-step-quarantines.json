@@ -3,6 +3,7 @@
   "format": 1,
   "id": "replay/renamed-step-quarantines",
   "title": "a replay that meets a recorded step under another name is nondeterminism: the task is quarantined",
+  "description": "The first attempt's step value is a seeded marker that no diagnostic may carry (review F8).",
   "guarantees": [
     "T2",
     "T18"
@@ -23,7 +24,7 @@
       {
         "op": "step",
         "name": "reserve",
-        "returns": 1,
+        "returns": "s3cr3t-marker",
         "on_attempts": [
           1
         ]

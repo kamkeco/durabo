@@ -30,6 +30,11 @@ export interface WireCall {
   done: boolean;
   /** The transaction status after the call's ReadyForQuery: I, T or E. */
   txStatus?: string;
+  /** When it was sent and when its ReadyForQuery arrived, on one clock shared by every connection. */
+  sent?: number;
+  answered?: number;
+  /** The lose_reply fault withheld its answer from the client. */
+  replyLost?: boolean;
 }
 
 type Expect =
@@ -305,6 +310,7 @@ class Connection {
         // A clean close, not a reset: node-postgres never noticed a reset that followed the replies
         // it had already read (ParseComplete, BindComplete, RowDescription), and waited forever
         // (macOS, Node 24, pg 8.23); a close reaches it as "Connection terminated unexpectedly".
+        this.#losing.replyLost = true;
         this.#losing = undefined;
         this.#client.destroy();
         this.#server.destroy();
@@ -366,9 +372,11 @@ class Connection {
       case 'C': case 's': case 'I':
         if (head?.kind === 'execute') {
           head.call.done = true;
+          head.call.answered ??= this.#proxy.tick();
           this.#expect.shift();
         } else if (head?.kind === 'query') {
           head.call.done = true;
+          head.call.answered ??= this.#proxy.tick();
         }
         break;
       case 'E': {
@@ -383,6 +391,7 @@ class Connection {
         if (head?.kind === 'query') {
           head.call.error = error;
           head.call.done = true;
+          head.call.answered ??= this.#proxy.tick();
           break;
         }
         // Extended protocol: the server skips everything up to the next Sync.
@@ -399,7 +408,10 @@ class Connection {
         this.#status = String.fromCharCode(body[0]!);
         while (this.#expect.length > 0) {
           const e = this.#expect.shift()!;
-          if (e.kind === 'query' || e.kind === 'execute') e.call.txStatus = this.#status;
+          if (e.kind === 'query' || e.kind === 'execute') {
+            e.call.txStatus = this.#status;
+            e.call.answered ??= this.#proxy.tick();
+          }
           if (e.kind === 'sync' || e.kind === 'query') break;
         }
         this.#pump();
@@ -462,9 +474,17 @@ export class RecordingProxy {
   }
 
   record(conn: number, app: string, sql: string, params: Array<string | null>): WireCall {
-    const call: WireCall = { n: this.calls.length, conn, app, sql, params, results: [], done: false };
+    const call: WireCall = { n: this.calls.length, conn, app, sql, params, results: [], done: false, sent: this.tick() };
     this.calls.push(call);
     return call;
+  }
+
+  #ticks = 0;
+
+  /** The shared clock of sent and answered calls. */
+  tick(): number {
+    this.#ticks += 1;
+    return this.#ticks;
   }
 
   forget(connection: Connection): void {

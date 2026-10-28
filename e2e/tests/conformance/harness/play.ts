@@ -12,7 +12,7 @@ import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { type Effect, installTransitionLog, readHistory } from './history.ts';
 import { canonical, isObject, type Json, type JsonObject, Num, obj, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
-import { buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
+import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
 
 export interface PlayFixtures {
@@ -317,6 +317,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const { rows: stray } = await session.query<{ id: string }>('select id from ripresa.tasks');
   for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it`);
   for (const [label, list] of events) problems.push(...auditEvents(scenario, label, list, aliases));
+  problems.push(...auditCalls(recording.calls, signatures, aliases));
   return { problems, actual, events };
 }
 

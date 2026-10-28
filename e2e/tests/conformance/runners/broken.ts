@@ -4,6 +4,8 @@
 
 import { randomUUID } from 'node:crypto';
 
+import type pg from 'pg';
+
 import type { HandlerOutcome, Instruction } from './protocol.ts';
 import { type Lease, SqlRunner } from './sql/runner.ts';
 
@@ -47,6 +49,58 @@ const defects: Record<string, new () => SqlRunner> = {
     override runStepBody(...args: Parameters<SqlRunner['runStepBody']>): ReturnType<SqlRunner['runStepBody']> {
       super.runStepBody(...args);
       return super.runStepBody(...args);
+    }
+  },
+  /** Sends every complete twice, the second after the first was answered ok (review F6). */
+  'double-complete': class extends SqlRunner {
+    override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      const rows = await super.call<R>(sql, args);
+      if (sql.includes('ripresa_v1.complete')) await super.call<R>(sql, args);
+      return rows;
+    }
+  },
+  /** Writes one more checkpoint after it was told lease_lost (review F6). */
+  'stale-checkpoint': class extends SqlRunner {
+    override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
+      if (outcome === 'lease_lost') {
+        await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
+          [lease.taskId, lease.epoch, lease.token, 'step', 'illegal-after-loss', '{"ok": 1}']).catch(() => []);
+      }
+      return super.stopped(lease, outcome);
+    }
+  },
+  /** Renews by updating the lease table directly, ignoring epochs and tokens (review F6). */
+  'unfenced-renew': class extends SqlRunner {
+    override async connectRenewer(): Promise<pg.Client> {
+      const client = await super.connectRenewer();
+      const query = client.query.bind(client) as (sql: string, values?: unknown[]) => Promise<unknown>;
+      (client as unknown as { query: unknown }).query = (sql: string, values: unknown[]) => (sql.includes('ripresa_v1.renew')
+        ? query(`update ripresa.leases as l set expires_at = now() + interval '30 seconds' from jsonb_to_recordset($1::jsonb) as r(task_id uuid)
+            where l.task_id = r.task_id returning l.task_id, 'ok' as status`, [values[1]])
+        : query(sql, values));
+      return client;
+    }
+  },
+  /** Quarantines for nondeterminism with the stored checkpoint value in the diagnostic (review F8). */
+  'leaky-nondeterminism': class extends SqlRunner {
+    override async diverged(lease: Lease, seq: number, kind: string, name: string, stored: Parameters<SqlRunner['diverged']>[4]): Promise<HandlerOutcome> {
+      const reason = { type: 'nondeterminism', message: `operation ${seq} (${kind} ${name}): secret checkpoint ${stored?.value}`, secret: stored?.value };
+      await this.call('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [lease.taskId, lease.epoch, lease.token, JSON.stringify(reason)]);
+      return 'quarantined';
+    }
+  },
+  /** Puts a retryable field in the error that contradicts the fail call's own decision (review F8). */
+  'disagreeing-retryable': class extends SqlRunner {
+    override async fail(...args: Parameters<SqlRunner['fail']>): Promise<HandlerOutcome> {
+      Object.assign(args[2], { error: { ...args[2].error, retryable: !args[2].retryable } });
+      return super.fail(...args);
+    }
+  },
+  /** Not a defect: an error that repeats the fail call's retry decision is allowed (review F8). */
+  'explicit-retryable': class extends SqlRunner {
+    override async fail(...args: Parameters<SqlRunner['fail']>): Promise<HandlerOutcome> {
+      Object.assign(args[2], { error: { ...args[2].error, retryable: args[2].retryable } });
+      return super.fail(...args);
     }
   },
   /** Reports every value-profile refusal, of an enqueue or an operation, under another error type. */
