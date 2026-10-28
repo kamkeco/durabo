@@ -1,0 +1,115 @@
+// The TypeScript SDK's worker loop: batch claims and slot refill, graceful shutdown, several queues,
+// tasks from SQL, cancellation, failures and their reports, the busy tick and idle waits.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { fakeNowEnv, setFakeNow } from '../../support/clock.ts';
+import { attempts, enqueue, fxSummary, taskRow, taskState, waitForEffect } from './support.ts';
+
+test.describe('typescript sdk: workers', () => {
+  test('free slots are filled with one batch claim, and a freed slot is refilled at once', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const long = await enqueue(db, 'slots', 'hold', { ms: 20_000, name: 'long' }, { priority: 2 });
+    const short = await enqueue(db, 'slots', 'hold', { ms: 1_500, name: 'short' }, { priority: 1 });
+    await typescript.worker(['--queues', 'slots', '--concurrency', '2', '--poll', '5000', '--lease', '5000']);
+    await waitForEffect(fx, long, 'long', { phase: 'start' });
+    await waitForEffect(fx, short, 'short', { phase: 'start' });
+    const started = await db.query<{ started_at: Date }>('select started_at from ripresa.attempts where task_id in ($1, $2)', [long, short]);
+    expect(new Set(started.map((r) => r.started_at.getTime())).size).toBe(1); // one claim statement
+
+    const third = await enqueue(db, 'slots', 'hold', { ms: 100, name: 'third' }); // no free slot yet
+    const freed = await waitForEffect(fx, short, 'short', { phase: 'end' });
+    const refilled = await waitForEffect(fx, third, 'third', { phase: 'start' });
+    // Well under the 5 s poll interval: the freed slot woke the claim loop.
+    expect(refilled.at.getTime() - freed.at.getTime()).toBeLessThan(1_000);
+    expect(await taskState(db, long)).toBe('running');
+  });
+
+  test('graceful shutdown releases leases without using attempts', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const ids = [await enqueue(db, 'slots', 'hold', { ms: 60_000, thenMs: 50 }), await enqueue(db, 'slots', 'hold', { ms: 60_000, thenMs: 50 })];
+    const worker = await typescript.worker(['--queues', 'slots', '--concurrency', '2', '--grace', '1000']);
+    for (const id of ids) await waitForEffect(fx, id, 'hold', { phase: 'start' });
+
+    const exit = await worker.terminate({ timeoutMs: 15_000 });
+    expect(exit).toMatchObject({ forced: false, code: 0 });
+    expect(worker.output()).toMatch(/stopping: no more claims; 2 running handlers get 1 s/);
+    expect(worker.output().match(/released for another worker \(shutdown\)/g)).toHaveLength(2);
+    for (const id of ids) {
+      expect(await taskRow(db, id)).toMatchObject({ state: 'ready', failures: 0 });
+      expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'released' }]);
+    }
+    expect((await db.one<{ draining: boolean }>('select draining from ripresa.workers')).draining).toBe(true);
+
+    await typescript.worker(['--queues', 'slots', '--concurrency', '2']);
+    for (const id of ids) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    for (const id of ids) expect(await taskRow(db, id)).toMatchObject({ failures: 0, epoch: '2' });
+  });
+
+  test('a task enqueued from SQL runs on a TypeScript worker serving several queues', { timeout: 60_000 }, async ({ db, typescript }) => {
+    await typescript.worker(['--queues', 'basic,slots', '--concurrency', '2']);
+    const sum = (await db.one<{ task_id: string }>(`select task_id from ripresa_v1.enqueue('basic', 'add', '{"a": 2, "b": 3}')`)).task_id;
+    const held = await enqueue(db, 'slots', 'hold', { ms: 50 });
+    await expect.poll(() => taskState(db, sum), { timeout: 20_000 }).toBe('succeeded');
+    await expect.poll(() => taskState(db, held), { timeout: 20_000 }).toBe('succeeded');
+    expect((await taskRow(db, sum)).result).toEqual({ sum: 5 });
+    const info = await db.one<{ queues: string[]; sdk: string; capabilities: Array<{ task: string; version: number }> }>('select queues, sdk, capabilities from ripresa.workers');
+    expect(info).toMatchObject({ queues: ['basic', 'slots'], sdk: 'ripresa-typescript/0.0.1' });
+    expect(info.capabilities.map((c) => `${c.task}@${c.version}`)).toContain('add@1');
+  });
+
+  test('cancelling a running task aborts its handler through the AbortSignal and acknowledges it', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const worker = await typescript.worker(['--queues', 'basic']);
+    const id = await enqueue(db, 'basic', 'cancellable', {});
+    await waitForEffect(fx, id, 'wait', { phase: 'start' });
+    expect((await db.one<{ status: string }>('select ripresa_v1.cancel($1) as status', [id])).status).toBe('cancel_requested');
+
+    await expect.poll(() => taskState(db, id), { timeout: 10_000 }).toBe('cancelled');
+    const aborted = await waitForEffect(fx, id, 'wait', { phase: 'cancelled' });
+    expect(aborted.detail).toEqual({ reason: 'Cancelled' });
+    expect(await fxSummary(fx, id)).toEqual({ 's1/done@1': 1, 'wait/start@1': 1, 'wait/cancelled@1': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'cancelled' }]);
+    await worker.waitForLine(/INFO ripresa\.worker: cancellation requested for task \S+; aborting its handler/);
+    await worker.waitForLine(/INFO ripresa\.worker: task \S+ cancelled/);
+  });
+
+  test('failures: retried, non-retryable, unstorable error reports and oversized results', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const worker = await typescript.worker(['--queues', 'basic', '--concurrency', '4']);
+    const retried = await enqueue(db, 'basic', 'fails', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
+    const nonRetryable = await enqueue(db, 'basic', 'fails', { nonRetryable: true }, { max_attempts: 5 });
+    const badError = await enqueue(db, 'basic', 'bad_error', {}, { max_attempts: 5 });
+    const huge = await enqueue(db, 'basic', 'huge_result', {}, { max_attempts: 5 });
+    for (const id of [retried, nonRetryable, badError, huge]) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
+
+    expect(await taskRow(db, retried)).toMatchObject({ failures: 2, error: { type: 'Error', message: 'boom' } });
+    expect(await fxSummary(fx, nonRetryable)).toEqual({ 'fails/done@1': 1 });
+    expect(await taskRow(db, nonRetryable)).toMatchObject({ failures: 1, error: { type: 'NonRetryableError', message: 'this payload can never work' } });
+    const report = (await taskRow(db, badError)).error as { type: string; message: string };
+    expect(report.type).toBe('NonRetryableError');
+    expect(report.message).toMatch(/^nul\uFFFDhere (😀)+…$/u);
+    expect(await taskRow(db, badError)).toMatchObject({ failures: 1 });
+    expect(await taskRow(db, huge)).toMatchObject({ failures: 1, error: { type: 'ValueProfileError', message: expect.stringMatching(/^result: must be at most 1048576 bytes/) } });
+    expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+ failed on attempt 1 \(Error: boom\); retry at/);
+    expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2: Error: boom/);
+  });
+
+  test('a worker whose slots are all busy still ticks: an expired lease is reaped', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const busy = await enqueue(db, 'slots', 'hold', { ms: 30_000 });
+    await typescript.worker(['--queues', 'slots', '--concurrency', '1']);
+    await waitForEffect(fx, busy, 'hold', { phase: 'start' });
+    // Another worker claims a task with a 1 s lease and vanishes.
+    const orphan = await enqueue(db, 'other', 'job', {}, { max_attempts: 3, retry: { kind: 'fixed', delay_ms: 60_000 } });
+    await db.query(`select * from ripresa_v1.claim(gen_random_uuid(), 'other', '[{"task": "job", "version": 1}]', 1, 1000)`);
+    await expect.poll(() => taskState(db, orphan), { timeout: 10_000 }).toBe('scheduled');
+    expect(await attempts(db, orphan)).toEqual([{ epoch: 1, outcome: 'lost' }]);
+    expect(await taskState(db, busy)).toBe('running');
+  });
+
+  test("idle waits come from tick's report, on the database clock", { timeout: 60_000 }, async ({ db, typescript }) => {
+    // The worker's clock is frozen in 2020 (ripresa.fake_now); the next task is due a minute later.
+    const at = '2020-01-01T00:00:00.000Z';
+    const session = await db.session();
+    await setFakeNow(session, at);
+    await session.query(`select ripresa_v1.enqueue('basic', 'add', '{"a": 1, "b": 1}', '{"run_at": "2020-01-01T00:01:00Z"}')`);
+    const worker = await typescript.worker(['--queues', 'basic', '--poll', '1000'], { env: { ...fakeNowEnv(at), RIPRESA_LOG_LEVEL: 'debug' } });
+    await worker.waitForLine(/idle: next item due in 60000 ms \(database clock\); waiting 1000 ms/, { timeoutMs: 10_000 });
+    expect(worker.output()).not.toMatch(/waiting 10 ms/);
+  });
+});

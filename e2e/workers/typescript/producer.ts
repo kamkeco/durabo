@@ -1,0 +1,126 @@
+// Producer scenarios for the e2e tests; each prints one JSON line last.
+//
+//   node producer.ts rollback|commit|profile|many|results|migrate
+
+import pg from 'pg';
+
+import { connect, type EnqueueOptions, RipresaError } from '../../../sdk/typescript/src/index.ts';
+import { add, app, closeFx, hold } from './tasks.ts';
+
+const command = process.argv[2];
+const out = (value: unknown): void => console.log(JSON.stringify(value));
+
+function failure(err: unknown): { name: string; message: string } {
+  return err instanceof Error ? { name: err.name, message: err.message } : { name: typeof err, message: String(err) };
+}
+
+async function inTransaction(end: 'rollback' | 'commit'): Promise<void> {
+  const client = new pg.Client(app.url);
+  await client.connect();
+  await client.query('begin');
+  const ref = await add.enqueue({ a: 1, b: 2 }, { client });
+  const inside = (await client.query<{ state: string }>('select state from ripresa_v1.task($1)', [ref.taskId])).rows[0]?.state;
+  const outside = await app.info(ref.taskId); // another connection can't see it yet
+  await client.query(end);
+  await client.end();
+  out({ taskId: ref.taskId, inside, outside: outside?.state ?? null, after: (await app.info(ref.taskId))?.state ?? null });
+}
+
+/** Every bad value fails client-side: this app's database can't even be reached. */
+async function profile(): Promise<void> {
+  const offline = connect('postgresql://nobody@127.0.0.1:1/none');
+  const t = offline.task<unknown, unknown>('t', { queue: 'q' }, () => null);
+  const deep: unknown[] = [];
+  let cur = deep;
+  for (let i = 0; i < 64; i += 1) {
+    const next: unknown[] = [];
+    cur.push(next);
+    cur = next;
+  }
+  const cyclic: Record<string, unknown> = {};
+  cyclic.self = cyclic;
+  const cases: Array<[string, unknown, EnqueueOptions?]> = [
+    ['bigint', { n: 10n }],
+    ['unsafe integer', { n: 2 ** 53 }],
+    ['huge fraction', { n: 1e300 }],
+    ['NaN', { n: Number.NaN }],
+    ['Infinity', [Number.POSITIVE_INFINITY]],
+    ['NUL', { s: 'a\u0000b' }],
+    ['lone surrogate', { s: '\ud800' }],
+    ['Map', { m: new Map() }],
+    ['function', { f: () => 1 }],
+    ['invalid Date', { d: new Date(Number.NaN) }],
+    ['too deep', deep],
+    ['circular', cyclic],
+    ['too big', Array(4000).fill(1e-300)],
+    ['run_at without offset', {}, { runAt: '2030-01-01T00:00:00' }],
+    ['run_at before 1970', {}, { runAt: new Date('1969-12-31T23:59:59Z') }],
+    ['runAt and delayMs', {}, { runAt: new Date(), delayMs: 5 }],
+    ['bad queue name', {}, { queue: '-q' }],
+    ['idempotency key too long', {}, { idempotencyKey: 'k'.repeat(513) }],
+    ['priority', {}, { priority: 40_000 }],
+    ['header not a string', {}, { headers: { a: 1 } as unknown as Record<string, string> }],
+  ];
+  const results = [];
+  for (const [name, payload, options] of cases) {
+    try {
+      await t.enqueue(payload, options);
+      results.push({ case: name, accepted: true });
+    } catch (err) {
+      results.push({ case: name, ...failure(err) });
+    }
+  }
+  out(results);
+}
+
+async function many(): Promise<void> {
+  const refs = await app.enqueueMany([
+    add.item({ a: 1, b: 1 }, { idempotencyKey: 'k1' }),
+    hold.item({ ms: 10 }, { idempotencyKey: 'k2' }),
+    add.item({ a: 2, b: 2 }, { idempotencyKey: 'k1' }),
+  ]);
+  let rejected: unknown = null;
+  try {
+    await app.enqueueMany([add.item({ a: 3, b: 3 }), { ...add.item({ a: 4, b: 4 }), queue: 'no such queue!' }]);
+  } catch (err) {
+    rejected = failure(err);
+  }
+  out({ refs: refs.map((r) => ({ taskId: r.taskId, created: r.created })), rejected, tasks: Number((await app.pool.query('select count(*) from ripresa.tasks')).rows[0]?.count) });
+}
+
+async function results(): Promise<void> {
+  const sum = await (await add.enqueue({ a: 2, b: 5 })).result(20_000);
+  const outcome = async (p: Promise<unknown>): Promise<unknown> => p.then((v) => ({ value: v }), (e: unknown) => failure(e));
+  const later = await hold.enqueue({ ms: 10 }, { delayMs: 3_600_000 });
+  const cancel = await later.cancel();
+  const cancelled = await outcome(later.result(5_000));
+  const waiting = await hold.enqueue({ ms: 10 }, { delayMs: 3_600_000 });
+  const timeout = await outcome(waiting.result(300));
+  const info = await waiting.info();
+  out({ sum, cancel, cancelled, timeout, info: { state: info?.state, queue: info?.queue, task: info?.task } });
+}
+
+async function migrate(): Promise<void> {
+  try {
+    out({ installed: await app.migrate() });
+  } catch (err) {
+    out({ error: failure(err), ripresa: err instanceof RipresaError });
+  }
+}
+
+const commands: Record<string, () => Promise<void>> = {
+  rollback: () => inTransaction('rollback'),
+  commit: () => inTransaction('commit'),
+  profile,
+  many,
+  results,
+  migrate,
+};
+const run = command === undefined ? undefined : commands[command];
+if (run === undefined) {
+  console.error(`usage: node producer.ts ${Object.keys(commands).join('|')}`);
+  process.exit(64);
+}
+await run();
+await app.close();
+await closeFx();

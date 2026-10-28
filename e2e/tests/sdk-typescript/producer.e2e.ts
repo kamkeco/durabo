@@ -1,0 +1,105 @@
+// The TypeScript SDK's producer API, run as a separate process the way an application would: enqueue
+// inside the caller's transaction, client-side value-profile checks, enqueueMany, results and migrate.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { taskState } from './support.ts';
+
+const lastJson = (stdout: string): unknown => JSON.parse(stdout.trim().split('\n').at(-1) ?? 'null');
+
+test.describe('typescript sdk: producers', () => {
+  test("enqueue inside the caller's transaction, then roll back: no task", { timeout: 60_000 }, async ({ db, typescript }) => {
+    const run = await typescript.run('producer.ts', ['rollback']);
+    expect(run.code).toBe(0);
+    const out = lastJson(run.stdout) as { taskId: string; inside: string; outside: string | null; after: string | null };
+    expect(out).toMatchObject({ inside: 'ready', outside: null, after: null });
+    expect(await db.query('select 1 from ripresa.tasks where id = $1', [out.taskId])).toEqual([]);
+  });
+
+  test("enqueue inside the caller's transaction, then commit: the task runs", { timeout: 60_000 }, async ({ db, typescript }) => {
+    const run = await typescript.run('producer.ts', ['commit']);
+    const out = lastJson(run.stdout) as { taskId: string; inside: string; outside: string | null; after: string | null };
+    expect(out).toMatchObject({ inside: 'ready', outside: null, after: 'ready' });
+    await typescript.worker(['--queues', 'basic']);
+    await expect.poll(() => taskState(db, out.taskId), { timeout: 20_000 }).toBe('succeeded');
+  });
+
+  test('values outside the value profile fail client-side with the field named, before any round trip', { timeout: 60_000 }, async ({ typescript }) => {
+    const out = lastJson((await typescript.run('producer.ts', ['profile'])).stdout) as Array<{ case: string; name?: string; message?: string }>;
+    const by = Object.fromEntries(out.map((r) => [r.case, `${r.name}: ${r.message}`]));
+    expect(out.every((r) => r.name === 'ValueProfileError')).toBe(true);
+    expect(by.bigint).toMatch(/payload\.n: is a BigInt/);
+    expect(by['unsafe integer']).toMatch(/payload\.n: is 9007199254740992: numbers must be within ±\(2\^53 − 1\)/);
+    expect(by['huge fraction']).toMatch(/payload\.n: is 1e\+300/);
+    expect(by.NaN).toMatch(/payload\.n: is NaN: numbers must be finite/);
+    expect(by.Infinity).toMatch(/payload\[0\]: is Infinity/);
+    expect(by.NUL).toMatch(/payload\.s: .*NUL/);
+    expect(by['lone surrogate']).toMatch(/payload\.s: contains a lone UTF-16 surrogate/);
+    expect(by.Map).toMatch(/payload\.m: is a Map/);
+    expect(by.function).toMatch(/payload\.f: is a function/);
+    expect(by['invalid Date']).toMatch(/payload\.d: is an invalid Date/);
+    expect(by['too deep']).toMatch(/must not nest deeper than 64 levels/);
+    expect(by.circular).toMatch(/payload\.self: is a circular reference/);
+    expect(by['too big']).toMatch(/payload: must be at most 1048576 bytes as JSON text \(got 1216000\)/);
+    expect(by['run_at without offset']).toMatch(/options\.runAt: must be an ISO 8601 timestamp with a UTC offset or Z/);
+    expect(by['run_at before 1970']).toMatch(/options\.runAt: must be from 1970-01-01/);
+    expect(by['runAt and delayMs']).toMatch(/pass runAt or delayMs, not both/);
+    expect(by['bad queue name']).toMatch(/queue: must match/);
+    expect(by['idempotency key too long']).toMatch(/options\.idempotencyKey: must be text of 1 to 512 bytes/);
+    expect(by.priority).toMatch(/options\.priority: must be an integer from -32768 to 32767/);
+    expect(by['header not a string']).toMatch(/options\.headers\.a: must be a string/);
+  });
+
+  test('the engine accepts what the client checks let through, at the limits', { timeout: 60_000 }, async ({ db }) => {
+    // The client's measure of 1e-300 (302 bytes as jsonb text) matches the engine's.
+    const row = await db.one<{ n: number }>("select octet_length('[1e-300]'::jsonb::text) as n");
+    expect(row.n).toBe(304);
+    const max = await db.one<{ ok: unknown }>("select ripresa.check_json('x', '[9007199254740991, -9007199254740991, 0.5]') as ok");
+    expect(max.ok).toEqual([9007199254740991, -9007199254740991, 0.5]);
+  });
+
+  test('enqueueMany is all or nothing, in order, with idempotency keys', { timeout: 60_000 }, async ({ typescript }) => {
+    const out = lastJson((await typescript.run('producer.ts', ['many'])).stdout) as {
+      refs: Array<{ taskId: string; created: boolean }>;
+      rejected: { name: string; message: string };
+      tasks: number;
+    };
+    expect(out.refs.map((r) => r.created)).toEqual([true, true, false]);
+    expect(out.refs[2]?.taskId).toBe(out.refs[0]?.taskId);
+    // An item altered after its checks reaches the engine, which rejects the whole batch.
+    expect(out.rejected).toMatchObject({ message: expect.stringMatching(/^items\[1\]\.queue: must match/) });
+    expect(out.tasks).toBe(2);
+  });
+
+  test('result, cancel and info: values, typed errors and timeouts', { timeout: 60_000 }, async ({ typescript }) => {
+    await typescript.worker(['--queues', 'basic,slots']);
+    const out = lastJson((await typescript.run('producer.ts', ['results'])).stdout);
+    expect(out).toEqual({
+      sum: { sum: 7 },
+      cancel: 'cancelled',
+      cancelled: { name: 'TaskCancelledError', message: expect.stringMatching(/was cancelled/) },
+      timeout: { name: 'ResultTimeoutError', message: expect.stringMatching(/isn't finished after 300 ms \(state scheduled\)/) },
+      info: { state: 'scheduled', queue: 'slots', task: 'hold' },
+    });
+  });
+
+  test('migrate installs the engine when absent, keeps a compatible one, and refuses others', { timeout: 90_000 }, async ({ db, typescript }) => {
+    const migrate = async (): Promise<unknown> => lastJson((await typescript.run('producer.ts', ['migrate'])).stdout);
+    expect(await migrate()).toEqual({ installed: false });
+
+    await db.query('drop function ripresa_v1.sleep');
+    expect(await migrate()).toMatchObject({ error: { name: 'ProtocolMismatchError', message: expect.stringMatching(/lacks ripresa_v1\.sleep: a partial or foreign install/) } });
+
+    await db.query('delete from ripresa.installation');
+    expect(await migrate()).toMatchObject({ error: { message: expect.stringMatching(/ripresa\.installation has no row/) } });
+
+    await db.query('drop schema ripresa_v1 cascade');
+    expect(await migrate()).toMatchObject({ error: { message: expect.stringMatching(/only one of the ripresa and ripresa_v1 schemas exists/) } });
+
+    await db.query('drop schema ripresa cascade');
+    expect(await migrate()).toEqual({ installed: true });
+    expect(await db.one('select protocol, source_hash is not null as hashed from ripresa.installation')).toEqual({ protocol: 1, hashed: true });
+
+    await db.query('create or replace function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 2, 2 $$');
+    expect(await migrate()).toMatchObject({ error: { name: 'ProtocolMismatchError', message: 'the database speaks protocols 2..2; this SDK speaks 1' } });
+  });
+});

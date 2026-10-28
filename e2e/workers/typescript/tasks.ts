@@ -251,3 +251,11 @@ export const fails = app.task<{ nonRetryable?: boolean }, never>('fails', { queu
     throw new Error('boom');
   });
 });
+
+/** An error report the engine would refuse as it is: NUL characters and far more than 64 KiB. */
+export const badError = app.task<Record<string, never>, never>('bad_error', { queue: 'basic' }, async () => {
+  throw new NonRetryableError(`nul\u0000here ${'😀'.repeat(40_000)}`);
+});
+
+/** A result over the value profile's 1 MiB: the task fails, without retry. */
+export const hugeResult = app.task<Record<string, never>, string>('huge_result', { queue: 'basic' }, async () => 'x'.repeat(1_100_000));
