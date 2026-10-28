@@ -73,6 +73,17 @@ create table ripresa.role_grantees (
   primary key (role, grantee)
 );
 
+-- configure_grants's lock: its one row, which every call updates before it reads or changes the
+-- mapping or any privilege, so concurrent calls run one after the other and each converges from
+-- what the previous one committed. An update, not just a row lock: a call whose snapshot is older
+-- than another call's commit (REPEATABLE READ or SERIALIZABLE) then fails with 40001, which the
+-- caller reruns, instead of replacing a mapping it can't see.
+create table ripresa.grants_lock (
+  one boolean primary key default true check (one),
+  calls bigint not null default 0
+);
+insert into ripresa.grants_lock default values;
+
 -- The one place Ripresa runs dynamic SQL, allow-listed by name in scripts/check-sql.sh. GRANT and
 -- REVOKE take no parameters, so the object and the role must be written into the statement: the
 -- object as the text PostgreSQL itself produces from an OID (regprocedure or regclass:
@@ -260,6 +271,9 @@ begin
       end if;
     end loop;
   end loop;
+
+  -- One call at a time, from here to its commit (see ripresa.grants_lock).
+  update ripresa.grants_lock set calls = calls + 1;
 
   for v_role, v_list in select e.key, e.value from jsonb_each(v_mapping) as e where e.value <> 'null' loop
     delete from ripresa.role_grantees as g where g.role = v_role;
