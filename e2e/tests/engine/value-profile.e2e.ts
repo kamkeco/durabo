@@ -343,18 +343,14 @@ test.describe('value profile', () => {
     ]);
   });
 
-  test(
-    'at the end of the range a claim mints no lease, since none could be live, and ready tasks stay ready',
-    { skip: "needs ws/hot-path's claim (200): a claim never mints a lease that is already over" },
-    async ({ db }) => {
-      const e = await Engine.open(db, '9999-12-31T00:00:00.000Z');
-      const id = await e.enqueue('q', 'job', {});
-      expect(await e.claim('q', { leaseMs: 1000 })).toEqual([]);
-      expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '0', failures: 0 });
-      const { report } = await e.tick();
-      expect(report.running).toMatchObject({ errors: 0, quarantined: 0 });
-    },
-  );
+  test('at the end of the range a claim mints no lease, since none could be live, and ready tasks stay ready', async ({ db }) => {
+    const e = await Engine.open(db, '9999-12-31T00:00:00.000Z');
+    const id = await e.enqueue('q', 'job', {});
+    expect(await e.claim('q', { leaseMs: 1000 })).toEqual([]);
+    expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '0', failures: 0 });
+    const { report } = await e.tick();
+    expect(report.running).toMatchObject({ errors: 0, quarantined: 0 });
+  });
 
   test('an accepted value survives an SDK round trip: claimed, decoded, encoded and completed as the result', async ({
     db,

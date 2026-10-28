@@ -181,6 +181,10 @@ begin
       where t.ctid = v_ctid;
       v_expired := v_expired + 1;
       exit when v_expired >= 100;
+    elsif found and ripresa.add_ms(v_at, v_lease_ms) <= v_at then
+      -- At the upper bound of the value profile no lease can be live: one that ends at the bound
+      -- is already over. Mint nothing and leave the task ready (contract section 4).
+      exit;
     elsif found then
       -- We hold the row lock, so the row version at v_ctid is the current one.
       update ripresa.tasks as t set
