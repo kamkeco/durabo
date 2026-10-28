@@ -21,7 +21,7 @@ Table and column names follow the engine's schema on `ws/engine-core` (commit 93
 | I4 | no task runs before its `run_at` by the database clock | state + history | yes | `LeaseFencing!NoRunBeforeDue` |
 | I5 | epochs only increase; suspending or releasing never uses up a retry | state + step | yes | `LeaseFencing!EpochMonotonic`, `LeaseFencing!FailuresCountOnlyFailures` |
 | I6 | a committed task is never lost; a rolled-back enqueue never becomes visible | history + liveness | with workbench records | `LeaseFencing!EventuallyTerminal`, `ChildCancel!CascadeTerminates` |
-| I7 | flow-control slots are never over-allocated and never leaked past one reaper pass | state + history | yes (E09 tables) | `FlowSlots!SlotsNeverOverAllocated`, `FlowSlots!LeakReclaimedInOnePass` |
+| I7 | flow-control slots are never over-allocated, belong to an attempt, and are freed by the first reaper pass that can lock a dead holder's row (E09, provisional) | state + history + liveness | yes (E09 tables) | `FlowSlots!SlotsNeverOverAllocated`, `FlowSlots!SlotsOwnedByAttempts`, `FlowSlots!EligibleSlotFreedInPass`, `FlowSlots!ExpiredSlotEventuallyFreed` |
 | I8 | every accepted value can be processed by every conforming SDK | state | yes | none: tested by E14 |
 | S1–S6 | state predicates of [state-machine §3](state-machine.md#3-states) | state | yes | `LeaseFencing!StatePredicates` |
 
@@ -295,26 +295,30 @@ Liveness is model-checked under exactly these conditions, written as fairness an
 
 **Statement.** For each flow-control key with limit *n*:
 
-1. at most *n* tasks hold a slot at any commit;
-2. a slot is held by `(task_id, epoch)`, and is released in the same transaction as every transition that ends that attempt, so a slot outlives its attempt only when the lease is lost;
-3. a slot whose holder's lease expired is released by the first reaper pass (`tick`) that starts after the expiry.
+1. at most *n* slots are held at any commit, so at most *n* tasks run under it;
+2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without counting, or the task ends. And a lost lease leaves it held until the attempt is reaped;
+3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released.
 
-**Kind.** State (1, 2); history (3).
+**Kind.** State (1, 2); history (3, per pass); liveness (3, eventually).
 
-**SQL check**, with placeholder tables `ripresa.flow_keys (key, max_running)` and `ripresa.flow_slots (key, task_id, epoch)`:
+**SQL check**, with placeholder tables `ripresa.flow_keys (key, max_running, keep_slots)` and `ripresa.flow_slots (key, task_id, epoch)`:
 
 ```sql
 -- Over-allocation.
 SELECT s.key FROM ripresa.flow_slots s JOIN ripresa.flow_keys k USING (key)
 GROUP BY s.key, k.max_running HAVING count(*) > k.max_running;
 
--- A slot held by something other than a live running attempt.
+-- A slot not owned by its task's latest attempt, or owned by an attempt that is neither
+-- running nor, on a limit that keeps slots, suspended.
 SELECT s.key, s.task_id, s.epoch FROM ripresa.flow_slots s
+JOIN ripresa.flow_keys k USING (key)
 LEFT JOIN ripresa.tasks t ON t.id = s.task_id AND t.epoch = s.epoch
-WHERE t.id IS NULL OR t.state <> 'running';
+WHERE t.id IS NULL
+   OR NOT (t.state = 'running'
+           OR (k.keep_slots AND t.state IN ('scheduled', 'ready', 'waiting')));
 ```
 
-The second query must return nothing at any commit; a running row whose lease expired is a leak only until the next reaper pass, which the workbench checks by snapshotting expired holders before a `tick` and finding none of them afterwards.
+Both must return nothing at any commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. The promise of (3) is checked per pass: the workbench snapshots the expired holders before a `tick` in a scenario where no other transaction holds their rows, and finds none of their slots afterwards.
 
 ## I8 · Whatever the engine accepts, every SDK can process
 

@@ -43,7 +43,7 @@ checks=(
   "ChildCancelNoCascade    ChildCancel  temporal"
   "FlowSlots               FlowSlots    pass"
   "FlowSlotsNoKeyLock      FlowSlots    SlotsNeverOverAllocated"
-  "FlowSlotsReapLeaks      FlowSlots    LeakReclaimedInOnePass"
+  "FlowSlotsReapLeaks      FlowSlots    EligibleSlotFreedInPass"
 )
 
 sha256() {
