@@ -6,6 +6,7 @@ local one that names the field, and keeps a bad value out of the caller's transa
 
 from __future__ import annotations
 
+import contextvars
 import decimal
 import json
 import math
@@ -25,6 +26,18 @@ MAX_SAFE_INT = 2**53 - 1
 MAX_DURATION_MS = 3_153_600_000_000
 MAX_RETRY_DELAY_MS = 7 * 24 * 3600 * 1000
 MIN_LEASE_MS, MAX_LEASE_MS = 1_000, 3_600_000
+
+debug_values: contextvars.ContextVar[bool] = contextvars.ContextVar("ripresa_debug_values", default=False)
+"""Set by a worker with ``debug_values=True``: diagnostics may then quote data (an object's keys,
+what validators said)."""
+
+
+def member(path: str, key: str, index: int) -> str:
+    """The path of an object's member in a diagnostic. Its key is data, which SDK messages don't
+    quote: by default the member is named by its position (``payload.<key 2>``), by its key only
+    with ``debug_values``."""
+    return f"{path}.{key}" if debug_values.get() else f"{path}.<key {index}>"
+
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
@@ -113,11 +126,11 @@ def check_timestamp(field: str, value: object) -> str:
 
 def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
     out: dict[str, str] = {}
-    for key, item in value.items():
+    for index, (key, item) in enumerate(value.items()):
         if not isinstance(key, str) or not isinstance(item, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueProfileError(field, "headers map strings to strings")
-        check_string(f"{field}.{key}", key, "the key")
-        check_string(f"{field}.{key}", item)
+        check_string(member(field, key, index), key, "the key")
+        check_string(member(field, key, index), item)
         out[key] = item
     if json_size(out) > MAX_HEADERS_BYTES:
         raise ValueProfileError(field, f"at most {MAX_HEADERS_BYTES} bytes")

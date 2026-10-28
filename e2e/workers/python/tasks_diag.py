@@ -65,3 +65,49 @@ class Secretive(BaseModel):
 @app.task("validator_quotes", queue="diag")
 async def validator_quotes(ctx: Context, p: Secretive) -> str:
     return "decoded"
+
+
+def _inline_db_error() -> None:
+    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        conn.execute(
+            "do $$ begin raise exception using errcode = 'P0001', message = 'safe message', detail = 'RV_SECRET_INLINE'; end $$"
+        )
+
+
+@app.task("inline_db_error", queue="diag")
+async def inline_db_error(ctx: Context, p: dict[str, Any]) -> None:
+    """The statement, with its values, is written out on the line that fails."""
+    _inline_db_error()
+
+
+def _secret_line() -> None:
+    raise ValueError("boom" + "RV_SECRET_SOURCE"[:0])
+
+
+@app.task("caught_secret_line", queue="diag")
+async def caught_secret_line(ctx: Context, p: dict[str, Any]) -> str:
+    """A survived step failure: its record keeps a traceback, whose failing line quotes a value."""
+    try:
+        await ctx.step("fails", _secret_line)
+    except ValueError as exc:
+        return str(exc)
+    return "no error"
+
+
+@app.task("keyed_payload", queue="diag")
+async def keyed_payload(ctx: Context, p: dict[str, int]) -> str:
+    return "decoded"
+
+
+@app.task("keyed_result", queue="diag")
+async def keyed_result(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    return {"fine": 1, "RV_SECRET_KEY": {1, 2}}  # a set: the value profile refuses it
+
+
+class Lines(BaseModel):
+    lines: dict[str, int]
+
+
+@app.task("keyed_model", queue="diag")
+async def keyed_model(ctx: Context, p: Lines) -> str:
+    return "decoded"

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import traceback
+from types import TracebackType
 from typing import cast
 
 import psycopg
@@ -40,8 +41,10 @@ def message_of(exc: BaseException) -> str:
 
 def traceback_of(exc: BaseException, *, debug: bool = False, limit: int = TRACEBACK_CHARS) -> str:
     """The traceback of ``exc`` with its causes and contexts, as Python prints it, except that each
-    exception is ``describe``d: a database error shows its primary message and SQLSTATE only. The
-    tail is kept when it is longer than ``limit``. Never raises."""
+    exception is ``describe``d (a database error shows its primary message and SQLSTATE only) and,
+    unless ``debug``, each frame shows its file, line and function without the line's source, which
+    can hold values (a SQL statement written out in the call, say). The tail is kept when it is
+    longer than ``limit``. Never raises."""
     try:
         chain: list[tuple[BaseException, str]] = []
         current: BaseException | None = exc
@@ -63,7 +66,7 @@ def traceback_of(exc: BaseException, *, debug: bool = False, limit: int = TRACEB
         parts: list[str] = []
         for i in range(len(chain) - 1, -1, -1):
             item = chain[i][0]
-            frames = traceback.format_tb(item.__traceback__)
+            frames = _frames(item.__traceback__, debug)
             if frames:
                 parts.append("Traceback (most recent call last):\n" + "".join(frames))
             parts.append(describe(item, debug=debug) + "\n")
@@ -73,6 +76,13 @@ def traceback_of(exc: BaseException, *, debug: bool = False, limit: int = TRACEB
     except BaseException:  # noqa: BLE001 - a report never fails
         text = describe(exc, debug=debug)
     return text if len(text) <= limit else CUT + text[len(text) - limit :]
+
+
+def _frames(tb: TracebackType | None, debug: bool) -> list[str]:
+    if debug:
+        return traceback.format_tb(tb)
+    frames = traceback.StackSummary.extract(traceback.walk_tb(tb), lookup_lines=False)
+    return [f'  File "{frame.filename}", line {frame.lineno}, in {frame.name}\n' for frame in frames]
 
 
 def describe(exc: BaseException, *, debug: bool = False, limit: int = MESSAGE_CHARS) -> str:

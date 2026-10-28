@@ -11,7 +11,6 @@ are refused because their order changes between processes, which would make repl
 
 from __future__ import annotations
 
-import contextvars
 import dataclasses
 import enum
 import re
@@ -23,11 +22,10 @@ from datetime import date, datetime, timezone
 from typing import Any, Union, cast
 
 from ._errors import CodecError, ValueProfileError
-from ._profile import MAX_JSON_BYTES, check_json
+from ._profile import MAX_JSON_BYTES, check_json, debug_values, member
 
+__all__ = ["JSON", "debug_values", "decode", "encode"]
 JSON = Any  # dict[str, JSON] | list[JSON] | str | int | float | bool | None
-debug_values: contextvars.ContextVar[bool] = contextvars.ContextVar("ripresa_debug_values", default=False)
-"""Set by a worker with ``debug_values=True``: decoding errors may then quote what validators said."""
 
 
 def encode(value: object, field: str = "value", max_bytes: int = MAX_JSON_BYTES) -> JSON:
@@ -49,10 +47,10 @@ def _to_plain(value: object, path: str) -> JSON:
     if isinstance(value, dict):
         out: dict[str, JSON] = {}
         mapping = cast("Mapping[object, object]", value)
-        for key, item in mapping.items():
+        for index, (key, item) in enumerate(mapping.items()):
             if not isinstance(key, str):
                 raise ValueProfileError(path, f"JSON object keys must be strings, got {type(key).__name__}")
-            out[key] = _to_plain(item, f"{path}.{key}")
+            out[key] = _to_plain(item, member(path, key, index))
         return out
     dump = getattr(value, "model_dump", None)
     if callable(dump) and not isinstance(value, type):
@@ -128,7 +126,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
             raise CodecError(f"{_short(path)}: expected an object, got {type(value).__name__}")
         val_tp = args[1] if len(args) == 2 else Any
         mapping: dict[str, Any] = value  # pyright: ignore[reportUnknownVariableType]
-        return {k: decode(v, val_tp, f"{path}.{k}") for k, v in mapping.items()}
+        return {k: decode(v, val_tp, member(path, k, i)) for i, (k, v) in enumerate(mapping.items())}
     if origin is not None:
         return value  # other generics: pass through
     if not isinstance(tp, type):
@@ -138,7 +136,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
         try:
             return validate(value)
         except ValueError as exc:
-            raise CodecError(f"{_short(path)}: {_problems(exc)}") from exc
+            raise CodecError(f"{_short(path)}: {_problems(exc, tp)}") from exc
     if dataclasses.is_dataclass(tp):
         return _decode_dataclass(value, tp, path)
     if issubclass(tp, enum.Enum):
@@ -188,21 +186,60 @@ def _short(path: str) -> str:
     return path if len(path) <= 200 else path[:200] + "…"
 
 
-def _problems(exc: Exception) -> str:
+def _problems(exc: Exception, tp: Any) -> str:
     """What a pydantic ValidationError says, without the values it may quote: each error's location
     and type (``int_parsing``, ``value_error``). Its message, which a custom validator can fill with
-    the rejected value, only with ``debug_values``."""
+    the rejected value, and the keys of the location that aren't field names of ``tp`` (a dict's
+    keys are data), only with ``debug_values``."""
     errors = getattr(exc, "errors", None)
     if callable(errors):
         try:
             items = cast("list[dict[str, Any]]", errors(include_url=False, include_context=False, include_input=False))
-            what = "msg" if debug_values.get() else "type"
-            return "; ".join(
-                f"{_short('.'.join(str(part) for part in item.get('loc', ())))}: {item.get(what)}" for item in items
-            )
+            debug = debug_values.get()
+            names = frozenset[str]() if debug else _declared(tp)
+
+            def loc(parts: Any) -> str:
+                shown = (str(p) if debug or type(p) is int or p in names else "<key>" for p in parts)
+                return _short(".".join(shown))
+
+            what = "msg" if debug else "type"
+            return "; ".join(f"{loc(item.get('loc', ()))}: {item.get(what)}" for item in items)
         except Exception:  # noqa: BLE001 - not pydantic's: say only what it is
             return type(exc).__name__
     return type(exc).__name__
+
+
+def _declared(tp: Any) -> frozenset[str]:
+    """The field names and aliases of the models and dataclasses ``tp`` is made of: what an error's
+    location may name. Any other key in a location is data."""
+    names: set[str] = set()
+    seen: set[int] = set()
+    stack: list[Any] = [tp]
+    while stack and len(seen) < 1_000:
+        item = stack.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        stack.extend(typing.get_args(item))
+        fields: object = getattr(item, "model_fields", None) if isinstance(item, type) else None
+        if isinstance(fields, dict):
+            for name, info in cast("dict[str, Any]", fields).items():
+                names.add(name)
+                names.update(
+                    a
+                    for a in (getattr(info, "alias", None), getattr(info, "validation_alias", None))
+                    if isinstance(a, str)
+                )
+                stack.append(getattr(info, "annotation", None))
+        elif isinstance(item, type) and dataclasses.is_dataclass(item):
+            try:
+                hints = typing.get_type_hints(item)
+            except Exception:  # noqa: BLE001 - unresolved hints: the names alone
+                hints = {}
+            for field in dataclasses.fields(item):
+                names.add(field.name)
+                stack.append(hints.get(field.name))
+    return frozenset(names)
 
 
 def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:

@@ -23,10 +23,15 @@ test.describe('python sdk: diagnostics', () => {
       long: await enqueue(db, 'diag', 'long_message', {}, ONCE),
       step: await enqueue(db, 'diag', 'step_db_error', {}, ONCE),
       validator: await enqueue(db, 'diag', 'validator_quotes', { secret: 'RV_SECRET_PAYLOAD' }, ONCE),
+      inline: await enqueue(db, 'diag', 'inline_db_error', {}, ONCE),
+      line: await enqueue(db, 'diag', 'caught_secret_line', {}, ONCE),
+      keyedPayload: await enqueue(db, 'diag', 'keyed_payload', { fine: 1, RV_SECRET_KEY: 'bad' }, ONCE),
+      keyedResult: await enqueue(db, 'diag', 'keyed_result', {}, ONCE),
+      keyedModel: await enqueue(db, 'diag', 'keyed_model', { lines: { fine: 1, RV_SECRET_KEY: 'x' } }, ONCE),
     };
-    for (const id of [ids.db, ids.chained, ids.long]) await settle(db, id, 'failed');
-    await settle(db, ids.step, 'succeeded');
-    await settle(db, ids.validator, 'quarantined');
+    for (const id of [ids.db, ids.chained, ids.long, ids.inline, ids.keyedResult]) await settle(db, id, 'failed');
+    for (const id of [ids.step, ids.line]) await settle(db, id, 'succeeded');
+    for (const id of [ids.validator, ids.keyedPayload, ids.keyedModel]) await settle(db, id, 'quarantined');
 
     const stored = JSON.stringify(await Promise.all(Object.values(ids).map((id) => taskRow(db, id))));
     const checkpoints = JSON.stringify(await db.query('select value from ripresa.checkpoints'));
@@ -42,6 +47,15 @@ test.describe('python sdk: diagnostics', () => {
     expect((await taskRow(db, ids.long)).error?.message).toBe(`${'x'.repeat(5000)}TAIL`);
     expect((await taskRow(db, ids.step)).result).toBe('StepError: psycopg.errors.RaiseException: safe message (SQLSTATE P0001)');
     expect((await taskRow(db, ids.validator)).error?.message).toContain('secret: value_error');
+    // A traceback names each frame's file, line and function; the line's source, which can quote
+    // values, only with debug_values.
+    const inline = (await taskRow(db, ids.inline)).error as { traceback?: string } | null;
+    expect(inline?.traceback).toMatch(/File "[^"]*tasks_diag\.py", line \d+, in _inline_db_error\n/);
+    expect(inline?.traceback).not.toMatch(/conn\.execute/);
+    // An object's keys are data: an error names a member by its position, or by its field name.
+    expect((await taskRow(db, ids.keyedPayload)).error).toMatchObject({ type: 'undecodable_checkpoint', message: "can't decode the payload: payload.<key 1>: expected int, got str" });
+    expect((await taskRow(db, ids.keyedResult)).error).toMatchObject({ type: 'value_profile', message: 'result.<key 1>: sets have no stable order; pass a sorted list' });
+    expect((await taskRow(db, ids.keyedModel)).error?.message).toBe("can't decode the payload: payload: lines.<key>: int_parsing");
   });
 
   test('with debug_values, the logs show what a database error and a validator say', { timeout: 60_000 }, async ({ db, python }) => {
@@ -50,7 +64,13 @@ test.describe('python sdk: diagnostics', () => {
     const quarantined = await enqueue(db, 'diag', 'validator_quotes', { secret: 'RV_SECRET_PAYLOAD' }, ONCE);
     await settle(db, failed, 'failed');
     await settle(db, quarantined, 'quarantined');
+    const keyed = await enqueue(db, 'diag', 'keyed_payload', { RV_SECRET_KEY: 'bad' }, ONCE);
+    const inline = await enqueue(db, 'diag', 'inline_db_error', {}, ONCE);
+    await settle(db, inline, 'failed');
+    await settle(db, keyed, 'quarantined');
     expect(worker.output()).toMatch(/RV_SECRET_DETAIL/);
+    expect(worker.output()).toMatch(/in _inline_db_error\n\s+conn\.execute\([^]{0,300}?detail = 'RV_SECRET_INLINE'/);
+    expect((await taskRow(db, keyed)).error?.message).toContain('payload.RV_SECRET_KEY: expected int, got str');
     expect((await taskRow(db, quarantined)).error?.message).toContain('refusing RV_SECRET_PAYLOAD');
   });
 });
