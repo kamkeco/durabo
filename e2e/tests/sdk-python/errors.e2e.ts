@@ -45,11 +45,8 @@ test.describe('python sdk: error reports', () => {
       const id = await enqueue(db, 'basic', 'big_result', { floats }, FIVE_ATTEMPTS);
       await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('failed');
       expect(await taskRow(db, id)).toMatchObject({ failures: 1, epoch: '1', error: { type: 'ValueProfileError' } });
-      // Checked before the round trip; numbers jsonb writes out in full are measured that way only
-      // from the value-profile fix on, and until then the engine's refusal fails the task the same way.
-      expect((await taskRow(db, id)).error?.message).toMatch(
-        floats ? /^result: (\d+ bytes as JSON, more than 1048576|the engine refused it: result: must be at most 1048576 bytes as JSON text)$/ : /^result: \d+ bytes as JSON, more than 1048576$/,
-      );
+      // Checked before the round trip, measured as jsonb writes it: 1e-300 is 302 bytes there.
+      expect((await taskRow(db, id)).error?.message).toMatch(/^result: \d+ bytes as JSON, more than 1048576$/);
       expect(await fxSummary(fx, id)).toEqual({ 'big_result/done@1': 1 });
     });
   }

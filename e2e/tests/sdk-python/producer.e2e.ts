@@ -24,6 +24,25 @@ async function admin<T>(fn: (client: pg.Client) => Promise<T>, url = ADMIN_URL):
 }
 
 test.describe('python sdk: producers', () => {
+  test('what the engine refuses past the local checks is a ValueProfileError; serialization failures retry the SDK\'s own calls', { timeout: 120_000 }, async ({ python }) => {
+    const run = await python.run('producer.py', ['mapping']);
+    expect(run.code).toBe(0);
+    const out = parse(run.stdout);
+    const mapped = (field: string) => ({ field, sqlstate: true });
+    for (const where of ['pool', 'caller']) {
+      expect(out[`22P05/${where}`]).toEqual(mapped('value'));
+      expect(out[`22023/${where}`]).toEqual(mapped('payload'));
+      expect(out[`22P02/${where}`]).toEqual(mapped('value'));
+      expect(out[`22007/${where}`]).toEqual(mapped('value'));
+      expect(out[`22008/${where}`]).toEqual(mapped('value'));
+    }
+    // 2030-01-01T00:00:00+01:00:30, sent in UTC: the engine refuses offsets with seconds.
+    expect(out.run_at).toBe('2029-12-31T22:59:30+00:00');
+    expect(out.retried).toEqual([3]);
+    expect(out.caller).toBe('SerializationFailure');
+    expect(run.process.output()).toMatch(/injected serialization failure \(SQLSTATE 40001\); retry 2 of 5/);
+  });
+
   test("enqueue inside the caller's transaction: a rollback leaves no task", { timeout: 60_000 }, async ({ db, python }) => {
     const run = await python.run('producer.py', ['tx']);
     expect(run.code).toBe(0);
@@ -56,6 +75,14 @@ test.describe('python sdk: producers', () => {
       run_at: field('run_at'),
       headers: field('headers'),
       retry: field('retry.delay'),
+      nul: field('payload'),
+      nul_key: field('payload'),
+      surrogate: field('payload'),
+      header_nul: field('headers.x'),
+      header_surrogate: field('headers.\udc00'),
+      big_float: field('payload'),
+      expanded_floats: field('payload'),
+      idempotency_key_surrogate: field('idempotency_key'),
     });
   });
 

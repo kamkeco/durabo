@@ -17,7 +17,7 @@ import types
 import typing
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Union, cast
 
 from ._errors import CodecError, ValueProfileError
@@ -56,6 +56,11 @@ def _to_plain(value: object, path: str) -> JSON:
         return _to_plain(dumped, path)
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _to_plain(getattr(value, f.name), f"{path}.{f.name}") for f in dataclasses.fields(value)}
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        try:
+            return value.astimezone(timezone.utc).isoformat()  # in UTC, like every timestamp sent
+        except OverflowError:
+            raise ValueProfileError(path, f"{value.isoformat()} is out of range in UTC") from None
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, uuid.UUID):

@@ -51,8 +51,16 @@ producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.res
 - `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
   `TaskFailed`, `TaskCancelled` or `ResultTimeout`).
 - Payloads, results and step values go through a JSON codec: JSON types, dataclasses, pydantic
-  models (pydantic is optional), enums, datetimes, dates and UUIDs. The engine's value profile is
-  checked before any round trip and raises `ValueProfileError` naming the field.
+  models (pydantic is optional), enums, datetimes (aware ones in UTC), dates and UUIDs. The
+  engine's value profile is checked before any round trip and raises `ValueProfileError` naming
+  the field: no NUL and no lone surrogate in any string or key; every number finite and within
+  ±(2^53 − 1), fractions too (send larger exact numbers as strings); nesting depth 64; and sizes
+  measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
+  Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
+- What the engine still refuses raises `ValueProfileError` too: its `22023`, and PostgreSQL's
+  input-decoding errors (`22P02`, `22P05`, `22007`, `22008`). A serialization failure (`40001`) or
+  deadlock (`40P01`) runs the SDK's own call again, up to 5 times with a jittered backoff; with
+  `conn=` the transaction is yours, so it is raised for you to retry.
 
 ## Durable API
 

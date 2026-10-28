@@ -3,6 +3,7 @@
 producer.py tx          enqueue inside the caller's transaction, rolled back and committed
 producer.py profile     values outside the value profile, against an unreachable database
 producer.py api         enqueue_many, idempotency keys, result, cancel and info
+producer.py mapping     what the engine refuses past the local checks, and transient retries
 producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
 """
 
@@ -65,6 +66,15 @@ async def profile() -> dict[str, Any]:
         "run_at": lambda: task.enqueue({"a": 1}, run_at=datetime(2030, 1, 1)),
         "headers": lambda: task.enqueue({"a": 1}, headers={"k": 1}),
         "retry": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.fixed(timedelta(days=8))),
+        "nul": lambda: task.enqueue({"a": "x\0y"}),
+        "nul_key": lambda: task.enqueue({"a\0": 1}),
+        "surrogate": lambda: task.enqueue({"a": "\ud800"}),
+        "header_nul": lambda: task.enqueue({"a": 1}, headers={"x": "a\0b"}),
+        "header_surrogate": lambda: task.enqueue({"a": 1}, headers={"\udc00": "b"}),
+        "big_float": lambda: task.enqueue({"a": 1e300}),
+        # jsonb writes 1e-300 out in full: 4,000 of them are 1.2 MB.
+        "expanded_floats": lambda: task.enqueue({"a": [1e-300] * 4000}),
+        "idempotency_key_surrogate": lambda: task.enqueue({"a": 1}, idempotency_key="k\ud800"),
     }
     out: dict[str, Any] = {}
     for name, make in cases.items():
@@ -75,6 +85,60 @@ async def profile() -> dict[str, Any]:
             out[name] = {"error": "ValueProfileError", "field": exc.field}
         except BaseException as exc:  # noqa: BLE001 - reported to the test
             out[name] = {"error": type(exc).__name__, "message": str(exc)[:200]}
+    return out
+
+
+async def mapping() -> dict[str, Any]:
+    """What the engine and PostgreSQL refuse, sent past the SDK's own checks (as a value the SDK
+    misjudged would be): ValueProfileError on the SDK's pool and on the caller's connection. Then
+    a timestamp with an offset in seconds, sent in UTC, and injected serialization failures."""
+    dsn = os.environ["RIPRESA_DSN"]
+    refused = {
+        "22P05": ("select * from ripresa_v1.enqueue('basic', 'add_async', %s::jsonb, null)", ('{"a": "x\\u0000y"}',)),
+        "22023": (
+            "select * from ripresa_v1.enqueue('basic', 'add_async', %s::jsonb, null)",
+            (json.dumps([1e-300] * 4000),),
+        ),
+        "22P02": ("select * from ripresa_v1.task(%s::uuid)", ("not-a-uuid",)),
+        "22007": ("select %s::timestamptz", ("not a time",)),
+        "22008": ("select %s::timestamptz", ("2030-01-01 25:00:00",)),
+    }
+    out: dict[str, Any] = {}
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        for state, (sql, params) in refused.items():
+            for where, on in (("pool", None), ("caller", conn)):
+                try:
+                    await app._rows(sql, params, on)
+                    out[f"{state}/{where}"] = None
+                except ripresa.ValueProfileError as exc:
+                    out[f"{state}/{where}"] = {"field": exc.field, "sqlstate": str(exc).endswith(f"(SQLSTATE {state})")}
+                if on is not None:
+                    await conn.rollback()
+    seconds = timezone(timedelta(hours=1, seconds=30))
+    ref = await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", run_at=datetime(2030, 1, 1, tzinfo=seconds))
+    info = await ref.info()
+    out["run_at"] = info.run_at.astimezone(timezone.utc).isoformat() if info and info.run_at else None
+    # Two injected serialization failures: the SDK's own call runs again; the caller's doesn't.
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
+        await admin.execute("create sequence public.flaky_seq")
+        await admin.execute(
+            "create function public.flaky() returns trigger language plpgsql as $$ begin"
+            " if nextval('public.flaky_seq') <= 2 then"
+            " raise exception using errcode = '40001', message = 'injected serialization failure'; end if;"
+            " return new; end $$"
+        )
+        await admin.execute("create trigger flaky before insert on ripresa.tasks execute function public.flaky()")
+        ref = await add_async.enqueue({"a": 2, "b": 2}, queue="nobody")
+        out["retried"] = await (await admin.execute("select last_value from public.flaky_seq")).fetchone()
+        await admin.execute("alter sequence public.flaky_seq restart")
+        async with await psycopg.AsyncConnection.connect(dsn) as conn:
+            try:
+                await add_async.enqueue({"a": 3, "b": 3}, queue="nobody", conn=conn)
+                out["caller"] = None
+            except psycopg.errors.SerializationFailure:
+                out["caller"] = "SerializationFailure"
+        await admin.execute("drop trigger flaky on ripresa.tasks")
+    await app.close()
     return out
 
 
@@ -125,7 +189,7 @@ def main() -> int:
     command = sys.argv[1]
     if command == "migrate":
         return migrate(sys.argv[2])
-    scenario = {"tx": tx, "profile": profile, "api": api}[command]
+    scenario = {"tx": tx, "profile": profile, "api": api, "mapping": mapping}[command]
     print(json.dumps(asyncio.run(scenario()), default=str))
     return 0
 

@@ -6,6 +6,7 @@ local one that names the field, and keeps a bad value out of the caller's transa
 
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import re
@@ -26,6 +27,7 @@ MAX_RETRY_DELAY_MS = 7 * 24 * 3600 * 1000
 MIN_LEASE_MS, MAX_LEASE_MS = 1_000, 3_600_000
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LAST = datetime(9999, 12, 31, tzinfo=timezone.utc)  # inclusive: every time zone still shows year 9999
 MAX_BATCH = 1000  # enqueue_many items, renew leases, claim limit and capabilities
@@ -42,12 +44,19 @@ def check_text(field: str, value: object, max_bytes: int) -> str:
     """Step, wait names (255 bytes) and idempotency keys (512 bytes): UTF-8 text without NUL."""
     if not isinstance(value, str):
         raise ValueProfileError(field, f"expected a string, got {type(value).__name__}")
-    size = len(value.encode("utf-8", errors="strict"))
+    check_string(field, value)
+    size = len(value.encode("utf-8"))
     if size == 0 or size > max_bytes:
         raise ValueProfileError(field, f"must be 1 to {max_bytes} bytes of UTF-8, got {size}")
-    if "\x00" in value:
-        raise ValueProfileError(field, "must not contain NUL")
     return value
+
+
+def check_string(field: str, value: str, what: str = "a string") -> None:
+    """Text PostgreSQL can store: no NUL (jsonb refuses \\u0000) and no lone surrogate (not UTF-8)."""
+    bad = _BAD_TEXT.search(value)
+    if bad is not None:
+        problem = "NUL" if bad.group() == "\x00" else "a lone surrogate"
+        raise ValueProfileError(field, f"{what} contains {problem} at index {bad.start()}")
 
 
 def check_int(field: str, value: object, lo: int, hi: int) -> int:
@@ -89,7 +98,8 @@ def check_timestamp(field: str, value: object) -> str:
         raise ValueProfileError(field, "must be timezone-aware: the worker's local time zone is not a clock we trust")
     if not _EPOCH <= value <= _LAST:
         raise ValueProfileError(field, "must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z")
-    return value.isoformat()
+    # In UTC: the engine refuses offsets with seconds, which old dates in some zones have.
+    return value.astimezone(timezone.utc).isoformat()
 
 
 def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
@@ -97,6 +107,8 @@ def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
     for key, item in value.items():
         if not isinstance(key, str) or not isinstance(item, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueProfileError(field, "headers map strings to strings")
+        check_string(f"{field}.{key}", key, "the key")
+        check_string(f"{field}.{key}", item)
         out[key] = item
     if json_size(out) > MAX_HEADERS_BYTES:
         raise ValueProfileError(field, f"at most {MAX_HEADERS_BYTES} bytes")
@@ -104,35 +116,69 @@ def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
 
 
 def json_size(value: Any) -> int:
-    """Approximately the size of the value as ``jsonb`` text, which uses ', ' and ': '."""
-    return len(json.dumps(value, ensure_ascii=False, separators=(", ", ": "), allow_nan=False).encode("utf-8"))
+    """The size of a JSON value as ``jsonb`` text, which the engine's limits measure: UTF-8, with
+    ', ' and ': ' between items, and every number in plain decimal notation (``1e-300`` is written
+    out as ``0.000…001``, 302 bytes)."""
+    extra = 0
+    stack: list[object] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(cast("dict[str, object]", item).values())
+        elif isinstance(item, list):
+            stack.extend(cast("list[object]", item))
+        elif isinstance(item, float):
+            extra += _plain_extra(item)
+    return _dumps_size(value) + extra
+
+
+def _dumps_size(value: Any) -> int:
+    text = json.dumps(value, ensure_ascii=False, separators=(", ", ": "), allow_nan=False)
+    return len(text.encode("utf-8", errors="surrogatepass"))
+
+
+def _plain_extra(number: float) -> int:
+    """How many more bytes jsonb writes for a float than ``json.dumps``, which writes ``repr``."""
+    text = repr(number)
+    if "e" not in text:
+        return 0
+    return len(format(decimal.Decimal(text), "f")) - len(text)
 
 
 def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
-    """Depth, numbers and size of an already JSON-compatible value."""
+    """Checks an already JSON-compatible value the way the engine does: nesting depth, strings and
+    keys without NUL or lone surrogates, every number finite and within ±(2^53-1), fractions too,
+    and the size of its jsonb text."""
+    extra = 0
     stack: list[tuple[object, int]] = [(value, 1)]
     while stack:
         item, depth = stack.pop()
-        if isinstance(item, (dict, list)):
-            if depth > MAX_DEPTH:
-                raise ValueProfileError(field, f"nesting deeper than {MAX_DEPTH}")
-            children = (
-                cast("dict[str, object]", item).values() if isinstance(item, dict) else cast("list[object]", item)
-            )
-            stack.extend((child, depth + 1) for child in children)
-        elif isinstance(item, bool) or item is None or isinstance(item, str):
+        if isinstance(item, (dict, list)) and depth > MAX_DEPTH:
+            raise ValueProfileError(field, f"nesting deeper than {MAX_DEPTH}")
+        if isinstance(item, dict):
+            for key, child in cast("dict[object, object]", item).items():
+                if not isinstance(key, str):
+                    raise ValueProfileError(field, f"JSON object keys must be strings, got {type(key).__name__}")
+                check_string(field, key, "a key")
+                stack.append((child, depth + 1))
+        elif isinstance(item, list):
+            stack.extend((child, depth + 1) for child in cast("list[object]", item))
+        elif isinstance(item, str):
+            check_string(field, item)
+        elif isinstance(item, bool) or item is None:
             continue
         elif isinstance(item, int):
             if abs(item) > MAX_SAFE_INT:
-                raise ValueProfileError(field, f"integer {item} is outside ±(2^53-1)")
+                raise ValueProfileError(field, f"number {item} is outside ±(2^53-1); send larger numbers as strings")
         elif isinstance(item, float):
             if not math.isfinite(item):
                 raise ValueProfileError(field, f"number {item} is not finite")
-            if item.is_integer() and abs(item) > MAX_SAFE_INT:
-                raise ValueProfileError(field, f"integer {item:.0f} is outside ±(2^53-1)")
+            if abs(item) > MAX_SAFE_INT:
+                raise ValueProfileError(field, f"number {item!r} is outside ±(2^53-1); send larger numbers as strings")
+            extra += _plain_extra(item)
         else:
             raise ValueProfileError(field, f"{type(item).__name__} is not a JSON value")
-    size = json_size(value)
+    size = _dumps_size(value) + extra
     if size > max_bytes:
         raise ValueProfileError(field, f"{size} bytes as JSON, more than {max_bytes}")
 

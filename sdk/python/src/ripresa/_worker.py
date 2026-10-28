@@ -30,6 +30,7 @@ from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from ._codec import decode, encode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
 from ._context import Context, SyncContext
+from ._dberrors import call_async
 from ._errors import (
     Cancelled,
     CodecError,
@@ -217,14 +218,21 @@ class Worker:
         """Also returns the monotonic time just before the statement was sent: nothing can run
         between that moment and the send, so a lease measured from it is never overestimated."""
         assert self._pool is not None
+        pool = self._pool
         attempt = 0
+
+        async def once() -> tuple[list[dict[str, Any]], float]:
+            async with pool.connection() as conn:
+                cur = conn.cursor(row_factory=dict_row)
+                sent = time.monotonic()
+                await cur.execute(sql, params)
+                return await cur.fetchall(), sent
+
         while True:
             try:
-                async with self._pool.connection() as conn:
-                    cur = conn.cursor(row_factory=dict_row)
-                    sent = time.monotonic()
-                    await cur.execute(sql, params)
-                    return await cur.fetchall(), sent
+                # Invalid input raises ValueProfileError; a serialization failure or a deadlock
+                # rolled the call back, and it runs again.
+                return await call_async(once)
             except _RETRYABLE_DB as exc:
                 if attempt >= retries:
                     raise
@@ -375,10 +383,9 @@ class Worker:
                 return
             try:
                 status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result))))[0])
-            except psycopg.DataError as refused:
+            except (ValueProfileError, psycopg.DataError) as refused:
                 # The engine refused the result: no retry can change that (spec issue OI-12).
-                why = refused.diag.message_primary or str(refused)
-                final = await self._fail(run, ValueProfileError("result", f"the engine refused it: {why}"))
+                final = await self._fail(run, ValueProfileError("result", f"the engine refused it: {refused}"))
                 return
             except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
                 wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, exc)
@@ -426,7 +433,7 @@ class Worker:
         try:
             try:
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(error_object(exc)), retryable))
-            except psycopg.DataError as refused:
+            except (ValueProfileError, psycopg.DataError) as refused:
                 # Never expected (the error object is cleaned and bounded), never fatal either.
                 wlog.error(
                     "task %s: the engine refused its error report (%s); reporting a minimal one", run.task_id, refused

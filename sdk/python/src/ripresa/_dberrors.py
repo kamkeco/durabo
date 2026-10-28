@@ -1,0 +1,90 @@
+"""What the engine's errors mean to the SDK's callers, and the retries the SDK makes itself.
+
+* Invalid input raises ``ValueProfileError``: the engine's ``22023`` (with a message
+  ``<field>: <problem>``), and the input-decoding errors PostgreSQL raises before a function body
+  runs: ``22P02`` (invalid text representation), ``22P05`` (``\\u0000`` in jsonb), ``22007`` and
+  ``22008`` (timestamps). The SDK checks values before sending them, so these are a second line.
+* A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
+  SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
+  connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import time
+from collections.abc import Awaitable, Callable
+from typing import TypeVar
+
+import psycopg
+
+from ._conn import log
+from ._errors import ValueProfileError
+
+T = TypeVar("T")
+
+VALUE_PROFILE_SQLSTATES = frozenset({"22023", "22P02", "22P05", "22007", "22008"})
+TRANSIENT_SQLSTATES = frozenset({"40001", "40P01"})
+TRANSIENT_RETRIES = 5
+
+_log = log.getChild("client")
+
+
+def value_profile_error(exc: BaseException) -> ValueProfileError | None:
+    """The ``ValueProfileError`` a database error means, or None."""
+    if not isinstance(exc, psycopg.Error) or exc.sqlstate not in VALUE_PROFILE_SQLSTATES:
+        return None
+    message = exc.diag.message_primary or str(exc)
+    field, sep, problem = message.partition(": ")
+    if not sep or not field or " " in field:
+        field, problem = "value", message
+    return ValueProfileError(field, f"{problem} (SQLSTATE {exc.sqlstate})")
+
+
+def transient(exc: BaseException) -> bool:
+    return isinstance(exc, psycopg.Error) and exc.sqlstate in TRANSIENT_SQLSTATES
+
+
+def backoff(attempt: int) -> float:
+    """Seconds before retry ``attempt`` (1, 2, ...): 25 ms doubling up to 1 s, with full jitter."""
+    return random.uniform(0.0, min(1.0, 0.025 * 2**attempt))
+
+
+async def call_async(op: Callable[[], Awaitable[T]], *, retry: bool = True) -> T:
+    """Runs ``op``, one database round trip or transaction: invalid input raises
+    ``ValueProfileError``, and with ``retry`` a transient conflict runs it again."""
+    attempt = 0
+    while True:
+        try:
+            return await op()
+        except psycopg.Error as exc:
+            mapped = value_profile_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
+                raise
+            attempt += 1
+            _log.warning(
+                "%s (SQLSTATE %s); retry %d of %d", exc.diag.message_primary, exc.sqlstate, attempt, TRANSIENT_RETRIES
+            )
+            await asyncio.sleep(backoff(attempt))
+
+
+def call_sync(op: Callable[[], T], *, retry: bool = True) -> T:
+    """The synchronous twin of ``call_async``."""
+    attempt = 0
+    while True:
+        try:
+            return op()
+        except psycopg.Error as exc:
+            mapped = value_profile_error(exc)
+            if mapped is not None:
+                raise mapped from exc
+            if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
+                raise
+            attempt += 1
+            _log.warning(
+                "%s (SQLSTATE %s); retry %d of %d", exc.diag.message_primary, exc.sqlstate, attempt, TRANSIENT_RETRIES
+            )
+            time.sleep(backoff(attempt))

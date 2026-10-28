@@ -22,6 +22,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from ._conn import Limits, connect_kwargs, log
+from ._dberrors import call_async, call_sync
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._migrate import migrate_async, migrate_sync, sql_dir
 from ._profile import MAX_BATCH, RetryPolicy
@@ -116,22 +117,36 @@ class App:
         self, sql: Any, params: tuple[Any, ...], conn: psycopg.AsyncConnection[Any] | None = None
     ) -> list[dict[str, Any]]:
         if conn is not None:
-            cur = conn.cursor(row_factory=dict_row)
-            await cur.execute(sql, params)
-            return await cur.fetchall()
-        pool = await self._get_pool()
-        async with pool.connection() as own:
-            cur = own.cursor(row_factory=dict_row)
-            await cur.execute(sql, params)
-            return await cur.fetchall()
+            # The caller's transaction: invalid input is mapped, everything else is the caller's.
+            caller = conn
+
+            async def on_caller() -> list[dict[str, Any]]:
+                cur = caller.cursor(row_factory=dict_row)
+                await cur.execute(sql, params)
+                return await cur.fetchall()
+
+            return await call_async(on_caller, retry=False)
+
+        async def on_pool() -> list[dict[str, Any]]:
+            pool = await self._get_pool()
+            async with pool.connection() as own:
+                cur = own.cursor(row_factory=dict_row)
+                await cur.execute(sql, params)
+                return await cur.fetchall()
+
+        return await call_async(on_pool)
 
     async def migrate(self) -> bool:
         """Installs the engine when the database has none; returns True if it installed. Raises
         ``ProtocolMismatch`` when the installed engine doesn't speak this SDK's protocol."""
         kwargs = connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-migrate")
-        async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True, **kwargs) as conn:
-            await conn.execute("set statement_timeout = 0")
-            return await migrate_async(conn, self._sql_dir or sql_dir())
+
+        async def attempt() -> bool:
+            async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True, **kwargs) as conn:
+                await conn.execute("set statement_timeout = 0")
+                return await migrate_async(conn, self._sql_dir or sql_dir())
+
+        return await call_async(attempt)
 
     async def enqueue(
         self, task: Task[Any, R], payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Any
@@ -214,19 +229,33 @@ class SyncApp:
         self, sql: Any, params: tuple[Any, ...], conn: psycopg.Connection[Any] | None = None
     ) -> list[dict[str, Any]]:
         if conn is not None:
-            cur = conn.cursor(row_factory=dict_row)
-            cur.execute(sql, params)
-            return cur.fetchall()
-        with self._get_pool().connection() as own:
-            cur = own.cursor(row_factory=dict_row)
-            cur.execute(sql, params)
-            return cur.fetchall()
+            caller = conn
+
+            def on_caller() -> list[dict[str, Any]]:
+                cur = caller.cursor(row_factory=dict_row)
+                cur.execute(sql, params)
+                return cur.fetchall()
+
+            return call_sync(on_caller, retry=False)
+
+        def on_pool() -> list[dict[str, Any]]:
+            with self._get_pool().connection() as own:
+                cur = own.cursor(row_factory=dict_row)
+                cur.execute(sql, params)
+                return cur.fetchall()
+
+        return call_sync(on_pool)
 
     def migrate(self) -> bool:
         kwargs = connect_kwargs(self.app.dsn, Limits.for_producer(), "ripresa-migrate")
-        with psycopg.connect(self.app.dsn, autocommit=True, **kwargs) as conn:
-            conn.execute("set statement_timeout = 0")
-            return migrate_sync(conn, self.app._sql_dir or sql_dir())  # pyright: ignore[reportPrivateUsage]
+        directory = self.app._sql_dir or sql_dir()  # pyright: ignore[reportPrivateUsage]
+
+        def attempt() -> bool:
+            with psycopg.connect(self.app.dsn, autocommit=True, **kwargs) as conn:
+                conn.execute("set statement_timeout = 0")
+                return migrate_sync(conn, directory)
+
+        return call_sync(attempt)
 
     def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None

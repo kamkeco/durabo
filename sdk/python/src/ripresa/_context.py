@@ -16,7 +16,7 @@ import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, NamedTuple, TypeVar, cast, overload
 
 from ._codec import JSON, callable_result_type, decode, encode
@@ -230,7 +230,7 @@ class Context(_Base):
     async def sleep_until(self, when: datetime, *, name: str = "sleep") -> None:
         """Suspends the run until ``when``, an aware datetime."""
         check_timestamp("when", when)
-        await self._sleep(name, when, None)
+        await self._sleep(name, when.astimezone(timezone.utc), None)
 
     async def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         check_text("sleep name", name, 255)
@@ -345,7 +345,7 @@ class SyncContext(_Base):
     def sleep_until(self, when: datetime, *, name: str = "sleep") -> None:
         """Suspends the run until ``when``, an aware datetime."""
         check_timestamp("when", when)
-        self._sleep(name, when, None)
+        self._sleep(name, when.astimezone(timezone.utc), None)
 
     def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         check_text("sleep name", name, 255)
