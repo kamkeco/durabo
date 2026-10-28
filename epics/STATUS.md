@@ -28,8 +28,22 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 
 ## Decisions taken by the coordinator
 
-- `ripresa.fake_now` will be honoured only on installs marked as test installs (assigned to `ws/notify-security`); today any session can set it.
 - Findings from the engine review in the claim or `tick` go to `ws/hot-path`, which is rewriting those files, rather than to a fixer on `ws/engine-core`.
+- The specification's open issues, resolved as follows (the spec review is checking these):
+
+  | Issue | Resolution | Owner |
+  |---|---|---|
+  | OI-8: any session can set `ripresa.fake_now` | honoured only on installs marked as test installs | `ws/notify-security` |
+  | OI-14: an outage longer than a lease charges every running task an attempt | `tick` records when it last ran; after a longer gap it extends leases that expired during the gap instead of reaping them | `ws/hot-path` |
+  | OI-15: a retry after a lost reply returns `lease_lost` though the first call committed | a lease-owned call whose fence fails returns the outcome its own attempt already recorded | engine fixer, after the engine review |
+  | OI-17: nothing can raise `RP002` | `hello(p_protocol, p_client)`, the first call an SDK makes | `ws/notify-security` |
+  | OI-7: a worker that never acknowledges a cancellation keeps the task | `tick` cancels the task one lease after the request | `ws/hot-path` |
+  | OI-9: `tick` doesn't report jobs it skipped | it reports them | `ws/hot-path` |
+  | OI-12: results or errors too big for the value profile | rejected; the SDK fails the task as non-retryable | engine fixer and SDKs |
+
+- `tick`'s report keeps `now` and gains `due_in_ms`, so SDKs compute idle waits correctly under virtual time (`ws/hot-path`). `ripresa.installation.source_hash` is recorded from the installer (`ws/notify-security`).
+- `spec` is an allowed commit type, for specification and TLA+ work.
+- The eight ADRs will be marked accepted when `ws/spec` merges, unless the review disagrees.
 
 ## Incidents
 
