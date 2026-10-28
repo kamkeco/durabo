@@ -218,6 +218,40 @@ test.describe('value profile', () => {
     expect(tasks).toBe('0');
   });
 
+  test('the tables refuse a stored time outside the profile, whoever writes it', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.enqueue('running', 'job', {}, { deadlines: { start_ms: 1000, total_ms: 1000, run_ms: 1000 } });
+    const running = await e.claimOne('running');
+    await e.enqueue('failed', 'job', {});
+    const failed = await e.claimOne('failed');
+    expect((await e.fail(failed)).status).toBe('retry_scheduled');
+
+    // [table, column, the task whose row it is]
+    const columns: [string, string, string][] = [
+      ...['run_at', 'enqueued_at', 'started_at', 'finished_at', 'start_deadline_at', 'total_deadline_at', 'attempt_deadline_at', 'progress_at'].map(
+        (column): [string, string, string] => ['tasks', column, running.task_id],
+      ),
+      ['leases', 'expires_at', running.task_id],
+      ['attempts', 'started_at', failed.task_id],
+      ['attempts', 'ended_at', failed.task_id],
+      ['attempts', 'response_at', failed.task_id],
+    ];
+    const outside = ['infinity', '-infinity', '294276-12-31 00:00:00+00', '1969-12-31 23:59:59.999999+00', '9999-12-31 00:00:00.000001+00'];
+    for (const [table, column, taskId] of columns) {
+      const update = `update ripresa.${table} set ${column} = $1 where ${table === 'tasks' ? 'id' : 'task_id'} = $2`;
+      for (const value of outside) {
+        const err = await sqlError(e.query(update, [value, taskId]));
+        expect({ table, column, value, code: err?.code }).toEqual({ table, column, value, code: '23514' });
+      }
+      // The bounds themselves are in the profile.
+      for (const value of ['1970-01-01 00:00:00+00', '9999-12-31 00:00:00+00']) {
+        await e.query('begin');
+        expect({ table, column, value, error: await sqlError(e.query(update, [value, taskId])) }).toEqual({ table, column, value, error: null });
+        await e.query('rollback');
+      }
+    }
+  });
+
   test('a fake clock outside the profile is rejected', async ({ db }) => {
     const e = await Engine.open(db);
     for (const value of ['infinity', 'not a time', '10000-01-01T00:00:00Z', '1969-12-31T00:00:00Z']) {
