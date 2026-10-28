@@ -70,6 +70,13 @@ begin
       return 'delivered';
     end if;
   end if;
+  -- The bound on unconsumed messages (RP003), per the target's queue.
+  perform ripresa.check_task_bound('messages', p_task_id,
+    (select count(*) from (select 1 from ripresa.messages as m where m.task_id = p_task_id
+                           limit (select q.max_task_messages from ripresa.queues as q
+                                  join ripresa.tasks as t on t.queue = q.name where t.id = p_task_id)) as s),
+    (select q.max_task_messages from ripresa.queues as q
+     join ripresa.tasks as t on t.queue = q.name where t.id = p_task_id));
   insert into ripresa.messages (task_id, topic, position, payload, sent_at, sender_id)
   values (p_task_id, p_topic, v_position, p_payload, p_now, p_sender_id);
   return 'queued';
@@ -90,7 +97,7 @@ declare
 begin
   v_target := ripresa.check_target('target', p_target);
   perform ripresa.check_text('topic', p_topic, 255);
-  v_payload := ripresa.check_json('payload', p_payload);
+  v_payload := ripresa.check_message('payload', p_payload);
   v_id := ripresa.resolve_target(v_target);
   task_id := v_id;
   if v_id is null then
@@ -131,7 +138,7 @@ begin
   perform ripresa.check_text('name', p_name, 255);
   v_target := ripresa.check_target('target', p_target);
   perform ripresa.check_text('topic', p_topic, 255);
-  v_payload := ripresa.check_json('payload', p_payload);
+  v_payload := ripresa.check_message('payload', p_payload);
 
   v_id := ripresa.resolve_target(v_target);
   if v_id is not null and v_id <> p_task_id then
@@ -148,6 +155,12 @@ begin
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'send', p_name);
+  if v_replay.o_status = 'corrupt' then
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'send', v_now);
+    status := 'quarantined';
+    return next;
+    return;
+  end if;
   if v_replay.o_status is not null then
     status := v_replay.o_status;
     value := v_replay.o_value;
@@ -200,6 +213,12 @@ begin
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'receive', p_name);
+  if v_replay.o_status = 'corrupt' then
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'receive', v_now);
+    status := 'quarantined';
+    return next;
+    return;
+  end if;
   if v_replay.o_status is not null then
     status := v_replay.o_status;
     outcome := v_replay.o_value;

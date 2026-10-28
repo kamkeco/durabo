@@ -1,6 +1,6 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
-import { type ChildResult, type Outcome, type Workflow, checkpointAt, drain, mailbox, send, spawn, waitTasks, continueAsNew } from './helpers.ts';
+import { type ChildResult, type Outcome, type Workflow, checkpointAt, childWaitAt, drain, waitResults, mailbox, send, spawn, waitTasks, continueAsNew } from './helpers.ts';
 
 const CHILD_CAPS = [{ task: 'parent', version: 1 }, { task: 'child', version: 1 }];
 
@@ -60,9 +60,12 @@ test.describe('child workflows', () => {
       { task_id: kids[1], state: 'failed', result: null, error: { type: 'Boom', message: 'second' } },
       { task_id: kids[2], state: 'succeeded', result: 'third', error: null },
     ];
-    expect((await checkpointAt(e, root, 3))?.value).toEqual({ outcome: 'value', value: want });
+    // The checkpoint holds the outcome and the count; the rows hold each child, in spawn order.
+    expect((await checkpointAt(e, root, 3))?.value).toEqual({ outcome: 'value', value: { mode: 'all', count: 3 } });
+    expect(await childWaitAt(e, root, 3)).toEqual({ outcome: 'value', value: want });
+    expect(await waitResults(e, root, 3, 2)).toEqual(want.map((row, idx) => ({ idx, ...row })));
     const p2 = await e.claimOne('q', { caps: CHILD_CAPS });
-    expect(await waitTasks(e, p2, 3, 'all', kids)).toMatchObject({ status: 'exists', outcome: { outcome: 'value', value: want } });
+    expect(await waitTasks(e, p2, 3, 'all', kids)).toMatchObject({ status: 'exists', outcome: { outcome: 'value', value: { mode: 'all', count: 3 } } });
     // All finished already: the next wait resolves at once and keeps the lease.
     expect(await waitTasks(e, p2, 4, 'again', [kids[2] as string])).toMatchObject({ status: 'resolved' });
     expect((await e.task(root)).state).toBe('running');
@@ -78,12 +81,15 @@ test.describe('child workflows', () => {
     const claimed = new Map((await e.claim('q', { caps: CHILD_CAPS, limit: 3 })).map((c) => [c.task_id, c]));
     await e.complete(claimed.get(kids[1] as string)!, 'winner');
     const winner = { outcome: 'value', value: { index: 1, task_id: kids[1], state: 'succeeded', result: 'winner', error: null } };
-    expect((await checkpointAt(e, root, 3))?.value).toEqual(winner);
+    const stored = { outcome: 'value', value: { mode: 'first', count: 1, index: 1 } };
+    expect((await checkpointAt(e, root, 3))?.value).toEqual(stored);
+    expect(await childWaitAt(e, root, 3)).toEqual(winner);
     // The others finish before the parent runs again; the parent replays the same winner.
     await e.complete(claimed.get(kids[0] as string)!, 'late');
     await e.complete(claimed.get(kids[2] as string)!, 'later');
     const p2 = await e.claimOne('q', { caps: CHILD_CAPS });
-    expect(await waitTasks(e, p2, 3, 'race', kids, 'first')).toEqual({ status: 'exists', outcome: winner, deadline_at: null });
+    expect(await waitTasks(e, p2, 3, 'race', kids, 'first')).toEqual({ status: 'exists', outcome: stored, deadline_at: null });
+    expect(await childWaitAt(e, root, 3)).toEqual(winner);
   });
 
   test('a parent waiting for a child on its own queue completes with a single worker slot', async ({ db }) => {

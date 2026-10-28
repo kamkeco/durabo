@@ -34,6 +34,11 @@ alter table ripresa.tasks add column mailbox_seq bigint not null default 0;
 -- Bumped on a parent by each of its children's final transitions: the write of the lock protocol
 -- (see above), whether or not the parent waits. Not indexed, so the update stays HOT.
 alter table ripresa.tasks add column wait_version bigint not null default 0;
+-- Who wrote a checkpoint: the lease holder, or a resolver that ended a wait after the attempt that
+-- registered it had ended (a send, a child's final transition, tick, cancel). A resolver's row
+-- carries the registering attempt's epoch. IF NOT EXISTS: the engine may add it too.
+alter table ripresa.checkpoints add column if not exists written_by text not null default 'holder'
+  check (written_by in ('holder', 'resolver'));
 -- Set by spawn on the parent: once the parent is final, the cascade job cancels its open children,
 -- then clears the flag.
 alter table ripresa.tasks add column cascade_pending boolean not null default false;
@@ -91,44 +96,90 @@ create table ripresa.cancel_queue (
   queued_at timestamptz not null
 );
 
--- A child's outcome as a child wait reports it.
-create function ripresa.child_result(p_task ripresa.tasks) returns jsonb
-language sql immutable
+-- What a child wait recorded when it resolved: one row per child for mode all, in the caller's
+-- order, or the winner for mode first, each with the child's final state, result and error as of
+-- resolution. The wait's checkpoint holds the outcome and the count, and SDKs page the rows with
+-- ripresa_v1.wait_results, so no single value grows with the number of children. Rows never
+-- change: resuming a child later doesn't change what its parent recorded. Deleted with the task,
+-- or with its checkpoints by continue_as_new.
+create table ripresa.wait_results (
+  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  seq int not null,
+  -- The child's position in the list the caller passed, from 0.
+  idx int not null,
+  child_id uuid not null,
+  state text not null check (state in ('succeeded', 'failed', 'cancelled')),
+  result jsonb,
+  error jsonb,
+  primary key (task_id, seq, idx)
+);
+-- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child.
+create index wait_results_child on ripresa.wait_results (child_id, task_id);
+
+-- The children of a child wait as they stand, in the caller's order: from the live task, or for a
+-- child retention deleted after its parent recorded it, from that record (finished first of all).
+-- state is NULL for a child that is neither: missing.
+create function ripresa.child_states(p_task_id uuid, p_children uuid[])
+returns table (idx int, child_id uuid, state text, result jsonb, error jsonb, finished_at timestamptz)
+language sql stable
 as $$
-  select jsonb_build_object('task_id', p_task.id, 'state', p_task.state,
-    'result', p_task.result, 'error', p_task.error)
+  select (c.ord - 1)::int, c.id,
+         coalesce(t.state, r.state),
+         case when t.id is not null then t.result else r.result end,
+         case when t.id is not null then t.error else r.error end,
+         case when t.id is not null then t.finished_at else '-infinity'::timestamptz end
+  from unnest(p_children) with ordinality as c(id, ord)
+  left join ripresa.tasks as t on t.id = c.id
+  left join lateral (
+    select r.state, r.result, r.error from ripresa.wait_results as r
+    where r.child_id = c.id and r.task_id = p_task_id
+    limit 1) as r on t.id is null
+  order by c.ord
 $$;
 
--- The value a child wait resolves with, or NULL while it isn't satisfied. all: every child final,
--- the results in the given (spawn) order. first: the earliest child to finish, with its index.
--- A child retention already deleted counts as finished, with a null state.
-create function ripresa.children_value(p_children uuid[], p_mode text) returns jsonb
+-- Resolves child wait p_seq of task p_task_id if it's satisfied: records its rows in wait_results
+-- and returns the outcome to checkpoint: {"outcome": "value", "value": {"mode": "all", "count"}},
+-- or {"mode": "first", "count": 1, "index"} with the winner's position. NULL while it isn't
+-- satisfied. {"missing": <child id>} for a child that is gone without a record: an error, never a
+-- null result. all: every child final. first: the earliest child to finish.
+create function ripresa.resolve_children(p_task_id uuid, p_seq int, p_children uuid[], p_mode text)
+returns jsonb
 language plpgsql
 as $$
 declare
-  v_value jsonb;
+  v_missing uuid;
+  v_winner int;
 begin
+  select s.child_id into v_missing from ripresa.child_states(p_task_id, p_children) as s
+  where s.state is null
+  limit 1;
+  if v_missing is not null then
+    return jsonb_build_object('missing', v_missing);
+  end if;
   if p_mode = 'all' then
-    if exists (select 1 from ripresa.tasks as t
-               where t.id = any (p_children) and t.state not in ('succeeded', 'failed', 'cancelled')) then
+    if exists (select 1 from ripresa.child_states(p_task_id, p_children) as s
+               where s.state not in ('succeeded', 'failed', 'cancelled')) then
       return null;
     end if;
-    select jsonb_agg(case when t.id is null
-                          then jsonb_build_object('task_id', c.id, 'state', null, 'result', null, 'error', null)
-                          else ripresa.child_result(t) end
-                     order by c.ord)
-    into v_value
-    from unnest(p_children) with ordinality as c(id, ord)
-    left join ripresa.tasks as t on t.id = c.id;
-    return v_value;
+    insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error)
+    select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error
+    from ripresa.child_states(p_task_id, p_children) as s;
+    return jsonb_build_object('outcome', 'value', 'value',
+      jsonb_build_object('mode', 'all', 'count', cardinality(p_children)));
   end if;
-  select ripresa.child_result(t) || jsonb_build_object('index', c.ord - 1) into v_value
-  from unnest(p_children) with ordinality as c(id, ord)
-  join ripresa.tasks as t on t.id = c.id
-  where t.state in ('succeeded', 'failed', 'cancelled')
-  order by t.finished_at, c.ord
+  select s.idx into v_winner from ripresa.child_states(p_task_id, p_children) as s
+  where s.state in ('succeeded', 'failed', 'cancelled')
+  order by s.finished_at, s.idx
   limit 1;
-  return v_value;
+  if v_winner is null then
+    return null;
+  end if;
+  insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error)
+  select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error
+  from ripresa.child_states(p_task_id, p_children) as s
+  where s.idx = v_winner;
+  return jsonb_build_object('outcome', 'value', 'value',
+    jsonb_build_object('mode', 'first', 'count', 1, 'index', v_winner));
 end $$;
 
 -- Resolves a wait: deletes it, writes its outcome as the checkpoint for its seq and wakes the
@@ -141,8 +192,10 @@ language plpgsql
 as $$
 begin
   delete from ripresa.waits as w where w.task_id = p_wait.task_id;
-  insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-  values (p_wait.task_id, p_wait.seq, p_wait.kind, p_wait.name, p_outcome, p_wait.epoch, p_now);
+  perform ripresa.assert_checkpoint(p_wait.task_id, p_wait.seq, p_wait.kind, p_outcome);
+  insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at, written_by)
+  values (p_wait.task_id, p_wait.seq, p_wait.kind, p_wait.name, p_outcome, p_wait.epoch, p_now,
+          'resolver');
   update ripresa.tasks as t set state = 'ready', run_at = p_now where t.id = p_wait.task_id;
   if p_wait.kind = 'wait' and p_wait.cancel_on_timeout and p_outcome ->> 'outcome' = 'timeout' then
     perform ripresa.abandon_children(p_wait.task_id, p_wait.children, p_now);
@@ -189,9 +242,17 @@ begin
   if not found or v_wait.kind <> 'wait' or not (p_child_id = any (v_wait.children)) then
     return;
   end if;
-  v_value := ripresa.children_value(v_wait.children, v_wait.mode);
-  if v_value is not null then
-    perform ripresa.resolve_wait(v_wait, jsonb_build_object('outcome', 'value', 'value', v_value), p_now);
+  v_value := ripresa.resolve_children(p_parent_id, v_wait.seq, v_wait.children, v_wait.mode);
+  if v_value ? 'missing' then
+    -- A sibling is gone without a record (only a delete that bypassed the retention guard does
+    -- that): the wait can't resolve truthfully, so the parent waits for an operator. Its wait is
+    -- dropped; a resumed parent registers it again on replay.
+    update ripresa.tasks as t set state = 'quarantined', error = jsonb_build_object(
+      'type', 'missing_child', 'task_id', v_value ->> 'missing',
+      'message', format('child %s of a wait was deleted before the wait recorded it', v_value ->> 'missing'))
+    where t.id = p_parent_id;
+  elsif v_value is not null then
+    perform ripresa.resolve_wait(v_wait, v_value, p_now);
   end if;
 end $$;
 
@@ -211,9 +272,9 @@ begin
   if old.state = 'waiting' then
     delete from ripresa.waits as w where w.task_id = new.id returning * into v_wait;
     if found and new.state = 'cancelled' then
-      insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+      insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at, written_by)
       values (v_wait.task_id, v_wait.seq, v_wait.kind, v_wait.name, '{"outcome": "cancelled"}',
-              v_wait.epoch, ripresa.now())
+              v_wait.epoch, ripresa.now(), 'resolver')
       on conflict (task_id, seq) do nothing;
     end if;
   end if;
@@ -249,8 +310,113 @@ create function ripresa.outcome_value(p_value jsonb) returns jsonb
 language sql immutable parallel safe
 as $$ select jsonb_build_object('outcome', 'value', 'value', p_value) $$;
 
+-- A message payload, checked at its entry point (send) for what it becomes: delivered to a
+-- receive, it's stored wrapped in its outcome, {"outcome": "value", "value": <payload>}, 31 bytes
+-- and one nesting level more. So it's accepted only if the wrapped form fits the value profile:
+-- at most 1,048,545 bytes as jsonb text and 63 levels deep. Nothing valid at send time fails later.
+create function ripresa.check_message(p_field text, p_payload jsonb) returns jsonb
+language plpgsql stable
+as $$
+declare
+  v_payload jsonb;
+begin
+  v_payload := ripresa.check_json(p_field, p_payload,
+    1048576 - (octet_length(ripresa.outcome_value('0')::text) - 1));
+  perform ripresa.check_json(p_field, ripresa.outcome_value(v_payload));
+  return v_payload;
+end $$;
+
+-- Per-task bounds (contract section 9), checked at send and spawn: RP003 once p_count, counted up
+-- to the bound, has reached p_max. Per queue: max_task_messages, unconsumed messages per task, and
+-- max_task_children, children per task that aren't final; continue_as_new bounds a long-lived
+-- workflow.
+alter table ripresa.queues
+  add column max_task_messages int not null default 10000
+    check (max_task_messages between 1 and 1000000),
+  add column max_task_children int not null default 10000
+    check (max_task_children between 1 and 1000000);
+
+create function ripresa.check_task_bound(p_what text, p_task_id uuid, p_count bigint, p_max int)
+returns void
+language plpgsql
+as $$
+begin
+  if p_count >= p_max then
+    raise exception 'task %: at most % % per task', p_task_id, p_max,
+      case p_what when 'messages' then 'unconsumed messages' else 'children that aren''t final' end
+      using errcode = 'RP003',
+            hint = 'Raise the queue''s max_task_' || p_what || ', or bound the workflow with continue_as_new.';
+  end if;
+end $$;
+
+-- Whether a checkpoint value has the schema the engine writes for its own kind (spawn, send,
+-- receive, wait); other kinds aren't the engine's to check. Validated on every write, and on every
+-- replay, so corrupt stored data quarantines the task instead of being returned or failing on a
+-- cast. A child wait's value outcome must match its rows in wait_results.
+create function ripresa.valid_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
+returns boolean
+language plpgsql stable
+as $$
+declare
+  v_uuid constant text := '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+  v_keys text[];
+  v jsonb;
+begin
+  if p_kind not in ('spawn', 'send', 'receive', 'wait') then
+    return true;
+  end if;
+  if jsonb_typeof(p_value) is distinct from 'object' then
+    return false;
+  end if;
+  v_keys := array(select k from jsonb_object_keys(p_value) as k order by k);
+  case p_kind
+  when 'spawn' then
+    return v_keys = array['created', 'task_id'] and jsonb_typeof(p_value -> 'created') = 'boolean'
+      and coalesce(p_value ->> 'task_id' ~ v_uuid, false);
+  when 'send' then
+    return v_keys = array['delivery', 'task_id']
+      and coalesce(p_value ->> 'delivery' in ('delivered', 'queued', 'finished', 'not_found'), false)
+      and (jsonb_typeof(p_value -> 'task_id') = 'null' or coalesce(p_value ->> 'task_id' ~ v_uuid, false));
+  else
+    if p_value ->> 'outcome' in ('timeout', 'cancelled') then
+      return v_keys = array['outcome'];
+    end if;
+    if p_value ->> 'outcome' is distinct from 'value' or v_keys <> array['outcome', 'value'] then
+      return false;
+    end if;
+    if p_kind = 'receive' then
+      return true;
+    end if;
+    v := p_value -> 'value';
+    if jsonb_typeof(v) is distinct from 'object' or not coalesce(v ->> 'count' ~ '^[0-9]{1,4}$', false) then
+      return false;
+    end if;
+    v_keys := array(select k from jsonb_object_keys(v) as k order by k);
+    if not (v_keys = array['count', 'mode'] and v ->> 'mode' = 'all'
+            or v_keys = array['count', 'index', 'mode'] and v ->> 'mode' = 'first' and v ->> 'count' = '1'
+               and coalesce(v ->> 'index' ~ '^[0-9]{1,3}$', false)) then
+      return false;
+    end if;
+    return (select count(*) from ripresa.wait_results as r
+            where r.task_id = p_task_id and r.seq = p_seq
+              and (v ->> 'mode' = 'all' or r.idx = (v ->> 'index')::int)) = (v ->> 'count')::int;
+  end case;
+end $$;
+
+-- The engine never writes a checkpoint of its own kinds that its schema refuses.
+create function ripresa.assert_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
+returns void
+language plpgsql
+as $$
+begin
+  if not ripresa.valid_checkpoint(p_task_id, p_seq, p_kind, p_value) then
+    raise exception 'ripresa: internal error: invalid % checkpoint at seq %: %', p_kind, p_seq, left(p_value::text, 200);
+  end if;
+end $$;
+
 -- The checkpoint already stored for p_seq, if any: status exists when it holds p_kind and p_name,
--- conflict otherwise, NULL when the seq is free.
+-- conflict otherwise, corrupt when it holds them but its value doesn't have the kind's schema,
+-- NULL when the seq is free.
 create function ripresa.replayed(p_task_id uuid, p_seq int, p_kind text, p_name text,
   out o_status text, out o_value jsonb)
 language plpgsql
@@ -262,7 +428,26 @@ begin
   if found then
     o_status := case when v_stored.kind = p_kind and v_stored.name = p_name then 'exists' else 'conflict' end;
     o_value := v_stored.value;
+    if o_status = 'exists' and not ripresa.valid_checkpoint(p_task_id, p_seq, p_kind, o_value) then
+      o_status := 'corrupt';
+      o_value := null;
+    end if;
   end if;
+end $$;
+
+-- A replay found a corrupt checkpoint (see replayed): the running task, whose lease the caller
+-- holds, is quarantined with {"type": "corrupt_checkpoint", "seq", "kind", "message"}.
+create function ripresa.quarantine_corrupt(p_task ripresa.tasks, p_seq int, p_kind text, p_now timestamptz)
+returns void
+language plpgsql
+as $$
+declare
+  v_error jsonb := jsonb_build_object('type', 'corrupt_checkpoint', 'seq', p_seq, 'kind', p_kind,
+    'message', format('the %s checkpoint stored at seq %s doesn''t have the engine''s schema', p_kind, p_seq));
+begin
+  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'quarantined', v_error, p_now);
+  update ripresa.tasks as t set error = v_error where t.id = p_task.id;
+  perform ripresa.leave_running(p_task.id, 'quarantined', null, p_now);
 end $$;
 
 -- An optional timeout in milliseconds: NULL means none.
@@ -283,6 +468,7 @@ returns void
 language plpgsql
 as $$
 begin
+  perform ripresa.assert_checkpoint(p_task.id, p_seq, p_kind, p_value);
   insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
   values (p_task.id, p_seq, p_kind, p_name, p_value, p_task.epoch, p_now);
   if p_task.progress_ms is not null then

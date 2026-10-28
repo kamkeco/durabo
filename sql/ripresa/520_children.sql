@@ -98,6 +98,12 @@ begin
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'spawn', p_name);
+  if v_replay.o_status = 'corrupt' then
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'spawn', v_now);
+    status := 'quarantined';
+    return next;
+    return;
+  end if;
   if v_replay.o_status is not null then
     status := v_replay.o_status;
     if v_replay.o_status = 'exists' then
@@ -107,6 +113,12 @@ begin
     return next;
     return;
   end if;
+  -- The bound on children that aren't final (RP003), per the caller's queue.
+  perform ripresa.check_task_bound('children', p_task_id,
+    (select count(*) from (select 1 from ripresa.tasks as c
+                           where c.parent_id = p_task_id and c.state not in ('succeeded', 'failed', 'cancelled')
+                           limit (select q.max_task_children from ripresa.queues as q where q.name = v_task.queue)) as s),
+    (select q.max_task_children from ripresa.queues as q where q.name = v_task.queue));
   -- enqueue_one validates the remaining options against the value profile; an invalid request
   -- raises and the whole call rolls back.
   v_child := ripresa.enqueue_one('', coalesce(v_queue, v_task.queue), p_task, p_payload,
@@ -179,16 +191,25 @@ begin
     return;
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'wait', p_name);
+  if v_replay.o_status = 'corrupt' then
+    perform ripresa.quarantine_corrupt(v_task, p_seq, 'wait', v_now);
+    status := 'quarantined';
+    return next;
+    return;
+  end if;
   if v_replay.o_status is not null then
     status := v_replay.o_status;
     outcome := v_replay.o_value;
     return next;
     return;
   end if;
-  -- Only the caller's own children wake it: their final transition looks at their parent.
+  -- Only the caller's own children wake it: their final transition looks at their parent. A child
+  -- retention deleted after an earlier wait of this task recorded it still counts, as recorded.
   select c.id into v_stranger
   from unnest(p_children) as c(id) left join ripresa.tasks as t on t.id = c.id
   where t.parent_id is distinct from p_task_id
+    and not (t.id is null and exists (select 1 from ripresa.wait_results as r
+                                      where r.child_id = c.id and r.task_id = p_task_id))
   limit 1;
   if v_stranger is not null then
     perform ripresa.invalid('children', format('%s is not a child of this task', v_stranger));
@@ -201,9 +222,12 @@ begin
     return;
   end if;
   -- A new statement under the row lock: children that finished before the lock was granted.
-  v_value := ripresa.children_value(p_children, p_mode);
+  v_value := ripresa.resolve_children(p_task_id, p_seq, p_children, p_mode);
+  if v_value ? 'missing' then
+    perform ripresa.invalid('children', format('%s is not a child of this task', v_value ->> 'missing'));
+  end if;
   if v_value is not null then
-    outcome := ripresa.outcome_value(v_value);
+    outcome := v_value;
     perform ripresa.store_checkpoint(v_task, p_seq, 'wait', p_name, outcome, v_now);
     status := 'resolved';
     return next;
@@ -227,6 +251,28 @@ begin
   status := 'waiting';
   deadline_at := v_deadline;
   return next;
+end $$;
+
+-- The rows a child wait recorded when it resolved (see ripresa.wait_results), in the caller's
+-- order: every child for mode all, the winner for mode first. idx is the child's position in the
+-- list the wait was given. Pages of p_limit (1 to 1,000) rows after p_after_idx. Read without a
+-- lease, like checkpoints; the rows never change.
+create function ripresa_v1.wait_results(
+  p_task_id uuid, p_seq int, p_after_idx int default -1, p_limit int default 1000)
+returns table (idx int, task_id uuid, state text, result jsonb, error jsonb)
+language plpgsql stable security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+begin
+  perform ripresa.check_seq(p_seq);
+  perform ripresa.check_int('limit', p_limit, 1, 1000);
+  return query
+    select r.idx, r.child_id, r.state, r.result, r.error
+    from ripresa.wait_results as r
+    where r.task_id = p_task_id and r.seq = p_seq and r.idx > coalesce(p_after_idx, -1)
+    order by r.idx
+    limit p_limit;
 end $$;
 
 -- Ends the current run and starts a fresh history for the same logical workflow: the same task
@@ -276,6 +322,7 @@ begin
   end if;
   perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now);
   delete from ripresa.checkpoints as c where c.task_id = p_task_id;
+  delete from ripresa.wait_results as r where r.task_id = p_task_id;
   insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
   select t.id, 'abandoned', p_task_id, v_now from ripresa.tasks as t
   where t.parent_id = p_task_id and t.state not in ('succeeded', 'failed', 'cancelled')

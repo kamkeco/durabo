@@ -85,8 +85,8 @@ begin
       and w.deadline_at <= p_now
     returning w.*
   ), stored as (
-    insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-    select r.task_id, r.seq, r.kind, r.name, '{"outcome": "timeout"}', r.epoch, p_now
+    insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at, written_by)
+    select r.task_id, r.seq, r.kind, r.name, '{"outcome": "timeout"}', r.epoch, p_now, 'resolver'
     from resolved as r
   ), abandoned as (
     insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)

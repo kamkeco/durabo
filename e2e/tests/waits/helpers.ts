@@ -131,6 +131,39 @@ export async function checkpointAt(r: Runner, taskId: string, seq: number) {
   return rows[0];
 }
 
+/** The rows a child wait recorded, read in pages as an SDK does. */
+export async function waitResults(r: Runner, taskId: string, seq: number, pageSize = 1000): Promise<Array<ChildResult & { idx: number }>> {
+  const rows: Array<ChildResult & { idx: number }> = [];
+  for (let after = -1; ; ) {
+    const page = await r.query<ChildResult & { idx: number }>(
+      'select idx, task_id, state, result, error from ripresa_v1.wait_results($1, $2, $3, $4)',
+      [taskId, seq, after, pageSize],
+    );
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+    after = page[page.length - 1]!.idx;
+  }
+}
+
+/**
+ * What a child wait resolved with, the way an SDK presents it: for mode all, every child's
+ * {task_id, state, result, error} in the caller's order; for first, the winner with its index.
+ * Other outcomes as stored.
+ */
+export async function childOutcome(r: Runner, taskId: string, seq: number, stored: unknown): Promise<Outcome> {
+  const o = stored as { outcome: string; value?: { mode: 'all' | 'first'; count: number; index?: number } };
+  if (o.outcome !== 'value') return o as Outcome;
+  const rows = (await waitResults(r, taskId, seq)).map(({ idx, ...row }) => (o.value!.mode === 'first' ? { index: idx, ...row } : row));
+  expect(rows.length).toBe(o.value!.count);
+  return { outcome: 'value', value: o.value!.mode === 'first' ? rows[0] : rows };
+}
+
+/** The child wait at seq, as an SDK presents its outcome (see childOutcome). */
+export async function childWaitAt(r: Runner, taskId: string, seq: number): Promise<Outcome | undefined> {
+  const cp = await checkpointAt(r, taskId, seq);
+  return cp && childOutcome(r, taskId, seq, cp.value);
+}
+
 /** The task's wait row, or undefined. */
 export async function waitRow(r: Runner, taskId: string) {
   const rows = await r.query<{ seq: number; kind: string; topic: string | null; deadline_at: Date | null }>(
@@ -222,9 +255,9 @@ export class Ctx {
   ): Promise<Outcome> {
     const seq = this.seq++;
     const cp = this.#replayed(seq, 'wait', name);
-    if (cp) return cp.value as Outcome;
+    if (cp) return childOutcome(this.e, this.lease.task_id, seq, cp.value);
     const r = await waitTasks(this.e, this.lease, seq, name, children, mode, timeoutMs, options);
-    if (r.status === 'resolved' || r.status === 'exists') return r.outcome as Outcome;
+    if (r.status === 'resolved' || r.status === 'exists') return childOutcome(this.e, this.lease.task_id, seq, r.outcome);
     throw new Suspended(r.status);
   }
 }

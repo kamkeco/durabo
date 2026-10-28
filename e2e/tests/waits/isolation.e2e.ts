@@ -7,7 +7,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine } from '../engine/helpers.ts';
-import { LEVELS, checkpointAt, sessionAt, settle, spawn, waitRow, waitTasks } from './helpers.ts';
+import { LEVELS, childWaitAt, sessionAt, settle, spawn, waitRow, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -49,11 +49,11 @@ test.describe('the lock protocol under each isolation level', () => {
 
       const want = { outcome: 'value', value: [succeeded(kids[0]!, 'done')] };
       expect(await settle(level, worker, pending, WAIT_SQL, waitArgs(p, 1, kids))).toEqual([
-        { status: 'resolved', outcome: want, deadline_at: null },
+        { status: 'resolved', outcome: { outcome: 'value', value: { mode: 'all', count: 1 } }, deadline_at: null },
       ]);
       expect((await e.task(parent)).state).toBe('running');
       expect(await waitRow(e, parent)).toBeUndefined();
-      expect(await checkpointAt(e, parent, 1)).toEqual({ kind: 'wait', name: 'kids', value: want });
+      expect(await childWaitAt(e, parent, 1)).toEqual(want);
     });
 
     test(`${level}: a child finishing while its parent registers the wait wakes the parent`, async ({ db, sessions }) => {
@@ -73,11 +73,7 @@ test.describe('the lock protocol under each isolation level', () => {
       expect(await settle(level, child, pending, COMPLETE_SQL, completeArgs(leases[0]!, 'done'))).toEqual([{ s: 'ok' }]);
       expect((await e.task(parent)).state).toBe('ready');
       expect(await waitRow(e, parent)).toBeUndefined();
-      expect(await checkpointAt(e, parent, 1)).toEqual({
-        kind: 'wait',
-        name: 'kids',
-        value: { outcome: 'value', value: [succeeded(kids[0]!, 'done')] },
-      });
+      expect(await childWaitAt(e, parent, 1)).toEqual({ outcome: 'value', value: [succeeded(kids[0]!, 'done')] });
     });
 
     test(`${level}: two children finishing at once wake a parent waiting for all of them, exactly once`, async ({ db, sessions }) => {
@@ -98,11 +94,7 @@ test.describe('the lock protocol under each isolation level', () => {
       expect(await settle(level, second, pending, COMPLETE_SQL, completeArgs(leases[1]!, 2))).toEqual([{ s: 'ok' }]);
       expect((await e.task(parent)).state).toBe('ready');
       expect(await waitRow(e, parent)).toBeUndefined();
-      expect(await checkpointAt(e, parent, 2)).toEqual({
-        kind: 'wait',
-        name: 'kids',
-        value: { outcome: 'value', value: [succeeded(kids[0]!, 1), succeeded(kids[1]!, 2)] },
-      });
+      expect(await childWaitAt(e, parent, 2)).toEqual({ outcome: 'value', value: [succeeded(kids[0]!, 1), succeeded(kids[1]!, 2)] });
     });
   }
 });
