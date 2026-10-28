@@ -106,11 +106,16 @@ begin
   end if;
 
   if v_wake is not null or v_results is not null then
-    select * into v_before from ripresa.notify_settings as s where s.scope = v_scope for update;
+    -- The scope's row exists (with the defaults a missing row means) and is locked before this
+    -- call reads the state it replaces: a call racing another call's first configuration of the
+    -- same scope waits for it, and audits what it committed, not the defaults.
     insert into ripresa.notify_settings as s (scope, wake, results, updated_at)
-    values (v_scope, coalesce(v_wake, true), coalesce(v_results, true), v_now)
-    on conflict (scope) do update set
-      wake = coalesce(v_wake, s.wake), results = coalesce(v_results, s.results), updated_at = v_now
+    values (v_scope, true, true, v_now)
+    on conflict (scope) do nothing;
+    select * into v_before from ripresa.notify_settings as s where s.scope = v_scope for update;
+    update ripresa.notify_settings as s
+    set wake = coalesce(v_wake, s.wake), results = coalesce(v_results, s.results), updated_at = v_now
+    where s.scope = v_scope
     returning s.* into v_after;
     perform ripresa.audit('configure_notifications', null, v_on_behalf_of, jsonb_build_object(
       'queue', p_queue,

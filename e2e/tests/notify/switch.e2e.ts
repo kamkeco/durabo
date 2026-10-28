@@ -3,7 +3,7 @@
 // tick's next_due_at (contract, "Notifications").
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine } from '../engine/helpers.ts';
+import { Engine, waitUntilBlocked } from '../engine/helpers.ts';
 import { sqlError } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, Listener, resultChannel, wakeChannels } from './helpers.ts';
 
@@ -112,4 +112,24 @@ test('configure_notifications validates its input', async ({ db }) => {
     expect(err).toMatchObject({ code: '22023', message });
   }
   expect(await db.query("select * from ripresa.audit where action = 'configure_notifications'")).toEqual([]);
+});
+
+test("two first configurations of a scope racing: the second waits, and audits the first one's switches as its predecessor", async ({ db }) => {
+  const first = await Engine.open(db);
+  const second = await Engine.open(db);
+  const pid = await second.pid();
+  await first.query('begin');
+  await configure(first, 'race-new', { wake: false });
+  const pending = configure(second, 'race-new', { results: false });
+  await waitUntilBlocked(db, pid);
+  await first.query('commit');
+  expect(await pending).toEqual({ queue: 'race-new', wake: false, results: false });
+
+  const audit = await db.query<{ details: Record<string, unknown> }>(
+    "select details from ripresa.audit where action = 'configure_notifications' order by at, id",
+  );
+  expect(audit.map((a) => [a.details.from, a.details.to])).toEqual([
+    [{ wake: true, results: true }, { wake: false, results: true }],
+    [{ wake: false, results: true }, { wake: false, results: false }],
+  ]);
 });
