@@ -171,6 +171,13 @@ A durable operation is anything a replay must see the same way: a step, a sleep,
 
 Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transaction`. `put_checkpoint` writes only `step`. The others belong to the engine: each is written only by its own function, which validates its value's schema, and the engine checks a stored value again before it relies on it. `sleep` writes `sleep`, whose value is exactly `{"wake_at": "<ISO 8601 with an offset>"}`; E06, E08 and E11 add the others' functions under these names: `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`, `transaction_*`, `patched`.
 
+**Step checkpoints.** A step's value is an envelope with exactly one key, checked on every write (`22023` otherwise):
+
+- `{"ok": <value>}`: what the step returned, any JSON value in the profile, `null` included.
+- `{"error": <error object>}`: what the step raised. The error object is the profile's error (section 4): a JSON object with `type` and `message` strings, and any other members the SDK keeps (such as `stack`, `cause` or `data`) in the JSON profile; at most 64 KiB as `jsonb` text.
+
+The envelope as a whole is one JSON value of the profile: at most 1 MiB, and 64 nested containers counting the envelope, so a returned value nests at most 63 deep. A step failure the handler survives (it catches the error and goes on) is checkpointed as `{"error"}` at the step's `seq` before the run's next durable operation or its completion, and a replay re-raises it there. A failure that propagates out of the handler isn't checkpointed: the attempt ends with `fail`, and a retry runs the step again.
+
 ### Administration
 
 | Function | Returns |
