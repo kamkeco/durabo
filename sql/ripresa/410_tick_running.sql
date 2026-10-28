@@ -131,6 +131,18 @@ begin
   return v_counts;
 end $$;
 
+-- When running's next item falls due: the running set is bounded, so a scan of it.
+create function ripresa.running_next_due(p_now timestamptz) returns timestamptz
+language sql stable
+as $$
+  select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
+           case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
+           ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)))
+  from ripresa.tasks as t
+  left join ripresa.leases as l on l.task_id = t.id
+  where t.state = 'running'
+$$;
+
 create function ripresa.tick_running(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -157,7 +169,7 @@ declare
   v_processed int;
 begin
   if not ripresa.tick_lock(2) then
-    return ripresa.tick_skipped();
+    return ripresa.tick_skipped(ripresa.running_next_due(p_now));
   end if;
   loop
     -- The next batch of due running tasks. Running tasks without a lease row are due too.
@@ -220,14 +232,7 @@ begin
     end if;
   end loop;
 
-  -- When the next running task falls due: the running set is bounded, so a scan of it.
-  select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
-           case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
-           ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)))
-  into v_next
-  from ripresa.tasks as t
-  left join ripresa.leases as l on l.task_id = t.id
-  where t.state = 'running';
+  v_next := ripresa.running_next_due(p_now);
 
   select coalesce(sum(c.value::int), 0) into v_processed from jsonb_each_text(v_counts) as c;
   return ripresa.tick_job_report(v_started, p_now, v_processed, v_quarantined, v_errors, v_oldest,

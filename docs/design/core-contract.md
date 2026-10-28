@@ -240,7 +240,7 @@ create function ripresa.tick_<job>(p_now timestamptz, p_budget_end timestamptz, 
 returns jsonb language plpgsql
 ```
 
-1. **Lock first:** `if not ripresa.tick_lock(<n>) then return ripresa.tick_skipped(); end if;`, `n` from the table below.
+1. **Lock first:** `if not ripresa.tick_lock(<n>) then return ripresa.tick_skipped(ripresa.<job>_next_due(...)); end if;`, `n` from the table below: a skipped job still reports its next due time.
 2. **Find due work with an index probe:** at most `ripresa.tick_batch_size()` (500) rows per batch, in due order, after the previous batch's key, locked `FOR NO KEY UPDATE SKIP LOCKED`. Never a scan that grows with the backlog or the history, and no recursion: a cascade moves one level per batch.
 3. **One set-based statement per batch**, inside one `begin … exception` block: a function like `ripresa.<job>_rows(p_ids uuid[], p_now timestamptz) returns int`, in which a row's outcome never depends on the other rows of the batch.
 4. **Isolate a bad row by halving.** When the statement raises, retry the batch's two halves, each in its own block, down to single rows; a single row that still raises goes to `ripresa.quarantine_row` (T13). A clean batch costs one subtransaction, and one bad row in 500 about ten, where a block per row would cost 500.
@@ -272,7 +272,7 @@ A job's report:
 | `subxacts` | subtransactions used |
 | `duration_ms` | wall-clock milliseconds, measured by `tick` |
 
-A skipped job's report is `{"skipped": true}` and adds nothing to `next_due_at`: the caller that holds the lock reports it. That is the only meaning of `skipped`. Rows another transaction holds are passed over by `SKIP LOCKED` without a count; they stay due, so the job's `next_due_at` is now. Retention counts the finished tasks it left because a producer held their idempotency reservation as `reservation_locked`.
+A skipped job's report is `{"skipped": true, "next_due_at"}`: the job still probes when its next item falls due (or reports now when it can't tell within its bound), and `tick`'s `next_due_at` folds it like any other job's, so work another caller holds is never forgotten. That is the only meaning of `skipped`. Rows another transaction holds are passed over by `SKIP LOCKED` without a count; they stay due, so the job's `next_due_at` is now. Retention counts the finished tasks it left because a producer held their idempotency reservation as `reservation_locked`.
 
 **Never throwing, never waiting.** Selectors and next-due computations use saturating arithmetic (`ripresa.add_ms_saturating`), so a corrupt stored timestamp can't fail a job: risky work happens only in the isolated set-based statement. Every row a job touches, idempotency reservations included, is taken with `SKIP LOCKED`, so a producer's open transaction never blocks `tick` (nor, through the advisory locks `tick` holds, the jobs of concurrent callers). Retention asks `ripresa.retention_blocked(task_id)` before taking a finished task: E06 replaces it with its rule that a task a live child or a waiting parent references stays.
 

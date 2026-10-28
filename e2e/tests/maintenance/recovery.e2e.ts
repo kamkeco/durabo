@@ -86,10 +86,21 @@ test.describe('recovery', () => {
     await e.enqueue('q', 'job', {}, { delay_ms: 30_000 });
     const holder = await db.session();
     await holder.query('select pg_advisory_lock(1380536402, 1)');
-    const skipped = (await e.tick()).report as Record<string, unknown>;
-    expect(skipped.promote).toEqual({ skipped: true });
+    // Hot-path review, F1: a skipped job still reports when its work falls due, and tick folds it.
+    const first = await e.tick();
+    const skipped = first.report as Record<string, unknown>;
+    expect(skipped.promote).toEqual({ skipped: true, next_due_at: '2030-01-01T00:00:30.000000Z' });
     expect(skipped.skipped).toEqual(['promote']);
     expect(skipped.running).toMatchObject({ processed: 0, errors: 0 });
+    expect(first.next_due_at?.getTime()).toBe(e.now.getTime() + 30_000);
+    expect(skipped.due_in_ms).toBe(30_000);
+    // Overdue while the lock is still held: due now, not forgotten.
+    await e.advance(32_000);
+    const overdue = await e.tick();
+    expect(overdue.report.promote).toEqual({ skipped: true, next_due_at: '2030-01-01T00:00:30.000000Z' });
+    expect(overdue.next_due_at?.getTime()).toBe(e.now.getTime());
+    expect((overdue.report as Record<string, unknown>).due_in_ms).toBe(0);
+    await e.setNow('2030-01-01T00:00:00.000Z');
     await holder.query('select pg_advisory_unlock(1380536402, 1)');
 
     const { next_due_at, report } = await e.tick();

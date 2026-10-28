@@ -45,6 +45,26 @@ begin
   return v_n;
 end $$;
 
+-- When retention's next item falls due: per queue, its oldest finished task, and the oldest
+-- reservation.
+create function ripresa.retention_next_due(p_now timestamptz) returns timestamptz
+language plpgsql stable
+as $$
+declare
+  v_queue record;
+  v_head timestamptz;
+  v_next timestamptz;
+begin
+  for v_queue in select q.name, q.retention_ms from ripresa.queues as q order by q.name loop
+    select t.finished_at into v_head from ripresa.tasks as t
+    where t.queue = v_queue.name and t.state in ('succeeded', 'failed', 'cancelled')
+    order by t.finished_at, t.id limit 1;
+    v_next := least(v_next, ripresa.add_ms_saturating(v_head, v_queue.retention_ms));
+  end loop;
+  return least(v_next, (select k.expires_at from ripresa.idempotency_keys as k
+                        where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1));
+end $$;
+
 create function ripresa.tick_retention(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -75,7 +95,7 @@ declare
   v_more boolean := false;
 begin
   if not ripresa.tick_lock(4) then
-    return ripresa.tick_skipped();
+    return ripresa.tick_skipped(ripresa.retention_next_due(p_now));
   end if;
   <<queues>>
   for v_queue in select q.name, q.retention_ms from ripresa.queues as q order by q.name loop
@@ -169,15 +189,7 @@ begin
     v_more := true;
   end if;
 
-  -- The next due item: per queue, its oldest finished task, and the oldest reservation.
-  for v_queue in select q.name, q.retention_ms from ripresa.queues as q order by q.name loop
-    select t.finished_at into v_head from ripresa.tasks as t
-    where t.queue = v_queue.name and t.state in ('succeeded', 'failed', 'cancelled')
-    order by t.finished_at, t.id limit 1;
-    v_next := least(v_next, ripresa.add_ms_saturating(v_head, v_queue.retention_ms));
-  end loop;
-  v_next := least(v_next, (select k.expires_at from ripresa.idempotency_keys as k
-                            where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1));
+  v_next := ripresa.retention_next_due(p_now);
   return ripresa.tick_job_report(v_started, p_now, v_processed, 0, v_errors, v_oldest,
     v_next, v_more, v_batches, v_split, v_subxacts,
     jsonb_build_object('deleted', v_processed, 'keys_expired', v_keys, 'reservation_locked', v_skipped));

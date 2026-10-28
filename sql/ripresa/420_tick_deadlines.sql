@@ -21,6 +21,18 @@ begin
   return v_n;
 end $$;
 
+-- When deadlines' next item falls due: the head of tasks_pending_deadline.
+create function ripresa.deadlines_next_due() returns timestamptz
+language sql stable
+as $$
+  select least(t.start_deadline_at, t.total_deadline_at)
+  from ripresa.tasks as t
+  where t.state in ('scheduled', 'ready', 'held', 'waiting')
+    and (t.start_deadline_at is not null or t.total_deadline_at is not null)
+  order by least(t.start_deadline_at, t.total_deadline_at), t.id
+  limit 1
+$$;
+
 create function ripresa.tick_deadlines(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -47,7 +59,7 @@ declare
   v_more boolean := false;
 begin
   if not ripresa.tick_lock(3) then
-    return ripresa.tick_skipped();
+    return ripresa.tick_skipped(ripresa.deadlines_next_due());
   end if;
   loop
     v_items := array(
@@ -104,12 +116,7 @@ begin
     end if;
   end loop;
 
-  select least(t.start_deadline_at, t.total_deadline_at) into v_next
-  from ripresa.tasks as t
-  where t.state in ('scheduled', 'ready', 'held', 'waiting')
-    and (t.start_deadline_at is not null or t.total_deadline_at is not null)
-  order by least(t.start_deadline_at, t.total_deadline_at), t.id
-  limit 1;
+  v_next := ripresa.deadlines_next_due();
   return ripresa.tick_job_report(v_started, p_now, v_processed, v_quarantined, v_errors, v_oldest,
     v_next, v_more, v_batches, v_split, v_subxacts, jsonb_build_object('failed', v_processed));
 end $$;

@@ -45,10 +45,12 @@ create function ripresa.tick_lock(p_job int) returns boolean
 language sql volatile
 as $$ select pg_try_advisory_xact_lock(ripresa.lock_space(), p_job) $$;
 
--- The report of a job skipped because another caller holds its lock.
-create function ripresa.tick_skipped() returns jsonb
-language sql immutable
-as $$ select '{"skipped": true}'::jsonb $$;
+-- The report of a job skipped because another caller holds its lock. It still carries when the
+-- job's next item falls due, from the job's own probe (or now when it can't tell), so tick's
+-- next_due_at folds skipped work too (contract section 8).
+create function ripresa.tick_skipped(p_next_due timestamptz) returns jsonb
+language sql stable
+as $$ select jsonb_build_object('skipped', true, 'next_due_at', ripresa.iso(p_next_due)) $$;
 
 -- Rows per batch: what one pass may touch.
 create function ripresa.tick_batch_size() returns int
@@ -131,6 +133,14 @@ begin
   return v_n;
 end $$;
 
+-- When promote's next item falls due: the head of tasks_scheduled.
+create function ripresa.promote_next_due() returns timestamptz
+language sql stable
+as $$
+  select t.run_at from ripresa.tasks as t
+  where t.state = 'scheduled' order by t.run_at, t.id limit 1
+$$;
+
 -- Job 1, promote: due scheduled tasks become ready. The template for every job.
 create function ripresa.tick_promote(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
@@ -158,7 +168,7 @@ declare
   v_more boolean := false;
 begin
   if not ripresa.tick_lock(1) then
-    return ripresa.tick_skipped();
+    return ripresa.tick_skipped(ripresa.promote_next_due());
   end if;
   loop
     -- The next batch: an index probe on tasks_scheduled, after the previous batch's key.
@@ -215,9 +225,7 @@ begin
     end if;
   end loop;
 
-  -- When the next scheduled task falls due: the index head.
-  select t.run_at into v_next from ripresa.tasks as t
-  where t.state = 'scheduled' order by t.run_at, t.id limit 1;
+  v_next := ripresa.promote_next_due();
   return ripresa.tick_job_report(v_started, p_now, v_processed, v_quarantined, v_errors, v_oldest,
     v_next, v_more, v_batches, v_split, v_subxacts, jsonb_build_object('promoted', v_processed));
 end $$;
