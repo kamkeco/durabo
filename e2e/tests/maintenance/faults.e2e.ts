@@ -3,7 +3,7 @@
 // it's done, NULL only when maintenance is idle.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine } from '../engine/helpers.ts';
+import { Engine, waitUntilBlocked } from '../engine/helpers.ts';
 
 test.describe('tick faults', () => {
   test('a corrupt running row neither fails the selector nor next_due_at, and healthy leases are still reaped', async ({ db }) => {
@@ -91,5 +91,34 @@ test.describe('tick faults', () => {
     // Two batches, 500 and 1, in one pass.
     const { report } = await e.tick();
     expect(report.retention).toMatchObject({ deleted: 501, more: false });
+  });
+
+  // Engine review, finding 2; hot-path review, F7: retention's cleanup of an expired reservation
+  // raced an enqueue waiting for that key, leaving two tasks and no reservation. The engine core's
+  // reservation loop (110_enqueue.sql) fixes it; this is the original reproduction.
+  test('an enqueue that waits for a reservation its holder lets expire and deletes still ends with one task holding the key', async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 1000 });
+    await e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
+    await e.complete(await e.claimOne());
+    await e.advance(1000);
+    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+    await e.advance(1000);
+    // The holder locks the expired reservation; an enqueue of the key waits for it; the holder's
+    // own tick deletes the reservation, then commits.
+    const holder = await Engine.open(db, e.now.toISOString());
+    await holder.query('begin');
+    await holder.query("select 1 from ripresa.idempotency_keys where queue = 'q' and key = 'k' for update");
+    const pid = await e.pid();
+    const pending = e.enqueue('q', 'job', {}, { idempotency_key: 'k' });
+    await waitUntilBlocked(db, pid);
+    expect((await holder.tick()).report.retention).toMatchObject({ keys_expired: 1 });
+    await holder.query('commit');
+    const first = await pending;
+    expect(await e.enqueue('q', 'job', {}, { idempotency_key: 'k' })).toBe(first);
+    expect(await e.query("select id from ripresa.tasks where queue = 'q'")).toEqual([{ id: first }]);
+    expect(await e.query("select task_id from ripresa.idempotency_keys where queue = 'q'")).toEqual([{ task_id: first }]);
   });
 });
