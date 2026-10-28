@@ -117,6 +117,15 @@ begin
 
   -- Work left over is due now; NULL (nothing pending) stays NULL.
   v_next := ripresa.next_due_at();
+  -- E06 begin (sql/ripresa/530_wait_jobs.sql): wait timeouts, then the cancellation cascade.
+  v_job := ripresa.tick_waits(v_now, v_budget_end);
+  v_report := v_report || jsonb_build_object('waits', v_job);
+  v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
+  v_next := least(v_next, (v_job ->> 'next_due_at')::timestamptz);
+  v_job := ripresa.tick_cascade(v_now, v_budget_end);
+  v_report := v_report || jsonb_build_object('cascade', v_job);
+  v_more := v_more or coalesce((v_job ->> 'more')::boolean, false);
+  -- E06 end
   if v_more then
     v_next := v_now;
   elsif v_next is not null then

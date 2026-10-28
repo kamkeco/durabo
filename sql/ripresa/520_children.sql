@@ -1,0 +1,238 @@
+-- Child workflows (E06): spawn, waits for children, and continue_as_new. Locks are always taken
+-- child first, then parent: these functions lock only the caller's row and read children without
+-- locking them, and a child reaching a final state locks its parent (500_waits.sql).
+
+-- Starts a child workflow as durable operation p_seq (kind spawn): creates the child and stores
+-- {"task_id", "created"} as the checkpoint in one transaction, so a replay finds the same child.
+-- p_options: what enqueue accepts, plus queue (default: the caller's queue, so children may run
+-- where their parent runs). The child gets parent_id = the caller and root_id = the caller's root.
+-- With an idempotency_key that a task already holds, that task is recorded (created false) and is
+-- not adopted as a child. Status: stored, exists (a replay: the stored child), conflict or
+-- lease_lost.
+create function ripresa_v1.spawn(
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text, p_task text,
+  p_payload jsonb, p_options jsonb default '{}')
+returns table (status text, child_id uuid, created boolean)
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_now timestamptz := ripresa.now();
+  v_opts jsonb;
+  v_queue text;
+  v_task ripresa.tasks;
+  v_replay record;
+  v_child record;
+begin
+  perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
+  perform ripresa.check_seq(p_seq);
+  perform ripresa.check_text('name', p_name, 255);
+  perform ripresa.check_name('task', p_task);
+  perform ripresa.check_json('payload', p_payload);
+  v_opts := ripresa.check_options('options', p_options, array[
+    'queue', 'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
+    'idempotency_key', 'headers', 'deadlines']);
+  if ripresa.opt(v_opts, 'queue') is not null then
+    v_queue := ripresa.json_name('options.queue', v_opts -> 'queue');
+  end if;
+
+  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  if v_task.id is null then
+    status := 'lease_lost';
+    return next;
+    return;
+  end if;
+  v_replay := ripresa.replayed(p_task_id, p_seq, 'spawn', p_name);
+  if v_replay.o_status is not null then
+    status := v_replay.o_status;
+    if v_replay.o_status = 'exists' then
+      child_id := (v_replay.o_value ->> 'task_id')::uuid;
+      created := (v_replay.o_value ->> 'created')::boolean;
+    end if;
+    return next;
+    return;
+  end if;
+  -- enqueue_one validates the remaining options against the value profile; an invalid request
+  -- raises and the whole call rolls back.
+  v_child := ripresa.enqueue_one('', coalesce(v_queue, v_task.queue), p_task, p_payload,
+    v_opts - 'queue', v_now);
+  if v_child.o_created then
+    update ripresa.tasks as t set parent_id = v_task.id, root_id = coalesce(v_task.root_id, v_task.id)
+    where t.id = v_child.o_task_id;
+    if not v_task.cascade_pending then
+      update ripresa.tasks as t set cascade_pending = true where t.id = v_task.id;
+    end if;
+  end if;
+  perform ripresa.store_checkpoint(v_task, p_seq, 'spawn', p_name,
+    jsonb_build_object('task_id', v_child.o_task_id, 'created', v_child.o_created), v_now);
+  status := 'stored';
+  child_id := v_child.o_task_id;
+  created := v_child.o_created;
+  return next;
+end $$;
+
+-- Waits for children as durable operation p_seq (kind wait). p_children are the caller's
+-- children (1 to 1,000, each once) in spawn order. p_mode all: the outcome's value is every
+-- child's {"task_id", "state", "result", "error"} in that order, once all are final. first: the
+-- first child to finish, with its "index" in p_children; the winner is recorded, so a replay gets
+-- the same one however the others end. p_timeout_ms (NULL: none) from ripresa.now(); a timeout
+-- cancels the children that haven't finished unless options.cancel_on_timeout is false.
+-- Status as for receive: resolved, exists, waiting, cancelled, conflict or lease_lost.
+create function ripresa_v1.wait_tasks(
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
+  p_children uuid[], p_mode text default 'all', p_timeout_ms bigint default null,
+  p_options jsonb default '{}')
+returns table (status text, outcome jsonb, deadline_at timestamptz)
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_now timestamptz := ripresa.now();
+  v_opts jsonb;
+  v_cancel boolean := true;
+  v_task ripresa.tasks;
+  v_replay record;
+  v_stranger uuid;
+  v_value jsonb;
+  v_deadline timestamptz;
+begin
+  perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
+  perform ripresa.check_seq(p_seq);
+  perform ripresa.check_text('name', p_name, 255);
+  if p_children is null or cardinality(p_children) not between 1 and 1000
+     or array_position(p_children, null) is not null then
+    perform ripresa.invalid('children', 'must hold 1 to 1000 task ids');
+  end if;
+  if cardinality(p_children) <> (select count(distinct c) from unnest(p_children) as c) then
+    perform ripresa.invalid('children', 'must not name a task twice');
+  end if;
+  if p_mode is null or p_mode not in ('all', 'first') then
+    perform ripresa.invalid('mode', 'must be all or first');
+  end if;
+  perform ripresa.check_timeout('timeout_ms', p_timeout_ms);
+  v_opts := ripresa.check_options('options', p_options, array['cancel_on_timeout']);
+  if ripresa.opt(v_opts, 'cancel_on_timeout') is not null then
+    v_cancel := ripresa.json_bool('options.cancel_on_timeout', v_opts -> 'cancel_on_timeout');
+  end if;
+
+  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  if v_task.id is null then
+    status := 'lease_lost';
+    return next;
+    return;
+  end if;
+  v_replay := ripresa.replayed(p_task_id, p_seq, 'wait', p_name);
+  if v_replay.o_status is not null then
+    status := v_replay.o_status;
+    outcome := v_replay.o_value;
+    return next;
+    return;
+  end if;
+  -- Only the caller's own children wake it: their final transition looks at their parent.
+  select c.id into v_stranger
+  from unnest(p_children) as c(id) left join ripresa.tasks as t on t.id = c.id
+  where t.parent_id is distinct from p_task_id
+  limit 1;
+  if v_stranger is not null then
+    perform ripresa.invalid('children', format('%s is not a child of this task', v_stranger));
+  end if;
+  if v_task.cancel_requested then
+    perform ripresa.cancel_at_wait(v_task, p_seq, 'wait', p_name, v_now);
+    status := 'cancelled';
+    outcome := '{"outcome": "cancelled"}';
+    return next;
+    return;
+  end if;
+  -- A new statement under the row lock: children that finished before the lock was granted.
+  v_value := ripresa.children_value(p_children, p_mode);
+  if v_value is not null then
+    outcome := ripresa.outcome_value(v_value);
+    perform ripresa.store_checkpoint(v_task, p_seq, 'wait', p_name, outcome, v_now);
+    status := 'resolved';
+    return next;
+    return;
+  end if;
+  if p_timeout_ms is not null then
+    v_deadline := ripresa.add_ms(v_now, p_timeout_ms);
+    if v_deadline <= v_now then
+      outcome := '{"outcome": "timeout"}';
+      perform ripresa.store_checkpoint(v_task, p_seq, 'wait', p_name, outcome, v_now);
+      if v_cancel then
+        perform ripresa.abandon_children(p_task_id, p_children, v_now);
+      end if;
+      status := 'resolved';
+      return next;
+      return;
+    end if;
+  end if;
+  perform ripresa.suspend(v_task, p_seq, 'wait', p_name, null, p_children, p_mode, v_cancel,
+    v_deadline, v_now);
+  status := 'waiting';
+  deadline_at := v_deadline;
+  return next;
+end $$;
+
+-- Ends the current run and starts a fresh history for the same logical workflow: the same task
+-- (id, mailbox, idempotency key, parent), the new payload, no checkpoints and a fresh attempt
+-- budget. The attempt ends succeeded; the old run's open children are queued for cancellation.
+-- Options: handler_version (default: unchanged) and delay_ms (default 0: ready now). Status:
+-- continued (with the new run_at), cancelled (cancellation was requested: the task is cancelled
+-- instead) or lease_lost.
+create function ripresa_v1.continue_as_new(
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_payload jsonb, p_options jsonb default '{}')
+returns table (status text, run_at timestamptz)
+language plpgsql security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_now timestamptz := ripresa.now();
+  v_payload jsonb;
+  v_opts jsonb;
+  v_version int;
+  v_delay bigint := 0;
+  v_run_at timestamptz;
+  v_task ripresa.tasks;
+begin
+  perform ripresa.check_lease_args(p_task_id, p_epoch, p_lease_token);
+  v_payload := ripresa.check_json('payload', p_payload);
+  v_opts := ripresa.check_options('options', p_options, array['handler_version', 'delay_ms']);
+  if ripresa.opt(v_opts, 'handler_version') is not null then
+    v_version := ripresa.json_int('options.handler_version', v_opts -> 'handler_version', 1, 2147483647);
+  end if;
+  if ripresa.opt(v_opts, 'delay_ms') is not null then
+    v_delay := ripresa.json_int('options.delay_ms', v_opts -> 'delay_ms', 0, ripresa.max_duration_ms());
+  end if;
+
+  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  if v_task.id is null then
+    status := 'lease_lost';
+    return next;
+    return;
+  end if;
+  if v_task.cancel_requested then
+    perform ripresa.end_attempt(p_task_id, p_epoch, 'cancelled', null, v_now);
+    perform ripresa.leave_running(p_task_id, 'cancelled', null, v_now);
+    status := 'cancelled';
+    return next;
+    return;
+  end if;
+  perform ripresa.end_attempt(p_task_id, p_epoch, 'succeeded', null, v_now);
+  delete from ripresa.checkpoints as c where c.task_id = p_task_id;
+  insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
+  select t.id, 'abandoned', p_task_id, v_now from ripresa.tasks as t
+  where t.parent_id = p_task_id and t.state not in ('succeeded', 'failed', 'cancelled')
+  on conflict (task_id) do nothing;
+  v_run_at := ripresa.add_ms(v_now, v_delay);
+  perform ripresa.leave_running(p_task_id,
+    case when v_run_at <= v_now then 'ready' else 'scheduled' end, v_run_at, v_now);
+  update ripresa.tasks as t set
+    payload = v_payload, handler_version = coalesce(v_version, t.handler_version), failures = 0,
+    result = null, error = null, started_at = null, progress_at = null
+  where t.id = p_task_id;
+  status := 'continued';
+  run_at := v_run_at;
+  return next;
+end $$;
