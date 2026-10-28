@@ -1,0 +1,63 @@
+# The conformance suite
+
+Behaviour defined once, and every SDK held to it (epic E14). A **scenario** describes a workflow as data: what to enqueue, what the handlers do, which faults to inject, and what must come out. A **runner** maps scenarios onto one SDK's public API. The suite plays every scenario against every runner, reads what the database recorded (the **history**) and what the runner said to the database on the wire (the **trace**), normalizes both, and compares them with the scenario's **golden**, which every runner shares. Two SDKs pass only by behaving the same, call for call.
+
+| Path | What |
+|---|---|
+| `scenarios/<area>/<name>.json` | the scenarios ([scenario-format.md](scenario-format.md), [schema](schema/scenario.schema.json)) |
+| `goldens/<area>/<name>.json` | each scenario's normalized history and trace |
+| `runners.json` | the runners the suite knows |
+| [runner-protocol.md](runner-protocol.md) | how the suite drives a runner: JSON lines over stdio |
+| [normalization.md](normalization.md) | what histories and traces keep, and why |
+| [coverage.md](coverage.md) | which scenarios exercise which guarantee, and what is pending |
+| `../e2e/tests/conformance/` | the suite itself (`harness/`), the SQL reference runner (`runners/sql/`), the broken runners (`runners/broken.ts`) and the tests |
+
+## Running it
+
+```sh
+scripts/e2e.sh tests/conformance                                    # every scenario, every runner, and the suite's own checks
+scripts/e2e.sh --grep "conformance sql: recovery/kill-after-effect" # one scenario on one runner
+RIPRESA_CONFORMANCE_UPDATE=1 scripts/e2e.sh tests/conformance       # rewrite the goldens, from the reference runner only
+```
+
+Goldens are written only with `RIPRESA_CONFORMANCE_UPDATE=1`, only from the reference runner, and only for runs that met the scenario's hand-written `expect`. A golden puts one transition, attempt, checkpoint, effect or call on each line, so a review reads the diff line by line; a failing comparison prints the same diff.
+
+## Writing a runner for an SDK
+
+A runner is a program that speaks [the runner protocol](runner-protocol.md) and uses **only the SDK's public API**: whatever a user can't do, the runner can't either. The SQL reference runner, `e2e/tests/conformance/runners/sql/runner.ts`, shows the whole job without an SDK in the way: it calls the `ripresa_v1` functions directly, following the contract's SDK steps (`docs/design/core-contract.md`, section 6), and its comments cite the step each part implements. Read it next to this list.
+
+1. **Read commands, write events.** `runners/protocol.ts` is the runner side of the protocol for TypeScript: line framing (U+2028 and U+2029 escaped), `emit()`, and `killPoint()`, which reports a kill point and resolves when the suite answers `continue`. A runner in another language reimplements these few lines.
+2. **On `start`, build a worker from the SDK.** Register one handler per entry of `handlers`, give the worker the options (queues, concurrency, lease, poll interval, shutdown grace), point it at `database_url`, and answer `ready` with the instruction kinds you map. The SQL runner's `start()` checks the protocol, registers the worker and starts its claim, tick and renewal loops (steps 1 to 4).
+3. **Map each instruction onto the SDK's API.** The handler you register walks the instruction list (`runTask()` in the SQL runner):
+   - `step` → the SDK's durable step. The step's body is the only "user code": it emits `effect` and then returns the value or raises the error. Raise errors as instances of a native class named after the error's `type` (the scenario lists them in `error_types`), retryable or not as the SDK lets users say. With `caught`, catch it around the step call, as a user would.
+   - `sleep` → the SDK's durable sleep, with a duration or an absolute time. With `rejected`, expect the SDK to refuse it and report `op_rejected`.
+   - `complete` → return the value from the handler (`echo` returns the payload as received, or the steps' values).
+   - `fail` → raise from the handler, outside any step. `block` → wait on whatever the SDK gives handlers to learn they must stop.
+   - Values come in the tagged encoding: turn `{"$int"}`, `{"$float"}`, `{"$timestamp"}` and `{"$absent"}` into the language's own big integers, floats, timestamps and missing members before the SDK sees them, so the SDK's codec is what gets tested.
+4. **Report kill points from where the SDK lets you hook in**: before and after each step's body, after its checkpoint, around sleep, complete and fail. An SDK's testing kit should expose these hooks (`before_step`, `after_effect`, ...); until it does, a runner can wrap the step body and the handler. Report nothing for replayed operations.
+5. **Map `enqueue`, `cancel` and `stop`** onto the SDK's client API and its graceful shutdown, and answer them. A value-profile error, from the SDK or from the engine, answers `rejected`.
+6. **Add the runner to `runners.json`**: `name`, `command` (run from the repository root; `node` means the suite's Node), `requires` (a path that must exist, such as the SDK's directory), `reference: false`. The suite then plays every scenario against it and compares with the same goldens.
+
+What the suite checks about a runner, beyond the goldens: it can't fake a trace (the recording proxy decodes the wire protocol), it can't skip a fault (kill points are answered only when the suite says so, and the suite kills the process itself), and it can't see the clock move (the proxy sets `ripresa.fake_now` on its connections). `tests/conformance/broken-runners.e2e.ts` proves the suite catches a runner that writes checkpoints without its lease token, reruns a step after its checkpoint, reorders steps, calls every error retryable, or doesn't release its tasks on shutdown.
+
+### What a conforming SDK must get right
+
+These come straight out of the scenarios, and each one has broken an SDK somewhere:
+
+- **Sequence numbers are program order over durable operations that happened.** An operation the value profile refuses takes no number, so the SDK must refuse it before assigning one: validate durations, timestamps and values client-side, exactly as the engine would (`timeouts/sleep-durations`).
+- **Replays don't run code.** A step with a checkpoint returns the stored value (or re-raises the stored error) without running its body; a replay that meets another kind or name at a sequence number, or a handler that returns with recorded operations left over, is nondeterminism: quarantine the task, with a diagnostic that names operations and never carries checkpoint values (`replay/*`).
+- **A caught step failure is checkpointed before the next durable operation or completion**, as `{"error": {...}}`; an uncaught one isn't, so the retry runs the step again (`retries/caught-step-failure`, `retries/uncaught-step-failure-reruns`).
+- **Codecs are exact**: integers to ±(2⁵³ − 1) whatever the language's number type, no Unicode normalization, `null` distinct from absent, NaN and the infinities refused (`codec/*`).
+- **A lost lease stops everything.** After `lease_lost`, or a renewal that says `lost`, the handler writes nothing more (`fencing/*`).
+- **Cancellation ends the task on every exit but `complete`**, and shutdown releases running tasks without using an attempt (`cancel/*`, `shutdown/*`).
+
+## Adding a scenario
+
+1. Write `scenarios/<area>/<name>.json` (copy a close one). Use only the instructions runners already map; a new instruction kind is a protocol change every runner must follow.
+2. Declare what it exercises in `guarantees`, and list every error type it raises in `error_types`.
+3. Write `expect` by hand from the specification, not from a run: it is what keeps a golden honest.
+4. If the engine doesn't implement the behaviour yet, add `pending` with the decision it waits for, and stop here.
+5. Generate its golden with `RIPRESA_CONFORMANCE_UPDATE=1 scripts/e2e.sh --grep "<id>"`, read it line by line, and commit both.
+6. Add the scenario to `coverage.md` under each guarantee it declares (`tests/conformance/coverage.e2e.ts` fails until the two agree).
+
+No runner code changes: the suite sends the runner the handlers and the commands.

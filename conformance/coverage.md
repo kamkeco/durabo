@@ -1,6 +1,6 @@
 # Conformance coverage
 
-Which scenarios exercise each guarantee of the specification's traceability table (`docs/spec/traceability.md` on `ws/spec`), and the coverage topics of epic E14. The coordinator copies the scenario column into the traceability table's Conformance (E14) column. `tests/conformance/coverage.e2e.ts` checks this file against the scenarios: every guarantee in scope names at least one scenario that runs, every scenario listed declares the guarantee in its `guarantees`, and every guarantee a scenario declares is listed here. Regenerate the table after adding a scenario (see README.md, "Adding a scenario").
+Which scenarios exercise each guarantee of the specification's traceability table (`docs/spec/traceability.md` on `ws/spec`), and the coverage topics of epic E14. The coordinator copies the scenario column into the traceability table's Conformance (E14) column. `tests/conformance/coverage.e2e.ts` checks this file against the scenarios: every guarantee in scope names at least one scenario that runs, every scenario listed declares the guarantee in its `guarantees`, and every guarantee a scenario declares is listed here. Add each new scenario to the rows of the guarantees it declares (README.md, "Adding a scenario").
 
 | Guarantee | What | Scenarios |
 |---|---|---|

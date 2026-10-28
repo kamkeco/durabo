@@ -1,0 +1,45 @@
+# Histories, golden traces and how they are normalized
+
+A run of a scenario produces, for each task, a **history** (what the database recorded) and a **trace** (the `ripresa_v1` calls the runner made, as seen on the wire). Both are normalized so that two runs that behaved the same compare equal, whatever the runner, its language or the timing; the result is compared with the scenario's golden, `goldens/<scenario id>.json`. The code is in `e2e/tests/conformance/harness/` (`history.ts`, `trace.ts`, `wire.ts`); keep it and this file in step.
+
+## Histories
+
+Read from the database after the script, once every runner process is dead:
+
+| Field | Source | Normalized |
+|---|---|---|
+| `state`, `epoch`, `failures`, `cancel_requested` (when true), `payload`, `result`, `error` | `ripresa.tasks` | `error` as below; `losses` joins when the engine adds it |
+| `transitions` | a trigger the suite installs on `ripresa.tasks` (schema `conformance`), logging each state change in its own transaction | `enqueued ready`, `ready → running (attempt 2)`, `running → scheduled`, `cancel requested while running` |
+| `attempts` | `ripresa.attempts` by epoch | `{"attempt", "outcome", "error"}` |
+| `checkpoints` | `ripresa.checkpoints` by `seq` | `{"seq", "kind", "name", "value", "attempt"}`: `attempt` is the epoch that wrote it |
+| `effects` | the runners' `effect` events | `{"step", "op", "attempt"}`, sorted by attempt then op |
+
+A task whose row doesn't exist is `{"state": "absent"}`; one the script never enqueued (because the enqueue was refused) is `{"state": "never enqueued"}`; one that an idempotent enqueue resolved to another alias's task is `{"same_task_as": "t1"}`. No ids, no wall-clock times: `created_at`, `finished_at` and the like are left out, and only times inside values (a sleep's `wake_at`) remain, which come from the virtual clock and are the same on every run.
+
+## Values
+
+1. **Numbers compare by value.** `1.0`, `1`, `1e0` and `1.00` are the same number and are written in their shortest exact decimal form (`1`, `0.0000001`, `100`). Exactness is kept: parsing never goes through a double.
+2. **Objects compare without key order:** golden lines sort keys by code point, except the first level of a trace entry, kept in a fixed order (`call`, `lease`, `args`, `result`) for reading.
+3. **Errors compare on their language-neutral fields:** `type`, `message`, `retryable`, and the engine's own `deadline`, `job` and `sqlstate`. SDKs add their own fields (module, arguments, a traceback) and rebuild them their own way on replay; those are dropped. `message` is kept only for the error types the scenario declares in `error_types` (it chose the message) and for the engine's (`lease_expired`, `deadline_exceeded`, `maintenance_error`, `recovery_budget_exhausted`); an error an SDK makes up itself, such as `nondeterminism`, keeps only its type, because each SDK words its diagnostics its own way. The same applies to errors inside step checkpoints (`{"error": {...}}`), to `fail`'s and `quarantine`'s arguments and to attempts.
+4. **Strings are exact.** Goldens escape what a reviewer couldn't see or tell apart (controls, format characters such as a BOM, U+2028 and U+2029, combining marks, unassigned code points), so `"cafe\u0301"` and `"café"` read differently.
+
+## Traces
+
+Every runner reaches the database through the suite's **recording proxy**, which decodes the PostgreSQL frontend protocol (`Query`; `Parse`, `Bind`, `Execute`, `Sync`, named statements included) and the replies (`RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse`, `ReadyForQuery`). The trace is built from what crossed the wire, never from what a runner reports. Each `ripresa_v1.<function>(...)` in a statement becomes a call: its arguments are matched to the function's parameters from the catalog, whether the runner wrote them positionally, by name (`p_seq => $4`), as `$n` parameters with casts, or as literals. Rules:
+
+1. **Per task.** A call belongs to the task in its `p_task_id`; `enqueue` to the task it returned; `claim` to each task it returned (one entry per task).
+2. **Two lists.** `producer_calls` (`enqueue`, `enqueue_many`, `cancel`, `resume`, `put_queue`: the client API, driven by the script) and `worker_calls` (everything else). The two run concurrently for one task, so their interleaving is timing; each list keeps its own order.
+3. **Session and timing calls are left out:** `hello`, `protocol_range`, `register_worker`, `heartbeat_worker`, `tick`, `renew` and `task` (polling), and every statement that isn't a `ripresa_v1` call (`SET`, `BEGIN`, `LISTEN`, health checks). A `claim` that returned nothing is polling, and is left out too.
+4. **Reads are collapsed.** Consecutive `checkpoints` reads of a task are one entry `{"call": "checkpoints"}`, without arguments: page sizes and prefetching vary.
+5. **Leases are named.** `p_task_id`, `p_epoch` and `p_lease_token` become `"lease": "t1@2"` when the token is the one the claim of epoch 2 returned for t1, and `"t1@2 with a token no claim returned"` otherwise. Other UUIDs become their task's alias, or `<uuid>`.
+6. **Arguments that vary by worker are left out:** `p_worker_id`, `p_limit`, `p_lease_ms`, `p_capabilities`, `p_after_seq`. An argument passed as SQL `NULL` means its default and is left out, except JSON arguments, where the contract stores SQL `NULL` as JSON `null`. Option objects (`p_options`, `p_info`) treat absent, `NULL` and `{}` alike, and drop members whose value is `null` (they count as absent).
+7. **A stale holder's refused call is left out.** A lease-owned call answered `lease_lost` that carried the right token for its epoch is a worker that hadn't yet noticed it lost its lease; whether it makes one more call first is timing, and the fence made the call harmless. The history shows nothing changed. A call with a token no claim returned is always kept: that is a bug.
+8. **Answers.** A call's `result` is its `status` column (with `retry_at` or `wake_at` when set, and for `put_checkpoint` the stored value unless it was `stored`), or its only column, or `created`/`exists` for `enqueue`, or `{"error": "<SQLSTATE>"}`.
+9. **A call without an answer is left out:** its connection was cut before the server replied, so it may never have run. A call the server answered whose reply the client never saw (the `lose_reply` fault) is kept: it ran.
+10. **Refused input is left out:** a call answered with SQLSTATE class 22 (invalid input) is dropped, because an SDK may refuse the same value before sending it. The runner's `rejected` answer and the unchanged history carry the check.
+
+## Not handled yet
+
+- Calls inside an explicit transaction that rolls back (transactional steps, E08) would be recorded as if they had committed; the proxy sees the `ReadyForQuery` status, so the rule can be added with E08.
+- Parameters sent in binary format are decoded for the common types (integers, `uuid`, `jsonb`, text, `timestamptz`, booleans) and shown as hex otherwise.
+- Pipelined clients work as long as they `Sync` per call; the proxy matches answers to requests in order.

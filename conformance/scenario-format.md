@@ -1,0 +1,110 @@
+# The scenario format, version 1
+
+A scenario is a JSON file, `scenarios/<area>/<name>.json`, checked against [`schema/scenario.schema.json`](schema/scenario.schema.json). It says what to enqueue, what each handler does, what the suite does meanwhile (faults included) and what must come out. Runners never see the file: the suite sends them the handlers and the commands (runner-protocol.md).
+
+```json
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "recovery/kill-after-effect",
+  "title": "killed after a step's effect, before its checkpoint: the effect happens again, the checkpoint once",
+  "guarantees": ["recovery", "T9", "T11", "T21"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": { "job": [
+    { "op": "step", "name": "reserve", "returns": { "seat": "12A" } },
+    { "op": "step", "name": "charge", "returns": 4200 },
+    { "op": "complete", "result": { "booked": true } } ] },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_effect", "op": 1, "attempt": 1 },
+    { "do": "kill", "runner": "A" },
+    { "do": "advance_clock", "ms": 30001 }, { "do": "tick" },
+    { "do": "advance_clock", "ms": 600000 }, { "do": "tick" },
+    { "do": "start", "runner": "B" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" } ],
+  "expect": { "t1": { "state": "succeeded", "attempts": ["lost", "succeeded"], "effects": { "reserve": 1, "charge": 2 } } },
+  "compare": { "ignore": { "failures": "the recovery budget (STATUS, revised OI-14)" } }
+}
+```
+
+## Top level
+
+| Field | Meaning |
+|---|---|
+| `format` | 1 |
+| `id` | the file's path under `scenarios/` without `.json`; also names the golden |
+| `title`, `description` | what the scenario shows, in a sentence |
+| `guarantees` | traceability rows (`T1`…`T23`) and topics (`codec`, `timeouts`, `retries`, `cancellation`, `shutdown`, `recovery`, `clock`) it exercises; `coverage.md` must agree |
+| `error_types` | every error type the handlers raise. A runner maps each to a native error class whose serialized type is that name (a Python exception class, a JavaScript `Error` with that `name`) |
+| `pending` | `{"waits_for", "reason"}`: the behaviour is decided but not built yet. The scenario is checked, listed, never run, and has no golden |
+| `requires` | features beyond the core instructions (reserved for later slices) |
+| `clock` | the virtual database clock at the start, default `2030-01-01T00:00:00.000Z` |
+| `queues` | queues the suite creates first, with `put_queue` options |
+| `worker` | worker options (runner-protocol.md, `start`); default: the tasks' queues, concurrency 1, lease 30 s, poll 20 ms, no shutdown grace |
+| `handlers` | instruction lists by task name |
+| `tasks` | tasks by alias (`t1`, `t-nan`): `queue`, `task`, `payload`, `options` (the contract's enqueue options) |
+| `script` | what the suite does, in order |
+| `expect` | hand-written expectations by alias, checked on every run as well as the golden |
+| `compare.ignore` | history fields left out of the golden (`failures`, `transitions`, `attempts`, `trace`), each with the reason, usually a pending decision |
+
+## Values
+
+Payloads, results, step values and options use a **tagged encoding**, so a scenario can say what plain JSON can't:
+
+| Written | Means |
+|---|---|
+| plain JSON | itself. Plain numbers must be exact as doubles, so every language reads them alike |
+| `{"$int": "9007199254740993"}` | an integer with exactly these digits (the SDK's big integer type) |
+| `{"$float": "NaN"}`, `"Infinity"`, `"-Infinity"`, `"1e400"`, `"9007199254740991.5"` | a floating-point value, written in decimal or as a special value |
+| `{"$timestamp": "2030-01-01T02:00:00+02:00"}` | the SDK's timestamp type (pending a decision on its JSON encoding) |
+| `{"$absent": true}` | as an object member: no such member (JavaScript `undefined`, a missing dict key) |
+| `{"$object": {...}}` | an object taken literally, for keys that start with `$` |
+
+A runner turns each into its language's native value and hands that to the SDK, which encodes it as it would for a user. Values the value profile excludes must come back as `rejected`.
+
+## Handlers
+
+A handler is a list of instructions run in order; a runner maps each onto the SDK's API. Running off the end completes with `null`.
+
+| `op` | Fields | What the handler does |
+|---|---|---|
+| `step` | `name`, `returns`, `raises`, `caught`, `on_attempts` | a durable step: its body reports an `effect`, then returns `returns`, or raises `raises.error` (`retryable`, default true) on the attempts in `raises.on_attempts` (all when absent). With `caught`, the handler catches the error and goes on. With `on_attempts`, the step exists only on those attempts: a nondeterministic handler, for replay scenarios |
+| `sleep` | `name`, `delay_ms` or `until`, `rejected` | a durable sleep. With `"rejected": "value_profile"` the SDK must refuse the duration or time; the handler catches that and goes on, and the refused operation takes no sequence number |
+| `complete` | `result`, or `echo`: `"payload"` or `"steps"` | return `result`; or the payload as the handler received it; or an object of every step's value by name, as returned live or replayed |
+| `fail` | `error`, `retryable`, `on_attempts` | raise `error` outside any step, on those attempts (all when absent; otherwise go on) |
+| `block` | `on_attempts` | wait until the worker stops the handler: a cancellation, a lost lease, shutdown |
+| `wait`, `send`, `receive`, `spawn`, `transaction`, `patch` | reserved | E06, E08 and E11 define them |
+
+Attempts are claim numbers, that is epochs. The SDK assigns durable sequence numbers itself; scenarios never name them.
+
+## Script
+
+| `do` | Fields | What the suite does |
+|---|---|---|
+| `start` | `runner` (`A`, `B`…), `worker` | start a runner process behind its own fault proxy, wait for `ready` |
+| `stop` | `runner` | graceful shutdown; waits for the process to exit |
+| `kill`, `pause`, `resume` | `runner` | SIGKILL, SIGSTOP, SIGCONT to the runner's process group |
+| `network` | `runner`, `mode`: `pass`, `blackhole`, `reset` | switch the runner's fault proxy |
+| `lose_reply` | `runner`, `call` | the next such call from the runner runs and commits, but its reply never arrives: the connection dies instead |
+| `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `expect` | enqueue a task. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
+| `cancel` | `task`, `via`, `expect` (the status) | cancel a task |
+| `resume_task` | `task` | an administrator's `resume` |
+| `await_kill_point` | `runner`, `point`, `task`, `op`, `attempt`, `timeout_ms` | wait until the runner reports that kill point, and hold it there |
+| `continue` | `runner` | let the held kill points go on |
+| `await_state` | `task`, `state`, `timeout_ms` | poll until the task is in that state |
+| `await_handler` | `runner`, `task`, `attempt`, `outcome`, `timeout_ms` | wait for a `handler_done` event |
+| `await_call` | `runner`, `call`, `timeout_ms` | wait for the runner's next such call on the wire |
+| `advance_clock`, `set_clock` | `ms`, `at` | move the database clock for the suite and every runner connection |
+| `tick` | | call `tick` on the suite's session |
+
+Kill points a script waits for are armed from the start, so a runner that gets there before the script does is held anyway. Every wait has a deadline (30 s by default) and a failed step ends the script; the history is still read, so the failure shows what happened.
+
+## Time
+
+The database clock is virtual: `ripresa.fake_now`, set on the suite's session and, by the recording proxy, on every runner connection whenever it is idle (no transaction, nothing in flight). Time moves only when the script moves it, so leases never expire, sleeps never end and retries never fall due by themselves: a scenario is deterministic however slow the machine. Real-time behaviour (renewal every `lease_ms / 3`, the local lease deadline) still runs on the runner's own clock; scenarios keep leases long enough that it never decides an outcome, except `cancel/running-acknowledged`, which waits for a renewal to deliver the cancellation.
+
+## Expectations
+
+`expect` checks, for each alias: `state`, `result`, `payload`, `failures`, `epoch` (exact, in the tagged encoding); `error` (the fields given); `attempts` (the outcomes in order); `checkpoints` (the same count, each matching the fields given); `effects` (how many times each step's body ran). The suite also checks the state predicates (T18) on every task: finish time exactly when terminal, a lease row and a running attempt at the current epoch exactly when running, a result only when succeeded, attempts numbered 1..epoch.
