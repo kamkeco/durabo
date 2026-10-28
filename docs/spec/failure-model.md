@@ -1,6 +1,6 @@
 # Failure model
 
-Status: draft, epic E02. What each kind of failure does to each of Ripresa's guarantees. The guarantees are the invariants of [invariants.md](invariants.md); the transitions are those of [state-machine.md](state-machine.md).
+Status: reviewed core specification, epic E02; what it says about notifications (E07), waits (E06) and flow control (E09) is provisional. What each kind of failure does to each of Ripresa's guarantees. The guarantees are the invariants of [invariants.md](invariants.md); the transitions are those of [state-machine.md](state-machine.md).
 
 ## The one-line version
 

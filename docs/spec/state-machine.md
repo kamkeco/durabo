@@ -1,6 +1,6 @@
 # Task and attempt state machine (protocol 1)
 
-Status: draft, epic E02. This document expands the core contract §2 and §3 (cited as *contract §n*), as revised by the engine stream on branch `ws/engine-core` (commit 93add9e; `main` still has the first draft). It adds the actors, preconditions and effects of every transition; it never overrides the contract. Where the contract is silent, the rule given here is marked **Proposed (OI-n)** and tracked in [`open-issues.md`](open-issues.md) until the contract adopts or rejects it. States and transitions owned by later epics (E06 waits, E09 flow control) are marked **provisional**.
+Status: reviewed core specification, epic E02. This document expands the core contract §2 and §3 (cited as *contract §n*), as revised by the engine stream on branch `ws/engine-core` (commit 93add9e, and the review fixes of d2ddee5 where they are named; `main` still has the first draft). It adds the actors, preconditions and effects of every transition; it never overrides the contract. Where the contract is silent, the rule given here is marked **Proposed (OI-n)** and tracked in [`open-issues.md`](open-issues.md) until the contract adopts or rejects it. States and transitions owned by later epics (E06 waits, E09 flow control) are marked **provisional**.
 
 Table and column names follow the engine's schema at that commit (`sql/ripresa/050_tables.sql`); they are **provisional** until the engine is merged.
 

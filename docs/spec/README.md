@@ -1,6 +1,6 @@
 # Specification (epic E02)
 
-What Ripresa guarantees, written down before and beside the engine. The normative source for the API is the core contract ([`docs/design/core-contract.md`](../design/core-contract.md), as revised on `ws/engine-core` at 93add9e); these documents expand it and never override it.
+What Ripresa guarantees, written down before and beside the engine. The normative source for the API is the core contract ([`docs/design/core-contract.md`](../design/core-contract.md), as revised on `ws/engine-core` at 93add9e and d2ddee5); these documents expand it and never override it. They are the reviewed core specification for E03; what they say for E06 (waits, children), E07 (notifications) and E09 (flow control) is **provisional** until those epics land and revalidate it, and is marked so.
 
 | Document | What it holds |
 |---|---|
@@ -9,7 +9,7 @@ What Ripresa guarantees, written down before and beside the engine. The normativ
 | [invariant-catalog.ts](invariant-catalog.ts) | the same queries in the shape of the workbench's `invariants` fixture, validated against the engine; a drop-in for `e2e/support/invariant-catalog.ts` |
 | [failure-model.md](failure-model.md) | what crashes, lost leases, partitions, lost notifications, clock jumps, failovers and pooler restarts do to each guarantee |
 | [sql-protocol.md](sql-protocol.md) | the `ripresa_v1` protocol as a reference: functions, arguments, results, statuses, SQLSTATEs, value profile |
-| [traceability.md](traceability.md) | each guarantee mapped to its spec section, TLA+ properties, catalog check, workbench test and conformance scenario |
+| [traceability.md](traceability.md) | each guarantee mapped to its spec section, TLA+ properties and what each model assumes, broken variant, catalog check, workbench test and conformance scenario; which rows are provisional, and what CI doesn't check |
 | [open-issues.md](open-issues.md) | gaps and flaws found in the contract, with proposals and their status |
 
 The TLA+ models are in [`specs/`](../../specs/) (run `scripts/check-tla.sh`), and the founding decisions in [`adr/`](../../adr/).
