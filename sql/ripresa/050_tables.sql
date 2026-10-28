@@ -64,14 +64,18 @@ create table ripresa.tasks (
 ) with (fillfactor = 90);
 
 -- Lease expiry, one row per running task: the running set, bounded by worker concurrency.
--- Renewals update only expires_at, which no index holds, so they are HOT updates. A renewal batch
--- updates every running task on a page in one transaction, and the old versions can't be pruned
--- until it commits, so a page needs as much free space as live rows: hence the narrow row and
--- the fillfactor below 50.
+-- Renewals update only expires_at, which no index holds, so they are HOT updates while the page
+-- has room for the new version:
+-- - A renewal batch updates every running task on a page in one transaction, and the old versions
+--   can't be pruned until it commits, so a page needs more free space than live rows.
+-- - Pruning waits for every older snapshot in the cluster, in any database. While a long
+--   transaction holds it back, a page at fillfactor F absorbs about (100 - F) / F renewal rounds
+--   before a row moves to another page, so roughly F% of renewals stop being HOT.
+-- Hence a narrow row and the lowest fillfactor: 15 rows a page, a few pages for 1,000 leases.
 create table ripresa.leases (
   task_id uuid primary key references ripresa.tasks (id) on delete cascade,
   expires_at timestamptz not null
-) with (fillfactor = 40);
+) with (fillfactor = 10);
 
 -- The claim's index: ready tasks per queue in claim order. E04 replaces it.
 create index tasks_ready on ripresa.tasks (queue, priority desc, run_at, id) where state = 'ready';
