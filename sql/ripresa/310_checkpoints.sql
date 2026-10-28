@@ -41,7 +41,8 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_value jsonb;
   v_task ripresa.tasks;
   v_stored ripresa.checkpoints;
@@ -56,7 +57,9 @@ begin
   perform ripresa.check_text('name', p_name, 255);
   v_value := ripresa.check_json('value', p_value);
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
     status := 'lease_lost';
     return next;
@@ -83,7 +86,8 @@ end $$;
 
 -- Durable sleep: writes the checkpoint {"wake_at"} for p_seq, sets the task scheduled at wake_at
 -- (ready when that's already past) and releases the lease, in one transaction. Exactly one of
--- p_wake_at and p_delay_ms; a delay counts from ripresa.now(). When p_seq already holds this sleep,
+-- p_wake_at and p_delay_ms; a delay counts from the fence clock read after the task's row lock.
+-- When p_seq already holds this sleep,
 -- its stored wake_at wins. Status: suspended, cancelled (a cancellation was pending), conflict
 -- (p_seq holds another operation; nothing changes) or lease_lost.
 create function ripresa_v1.sleep(
@@ -95,7 +99,8 @@ set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
 declare
-  v_now timestamptz := ripresa.now();
+  v_lock record;
+  v_now timestamptz;
   v_wake timestamptz;
   v_task ripresa.tasks;
   v_stored ripresa.checkpoints;
@@ -112,7 +117,9 @@ begin
     perform ripresa.check_int('delay_ms', p_delay_ms, 0, ripresa.max_duration_ms());
   end if;
 
-  v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
+  v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
+  v_task := v_lock.o_task;
+  v_now := v_lock.o_now;
   if v_task.id is null then
     status := 'lease_lost';
     return next;

@@ -2,32 +2,7 @@
 // was already waiting when another worker took over.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine, type Lease, WORKER_A, WORKER_B, waitUntilBlocked } from './helpers.ts';
-
-// Every lease-owned function, with what it returns for a lost lease.
-const LEASE_OWNED: [string, (e: Engine, lease: Lease) => Promise<string>][] = [
-  ['renew', async (e, l) => (await e.renew([l]))[0]?.status ?? 'none'],
-  ['complete', (e, l) => e.complete(l, 'stale')],
-  ['fail', async (e, l) => (await e.fail(l)).status],
-  ['release', (e, l) => e.release(l)],
-  ['acknowledge_cancel', (e, l) => e.acknowledgeCancel(l)],
-  ['quarantine', (e, l) => e.quarantine(l)],
-  ['put_checkpoint', async (e, l) => (await e.putCheckpoint(l, 0, 'step', 's', 'stale')).status],
-  ['sleep', async (e, l) => (await e.sleep(l, 0, 'nap', { delayMs: 60_000 })).status],
-];
-
-const lost = (name: string) => (name === 'renew' ? 'lost' : 'lease_lost');
-
-/** Everything the engine stores about a task. */
-async function snapshot(e: Engine, id: string) {
-  return e.one(
-    `select (select to_jsonb(t) from ripresa.tasks t where t.id = $1) as task,
-            (select jsonb_agg(to_jsonb(a) order by a.epoch) from ripresa.attempts a where a.task_id = $1) as attempts,
-            (select jsonb_agg(to_jsonb(c) order by c.seq) from ripresa.checkpoints c where c.task_id = $1) as checkpoints,
-            (select to_jsonb(l) from ripresa.leases l where l.task_id = $1) as lease`,
-    [id],
-  );
-}
+import { Engine, LEASE_OWNED, WORKER_A, WORKER_B, lost, snapshot, waitUntilBlocked } from './helpers.ts';
 
 /** A task claimed by worker A with a 1 s lease, on a queue that retries at once. */
 async function claimedByA(e: Engine) {

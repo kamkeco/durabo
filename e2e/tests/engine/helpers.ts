@@ -1,5 +1,6 @@
-// Helpers for the engine's tests: a dedicated session on a virtual clock (ripresa.fake_now) with
-// typed calls to the ripresa_v1 functions, and a way to catch SQL errors.
+// Helpers for the engine's tests: a dedicated session on a virtual clock (ripresa.fake_now) or on
+// the database's real clock, with typed calls to the ripresa_v1 functions, and a way to catch SQL
+// errors.
 
 import type pg from 'pg';
 
@@ -84,6 +85,14 @@ export class Engine {
   static async open(db: TestDb, start: string = T0): Promise<Engine> {
     const engine = new Engine(await db.session(), start);
     await engine.setNow(start);
+    return engine;
+  }
+
+  /** A dedicated session on the database's real clock: ripresa.fake_now is unset. */
+  static async openRealClock(db: TestDb): Promise<Engine> {
+    const engine = new Engine(await db.session(), T0);
+    await engine.client.query("select set_config('ripresa.fake_now', '', false)");
+    engine.nowMs = Number.NaN;
     return engine;
   }
 
@@ -240,6 +249,46 @@ export class Engine {
       [taskId],
     );
   }
+}
+
+export const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Every lease-owned function, with what it returns for a lost lease (`lost(name)`). */
+export const LEASE_OWNED: [string, (e: Engine, lease: Lease) => Promise<string>][] = [
+  ['renew', async (e, l) => (await e.renew([l]))[0]?.status ?? 'none'],
+  ['complete', (e, l) => e.complete(l, 'stale')],
+  ['fail', async (e, l) => (await e.fail(l)).status],
+  ['release', (e, l) => e.release(l)],
+  ['acknowledge_cancel', (e, l) => e.acknowledgeCancel(l)],
+  ['quarantine', (e, l) => e.quarantine(l)],
+  ['put_checkpoint', async (e, l) => (await e.putCheckpoint(l, 0, 'step', 's', { ok: 'stale' })).status],
+  ['sleep', async (e, l) => (await e.sleep(l, 0, 'nap', { delayMs: 60_000 })).status],
+];
+
+export const lost = (name: string) => (name === 'renew' ? 'lost' : 'lease_lost');
+
+/** Everything the engine stores about a task. */
+export async function snapshot(e: Engine, id: string) {
+  return e.one(
+    `select (select to_jsonb(t) from ripresa.tasks t where t.id = $1) as task,
+            (select jsonb_agg(to_jsonb(a) order by a.epoch) from ripresa.attempts a where a.task_id = $1) as attempts,
+            (select jsonb_agg(to_jsonb(c) order by c.seq) from ripresa.checkpoints c where c.task_id = $1) as checkpoints,
+            (select to_jsonb(l) from ripresa.leases l where l.task_id = $1) as lease`,
+    [id],
+  );
+}
+
+/** Waits until the database clock has passed a task's lease expiry. */
+export async function waitUntilLeaseExpired(db: TestDb, taskId: string): Promise<void> {
+  for (let i = 0; i < 500; i++) {
+    const rows = await db.query<{ past: boolean }>(
+      'select clock_timestamp() > l.expires_at as past from ripresa.leases as l where l.task_id = $1',
+      [taskId],
+    );
+    if (rows[0]?.past) return;
+    await pause(20);
+  }
+  throw new Error(`the lease of ${taskId} never expired`);
 }
 
 /** Waits until a backend is blocked on a lock. */
