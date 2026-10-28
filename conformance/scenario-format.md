@@ -58,7 +58,7 @@ Payloads, results, step values and options use a **tagged encoding**, so a scena
 | plain JSON | itself. Plain numbers must be exact as doubles, so every language reads them alike |
 | `{"$int": "9007199254740993"}` | an integer with exactly these digits (the SDK's big integer type) |
 | `{"$float": "NaN"}`, `"Infinity"`, `"-Infinity"`, `"1e400"`, `"9007199254740991.5"` | a floating-point value, written in decimal or as a special value |
-| `{"$timestamp": "2030-01-01T02:00:00+02:00"}` | the SDK's timestamp type (pending a decision on its JSON encoding) |
+| `{"$timestamp": "2030-01-01T02:00:00+02:00"}` | the SDK's timezone-aware timestamp type, written with Z or an offset and at most millisecond precision, so every language's type holds it exactly. Codecs write it as `ripresa.iso()` does: UTC, six fractional digits, Z (`"2030-01-01T00:00:00.000000Z"`); it reads back as that string |
 | `{"$absent": true}` | as an object member: no such member (JavaScript `undefined`, a missing dict key) |
 | `{"$object": {...}}` | an object taken literally, for keys that start with `$` |
 

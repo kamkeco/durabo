@@ -2,15 +2,15 @@
   "$schema": "../../schema/scenario.schema.json",
   "format": 1,
   "id": "codec/timestamp-values",
-  "title": "a timestamp inside a payload is written in the one canonical form every SDK reads back",
+  "title": "timestamps inside values are written in ripresa.iso()'s form, UTC with six fractional digits and Z, and read back as strings",
+  "description": "An SDK codec writes a timezone-aware timestamp as 2026-10-28T14:51:19.760000Z whatever its offset, inside payloads, step values and results (STATUS: timestamps in values). Nothing turns such a string back into a timestamp: the handler sees strings, so echoing the payload, or returning a replayed step value, writes the same text again.",
   "guarantees": [
     "codec",
     "T17"
   ],
-  "pending": {
-    "waits_for": "a coordinator decision on how SDKs encode timestamp values inside JSON",
-    "reason": "proposed: UTC ISO 8601 with microseconds and Z, the form ripresa.iso() writes; Python's isoformat() and JavaScript's toJSON() differ today"
-  },
+  "error_types": [
+    "flaky"
+  ],
   "queues": {
     "q": {
       "default_retry": {
@@ -20,22 +20,63 @@
     }
   },
   "handlers": {
-    "job": [
+    "echo": [
       {
         "op": "complete",
         "echo": "payload"
+      }
+    ],
+    "stamp": [
+      {
+        "op": "step",
+        "name": "stamp",
+        "returns": {
+          "at": {
+            "$timestamp": "2030-06-15T14:34:56.789+02:00"
+          },
+          "epoch": {
+            "$timestamp": "1970-01-01T00:00:00Z"
+          }
+        }
+      },
+      {
+        "op": "fail",
+        "error": {
+          "type": "flaky",
+          "message": "once"
+        },
+        "on_attempts": [
+          1
+        ]
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
       }
     ]
   },
   "tasks": {
     "t1": {
       "queue": "q",
-      "task": "job",
+      "task": "echo",
       "payload": {
         "at": {
           "$timestamp": "2030-01-01T02:00:00+02:00"
-        }
+        },
+        "times": [
+          {
+            "$timestamp": "2029-12-31T18:30:00.123-05:30"
+          },
+          {
+            "$timestamp": "2030-01-01T00:00:00.001Z"
+          }
+        ]
       }
+    },
+    "t2": {
+      "queue": "q",
+      "task": "stamp",
+      "payload": null
     }
   },
   "script": [
@@ -51,16 +92,76 @@
       "do": "await_state",
       "task": "t1",
       "state": "succeeded"
+    },
+    {
+      "do": "enqueue",
+      "task": "t2"
+    },
+    {
+      "do": "await_state",
+      "task": "t2",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t2",
+      "state": "succeeded"
     }
   ],
   "expect": {
     "t1": {
       "state": "succeeded",
       "payload": {
-        "at": "2030-01-01T00:00:00.000000Z"
+        "at": "2030-01-01T00:00:00.000000Z",
+        "times": [
+          "2030-01-01T00:00:00.123000Z",
+          "2030-01-01T00:00:00.001000Z"
+        ]
       },
       "result": {
-        "at": "2030-01-01T00:00:00.000000Z"
+        "at": "2030-01-01T00:00:00.000000Z",
+        "times": [
+          "2030-01-01T00:00:00.123000Z",
+          "2030-01-01T00:00:00.001000Z"
+        ]
+      }
+    },
+    "t2": {
+      "state": "succeeded",
+      "epoch": 2,
+      "attempts": [
+        "failed",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "step",
+          "name": "stamp",
+          "value": {
+            "ok": {
+              "at": "2030-06-15T12:34:56.789000Z",
+              "epoch": "1970-01-01T00:00:00.000000Z"
+            }
+          },
+          "attempt": 1
+        }
+      ],
+      "effects": {
+        "stamp": 1
+      },
+      "result": {
+        "stamp": {
+          "at": "2030-06-15T12:34:56.789000Z",
+          "epoch": "1970-01-01T00:00:00.000000Z"
+        }
       }
     }
   }

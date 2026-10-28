@@ -6,6 +6,7 @@
 import type pg from 'pg';
 
 import type { FaultProxy, Network, Processes, TestDb, VirtualClock } from '../../../fixtures/index.ts';
+import { timestampText } from '../runners/protocol.ts';
 import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { type Effect, installTransitionLog, readHistory } from './history.ts';
@@ -47,7 +48,7 @@ export function untag(value: Json): Json {
     const inner = value[keys[0]!]!;
     switch (keys[0]) {
       case '$int': case '$float': return new Num(String(inner));
-      case '$timestamp': return new Date(String(inner)).toISOString().replace(/Z$/, '000Z');
+      case '$timestamp': return timestampText(inner, '$timestamp');
       case '$object': return inner;
       default: return null;
     }

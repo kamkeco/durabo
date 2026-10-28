@@ -110,9 +110,9 @@ export class Protocol {
 /**
  * Encodes a value in the scenario's tagged encoding (conformance/scenario-format.md, "Values") as
  * JSON text, the way an SDK's codec would: plain JSON stays as it is; {"$int"} and {"$float"} keep
- * their exact digits; {"$timestamp"} becomes UTC ISO 8601 text with microseconds and Z, as the
- * engine writes timestamps; {"$absent"} drops the member; {"$object"} is an object whose keys are
- * taken literally. NaN and the infinities have no JSON form, so they are refused here.
+ * their exact digits; {"$timestamp"} becomes the string timestampText() makes; {"$absent"} drops
+ * the member; {"$object"} is an object whose keys are taken literally. NaN and the infinities have
+ * no JSON form, so they are refused here.
  * Returns undefined for an absent value.
  */
 export function encodeTagged(value: unknown, path = 'value'): string | undefined {
@@ -137,11 +137,8 @@ export function encodeTagged(value: unknown, path = 'value'): string | undefined
         if (/^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/.test(inner)) return inner;
         throw new ValueProfileError(`${path}: ${inner} has no JSON form`);
       }
-      case '$timestamp': {
-        const ms = typeof inner === 'string' ? Date.parse(inner) : Number.NaN;
-        if (Number.isNaN(ms)) throw new ValueProfileError(`${path}: ${String(inner)} is not a timestamp`);
-        return JSON.stringify(new Date(ms).toISOString().replace(/Z$/, '000Z'));
-      }
+      case '$timestamp':
+        return JSON.stringify(timestampText(inner, path));
       case '$absent':
         return undefined;
       case '$object':
@@ -151,6 +148,36 @@ export function encodeTagged(value: unknown, path = 'value'): string | undefined
     }
   }
   return encodeObject(tagged, path, false);
+}
+
+/**
+ * A timezone-aware timestamp inside a JSON value, written as every SDK codec writes one (STATUS,
+ * timestamps in values): ripresa.iso()'s form, UTC with exactly six fractional digits and Z, such
+ * as 2026-10-28T14:51:19.760000Z. It reads back as that string. Exact to the microsecond, with no
+ * detour through a double; the input must carry Z or an offset, and land in years 0001 to 9999.
+ */
+export function timestampText(value: unknown, path: string): string {
+  const m = typeof value === 'string'
+    ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2}):(\d{2}))$/.exec(value)
+    : null;
+  const refuse = (): never => {
+    throw new ValueProfileError(`${path}: ${String(value)} is not a timestamp with Z or an offset, in years 0001 to 9999`);
+  };
+  if (m === null) return refuse();
+  const [y, mo, d, h, mi, s] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
+  const local = new Date(0);
+  local.setUTCFullYear(y, mo - 1, d);
+  local.setUTCHours(h, mi, s, 0);
+  const fields = [local.getUTCFullYear(), local.getUTCMonth() + 1, local.getUTCDate(), local.getUTCHours(), local.getUTCMinutes(), local.getUTCSeconds()];
+  if (fields.some((f, k) => f !== [y, mo, d, h, mi, s][k])) return refuse(); // 2030-02-30, 24:00, :60
+  const offsetMin = m[8] === undefined ? 0 : (m[8] === '-' ? -1 : 1) * (Number(m[9]) * 60 + Number(m[10]));
+  if (offsetMin <= -24 * 60 || offsetMin >= 24 * 60) return refuse();
+  const utc = new Date(local.getTime() - offsetMin * 60_000);
+  const year = utc.getUTCFullYear();
+  if (year < 1 || year > 9999) return refuse();
+  const two = (n: number): string => String(n).padStart(2, '0');
+  return `${String(year).padStart(4, '0')}-${two(utc.getUTCMonth() + 1)}-${two(utc.getUTCDate())}T${two(utc.getUTCHours())}:`
+    + `${two(utc.getUTCMinutes())}:${two(utc.getUTCSeconds())}.${(m[7] ?? '').padEnd(6, '0')}Z`;
 }
 
 function encodeObject(value: Record<string, unknown>, path: string, literal: boolean): string {
