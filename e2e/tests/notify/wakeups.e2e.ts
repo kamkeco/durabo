@@ -64,10 +64,21 @@ test('tick promoting due tasks wakes their shard once, and nothing wakes before 
   expect(await listener.drain(e.client)).toEqual([]);
   expect(await readyCount(e, 'q')).toBe(0);
 
+  // tick promotes within its work budget, so a slow machine may need several ticks for 250 rows:
+  // drive it until every task is ready, and check each tick transaction on its own: exactly one
+  // wake-up for the shard when it promoted something, none when it promoted nothing.
   await e.advance(60_000);
-  await e.tick();
-  expect(await readyCount(e, 'q')).toBe(250);
-  expect(await listener.drain(e.client)).toEqual(one(q));
+  let ticks = 0;
+  let promoted = 0;
+  while ((await readyCount(e, 'q')) < 250) {
+    if (++ticks > 50) throw new Error(`250 due tasks not promoted after 50 ticks (${promoted} so far)`);
+    const { report } = await e.tick(10_000);
+    const n = Number(report.promote?.promoted ?? 0);
+    promoted += n;
+    expect(await listener.drain(e.client)).toEqual(n > 0 ? one(q) : []);
+  }
+  expect(promoted).toBe(250);
+  console.log(`250 due tasks promoted by ${ticks} tick(s), one wake-up per promoting tick`);
 });
 
 test('a retry that becomes ready wakes its shard: at once, when tick promotes it, or after a lost lease', async ({ db }) => {
