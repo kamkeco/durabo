@@ -2,7 +2,8 @@
 # Lint every component that exists, and skip the ones that don't exist yet:
 #   shell scripts        ShellCheck; scripts with a shebang must be executable
 #   sql/ripresa          engine files are named NNN_area.sql
-#   Python               Ruff (lint and format) on sdk/python and e2e/workers/python
+#   Python               Ruff (lint and format) on sdk/python and e2e/workers/python, with the
+#                        version sdk/python/uv.lock pins
 #   TypeScript           the package's lint and typecheck scripts, or tsc, in e2e and sdk/typescript
 #   .github/workflows    actionlint, installed or through Docker
 # Every check runs even when an earlier one fails; the exit status says whether all of them passed.
@@ -108,16 +109,24 @@ python_paths=()
 [ -d e2e/workers/python ] && python_paths+=(e2e/workers/python)
 if [ ${#python_paths[@]} -eq 0 ]; then
   skip 'sdk/python and e2e/workers/python (not present yet)'
-elif ! command -v uvx >/dev/null; then
+elif ! command -v uv >/dev/null; then
   fail 'uv is required to lint the Python code: https://docs.astral.sh/uv/'
 else
+  locked=''
   if [ -f sdk/python/uv.lock ]; then
     locked=$(awk '$0 == "name = \"ruff\"" { getline; gsub(/version = |"/, ""); print; exit }' sdk/python/uv.lock)
-    ruff_version=${locked:-$ruff_version}
+  fi
+  if [ -n "$locked" ]; then
+    # The SDK's own Ruff, from its locked dev group, so local runs and CI agree.
+    ruff=(uv run --quiet --frozen --project sdk/python ruff)
+    ruff_label="ruff $locked (sdk/python/uv.lock)"
+  else
+    ruff=(uvx --quiet "ruff@$ruff_version")
+    ruff_label="ruff $ruff_version"
   fi
   # Ruff reads each file's settings from the nearest pyproject.toml or ruff.toml.
-  check "ruff $ruff_version check" uvx --quiet "ruff@$ruff_version" check "${python_paths[@]}"
-  check "ruff $ruff_version format --check" uvx --quiet "ruff@$ruff_version" format --check "${python_paths[@]}"
+  check "$ruff_label check" "${ruff[@]}" check "${python_paths[@]}"
+  check "$ruff_label format --check" "${ruff[@]}" format --check "${python_paths[@]}"
 fi
 
 section 'TypeScript'
