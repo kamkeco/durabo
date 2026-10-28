@@ -50,6 +50,7 @@ These come straight out of the scenarios, and each one has broken an SDK somewhe
 - **A caught step failure is checkpointed before the next durable operation or completion**, as `{"error": {...}}`; an uncaught one isn't, so the retry runs the step again (`retries/caught-step-failure`, `retries/uncaught-step-failure-reruns`).
 - **Codecs are exact**: every number, integer or fraction, within ±(2⁵³ − 1) whatever the language's number type, and anything beyond refused; no Unicode normalization; `null` distinct from absent; NaN and the infinities refused (`codec/*`).
 - **Timestamps inside values have one form**, the one `ripresa.iso()` writes: UTC, six fractional digits, Z (`2026-10-28T14:51:19.760000Z`), whatever offset the timezone-aware value had. They read back as strings; nothing turns them back into timestamps (`codec/timestamp-values`).
+- **Errors the SDK makes itself share one vocabulary:** `nondeterminism`, `undecodable_checkpoint`, `value_profile` and `step_timeout` (normalization.md, rule 3). A result, step value or error the value profile refuses fails the task as non-retryable with `value_profile`, whether the SDK refused it or the engine answered SQLSTATE class 22 (`codec/results-out-of-profile`).
 - **A lost lease stops everything.** After `lease_lost`, or a renewal that says `lost`, the handler writes nothing more (`fencing/*`).
 - **Cancellation ends the task on every exit but `complete`**, and shutdown releases running tasks without using an attempt (`cancel/*`, `shutdown/*`).
 

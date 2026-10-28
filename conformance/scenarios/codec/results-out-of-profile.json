@@ -1,0 +1,150 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/results-out-of-profile",
+  "title": "a result, step value or error the value profile refuses fails the task as non-retryable, with the SDK's value_profile error",
+  "description": "OI-12 and the SDK error vocabulary (STATUS): the SDK refuses the value, or maps the engine's SQLSTATE class 22 to value_profile, and fails the task without retrying, whatever retry policy the queue has. Calls the engine refused leave no trace (normalization rule 10), so an SDK that refuses the value before sending it produces the same trace.",
+  "guarantees": [
+    "codec",
+    "T17",
+    "retries"
+  ],
+  "error_types": [
+    "card_declined"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      },
+      "default_max_attempts": 5
+    }
+  },
+  "handlers": {
+    "big-result": [
+      {
+        "op": "complete",
+        "result": {
+          "total": {
+            "$int": "9007199254740992"
+          }
+        }
+      }
+    ],
+    "big-step": [
+      {
+        "op": "step",
+        "name": "fetch",
+        "returns": {
+          "n": {
+            "$int": "-9007199254740992"
+          }
+        }
+      },
+      {
+        "op": "complete",
+        "result": "unreachable"
+      }
+    ],
+    "nul-error": [
+      {
+        "op": "fail",
+        "error": {
+          "type": "card_declined",
+          "message": "declined\u0000here"
+        }
+      }
+    ]
+  },
+  "tasks": {
+    "t-result": {
+      "queue": "q",
+      "task": "big-result",
+      "payload": null
+    },
+    "t-step": {
+      "queue": "q",
+      "task": "big-step",
+      "payload": null
+    },
+    "t-error": {
+      "queue": "q",
+      "task": "nul-error",
+      "payload": null
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-result"
+    },
+    {
+      "do": "await_state",
+      "task": "t-result",
+      "state": "failed"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-step"
+    },
+    {
+      "do": "await_state",
+      "task": "t-step",
+      "state": "failed"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-error"
+    },
+    {
+      "do": "await_state",
+      "task": "t-error",
+      "state": "failed"
+    }
+  ],
+  "expect": {
+    "t-result": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "result": null,
+      "error": {
+        "type": "value_profile"
+      },
+      "attempts": [
+        "failed"
+      ]
+    },
+    "t-step": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "error": {
+        "type": "value_profile"
+      },
+      "attempts": [
+        "failed"
+      ],
+      "checkpoints": [],
+      "effects": {
+        "fetch": 1
+      }
+    },
+    "t-error": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "error": {
+        "type": "value_profile"
+      },
+      "attempts": [
+        "failed"
+      ]
+    }
+  }
+}

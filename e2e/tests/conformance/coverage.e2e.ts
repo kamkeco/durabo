@@ -36,12 +36,15 @@ function coverageTable(): Map<string, Row> {
 }
 
 test('conformance: the scenarios match the schema and the coverage table covers every guarantee in scope', async () => {
-  // The schema checker isn't vacuous: it refuses a scenario with a missing field, an unknown key and a bad kill point.
+  // The schema checker isn't vacuous: it refuses a scenario with a missing field, an unknown key, a
+  // bad kill point, and an error type from the SDK vocabulary, whose message no scenario chooses.
   const broken = validate(parseJson(`{"format": 1, "id": "x/y", "title": "t", "guarantees": ["T1"], "handlers": {}, "tasks": {},
-    "script": [{"do": "await_kill_point", "point": "somewhere"}], "surprise": true}`));
+    "script": [{"do": "await_kill_point", "point": "somewhere"}], "surprise": true, "error_types": ["card_declined", "value_profile"]}`));
   expect(broken.join('\n')).toMatch(/expect is required/);
   expect(broken.join('\n')).toMatch(/unknown key surprise/);
   expect(broken.join('\n')).toMatch(/point: must be one of/);
+  expect(broken.join('\n')).toMatch(/error_types\[1\]: must match/);
+  expect(broken.join('\n')).not.toMatch(/error_types\[0\]/);
 
   const scenarios = loadScenarios(); // throws, naming every problem, when a file doesn't match the schema
   const byId = new Map(scenarios.map((s) => [s.id, s]));

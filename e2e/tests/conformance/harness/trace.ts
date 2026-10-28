@@ -33,7 +33,7 @@ const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabil
  */
 const ERROR_KEYS = ['type', 'message', 'retryable', 'deadline', 'job', 'sqlstate'];
 /** Error types the engine writes itself (contract section 2, STATUS). */
-export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'maintenance_error', 'recovery_budget_exhausted'];
+export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'maintenance_error', 'recovery_budget_exhausted', 'corrupt_checkpoint'];
 
 /**
  * Keeps ERROR_KEYS. The message stays only for error types the scenario declares (it raised them,

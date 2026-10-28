@@ -20,7 +20,16 @@ A task whose row doesn't exist is `{"state": "absent"}`; one the script never en
 
 1. **Numbers compare by value.** `1.0`, `1`, `1e0` and `1.00` are the same number and are written in their shortest exact decimal form (`1`, `0.0000001`, `100`). Exactness is kept: parsing never goes through a double.
 2. **Objects compare without key order:** golden lines sort keys by code point, except the first level of a trace entry, kept in a fixed order (`call`, `lease`, `args`, `result`) for reading.
-3. **Errors compare on their language-neutral fields:** `type`, `message`, `retryable`, and the engine's own `deadline`, `job` and `sqlstate`. SDKs add their own fields (module, arguments, a traceback) and rebuild them their own way on replay; those are dropped. `message` is kept only for the error types the scenario declares in `error_types` (it chose the message) and for the engine's (`lease_expired`, `deadline_exceeded`, `maintenance_error`, `recovery_budget_exhausted`); an error an SDK makes up itself, such as `nondeterminism`, keeps only its type, because each SDK words its diagnostics its own way. The same applies to errors inside step checkpoints (`{"error": {...}}`), to `fail`'s and `quarantine`'s arguments and to attempts.
+3. **Errors compare on their language-neutral fields:** `type`, `message`, `retryable`, and the engine's own `deadline`, `job` and `sqlstate`. SDKs add their own fields (module, arguments, a traceback) and rebuild them their own way on replay; those are dropped. `message` is kept only where every SDK must produce the same text: the error types the scenario declares in `error_types` (it chose the message) and the engine's (`lease_expired`, `deadline_exceeded`, `maintenance_error`, `recovery_budget_exhausted`, `corrupt_checkpoint`). The errors an SDK makes itself keep only their type, because each SDK words its diagnostics its own way; their types are one snake_case vocabulary that every SDK shares (STATUS), and scenarios may not declare them:
+
+   | Type | When |
+   |---|---|
+   | `nondeterminism` | the replay diverged: another kind or name at a sequence number (or `conflict` from a durable call), history left unread when the handler returned, or a recorded failure the current code can no longer rebuild. Quarantines the task |
+   | `undecodable_checkpoint` | a stored checkpoint the SDK can't decode. Quarantines the task |
+   | `value_profile` | a result, step value or error the value profile refuses. Fails the task as non-retryable |
+   | `step_timeout` | a step ran past its own timeout |
+
+   The same applies to errors inside step checkpoints (`{"error": {...}}`), to `fail`'s and `quarantine`'s arguments and to attempts.
 4. **Strings are exact.** Goldens escape what a reviewer couldn't see or tell apart (controls, format characters such as a BOM, U+2028 and U+2029, combining marks, unassigned code points), so `"cafe\u0301"` and `"café"` read differently.
 
 ## Traces

@@ -78,6 +78,15 @@ class UserError extends Error {
 }
 
 /**
+ * The SDK's own error for a result, step value or error the value profile refuses (the engine
+ * answered SQLSTATE class 22, or the runner refused it first): `value_profile`, which fails the
+ * task as non-retryable (OI-12). Its message is the SDK's own wording; goldens compare its type.
+ */
+function profileError(cause: unknown, op?: number): UserError {
+  return new UserError({ type: 'value_profile', message: (cause as Error).message }, false, op);
+}
+
+/**
  * A durable-operation call answered `conflict`: its seq holds another kind or name. Any of them can
  * (contract section 5, "Durable operations"), and it always means nondeterminism (step 6).
  */
@@ -332,7 +341,7 @@ export class SqlRunner {
         if (pending === undefined) return;
         const p = pending;
         pending = undefined;
-        await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: p.error }), abort.signal);
+        await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: p.error }), abort.signal, p.op);
         await at('after_checkpoint', p.op, p.name);
       };
       // Returning while recorded operations remain unreplayed is nondeterminism too (STATUS).
@@ -359,7 +368,7 @@ export class SqlRunner {
               this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name });
               await at('after_effect', op, name);
               if ('ok' in outcome) {
-                const r = await this.putStep(lease, s, name!, outcome.ok, abort.signal);
+                const r = await this.putStep(lease, s, name!, outcome.ok, abort.signal, op);
                 if (r.status === 'exists') outcome = { ok: r.value }; // the first write wins
                 values.push([name!, r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : encodeTagged(ins.returns ?? null, 'returns') ?? 'null']);
                 await at('after_checkpoint', op, name);
@@ -491,11 +500,17 @@ export class SqlRunner {
    * put_checkpoint for a step, live or a caught failure's. The first write wins: on `exists` the
    * stored value is the step's value. `conflict` throws Conflict, `lease_lost` stops the handler.
    */
-  async putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal): Promise<{ status: string; value: string }> {
+  async putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal, op?: number): Promise<{ status: string; value: string }> {
     if (signal.aborted) throw signal.reason as Error;
     const [taskId, epoch, token] = this.leaseArgs(lease);
-    const [row] = await this.call<{ status: string; value: string }>(
-      'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [taskId, epoch, token, seq, 'step', name, value]);
+    let row: { status: string; value: string } | undefined;
+    try {
+      [row] = await this.call<{ status: string; value: string }>(
+        'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [taskId, epoch, token, seq, 'step', name, value]);
+    } catch (error) {
+      if (sqlstate(error)?.startsWith('22')) throw profileError(error, op); // a step value or error the profile refuses
+      throw error;
+    }
     if (row!.status === 'lease_lost') throw new Stop('lease_lost');
     if (row!.status === 'conflict') throw new Conflict(seq, 'step', name);
     return row!;
@@ -600,7 +615,7 @@ export class SqlRunner {
         'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [...this.leaseArgs(lease), result])) as [{ status: string }];
     } catch (error) {
       if (!sqlstate(error)?.startsWith('22')) throw error;
-      return this.fail(lease, attempt, new UserError({ type: 'result_rejected', message: (error as Error).message }, false, op), signal);
+      return this.fail(lease, attempt, profileError(error, op), signal);
     }
     if (status !== 'ok') return 'lease_lost';
     this.running.delete(lease.taskId);
@@ -616,8 +631,17 @@ export class SqlRunner {
       if (stop instanceof Stop) return this.stopped(lease, stop.outcome);
       throw stop;
     }
-    const [row] = await this.call<{ status: string }>(
-      'select status from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)', [...this.leaseArgs(lease), JSON.stringify(error.error), error.retryable]);
+    const send = (e: UserError): Promise<Array<{ status: string }>> => this.call<{ status: string }>(
+      'select status from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)', [...this.leaseArgs(lease), JSON.stringify(e.error), e.retryable]);
+    let row: { status: string } | undefined;
+    try {
+      [row] = await send(error);
+    } catch (refused) {
+      // An error the value profile refuses fails the task as non-retryable, with the SDK's own
+      // value_profile error in its place (OI-12; STATUS, errors).
+      if (!sqlstate(refused)?.startsWith('22') || error.error.type === 'value_profile') throw refused;
+      [row] = await send(profileError(refused, error.op));
+    }
     if (row!.status === 'lease_lost') return 'lease_lost';
     this.running.delete(lease.taskId);
     await this.protocol.killPoint('after_fail', { task_id: lease.taskId, attempt, ...(error.op === undefined ? {} : { op: error.op }) });
