@@ -13,13 +13,13 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 
 | Workstream | Branch | Base | Epics | State |
 |---|---|---|---|---|
-| Foundation | `ws/foundation` | `main` | E01 | review found 4 blockers and 1 should-fix; being fixed |
-| Engine core | `ws/engine-core` | `main` | E03, with a basic claim and `tick` that E04 and E05 replace | built (9 commits, 56 e2e tests); in review |
+| Foundation | `ws/foundation` | `main` | E01 | review found 4 blockers and 1 should-fix; all fixed; re-review under way |
+| Engine core | `ws/engine-core` | `main` | E03, with a basic claim and `tick` that E04 and E05 replace | review found 8 blockers and 5 should-fix, each reproduced (the statement-start clock lets an expired lease be renewed; two live tasks sharing one idempotency key; a producer transaction stalling every `tick`; accepted values that later throw; a numeric profile not closed under JSON round trips); being fixed. Claim and `tick` findings went to `ws/hot-path` |
 | Workbench | `ws/workbench` | `main` | E15, first slice: process, network, race, clock, ledger and invariant fixtures | review found 7 harness bugs, each reproduced (a gate race, teardown and wait hangs, cleanup that can drop a live database, a ledger false pass, a cross-database backend lookup, a pooler assertion); being fixed |
 | Specification | `ws/spec` | `main` | E02 | built (15 commits; TLC finds no violation in 4 models and catches all 7 broken variants); in review |
-| Python SDK | `ws/python-sdk` | `main` | E12, first slice: client, worker, leases, steps and sleep | built (28 SDK tests, 140 on the branch; merged the engine core and the workbench); in review |
-| Hot path | `ws/hot-path` | `int/round1` | E04, E05 | building |
-| Waits | `ws/waits` | `int/round1` | E06 | building |
+| Python SDK | `ws/python-sdk` | `main` | E12, first slice: client, worker, leases, steps and sleep | review found lease-safety blockers (handlers that ignore cancellation wrote effects 2.2–2.7 s after a takeover; a late claim reply ran a task another worker had finished), a replay bug with caught step failures, error reports that fail, and value-profile gaps; being fixed |
+| Hot path | `ws/hot-path` | `int/round1` | E04, E05, plus the engine review's claim and `tick` findings | building |
+| Waits | `ws/waits` | `int/round1` | E06 | built (7 commits, 39 new tests, 151 on the branch); in review |
 | Notifications and security | `ws/notify-security` | `int/round1` | E07 (SQL side), E20 | building |
 | TypeScript SDK | `ws/typescript-sdk` | `int/round1` | E13, first slice mirroring the Python one | building |
 | Schedules | `ws/schedules` | `int/round1` | E10 | building |
@@ -34,11 +34,11 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
   | Issue | Resolution | Owner |
   |---|---|---|
   | OI-8: any session can set `ripresa.fake_now` | honoured only on installs marked as test installs | `ws/notify-security` |
-  | OI-14: an outage longer than a lease charges every running task an attempt | `tick` records when it last ran; after a longer gap it extends leases that expired during the gap instead of reaping them | `ws/hot-path` |
+  | OI-14: an outage longer than a lease charges every running task an attempt | lost leases are charged to a separate recovery budget (see below), never to `max_attempts`. The first plan, extending leases that expired during a `tick` gap, was withdrawn: the spec review showed it revives revoked authority (the same epoch and token got `lease_lost`, then `ok`) | follow-up after round 2 merges |
   | OI-15: a retry after a lost reply returns `lease_lost` though the first call committed | a lease-owned call whose fence fails returns the outcome its own attempt already recorded | engine fixer, after the engine review |
   | OI-17: nothing can raise `RP002` | `hello(p_protocol, p_client)`, the first call an SDK makes | `ws/notify-security` |
   | OI-7: a worker that never acknowledges a cancellation keeps the task | `tick` cancels the task one lease after the request | `ws/hot-path` |
-  | OI-9: `tick` doesn't report jobs it skipped | it reports them | `ws/hot-path` |
+  | OI-9: `tick` doesn't report jobs it skipped | already reported as `{"skipped": true}` in the engine core; kept | done |
   | OI-12: results or errors too big for the value profile | rejected; the SDK fails the task as non-retryable | engine fixer and SDKs |
 
 - **The recovery budget** (revised OI-14, agreed with the spec reviewer): an expired lease is never extended or revived. The reaper closes and fences the attempt as `lost`. `failures` (against `max_attempts`) counts handler failures only; `losses` (against a new `max_losses`, snapshotted at enqueue from a queue default, proposed 10, bounds 1–1000) counts lost leases. Recovery retries use their own backoff, independent of the handler's retry policy, so `retry: none` doesn't disable crash recovery. Precedence when a lease is reaped: a requested cancellation ends the task `cancelled`, then a passed total deadline fails it, then the loss is charged; exhausting the recovery budget quarantines the task (`recovery_budget_exhausted`), because a task that keeps losing its lease is probably killing its workers. `resume` resets both counters, not the epoch. The spec's I5, T17 and LeaseFencing need the matching changes.
@@ -60,4 +60,6 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 
 ## Next
 
-- **Round 3**, as capacity frees up: E10 schedules; the Python SDK's second slice (the E07 listener and safety poll, the E06 wait and child APIs, the rest of E12); E08 transactional steps, after waits; E14 conformance suite; E16 benchmarks; E17 migrations.
+- **Merge order:** the workbench, the engine core, the foundation and the spec into `main` as their reviews pass; then the Python SDK; then each round-2 branch merges `main` and goes to review.
+- **Follow-ups queued:** the recovery budget; spawn writing the child row twice (`enqueue_one` takes no parent argument); a waits test at a million waiting tasks; rerun-as-new.
+- **Round 3**, as capacity frees up: the Python SDK's second slice (the E07 listener and safety poll, the E06 wait and child APIs, the rest of E12); E08 transactional steps; E14 conformance suite; E16 benchmarks; E17 migrations.
