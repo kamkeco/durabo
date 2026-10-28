@@ -2,6 +2,10 @@
 // renewed, and code still running at the lease deadline, or 1 s after a suspension, ends the
 // process with status 70 (stuckHandler 'exit').
 
+import { existsSync, mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { expect, test } from '../../fixtures/index.ts';
 import { attempts, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
 
@@ -55,8 +59,9 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
   test("a payload codec's decode is user code too: spinning past the lease ends the process with status 70", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
     const proxy = await network.proxy();
     const a = await typescript.worker(stuck(2000), { name: 'ts-decoding', env: { RIPRESA_DSN: proxy.url } });
-    const id = await enqueue(db, 'stuck', 'slow_decode', { ms: 8_000 });
-    await expect.poll(() => taskState(db, id), { timeout: 10_000, interval: 20 }).toBe('running');
+    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-decode-')), 'started');
+    const id = await enqueue(db, 'stuck', 'slow_decode', { ms: 8_000, marker });
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while decode spins
 
     const exit = await a.waitForExit({ timeoutMs: 15_000 });

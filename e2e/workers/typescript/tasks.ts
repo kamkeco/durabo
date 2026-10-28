@@ -3,6 +3,7 @@
 // lands, so tests count executions exactly. An effect is named `<task_id>/<step>`, with the phase
 // `done` (or `start`, `end`, `cancelled`) and the epoch as its attempt.
 
+import { writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { types } from 'node:util';
 
@@ -628,13 +629,14 @@ export const unlisted = app.task<{ date?: boolean }, never>('unlisted', { queue:
   });
 });
 
-/** A payload codec whose decode spins the CPU for `ms` without yielding. */
-export const slowDecode = app.task<{ ms: number }, string>('slow_decode', {
+/** A payload codec whose decode writes `marker` (a file), then spins the CPU for `ms` without yielding. */
+export const slowDecode = app.task<{ ms: number; marker: string }, string>('slow_decode', {
   queue: 'stuck',
   codec: {
     encode: (value) => value,
     decode: (json) => {
-      const p = json as { ms: number };
+      const p = json as { ms: number; marker: string };
+      writeFileSync(p.marker, 'decoding');
       work('busy', p.ms);
       return p;
     },
