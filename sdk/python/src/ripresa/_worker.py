@@ -165,14 +165,20 @@ class Worker:
         """Runs one statement on the pool. Connection failures are logged and retried, which is
         safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
         ``exists``. Claims pass ``retries=0``."""
+        return (await self._fetch_timed(sql, params, retries))[0]
+
+    async def _fetch_timed(self, sql: Any, params: tuple[Any, ...], retries: int) -> tuple[list[dict[str, Any]], float]:
+        """Also returns the monotonic time just before the statement was sent: nothing can run
+        between that moment and the send, so a lease measured from it is never overestimated."""
         assert self._pool is not None
         attempt = 0
         while True:
             try:
                 async with self._pool.connection() as conn:
                     cur = conn.cursor(row_factory=dict_row)
+                    sent = time.monotonic()
                     await cur.execute(sql, params)
-                    return await cur.fetchall()
+                    return await cur.fetchall(), sent
             except _RETRYABLE_DB as exc:
                 if attempt >= retries:
                     raise
@@ -209,8 +215,8 @@ class Worker:
         count = 0
         for i in range(len(self.queues)):
             queue = self.queues[(start + i) % len(self.queues)]
-            sent = time.monotonic()
-            rows = await self.fetch(CLAIM, (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms), retries=0)
+            params = (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms)
+            rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
             for row in rows:
                 claimed = ClaimedTask.from_row(row)
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)

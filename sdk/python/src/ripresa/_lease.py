@@ -146,9 +146,8 @@ class Keeper:
             if not leases:
                 next_at = time.monotonic() + min(self._interval, 0.2)
                 continue
-            sent = time.monotonic()
             try:
-                rows = self._renew(leases, sent)
+                rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
                 failures += 1
                 wlog.warning("lease renewal failed (attempt %d): %s; reconnecting", failures, exc or type(exc).__name__)
@@ -161,14 +160,16 @@ class Keeper:
             self._apply(leases, rows, sent)
             next_at = sent + self._interval
 
-    def _renew(self, leases: list[Lease], sent: float) -> list[dict[str, Any]]:
+    def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
+        """One renew call; also returns when it was sent, after any reconnection."""
         conn = self._connection()
         payload = json.dumps([{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases])
+        cur = conn.cursor(row_factory=dict_row)
+        sent = time.monotonic()
         self._in_flight_since = sent
         try:
-            cur = conn.cursor(row_factory=dict_row)
             cur.execute(RENEW, (self._worker_id, payload, self._lease_ms))
-            return cur.fetchall()
+            return cur.fetchall(), sent
         finally:
             self._in_flight_since = None
 
