@@ -290,6 +290,42 @@ export const straggler = app.task<{ ms: number }, string[]>('straggler', { queue
   ]);
 });
 
+/** A step still running when a sleep suspends the run: awaited (and caught) after the sleep, or never. */
+export const leftBehind = app.task<{ awaitIt?: boolean }, string>('left_behind', { queue: 'flow' }, async (ctx, p) => {
+  const work = ctx.step('long', async () => {
+    await fx(ctx, 'long', 'start', { fenced: false });
+    await delay(350);
+    throw new Error('late');
+  });
+  await ctx.sleep(100);
+  if (p.awaitIt) {
+    try {
+      await work;
+    } catch (err) {
+      rethrowControlFlow(err);
+      return 'caught';
+    }
+  }
+  return 'done';
+});
+
+/** Promise.race of a slow and a fast step, then a sleep. */
+export const race = app.task<Record<string, never>, string>('race', { queue: 'flow' }, async (ctx) => {
+  await Promise.race([
+    ctx.step('slow', async () => {
+      await delay(650);
+      await fx(ctx, 'slow', 'done', { fenced: false });
+      return 1;
+    }),
+    ctx.step('fast', async () => {
+      await fx(ctx, 'fast', 'done', { fenced: false });
+      return 2;
+    }),
+  ]);
+  await ctx.sleep(150);
+  return 'raced';
+});
+
 /** After a caught failure, two steps started together, then a sleep: the replay meets them at the same seqs. */
 export const together = app.task<Record<string, never>, number[]>('together', { queue: 'flow' }, async (ctx) => {
   try {
