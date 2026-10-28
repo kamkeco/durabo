@@ -23,6 +23,7 @@ import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
 import { backendPidOf, signalBackend } from '../support/backends.ts';
+import { settlesWithin } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
@@ -35,6 +36,8 @@ const KEEP = process.env.RIPRESA_E2E_KEEP_DB === '1';
 /** A test database or template unused for this long is stale, and the cleanup drops it. */
 export const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
 const CONNECT_TIMEOUT_MS = 10_000;
+/** How long teardown waits for the test's connections to close before it goes on without them. */
+const TEARDOWN_GRACE_MS = 2_000;
 /** How often a process marks the template it uses as used (in its database comment). */
 const TOUCH_EVERY_MS = 60 * 60 * 1000;
 
@@ -428,12 +431,17 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       return client;
     },
     async drop(): Promise<void> {
-      await Promise.allSettled([...sessions].map((client) => client.end()));
-      await pool.end().catch(() => {});
+      // The test's own sessions first: they may hold the locks other connections wait on. pg's
+      // end() drops the socket at once when a statement is in flight.
+      await settlesWithin(Promise.allSettled([...sessions].map((client) => client.end())), TEARDOWN_GRACE_MS);
+      // A pool client stuck on a statement must not hold teardown up: the forced drop ends it.
+      const poolEnded = pool.end().catch(() => {});
+      await settlesWithin(poolEnded, TEARDOWN_GRACE_MS);
       if (KEEP) {
         console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
       } else {
         await withAdmin((admin) => admin.query(`drop database if exists ${quoteIdent(name)} with (force)`));
+        await settlesWithin(poolEnded, TEARDOWN_GRACE_MS);
       }
     },
   };

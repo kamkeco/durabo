@@ -258,6 +258,13 @@ the same snapshot (one repeatable-read transaction). The registered set is
 (`docs/spec/invariants.md`) are merged; `requires` skips an invariant while its tables don't
 exist. A watch still running at teardown fails the test if it saw a violation.
 
+Every query of a check has a deadline (`{ statementTimeoutMs }`, default 30 s): one still running
+after it, blocked on a lock say, makes its invariant fail as "could not be checked" instead of
+hanging. A watch connects with a 10 s timeout, and neither `watch.stop()` nor teardown waits on a
+lock: the check in flight is cancelled from another connection (its backend terminated if that
+isn't enough) and counts for nothing. So a failed scenario whose session still holds a lock tears
+down at once, although the db fixture ends that session only after the invariants fixture.
+
 ### Randomised scenarios
 
 ```ts
