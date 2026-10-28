@@ -317,11 +317,14 @@ class Worker:
         if isinstance(flow, Suspended):
             wlog.debug("task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
-            if await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
+            if flow.acknowledged or await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
                 wlog.info("task %s cancelled", tid)
         elif isinstance(flow, WorkerStopping):
-            if await self._finish_call(run, RELEASE, ()) == "ok":
+            status = await self._finish_call(run, RELEASE, ())
+            if status == "ok":
                 wlog.info("task %s released for another worker (shutdown)", tid)
+            elif status == "cancelled":
+                wlog.info("task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
             wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
         elif not isinstance(flow, Nondeterminism):
@@ -342,6 +345,8 @@ class Worker:
             wlog.warning("task %s failed on attempt %d (%s: %s); retry at %s", tid, attempt, type(exc).__name__, exc, retry_at)
         elif status == "failed":
             wlog.error("task %s failed for good on attempt %d: %s: %s", tid, attempt, type(exc).__name__, exc, exc_info=exc)
+        elif status == "cancelled":
+            wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
         else:
             wlog.warning("task %s failed on attempt %d but the lease was already lost (%s)", tid, attempt, status)
 

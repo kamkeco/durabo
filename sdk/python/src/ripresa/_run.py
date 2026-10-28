@@ -122,9 +122,16 @@ class Run:
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status == "suspended":
-            exc = Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}")
+            exc: ControlFlow = Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}")
             self.halt = exc
             raise exc
+        if status == "cancelled":
+            exc = Cancelled(f"task {self.task_id}: cancelled instead of sleeping (a cancellation was pending)")
+            exc.acknowledged = True
+            self.halt = exc
+            raise exc
+        if status == "conflict":
+            await self.diverged(seq, "sleep", name, {"note": "another operation holds this seq"})
         if status == "lease_lost":
             self.lose("sleep")
         raise RipresaError(f"sleep returned {status!r}")

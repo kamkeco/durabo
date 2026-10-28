@@ -138,7 +138,7 @@ def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
 class RetryPolicy:
     """How long to wait before each retry. Maps to the engine's retry policy JSON.
 
-    ``none()`` retries without delay, ``fixed(delay)`` waits ``delay`` seconds each time, and
+    ``none()`` never retries, ``fixed(delay)`` waits ``delay`` seconds each time (0 retries at once), and
     ``exponential(base, ...)`` waits ``base * factor ** (n - 1)`` seconds, capped at ``max_delay``,
     with up to ``jitter`` of it removed at random. The same policy drives step retries in-process.
     """

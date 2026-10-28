@@ -84,7 +84,13 @@ class Suspended(ControlFlow):
 
 
 class Cancelled(ControlFlow):
-    """Cancellation of the task was requested; the worker acknowledges it."""
+    """Cancellation of the task was requested; the worker acknowledges it.
+
+    ``acknowledged`` is True when the engine already cancelled the task (a durable call found the
+    cancellation pending), so the worker has nothing left to report.
+    """
+
+    acknowledged: bool = False
 
 
 class LeaseLost(ControlFlow):

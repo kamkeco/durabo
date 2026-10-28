@@ -157,7 +157,7 @@ class Context(_Base):
                 except _NOT_RETRIED:
                     raise
                 except Exception as exc:
-                    if attempt >= max_attempts:
+                    if attempt >= max_attempts or policy.kind == "none":
                         raise
                     await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                     attempt += 1
@@ -249,7 +249,7 @@ class SyncContext(_Base):
                 except _NOT_RETRIED:
                     raise
                 except Exception as exc:
-                    if attempt >= max_attempts:
+                    if attempt >= max_attempts or policy.kind == "none":
                         raise
                     time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                     attempt += 1
