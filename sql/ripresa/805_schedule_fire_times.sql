@@ -5,7 +5,8 @@
 -- - a local time that occurs twice (they go back) fires at its first occurrence only.
 -- So the fire times are the instants g(L) = min{t : local(t) >= L} for the matching local times
 -- L, and g never decreases as L grows. An interval schedule fires every every_ms of elapsed time
--- from its anchor, whatever the clocks do. Contract: docs/design/core-contract.md, section 8.
+-- from its anchor, whatever the clocks do.
+-- Contract: docs/design/core-contract.md, "Schedules (E10)".
 
 -- A zone's UTC offset at an instant.
 create function ripresa.zone_offset(p_zone text, p_at timestamptz) returns interval

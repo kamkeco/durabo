@@ -154,7 +154,7 @@ Enqueue options: `run_at` (ISO 8601 with an offset or `Z`) or `delay_ms`, not bo
 | `release(p_task_id, p_epoch, p_lease_token)` | `ok`, `cancelled` (cancellation had been requested) or `lease_lost`. The task keeps its place: `run_at` doesn't change |
 | `acknowledge_cancel(p_task_id, p_epoch, p_lease_token)` | `cancelled` or `lease_lost`. Works whether or not cancellation was requested |
 | `quarantine(p_task_id, p_epoch, p_lease_token, p_reason jsonb)` | `quarantined` or `lease_lost`. `p_reason` is an error object, stored as the task's `error` |
-| `tick(p_worker_id uuid default null, p_max_ms int default 100)` | `(next_due_at timestamptz, report jsonb)`: when the next item falls due (never before now; `NULL` when nothing is pending), and what each job did. Jobs: `promote`, `running` (expired leases, run, progress and total deadlines), `deadlines` (start and total deadlines of tasks not running), `retention`. Each runs batches of 100 rows for up to about `p_max_ms` (1–60,000) |
+| `tick(p_worker_id uuid default null, p_max_ms int default 100)` | `(next_due_at timestamptz, report jsonb)`: when the next item falls due (never before now; `NULL` when nothing is pending), and what each job did. Jobs: `promote`, `running` (expired leases, run, progress and total deadlines), `deadlines` (start and total deadlines of tasks not running), `retention`, `schedules` (section "Schedules (E10)"). Each runs batches of 100 rows for up to about `p_max_ms` (1–60,000) |
 
 ### Durable operations
 
@@ -193,4 +193,67 @@ Kinds: `step`, `sleep`, `wait`, `spawn`, `send`, `receive`, `patch`, `transactio
 - Retention of attempts and checkpoints for long-running workflows, decided with E17. `tick` already deletes finished tasks after their queue's `retention_ms`.
 - The exact `tick` report format, decided with E05 and E18.
 - Whether production installs may refuse `ripresa.fake_now`: any session can set it, which moves that session's clock (E15, E20).
-- `tick` takes transaction-scoped advisory locks `(1380536402, 1..4)`; an application using the same keys would make jobs skip (E05).
+- `tick` takes transaction-scoped advisory locks `(1380536402, 1..4)`, and `50` for schedules; an application using the same keys would make jobs skip (E05).
+
+## Schedules (E10)
+
+Recurring tasks from cron expressions or fixed intervals, fired by `tick`. The engine computes every fire time in SQL with PostgreSQL's time-zone database, so all SDKs agree; SDKs never compute them. Files `800`–`849`.
+
+### Definitions
+
+A schedule has a name (the rule for queue and task names) and a definition, a JSON object validated strictly when written (an unknown key raises `22023`) and stored normalized with every default (`spec`):
+
+| Key | Rule |
+|---|---|
+| `cron` | a cron expression, below. Exactly one of `cron` and `every_ms` |
+| `every_ms`, `anchor` | an interval of 1,000 ms to 100 years, counted from `anchor` (ISO 8601 with an offset or `Z`; default midnight on 2000-01-01, local time in `time_zone`) |
+| `time_zone` | an IANA name in any case, stored as the time-zone database spells it; default `UTC`. Refused: offsets, POSIX TZ strings, `localtime`, `posixrules`, `Factory`, and the names `AT TIME ZONE` reads as fixed abbreviations (`CET`, `EET`, `EST`, `HST`, `MET`, `MST`, `WET`) |
+| `queue`, `task` | required names. `put_schedule` creates the queue |
+| `payload` | JSON, default `null` |
+| `options` | each occurrence's enqueue options: `priority`, `max_attempts`, `retry`, `handler_version`, `headers` (leaving room for the two the engine adds) and `deadlines`, validated as `enqueue` validates them |
+| `missed` | `skip`, `latest` (default) or `catch_up`, with `catch_up_max` (1–1,000, default 10; only with `catch_up`) |
+| `grace_ms` | how late an occurrence may be and still count as on time: 1,000 ms to 100 years, default 60,000 |
+| `overlap` | `allow` (default), `skip` or `queue_one` |
+| `owner` | who declared it, a name; `reconcile_schedules` sets it |
+
+**Cron expressions.** Five fields, `minute hour day-of-month month day-of-week`, or six with `second` first, separated by spaces or tabs. Values: seconds and minutes 0–59, hours 0–23, days of month 1–31, months 1–12 or `jan`–`dec`, days of week 0–7 or `sun`–`sat` (0 and 7 are Sunday); names in any case. A field is a comma-separated list of `*`, a value, a range `a-b` (no wrap-around), or a step `*/n` or `a-b/n` with n from 1 to the field's size. A single value takes no step (`5/15` is refused, as implementations read it differently). Macros: `@yearly` and `@annually` (`0 0 1 1 *`), `@monthly` (`0 0 1 * *`), `@weekly` (`0 0 * * 0`), `@daily` and `@midnight` (`0 0 * * *`), `@hourly` (`0 * * * *`). When the day of month or the day of week is exactly `*`, the other field alone restricts the days; when both are anything else (`*/1` too), a day matches if either does: `0 0 1,15 * mon` fires on the 1st, the 15th and every Monday. Not supported: `?`, `L`, `W`, `#`, a year field, `@reboot`. An expression that never fires (`0 0 30 2 *`) is refused.
+
+### Fire times and daylight saving
+
+- A cron schedule names local times in its zone, and each matching local time fires once, at the first instant whose local time is that time or later:
+  - **a local time the clocks skip** (they go forward) fires at the end of the gap, the first valid instant after it, and the skipped times of one gap fire once, together. `30 2 * * *` in New York fires at 03:00 EDT on 2030-03-10; `*/15 2 * * *` in Berlin fires once on 2030-03-31, at 03:00 CEST;
+  - **a local time that occurs twice** (they go back) fires at its first occurrence only, whatever the expression: `*/30 * * * *` in New York doesn't fire during the repeated hour of 2030-11-03. A schedule that must keep its pace through the change is an interval schedule.
+- Offset changes that aren't daylight saving (a zone moving its standard time) follow the same rules. The engine assumes a zone changes its offset at most once within a day, as every zone has since 1970.
+- An interval schedule fires at `anchor + k × every_ms` for every integer k: elapsed time, which the clocks don't change.
+- Fire times fall within the value profile's timestamps; a schedule whose next one wouldn't has none left. They follow PostgreSQL's time-zone data as it is when they are computed: each schedule's next fire time is computed when the previous one is handled.
+
+### Occurrences
+
+- An occurrence is an ordinary task in the schedule's queue, with `run_at` its fire time (so it is ready at once, takes its place in claim order by fire time, and a start deadline counts from the fire time), the idempotency key `ripresa:schedule:<name>@<fire time in UTC, ISO 8601 with microseconds>` and the headers `ripresa-schedule` (the name) and `ripresa-fire-at` (the fire time) beside the schedule's. Keys starting `ripresa:schedule:` are reserved.
+- `tick` creates an occurrence and advances its schedule in one transaction, holding the schedule's row lock, so racing callers create each occurrence once; the key backs that up, even for a schedule deleted and declared again, while the key's reservation lives.
+- **Missed occurrences.** An occurrence is on time when `tick` handles it at most `grace_ms` after its fire time, and missed otherwise (`tick` wasn't called, the schedule was quarantined). On-time occurrences are always created; of the missed ones, `skip` creates none, `latest` the latest unless one is on time, and `catch_up` the latest `catch_up_max`, oldest first. The latest one dropped is kept as `missed_through`.
+- **Overlap.** While the schedule's latest occurrence is unfinished (any state but `succeeded`, `failed` and `cancelled`, so `quarantined` holds it back; a task retention deleted is finished), `allow` creates the next occurrences anyway, `skip` drops them, and `queue_one` keeps one waiting, the latest, dropping the one that waited before. `tick` rechecks a waiting occurrence every tenth of the time it has waited, 1 to 10 s, and creates it, with its own fire time, once the previous one has finished. Within one pass, each occurrence created is the previous one of the next. Dropped occurrences count in `overlapped`.
+- A pass creates at most 10 occurrences per schedule; the rest stay due, so `next_due_at` is now.
+
+### States
+
+A schedule is `active`, `paused` (by an operator) or `quarantined` (by `tick`, when firing it raised: its `error` is `{"type": "maintenance_error", "job": "schedules", "sqlstate", "message"}`, and the others keep firing). Resuming a paused schedule starts it again from now: nothing that fell due while it was paused is created. Resuming a quarantined one goes on from where it stopped, as after downtime, so the missed-run policy decides. A new definition lifts a quarantine too, going on from where the schedule stopped unless its time spec changed. Pausing drops a waiting occurrence.
+
+### Functions
+
+| Function | Returns |
+|---|---|
+| `put_schedule(p_name text, p_spec jsonb)` | `(name, status, next_fire_at)`. Status: `created`; `updated`; `unchanged` (the same normalized definition: nothing is written); or `conflict` when the schedule's `owner` differs from the definition's (none counts as an owner), and nothing changes. A new time spec (`cron`, `every_ms`, `anchor`, `time_zone`) starts the schedule again from now; anything else keeps its next fire time. A paused schedule stays paused. Audited |
+| `reconcile_schedules(p_owner text, p_schedules jsonb)` | `setof (name, status, next_fire_at)`, by name: makes the owner's schedules exactly the list. Items: `[{"name", ...definition without owner}]`, at most 1,000, each name once. Each item is stored as by `put_schedule` with the owner; the owner's schedules not listed are deleted (`deleted`). All or nothing, and an invalid item changes nothing. Concurrent calls for one owner queue up |
+| `pause_schedule(p_name text, p_options jsonb default '{}')` | `paused`, `already_paused` or `not_found`. Options: `on_behalf_of`, `reason`, as for `resume`. Audited |
+| `resume_schedule(p_name text, p_options jsonb default '{}')` | `resumed`, `already_active` or `not_found`. Audited |
+| `delete_schedule(p_name text, p_options jsonb default '{}')` | `deleted` or `not_found`. Its occurrences stay. Audited |
+| `schedule(p_name text)`, `schedules(p_owner text default null)` | `(name, owner, state, spec, next_fire_at, pending_fire_at, last_fire_at, last_task_id, fired, overlapped, missed_through, error, created_at, updated_at)`; one schedule (no row if unknown), or all of them or one owner's, by name. `fired` counts occurrences created, `pending_fire_at` is a waiting occurrence |
+| `preview_schedule(p_spec jsonb, p_count int default 10, p_after timestamptz default null)` | `setof (fire_at, local_time)`: the first `p_count` (1–1,000) fire times of a definition after `p_after` (default now), validated as by `put_schedule` but without `queue` and `task`, storing nothing. `local_time` is ISO 8601 with the zone's offset at that instant |
+| `next_fire_times(p_name text, p_count int default 10)` | `setof (fire_at, local_time)`: a schedule's next occurrences, from its next fire time, or from now when it isn't active |
+
+The audit rows have `task_id` NULL and the schedule's name in `details.schedule`.
+
+### The `schedules` job
+
+`tick`'s job number 50, in the shape E05 gives every job: under its advisory lock, an index probe on `(due_at, name)` of active schedules finds at most 100 due ones after the previous batch's key, locked `FOR NO KEY UPDATE SKIP LOCKED`, so a schedule an open transaction holds is passed over, never waited for. One set-based statement fires the batch in one subtransaction; when it raises, the batch's halves are retried down to the bad schedule, which is quarantined. It stops between batches on the time budget, and before a subtransaction over its budget, reporting `more`. Its report has E05's keys (`processed` counts schedules) and `fired`, `existed` (occurrences whose key was taken), `overlapped` and `missed` (schedules that dropped missed occurrences). `tick`'s `next_due_at` includes the next fire time, or a waiting occurrence's next recheck.

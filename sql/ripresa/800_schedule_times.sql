@@ -1,6 +1,6 @@
 -- Schedules (E10), part 1: time zones, cron expressions and fire times. Fire times are computed
 -- here, with PostgreSQL's time-zone database, so every SDK agrees on them.
--- Contract: docs/design/core-contract.md, section 8.
+-- Contract: docs/design/core-contract.md, "Schedules (E10)".
 
 -- The names a schedule's time zone may have: the IANA names PostgreSQL knows, less 'localtime',
 -- 'posixrules' and 'Factory', and less the names AT TIME ZONE reads as an abbreviation first

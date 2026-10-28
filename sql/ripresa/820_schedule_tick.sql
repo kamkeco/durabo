@@ -1,7 +1,7 @@
 -- Schedules (E10), part 4: firing, as tick's `schedules` job. Each due schedule is locked, its
 -- occurrences are created as ordinary tasks keyed by schedule and fire time, and the schedule is
 -- advanced, in one transaction, so racing tick callers create each occurrence once.
--- Contract: docs/design/core-contract.md, section 8 (schedules), and E05's rules for tick jobs.
+-- Contract: docs/design/core-contract.md, "Schedules (E10)", and E05's rules for tick jobs.
 
 -- What a pass does to one schedule (ripresa.plan_schedule).
 create type ripresa.schedule_plan as (

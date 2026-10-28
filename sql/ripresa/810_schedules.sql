@@ -1,5 +1,5 @@
 -- Schedules (E10), part 3: the schedules table and the validation of a definition.
--- Contract: docs/design/core-contract.md, section 8.
+-- Contract: docs/design/core-contract.md, "Schedules (E10)".
 
 create table ripresa.schedules (
   name text primary key check (name ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'),
@@ -125,9 +125,9 @@ begin
   return v_out;
 end $$;
 
--- Validates a schedule definition (contract section 8) into a schedules row with the definition
--- columns set: p_allowed lists the keys the caller accepts, p_field prefixes field names in errors,
--- and with p_timing_only the task fields may be absent (previews).
+-- Validates a schedule definition into a schedules row with the definition columns set:
+-- p_allowed lists the keys the caller accepts, p_field prefixes field names in errors, and with
+-- p_timing_only the task fields may be absent (previews).
 create function ripresa.schedule_definition(
   p_field text, p_spec jsonb, p_allowed text[], p_timing_only boolean)
 returns ripresa.schedules

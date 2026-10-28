@@ -1,8 +1,8 @@
 -- Schedules (E10), part 5: the public API. Declaring schedules in code (put_schedule and
--- reconcile_schedules), administration, and previews. Contract: docs/design/core-contract.md,
--- section 8.
+-- reconcile_schedules), and administration. Contract: docs/design/core-contract.md,
+-- "Schedules (E10)".
 
--- The keys of a definition (contract section 8).
+-- The keys of a definition (contract, "Schedules (E10)").
 create function ripresa.schedule_keys() returns text[]
 language sql immutable
 as $$

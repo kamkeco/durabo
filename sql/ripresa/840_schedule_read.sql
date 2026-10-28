@@ -1,5 +1,5 @@
 -- Schedules (E10), part 6: reading schedules and previewing fire times.
--- Contract: docs/design/core-contract.md, section 8.
+-- Contract: docs/design/core-contract.md, "Schedules (E10)".
 
 -- One row per schedule, as the API shows it.
 create type ripresa.schedule_info as (
