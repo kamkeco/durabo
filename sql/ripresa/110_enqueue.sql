@@ -111,6 +111,7 @@ declare
   v_id uuid;
   v_existing uuid;
   v_expires timestamptz;
+  v_locked_at timestamptz;
 begin
   -- Only valid requests create queues.
   v_queue := ripresa.ensure_queue(r.queue);
@@ -119,6 +120,8 @@ begin
   -- The task is inserted only once its key's reservation points to it, under the reservation's
   -- lock. A reservation can disappear while this waits for its lock (tick drops expired ones), so
   -- the protocol repeats until this enqueue holds the reservation or has found its live task.
+  -- Whether a reservation has run out is decided with the fence clock read after its lock, since
+  -- the wait for the lock can outlast it; the task's enqueued_at stays the statement's time.
   if r.idempotency_key is not null then
     loop
       insert into ripresa.idempotency_keys (queue, key, task_id, created_at)
@@ -131,8 +134,9 @@ begin
       for update;
       if found then
         -- The reservation lives while its task exists, then until expires_at.
+        v_locked_at := ripresa.fence_now();
         if exists (select 1 from ripresa.tasks as t where t.id = v_existing)
-           or v_expires > p_now then
+           or v_expires > v_locked_at then
           o_task_id := v_existing;
           o_created := false;
           return;

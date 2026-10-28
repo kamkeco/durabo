@@ -46,4 +46,4 @@ alter table ripresa.attempts
       ('complete', 'ok'), ('fail', 'retry_scheduled'), ('fail', 'failed'), ('fail', 'cancelled'),
       ('release', 'ok'), ('release', 'cancelled'), ('acknowledge_cancel', 'cancelled'),
       ('quarantine', 'quarantined'), ('sleep', 'suspended'), ('sleep', 'cancelled'),
-      ('sleep', 'quarantined')));
+      ('sleep', 'quarantined'), ('put_checkpoint', 'quarantined')));

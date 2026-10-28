@@ -9,16 +9,20 @@
 import pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
-import { backendPidOf, stopBackend } from './backends.ts';
+import { backendPidOf, closeConnection, stopBackend } from './backends.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
 import { INVARIANTS } from './invariant-catalog.ts';
-import { settlesWithin, sleep } from './wait.ts';
+import { settlesWithin, sleep, within } from './wait.ts';
 
 /** Each query's deadline in the fixture's checks and watches, unless `statementTimeoutMs` says otherwise. */
 export const STATEMENT_TIMEOUT_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 10_000;
 /** How long stop() gives a cancelled check, then a terminated backend, to wind down. */
 const STOP_GRACE_MS = 1_000;
+/** The client-side deadline of each control connection stop() opens to cancel or terminate the check. */
+const STOP_SIGNAL_TIMEOUT_MS = 2_000;
+/** The most stop() spends signalling the backend before it drops the connection on its side. */
+const STOP_SIGNALLING_MS = 2 * (STOP_SIGNAL_TIMEOUT_MS + STOP_GRACE_MS) + 1_000;
 
 export interface Invariant {
   /** A stable id, as in docs/spec/invariants.md. */
@@ -204,7 +208,7 @@ export class InvariantWatch {
           await sleep(intervalMs, signal);
         }
       } finally {
-        await client.end().catch(() => {});
+        await closeConnection(client);
       }
     })().catch((error: Error) => {
       // A check that failed because stop() cancelled it is no failure of the watch.
@@ -240,17 +244,26 @@ export class InvariantWatch {
     return this.#reports;
   }
 
-  /** Ends the loop without waiting on any lock. */
+  /**
+   * Ends the loop without waiting on any lock, or on the network: within about
+   * STOP_SIGNALLING_MS + 2 × STOP_GRACE_MS (9 s), even when every connection has gone into a blackhole.
+   */
   #halt(): Promise<void> {
     this.#halted ??= (async () => {
       this.#abort.abort();
       // Between checks, or in a quick one, the loop notices at once.
       if (await settlesWithin(this.#loop, 100)) return;
-      // Stuck in a query: cancel it, then terminate the backend.
+      // Stuck in a query: cancel it, then terminate the backend, each from a control connection with
+      // a deadline of its own, so one that fails or hangs can't hold up the next step.
       const pid = this.#client === undefined ? undefined : backendPidOf(this.#client);
-      if (pid !== undefined && (await stopBackend(this.#url, pid, this.#loop, STOP_GRACE_MS)) !== 'unresponsive') return;
-      // Still connecting, or a backend that won't go: drop the connection on our side.
-      await settlesWithin(this.#client?.end().catch(() => {}) ?? Promise.resolve(), STOP_GRACE_MS);
+      if (pid !== undefined) {
+        const stopping = stopBackend(this.#url, pid, this.#loop, STOP_GRACE_MS, { timeoutMs: STOP_SIGNAL_TIMEOUT_MS });
+        const outcome = await within(stopping, STOP_SIGNALLING_MS, 'signalling the check').catch(() => 'unresponsive');
+        if (outcome !== 'unresponsive') return;
+      }
+      // Still connecting, a backend that won't go, or one out of reach: drop the connection on our
+      // side, destroying its socket if it doesn't close at once.
+      if (this.#client !== undefined) await closeConnection(this.#client, STOP_GRACE_MS);
       await settlesWithin(this.#loop, STOP_GRACE_MS);
     })();
     return this.#halted;
