@@ -74,6 +74,8 @@ export class Run {
   #closed = false;
   /** The handler settled: step functions still running were left behind (abandoned). */
   #handlerSettled = false;
+  /** Step functions given up on (a timeout) that still run, with the deadline each had then. */
+  readonly #givenUp = new Map<object, bigint>();
 
   constructor(rt: Runtime, claimed: ClaimedTask, lease: Lease, claimedAtMs: number) {
     this.rt = rt;
@@ -237,6 +239,28 @@ export class Run {
       if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
     }
     this.check();
+  }
+
+  /**
+   * A step's attempt gave up on its function (a timeout) while the run goes on: the function has
+   * until the lease deadline of now to settle, however long the lease is renewed for other work;
+   * past it the lease thread ends the process (stuckHandler).
+   */
+  givenUp(work: Promise<unknown>): void {
+    const key = {};
+    this.#givenUp.set(key, this.lease.stuckAtUs());
+    this.#publishBodies();
+    const done = (): void => {
+      this.#givenUp.delete(key);
+      this.#publishBodies();
+    };
+    work.then(done, done);
+  }
+
+  #publishBodies(): void {
+    let earliest = 0n;
+    for (const at of this.#givenUp.values()) if (earliest === 0n || at < earliest) earliest = at;
+    this.lease.setBodiesDeadline(earliest);
   }
 
   /** No step is in flight and no step function runs. */

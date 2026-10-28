@@ -30,7 +30,7 @@ import pg from 'pg';
 
 import {
   ABANDONED, ACTIVE, CANCEL_REQUESTED, DEADLINE, EXIT_LEASE_THREAD_FAILED, EXIT_STUCK_HANDLER, FINISHING, type FromKeeper, genOf, IDLE,
-  type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases, stateOf, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched,
+  type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases, stateOf, stuckAfterUs, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched,
 } from './lease-shared.ts';
 import { isTransient, sqlstate, transientDelay } from './dberrors.ts';
 import { describeThrown } from './safe.ts';
@@ -47,14 +47,14 @@ interface Held {
 const init = workerData as KeeperInit;
 const port = parentPort;
 if (port === null) throw new Error('keeper-thread.ts runs as a worker thread');
-const { words, running, renewed, grace } = sharedLeases(init.buffer, init.slots);
+const { words, running, renewed, grace, bodies } = sharedLeases(init.buffer, init.slots);
 const intervalMs = init.leaseMs / 3;
 const callTimeoutMs = intervalMs * 0.9;
 const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
 // A handler still running this long after the last renewal was sent could outlive the lease. The
 // margin left before the lease deadline is what exitProcess may spend.
 const marginMs = Math.min(250, init.leaseMs / 10);
-const stuckUs = BigInt(Math.floor((init.leaseMs - marginMs) * 1000));
+const stuckUs = stuckAfterUs(init.leaseMs);
 /** The steps of exitProcess: the main thread's own exit, then the inspector's, then SIGKILL. */
 const exitStepMs = Math.max(20, Math.floor(marginMs / 3));
 // Lets this thread run code in the main thread even while synchronous code blocks it (absent from
@@ -159,6 +159,9 @@ const watchdog = setInterval(() => {
         const until = Atomics.load(grace, lease.slot);
       if (now - since >= stuckUs) stuck(lease, `lease not renewed for ${(Number(now - since) / 1e6).toFixed(2)} s and its handler still runs after the abort`);
       else if (until !== 0n && now >= until) stuck(lease, `its handler still runs ${SUSPENSION_GRACE_MS / 1000} s after the engine let go of the lease (a suspension)`);
+      else if (Atomics.load(bodies, lease.slot) !== 0n && now >= Atomics.load(bodies, lease.slot)) {
+        stuck(lease, 'a step function still runs after its timeout, past the lease deadline it had then');
+      }
     }
   }
   for (const slot of zombies) {

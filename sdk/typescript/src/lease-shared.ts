@@ -84,6 +84,8 @@ export interface SharedLeases {
   readonly renewed: BigInt64Array;
   /** Monotonic microseconds by which user code must have settled once the engine let go of the lease (a suspension); 0 if none. */
   readonly grace: BigInt64Array;
+  /** Monotonic microseconds by which step functions given up on (a timeout) must have settled; 0 if none runs. */
+  readonly bodies: BigInt64Array;
 }
 
 export function sharedLeases(buffer: SharedArrayBuffer, slots: number): SharedLeases {
@@ -92,11 +94,17 @@ export function sharedLeases(buffer: SharedArrayBuffer, slots: number): SharedLe
     running: new Int32Array(buffer, slots * 4, slots),
     renewed: new BigInt64Array(buffer, slots * 8, slots),
     grace: new BigInt64Array(buffer, slots * 16, slots),
+    bodies: new BigInt64Array(buffer, slots * 24, slots),
   };
 }
 
 export function sharedBytes(slots: number): number {
-  return slots * 24;
+  return slots * 32;
+}
+
+/** How long after the last renewal was sent user code may still run: the lease, less a margin. */
+export function stuckAfterUs(leaseMs: number): bigint {
+  return BigInt(Math.floor((leaseMs - Math.min(250, leaseMs / 10)) * 1000));
 }
 
 /**

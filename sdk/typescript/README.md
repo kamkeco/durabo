@@ -141,7 +141,9 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   aborted (a step timeout aborts only that attempt; a lost lease, a cancellation or a stop abort the
   handler) or settles, and for the step functions it starts meanwhile. Aborted code, and step
   functions a settled handler left behind (one that outlived its step's timeout, a step nobody
-  awaited), keep no lease alive: they have until the current lease deadline to settle.
+  awaited), keep no lease alive: they have until the current lease deadline to settle. A step
+  function given up on by its timeout gets the deadline the lease had then, even while the handler
+  goes on and keeps the lease renewed.
 - **Stuck handlers:** a handler or a step function can ignore its `AbortSignal`, and synchronous code
   can't be preempted. If such code still runs at its local lease deadline, the process exits with
   status 70, so none of it runs once another worker can take over, and the task is retried

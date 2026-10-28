@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
+import { attempts, dbNow, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
 
 const stuck = (lease: number, ...more: string[]): string[] => ['--queues', 'stuck', '--lease', String(lease), '--concurrency', '1', '--poll', '100', '--abandon', '500', ...more];
 
@@ -26,7 +26,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
 
     const exit = await a.waitForExit({ timeoutMs: 10_000 });
     expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    // Whichever rule sees it first: the lease's own deadline, or the one the step's function had at its timeout.
+    expect(a.output()).toMatch(/(lease not renewed for \S+ s and its handler still runs after the abort|a step function still runs after its timeout, past the lease deadline it had then); exiting the process with status 70/);
     expect((await taskEffects(fx, id)).find((e) => e.effect.endsWith('/caught'))?.detail).toBe('StepTimeoutError');
 
     // The lease expires and another worker runs the task again.
@@ -34,6 +35,24 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ 'hangs/start@1': 1, 'caught/done@1': 1, 'hangs/start@2': 1 });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test("a timed-out step's function gets the lease deadline it had then, though the handler's later work keeps renewing", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(2000), { name: 'ts-given-up' });
+    const id = await enqueue(db, 'stuck', 'timeout_retry', {});
+    const busy = await waitForEffect(fx, id, 'busy', { phase: 'start', attempt: 1 });
+
+    // The retry succeeded and the 6 s step runs, renewed; the first attempt's function still runs.
+    const exit = await a.waitForExit({ timeoutMs: 10_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/a step function still runs after its timeout, past the lease deadline it had then; exiting the process with status 70/);
+    const hung = (await taskEffects(fx, id)).find((e) => e.effect.endsWith('/hangs') && e.phase === 'start1');
+    expect((await dbNow(db)).getTime() - (hung?.at.getTime() ?? 0)).toBeLessThan(4_000); // not when busy ends
+    expect(busy.attempt).toBe(1);
+
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'hangs/start1@1': 1, 'hangs/start2@1': 1, 'busy/start@1': 1, 'busy/start@2': 1 });
   });
 
   test('a handler still running 1 s after its suspension ends the process with status 70, long before its lease deadline', { timeout: 120_000 }, async ({ db, fx, typescript }) => {

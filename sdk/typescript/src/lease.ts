@@ -9,7 +9,7 @@ import type pg from 'pg';
 import { describe, type Logger } from './log.ts';
 import {
   ACTIVE, DEADLINE, DONE, EXIT_LEASE_THREAD_FAILED, FINISHING, FREE, type FromKeeper, genOf, IDLE, type KeeperInit, LOST, monoUs, REASON_OF,
-  type Reason, sharedBytes, sharedLeases, stateOf, STOPPING, type StuckHandler, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched, word,
+  type Reason, sharedBytes, sharedLeases, stateOf, STOPPING, stuckAfterUs, type StuckHandler, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched, word,
 } from './lease-shared.ts';
 
 /** One claimed task's lease, as this process knows it. */
@@ -85,6 +85,16 @@ export class Lease {
     if (this.#mine()) Atomics.compareExchange(this.#leases.grace, this.slot, 0n, until);
   }
 
+  /** When user code given up on now must have settled: the current lease deadline, less the margin. */
+  stuckAtUs(): bigint {
+    return Atomics.load(this.#leases.renewed, this.slot) + stuckAfterUs(this.#leases.leaseMs);
+  }
+
+  /** The earliest deadline of the step functions given up on that still run, or 0n for none. */
+  setBodiesDeadline(us: bigint): void {
+    if (this.#mine()) Atomics.store(this.#leases.bodies, this.slot, us);
+  }
+
   #mine(): boolean {
     return genOf(Atomics.load(this.#leases.words, this.slot)) === (this.gen & 0x0fffffff);
   }
@@ -106,6 +116,7 @@ export class Leases {
   readonly running: Int32Array;
   readonly renewed: BigInt64Array;
   readonly grace: BigInt64Array;
+  readonly bodies: BigInt64Array;
   readonly leaseMs: number;
   readonly #deadlineUs: bigint;
   readonly #options: LeasesOptions;
@@ -122,7 +133,7 @@ export class Leases {
     this.leaseMs = options.leaseMs;
     this.#deadlineUs = BigInt(Math.floor((options.leaseMs * 2000) / 3));
     this.#buffer = new SharedArrayBuffer(sharedBytes(options.slots));
-    ({ words: this.words, running: this.running, renewed: this.renewed, grace: this.grace } = sharedLeases(this.#buffer, options.slots));
+    ({ words: this.words, running: this.running, renewed: this.renewed, grace: this.grace, bodies: this.bodies } = sharedLeases(this.#buffer, options.slots));
     this.#gens = new Array<number>(options.slots).fill(0);
     for (let slot = options.slots - 1; slot >= 0; slot -= 1) this.#free.push(slot);
   }
@@ -164,6 +175,7 @@ export class Leases {
     this.#gens[slot] = gen;
     Atomics.store(this.renewed, slot, sentAtUs);
     Atomics.store(this.grace, slot, 0n);
+    Atomics.store(this.bodies, slot, 0n);
     Atomics.store(this.running, slot, IDLE);
     Atomics.store(this.words, slot, word(gen, ACTIVE));
     this.#post({ t: 'add', slot, gen, taskId, epoch, token });

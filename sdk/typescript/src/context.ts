@@ -218,13 +218,18 @@ export class Context {
       if (this.signal.aborted) onAbort();
       else this.signal.addEventListener('abort', onAbort, { once: true });
     }));
+    let work: Promise<T> | undefined;
+    let settled = false;
     try {
-      const work = this.#run.invoke(() => fn({ signal, attempt: o.attempt, idempotencyKey: o.key }), true);
+      work = this.#run.invoke(() => fn({ signal, attempt: o.attempt, idempotencyKey: o.key }), true);
+      work.then(() => (settled = true), () => (settled = true)); // before the race's own reaction
       return await Promise.race([work, ...races]);
     } finally {
       clearTimeout(timer);
       if (onAbort !== undefined) this.signal.removeEventListener('abort', onAbort);
       local.abort(new Error('the step attempt is over'));
+      // Given up on while the run goes on (a timeout): it no longer keeps the lease alive (R4).
+      if (work !== undefined && !settled && this.#run.halt === null) this.#run.givenUp(work);
     }
   }
 
