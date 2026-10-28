@@ -163,12 +163,13 @@ export function backlogId(series: number, g: number): string {
 }
 
 /**
- * Inserts rows from + 1 to to of a backlog, straight into ripresa.tasks, 100,000 rows a statement:
- * a longer transaction would hold back pruning in the whole cluster, and with it HOT renewals.
+ * Inserts rows from + 1 to to of a backlog, straight into ripresa.tasks, 25,000 rows a statement:
+ * a long transaction would hold back pruning in the whole cluster, and with it the HOT renewals
+ * of tests running beside this one.
  */
 export async function growBacklog(client: pg.Client, b: Backlog, from: number, to: number): Promise<void> {
-  for (let start = from; start < to; start += 100_000) {
-    await insertBacklog(client, b, start, Math.min(to, start + 100_000));
+  for (let start = from; start < to; start += 25_000) {
+    await insertBacklog(client, b, start, Math.min(to, start + 25_000));
   }
 }
 
