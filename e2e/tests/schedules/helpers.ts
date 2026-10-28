@@ -28,7 +28,9 @@ export interface ScheduleInfo {
   last_task_id: string | null;
   fired: string;
   overlapped: string;
+  dropped: string;
   missed_through: Date | null;
+  handled_through: Date | null;
   error: Record<string, unknown> | null;
   created_at: Date;
   updated_at: Date;

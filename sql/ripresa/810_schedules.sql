@@ -39,10 +39,12 @@ create table ripresa.schedules (
   -- waiting), and never fires again. Resume and timing edits restart after it, even when the clock
   -- has gone back and retention has removed the occurrences and their keys. Only ever advances.
   handled_through timestamptz,
-  -- Occurrences created; due ones not created because an earlier one was unfinished (overlap) or
-  -- a waiting one was dropped by pause; and the latest one dropped as missed.
+  -- Occurrences created; due ones not created because an earlier one was unfinished (overlap);
+  -- ones dropped otherwise: a waiting one that a pause or a new definition dropped, or one whose
+  -- key another task held; and the latest one dropped as missed.
   fired bigint not null default 0,
   overlapped bigint not null default 0,
+  dropped bigint not null default 0,
   missed_through timestamptz,
   -- Why tick quarantined it: {"type": "maintenance_error", "job", "sqlstate", "message"}.
   error jsonb,

@@ -13,7 +13,8 @@ $$;
 -- Creates or changes one schedule. Status: created, updated, unchanged, or conflict when it
 -- belongs to another owner (nothing changes). A changed time spec (cron, every_ms, anchor,
 -- time_zone) restarts the schedule from now; a quarantined schedule whose definition changes is
--- active again. Paused stays paused. The queue is created now if it doesn't exist, so tick never
+-- active again. Any change drops a waiting occurrence (counted in dropped), so the next one is
+-- the new definition's, never the old one's fire time with the new task. Paused stays paused. The queue is created now if it doesn't exist, so tick never
 -- has to create one (and wait for a producer creating the same).
 -- Every time it computes or records is read from ripresa.fence_now() after its last wait (the
 -- schedule's lock, the queue's creation, a concurrent creation of the same name), never from the
@@ -73,7 +74,9 @@ begin
     state = case when s.state = 'quarantined' then 'active' else s.state end,
     error = case when s.state = 'quarantined' then null else s.error end,
     next_fire_at = v_next,
-    due_at = least(v_next, case when s.pending_fire_at is not null then v_now end),
+    pending_fire_at = null, pending_since = null,
+    dropped = s.dropped + (s.pending_fire_at is not null)::int,
+    due_at = v_next,
     updated_at = v_now
   where s.name = p_name;
   perform ripresa.audit('put_schedule', null, null, jsonb_build_object(
@@ -207,7 +210,7 @@ begin
   end if;
   update ripresa.schedules as s set
     state = 'paused', pending_fire_at = null, pending_since = null,
-    overlapped = s.overlapped + (s.pending_fire_at is not null)::int, updated_at = ripresa.fence_now()
+    dropped = s.dropped + (s.pending_fire_at is not null)::int, updated_at = ripresa.fence_now()
   where s.name = p_name;
   perform ripresa.audit('pause_schedule', null, v_opts.o_on_behalf_of,
     jsonb_build_object('schedule', p_name, 'from', v_s.state, 'reason', v_opts.o_reason));

@@ -13,7 +13,9 @@ create type ripresa.schedule_info as (
   last_task_id uuid,
   fired bigint,
   overlapped bigint,
+  dropped bigint,
   missed_through timestamptz,
+  handled_through timestamptz,
   error jsonb,
   created_at timestamptz,
   updated_at timestamptz
@@ -26,7 +28,8 @@ language sql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
   select s.name, s.owner, s.state, s.spec, s.next_fire_at, s.pending_fire_at, s.last_fire_at,
-         s.last_task_id, s.fired, s.overlapped, s.missed_through, s.error, s.created_at, s.updated_at
+         s.last_task_id, s.fired, s.overlapped, s.dropped, s.missed_through, s.handled_through, s.error,
+         s.created_at, s.updated_at
   from ripresa.schedules as s
   where s.name = p_name
 $$;
@@ -38,7 +41,8 @@ language sql stable security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
   select s.name, s.owner, s.state, s.spec, s.next_fire_at, s.pending_fire_at, s.last_fire_at,
-         s.last_task_id, s.fired, s.overlapped, s.missed_through, s.error, s.created_at, s.updated_at
+         s.last_task_id, s.fired, s.overlapped, s.dropped, s.missed_through, s.handled_through, s.error,
+         s.created_at, s.updated_at
   from ripresa.schedules as s
   where p_owner is null or s.owner = p_owner
   order by s.name
