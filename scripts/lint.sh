@@ -38,7 +38,7 @@ in_dir() {
 
 # The Node version the e2e suite runs on (see scripts/e2e.sh).
 use_node() {
-  if node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a >= 25 || (a === 24 && b >= 8) || (a === 22 && b >= 22) ? 0 : 1)' 2>/dev/null; then
+  if node -e 'const [a, b, c] = process.versions.node.split(".").map(Number); process.exit(a >= 25 || (a === 24 && b >= 8) || (a === 22 && (b > 22 || (b === 22 && c >= 3))) ? 0 : 1)' 2>/dev/null; then
     return 0
   fi
   local nvm_dir=${NVM_DIR:-$HOME/.nvm}

@@ -81,9 +81,10 @@ case $subject in
   *)
     # spec: the specification and the TLA+ models (docs/spec, specs/).
     types='build|chore|ci|docs|feat|fix|perf|refactor|revert|spec|style|test'
-    if ! printf '%s\n' "$subject" | grep -Eq "^($types)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]]"; then
+    if ! printf '%s\n' "$subject" | grep -Eq "^($types)(\([a-z0-9][a-z0-9._/-]*(, ?[a-z0-9][a-z0-9._/-]*)*\))?!?: [^[:space:]]"; then
       problem "the subject isn't a Conventional Commit, \"type(scope): description\", where the
-    type is one of build, chore, ci, docs, feat, fix, perf, refactor, revert, spec, style or test"
+    type is one of build, chore, ci, docs, feat, fix, perf, refactor, revert, spec, style or test,
+    and several scopes are separated by commas"
     fi
     ;;
 esac

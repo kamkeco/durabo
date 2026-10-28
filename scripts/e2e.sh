@@ -8,7 +8,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-if ! node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a >= 25 || (a === 24 && b >= 8) || (a === 22 && b >= 22) ? 0 : 1)' 2>/dev/null; then
+if ! node -e 'const [a, b, c] = process.versions.node.split(".").map(Number); process.exit(a >= 25 || (a === 24 && b >= 8) || (a === 22 && (b > 22 || (b === 22 && c >= 3))) ? 0 : 1)' 2>/dev/null; then
   nvm_dir=${NVM_DIR:-$HOME/.nvm}
   if [ -s "$nvm_dir/nvm.sh" ]; then
     # shellcheck disable=SC1091

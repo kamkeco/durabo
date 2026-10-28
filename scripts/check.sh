@@ -13,7 +13,7 @@ cd "$root"
 # Select Node here, first: nvm use in a child process (lint.sh, e2e.sh) can't change this shell's
 # PATH, and the TypeScript build below runs in this shell. The children inherit the choice.
 node_ok() {
-  node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a >= 25 || (a === 24 && b >= 8) || (a === 22 && b >= 22) ? 0 : 1)' 2>/dev/null
+  node -e 'const [a, b, c] = process.versions.node.split(".").map(Number); process.exit(a >= 25 || (a === 24 && b >= 8) || (a === 22 && (b > 22 || (b === 22 && c >= 3))) ? 0 : 1)' 2>/dev/null
 }
 if ! node_ok; then
   nvm_dir=${NVM_DIR:-$HOME/.nvm}
