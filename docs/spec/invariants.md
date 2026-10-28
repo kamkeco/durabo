@@ -16,7 +16,7 @@ Table and column names follow the engine's schema on `ws/engine-core` (commit 93
 | # | Invariant | Kind | SQL check | TLA+ property |
 |---|---|---|---|---|
 | I1 | at most one live lease per task; only the current epoch changes a running task | state + step | yes | `LeaseFencing!AtMostOneLiveLease`, `LeaseFencing!OnlyCurrentEpochWrites` |
-| I2 | no checkpoint commits without the current epoch, checked under the row lock | step | yes | `LeaseFencing!CheckpointsFenced` |
+| I2 | a checkpoint is written either by the lease holder through the fence, or by a wait's resolver for exactly one open registration of that wait | step + history | yes (resolver rows: E06 tables) | `LeaseFencing!CheckpointsFenced` |
 | I3 | every wait resolves exactly once with a recorded outcome, and every replay sees it | state + history | yes (E06 tables) | `WaitMailbox!WaitResolvedOnce`, `WaitMailbox!NoLostWakeup`, `WaitMailbox!ReplaySeesOutcome`, `ChildCancel!ParentWokenOnce` |
 | I4 | no task runs before its `run_at` by the database clock | state + history | yes | `LeaseFencing!NoRunBeforeDue` |
 | I5 | epochs only increase; suspending or releasing never uses up a retry | state + step | yes | `LeaseFencing!EpochMonotonic`, `LeaseFencing!FailuresCountOnlyFailures` |
@@ -56,34 +56,70 @@ WHERE (t.state = 'running') IS DISTINCT FROM (a.task_id IS NOT NULL)
 
 For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lease_token)` and result. After a run, every call that returned something other than `lease_lost` must have used the epoch current when it committed, and every call made with an older epoch must have returned `lease_lost` with the task row and checkpoints unchanged (compare `xmin` and the checkpoint set before and after).
 
-## I2 · Checkpoints are fenced
+## I2 · Checkpoints are fenced, or resolve one registered wait
 
-**Statement.** A checkpoint row `(task_id, seq)` commits only in a transaction that holds the task's row lock and, under it, passed the fence of I1(2), so its writer's epoch is the epoch of a `running` attempt at that moment. Once committed, the row's `kind`, `name` and `value` never change (first write wins); a later write with the same kind and name returns `exists` with the stored value, and with a different kind or name returns `conflict`.
+**Statement.** Every checkpoint row `(task_id, seq)` records who wrote it, in `written_by`, and with which `epoch`. There are exactly two writers:
 
-**Kind.** Step (fence); history (immutability).
+1. **Holder rows** (`written_by = 'holder'`): `put_checkpoint`, `sleep`, and every durable operation the lease holder records itself (a `spawn`, a `send`, a wait that resolves at once). Such a row commits only in a transaction that holds the task's row lock and, under it, passed the fence of I1(2). Its `epoch` is the epoch of the attempt that was `running` at that moment, and its `created_at` is `ripresa.fence_now()` sampled under that lock, so it falls within that attempt's lifetime.
+2. **Resolver rows** (`written_by = 'resolver'`, E06, provisional): the outcome of a wait that an attempt registered when it ended `waiting` (T10). The wait's resolver (a `send`, a child's final transition, `tick`'s wait-deadline job, or `cancel`: T11a, T11b, T11c) writes it in a transaction that holds the *waiting* task's row lock and finds that registration still open, and closes the registration in the same transaction. The row carries the registering attempt's epoch, not the resolver's, and is written after that attempt ended. Each registration `(task_id, seq, epoch)` is resolved by at most one row, and each resolver row resolves exactly one registration. A registration dropped without an outcome (quarantine, a start or total deadline: T13, T18) gets no row; the resumed task registers the wait again at the same `seq` under a new epoch.
 
-**SQL check**, assuming a server clock that does not run backwards:
+Once committed, a row never changes (first write wins): a later holder write to the same `seq` with the same kind and name returns `exists` with the stored value, and with a different kind or name returns `conflict`. Rows are deleted only with their task (retention, T22) or by `continue_as_new` (E06), never one by one.
+
+**Kind.** Step (the fence; the resolution); history (immutability).
+
+**SQL check.** Every timestamp involved is a `ripresa.fence_now()` sample taken under the task's row lock (state-machine §5), and transactions on one task take that lock one at a time, so on a database clock that doesn't run backwards their samples are in commit order. A backward clock jump breaks that order, and these queries can then report rows that were written correctly (failure-model, clock jumps).
 
 ```sql
--- A checkpoint whose epoch has no attempt, or that was written outside its
--- attempt's lifetime.
+-- A holder row whose epoch has no attempt, or written outside that attempt's lifetime.
 SELECT c.task_id, c.seq, c.epoch
 FROM ripresa.checkpoints c
 LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
-WHERE a.task_id IS NULL
-   OR c.created_at < a.started_at
-   OR c.created_at > coalesce(a.ended_at, 'infinity');
+WHERE c.written_by = 'holder'
+  AND (a.task_id IS NULL
+       OR c.created_at < a.started_at
+       OR c.created_at > coalesce(a.ended_at, 'infinity'));
+
+-- A resolver row that doesn't resolve exactly one registration of its epoch: the attempt
+-- of that epoch didn't end `waiting`, or ended after the row was written; one of its holder
+-- rows sits at or after the row's seq (a wait is its attempt's last operation); another
+-- resolver row has the same epoch; or a wait at that epoch or seq is still open.
+SELECT c.task_id, c.seq, c.epoch
+FROM ripresa.checkpoints c
+LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
+WHERE c.written_by = 'resolver'
+  AND (a.task_id IS NULL
+       OR a.outcome IS DISTINCT FROM 'waiting'
+       OR c.created_at < a.ended_at
+       OR EXISTS (SELECT 1 FROM ripresa.checkpoints h
+                  WHERE h.task_id = c.task_id AND h.epoch = c.epoch
+                    AND h.written_by = 'holder' AND h.seq >= c.seq)
+       OR EXISTS (SELECT 1 FROM ripresa.checkpoints r
+                  WHERE r.task_id = c.task_id AND r.epoch = c.epoch
+                    AND r.written_by = 'resolver' AND r.seq <> c.seq)
+       OR EXISTS (SELECT 1 FROM ripresa.waits w
+                  WHERE w.task_id = c.task_id AND (w.epoch = c.epoch OR w.seq = c.seq)));
+
+-- Any other provenance.
+SELECT task_id, seq, written_by FROM ripresa.checkpoints
+WHERE written_by IS NULL OR written_by NOT IN ('holder', 'resolver');
 ```
 
-Immutability: snapshot `ripresa.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed:
+The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open. After the wait is resolved its `seq` is no longer stored apart from the row itself, so the query checks it indirectly: no holder row of the registering attempt at or after it, and at most one resolver row per registering epoch. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both.
+
+Immutability: snapshot `ripresa.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed or disappeared while its task still exists:
 
 ```sql
 SELECT s.task_id, s.seq FROM saved s
-JOIN ripresa.checkpoints c USING (task_id, seq)
-WHERE (c.kind, c.name, c.value) IS DISTINCT FROM (s.kind, s.name, s.value);
+LEFT JOIN ripresa.checkpoints c USING (task_id, seq)
+WHERE (c.task_id IS NULL AND EXISTS (SELECT 1 FROM ripresa.tasks t WHERE t.id = s.task_id))
+   OR (c.task_id IS NOT NULL
+       AND (c.kind, c.name, c.value, c.epoch, c.written_by)
+           IS DISTINCT FROM (s.kind, s.name, s.value, s.epoch, s.written_by));
 ```
 
-Absurd writes checkpoints without checking the lease; pgtask checks its fence without locking the task row, so a takeover can commit between the check and the write. The broken variant `LeaseFencingNoLock` reproduces the second fault.
+A scenario that uses `continue_as_new` must take a new snapshot after it, since that deletes the task's rows on purpose.
+
+Absurd writes checkpoints without checking the lease; pgtask checks its fence without locking the task row, so a takeover can commit between the check and the write. The broken variants `LeaseFencingNoFence` and `LeaseFencingNoLock` reproduce both faults. The resolver half has no lease to check: what makes it safe is the waiting task's row lock and the open registration, the protocol `WaitMailbox` models (`NoLostWakeup`, with its two broken variants).
 
 ## I3 · Waits resolve exactly once (E06, provisional)
 

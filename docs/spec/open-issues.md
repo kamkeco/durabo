@@ -87,7 +87,7 @@ A handler whose result exceeds 1 MiB, or whose error exceeds 64 KiB or isn't an 
 
 ## OI-13 · Checkpoints don't record the writing epoch
 
-`checkpoints()` returns `(seq, kind, name, value, created_at)`. Without the epoch of the attempt that wrote each row, invariant I2 (no checkpoint without the current epoch) can only be checked by a workbench that logged every call. **Proposal:** store `epoch` on each checkpoint row (internal; `checkpoints()` may return it too), so [invariants.md I2](invariants.md#i2--checkpoints-are-fenced) is a plain query.
+`checkpoints()` returns `(seq, kind, name, value, created_at)`. Without the epoch of the attempt that wrote each row, invariant I2 (no checkpoint without the current epoch) can only be checked by a workbench that logged every call. **Proposal:** store `epoch` on each checkpoint row (internal; `checkpoints()` may return it too), so [invariants.md I2](invariants.md#i2--checkpoints-are-fenced-or-resolve-one-registered-wait) is a plain query.
 
 ## OI-14 · Outages burn attempts
 

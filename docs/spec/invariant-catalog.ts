@@ -37,17 +37,48 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i1--one-live-lease-and-only-the-current-epoch-writes`,
   },
   {
+    // written_by is E06's column: read through to_jsonb so the query also runs on the core engine,
+    // where every row is a holder row. Timestamps are fence_now() samples taken under the task's
+    // row lock, so they are in commit order on a database clock that doesn't run backwards.
     id: 'I2',
-    title: 'every checkpoint was written by an attempt of its task, while that attempt was running',
+    title: 'every holder checkpoint was written by an attempt of its task, while that attempt was running',
+    violations: [
+      `SELECT c.task_id, c.seq, c.epoch, c.created_at, a.started_at, a.ended_at
+         FROM ripresa.checkpoints c
+         LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
+        WHERE coalesce(to_jsonb(c) ->> 'written_by', 'holder') = 'holder'
+          AND (a.task_id IS NULL
+               OR c.created_at < a.started_at
+               OR c.created_at > coalesce(a.ended_at, 'infinity'))`,
+      `SELECT c.task_id, c.seq, to_jsonb(c) ->> 'written_by' AS written_by
+         FROM ripresa.checkpoints c
+        WHERE coalesce(to_jsonb(c) ->> 'written_by', 'holder') NOT IN ('holder', 'resolver')`,
+    ],
+    requires: ['ripresa.checkpoints', 'ripresa.attempts'],
+    source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
+  },
+  {
+    // E06, provisional: needs ripresa.waits, which holds a wait exactly while it is open.
+    id: 'I2r',
+    title: 'every resolver checkpoint resolves exactly one registration of its epoch, after that attempt ended',
     violations: `
-      SELECT c.task_id, c.seq, c.epoch, c.created_at, a.started_at, a.ended_at
+      SELECT c.task_id, c.seq, c.epoch, c.created_at, a.outcome, a.ended_at
         FROM ripresa.checkpoints c
         LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
-       WHERE a.task_id IS NULL
-          OR c.created_at < a.started_at
-          OR c.created_at > coalesce(a.ended_at, 'infinity')`,
-    requires: ['ripresa.checkpoints', 'ripresa.attempts'],
-    source: `${spec}#i2--checkpoints-are-fenced`,
+       WHERE to_jsonb(c) ->> 'written_by' = 'resolver'
+         AND (a.task_id IS NULL
+              OR a.outcome IS DISTINCT FROM 'waiting'
+              OR c.created_at < a.ended_at
+              OR EXISTS (SELECT 1 FROM ripresa.checkpoints h
+                          WHERE h.task_id = c.task_id AND h.epoch = c.epoch AND h.seq >= c.seq
+                            AND coalesce(to_jsonb(h) ->> 'written_by', 'holder') = 'holder')
+              OR EXISTS (SELECT 1 FROM ripresa.checkpoints r
+                          WHERE r.task_id = c.task_id AND r.epoch = c.epoch AND r.seq <> c.seq
+                            AND to_jsonb(r) ->> 'written_by' = 'resolver')
+              OR EXISTS (SELECT 1 FROM ripresa.waits w
+                          WHERE w.task_id = c.task_id AND (w.epoch = c.epoch OR w.seq = c.seq)))`,
+    requires: ['ripresa.checkpoints', 'ripresa.attempts', 'ripresa.waits'],
+    source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
     id: 'I4',
