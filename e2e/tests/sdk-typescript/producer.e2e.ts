@@ -1,6 +1,11 @@
 // The TypeScript SDK's producer API, run as a separate process the way an application would: enqueue
 // inside the caller's transaction, client-side value-profile checks, enqueueMany, results and migrate.
 
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { REPO_ROOT } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { taskState } from './support.ts';
 
@@ -118,6 +123,25 @@ test.describe('typescript sdk: producers', () => {
       timeout: { name: 'ResultTimeoutError', message: expect.stringMatching(/isn't finished after 300 ms \(state scheduled\)/) },
       info: { state: 'scheduled', queue: 'slots', task: 'hold' },
     });
+  });
+
+  test('a serialization failure inside an engine file reruns the whole install', { timeout: 90_000 }, async ({ db, typescript }) => {
+    // The engine's files, after one that fails with 40001 the first time (a sequence counts: it
+    // isn't rolled back with the install).
+    const dir = mkdtempSync(join(tmpdir(), 'ripresa-sql-'));
+    try {
+      cpSync(join(REPO_ROOT, 'sql', 'ripresa'), dir, { recursive: true });
+      writeFileSync(join(dir, '0000_flaky.sql'), "do $$ begin if nextval('public.rv_flaky') = 1 then raise exception 'injected serialization failure' using errcode = '40001'; end if; end $$;\n");
+      await db.query('drop schema ripresa_v1 cascade');
+      await db.query('drop schema ripresa cascade');
+      await db.query('create sequence public.rv_flaky');
+      const run = await typescript.run('producer.ts', ['migrate'], { env: { RIPRESA_SQL_DIR: dir } });
+      expect(lastJson(run.stdout)).toEqual({ installed: true });
+      expect(await db.one('select last_value::int as n from public.rv_flaky')).toEqual({ n: 2 });
+      expect(await db.one('select protocol from ripresa.installation')).toEqual({ protocol: 1 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('migrate installs the engine when absent, keeps a compatible one, and refuses others', { timeout: 90_000 }, async ({ db, typescript }) => {

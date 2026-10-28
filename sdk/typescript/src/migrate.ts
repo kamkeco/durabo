@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 import type pg from 'pg';
 
+import { isTransient } from './dberrors.ts';
 import { ProtocolMismatchError, RipresaError } from './errors.ts';
 import { PROTOCOL } from './profile.ts';
 import { PROTOCOL_RANGE } from './sql.ts';
@@ -116,6 +117,8 @@ export async function migrate(client: pg.ClientBase, options: MigrateOptions = {
       try {
         await client.query(text);
       } catch (err) {
+        // 40001 and 40P01 stay themselves, so the caller reruns the whole install (re-review R2).
+        if (isTransient(err)) throw err;
         throw new RipresaError(`sql/ripresa/${name}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
       }
     }
