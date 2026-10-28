@@ -106,12 +106,28 @@ export function checkHeaders(field: string, value: unknown): Record<string, stri
     throw new ValueProfileError(field, 'must be an object of string to string');
   }
   const out: Record<string, string> = {};
-  for (const [key, item] of Object.entries(value)) {
+  for (const key of read(field, () => Object.keys(value))) {
+    const item = read(`${field}.${key}`, () => (value as Record<string, unknown>)[key]);
     if (typeof item !== 'string') throw new ValueProfileError(`${field}.${key}`, 'must be a string');
-    out[key] = item;
+    own(out, key, item); // an own __proto__ key stays a key
   }
   encodeJson(field, out, MAX_HEADERS_BYTES);
   return out;
+}
+
+/** Defines an own enumerable property: assignment would set the prototype for `__proto__`. */
+function own(target: object, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
+/** Runs `get` (a getter, a toJSON method, a proxy trap); a throw becomes a ValueProfileError for `path`. */
+function read<T>(path: string, get: () => T, what = 'reading it threw (a getter or a proxy trap)'): T {
+  try {
+    return get();
+  } catch (err) {
+    if (err instanceof ValueProfileError) throw err;
+    throw new ValueProfileError(path, what);
+  }
 }
 
 /**
@@ -120,10 +136,11 @@ export function checkHeaders(field: string, value: unknown): Record<string, stri
  * surrogates; numbers finite, and integers within ±(2^53 − 1); no BigInt, Map, Set, function or
  * symbol (encode them yourself); a Date must be valid (it becomes ISO 8601 text with Z); and at
  * most `maxBytes` as PostgreSQL writes the jsonb out. `undefined` follows JSON.stringify: absent in
- * an object, null in an array or at the top.
+ * an object, null in an array or at the top; so does an array's hole (null). A getter, a toJSON
+ * method or a proxy trap that throws is a ValueProfileError too.
  */
 export function encodeJson(field: string, value: unknown, maxBytes = MAX_JSON_BYTES): string {
-  const state = { extra: 0, seen: new Set<object>() };
+  const state = { extra: 0, seen: new Set<object>(), maxBytes };
   const text = write(field, value, 0, state, '') ?? 'null';
   const bytes = utf8Bytes(text) + state.extra;
   if (bytes > maxBytes) throw new ValueProfileError(field, `must be at most ${maxBytes} bytes as JSON text (got ${bytes})`);
@@ -139,12 +156,17 @@ interface WriteState {
   /** Bytes PostgreSQL's jsonb text has beyond ours: a space after each ':' and ',', expanded exponents. */
   extra: number;
   seen: Set<object>;
+  readonly maxBytes: number;
 }
 
 function write(path: string, value: unknown, level: number, state: WriteState, key: string): string | undefined {
-  if (value !== null && typeof value === 'object' && typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-    if (value instanceof Date && Number.isNaN(value.getTime())) throw new ValueProfileError(path, 'is an invalid Date');
-    value = (value as { toJSON(key: string): unknown }).toJSON(key);
+  if (value !== null && typeof value === 'object') {
+    const subject = value;
+    const toJSON = read(path, () => (subject as { toJSON?: unknown }).toJSON);
+    if (typeof toJSON === 'function') {
+      if (read(path, () => subject instanceof Date && Number.isNaN(subject.getTime()))) throw new ValueProfileError(path, 'is an invalid Date');
+      value = read(path, () => (toJSON as (key: string) => unknown).call(subject, key), 'its toJSON method threw');
+    }
   }
   switch (typeof value) {
     case 'undefined':
@@ -167,21 +189,29 @@ function write(path: string, value: unknown, level: number, state: WriteState, k
   if (value === null) return 'null';
   const obj = value as object;
   if (level >= MAX_DEPTH) throw new ValueProfileError(path, `must not nest deeper than ${MAX_DEPTH} levels`);
-  if (obj instanceof Map || obj instanceof Set || obj instanceof WeakMap || obj instanceof WeakSet) {
-    throw new ValueProfileError(path, `is a ${obj.constructor.name}, which JSON.stringify would turn into {}: convert it to an object or an array`);
-  }
+  const kind = read(path, () => (obj instanceof Map ? 'Map' : obj instanceof Set ? 'Set' : obj instanceof WeakMap ? 'WeakMap' : obj instanceof WeakSet ? 'WeakSet' : null));
+  if (kind !== null) throw new ValueProfileError(path, `is a ${kind}, which JSON.stringify would turn into {}: convert it to an object or an array`);
   if (state.seen.has(obj)) throw new ValueProfileError(path, 'is a circular reference');
   state.seen.add(obj);
   try {
-    if (Array.isArray(obj)) {
-      const parts = obj.map((item: unknown, i) => write(`${path}[${i}]`, item, level + 1, state, String(i)) ?? 'null');
+    if (read(path, () => Array.isArray(obj))) {
+      // Every index, holes included: a hole is null, as JSON.stringify writes it.
+      const length = read(path, () => (obj as unknown[]).length);
+      if (length > state.maxBytes) throw new ValueProfileError(path, `must be at most ${state.maxBytes} bytes as JSON text`);
+      const parts: string[] = [];
+      for (let i = 0; i < length; i += 1) {
+        const sub = `${path}[${i}]`;
+        const item = read(sub, () => (obj as unknown[])[i]);
+        parts.push(write(sub, item, level + 1, state, String(i)) ?? 'null');
+      }
       state.extra += Math.max(0, parts.length - 1);
       return `[${parts.join(',')}]`;
     }
     const parts: string[] = [];
-    for (const [k, item] of Object.entries(obj)) {
+    for (const k of read(path, () => Object.keys(obj))) {
       const sub = /^[A-Za-z_$][\w$]*$/.test(k) ? `${path}.${k}` : `${path}[${JSON.stringify(k)}]`;
       checkString(sub, k);
+      const item = read(sub, () => (obj as Record<string, unknown>)[k]);
       const text = write(sub, item, level + 1, state, k);
       if (text !== undefined) parts.push(`${JSON.stringify(k)}:${text}`);
     }

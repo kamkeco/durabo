@@ -1,6 +1,6 @@
 // Producer scenarios for the e2e tests; each prints one JSON line last.
 //
-//   node producer.ts rollback|commit|profile|many|results|migrate
+//   node producer.ts rollback|commit|profile|shapes|many|results|migrate
 
 import pg from 'pg';
 
@@ -39,7 +39,14 @@ async function profile(): Promise<void> {
   }
   const cyclic: Record<string, unknown> = {};
   cyclic.self = cyclic;
+  const blowUp = (): never => {
+    throw new Error('hostile');
+  };
   const cases: Array<[string, unknown, EnqueueOptions?]> = [
+    ['throwing getter', { o: Object.defineProperty({}, 'x', { get: blowUp, enumerable: true }) }],
+    ['throwing toJSON', { o: { toJSON: blowUp } }],
+    ['throwing proxy', { o: new Proxy({}, { get: blowUp, ownKeys: blowUp, getPrototypeOf: blowUp, getOwnPropertyDescriptor: blowUp }) }],
+    ['throwing header getter', {}, { headers: Object.defineProperty({}, 'h', { get: blowUp, enumerable: true }) as Record<string, string> }],
     ['bigint', { n: 10n }],
     ['unsafe integer', { n: 2 ** 53 }],
     ['huge fraction', { n: 1e300 }],
@@ -66,6 +73,30 @@ async function profile(): Promise<void> {
     try {
       await t.enqueue(payload, options);
       results.push({ case: name, accepted: true });
+    } catch (err) {
+      results.push({ case: name, ...failure(err) });
+    }
+  }
+  out(results);
+}
+
+/** Values whose JSON shape is easy to get wrong, enqueued for real and read back as stored. */
+async function shapes(): Promise<void> {
+  // eslint-disable-next-line no-sparse-arrays
+  const sparse = [1, , 3];
+  const cases: Array<[string, unknown, EnqueueOptions?]> = [
+    ['one hole', new Array(1)],
+    ['middle hole', sparse],
+    ['nested holes', { a: [, 'x', ,] }],
+    ['__proto__ key', JSON.parse('{"__proto__":{"x":1},"y":2}') as unknown],
+    ['__proto__ header', {}, { headers: JSON.parse('{"__proto__":"rv","safe":"s"}') as Record<string, string> }],
+  ];
+  const results = [];
+  for (const [name, payload, options] of cases) {
+    try {
+      const ref = await add.enqueue(payload as { a: number; b: number }, options);
+      const row = (await app.pool.query('select payload, headers from ripresa.tasks where id = $1', [ref.taskId])).rows[0] as { payload: unknown; headers: unknown };
+      results.push({ case: name, payload: row.payload, headers: row.headers });
     } catch (err) {
       results.push({ case: name, ...failure(err) });
     }
@@ -112,6 +143,7 @@ const commands: Record<string, () => Promise<void>> = {
   rollback: () => inTransaction('rollback'),
   commit: () => inTransaction('commit'),
   profile,
+  shapes,
   many,
   results,
   migrate,

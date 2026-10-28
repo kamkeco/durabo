@@ -47,6 +47,20 @@ test.describe('typescript sdk: producers', () => {
     expect(by['idempotency key too long']).toMatch(/options\.idempotencyKey: must be text of 1 to 512 bytes/);
     expect(by.priority).toMatch(/options\.priority: must be an integer from -32768 to 32767/);
     expect(by['header not a string']).toMatch(/options\.headers\.a: must be a string/);
+    expect(by['throwing getter']).toMatch(/payload\.o\.x: reading it threw/);
+    expect(by['throwing toJSON']).toMatch(/payload\.o: its toJSON method threw/);
+    expect(by['throwing proxy']).toMatch(/payload\.o: reading it threw/);
+    expect(by['throwing header getter']).toMatch(/options\.headers\.h: reading it threw/);
+  });
+
+  test('array holes are stored as null and an own __proto__ key stays a key, in payloads and headers', { timeout: 60_000 }, async ({ typescript }) => {
+    const out = lastJson((await typescript.run('producer.ts', ['shapes'])).stdout) as Array<{ case: string; payload?: unknown; headers?: unknown; name?: string }>;
+    const by = Object.fromEntries(out.map((r) => [r.case, r]));
+    expect(by['one hole']).toMatchObject({ payload: [null] });
+    expect(by['middle hole']).toMatchObject({ payload: [1, null, 3] });
+    expect(by['nested holes']).toMatchObject({ payload: { a: [null, 'x', null] } });
+    expect(JSON.stringify(by['__proto__ key']?.payload)).toBe('{"y":2,"__proto__":{"x":1}}');
+    expect(JSON.stringify(by['__proto__ header']?.headers)).toBe('{"safe":"s","__proto__":"rv"}');
   });
 
   test('the engine accepts what the client checks let through, at the limits', { timeout: 60_000 }, async ({ db }) => {

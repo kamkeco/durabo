@@ -46,7 +46,10 @@ console.log(await ref.result(120_000));
   ±(2⁵³ − 1) (`BigInt`, `NaN` and larger numbers are refused, never rounded: encode them as strings),
   strings without NUL or lone surrogates, no `Map`, `Set` or functions, valid `Date`s (they become ISO
   text with Z), at most 64 levels and 1 MiB as PostgreSQL writes the jsonb (`1e-300` counts as its
-  302 decimal characters). Timestamps in options are a `Date` or ISO text with an offset, sent in UTC.
+  302 decimal characters). As in `JSON.stringify`, `undefined` is dropped from objects and an array's
+  holes and `undefined`s are stored as `null`; an own `__proto__` key stays a key. A getter, a
+  `toJSON` method or a proxy trap that throws is a `ValueProfileError` naming the path. Timestamps in
+  options are a `Date` or ISO text with an offset, sent in UTC.
   A task's `codec: { encode, decode }` can map or validate payloads (a throwing `decode` quarantines
   the task).
 - `app.migrate()` installs `sql/ripresa` (read from the repository for now, or `RIPRESA_SQL_DIR`) when
