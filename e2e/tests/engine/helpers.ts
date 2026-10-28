@@ -1,0 +1,256 @@
+// Helpers for the engine's tests: a dedicated session on a virtual clock (ripresa.fake_now) with
+// typed calls to the ripresa_v1 functions, and a way to catch SQL errors.
+
+import type pg from 'pg';
+
+import type { TestDb } from '../../fixtures/index.ts';
+
+export const T0 = '2030-01-01T00:00:00.000Z';
+export const WORKER_A = '00000000-0000-4000-8000-00000000000a';
+export const WORKER_B = '00000000-0000-4000-8000-00000000000b';
+export const CAPS = [{ task: 'job', version: 1 }];
+export const BOOM = { type: 'Boom', message: 'boom' };
+
+/** What claim returns. bigint columns (epoch) arrive as strings. */
+export interface Claimed {
+  task_id: string;
+  epoch: string;
+  lease_token: string;
+  lease_expires_at: Date;
+  queue: string;
+  task: string;
+  handler_version: number;
+  payload: unknown;
+  headers: Record<string, string>;
+  failures: number;
+  max_attempts: number;
+  enqueued_at: Date;
+  parent_id: string | null;
+  root_id: string | null;
+  deadline_at: Date | null;
+}
+
+export interface Lease {
+  task_id: string;
+  epoch: string | number;
+  lease_token: string;
+}
+
+export interface TaskRow {
+  task_id: string;
+  queue: string;
+  task: string;
+  state: string;
+  result: unknown;
+  error: Record<string, unknown> | null;
+  epoch: string;
+  failures: number;
+  max_attempts: number;
+  run_at: Date;
+  enqueued_at: Date;
+  finished_at: Date | null;
+  cancel_requested: boolean;
+}
+
+export interface PgError {
+  code?: string;
+  message?: string;
+}
+
+/** Resolves to the error a statement raised, or null when it succeeded. */
+export async function sqlError(run: Promise<unknown>): Promise<PgError | null> {
+  return run.then(
+    () => null,
+    (err: PgError) => err,
+  );
+}
+
+/** JSON nested `depth` arrays deep: depth 1 is [0]. */
+export function nested(depth: number): string {
+  return '['.repeat(depth) + '0' + ']'.repeat(depth);
+}
+
+/** A dedicated session whose clock is ripresa.fake_now, starting at T0. */
+export class Engine {
+  private nowMs: number;
+
+  private constructor(
+    readonly client: pg.Client,
+    start: string,
+  ) {
+    this.nowMs = Date.parse(start);
+  }
+
+  static async open(db: TestDb, start: string = T0): Promise<Engine> {
+    const engine = new Engine(await db.session(), start);
+    await engine.setNow(start);
+    return engine;
+  }
+
+  get now(): Date {
+    return new Date(this.nowMs);
+  }
+
+  async setNow(at: string | Date): Promise<void> {
+    const iso = typeof at === 'string' ? at : at.toISOString();
+    await this.client.query("select set_config('ripresa.fake_now', $1, false)", [iso]);
+    this.nowMs = Date.parse(iso);
+  }
+
+  async advance(ms: number): Promise<void> {
+    await this.setNow(new Date(this.nowMs + ms));
+  }
+
+  async pid(): Promise<number> {
+    return (await this.one<{ pid: number }>('select pg_backend_pid() as pid')).pid;
+  }
+
+  async query<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<R[]> {
+    return (await this.client.query<R>(text, params)).rows;
+  }
+
+  async one<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<R> {
+    const rows = await this.query<R>(text, params);
+    if (rows.length !== 1) throw new Error(`expected one row, got ${rows.length}: ${text}`);
+    return rows[0] as R;
+  }
+
+  async putQueue(name: string, options: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this.one('select * from ripresa_v1.put_queue($1, $2)', [name, JSON.stringify(options)]);
+  }
+
+  async enqueue(queue: string, task: string, payload: unknown, options: Record<string, unknown> = {}): Promise<string> {
+    const row = await this.one<{ task_id: string; created: boolean }>(
+      'select * from ripresa_v1.enqueue($1, $2, $3, $4)',
+      [queue, task, JSON.stringify(payload), JSON.stringify(options)],
+    );
+    return row.task_id;
+  }
+
+  async claim(
+    queue = 'q',
+    opts: { worker?: string; caps?: unknown; limit?: number; leaseMs?: number } = {},
+  ): Promise<Claimed[]> {
+    return this.query<Claimed>('select * from ripresa_v1.claim($1, $2, $3, $4, $5)', [
+      opts.worker ?? WORKER_A,
+      queue,
+      JSON.stringify(opts.caps ?? CAPS),
+      opts.limit ?? 10,
+      opts.leaseMs ?? 10_000,
+    ]);
+  }
+
+  async claimOne(queue = 'q', opts: { worker?: string; caps?: unknown; leaseMs?: number } = {}): Promise<Claimed> {
+    const claimed = await this.claim(queue, { ...opts, limit: 1 });
+    if (claimed.length !== 1) throw new Error(`expected to claim one task from ${queue}, got ${claimed.length}`);
+    return claimed[0] as Claimed;
+  }
+
+  async renew(leases: Lease[], leaseMs = 10_000, worker = WORKER_A) {
+    const items = leases.map((l) => ({ task_id: l.task_id, epoch: Number(l.epoch), lease_token: l.lease_token }));
+    return this.query<{ task_id: string; status: string; lease_expires_at: Date | null }>(
+      'select * from ripresa_v1.renew($1, $2, $3)',
+      [worker, JSON.stringify(items), leaseMs],
+    );
+  }
+
+  async complete(l: Lease, result: unknown = null): Promise<string> {
+    const row = await this.one<{ s: string }>('select ripresa_v1.complete($1, $2, $3, $4) as s', [
+      l.task_id,
+      l.epoch,
+      l.lease_token,
+      JSON.stringify(result),
+    ]);
+    return row.s;
+  }
+
+  async fail(l: Lease, error: unknown = BOOM, retryable = true) {
+    return this.one<{ status: string; retry_at: Date | null }>('select * from ripresa_v1.fail($1, $2, $3, $4, $5)', [
+      l.task_id,
+      l.epoch,
+      l.lease_token,
+      JSON.stringify(error),
+      retryable,
+    ]);
+  }
+
+  async release(l: Lease): Promise<string> {
+    return (await this.one<{ s: string }>('select ripresa_v1.release($1, $2, $3) as s', [l.task_id, l.epoch, l.lease_token])).s;
+  }
+
+  async acknowledgeCancel(l: Lease): Promise<string> {
+    const sql = 'select ripresa_v1.acknowledge_cancel($1, $2, $3) as s';
+    return (await this.one<{ s: string }>(sql, [l.task_id, l.epoch, l.lease_token])).s;
+  }
+
+  async quarantine(l: Lease, reason: unknown = { type: 'Nondeterminism', message: 'diverged' }): Promise<string> {
+    const sql = 'select ripresa_v1.quarantine($1, $2, $3, $4) as s';
+    return (await this.one<{ s: string }>(sql, [l.task_id, l.epoch, l.lease_token, JSON.stringify(reason)])).s;
+  }
+
+  async putCheckpoint(l: Lease, seq: number, kind: string, name: string, value: unknown) {
+    return this.one<{ status: string; value: unknown }>('select * from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7)', [
+      l.task_id,
+      l.epoch,
+      l.lease_token,
+      seq,
+      kind,
+      name,
+      JSON.stringify(value),
+    ]);
+  }
+
+  async sleep(l: Lease, seq: number, name: string, at: { wakeAt?: string; delayMs?: number }) {
+    return this.one<{ status: string; wake_at: Date | null }>('select * from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [
+      l.task_id,
+      l.epoch,
+      l.lease_token,
+      seq,
+      name,
+      at.wakeAt ?? null,
+      at.delayMs ?? null,
+    ]);
+  }
+
+  async checkpoints(taskId: string) {
+    return this.query<{ seq: number; kind: string; name: string; value: unknown }>(
+      'select seq, kind, name, value from ripresa_v1.checkpoints($1)',
+      [taskId],
+    );
+  }
+
+  async tick(maxMs = 1000) {
+    return this.one<{ next_due_at: Date | null; report: Record<string, Record<string, unknown>> }>(
+      'select * from ripresa_v1.tick(null, $1)',
+      [maxMs],
+    );
+  }
+
+  async cancel(taskId: string): Promise<string> {
+    return (await this.one<{ s: string }>('select ripresa_v1.cancel($1) as s', [taskId])).s;
+  }
+
+  async task(taskId: string): Promise<TaskRow> {
+    return this.one<TaskRow>('select * from ripresa_v1.task($1)', [taskId]);
+  }
+
+  async attempts(taskId: string) {
+    return this.query<{ epoch: string; outcome: string; worker_id: string }>(
+      'select epoch, outcome, worker_id from ripresa.attempts where task_id = $1 order by epoch',
+      [taskId],
+    );
+  }
+}
+
+/** Waits until a backend is blocked on a lock. */
+export async function waitUntilBlocked(db: TestDb, pid: number): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    const rows = await db.query<{ wait: string | null }>(
+      'select wait_event_type as wait from pg_stat_activity where pid = $1',
+      [pid],
+    );
+    if (rows[0]?.wait === 'Lock') return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`backend ${pid} never blocked on a lock`);
+}
