@@ -131,8 +131,11 @@ jobs:
   pgbouncer:
     name: e2e behind PgBouncer (transaction mode, allowed to fail)
     # Allowed to fail until poll-only mode, which works behind a transaction-mode pooler, arrives with
-    # E07. Also, the e2e fixtures send their admin connections (creating a database per test from a
-    # template) through the pooler too, which PgBouncer's pooled connections can block.
+    # E07. It fails earlier today: e2e/fixtures/db.ts derives every URL from RIPRESA_TEST_ADMIN_URL,
+    # so its admin work goes through the pooler too. PgBouncer keeps a server connection to the
+    # engine template open, so cloning it fails with "source database ... is being accessed by
+    # other users", and its session advisory lock can't work in transaction mode. Once the fixtures
+    # take a separate URL for test connections, point that at port 6432 and the admin URL at 5432.
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30

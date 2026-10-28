@@ -3,6 +3,7 @@
 # 127.0.0.1:<postgres-port>, for CI's PgBouncer job on an Ubuntu runner. Installs PgBouncer from apt
 # when it's missing, and runs it as the current user. Every database name is passed through, so the
 # e2e suite can create a database per test. Config and log: $RUNNER_TEMP/pgbouncer.
+# PGBOUNCER_LISTEN_ADDR changes the listen address, for trying it out in a container.
 #   .github/scripts/start-pgbouncer.sh [postgres-port] [user] [password]
 set -euo pipefail
 
@@ -26,7 +27,7 @@ cat >"$dir/pgbouncer.ini" <<EOF
 * = host=127.0.0.1 port=$pg_port
 
 [pgbouncer]
-listen_addr = 127.0.0.1
+listen_addr = ${PGBOUNCER_LISTEN_ADDR:-127.0.0.1}
 listen_port = 6432
 unix_socket_dir =
 auth_type = scram-sha-256
@@ -45,7 +46,7 @@ EOF
 "$pgbouncer" -d "$dir/pgbouncer.ini"
 for _ in $(seq 1 30); do
   if PGPASSWORD=$password psql -h 127.0.0.1 -p 6432 -U "$user" -d postgres -Atqc 'SELECT 1' >/dev/null 2>&1; then
-    echo "PgBouncer $("$pgbouncer" --version | head -n 1) is up on 127.0.0.1:6432 in transaction mode"
+    echo "$("$pgbouncer" --version | head -n 1) is up on port 6432, in transaction mode"
     exit 0
   fi
   sleep 1
