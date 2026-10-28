@@ -57,6 +57,17 @@ test.describe('python sdk: step failures', () => {
     expect(rows[0]).toMatchObject({ seq: 0, kind: 'step', name: 'fails', value: { error: { type: 'ValueError', message: 'always' } } });
   });
 
+  test('failures survived at once, then operations started at once, keep program order across the replay', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'caught_gather', { secs: 0.3 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: ['ValueError: f1', 'ValueError: f2', 1, 1], epoch: '2' });
+    expect(await fxSummary(fx, id)).toEqual({ 'f1/done@1': 1, 'f2/done@1': 1, 'x/done@1': 1, 'y/done@1': 1 });
+    const rows = await checkpoints(db, id);
+    expect(rows.map((c) => `${c.seq} ${c.name}`)).toEqual(['0 f1', '1 f2', '2 x', '3 y', '4 sleep']);
+    expect(rows.slice(0, 4).map((c) => c.value)).toMatchObject([{ error: { args: ['f1'] } }, { error: { args: ['f2'] } }, { ok: 1 }, { ok: 1 }]);
+  });
+
   test('a failure that ends the handler is not checkpointed: the retry runs the step again', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'uncaught', {});

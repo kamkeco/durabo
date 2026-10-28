@@ -246,12 +246,12 @@ async def _invoke(run: Run, fn: Callable[[], Any], timeout: float | None) -> Any
     deadline = time.monotonic() + timeout
     try:
         if inspect.iscoroutinefunction(fn):
-            return await asyncio.wait_for(fn(), timeout)
+            return await asyncio.wait_for(_counted(run, fn()), timeout)
         tracked: Callable[[], Any] = functools.partial(_tracked, run, fn)
         call = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, tracked)
         result = await asyncio.wait_for(call, timeout)
         if inspect.isawaitable(result):
-            result = await asyncio.wait_for(result, max(0.0, deadline - time.monotonic()))
+            result = await asyncio.wait_for(_counted(run, result), max(0.0, deadline - time.monotonic()))
         return result
     except asyncio.TimeoutError:
         raise StepTimeout(f"step timed out after {timeout} s") from None
@@ -355,6 +355,17 @@ class SyncContext(_Base):
 
 
 _helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-step")
+
+
+async def _counted(run: Run, awaitable: Awaitable[T]) -> T:
+    """A step body ``asyncio.wait_for`` runs: before Python 3.12 it is a task of its own, which a
+    cancellation delivered again can leave running after the handler ended, so it counts as user
+    code of the attempt while it runs, for the watchdog."""
+    run.lease.enter()
+    try:
+        return await awaitable
+    finally:
+        run.lease.leave()
 
 
 def _tracked(run: Run, fn: Callable[[], T]) -> T:

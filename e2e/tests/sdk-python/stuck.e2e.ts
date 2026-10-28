@@ -7,12 +7,27 @@
 // (exit status 70) before its lease expires; one that swallows only the first cancellation is
 // stopped by the next, and A lives on.
 
-import type { FxEntry } from '../../fixtures/index.ts';
+import type { FxEntry, TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const EXIT_STUCK_HANDLER = 70;
 const ARGS = ['--queues', 'stuck', '--lease', '4', '--concurrency', '1', '--poll', '0.1'];
+
+/**
+ * The most the database's clock can be ahead of this process's, in ms: each sample brackets one
+ * clock_timestamp() between two local readings, and the tightest bound wins. Comparing on one
+ * clock this way stays right when a loaded database runs a query late.
+ */
+async function dbClockAheadAtMost(db: TestDb): Promise<number> {
+  let bound = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < 8; i++) {
+    const before = Date.now();
+    const { now } = await db.one<{ now: Date }>('select clock_timestamp() as now');
+    bound = Math.min(bound, now.getTime() - before);
+  }
+  return bound;
+}
 
 /** Every effect of epoch 1 landed before the first effect of epoch 2, and epoch 1 never ended. */
 async function expectFenced(fx: Parameters<typeof taskEffects>[0], id: string, bPid: number): Promise<FxEntry[]> {
@@ -36,18 +51,21 @@ test.describe('python sdk: handlers that outlive their lease', () => {
       await waitForEffect(fx, id, 'work', { phase: 'start', attempt: 1 });
 
       proxy.blackhole();
+      // The lease epoch 1 holds: no renew gets through any more (one already sent could only make
+      // it later, which makes the check below stricter, not weaker).
+      const lease = await db.one<{ expires_at: Date; epoch: string }>(
+        'select l.expires_at, t.epoch from ripresa.tasks t join ripresa.leases l on l.task_id = t.id where t.id = $1',
+        [id],
+      );
+      expect(Number(lease.epoch)).toBe(1);
+      const ahead = await dbClockAheadAtMost(db);
       const b = await python.worker(ARGS, { name: 'worker-b' });
 
       const exit = await a.waitForExit({ timeoutMs: 10_000 });
-      // At once, on the database's clock: epoch 1 still holds the lease, and it hasn't expired.
-      const seen = await db.one<{ now: Date; expires_at: Date; epoch: string }>(
-        `select clock_timestamp() as now, l.expires_at, t.epoch
-           from ripresa.tasks t join ripresa.leases l on l.task_id = t.id where t.id = $1`,
-        [id],
-      );
+      const exitedBy = Date.now();
       expect(exit.code).toBe(EXIT_STUCK_HANDLER);
-      expect(Number(seen.epoch)).toBe(1);
-      expect(seen.now.getTime()).toBeLessThan(seen.expires_at.getTime());
+      // On the database's clock, A had ended before its lease could expire.
+      expect(exitedBy + ahead).toBeLessThan(lease.expires_at.getTime());
       expect(a.output()).toContain(`CRITICAL ripresa.worker: task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
 
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');

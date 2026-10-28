@@ -255,6 +255,26 @@ async def caught_local(ctx: Context, p: dict[str, Any]) -> str:
     return "unreachable: the replay is quarantined"
 
 
+@app.task("caught_gather", queue="flow")
+async def caught_gather(ctx: Context, p: dict[str, Any]) -> list[Any]:
+    """Two steps that fail at once, both survived, then two steps started at once: every operation
+    keeps its place in program order, and the replay after the sleep agrees with the first run."""
+
+    def fails(name: str) -> str:
+        fx(ctx, name, "done")
+        raise ValueError(name)
+
+    failed = await asyncio.gather(
+        ctx.step("f1", lambda: fails("f1")), ctx.step("f2", lambda: fails("f2")), return_exceptions=True
+    )
+    seen: list[Any] = [f"{type(exc).__name__}: {exc}" for exc in failed]
+    more = await asyncio.gather(
+        ctx.step("x", lambda: fx(ctx, "x", "done")), ctx.step("y", lambda: fx(ctx, "y", "done"))
+    )
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return [*seen, *more]
+
+
 @app.task("uncaught", queue="flow")
 async def uncaught(ctx: Context, p: dict[str, Any]) -> str:
     """A step failure that ends the handler: not checkpointed, so the retry runs the step again."""

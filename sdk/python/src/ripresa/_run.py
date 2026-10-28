@@ -8,6 +8,7 @@ quarantined with the difference.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import Mapping
@@ -62,6 +63,7 @@ class Run:
         self.dropped = False  # admit() refused to start the handler
         self._checkpoints: dict[int, Checkpoint] = {}
         self._failed: list[tuple[int, str, dict[str, JSON]]] = []  # step failures not checkpointed yet
+        self._flushing = asyncio.Lock()
         self._loaded_through = -1
         self._more = True
 
@@ -121,9 +123,9 @@ class Run:
     async def begin(self, kind: str, name: str) -> tuple[int, Checkpoint | None]:
         """Takes the next sequence number; returns the checkpoint to replay, if there is one."""
         self.check()
-        await self.flush()
-        seq = self.seq
+        seq = self.seq  # in program order: taken before anything awaits
         self.seq += 1
+        await self.flush()
         if seq > self._loaded_through:
             await self.load(seq)
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
@@ -140,11 +142,13 @@ class Run:
         self._failed.append((seq, name, step_failure(exc)))
 
     async def flush(self) -> None:
-        """Checkpoints the step failures the handler has survived so far, in order."""
-        while self._failed:
-            seq, name, error = self._failed[0]
-            await self.store(seq, "step", name, {"error": error})
-            del self._failed[0]
+        """Checkpoints the step failures the handler has survived so far, in order, once each
+        however many operations start at the same time (``asyncio.gather``)."""
+        async with self._flushing:
+            while self._failed:
+                seq, name, error = self._failed[0]
+                await self.store(seq, "step", name, {"error": error})
+                del self._failed[0]
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins)."""
