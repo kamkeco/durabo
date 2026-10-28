@@ -34,6 +34,9 @@ Durable execution on plain PostgreSQL. Workflows survive crashes, wait for days 
 | `sdk/python/` | The Python SDK, on psycopg 3 |
 | `sdk/typescript/` | The TypeScript SDK |
 | `e2e/` | The test suite: end-to-end scenarios on the [e2e framework](https://e2e.tester.army) |
+| `conformance/` | Scenarios every SDK must pass |
+| `bench/` | Benchmarks behind the performance envelope |
+| `tools/` | The CLI and the UI |
 | `docs/` | Documentation, starting with the contract between the engine and the SDKs, `docs/design/core-contract.md` |
 | `specs/`, `adr/` | TLA+ models and architecture decision records |
 | `scripts/` | `check.sh`, `lint.sh`, `e2e.sh`, `dev-postgres.sh` and `install-hooks.sh` |
