@@ -42,6 +42,29 @@ const defects: Record<string, new () => SqlRunner> = {
       return true;
     }
   },
+  /** Reports every value-profile refusal, of an enqueue or an operation, under another error type. */
+  'wrong-rejection-type': class extends SqlRunner {
+    constructor() {
+      super();
+      const emit = this.protocol.emit.bind(this.protocol);
+      this.protocol.emit = (e) => emit(e.event === 'rejected' || e.event === 'op_rejected' ? { ...e, error: 'authentication_failed' } : e);
+    }
+  },
+  /** Goes on past an operation it should refuse, reporting op_accepted. */
+  'accept-refused-sleep': class extends SqlRunner {
+    override rejectedOp(lease: Lease, attempt: number, op: number): 'rejected' {
+      this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
+      return 'rejected';
+    }
+  },
+  /** Answers stop, then exits with code 7. */
+  'nonzero-stop': class extends SqlRunner {
+    constructor() {
+      super();
+      const exit = process.exit.bind(process);
+      process.exit = ((code?: number) => exit(code === 0 ? 7 : code)) as typeof process.exit;
+    }
+  },
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {

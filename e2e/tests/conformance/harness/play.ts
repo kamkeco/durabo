@@ -164,8 +164,10 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     },
     stop: async (a) => {
       const runner = runnerFor(a.runner);
-      await runner.request({ type: 'stop' }, awaitMs);
-      await runner.proc.waitForExit({ timeoutMs: awaitMs });
+      const reply = await runner.request({ type: 'stop' }, awaitMs);
+      if (reply.event !== 'stopped') throw new Error(`stop: the runner answered ${JSON.stringify(reply)}, not stopped`);
+      const exit = await runner.proc.waitForExit({ timeoutMs: awaitMs });
+      if (exit.code !== 0) throw new Error(`stop: the runner exited with ${JSON.stringify(exit)}, not code 0`);
     },
     kill: async (a) => runnerFor(a.runner).kill(),
     pause: async (a) => runnerFor(a.runner).proc.pause(),
@@ -196,7 +198,9 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         }, awaitMs);
       }
       if (expect.rejected !== undefined) {
-        if (reply.event !== 'rejected') throw new Error(`enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`);
+        if (reply.event !== 'rejected' || reply.error !== expect.rejected) {
+          throw new Error(`enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`);
+        }
         return;
       }
       if (reply.event !== 'enqueued') throw new Error(`enqueue ${alias}: ${JSON.stringify(reply)}`);
@@ -309,7 +313,54 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   for (const [alias, trace] of traces) {
     if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${[...trace.producer, ...trace.worker].map(canonical).join('; ')}`);
   }
+  // Every row is a task the script enqueued: a refused enqueue must leave none.
+  const { rows: stray } = await session.query<{ id: string }>('select id from ripresa.tasks');
+  for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it`);
+  for (const [label, list] of events) problems.push(...auditEvents(scenario, label, list, aliases));
   return { problems, actual, events };
+}
+
+/**
+ * What a runner reported, beyond what the script waited for (runner-protocol.md): no fatal error,
+ * no aborted handler, no operation accepted that the scenario says must be refused, and for every
+ * handler run that reached its last operation, exactly one op_rejected, with the scenario's error,
+ * for each refused instruction before it.
+ */
+function auditEvents(scenario: Scenario, label: string, list: RunnerEvent[], aliases: Map<string, string>): string[] {
+  const out: string[] = [];
+  const who = (e: RunnerEvent): string => `${aliases.get(String(e.task_id)) ?? String(e.task_id)} attempt ${String(e.attempt)}`;
+  const runs = new Map<string, { task: string; attempt: number; rejected: RunnerEvent[]; end?: number }>();
+  for (const e of list) {
+    if (e.event === 'fatal') out.push(`runner ${label} reported fatal: ${String(e.message)}`);
+    if (e.event === 'op_accepted') out.push(`runner ${label} accepted op ${String(e.op)} of ${who(e)}, which the scenario says must be refused`);
+    if (e.event === 'handler_done' && e.outcome === 'aborted') out.push(`runner ${label}: the handler of ${who(e)} aborted (the runner itself failed)`);
+    if (e.task_id === undefined || e.attempt === undefined) continue;
+    const key = `${e.task_id}@${e.attempt}`;
+    const run = runs.get(key) ?? { task: e.task_id, attempt: e.attempt, rejected: [] };
+    runs.set(key, run);
+    if (e.event === 'op_rejected') run.rejected.push(e);
+    if (e.event === 'kill_point' && ['before_complete', 'before_sleep', 'before_fail'].includes(String(e.point)) && typeof e.op === 'number') run.end = e.op;
+  }
+  for (const run of runs.values()) {
+    const alias = aliases.get(run.task);
+    const handler = alias === undefined ? undefined : scenario.handlers[scenario.tasks[alias]?.task ?? ''];
+    if (handler === undefined) continue;
+    const where = (op: unknown): string => `op ${String(op)} of ${alias} attempt ${run.attempt}`;
+    for (const e of run.rejected) {
+      const ins = handler[Number(e.op)];
+      const rejected = isObject(ins ?? null) ? (ins as JsonObject).rejected : undefined;
+      if (rejected === undefined) out.push(`runner ${label} refused ${where(e.op)}, which the scenario doesn't refuse`);
+      else if (e.error !== rejected) out.push(`runner ${label} refused ${where(e.op)} as ${String(e.error)}, not ${String(rejected)}`);
+    }
+    // A run that ended early (a lost lease, a kill) or at a replayed sleep doesn't say which operations it passed.
+    if (run.end === undefined) continue;
+    handler.forEach((ins, op) => {
+      if (op >= run.end! || !isObject(ins) || ins.rejected === undefined) return;
+      const n = run.rejected.filter((e) => e.op === op).length;
+      if (n !== 1) out.push(`runner ${label} reported ${where(op)} refused ${n} time(s), expected once`);
+    });
+  }
+  return out;
 }
 
 /** The scenario's hand-written expectations against the normalized result. */
