@@ -94,3 +94,17 @@ test.describe('python sdk: ctx.race', () => {
     });
   });
 });
+
+test.describe('python sdk: stored values', () => {
+  test("a step's value on the first run is its stored form, the same as on replay", { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'stored_form', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const seen = {
+      keys: ['a', 'e', 'bb', 'ccc', 'neg'],
+      inner: ['y', 'zz'],
+      repr: "{'a': [2, 0.0], 'e': 1.5e-07, 'bb': 1, 'ccc': {'y': 2, 'zz': 1}, 'neg': 0.0}",
+    };
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '2', result: { first: seen, replay: seen } });
+  });
+});

@@ -126,3 +126,16 @@ async def race_shrinks(ctx: Context, p: dict[str, Any]) -> str:
     await first
     await ctx.sleep(0.2)
     return winner
+
+
+@app.task("stored_form", queue="flow")
+async def stored_form(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """A step's value on the first run is the form the engine stored, as on the replay after the
+    sleep: jsonb's key order (shorter keys first) and its numbers (no negative zero)."""
+    value = await ctx.step(
+        "value", lambda: {"bb": 1, "a": [2, -0.0], "neg": -0.0, "e": 1.5e-7, "ccc": {"zz": 1, "y": 2}}
+    )
+    seen = {"keys": list(value), "inner": list(value["ccc"]), "repr": repr(value)}
+    first = await ctx.step("seen", lambda: seen)
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return {"first": first, "replay": seen}

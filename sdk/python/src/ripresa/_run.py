@@ -211,15 +211,17 @@ class Run:
                 del self._failed[seq]
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
-        """Writes the checkpoint for ``seq``; returns the value that won (the first write wins)."""
+        """Writes the checkpoint for ``seq``; returns the value that won (the first write wins), in
+        the form the engine stored it: jsonb's key order and number rendering (``-0.0`` is ``0.0``
+        there), so the first run decodes exactly what a replay will."""
         self.check()
         rows = await self.rt.fetch(PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)))
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
-        if status == "stored":
-            return value
-        if status == "exists":
-            return row.get("value")
+        if status in ("stored", "exists"):
+            if "value" not in row:
+                raise RipresaError(f"put_checkpoint answered {status!r} without the stored value")
+            return row["value"]
         if status == "conflict":
             await self.diverged(seq, kind, name, {"note": "another operation holds this seq"})
         if status == "lease_lost":
