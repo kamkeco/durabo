@@ -73,13 +73,18 @@ test.describe('typescript sdk: ctx.race', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
 
     const refused = (await taskRow(db, id)).result as string[];
-    expect(refused).toHaveLength(5);
+    expect(refused).toHaveLength(6);
     expect(refused[0]).toMatch(/^ValueProfileError: .*step name.*"ripresa:" are reserved for the SDK/);
     expect(refused[1]).toMatch(/^ValueProfileError: .*ctx\.race.*non-empty array/);
     expect(refused[2]).toMatch(/^ValueProfileError: .*calls\[0\].*durable call/);
     expect(refused[3]).toMatch(/^ValueProfileError: .*ctx\.race.*non-empty array/);
     expect(refused[4]).toMatch(/^RipresaError: ctx\.(race|step) can't be called inside a step's function/);
+    expect(refused[5]).toMatch(/^ValueProfileError: ctx\.race calls\[1\]: is calls\[0\] again/); // as in the Python SDK
     // The inner step and race of the refused nesting took no seq either, nor did any refusal.
-    expect(await history(db, id)).toEqual([[0, 'step', 'outer', { error: expect.anything() }], [1, 'step', 'after', { ok: 'after' }]]);
+    expect(await history(db, id)).toEqual([
+      [0, 'step', 'outer', { error: expect.anything() }],
+      [1, 'step', 'twice', { ok: 2 }],
+      [2, 'step', 'after', { ok: 'after' }],
+    ]);
   });
 });

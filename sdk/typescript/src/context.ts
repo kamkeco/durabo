@@ -247,6 +247,7 @@ export class Context {
     if (!Array.isArray(calls) || calls.length === 0) throw new ValueProfileError('ctx.race', 'takes a non-empty array of durable calls');
     calls.forEach((call, i) => {
       if (!run.isCall(call)) throw new ValueProfileError(`ctx.race calls[${i}]`, 'must be the promise of a durable call of this context (ctx.step, ctx.sleep, ctx.race)');
+      if (calls.indexOf(call) !== i) throw new ValueProfileError(`ctx.race calls[${i}]`, `is calls[${calls.indexOf(call)}] again: pass each durable call once`);
     });
     const list = calls as ReadonlyArray<Promise<unknown>>;
     const { seq, found } = await run.begin('step', RACE);

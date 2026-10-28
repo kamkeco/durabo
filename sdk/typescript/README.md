@@ -88,7 +88,7 @@ console.log(await ref.result(120_000));
   throw (a replay returns the step's checkpoint without running its function).
 - Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
 - `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step`,
-  `ctx.sleep` or `ctx.race` promises of the same context), and records the winner's index as a
+  `ctx.sleep` or `ctx.race` promises of the same context, each once), and records the winner's index as a
   step checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after
   its calls' numbers. A replay waits for the recorded winner, whatever settles first then. The
   losers run on and checkpoint as usual; a sleep among the calls suspends the run like any sleep.
