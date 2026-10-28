@@ -1,0 +1,281 @@
+// One attempt of one task: replay state, sequence numbers and the fenced durable calls.
+//
+// Durable operations get sequence numbers 0, 1, 2... in program order. A checkpoint at `seq` that
+// holds another kind or name means the code diverged, and the task is quarantined with the
+// difference. Once the run has a `halt` (suspended, cancelled, quarantined, lease lost, stopping),
+// every durable call throws it again without running anything.
+
+import type { Lease } from './lease.ts';
+import { Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, Suspended, WorkerStopping } from './errors.ts';
+import type { Logger } from './log.ts';
+import { encodeJson, type JsonValue, MAX_ERROR_BYTES, utf8Bytes } from './profile.ts';
+import { CHECKPOINTS, type ClaimedTask, fence, PUT_CHECKPOINT, QUARANTINE, SLEEP } from './sql.ts';
+
+/** What a run needs from its worker. */
+export interface Runtime {
+  readonly checkpointPage: number;
+  readonly logger: Logger;
+  fetch<T extends Record<string, unknown>>(sql: string, params: unknown[]): Promise<T[]>;
+}
+
+export interface Checkpoint {
+  readonly seq: number;
+  readonly kind: string;
+  readonly name: string;
+  readonly value: unknown;
+}
+
+/** A step that failed for good and that the handler moved past: checkpointed lazily (see begin). */
+interface PendingFailure {
+  readonly seq: number;
+  readonly name: string;
+  readonly value: string;
+}
+
+/** The marker of a step failure in a checkpoint value. */
+export const STEP_FAILED = 'step_failed';
+
+export class Run {
+  readonly rt: Runtime;
+  readonly claimed: ClaimedTask;
+  readonly lease: Lease;
+  readonly controller = new AbortController();
+  /** The database clock when the task was claimed: lease_expires_at minus the lease. */
+  readonly claimedAtMs: number;
+  seq = 0;
+  halt: ControlFlow | null = null;
+  pendingFailure: PendingFailure | null = null;
+  readonly #checkpoints = new Map<number, Checkpoint>();
+  #loadedThrough = -1;
+  #more = true;
+
+  constructor(rt: Runtime, claimed: ClaimedTask, lease: Lease, claimedAtMs: number) {
+    this.rt = rt;
+    this.claimed = claimed;
+    this.lease = lease;
+    this.claimedAtMs = claimedAtMs;
+  }
+
+  get taskId(): string {
+    return this.claimed.taskId;
+  }
+
+  /** The control flow that stops this run now, if any: its halt, or what the lease says. */
+  flow(): ControlFlow | null {
+    if (this.halt !== null) return this.halt;
+    const reason = this.lease.state();
+    if (reason === null) return null;
+    const id = this.taskId;
+    let flow: ControlFlow;
+    if (reason === 'lost' || reason === 'deadline' || reason === 'done') {
+      flow = new LeaseLost(id, `task ${id}: the lease is lost (${reason === 'deadline' ? 'not renewed in time' : reason})`);
+    } else if (reason === 'cancel_requested') {
+      flow = new Cancelled(id, `task ${id}: cancellation requested`);
+    } else {
+      flow = new WorkerStopping(id, `task ${id}: the worker is shutting down`);
+    }
+    this.stop(flow);
+    return flow;
+  }
+
+  /** Throws the run's control flow, if any. Before every durable call, and after the handler. */
+  check(): void {
+    const flow = this.flow();
+    if (flow !== null) throw flow;
+  }
+
+  /** Sets the halt (the first wins) and fires the handler's AbortSignal. */
+  stop(flow: ControlFlow): ControlFlow {
+    if (this.halt === null) this.halt = flow;
+    if (!this.controller.signal.aborted) this.controller.abort(this.halt);
+    return this.halt;
+  }
+
+  /** Runs a call that ends the lease when it succeeds (see Lease.finishing). */
+  async final<T>(call: () => Promise<T>): Promise<T> {
+    const previous = this.lease.finishing();
+    try {
+      return await call();
+    } catch (err) {
+      this.lease.restore(previous);
+      throw err;
+    }
+  }
+
+  /** The engine let go of the lease (sleep, quarantine): stop renewing it, then stop the run. */
+  ended(flow: ControlFlow): ControlFlow {
+    this.lease.mark('done');
+    return this.stop(flow);
+  }
+
+  /** Loads checkpoint pages until `upto` is covered or there are no more. */
+  async load(upto: number): Promise<void> {
+    const page = this.rt.checkpointPage;
+    while (this.#more && this.#loadedThrough < upto) {
+      const after = this.#loadedThrough;
+      const rows = await this.rt.fetch<{ seq: number; kind: string; name: string; value: unknown }>(CHECKPOINTS, [this.taskId, after, page]);
+      for (const row of rows) {
+        const seq = Number(row.seq);
+        this.#checkpoints.set(seq, { seq, kind: row.kind, name: row.name, value: row.value ?? null });
+        this.#loadedThrough = Math.max(this.#loadedThrough, seq);
+      }
+      if (rows.length < page) this.#more = false;
+      this.rt.logger.debug(`task ${this.taskId}: loaded ${rows.length} checkpoints after seq ${after}`);
+    }
+  }
+
+  /**
+   * Takes the next sequence number for a durable call; returns the checkpoint to replay, if any.
+   * A step failure the handler caught is checkpointed first: the handler moved past it, so a
+   * replay must see the same failure rather than run the step again and take another branch.
+   */
+  async begin(kind: string, name: string): Promise<{ seq: number; found: Checkpoint | undefined }> {
+    this.check();
+    const pending = this.pendingFailure;
+    if (pending !== null) {
+      this.pendingFailure = null;
+      await this.store(pending.seq, 'step', pending.name, pending.value);
+    }
+    const seq = this.seq;
+    this.seq += 1;
+    if (seq > this.#loadedThrough) await this.load(seq);
+    const found = this.#checkpoints.get(seq);
+    this.#checkpoints.delete(seq); // replayed once: keep only what's still ahead
+    if (found !== undefined && (found.kind !== kind || found.name !== name)) {
+      await this.diverged(seq, kind, name, { kind: found.kind, name: found.name, value: preview(found.value) });
+    }
+    return { seq, found };
+  }
+
+  /** Writes the checkpoint for `seq` (JSON text); returns the value that won (the first write wins). */
+  async store(seq: number, kind: string, name: string, json: string): Promise<unknown> {
+    this.check();
+    const rows = await this.rt.fetch<{ status: string; value: unknown }>(PUT_CHECKPOINT, [...fence(this.claimed), seq, kind, name, json]);
+    const row = rows[0];
+    switch (row?.status) {
+      case 'stored':
+        return JSON.parse(json) as unknown;
+      case 'exists':
+        return row.value ?? null;
+      case 'conflict':
+        return this.diverged(seq, kind, name, { value: preview(row.value) });
+      case 'lease_lost':
+        return this.lose('put_checkpoint');
+      default:
+        throw new RipresaError(`put_checkpoint returned ${String(row?.status)}`);
+    }
+  }
+
+  /** Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease. */
+  async suspend(seq: number, name: string, wakeAt: string | null, delayMs: number | null): Promise<never> {
+    this.check();
+    const previous = this.lease.finishing();
+    let rows: Array<{ status: string; wake_at: Date | null }>;
+    try {
+      rows = await this.rt.fetch<{ status: string; wake_at: Date | null }>(SLEEP, [...fence(this.claimed), seq, name, wakeAt, delayMs]);
+    } catch (err) {
+      this.lease.restore(previous);
+      throw err;
+    }
+    const row = rows[0];
+    const id = this.taskId;
+    switch (row?.status) {
+      case 'suspended':
+        throw this.ended(new Suspended(id, `task ${id} sleeps until ${row.wake_at?.toISOString() ?? '?'}`));
+      case 'cancelled': {
+        const flow = new Cancelled(id, `task ${id}: cancelled instead of sleeping (a cancellation was pending)`);
+        acknowledged.add(flow);
+        throw this.ended(flow);
+      }
+      case 'conflict':
+        this.lease.restore(previous);
+        return this.diverged(seq, 'sleep', name, { note: 'another operation holds this seq' });
+      case 'lease_lost':
+        return this.lose('sleep');
+      default:
+        throw new RipresaError(`sleep returned ${String(row?.status)}`);
+    }
+  }
+
+  lose(where: string): never {
+    this.lease.mark('lost');
+    this.rt.logger.warn(`task ${this.taskId}: ${where} found the lease lost (epoch ${this.claimed.epoch})`, { taskId: this.taskId });
+    throw this.stop(new LeaseLost(this.taskId, `task ${this.taskId}: the lease is lost (${where})`));
+  }
+
+  /** Nondeterminism: quarantine the task with the difference, then unwind. */
+  async diverged(seq: number, kind: string, name: string, recorded: Record<string, unknown>): Promise<never> {
+    const message = truncate(`replay diverged at seq ${seq}: the code ran ${kind} ${JSON.stringify(name)}, the history has ${JSON.stringify(recorded)}`, 4000);
+    const reason = { type: 'Nondeterminism', message, seq, replayed: { kind, name }, recorded };
+    return this.quarantine(reason, new Nondeterminism(this.taskId, message));
+  }
+
+  /** A payload or checkpoint this code can't decode: quarantine this task alone. */
+  async undecodable(what: string, err: unknown): Promise<never> {
+    const message = truncate(`can't decode the ${what}: ${err instanceof Error ? err.message : String(err)}`, 4000);
+    return this.quarantine({ type: err instanceof Error ? err.name : 'DecodeError', message }, new Quarantined(this.taskId, message));
+  }
+
+  async quarantine(reason: Record<string, unknown>, flow: Quarantined): Promise<never> {
+    this.check();
+    this.rt.logger.error(`task ${this.taskId} quarantined: ${String(reason.message)}`, { taskId: this.taskId, epoch: this.claimed.epoch });
+    const json = encodeJson('quarantine reason', sanitize(reason), MAX_ERROR_BYTES);
+    const rows = await this.final(() => this.rt.fetch<{ status: string }>(QUARANTINE, [...fence(this.claimed), json]));
+    if (rows[0]?.status === 'lease_lost') this.lose('quarantine');
+    throw this.ended(flow);
+  }
+}
+
+/** Control flow whose acknowledgement already happened (sleep returned `cancelled`). */
+export const acknowledged = new WeakSet<ControlFlow>();
+
+/** A checkpoint value small enough for a quarantine reason. */
+export function preview(value: unknown, limit = 2000): unknown {
+  const text = JSON.stringify(value) ?? 'null';
+  return text.length <= limit ? value : `${text.slice(0, limit)}…`;
+}
+
+/** At most `maxBytes` of UTF-8, cut on a code point, with an ellipsis when cut. */
+export function truncate(text: string, maxBytes: number): string {
+  if (utf8Bytes(text) <= maxBytes) return text;
+  let out = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const size = utf8Bytes(ch);
+    if (bytes + size > maxBytes - 3) break;
+    out += ch;
+    bytes += size;
+  }
+  return `${out}…`;
+}
+
+/** Strings PostgreSQL can store: NUL and lone surrogates replaced. */
+export function cleanText(text: string): string {
+  return text.replace(/\u0000/g, '\uFFFD').replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
+
+function sanitize(value: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(value, (_k, v: unknown) => (typeof v === 'string' ? cleanText(v) : v))) as Record<string, unknown>;
+}
+
+/**
+ * The engine's error object for anything thrown: `type`, `message`, and as much of the stack and
+ * cause as fits in `limit` bytes, with every string made storable. Never throws.
+ */
+export function errorObject(err: unknown, limit = MAX_ERROR_BYTES - 4096): { [key: string]: JsonValue } {
+  const type = cleanText(err instanceof Error ? err.name : typeof err);
+  const message = truncate(cleanText(err instanceof Error ? err.message || err.name : String(err)), 8000);
+  const out: { [key: string]: JsonValue } = { type: truncate(type, 200), message };
+  const cause = err instanceof Error && err.cause !== undefined ? truncate(cleanText(describeCause(err.cause)), 2000) : undefined;
+  if (cause !== undefined) out.cause = cause;
+  const stack = err instanceof Error && typeof err.stack === 'string' ? cleanText(err.stack) : undefined;
+  if (stack !== undefined) {
+    const room = limit - utf8Bytes(JSON.stringify(out)) - 64;
+    if (room > 0) out.stack = truncate(stack, room);
+  }
+  return out;
+}
+
+function describeCause(cause: unknown): string {
+  return cause instanceof Error ? `${cause.name}: ${cause.message}` : String(cause);
+}

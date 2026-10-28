@@ -1,0 +1,140 @@
+// The errors Ripresa throws, and the control-flow signals a handler must let through.
+//
+// JavaScript can't make an error uncatchable, so control flow is enforced differently from the
+// Python SDK (where it derives from BaseException): once a run has been suspended, cancelled,
+// quarantined, has lost its lease or is being stopped, every further durable call throws the
+// same signal again without running anything, and whatever the handler returns or throws after
+// that is ignored. Catching a signal therefore can't run a later step early or turn a suspension
+// into a failure; rethrow it anyway (`rethrowControlFlow(err)`), so the handler stops at once.
+
+const CONTROL_FLOW = Symbol.for('ripresa.controlFlow');
+
+/** The base class of every error Ripresa raises itself. */
+export class RipresaError extends Error {
+  override name = 'RipresaError';
+}
+
+/** A value or an argument outside the engine's value profile, caught before any round trip. */
+export class ValueProfileError extends RipresaError {
+  override name = 'ValueProfileError';
+  /** The field, with the path to the bad value: `payload.items[3].price`. */
+  readonly field: string;
+  readonly problem: string;
+
+  constructor(field: string, problem: string) {
+    super(`${field}: ${problem}`);
+    this.field = field;
+    this.problem = problem;
+  }
+}
+
+/** The database speaks a protocol this SDK doesn't, or has no usable engine. */
+export class ProtocolMismatchError extends RipresaError {
+  override name = 'ProtocolMismatchError';
+}
+
+/** `result()` found the task failed for good. `error` is the error object the engine stored. */
+export class TaskFailedError extends RipresaError {
+  override name = 'TaskFailedError';
+  readonly taskId: string;
+  readonly error: unknown;
+
+  constructor(taskId: string, error: unknown) {
+    const message = typeof error === 'object' && error !== null && 'message' in error ? String(error.message) : 'no error recorded';
+    super(`task ${taskId} failed: ${message}`);
+    this.taskId = taskId;
+    this.error = error;
+  }
+}
+
+/** `result()` found the task cancelled. */
+export class TaskCancelledError extends RipresaError {
+  override name = 'TaskCancelledError';
+  readonly taskId: string;
+
+  constructor(taskId: string) {
+    super(`task ${taskId} was cancelled`);
+    this.taskId = taskId;
+  }
+}
+
+/** `result()` gave up waiting; the task goes on. `state` is the last state seen. */
+export class ResultTimeoutError extends RipresaError {
+  override name = 'ResultTimeoutError';
+  readonly taskId: string;
+  readonly state: string | null;
+
+  constructor(taskId: string, state: string | null, timeoutMs: number) {
+    super(`task ${taskId} isn't finished after ${timeoutMs} ms (state ${state ?? 'unknown'})`);
+    this.taskId = taskId;
+    this.state = state;
+  }
+}
+
+/** A step attempt that ran longer than its `timeoutMs`. Retried like any other step failure. */
+export class StepTimeoutError extends RipresaError {
+  override name = 'StepTimeoutError';
+}
+
+/**
+ * Throw it (or a subclass) to fail without retrying: from a step, no further step attempt runs;
+ * from a handler, the task fails for good instead of being retried.
+ */
+export class NonRetryableError extends Error {
+  override name = 'NonRetryableError';
+}
+
+/**
+ * Why a run stopped before its handler finished. Never fail a task with one: rethrow it.
+ * `isControlFlow(err)` tells them apart from errors.
+ */
+export abstract class ControlFlow extends Error {
+  readonly [CONTROL_FLOW] = true;
+  /** The task whose run stopped. */
+  readonly taskId: string;
+
+  constructor(taskId: string, message: string) {
+    super(message);
+    this.taskId = taskId;
+  }
+}
+
+/** The run suspended (a durable sleep): the worker gave the task back, nothing more runs now. */
+export class Suspended extends ControlFlow {
+  override name = 'Suspended';
+}
+
+/** Cancellation was requested: the run stops and the task is cancelled. */
+export class Cancelled extends ControlFlow {
+  override name = 'Cancelled';
+}
+
+/** This attempt no longer holds its lease (lost, or past the local deadline): another may run. */
+export class LeaseLost extends ControlFlow {
+  override name = 'LeaseLost';
+}
+
+/** The worker is shutting down: the task is released for another worker, no attempt used. */
+export class WorkerStopping extends ControlFlow {
+  override name = 'WorkerStopping';
+}
+
+/** The task was quarantined (undecodable payload or checkpoint): an operator must look at it. */
+export class Quarantined extends ControlFlow {
+  override name = 'Quarantined';
+}
+
+/** The replay met a different durable operation than the history at the same position. */
+export class Nondeterminism extends Quarantined {
+  override name = 'Nondeterminism';
+}
+
+/** True for the signals a handler must let through: suspension, cancellation, a lost lease... */
+export function isControlFlow(err: unknown): err is ControlFlow {
+  return typeof err === 'object' && err !== null && (err as { [CONTROL_FLOW]?: unknown })[CONTROL_FLOW] === true;
+}
+
+/** For catch blocks: rethrows control flow, returns otherwise. `catch (e) { rethrowControlFlow(e); ... }` */
+export function rethrowControlFlow(err: unknown): void {
+  if (isControlFlow(err)) throw err;
+}

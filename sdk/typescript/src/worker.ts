@@ -1,0 +1,417 @@
+// The worker: claims tasks, runs handlers, keeps leases (core contract, section 6).
+//
+// Connections, bounded and fixed: one pool of `poolSize` (default min(concurrency, 4) + 1) on the
+// main thread for claims, ticks, checkpoints and transitions, and one in the lease thread.
+
+import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
+
+import pg from 'pg';
+
+import type { App, TaskHandle } from './app.ts';
+import { clientConfig, isConnectionError, SDK_NAME, SDK_VERSION, workerLimits } from './conn.ts';
+import { Context, StepFailedError } from './context.ts';
+import { Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, Suspended, ValueProfileError, WorkerStopping } from './errors.ts';
+import { Leases } from './lease.ts';
+import { monoUs, type Reason } from './lease-shared.ts';
+import { childLogger, describe, type Logger } from './log.ts';
+import { checkProtocol } from './migrate.ts';
+import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
+import { acknowledged, errorObject, Run, type Runtime, truncate } from './run.ts';
+import {
+  ACKNOWLEDGE_CANCEL, CLAIM, claimedTask, COMPLETE, FAIL, fence, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER,
+  RELEASE, TICK,
+} from './sql.ts';
+import { settle, sleep, Wakeup } from './util.ts';
+
+export interface WorkerOptions {
+  /** The queues to serve. Default: every queue a defined task names. */
+  readonly queues?: readonly string[];
+  /** Handlers running at once (1–1,000). Free slots are filled with one batch claim. Default 10. */
+  readonly concurrency?: number;
+  /** How long each claim holds a task (1 s–1 h); renewed every lease / 3. Default 30 s. */
+  readonly leaseMs?: number;
+  /** The longest idle wait between claims. Default 1,000 ms. */
+  readonly pollIntervalMs?: number;
+  /** After SIGTERM, how long running handlers get before their leases are released. Default 30 s. */
+  readonly shutdownGraceMs?: number;
+  /** After an abort, how long a handler gets to settle before the worker stops waiting for it. Default 5 s. */
+  readonly abandonAfterMs?: number;
+  /** Connections on the main thread. Default min(concurrency, 4) + 1. */
+  readonly poolSize?: number;
+  readonly workerId?: string;
+  /** Stop gracefully on SIGTERM and SIGINT (a second signal skips the grace period). Default true. */
+  readonly handleSignals?: boolean;
+  /** Checkpoints loaded per page when a run replays. Default 500. */
+  readonly checkpointPage?: number;
+  readonly logger?: Logger;
+}
+
+interface Slot {
+  readonly run: Run;
+  done: Promise<void>;
+}
+
+export class Worker implements Runtime {
+  readonly app: App;
+  readonly queues: readonly string[];
+  readonly concurrency: number;
+  readonly leaseMs: number;
+  readonly pollIntervalMs: number;
+  readonly shutdownGraceMs: number;
+  readonly abandonAfterMs: number;
+  readonly poolSize: number;
+  readonly workerId: string;
+  readonly checkpointPage: number;
+  readonly logger: Logger;
+  readonly #handleSignals: boolean;
+  readonly #caps: Array<{ task: string; version: number }>;
+  readonly #running = new Map<string, Slot>();
+  readonly #bySlot = new Map<number, Slot>();
+  readonly #wake = new Wakeup();
+  readonly #force = new Wakeup();
+  #pool: pg.Pool | undefined;
+  #leases: Leases | undefined;
+  #stopping = false;
+  #forced = false;
+  #started = false;
+  #lastTick = 0;
+
+  constructor(app: App, options: WorkerOptions = {}) {
+    this.app = app;
+    const names = options.queues ?? [...new Set([...app.tasks.values()].map((t) => t.queue))].sort();
+    this.queues = (names.length > 0 ? names : ['default']).map((q) => checkName('queue', q));
+    this.concurrency = checkInt('concurrency', options.concurrency ?? 10, 1, MAX_BATCH);
+    this.leaseMs = checkLease('leaseMs', options.leaseMs ?? 30_000);
+    this.pollIntervalMs = Math.max(10, options.pollIntervalMs ?? 1000);
+    this.shutdownGraceMs = Math.max(0, options.shutdownGraceMs ?? 30_000);
+    this.abandonAfterMs = Math.max(0, options.abandonAfterMs ?? 5_000);
+    this.poolSize = checkInt('poolSize', options.poolSize ?? Math.min(this.concurrency, 4) + 1, 1, 100);
+    this.workerId = options.workerId ?? randomUUID();
+    this.checkpointPage = checkInt('checkpointPage', options.checkpointPage ?? 500, 1, MAX_BATCH);
+    this.logger = childLogger(options.logger ?? app.logger, 'worker');
+    this.#handleSignals = options.handleSignals ?? true;
+    this.#caps = [...app.tasks.values()].map((t) => ({ task: t.name, version: t.version }));
+    if (this.#caps.length < 1 || this.#caps.length > MAX_BATCH) {
+      throw new ValueProfileError('capabilities', `a worker runs 1 to ${MAX_BATCH} task types, this app has ${this.#caps.length}`);
+    }
+  }
+
+  /** Requests a graceful stop; a second call skips the grace period. */
+  stop(): void {
+    if (this.#stopping) {
+      if (!this.#forced) {
+        this.#forced = true;
+        this.logger.warn('second stop request: releasing running tasks now');
+        this.#force.wake();
+      }
+      return;
+    }
+    this.#stopping = true;
+    this.logger.info(`stopping: no more claims; ${this.#running.size} running handlers get ${this.shutdownGraceMs / 1000} s`);
+    this.#wake.wake();
+  }
+
+  /** Runs until stop(), SIGTERM or SIGINT, then shuts down gracefully. */
+  async run(): Promise<void> {
+    if (this.#started) throw new Error('a worker runs once');
+    this.#started = true;
+    const limits = workerLimits(this.leaseMs);
+    const pool = new pg.Pool({ ...clientConfig(this.app.url, limits, 'ripresa-worker'), ...this.app.pgConfig, max: this.poolSize });
+    pool.on('error', (err) => this.logger.warn(`an idle worker connection failed; it will be replaced: ${describe(err)}`));
+    this.#pool = pool;
+    const onSignal = (): void => this.stop();
+    let ticker: Promise<void> | undefined;
+    const poller = setInterval(() => this.#pollLeases(), 100);
+    try {
+      checkProtocol((await this.fetch<{ min: number; max: number }>(PROTOCOL_RANGE, []))[0]);
+      const info = { queues: this.queues, capabilities: this.#caps, sdk: `${SDK_NAME}/${SDK_VERSION}`, host: truncate(hostname() || 'unknown', 255), pid: process.pid };
+      await this.fetch(REGISTER_WORKER, [this.workerId, JSON.stringify(info)]);
+      this.#leases = new Leases({
+        config: { ...clientConfig(this.app.url, limits, 'ripresa-worker-leases'), ...this.app.pgConfig },
+        workerId: this.workerId,
+        leaseMs: this.leaseMs,
+        slots: this.concurrency * 2 + 8,
+        logger: this.logger,
+        onAbort: (slot, gen, reason) => this.#abort(slot, gen, reason),
+      });
+      this.#leases.start();
+      if (this.#handleSignals) {
+        process.on('SIGTERM', onSignal);
+        process.on('SIGINT', onSignal);
+      }
+      this.logger.info(
+        `worker ${this.workerId} started: queues=${this.queues.join(',')} concurrency=${this.concurrency} lease=${this.leaseMs / 1000}s connections=${this.poolSize}+1`,
+      );
+      ticker = this.#tickLoop();
+      await this.#claimLoop();
+    } finally {
+      clearInterval(poller);
+      await this.#shutdown(ticker);
+      process.off('SIGTERM', onSignal);
+      process.off('SIGINT', onSignal);
+    }
+  }
+
+  /**
+   * Runs one statement on the pool. Connection failures and statement timeouts are logged and
+   * retried, which is safe for every lease-owned call (they are fenced, and a repeated checkpoint
+   * returns `exists`). Claims and ticks pass `retries = 0`.
+   */
+  async fetch<T extends Record<string, unknown>>(sql: string, params: unknown[], retries = 3): Promise<T[]> {
+    const pool = this.#pool;
+    if (pool === undefined) throw new Error('the worker is not running');
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return (await pool.query<T>(sql, params)).rows;
+      } catch (err) {
+        const retryable = isConnectionError(err) || (err as { code?: unknown }).code === '57014';
+        if (!retryable || attempt >= retries) throw err;
+        this.logger.warn(`database call failed (${describe(err)}); reconnecting, retry ${attempt + 1} of ${retries}`);
+        await sleep(200 * (attempt + 1));
+      }
+    }
+  }
+
+  // -- claiming ------------------------------------------------------------------------------
+
+  async #claimLoop(): Promise<void> {
+    let start = 0;
+    let backoff = 0;
+    while (!this.#stopping) {
+      const free = Math.min(this.concurrency - this.#running.size, this.#leases?.available ?? 0);
+      if (free <= 0) {
+        await this.#wake.wait(null);
+        continue;
+      }
+      this.#wake.reset();
+      let claimed: number;
+      try {
+        claimed = await this.#claim(free, start);
+        backoff = 0;
+      } catch (err) {
+        backoff = Math.min(Math.max(100, backoff * 2), 5000);
+        this.logger.warn(`claim failed: ${describe(err)}; retrying in ${(backoff / 1000).toFixed(1)} s`);
+        await this.#wake.wait(backoff);
+        continue;
+      }
+      start = (start + 1) % this.queues.length;
+      if (claimed >= free) continue; // every slot taken: more may be waiting
+      // Every queue gave fewer than asked, so none has more ready now: tick, then wait for a freed
+      // slot, the next due time (on the database clock) or the poll interval.
+      await this.#wake.wait(await this.#idleTick());
+    }
+  }
+
+  async #claim(free: number, start: number): Promise<number> {
+    const leases = this.#leases;
+    if (leases === undefined) return 0;
+    let count = 0;
+    for (let i = 0; i < this.queues.length && count < free && !this.#stopping; i += 1) {
+      const queue = this.queues[(start + i) % this.queues.length] as string;
+      const sentUs = monoUs();
+      const rows = await this.fetch<Record<string, unknown>>(CLAIM, [this.workerId, queue, JSON.stringify(this.#caps), free - count, this.leaseMs], 0);
+      for (const row of rows) {
+        const claimed = claimedTask(row);
+        const lease = leases.acquire(claimed.taskId, claimed.epoch, claimed.leaseToken, sentUs);
+        const expires = row.lease_expires_at instanceof Date ? row.lease_expires_at.getTime() : Number.NaN;
+        const run = new Run(this, claimed, lease, expires - this.leaseMs);
+        const slot: Slot = { run, done: Promise.resolve() };
+        this.#running.set(claimed.taskId, slot);
+        this.#bySlot.set(lease.slot, slot);
+        slot.done = this.#execute(slot);
+      }
+      count += rows.length;
+    }
+    return count;
+  }
+
+  async #tick(): Promise<number | null> {
+    this.#lastTick = Date.now();
+    const rows = await this.fetch<{ due_in_ms: number | null }>(TICK, [this.workerId, 100], 0);
+    const dueIn = rows[0]?.due_in_ms;
+    return dueIn === null || dueIn === undefined ? null : Number(dueIn);
+  }
+
+  async #idleTick(): Promise<number> {
+    try {
+      const dueIn = await this.#tick();
+      return dueIn === null ? this.pollIntervalMs : Math.min(this.pollIntervalMs, Math.max(10, dueIn));
+    } catch (err) {
+      this.logger.warn(`tick failed: ${describe(err)}`);
+      return this.pollIntervalMs;
+    }
+  }
+
+  /** At least one tick a second even when every slot is busy, and a heartbeat every 5 s. */
+  async #tickLoop(): Promise<void> {
+    let beat = 0;
+    while (!this.#stopping) {
+      await this.#force.wait(Math.max(50, this.#lastTick + 1000 - Date.now()));
+      if (this.#stopping) break;
+      try {
+        if (Date.now() - this.#lastTick >= 950) await this.#tick();
+        if (Date.now() - beat >= 5000) {
+          beat = Date.now();
+          await this.fetch(HEARTBEAT_WORKER, [this.workerId, false], 0);
+        }
+      } catch (err) {
+        this.#lastTick = Date.now();
+        this.logger.warn(`tick or heartbeat failed: ${describe(err)}`);
+      }
+    }
+  }
+
+  // -- running a handler ---------------------------------------------------------------------
+
+  async #execute(slot: Slot): Promise<void> {
+    await Promise.resolve(); // let #claim register the slot first
+    const { run } = slot;
+    const { claimed } = run;
+    const handle = this.app.tasks.get(claimed.task) as TaskHandle<unknown, unknown> | undefined;
+    try {
+      const late = run.flow();
+      if (late !== null) {
+        // Claimed while the event loop was blocked: the local deadline passed before the handler
+        // could start. Give the task back (fenced: lease_lost if the lease is gone already).
+        this.logger.warn(`task ${run.taskId}: the claim was processed too late (${describe(late)}); releasing it`);
+        await this.#finish(run, RELEASE, []);
+        return;
+      }
+      if (handle === undefined) {
+        await run.quarantine({ type: 'UnknownTask', message: `worker ${this.workerId} has no handler for task ${claimed.task}` }, new Quarantined(run.taskId, 'unknown task'));
+        return;
+      }
+      await run.load(0);
+      let payload: unknown;
+      try {
+        payload = handle.decode(claimed.payload);
+      } catch (err) {
+        await run.undecodable('payload', err);
+      }
+      run.check(); // the prefetch may have outlived the lease: never start a handler without one
+      this.logger.debug(`task ${run.taskId} (${claimed.task}) started, epoch ${claimed.epoch}`);
+      const ctx = new Context(run);
+      const outcome = await settle(Promise.resolve().then(() => handle.handler(ctx, payload)), run.controller.signal, this.abandonAfterMs);
+      if (outcome.abandoned) {
+        this.logger.warn(`task ${run.taskId}: the handler ignored its AbortSignal for ${this.abandonAfterMs} ms; abandoning it (its durable calls fail, code outside them may still run)`);
+      }
+      const flow = run.flow();
+      if (flow !== null) {
+        await this.#after(run, flow);
+      } else if (!outcome.ok) {
+        await this.#fail(run, outcome.error);
+      } else {
+        let result: string;
+        try {
+          result = encodeJson('result', outcome.value);
+        } catch (err) {
+          await this.#fail(run, err);
+          return;
+        }
+        if ((await this.#finish(run, COMPLETE, [result])) === 'ok') {
+          this.logger.info(`task ${run.taskId} (${claimed.task}) succeeded, epoch ${claimed.epoch}`);
+        }
+      }
+    } catch (err) {
+      if (isControlFlow(err)) await this.#after(run, run.halt ?? err);
+      else this.logger.error(`task ${run.taskId}: ${describe(err)}; its lease will expire`, { taskId: run.taskId });
+    } finally {
+      this.#leases?.release(run.lease);
+      this.#running.delete(claimed.taskId);
+      this.#bySlot.delete(run.lease.slot);
+      this.#wake.wake();
+    }
+  }
+
+  async #after(run: Run, flow: ControlFlow): Promise<void> {
+    const id = run.taskId;
+    if (flow instanceof Suspended) {
+      this.logger.debug(`task ${id} suspended: ${flow.message}`);
+    } else if (flow instanceof Cancelled) {
+      if (acknowledged.has(flow) || (await this.#finish(run, ACKNOWLEDGE_CANCEL, [])) === 'cancelled') this.logger.info(`task ${id} cancelled`);
+    } else if (flow instanceof WorkerStopping) {
+      const status = await this.#finish(run, RELEASE, []);
+      if (status === 'ok') this.logger.info(`task ${id} released for another worker (shutdown)`);
+      else if (status === 'cancelled') this.logger.info(`task ${id} cancelled while shutting down (a cancellation was pending)`);
+    } else if (flow instanceof LeaseLost) {
+      this.logger.warn(`task ${id}: attempt ${run.claimed.epoch} abandoned after losing its lease: ${flow.message}`, { taskId: id });
+    }
+  }
+
+  async #fail(run: Run, error: unknown): Promise<void> {
+    const retryable = !(error instanceof NonRetryableError || error instanceof ValueProfileError || (error instanceof StepFailedError && error.nonRetryable));
+    const err = encodeJson('error', errorObject(error), MAX_ERROR_BYTES);
+    const id = run.taskId;
+    const attempt = run.claimed.epoch;
+    let row: { status: string; retry_at: Date | null } | undefined;
+    try {
+      row = (await run.final(() => this.fetch<{ status: string; retry_at: Date | null }>(FAIL, [...fence(run.claimed), err, retryable])))[0];
+    } catch (dbErr) {
+      this.logger.error(`task ${id} failed (${describe(error)}) and reporting it failed too: ${describe(dbErr)}; its lease will expire`);
+      return;
+    }
+    const status = row?.status;
+    if (status === 'retry_scheduled') {
+      this.logger.warn(`task ${id} failed on attempt ${attempt} (${describe(error)}); retry at ${row?.retry_at?.toISOString() ?? '?'}`, { taskId: id });
+    } else if (status === 'failed') {
+      this.logger.error(`task ${id} failed for good on attempt ${attempt}: ${describe(error)}`, { taskId: id, stack: error instanceof Error ? error.stack : undefined });
+    } else if (status === 'cancelled') {
+      this.logger.info(`task ${id} failed on attempt ${attempt} and was cancelled (a cancellation was pending)`);
+    } else {
+      this.logger.warn(`task ${id} failed on attempt ${attempt} but the lease was already lost (${String(status)})`, { taskId: id });
+    }
+  }
+
+  /** A final lease-owned call; returns its status, or null when it couldn't be made. */
+  async #finish(run: Run, sql: string, extra: unknown[]): Promise<string | null> {
+    let status: string | undefined;
+    try {
+      status = (await run.final(() => this.fetch<{ status: string }>(sql, [...fence(run.claimed), ...extra])))[0]?.status;
+    } catch (err) {
+      this.logger.error(`task ${run.taskId}: could not report its outcome: ${describe(err)}; the lease will expire`);
+      return null;
+    }
+    if (status === 'lease_lost') {
+      this.logger.warn(`task ${run.taskId}: the lease was lost before the outcome was recorded (epoch ${run.claimed.epoch})`, { taskId: run.taskId });
+    }
+    return status ?? null;
+  }
+
+  // -- aborting and stopping -----------------------------------------------------------------
+
+  #abort(slot: number, gen: number, _reason: Reason): void {
+    const found = this.#bySlot.get(slot);
+    if (found !== undefined && found.run.lease.gen === gen) found.run.flow();
+  }
+
+  /** The main thread's own look at every lease, in case a message from the lease thread is late. */
+  #pollLeases(): void {
+    for (const slot of this.#running.values()) slot.run.flow();
+  }
+
+  async #shutdown(ticker: Promise<void> | undefined): Promise<void> {
+    this.#stopping = true;
+    this.#wake.wake();
+    const running = [...this.#running.values()];
+    if (running.length > 0 && !this.#forced) {
+      await Promise.race([Promise.allSettled(running.map((s) => s.done)), sleep(this.shutdownGraceMs), this.#force.wait(null)]);
+    }
+    const leftover = [...this.#running.values()];
+    for (const slot of leftover) {
+      slot.run.lease.mark('stopping');
+      slot.run.flow();
+    }
+    if (leftover.length > 0) await Promise.race([Promise.allSettled(leftover.map((s) => s.done)), sleep(this.abandonAfterMs + 5_000)]);
+    this.#force.wake();
+    await ticker;
+    try {
+      await this.fetch(HEARTBEAT_WORKER, [this.workerId, true], 0);
+    } catch (err) {
+      this.logger.debug(`final heartbeat failed: ${describe(err)}`);
+    }
+    await this.#leases?.stop();
+    await this.#pool?.end().catch(() => undefined);
+    this.logger.info(`worker ${this.workerId} stopped`);
+  }
+}

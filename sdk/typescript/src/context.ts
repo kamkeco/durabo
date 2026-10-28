@@ -1,0 +1,284 @@
+// The durable API handlers use.
+//
+// Every durable call takes the next sequence number in program order. On replay it returns the
+// checkpointed value without running anything; otherwise it runs, checkpoints, and returns the
+// value *as stored* (the JSON round trip), so a first run and a replay see exactly the same thing.
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
+import { describe } from './log.ts';
+import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson } from './profile.ts';
+import { errorObject, type Run, STEP_FAILED } from './run.ts';
+
+/** In-process retries of a step: `maxAttempts` in all, with growing delays in between. */
+export interface StepRetry {
+  /** Attempts, the first included (1–1,000). Default 3. */
+  readonly maxAttempts?: number;
+  /** The delay before the second attempt, in ms. Default 1,000. */
+  readonly delayMs?: number;
+  /** Each later delay is multiplied by this (1–10; 1 gives fixed delays). Default 2. */
+  readonly factor?: number;
+  /** The longest delay, in ms. Default 60,000. */
+  readonly maxDelayMs?: number;
+  /** 0–1: up to this fraction is taken off each delay at random. Default 0. */
+  readonly jitter?: number;
+}
+
+export interface StepOptions {
+  /** Retry failed attempts in this run. Default: one attempt. NonRetryableError is never retried. */
+  readonly retry?: StepRetry;
+  /** Fails an attempt that runs longer (StepTimeoutError, retried like any failure); its signal aborts. */
+  readonly timeoutMs?: number;
+}
+
+/** What a step's function gets. */
+export interface StepCall {
+  /** Aborted when the attempt times out, the lease is lost, cancellation is requested or the worker stops. */
+  readonly signal: AbortSignal;
+  /** 1 for the first attempt in this run. */
+  readonly attempt: number;
+  /** `ctx.idempotencyKey(name)` for this step: stable across retries and replays. */
+  readonly idempotencyKey: string;
+}
+
+/** A step that failed for good: its last attempt's error, also on replay (then without `cause`). */
+export class StepFailedError extends RipresaError {
+  override name = 'StepFailedError';
+  readonly step: string;
+  /** The error object as checkpointed: `type`, `message`... */
+  readonly error: Readonly<Record<string, unknown>>;
+  /** True when the step threw NonRetryableError: uncaught, it fails the task without retry. */
+  readonly nonRetryable: boolean;
+
+  constructor(step: string, error: Readonly<Record<string, unknown>>, nonRetryable: boolean, cause?: unknown) {
+    super(`step ${JSON.stringify(step)} failed: ${String(error.type)}: ${String(error.message)}`, cause === undefined ? undefined : { cause });
+    this.step = step;
+    this.error = error;
+    this.nonRetryable = nonRetryable;
+  }
+}
+
+export interface SleepOptions {
+  /** The operation's name in the history. Default `sleep`. */
+  readonly name?: string;
+}
+
+const currentStep = new AsyncLocalStorage<{ readonly run: Run; readonly seq: number; readonly name: string }>();
+
+export class Context {
+  readonly #run: Run;
+
+  constructor(run: Run) {
+    this.#run = run;
+  }
+
+  get taskId(): string {
+    return this.#run.claimed.taskId;
+  }
+
+  get task(): string {
+    return this.#run.claimed.task;
+  }
+
+  get queue(): string {
+    return this.#run.claimed.queue;
+  }
+
+  /** The claim number: 1 for the first attempt, and the fencing token. */
+  get epoch(): number {
+    return this.#run.claimed.epoch;
+  }
+
+  /** Failed attempts and lost leases so far. */
+  get failures(): number {
+    return this.#run.claimed.failures;
+  }
+
+  get headers(): Readonly<Record<string, string>> {
+    return this.#run.claimed.headers;
+  }
+
+  /** When this attempt must be done: the earlier of its run and total deadlines, if any. */
+  get deadlineAt(): Date | null {
+    return this.#run.claimed.deadlineAt;
+  }
+
+  /**
+   * Aborted once this attempt must stop: the lease is lost or not renewed in time, cancellation
+   * was requested, the run suspended, or the worker is stopping. Pass it to fetch() and friends.
+   */
+  get signal(): AbortSignal {
+    return this.#run.controller.signal;
+  }
+
+  /** False once this attempt may no longer act (see `signal`). Checks the local deadline itself. */
+  get leaseValid(): boolean {
+    return this.#run.flow() === null;
+  }
+
+  /**
+   * Throws the run's control flow (LeaseLost, Cancelled...) unless this attempt still holds its
+   * lease by the local deadline. Call it right before an external side effect: after a pause
+   * (SIGSTOP, a long GC, a partition) it fails before the effect, not after.
+   */
+  ensureLease(): void {
+    this.#run.check();
+  }
+
+  /**
+   * A key for an external call, stable across retries and replays of the same step and distinct
+   * between repeated steps of the same name: `<task id>:<seq>:<step>`. Inside the step's function
+   * it uses the step's own sequence number; outside, the next one.
+   */
+  idempotencyKey(step: string): string {
+    const current = currentStep.getStore();
+    const seq = current !== undefined && current.run === this.#run && current.name === step ? current.seq : this.#run.seq;
+    return `${this.taskId}:${seq}:${step}`;
+  }
+
+  /**
+   * Runs `fn` once and checkpoints its result; a replay returns the checkpoint without running
+   * `fn`. The value goes through JSON (a Date comes back as text), on the first run too. A step
+   * that fails for good throws StepFailedError, on replay as well once the handler has moved past it.
+   */
+  async step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions = {}): Promise<T> {
+    checkText('step name', name, 255);
+    const retry = stepRetry(options.retry);
+    if (options.timeoutMs !== undefined) checkInt('timeoutMs', options.timeoutMs, 1, 2_147_483_647);
+    const run = this.#run;
+    const { seq, found } = await run.begin('step', name);
+    if (found !== undefined) return replayed<T>(name, found.value);
+    const key = `${this.taskId}:${seq}:${name}`;
+    let attempt = 1;
+    let value: T;
+    for (;;) {
+      run.check();
+      try {
+        value = await currentStep.run({ run, seq, name }, () => this.#attempt(fn, { attempt, key, timeoutMs: options.timeoutMs }));
+        break;
+      } catch (err) {
+        if (isControlFlow(err)) throw err;
+        run.check(); // the lease went while the attempt ran: stop here, don't retry
+        const nonRetryable = err instanceof NonRetryableError || (err instanceof StepFailedError && err.nonRetryable);
+        if (nonRetryable || attempt >= retry.maxAttempts) {
+          const error = { ...errorObject(err), attempts: attempt };
+          const value = encodeJson(`step ${name}`, { $ripresa: STEP_FAILED, error, non_retryable: nonRetryable });
+          run.pendingFailure = { seq, name, value };
+          throw new StepFailedError(name, error, nonRetryable, err);
+        }
+        const delay = retry.delay(attempt);
+        run.rt.logger.warn(
+          `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${describe(err)}; retrying in ${delay} ms`,
+          { taskId: this.taskId, step: name },
+        );
+        await abortable(delay, this.signal);
+        attempt += 1;
+      }
+    }
+    let json: string;
+    try {
+      json = encodeJson(`step ${JSON.stringify(name)} result`, value);
+    } catch (err) {
+      throw err instanceof ValueProfileError ? new NonRetryableError(err.message, { cause: err }) : err;
+    }
+    return (await run.store(seq, 'step', name, json)) as T;
+  }
+
+  async #attempt<T>(fn: (call: StepCall) => T | PromiseLike<T>, o: { attempt: number; key: string; timeoutMs: number | undefined }): Promise<T> {
+    const local = new AbortController();
+    const signal = AbortSignal.any([this.signal, local.signal]);
+    const races: Array<Promise<never>> = [];
+    let timer: NodeJS.Timeout | undefined;
+    if (o.timeoutMs !== undefined) {
+      const ms = o.timeoutMs;
+      races.push(new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new StepTimeoutError(`step attempt timed out after ${ms} ms`);
+          local.abort(err);
+          reject(err);
+        }, ms);
+      }));
+    }
+    // A lost lease, a cancellation or a stop ends the step at once, even if fn ignores its signal.
+    let onAbort: (() => void) | undefined;
+    races.push(new Promise<never>((_, reject) => {
+      onAbort = () => reject(this.signal.reason as unknown);
+      if (this.signal.aborted) onAbort();
+      else this.signal.addEventListener('abort', onAbort, { once: true });
+    }));
+    try {
+      const work = Promise.resolve().then(() => fn({ signal, attempt: o.attempt, idempotencyKey: o.key }));
+      return await Promise.race([work, ...races]);
+    } finally {
+      clearTimeout(timer);
+      if (onAbort !== undefined) this.signal.removeEventListener('abort', onAbort);
+      local.abort(new Error('the step attempt is over'));
+    }
+  }
+
+  /** Suspends the run for `ms`, measured by the database clock; it resumes on any worker. */
+  async sleep(ms: number, options: SleepOptions = {}): Promise<void> {
+    await this.#sleep(options.name ?? 'sleep', null, checkDuration('sleep ms', ms));
+  }
+
+  /** Suspends the run until `when`: a Date, or ISO 8601 text with an offset or Z. */
+  async sleepUntil(when: Date | string, options: SleepOptions = {}): Promise<void> {
+    await this.#sleep(options.name ?? 'sleep', checkTimestamp('sleepUntil', when), null);
+  }
+
+  async #sleep(name: string, wakeAt: string | null, delayMs: number | null): Promise<void> {
+    checkText('sleep name', name, 255);
+    const run = this.#run;
+    const { seq, found } = await run.begin('sleep', name);
+    if (found !== undefined) {
+      // Replayed: the sleep is over, unless the task runs again before its wake-up (a resumed task).
+      const stored = (found.value as { wake_at?: unknown } | null)?.wake_at;
+      const wake = typeof stored === 'string' ? Date.parse(stored) : Number.NaN;
+      if (!(wake > run.claimedAtMs)) return;
+    }
+    await run.suspend(seq, name, wakeAt, delayMs);
+  }
+}
+
+function replayed<T>(name: string, value: unknown): T {
+  if (typeof value === 'object' && value !== null && (value as { $ripresa?: unknown }).$ripresa === STEP_FAILED) {
+    const v = value as { error?: Record<string, unknown>; non_retryable?: unknown };
+    throw new StepFailedError(name, v.error ?? {}, v.non_retryable === true);
+  }
+  return value as T;
+}
+
+function stepRetry(r: StepRetry | undefined): { maxAttempts: number; delay(attempt: number): number } {
+  if (r === undefined) return { maxAttempts: 1, delay: () => 0 };
+  const maxAttempts = checkInt('retry.maxAttempts', r.maxAttempts ?? 3, 1, 1000);
+  const base = checkDuration('retry.delayMs', r.delayMs ?? 1000);
+  const factor = checkFactor('retry.factor', r.factor ?? 2, 1, 10);
+  const max = checkDuration('retry.maxDelayMs', r.maxDelayMs ?? 60_000);
+  const jitter = checkFactor('retry.jitter', r.jitter ?? 0, 0, 1);
+  return {
+    maxAttempts,
+    delay: (attempt) => {
+      const full = Math.min(max, base * factor ** (attempt - 1));
+      return Math.max(0, Math.round(full - full * jitter * Math.random()));
+    },
+  };
+}
+
+function abortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason as unknown);
+      return;
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(signal.reason as unknown);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}

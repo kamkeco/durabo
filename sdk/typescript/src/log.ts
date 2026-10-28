@@ -1,0 +1,96 @@
+// Logging: a small pluggable interface and a console default.
+//
+// Every lost lease, retry, quarantine, permanent failure and reconnection is logged at warn or
+// error, so it reaches stderr with the default logger even when the application configures
+// nothing. Pass your own Logger (pino and winston loggers fit: (fields, message) or (message,
+// fields) are both accepted by the adapter below) to route records elsewhere.
+
+export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
+
+/** Structured context of a record: task id, epoch, queue... */
+export type LogFields = Readonly<Record<string, unknown>>;
+
+export interface Logger {
+  debug(message: string, fields?: LogFields): void;
+  info(message: string, fields?: LogFields): void;
+  warn(message: string, fields?: LogFields): void;
+  error(message: string, fields?: LogFields): void;
+}
+
+const RANK: Readonly<Record<LogLevel, number>> = { debug: 10, info: 20, warn: 30, error: 40 };
+
+export interface ConsoleLoggerOptions {
+  /** Records below this level are dropped. Default: `RIPRESA_LOG_LEVEL`, or `info`. */
+  readonly level?: LogLevel;
+  /** The logger's name in each line. Default `ripresa`. */
+  readonly name?: string;
+  /** Where lines go. Default: process.stderr. */
+  readonly write?: (line: string) => void;
+}
+
+/** One line per record on stderr: `2026-10-28T13:05:49.360Z WARN ripresa.worker: message {fields}`. */
+export class ConsoleLogger implements Logger {
+  readonly level: LogLevel;
+  readonly name: string;
+  readonly #write: (line: string) => void;
+
+  constructor(options: ConsoleLoggerOptions = {}) {
+    this.level = options.level ?? envLevel() ?? 'info';
+    this.name = options.name ?? 'ripresa';
+    this.#write = options.write ?? ((line) => process.stderr.write(`${line}\n`));
+  }
+
+  child(name: string): ConsoleLogger {
+    return new ConsoleLogger({ level: this.level, name: `${this.name}.${name}`, write: this.#write });
+  }
+
+  debug(message: string, fields?: LogFields): void {
+    this.#log('debug', message, fields);
+  }
+
+  info(message: string, fields?: LogFields): void {
+    this.#log('info', message, fields);
+  }
+
+  warn(message: string, fields?: LogFields): void {
+    this.#log('warn', message, fields);
+  }
+
+  error(message: string, fields?: LogFields): void {
+    this.#log('error', message, fields);
+  }
+
+  #log(level: LogLevel, message: string, fields: LogFields | undefined): void {
+    if (RANK[level] < RANK[this.level]) return;
+    let line = `${new Date().toISOString()} ${level.toUpperCase()} ${this.name}: ${message}`;
+    if (fields && Object.keys(fields).length > 0) line += ` ${safeJson(fields)}`;
+    this.#write(line);
+  }
+}
+
+function envLevel(): LogLevel | undefined {
+  const value = process.env.RIPRESA_LOG_LEVEL?.toLowerCase();
+  return value === 'debug' || value === 'info' || value === 'warn' || value === 'error' ? value : undefined;
+}
+
+function safeJson(fields: LogFields): string {
+  try {
+    return JSON.stringify(fields, (_key, value: unknown) => {
+      if (value instanceof Error) return `${value.name}: ${value.message}`;
+      return typeof value === 'bigint' ? value.toString() : value;
+    });
+  } catch {
+    return '{}';
+  }
+}
+
+/** Names a logger's records (`ripresa.worker`) when it's the console default; others are kept. */
+export function childLogger(logger: Logger, name: string): Logger {
+  return logger instanceof ConsoleLogger ? logger.child(name) : logger;
+}
+
+/** The message of anything thrown, for log lines. */
+export function describe(err: unknown): string {
+  if (err instanceof Error) return `${err.name}: ${err.message}`;
+  return String(err);
+}

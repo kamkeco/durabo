@@ -1,0 +1,215 @@
+// The main thread's side of the leases: slots in shared memory, the lease thread's lifecycle, and
+// the synchronous lease check every durable call makes.
+
+import { Worker as Thread } from 'node:worker_threads';
+
+import type pg from 'pg';
+
+import { describe, type Logger } from './log.ts';
+import {
+  ACTIVE, DEADLINE, DONE, FINISHING, FREE, type FromKeeper, genOf, type KeeperInit, LOST, monoUs, REASON_OF, type Reason,
+  sharedBytes, sharedLeases, stateOf, STOPPING, type ToKeeper, transition, watched, word,
+} from './lease-shared.ts';
+
+/** One claimed task's lease, as this process knows it. */
+export class Lease {
+  readonly #leases: Leases;
+  readonly slot: number;
+  readonly gen: number;
+  readonly taskId: string;
+  readonly epoch: number;
+
+  constructor(leases: Leases, slot: number, gen: number, taskId: string, epoch: number) {
+    this.#leases = leases;
+    this.slot = slot;
+    this.gen = gen;
+    this.taskId = taskId;
+    this.epoch = epoch;
+  }
+
+  /** null while the lease is good; otherwise why not. Checks the local deadline itself. */
+  state(): Reason | null {
+    return this.#leases.state(this);
+  }
+
+  /** Moves the lease to `to` if its state allows it; false if it didn't move. */
+  mark(to: 'lost' | 'stopping' | 'done'): boolean {
+    const state = to === 'lost' ? LOST : to === 'stopping' ? STOPPING : DONE;
+    return transition(this.#leases.words, this.slot, this.gen, state);
+  }
+
+  /**
+   * Before a final call (complete, fail, release, sleep, quarantine): the lease is still renewed,
+   * but a `lost` from a renew racing the call is expected and ignored. Returns the state to
+   * restore if the call fails, or null if the lease wasn't in a state that allows it.
+   */
+  finishing(): number | null {
+    const words = this.#leases.words;
+    for (;;) {
+      const w = Atomics.load(words, this.slot);
+      if (genOf(w) !== this.gen) return null;
+      const state = stateOf(w);
+      if (state === FINISHING) return null;
+      if (!transition(words, this.slot, this.gen, FINISHING)) {
+        if (Atomics.load(words, this.slot) === w) return null;
+        continue;
+      }
+      return state;
+    }
+  }
+
+  /** Undoes `finishing()` after a failed call. */
+  restore(previous: number | null): void {
+    if (previous === null) return;
+    const words = this.#leases.words;
+    Atomics.compareExchange(words, this.slot, word(this.gen, FINISHING), word(this.gen, previous));
+  }
+
+  /** Milliseconds since the last successful renewal (or the claim) was sent. */
+  sinceRenewedMs(): number {
+    return Number(monoUs() - Atomics.load(this.#leases.renewed, this.slot)) / 1000;
+  }
+}
+
+export interface LeasesOptions {
+  readonly config: pg.ClientConfig;
+  readonly workerId: string;
+  readonly leaseMs: number;
+  readonly slots: number;
+  readonly logger: Logger;
+  readonly onAbort: (slot: number, gen: number, reason: Reason) => void;
+}
+
+/** The lease table and the lease thread. */
+export class Leases {
+  readonly words: Int32Array;
+  readonly renewed: BigInt64Array;
+  readonly leaseMs: number;
+  readonly #deadlineUs: bigint;
+  readonly #options: LeasesOptions;
+  readonly #free: number[] = [];
+  readonly #gens: number[];
+  readonly #buffer: SharedArrayBuffer;
+  #thread: Thread | undefined;
+  #stopped: Promise<void> | undefined;
+  #onStopped: (() => void) | undefined;
+
+  constructor(options: LeasesOptions) {
+    this.#options = options;
+    this.leaseMs = options.leaseMs;
+    this.#deadlineUs = BigInt(Math.floor((options.leaseMs * 2000) / 3));
+    this.#buffer = new SharedArrayBuffer(sharedBytes(options.slots));
+    ({ words: this.words, renewed: this.renewed } = sharedLeases(this.#buffer, options.slots));
+    this.#gens = new Array<number>(options.slots).fill(0);
+    for (let slot = options.slots - 1; slot >= 0; slot -= 1) this.#free.push(slot);
+  }
+
+  start(): void {
+    const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
+    const init: KeeperInit = {
+      config: cloneable(this.#options.config, this.#options.logger),
+      workerId: this.#options.workerId,
+      leaseMs: this.leaseMs,
+      slots: this.#options.slots,
+      buffer: this.#buffer,
+    };
+    const thread = new Thread(new URL(`./keeper-thread${ext}`, import.meta.url), { workerData: init, name: 'ripresa-leases' });
+    this.#stopped = new Promise((resolve) => {
+      this.#onStopped = resolve;
+    });
+    thread.on('message', (message: FromKeeper) => this.#receive(message));
+    thread.on('error', (err) => this.#options.logger.error(`the lease thread failed: ${describe(err)}; leases are no longer renewed`));
+    thread.on('exit', (code) => {
+      if (this.#thread === thread && code !== 0) this.#options.logger.error(`the lease thread exited with code ${code}`);
+      this.#onStopped?.();
+    });
+    this.#thread = thread;
+  }
+
+  /** Free slots; a slot is reused only after the lease thread has dropped its last holder. */
+  get available(): number {
+    return this.#free.length;
+  }
+
+  /** Takes a slot for a claimed lease whose claim was sent at `sentAtUs`, and hands it to the thread. */
+  acquire(taskId: string, epoch: number, token: string, sentAtUs: bigint): Lease {
+    const slot = this.#free.pop();
+    if (slot === undefined) throw new Error('no free lease slot');
+    const gen = ((this.#gens[slot] ?? 0) + 1) & 0x0fffffff;
+    this.#gens[slot] = gen;
+    Atomics.store(this.renewed, slot, sentAtUs);
+    Atomics.store(this.words, slot, word(gen, ACTIVE));
+    this.#post({ t: 'add', slot, gen, taskId, epoch, token });
+    return new Lease(this, slot, gen, taskId, epoch);
+  }
+
+  /** The run is over: stop renewing; the slot comes back once the thread confirms. */
+  release(lease: Lease): void {
+    lease.mark('done');
+    this.#post({ t: 'remove', slot: lease.slot, gen: lease.gen });
+  }
+
+  state(lease: Lease): Reason | null {
+    const w = Atomics.load(this.words, lease.slot);
+    if (genOf(w) !== lease.gen) return 'done';
+    const state = stateOf(w);
+    if (watched(state) && monoUs() - Atomics.load(this.renewed, lease.slot) > this.#deadlineUs) {
+      transition(this.words, lease.slot, lease.gen, DEADLINE);
+      return this.state(lease);
+    }
+    return REASON_OF[state] ?? 'done';
+  }
+
+  /** Stops the thread: no more renewals. Waits up to `timeoutMs`, then terminates it. */
+  async stop(timeoutMs = 2_000): Promise<void> {
+    const thread = this.#thread;
+    if (thread === undefined) return;
+    this.#post({ t: 'stop' });
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([this.#stopped, new Promise<void>((resolve) => (timer = setTimeout(resolve, timeoutMs)))]);
+    clearTimeout(timer);
+    this.#thread = undefined;
+    await thread.terminate();
+  }
+
+  #post(message: ToKeeper): void {
+    this.#thread?.postMessage(message);
+  }
+
+  #receive(message: FromKeeper): void {
+    const log = this.#options.logger;
+    switch (message.t) {
+      case 'abort':
+        this.#options.onAbort(message.slot, message.gen, message.reason);
+        break;
+      case 'removed': {
+        const w = Atomics.load(this.words, message.slot);
+        if (genOf(w) === message.gen && Atomics.compareExchange(this.words, message.slot, w, word(message.gen, FREE)) === w) {
+          this.#free.push(message.slot);
+        }
+        break;
+      }
+      case 'log':
+        log[message.level](message.message, message.fields);
+        break;
+      case 'stopped':
+        this.#onStopped?.();
+        break;
+    }
+  }
+}
+
+/** The settings the lease thread can receive: functions (a password callback...) can't cross threads. */
+function cloneable(config: pg.ClientConfig, logger: Logger): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(config)) {
+    if (typeof value === 'function' || key === 'types' || key === 'stream') {
+      logger.warn(`the lease thread can't use the connection setting ${key} (it can't cross threads); ignoring it there`);
+      continue;
+    }
+    out[key] = value;
+  }
+  // The thread bounds a hanging renew itself, by destroying its socket.
+  delete out.query_timeout;
+  return out;
+}
