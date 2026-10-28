@@ -1,0 +1,152 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/at-their-time",
+  "title": "a deadline has passed and a delayed task is due exactly at their time, not a millisecond earlier; an absent or null deadline never passes",
+  "description": "Time conditions hold at or past their time (STATUS): a start deadline has passed at now >= deadline, a task is due at run_at <= now. The tasks with deadlines sit in a queue no worker claims from, so only tick decides them.",
+  "guarantees": [
+    "T8",
+    "timeouts"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    },
+    "idle": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "worker": {
+    "queues": [
+      "q"
+    ]
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": "ran"
+      }
+    ]
+  },
+  "tasks": {
+    "t-start": {
+      "queue": "idle",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "start_ms": 1000
+        }
+      }
+    },
+    "t-none": {
+      "queue": "idle",
+      "task": "job",
+      "options": {
+        "deadlines": {
+          "start_ms": null,
+          "total_ms": {
+            "$absent": true
+          }
+        }
+      }
+    },
+    "t-due": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": 1000
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-start"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-none"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-due"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 999
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t-start",
+      "state": "ready"
+    },
+    {
+      "do": "await_state",
+      "task": "t-due",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t-start",
+      "state": "failed"
+    },
+    {
+      "do": "await_state",
+      "task": "t-due",
+      "state": "succeeded"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 86400000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t-none",
+      "state": "ready"
+    }
+  ],
+  "expect": {
+    "t-start": {
+      "state": "failed",
+      "epoch": 0,
+      "error": {
+        "type": "deadline_exceeded",
+        "deadline": "start"
+      }
+    },
+    "t-none": {
+      "state": "ready",
+      "epoch": 0,
+      "failures": 0
+    },
+    "t-due": {
+      "state": "succeeded",
+      "epoch": 1,
+      "result": "ran"
+    }
+  }
+}

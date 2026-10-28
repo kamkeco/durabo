@@ -1,0 +1,69 @@
+{
+  "scenario": "timeouts/at-their-time",
+  "tasks": {
+    "t-start": {
+      "state": "failed",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"deadline":"start","message":"the task passed its start deadline","type":"deadline_exceeded"},
+      "transitions": [
+        "enqueued ready",
+        "ready → failed"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"deadlines":{"start_ms":1000}},"payload":null,"queue":"idle","task":"job"},"result":"created"}
+      ],
+      "worker_calls": []
+    },
+    "t-none": {
+      "state": "ready",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued ready"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"deadlines":{"start_ms":null}},"payload":null,"queue":"idle","task":"job"},"result":"created"}
+      ],
+      "worker_calls": []
+    },
+    "t-due": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":1000},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-due@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-due@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    }
+  }
+}
