@@ -68,9 +68,10 @@ create table ripresa.tasks (
 -- has room for the new version:
 -- - A renewal batch updates every running task on a page in one transaction, and the old versions
 --   can't be pruned until it commits, so a page needs more free space than live rows.
--- - Pruning waits for every older snapshot in the cluster, in any database. While a long
---   transaction holds it back, a page at fillfactor F absorbs about (100 - F) / F renewal rounds
---   before a row moves to another page, so roughly F% of renewals stop being HOT.
+-- - Pruning waits for older snapshots in this database, and for transactions with an xid in any
+--   database (PostgreSQL doesn't recompute the horizon while the oldest running xid stays). While
+--   one holds it back, a page at fillfactor F absorbs about (100 - F) / F renewal rounds before a
+--   row moves to another page, so roughly F% of renewals stop being HOT.
 -- Hence a narrow row and the lowest fillfactor: 15 rows a page, a few pages for 1,000 leases.
 create table ripresa.leases (
   task_id uuid primary key references ripresa.tasks (id) on delete cascade,

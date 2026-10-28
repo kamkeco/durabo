@@ -2,7 +2,8 @@
 
 import { expect, test, type Invariant, type TestDb } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
-import { rejection, sleep, waitUntil } from '../../support/wait.ts';
+import { InvariantChecks } from '../../support/invariants.ts';
+import { rejection, sleep, waitUntil, within } from '../../support/wait.ts';
 
 const NOT_OVERDRAWN: Invariant = {
   id: 'BANK-1',
@@ -19,6 +20,31 @@ const CONSERVED: Invariant = {
 async function openBank(db: TestDb): Promise<void> {
   await db.query('create table public.accounts (id int primary key, balance int not null)');
   await db.query('insert into public.accounts values (1, 100), (2, 100), (3, 100)');
+}
+
+/** Locks the accounts away from every reader in a db.session(), as a failed fault scenario can leave it. */
+async function lockAccounts(db: TestDb): Promise<{ release(): Promise<unknown> }> {
+  const holder = await db.session();
+  await holder.query('begin');
+  await holder.query('lock table public.accounts in access exclusive mode');
+  return { release: () => holder.query('rollback') };
+}
+
+/** Waits until a watch's query waits for a lock in this database, and returns its backend pid. */
+async function blockedWatch(db: TestDb): Promise<number> {
+  const row = await waitUntil(
+    async (signal) =>
+      (
+        await db.query<{ pid: number }>(
+          "select pid from pg_stat_activity where datname = current_database() and application_name = 'e2e:invariants' and wait_event_type = 'Lock'",
+          [],
+          { signal },
+        )
+      )[0],
+    'a watch should be blocked on the lock',
+    { timeoutMs: 5_000 },
+  );
+  return row.pid;
 }
 
 test('the catalog starts empty, and a test adds its own invariants', async ({ db, invariants }) => {
@@ -140,4 +166,43 @@ test('a watch over a scenario that keeps the invariants stops quietly', async ({
   }
   await waitUntil(() => (watch.checks >= 3 ? true : undefined), 'the watch should run');
   expect(await watch.stop()).toEqual([]);
+});
+
+test('a watch stuck on a lock stops at once, and so does a teardown that finds one running', async ({ db, invariants }) => {
+  await openBank(db);
+  invariants.add(NOT_OVERDRAWN);
+  const lock = await lockAccounts(db);
+
+  const watch = invariants.watch({ intervalMs: 10 });
+  const pid = await blockedWatch(db);
+  const started = Date.now();
+  expect(await within(watch.stop(), 5_000, 'stopping a watch stuck on a lock')).toEqual([]);
+  expect(Date.now() - started).toBeLessThan(2_500);
+  expect(watch.checks).toBe(0); // the cancelled check is no verdict
+  await waitUntil(
+    async () => ((await db.query('select 1 from pg_stat_activity where pid = $1 and datname = current_database()', [pid])).length === 0 ? true : undefined),
+    `the watch's backend ${pid} should be gone`,
+    { timeoutMs: 3_000 },
+  );
+
+  // The fixture's teardown stops a watch the test left running the same way, while the lock is
+  // still held: the db fixture ends the holder's session only after it.
+  const left = new InvariantChecks(db);
+  left.add(NOT_OVERDRAWN);
+  left.watch({ intervalMs: 10 });
+  await blockedWatch(db);
+  await within(left.dispose(), 5_000, 'tearing down a watch stuck on a lock');
+  await lock.release();
+});
+
+test('a watch check stuck past its statement deadline is reported, not waited for', async ({ db, invariants }) => {
+  await openBank(db);
+  invariants.add(NOT_OVERDRAWN);
+  const lock = await lockAccounts(db);
+  const watch = invariants.watch({ intervalMs: 10, statementTimeoutMs: 200 });
+  await waitUntil(() => (watch.failures.length > 0 ? true : undefined), 'the stuck check should time out', { timeoutMs: 5_000 });
+  await lock.release();
+  const error = await rejection(watch.stop());
+  expect(error.message).toContain('BANK-1 could not be checked: no account is overdrawn');
+  expect(error.message).toContain('did not finish within 200 ms (canceling statement due to statement timeout)');
 });
