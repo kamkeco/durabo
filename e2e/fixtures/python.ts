@@ -15,21 +15,35 @@ import type { ProcessFixture } from './processes.ts';
 
 const SDK_DIR = join(REPO_ROOT, 'sdk', 'python');
 const SCRIPTS_DIR = join(REPO_ROOT, 'e2e', 'workers', 'python');
-const PYTHON = join(SDK_DIR, '.venv', 'bin', 'python');
+const DEFAULT_PYTHON = '3.13';
 
-let venvReady = false;
+const interpreters = new Map<string, string>();
 
-/** Creates or updates sdk/python/.venv once per run. `RIPRESA_UV` overrides the uv binary. */
-function ensureVenv(): void {
-  if (venvReady) return;
-  execFileSync(process.env.RIPRESA_UV ?? 'uv', ['sync', '--quiet', '--python', '3.13'], { cwd: SDK_DIR, stdio: 'pipe' });
-  venvReady = true;
+/**
+ * The interpreter of the SDK's virtualenv for a Python version, created or updated with `uv sync`
+ * once per run: sdk/python/.venv for 3.13, e2e/.e2e/python-<version> for any other (uv downloads
+ * the Python if it must). `RIPRESA_UV` overrides the uv binary.
+ */
+function interpreter(version = DEFAULT_PYTHON): string {
+  const known = interpreters.get(version);
+  if (known !== undefined) return known;
+  const venv = version === DEFAULT_PYTHON ? join(SDK_DIR, '.venv') : join(REPO_ROOT, 'e2e', '.e2e', `python-${version}`);
+  execFileSync(process.env.RIPRESA_UV ?? 'uv', ['sync', '--quiet', '--python', version], {
+    cwd: SDK_DIR,
+    stdio: 'pipe',
+    env: { ...process.env, UV_PROJECT_ENVIRONMENT: venv },
+  });
+  const python = join(venv, 'bin', 'python');
+  interpreters.set(version, python);
+  return python;
 }
 
 export interface PythonOptions {
   /** The process name in `procs` and in the logs. */
   readonly name?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /** The Python version, `3.13` by default; `3.10` is the oldest the SDK supports. */
+  readonly python?: string;
 }
 
 export interface PythonRun extends ExitStatus {
@@ -55,9 +69,9 @@ export class PythonScripts {
 
   /** Starts `e2e/workers/python/<script>` as a managed process. */
   spawn(script: string, args: readonly string[] = [], options: PythonOptions & { ready?: RegExp } = {}): Promise<ManagedProcess> {
-    ensureVenv();
+    const python = interpreter(options.python);
     const name = options.name ?? script.replace(/\.py$/, '');
-    return this.#procs.spawn(name, [PYTHON, join(SCRIPTS_DIR, script), ...args], {
+    return this.#procs.spawn(name, [python, join(SCRIPTS_DIR, script), ...args], {
       cwd: SCRIPTS_DIR,
       env: this.env(options.env),
       ...(options.ready ? { ready: options.ready } : {}),

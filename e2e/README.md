@@ -258,7 +258,8 @@ test('a step runs once', async ({ db, fx, python }) => {
 
 It runs the scripts in `e2e/workers/python` with the SDK's own virtualenv (`sdk/python/.venv`, made
 with `uv sync` on first use) through `procs`, with `RIPRESA_DSN` set to `db.url` and `FX_URL` to
-`fx.url`. `tasks.py` records effects as `<task_id>/<step>`, with the epoch as the attempt.
+`fx.url`. `tasks.py` records effects as `<task_id>/<step>`, with the epoch as the attempt. Pass
+`{ python: '3.10' }` to run a script on another Python, in its own virtualenv under `e2e/.e2e`.
 
 ### Randomised scenarios
 

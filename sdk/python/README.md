@@ -173,5 +173,5 @@ a stderr handler at INFO. The connection pools log reconnections under `psycopg.
 uv sync                      # Python 3.13
 uv run mypy && uv run pyright   # strict, on src/ and examples/
 uv run ruff check && uv run ruff format --check
-scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests
+scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests, 3.10 included
 ```

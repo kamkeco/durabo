@@ -4,6 +4,7 @@ producer.py tx          enqueue inside the caller's transaction, rolled back and
 producer.py profile     values outside the value profile, against an unreachable database
 producer.py api         enqueue_many, idempotency keys, result, cancel and info
 producer.py mapping     what the engine refuses past the local checks, and transient retries
+producer.py versions    timestamps from other SDKs, a step, a sleep and a typed result (any Python)
 producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
 """
 
@@ -20,7 +21,7 @@ from typing import Any
 import psycopg
 import ripresa
 
-from tasks import Order, add_async, add_sync, app, fails, typed
+from tasks import Order, add_async, add_sync, app, fails, typed, until, when
 
 
 async def tx() -> dict[str, Any]:
@@ -142,6 +143,26 @@ async def mapping() -> dict[str, Any]:
     return out
 
 
+async def versions() -> dict[str, Any]:
+    """On the Python this script runs on, through the worker serving basic and flow: timestamps as
+    other SDKs and PostgreSQL write them, a step, a durable sleep_until and a typed result."""
+    out: dict[str, Any] = {"python": list(sys.version_info[:2])}
+    texts = {
+        "z": "2030-01-01T00:00:00Z",
+        "fraction": "2030-01-01T00:00:00.5+01:00",
+        "postgres": "2030-01-01 00:00:00+00",
+    }
+    for name, text in texts.items():
+        out[name] = await (await when.enqueue(text)).result(timeout=30)  # type: ignore[arg-type]
+    out["sum"] = (await (await add_async.enqueue({"a": 2, "b": 3})).result(timeout=30))["sum"]
+    at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    out["until"] = await (await until.enqueue({"at": at})).result(timeout=30)
+    order = Order("o-2", 5, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    out["typed"] = (await (await typed.enqueue(order)).result(timeout=30)).total
+    await app.close()
+    return out
+
+
 async def api() -> dict[str, Any]:
     out: dict[str, Any] = {}
     refs = await app.enqueue_many([add_async.item({"a": 1, "b": 2}), add_sync.item({"a": 3, "b": 4})])
@@ -189,7 +210,7 @@ def main() -> int:
     command = sys.argv[1]
     if command == "migrate":
         return migrate(sys.argv[2])
-    scenario = {"tx": tx, "profile": profile, "api": api, "mapping": mapping}[command]
+    scenario = {"tx": tx, "profile": profile, "api": api, "mapping": mapping, "versions": versions}[command]
     print(json.dumps(asyncio.run(scenario()), default=str))
     return 0
 

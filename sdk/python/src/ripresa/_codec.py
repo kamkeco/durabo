@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import re
 import types
 import typing
 import uuid
@@ -147,7 +148,7 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
             raise CodecError(f"{path}: expected an ISO string, got {type(value).__name__}")
         try:
             if tp is datetime:
-                return datetime.fromisoformat(value)
+                return parse_datetime(value)
             return date.fromisoformat(value) if tp is date else uuid.UUID(value)
         except ValueError as exc:
             raise CodecError(f"{path}: {exc}") from exc
@@ -158,6 +159,23 @@ def decode(value: JSON, tp: Any, path: str = "value") -> Any:
             return value
         raise CodecError(f"{path}: expected {tp.__name__}, got {type(value).__name__}")
     return value
+
+
+_FRACTION = re.compile(r"(\d{2}:\d{2}:\d{2})\.(\d+)")
+_SHORT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})?$")
+
+
+def parse_datetime(text: str) -> datetime:
+    """An ISO 8601 timestamp as other SDKs and PostgreSQL write it, on every Python this SDK runs
+    on: Python 3.10's ``fromisoformat`` takes neither a trailing ``Z`` nor fractions of other than
+    3 or 6 digits nor an offset of ``+HH`` or ``+HHMM``."""
+    value = text.strip()
+    if value[-1:] in ("Z", "z"):
+        value = value[:-1] + "+00:00"
+    value = _FRACTION.sub(lambda m: f"{m.group(1)}.{(m.group(2) + '000000')[:6]}", value, count=1)
+    if "T" in value or " " in value:
+        value = _SHORT_OFFSET.sub(lambda m: f"{m.group(1)}:{m.group(2) or '00'}", value, count=1)
+    return datetime.fromisoformat(value)
 
 
 def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:

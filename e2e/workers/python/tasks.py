@@ -309,6 +309,12 @@ async def repeat(ctx: Context, p: dict[str, Any]) -> list[int]:
     return values
 
 
+@app.task("when", queue="basic")
+async def when(ctx: Context, at: datetime) -> dict[str, Any]:
+    """A datetime payload, as another SDK or PostgreSQL writes it."""
+    return {"at": at.isoformat(), "python": list(sys.version_info[:2])}
+
+
 @app.task("add_async", queue="basic")
 async def add_async(ctx: Context, p: dict[str, int]) -> dict[str, Any]:
     total = await ctx.step("add", lambda: p["a"] + p["b"])
