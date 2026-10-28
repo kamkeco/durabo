@@ -113,6 +113,20 @@ create table ripresa.cancel_queue (
 -- The cascade's oldest queued work, without scanning the queue.
 create index cancel_queue_queued on ripresa.cancel_queue (queued_at);
 
+-- The children a child wait abandoned when it timed out, still to be queued in cancel_queue: one
+-- row per timeout, however many children, which the cascade job queues a bounded chunk at a time.
+-- next_idx is how many of them it has handled, a persistent cursor, so a timeout's cost doesn't
+-- grow with its number of children and each batch of the cascade stays bounded. No foreign key:
+-- the owner may be gone already.
+create table ripresa.abandoned (
+  id uuid primary key,
+  owner_id uuid not null,
+  children uuid[] not null,
+  next_idx int not null default 0 check (next_idx >= 0),
+  queued_at timestamptz not null
+);
+create index abandoned_queued on ripresa.abandoned (queued_at, id);
+
 -- What a child wait recorded when it resolved: one row per child for mode all, in the caller's
 -- order, or the winner for mode first, each with the child's final state, result and error as of
 -- resolution. The wait's checkpoint holds the outcome and the count, and SDKs page the rows with
@@ -219,16 +233,14 @@ begin
   end if;
 end $$;
 
--- Queues the unfinished tasks among p_children for the cascade job to cancel.
+-- Hands the unfinished tasks among p_children to the cascade job to cancel: one abandoned row,
+-- which the cascade expands into cancel_queue a bounded chunk at a time.
 create function ripresa.abandon_children(p_owner_id uuid, p_children uuid[], p_now timestamptz)
 returns void
 language sql
 as $$
-  insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
-  select t.id, 'abandoned', p_owner_id, p_now
-  from ripresa.tasks as t
-  where t.id = any (p_children) and t.state not in ('succeeded', 'failed', 'cancelled')
-  on conflict (task_id) do nothing
+  insert into ripresa.abandoned (id, owner_id, children, queued_at)
+  values (ripresa.uuidv7(), p_owner_id, p_children, p_now)
 $$;
 
 -- A child reached a final state: resolve its parent's wait if it waits on this child and is now

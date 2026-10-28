@@ -30,13 +30,18 @@ async function finishedFamilies(e: Engine, n: number): Promise<Array<[string, st
   return families.sort((a, b) => (a[0] < b[0] ? -1 : 1));
 }
 
-/** A running parent whose wait with a timeout of 0 abandoned its ready child: queued for cancel. */
+/**
+ * A running parent whose wait with a timeout of 0 abandoned its ready child: handed to the cascade,
+ * which queues it for cancellation.
+ */
 async function abandoned(e: Engine) {
   const parent = await e.enqueue('q', 'parent', {});
   const p = await e.claimOne('q', { caps: CAPS });
   const child = (await spawn(e, p, 0, 'spawn', 'child', {})).child_id as string;
   expect(await waitTasks(e, p, 1, 'kids', [child], 'all', 0)).toMatchObject({ status: 'resolved', outcome: { outcome: 'timeout' } });
-  expect(await e.query('select task_id from ripresa.cancel_queue')).toEqual([{ task_id: child }]);
+  expect(await e.query('select owner_id, children, next_idx from ripresa.abandoned')).toEqual([
+    { owner_id: parent, children: [child], next_idx: 0 },
+  ]);
   return { parent, p, child };
 }
 
@@ -183,10 +188,11 @@ test.describe("tick's wait and cascade jobs", () => {
     expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
   });
 
-  test("a batch's bound counts the children a timed-out wait abandons, and the queue's head is indexed", async ({ db }) => {
+  test("a timed-out wait's abandoned children don't count in its batch, and the queue's head is indexed", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', {});
-    // Two parents, each waiting on 200 children with a deadline: 203 rows each, so one per batch.
+    // Two parents, each waiting on 200 children with a deadline: four rows each (the wait, the
+    // task, the checkpoint and one abandoned row), so both in one batch.
     for (let i = 0; i < 2; i++) {
       const parent = await e.enqueue('q', 'parent', { i });
       await e.query(
@@ -204,9 +210,9 @@ test.describe("tick's wait and cascade jobs", () => {
     }
     await e.advance(5_000);
     const t = await e.tick();
-    expect(t.report.waits).toMatchObject({ resolved: 2, batches: 2 });
-    // The cascade then drains the 400 abandoned children, 33 queue entries per batch.
-    expect(t.report.cascade).toMatchObject({ cancelled: 400, dequeued: 400 });
+    expect(t.report.waits).toMatchObject({ resolved: 2, batches: 1 });
+    // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch.
+    expect(t.report.cascade).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });
     expect((t.report.cascade!.batches as number) >= 13).toBe(true);
     await e.query("insert into ripresa.cancel_queue (task_id, reason, queued_at) select gen_random_uuid(), 'abandoned', now() from generate_series(1, 5000)");
     await e.query('analyze ripresa.cancel_queue');
