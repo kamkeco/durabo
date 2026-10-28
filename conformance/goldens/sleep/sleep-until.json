@@ -34,10 +34,10 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
         {"call":"checkpoints"},
-        {"call":"sleep","lease":"t1@1","args":{"name":"until-past","seq":0,"wake_at":"2029-12-31T00:00:00.000Z"},"result":{"status":"suspended","wake_at":"2029-12-31T00:00:00.000Z"}},
+        {"call":"sleep","lease":"t1@1","args":{"name":"until-past","seq":0,"wake_at":"2029-12-31T00:00:00.000000Z"},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},
-        {"call":"sleep","lease":"t1@2","args":{"name":"until-later","seq":1,"wake_at":"2030-01-01T01:00:00.000Z"},"result":{"status":"suspended","wake_at":"2030-01-01T01:00:00.000Z"}},
+        {"call":"sleep","lease":"t1@2","args":{"name":"until-later","seq":1,"wake_at":"2030-01-01T01:00:00.000000Z"},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@3"},
         {"call":"checkpoints"},
         {"call":"complete","lease":"t1@3","args":{"result":"woke"},"result":"ok"}

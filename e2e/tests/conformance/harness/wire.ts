@@ -66,8 +66,11 @@ function decodeBinary(oid: number, value: Buffer): string {
     case 3802: return value.toString('utf8', 1); // jsonb: a version byte, then text
     case 25: case 114: case 705: case 1043: return value.toString('utf8');
     case 1184: case 1114: {
+      // Exact to the microsecond, in ripresa.iso()'s form (review F9).
       const micros = value.readBigInt64BE(0);
-      return new Date(PG_EPOCH_MS + Number(micros / 1000n)).toISOString();
+      const seconds = micros >= 0n ? micros / 1_000_000n : (micros - 999_999n) / 1_000_000n;
+      const fraction = String(micros - seconds * 1_000_000n).padStart(6, '0');
+      return `${new Date(PG_EPOCH_MS + Number(seconds) * 1000).toISOString().slice(0, 19)}.${fraction}Z`;
     }
     default: return `\\x${value.toString('hex')}`;
   }

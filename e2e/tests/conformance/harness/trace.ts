@@ -92,13 +92,27 @@ function typed(type: string, text: string | null, ctx: TraceContext, leases: Map
       } catch {
         return `<invalid json ${text.slice(0, 60)}>`;
       }
-    case 'timestamp with time zone': {
-      const t = new Date(text.includes('T') || text.includes(' ') ? text : Number.NaN);
-      return Number.isNaN(t.getTime()) ? text : t.toISOString();
-    }
+    case 'timestamp with time zone':
+      return isoMicros(text) ?? text;
     default:
       return text;
   }
+}
+
+/**
+ * A timestamptz as PostgreSQL or a runner wrote it ("2030-01-01 02:00:00.123456+02", ISO 8601 with
+ * Z or an offset) in ripresa.iso()'s form, exact to the microsecond (review F9); undefined if it
+ * isn't one.
+ */
+export function isoMicros(text: string): string | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2})(?::?(\d{2}))?(?::?(\d{2}))?)$/.exec(text);
+  if (m === null) return undefined;
+  const at = new Date(0);
+  at.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  at.setUTCHours(Number(m[4]), Number(m[5]), Number(m[6]), 0);
+  const offset = m[8] === undefined ? 0 : (m[8] === '-' ? -1 : 1) * (Number(m[9]) * 3600 + Number(m[10] ?? 0) * 60 + Number(m[11] ?? 0));
+  const utc = new Date(at.getTime() - offset * 1000);
+  return `${utc.toISOString().slice(0, 19)}.${(m[7] ?? '').padEnd(6, '0')}Z`;
 }
 
 /** The answer of a call: its status column (or its only column), plus the columns that matter. */
@@ -114,11 +128,11 @@ function answer(call: WireCall, fn: string): Json {
   if (fn === 'enqueue') return col('created') === 't' ? 'created' : 'exists';
   const status = col('status');
   if (status === undefined) return result.columns.length === 1 ? (row[0] ?? null) : `${result.rows.length} rows`;
+  // Only what every SDK must read: the status, and the stored value put_checkpoint answers with
+  // (the first write wins). Columns a runner may or may not select, such as sleep's wake_at or
+  // fail's retry_at, would make the trace depend on its projection (review F4); the times they
+  // carry are in the history (a sleep's checkpoint) or follow from the retry policy.
   const extras: Array<[string, Json | undefined]> = [];
-  for (const name of ['retry_at', 'wake_at']) {
-    const v = col(name);
-    if (v !== undefined && v !== null) extras.push([name, new Date(v).toISOString()]);
-  }
   if (fn === 'put_checkpoint' && status !== 'stored') {
     const v = col('value');
     if (v !== undefined && v !== null) extras.push(['value', parseJson(v)]);

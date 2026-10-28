@@ -68,8 +68,8 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
         {"call":"checkpoints"},
-        {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":{"status":"suspended","wake_at":"2030-01-01T00:01:00.000Z"}},
-        {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":{"status":"suspended","wake_at":"2030-01-01T00:01:00.000Z"}},
+        {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":"suspended"},
+        {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t2@2"},
         {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t2@2","args":{"kind":"step","name":"wake","seq":1,"value":{"ok":"awake"}},"result":"stored"},
