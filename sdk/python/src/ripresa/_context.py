@@ -211,6 +211,13 @@ class SyncContext(_Base):
         self._loop = loop
 
     def _call(self, coro: Coroutine[Any, Any, T]) -> T:
+        """Runs a durable call on the worker's loop. Checks the run here first, so a handler thread
+        that outlived its lease (or the worker) raises at once instead of waiting on the loop."""
+        try:
+            self._run.check()
+        except BaseException:
+            coro.close()
+            raise
         try:
             future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         except RuntimeError:

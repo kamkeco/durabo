@@ -1,3 +1,122 @@
 # ripresa (Python SDK)
 
-Durable execution on plain PostgreSQL. See `docs/design/core-contract.md` and `epics/E12-python-sdk.md`.
+Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in plain
+Python on psycopg 3. Async first, with a synchronous facade. Python 3.10+. The engine contract is
+[`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
+[E12](../../epics/E12-python-sdk.md). This is the first slice of E12.
+
+```python
+import asyncio
+from dataclasses import dataclass
+
+import ripresa
+
+app = ripresa.App("postgresql://user:pass@host/db")  # or RIPRESA_DSN
+
+
+@dataclass
+class Order:
+    order_id: str
+    cents: int
+
+
+@app.task("charge", queue="orders", max_attempts=5)
+async def charge(ctx: ripresa.Context, order: Order) -> int:
+    key = ctx.idempotency_key("charge")                   # stable across retries
+    charged = await ctx.step("charge", lambda: call_payment_api(order, key))
+    await ctx.sleep(60)                                   # durable: the worker lets go of the task
+    await ctx.step("email", lambda: send_receipt(order))
+    return charged
+
+
+async def main() -> None:
+    await app.migrate()                                   # installs the engine if absent
+    ref = await charge.enqueue(Order("o-1", 1250))        # checked against the handler's types
+    print(await ref.result(timeout=120))
+
+# In a worker process:  asyncio.run(app.worker(concurrency=16).run())
+```
+
+Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
+producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`.
+`python -m ripresa migrate [DSN]` installs the engine from the command line.
+
+## Producers
+
+- `await handle.enqueue(payload, *, conn=None, queue=, run_at=, delay=, priority=, max_attempts=,
+  retry=, idempotency_key=, headers=)` returns a `TaskRef` (`task_id`, `created`). With `conn`, the
+  enqueue runs on your psycopg connection, inside your transaction: a rollback removes the task.
+- `await app.enqueue_many([handle.item(payload, ...), ...], conn=None)`: all or nothing.
+- `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
+  `TaskFailed`, `TaskCancelled` or `ResultTimeout`).
+- Payloads, results and step values go through a JSON codec: JSON types, dataclasses, pydantic
+  models (pydantic is optional), enums, datetimes, dates and UUIDs. The engine's value profile is
+  checked before any round trip and raises `ValueProfileError` naming the field.
+
+## Durable API
+
+- `await ctx.step(name, fn, *, max_attempts=1, retry=None, timeout=None, returns=None)`: runs `fn`
+  once and checkpoints its result; a replay returns the checkpoint without running `fn`. The first
+  run also returns the value decoded from its checkpoint, so both see the same thing.
+- `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
+  clock decides when the task wakes, on any worker.
+- `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
+- `ctx.ensure_lease()`: raises `LeaseLost` once this attempt may no longer act. Call it right before
+  an external side effect: after a long pause it fails *before* the effect.
+- Raise `ripresa.NonRetryable` to fail a task without retrying.
+- Durable operations are numbered in program order. A replay that meets a different operation at
+  a number quarantines the task, with the difference in its error.
+- Control flow (`Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism`, `WorkerStopping`) are
+  `BaseException` subclasses: `except Exception` can't swallow them, and after one has been raised
+  every further durable call in that attempt raises it again without running anything.
+
+## Workers
+
+`app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
+pool_size=None, threads=None)`:
+
+- **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
+  once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
+  until the next due time or the poll interval. It also ticks at least once a second when busy.
+- **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
+  own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
+  renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
+  lease, measured from when the last successful renew was sent, even when `renew` hangs; it also
+  shuts down the renewal socket of a call that hangs longer than its timeout. A lost lease, a
+  cancellation request and the local deadline all abort the handler (cancelled `cancel_requested`
+  tasks are acknowledged).
+- **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
+  then releases their leases without using up attempts. A second signal skips the grace period.
+- **Connections, bounded and fixed:** one pool of `pool_size` connections (default
+  `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
+  one dedicated connection in the renewal thread. The producer API has its own small pool (4).
+- **Timeouts on every connection:** connect timeout, TCP keepalives, TCP user timeout and a
+  statement timeout, all derived from the lease and shorter than `lease / 3` where libpq allows it
+  (its connect timeout can't go below 2 s and keepalive settings are whole seconds; TCP user timeout
+  only exists on Linux). The renewal connection is also bounded client-side by the watchdog.
+
+## Logging
+
+Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`). Lost
+leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
+so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
+a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
+
+## Known limits of this slice
+
+- An async handler that blocks the event loop (or spins the CPU) can't be interrupted until it
+  yields; its lease stays renewed, and `ensure_lease()` and every durable call still fence it. It
+  also delays every other handler on that worker.
+- A sync handler can't be interrupted: after its lease is lost its next durable call raises, and the
+  worker process can't exit until the handler's thread returns.
+- Not in this slice yet: transactional steps, send/receive, child workflows, patches, continue as
+  new, push wake-ups, liveness endpoints, OpenTelemetry, the testing kit and packaged SQL files.
+
+## Development
+
+```sh
+uv sync                      # Python 3.13
+uv run mypy && uv run pyright   # strict, on src/ and examples/
+uv run ruff check && uv run ruff format --check
+scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests
+```

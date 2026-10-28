@@ -5,10 +5,10 @@ import { expect, test } from '../../fixtures/index.ts';
 import { createFx, enqueue, fxRows, fxSummary, seconds, taskRow, taskState, waitForFx } from './support.ts';
 
 test.describe('python sdk: worker', () => {
-  test('sync and async handlers both run; sync ones in the handler thread pool', { timeout: 60_000 }, async ({ db, python }) => {
-    await python.worker(['--queues', 'basic', '--concurrency', '2']);
+  test('one worker serves several queues; sync handlers run in its thread pool', { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(['--queues', 'basic,other', '--concurrency', '2']);
     const a = await enqueue(db, 'basic', 'add_async', { a: 1, b: 2 });
-    const s = await enqueue(db, 'basic', 'add_sync', { a: 3, b: 4 });
+    const s = await enqueue(db, 'other', 'add_sync', { a: 3, b: 4 });
 
     await expect.poll(() => taskState(db, a), { timeout: 15_000 }).toBe('succeeded');
     await expect.poll(() => taskState(db, s), { timeout: 15_000 }).toBe('succeeded');
