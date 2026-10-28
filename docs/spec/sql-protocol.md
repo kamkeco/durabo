@@ -1,6 +1,6 @@
 # The `ripresa_v1` SQL protocol, version 1 (reference)
 
-Status: draft, epic E02. A reference for SDK authors, derived from the core contract as revised on `ws/engine-core` (commit 93add9e) and checked against the function signatures in that commit's `sql/ripresa/`. The contract is normative: if the two disagree, the contract wins and this page has a bug. Points the contract leaves open are marked **Open** and listed at the end. Transitions are named as in [state-machine.md](state-machine.md) (T01–T22).
+Status: reviewed, epic E02. A reference for SDK authors, derived from the core contract as revised on `ws/engine-core` (commit 93add9e, with the review fixes of d2ddee5 named where they change behaviour) and checked against the function signatures in that commit's `sql/ripresa/`. The contract is normative: if the two disagree, the contract wins and this page has a bug. Points the contract leaves open are marked **Open** and listed at the end. Transitions are named as in [state-machine.md](state-machine.md) (T01–T22).
 
 ## 1. Conventions
 
@@ -36,7 +36,7 @@ What the engine accepts, every conforming SDK can process (design rule 2, invari
 | queue and task names | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` |
 | step and wait names | UTF-8 without NUL, 1–255 bytes |
 | idempotency key | UTF-8 without NUL, 1–512 bytes |
-| timestamps | finite, `1970-01-01T00:00:00Z` to `9999-12-31T00:00:00Z` inclusive; computed times are clamped to the upper bound |
+| timestamps | finite, `1970-01-01T00:00:00Z` to `9999-12-31T00:00:00Z` inclusive; computed times, lease expiries included, are clamped to the upper bound, and `CHECK` constraints keep every stored time of tasks, leases and attempts in this range (`ws/engine-core` d2ddee5) |
 | durations (`*_ms`) | integers 0 to 3,153,600,000,000 (100 years) |
 | lease (`p_lease_ms`, `default_lease_ms`) | 1,000 to 3,600,000 |
 | `max_attempts` | 1 to 1,000 |
@@ -76,7 +76,7 @@ Idempotency: a key's reservation lives while the task exists and for the queue's
 | `quarantine(p_task_id, p_epoch, p_lease_token, p_reason jsonb)` | `text` | T12: `quarantined`, `lease_lost`; `p_reason` is an error object, stored as the task's `error` |
 | `tick(p_worker_id uuid default null, p_max_ms int default 100)` | `(next_due_at timestamptz, report jsonb)` | T02, T13, T17, T18, T22. Jobs `promote`, `running` (expired leases; run, progress and total deadlines), `deadlines` (start and total deadlines of tasks not running), `retention`, each in batches of 100 for up to about `p_max_ms` (1–60,000), each under its own advisory lock so concurrent callers never run the same job. `next_due_at` is never before now, `NULL` when nothing is pending. `report` is an object with one key per job and `now`; its inner format is **Open** (contract §7) |
 
-Engine-written errors: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, `{"type": "maintenance_error", "job", "sqlstate", "message"}`.
+Engine-written errors: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, `{"type": "maintenance_error", "job", "sqlstate", "message"}`, `{"type": "corrupt_checkpoint", "message", "seq", "kind", "name"}` (a stored checkpoint the engine must read, such as a sleep's `wake_at`, fails its schema: the task is quarantined, T09).
 
 ## 6. Durable operations
 
@@ -85,8 +85,8 @@ Each durable operation of a run has a sequence number `seq` (0, 1, 2, …) assig
 | Function | Returns | Statuses and notes |
 |---|---|---|
 | `checkpoints(p_task_id uuid, p_after_seq int default -1, p_limit int default 1000)` | `setof (seq int, kind text, name text, value jsonb, created_at timestamptz)` | in `seq` order, `seq > p_after_seq`, `p_limit` 1–1,000. No lease needed, so workers prefetch in pages |
-| `put_checkpoint(p_task_id, p_epoch, p_lease_token, p_seq int, p_kind text, p_name text, p_value jsonb)` | `(status text, value jsonb)` | fenced. `stored`; `exists` with the stored value (same kind and name: first write wins); `conflict` with the stored value (another kind or name: nondeterminism, quarantine the task); `lease_lost`. `p_seq` 0–2,147,483,647 |
-| `sleep(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_wake_at timestamptz default null, p_delay_ms bigint default null)` | `(status text, wake_at timestamptz)` | T09. Exactly one of `p_wake_at`, `p_delay_ms` (measured from `ripresa.now()`). `suspended` (checkpoint `{"wake_at"}` of kind `sleep` written, task `scheduled` at `wake_at` or `ready` if past, lease released); `cancelled`; `conflict` (`p_seq` holds another kind or name; nothing changes, the lease is kept); `lease_lost`. When `p_seq` already holds this sleep, the stored `wake_at` wins |
+| `put_checkpoint(p_task_id, p_epoch, p_lease_token, p_seq int, p_kind text, p_name text, p_value jsonb)` | `(status text, value jsonb)` | fenced. `p_kind` must be `step` (every other kind is written only by its own function, which validates its schema), and `p_value` is the step's envelope: `{"ok": value}`, or `{"error": error}` for a failure the handler caught, which a replay raises again; the envelope counts toward the profile's depth and size. `stored`; `exists` with the stored value (same kind and name: first write wins); `conflict` with the stored value (another kind or name: nondeterminism, quarantine the task); `lease_lost`. `p_seq` 0–2,147,483,647. A repeat after a lost reply returns `exists` |
+| `sleep(p_task_id, p_epoch, p_lease_token, p_seq int, p_name text, p_wake_at timestamptz default null, p_delay_ms bigint default null)` | `(status text, wake_at timestamptz)` | T09. Exactly one of `p_wake_at`, `p_delay_ms` (measured from `ripresa.fence_now()`, read after the row lock). `suspended` (checkpoint `{"wake_at"}` of kind `sleep` written, task `scheduled` at `wake_at` or `ready` if past, lease released); `cancelled`; `conflict` (`p_seq` holds another kind or name; nothing changes, the lease is kept); `quarantined` (`p_seq` holds this sleep but its stored value is corrupt: `corrupt_checkpoint`); `lease_lost`. When `p_seq` already holds this sleep, the stored `wake_at` wins |
 
 E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`, `transaction_*` and `patched` under these kinds. Their signatures are **Open**; [state-machine](state-machine.md) T10 and T11 and the models in [`specs/`](../../specs/) fix the locking rules they must follow.
 
@@ -100,7 +100,7 @@ E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`
 
 ## 8. Guarantees a caller may rely on
 
-- A lease-owned function that returned a status other than `lease_lost` either made its writes atomically, under the fence, in the caller's transaction (I1, I2), or (OI-15, decided, not yet built) is a retry of a call that did so: its replay record matched the attempt's token, the operation and the arguments, and the reply repeats the original response exactly as a read-only acknowledgement, writing nothing and conferring no authority. Until OI-15 is built, such a retry gets `lease_lost`.
+- A lease-owned function that returned a status other than `lease_lost` either made its writes atomically, under the fence, in the caller's transaction (I1, I2), or (OI-15, built on `ws/engine-core` d2ddee5) is a repeat of a call that ended the attempt: its response record matched the task, epoch, token, operation and arguments, and the reply repeats the original response exactly as a read-only acknowledgement, writing nothing and conferring no authority. Such a response means "your call took effect", never "you hold the lease".
 - `lease_lost` and `lost` mean nothing was written by this call.
 - A lease whose expiry has passed by `fence_now()` is never extended again (I1(4)): every call that starts after it gets `lease_lost`, on a monotonic database clock.
 - A stored checkpoint never changes, so every replay of a `seq` sees the same value (I2, I3).
@@ -113,5 +113,4 @@ E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`
 |---|---|
 | The inner format of `tick`'s report (a job whose advisory lock is taken reports `{"skipped": true}`, OI-9) | contract §7, E05, E18 |
 | Signatures and statuses of the E06, E08, E09 and E11 functions (E06's are on `ws/waits`, contract §9) | E06, E08, E09, E11 |
-| The replay records of retried lease-owned calls: decided, not yet built | OI-15 |
 | The recovery budget (`losses`, `max_losses`, `reset_epoch`): decided, a planned follow-up | OI-14 |
