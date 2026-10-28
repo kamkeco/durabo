@@ -1,5 +1,9 @@
--- The claim: ready → running, with a new attempt, epoch and lease. This basic version scans the
--- queue's ready tasks in claim order; E04 replaces it with a constant-cost ready structure.
+-- The claim: ready → running, with a new attempt, epoch and lease, taken from the ready structure
+-- (contract section 7). tasks_ready (050_tables.sql) holds exactly the ready tasks, keyed
+-- (queue, task, handler_version, claim_rank, run_at, id). A claim finds the head of each routing
+-- key it serves that has ready work, then takes heads in claim order, so its cost follows its
+-- capabilities and the tasks it takes, never the backlog, the history, or the routing keys
+-- nobody serves.
 
 -- A handler a worker can run: a task name and a handler version.
 create type ripresa.capability as (task text, version int);
@@ -35,8 +39,13 @@ begin
 end $$;
 
 -- Claims up to p_limit ready tasks of p_queue whose (task, handler_version) is in p_capabilities,
--- highest priority first, then earliest run_at, then id. p_lease_ms defaults to the queue's
--- default_lease_ms. A paused or unknown queue returns nothing.
+-- in claim order: claim_rank, then run_at, then id. p_lease_ms defaults to the queue's
+-- default_lease_ms. A paused or unknown queue returns nothing. A head past its start or total
+-- deadline is failed instead of claimed, at most 100 per call.
+--
+-- Every statement is static, with LIMIT only as the constant 1, planned once per session
+-- (force_generic_plan) and never compiled (jit off), so a plan can't change with the parameters
+-- or the backlog. e2e/tests/claims checks each one is an index probe.
 create function ripresa_v1.claim(
   p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
 returns table (
@@ -46,28 +55,42 @@ returns table (
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
+set plan_cache_mode = force_generic_plan
 as $$
 #variable_conflict use_column
 declare
   v_now timestamptz := ripresa.now();
   v_caps ripresa.capability[];
   v_queue ripresa.queues;
+  v_lease_ms int;
   v_expires timestamptz;
-  v_claimed int := 0;
+  -- The worker's capabilities, distinct, in index order.
+  v_cap_task text[];
+  v_cap_version int[];
+  v_ncaps int;
+  v_i int := 1;
+  -- The heads of the routing keys with ready work: v_k of them, unordered.
+  v_h_task text[] := '{}';
+  v_h_version int[] := '{}';
+  v_h_rank timestamptz[] := '{}';
+  v_h_run_at timestamptz[] := '{}';
+  v_h_id uuid[] := '{}';
+  v_k int := 0;
+  v_j int;
+  -- One probe's result.
+  v_task_name text;
+  v_version int;
+  v_rank timestamptz;
+  v_run_at timestamptz;
   v_id uuid;
+  -- The locked head.
+  v_ctid tid;
+  v_start_deadline timestamptz;
+  v_total_deadline timestamptz;
   v_task ripresa.tasks;
-  -- Fetched one row at a time, so only the rows taken are locked. The query is static, without
-  -- a LIMIT expression, and planned for a fast start like every cursor.
-  c_ready cursor (c_queue text, c_caps ripresa.capability[], c_now timestamptz) for
-    select t.id
-    from ripresa.tasks as t
-    where t.state = 'ready'
-      and t.queue = c_queue
-      and row(t.task, t.handler_version)::ripresa.capability = any (c_caps)
-      and (t.start_deadline_at is null or t.start_deadline_at > c_now)
-      and (t.total_deadline_at is null or t.total_deadline_at > c_now)
-    order by t.priority desc, t.run_at, t.id
-    for no key update skip locked;
+  v_claimed int := 0;
+  v_expired int := 0;
+  v_which text;
 begin
   if p_worker_id is null then
     perform ripresa.invalid('worker_id', 'must not be null');
@@ -83,49 +106,128 @@ begin
   if not found or v_queue.paused or cardinality(v_caps) = 0 then
     return;
   end if;
-  v_expires := ripresa.add_ms(v_now, coalesce(p_lease_ms, v_queue.default_lease_ms));
+  v_lease_ms := coalesce(p_lease_ms, v_queue.default_lease_ms);
+  v_expires := ripresa.add_ms(v_now, v_lease_ms);
 
-  open c_ready(p_queue, v_caps, v_now);
-  loop
-    fetch c_ready into v_id;
+  select array_agg(c.task order by c.task, c.version), array_agg(c.version order by c.task, c.version)
+  into v_cap_task, v_cap_version
+  from (select distinct u.task, u.version from unnest(v_caps) as u) as c;
+  v_ncaps := cardinality(v_cap_task);
+
+  -- The heads, by walking the capabilities in index order. Each probe descends the index once,
+  -- to the first ready task at or after capability v_i: it either is that capability's head, or
+  -- shows that every capability below its routing key has nothing ready. So the probes are at
+  -- most one per capability plus one, and about one per capability with ready work.
+  while v_i <= v_ncaps loop
+    select t.task, t.handler_version, t.claim_rank, t.run_at, t.id
+    into v_task_name, v_version, v_rank, v_run_at, v_id
+    from ripresa.tasks as t
+    where t.state = 'ready' and t.queue = p_queue
+      and (t.task, t.handler_version) >= (v_cap_task[v_i], v_cap_version[v_i])
+    order by t.task, t.handler_version, t.claim_rank, t.run_at, t.id
+    limit 1;
     exit when not found;
-    update ripresa.tasks as t set
-      state = 'running',
-      epoch = t.epoch + 1,
-      worker_id = p_worker_id,
-      lease_token = gen_random_uuid(),
-      started_at = coalesce(t.started_at, v_now),
-      start_deadline_at = null,
-      attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_now, t.run_ms) end,
-      progress_at = v_now
-    where t.id = v_id
-    returning t.* into v_task;
-    -- An upsert, so a leftover lease row can never make a claim fail.
-    insert into ripresa.leases (task_id, expires_at) values (v_task.id, v_expires)
-    on conflict (task_id) do update set expires_at = excluded.expires_at;
-    insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
-    values (v_task.id, v_task.epoch, p_worker_id, v_now)
-    on conflict (task_id, epoch) do nothing;
-
-    task_id := v_task.id;
-    epoch := v_task.epoch;
-    lease_token := v_task.lease_token;
-    lease_expires_at := v_expires;
-    queue := v_task.queue;
-    task := v_task.task;
-    handler_version := v_task.handler_version;
-    payload := v_task.payload;
-    headers := v_task.headers;
-    failures := v_task.failures;
-    max_attempts := v_task.max_attempts;
-    enqueued_at := v_task.enqueued_at;
-    parent_id := v_task.parent_id;
-    root_id := v_task.root_id;
-    deadline_at := least(v_task.attempt_deadline_at, v_task.total_deadline_at);
-    return next;
-
-    v_claimed := v_claimed + 1;
-    exit when v_claimed >= p_limit;
+    while v_i <= v_ncaps and (v_cap_task[v_i], v_cap_version[v_i]) < (v_task_name, v_version) loop
+      v_i := v_i + 1;
+    end loop;
+    exit when v_i > v_ncaps;
+    if (v_cap_task[v_i], v_cap_version[v_i]) = (v_task_name, v_version) then
+      v_k := v_k + 1;
+      v_h_task[v_k] := v_task_name;
+      v_h_version[v_k] := v_version;
+      v_h_rank[v_k] := v_rank;
+      v_h_run_at[v_k] := v_run_at;
+      v_h_id[v_k] := v_id;
+      v_i := v_i + 1;
+    end if;
   end loop;
-  close c_ready;
+
+  -- Take heads in claim order until p_limit are claimed or none are left.
+  while v_k > 0 loop
+    v_j := 1;
+    for m in 2 .. v_k loop
+      if (v_h_rank[m], v_h_run_at[m], v_h_id[m]) < (v_h_rank[v_j], v_h_run_at[v_j], v_h_id[v_j]) then
+        v_j := m;
+      end if;
+    end loop;
+
+    -- Rows another transaction holds are skipped, and so are rows no longer ready.
+    select t.ctid, t.start_deadline_at, t.total_deadline_at
+    into v_ctid, v_start_deadline, v_total_deadline
+    from ripresa.tasks as t
+    where t.id = v_h_id[v_j] and t.state = 'ready'
+    for no key update skip locked;
+
+    if found and (v_start_deadline <= v_now or v_total_deadline <= v_now) then
+      -- Past a deadline: fail it as tick would (T18), so no claim reads it again.
+      v_which := case when v_total_deadline <= v_now then 'total' else 'start' end;
+      update ripresa.tasks as t set
+        state = 'failed', finished_at = v_now,
+        error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
+          'message', format('the task passed its %s deadline', v_which))
+      where t.ctid = v_ctid;
+      v_expired := v_expired + 1;
+      exit when v_expired >= 100;
+    elsif found then
+      -- We hold the row lock, so the row version at v_ctid is the current one.
+      update ripresa.tasks as t set
+        state = 'running',
+        epoch = t.epoch + 1,
+        worker_id = p_worker_id,
+        lease_token = gen_random_uuid(),
+        started_at = coalesce(t.started_at, v_now),
+        start_deadline_at = null,
+        attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_now, t.run_ms) end,
+        progress_at = v_now,
+        cancel_noticed_at = null
+      where t.ctid = v_ctid
+      returning t.* into v_task;
+      -- An upsert, so a leftover lease row can never make a claim fail.
+      insert into ripresa.leases (task_id, expires_at, lease_ms) values (v_task.id, v_expires, v_lease_ms)
+      on conflict (task_id) do update set expires_at = excluded.expires_at, lease_ms = excluded.lease_ms;
+      insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
+      values (v_task.id, v_task.epoch, p_worker_id, v_now)
+      on conflict (task_id, epoch) do nothing;
+
+      task_id := v_task.id;
+      epoch := v_task.epoch;
+      lease_token := v_task.lease_token;
+      lease_expires_at := v_expires;
+      queue := v_task.queue;
+      task := v_task.task;
+      handler_version := v_task.handler_version;
+      payload := v_task.payload;
+      headers := v_task.headers;
+      failures := v_task.failures;
+      max_attempts := v_task.max_attempts;
+      enqueued_at := v_task.enqueued_at;
+      parent_id := v_task.parent_id;
+      root_id := v_task.root_id;
+      deadline_at := least(v_task.attempt_deadline_at, v_task.total_deadline_at);
+      return next;
+      v_claimed := v_claimed + 1;
+      exit when v_claimed >= p_limit;
+    end if;
+
+    -- The next head of this routing key, or none.
+    select t.claim_rank, t.run_at, t.id into v_rank, v_run_at, v_id
+    from ripresa.tasks as t
+    where t.state = 'ready' and t.queue = p_queue
+      and t.task = v_h_task[v_j] and t.handler_version = v_h_version[v_j]
+      and (t.claim_rank, t.run_at, t.id) > (v_h_rank[v_j], v_h_run_at[v_j], v_h_id[v_j])
+    order by t.claim_rank, t.run_at, t.id
+    limit 1;
+    if found then
+      v_h_rank[v_j] := v_rank;
+      v_h_run_at[v_j] := v_run_at;
+      v_h_id[v_j] := v_id;
+    else
+      v_h_task[v_j] := v_h_task[v_k];
+      v_h_version[v_j] := v_h_version[v_k];
+      v_h_rank[v_j] := v_h_rank[v_k];
+      v_h_run_at[v_j] := v_h_run_at[v_k];
+      v_h_id[v_j] := v_h_id[v_k];
+      v_k := v_k - 1;
+    end if;
+  end loop;
 end $$;
