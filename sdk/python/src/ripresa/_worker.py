@@ -16,8 +16,8 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
@@ -39,6 +39,7 @@ from ._errors import (
     LeaseLost,
     NonRetryable,
     Quarantined,
+    StepError,
     Suspended,
     ValueProfileError,
     WorkerStopping,
@@ -62,6 +63,8 @@ from ._sql import (
     ClaimedTask,
     first,
 )  # fmt: skip
+from ._task import Task
+from ._work import CountingExecutor, begin, task_factory
 
 if TYPE_CHECKING:
     from ._app import App
@@ -70,45 +73,6 @@ wlog = log.getChild("worker")
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
 P = ParamSpec("P")
 T = TypeVar("T")
-
-# The attempt whose user code is running in this context: set in a handler's first frame, and
-# inherited by the tasks it creates and the threads it hands work to.
-_attempt: contextvars.ContextVar[Lease | None] = contextvars.ContextVar("ripresa_attempt", default=None)
-
-
-def _counting_task_factory(previous: Any) -> Any:
-    """The worker loop's task factory: a task a handler creates counts as user code of the
-    handler's attempt until it ends, awaited or abandoned, so the watchdog fences it too."""
-
-    def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> Any:
-        task: asyncio.Future[Any] = (
-            previous(loop, coro, **kwargs) if previous is not None else asyncio.Task(coro, loop=loop, **kwargs)
-        )
-        lease = _attempt.get()
-        if lease is not None:
-            lease.enter()
-            task.add_done_callback(lambda _: lease.leave())
-        return task
-
-    return factory
-
-
-class _CountingExecutor(ThreadPoolExecutor):
-    """The worker loop's default executor: what a handler hands it (``asyncio.to_thread``,
-    ``loop.run_in_executor(None, ...)``) counts as user code of its attempt until it ends."""
-
-    def submit(self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
-        lease = _attempt.get()
-        if lease is None:
-            return super().submit(fn, *args, **kwargs)
-        lease.enter()
-        try:
-            future = super().submit(fn, *args, **kwargs)
-        except BaseException:
-            lease.leave()
-            raise
-        future.add_done_callback(lambda _: lease.leave())
-        return future
 
 
 @dataclass
@@ -224,8 +188,8 @@ class Worker:
         ticker: asyncio.Task[None] | None = None
         # Work a handler starts and doesn't await is user code of its attempt too.
         previous_factory = loop.get_task_factory()
-        loop.set_task_factory(_counting_task_factory(previous_factory))
-        loop.set_default_executor(_CountingExecutor(thread_name_prefix="ripresa-default"))
+        loop.set_task_factory(task_factory(previous_factory))
+        loop.set_default_executor(CountingExecutor(thread_name_prefix="ripresa-default"))
         try:
             check_protocol((await self.fetch(PROTOCOL_RANGE, ()))[0])
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
@@ -393,26 +357,25 @@ class Worker:
                     await self._quarantine_unknown(claimed)
                     return
                 await run.load(0)
-                run.admit()  # decoding may run user code too: pydantic validators, __post_init__
-                try:
-                    payload = decode(claimed.payload, task.payload_type, "payload")
-                except CodecError as exc:
-                    await run.undecodable("payload", exc)
+                self._watch_hooks(loop)
                 wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
                 value: Any
                 if task.is_async:
-                    entry = _enter_async(run, task.fn, Context(run), payload)
+                    entry = _enter_async(run, task, Context(run), claimed.payload)
                     handler: asyncio.Future[Any] = asyncio.ensure_future(entry)
                     slot.handler = handler
                     value = await handler
                 else:
-                    entry_sync = functools.partial(_enter_sync, run, task.fn, SyncContext(run, loop), payload)
+                    sync_ctx = SyncContext(run, loop)
+                    entry_sync = functools.partial(_enter_sync, run, task, sync_ctx, claimed.payload)
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
                     value = await loop.run_in_executor(self._executor, call)
                 run.check()
                 await run.returned()  # no recorded operation left unreplayed
                 result = encode(value, "result")
-                await run.flush()  # a step failure the handler survived, before the completion
+                # The handler has settled. What it started and still runs is abandoned: wait for
+                # it, then checkpoint the failures survived meanwhile, before the completion.
+                await run.quiesce(None)
             except ControlFlow as flow:
                 final = await self._after(run, flow)
                 return
@@ -465,19 +428,29 @@ class Worker:
                 del self._running[claimed.task_id]
             self._wake.set()
 
+    def _watch_hooks(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Installs the worker's task factory again if the application replaced it: tasks created
+        meanwhile weren't tracked."""
+        factory = loop.get_task_factory()
+        if not getattr(factory, "ripresa", False):
+            wlog.warning("the event loop's task factory was replaced; tasks created meanwhile aren't tracked")
+            loop.set_task_factory(task_factory(factory))
+
     async def _after(self, run: Run, flow: ControlFlow) -> bool:
         """Reports what ended the attempt; True when that ended the task."""
         tid = run.task_id
         if isinstance(flow, Suspended):
             wlog.debug("task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
-            if flow.acknowledged or await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
+            if flow.acknowledged:
                 wlog.info("task %s cancelled", tid)
                 return True
-        elif isinstance(flow, WorkerStopping) and run.lease.running > 0:
-            # Work the handler started still runs: releasing would let another worker in at once.
-            wlog.error("task %s: work its handler started is still running; its lease is not released", tid)
+            if await self._quiesced(run) and await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
+                wlog.info("task %s cancelled", tid)
+                return True
         elif isinstance(flow, WorkerStopping):
+            if not await self._quiesced(run):
+                return False
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
                 wlog.info("task %s released for another worker (shutdown)", tid)
@@ -491,9 +464,23 @@ class Worker:
             wlog.error("task %s: unexpected control flow %r", tid, flow)
         return False
 
+    async def _quiesced(self, run: Run, propagated: BaseException | None = None) -> bool:
+        """Waits for what the settled handler started and still runs, and checkpoints the failures
+        it survived (not ``propagated``, the one that ended it); False if the lease ran out
+        meanwhile: no outcome is written then, the lease expires and the task runs again."""
+        try:
+            await run.quiesce(None, propagated)
+        except ControlFlow as flow:
+            wlog.warning("task %s: its outcome isn't reported: %s", run.task_id, flow)
+            return False
+        return True
+
     async def _fail(self, run: Run, exc: Exception) -> bool:
         """Reports a handler's exception; True when that ended the task."""
+        if not await self._quiesced(run, exc):
+            return False
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
+        retryable = retryable and not (isinstance(exc, StepError) and exc.retryable is False)
         try:
             try:
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(error_object(exc)), retryable))
@@ -629,12 +616,21 @@ class Worker:
             wlog.debug("final heartbeat failed: %s", self._describe(exc))
         if self._keeper is not None:
             await asyncio.get_running_loop().run_in_executor(None, self._keeper.stop)
-            if self._keeper.lingering():
+            lingering = self._keeper.lingering()
+            if lingering:
                 # Not done as if it were safe: the work goes on, and the watchdog ends the process
                 # at its lease's local deadline if it hasn't ended by then.
                 wlog.error("work a handler started is still running; waiting for it before stopping")
-                while self._keeper.lingering():
-                    await asyncio.sleep(0.05)
+            while lingering:
+                if self.stuck_handler == "warn" and time.monotonic() >= max(lease.expires for lease in lingering):
+                    wlog.critical(
+                        "user code of %d attempts still runs at their local lease deadline; stopping without it"
+                        " (stuck_handler='warn'): it runs on unguarded, and another worker may take its tasks over",
+                        len(lingering),
+                    )
+                    break
+                await asyncio.sleep(0.05)
+                lingering = self._keeper.lingering()
         if self._pool is not None:
             await self._pool.close()
         if self._executor is not None:
@@ -642,26 +638,33 @@ class Worker:
         wlog.info("worker %s stopped", self.worker_id)
 
 
-# The first frames of a handler: the lease counts its user code as running from here until it ends,
-# so the watchdog can fence a handler that doesn't stop, and nothing runs once the attempt may no
-# longer act (a sync handler can wait in the executor's queue).
+# The first frames of a handler: from here until it ends, its user code is a piece of the attempt
+# (the root), which the watchdog fences; nothing runs once the attempt may no longer act (a sync
+# handler can wait in the executor's queue), and decoding the payload counts too (pydantic
+# validators, __post_init__).
 
 
-async def _enter_async(run: Run, fn: Callable[..., Awaitable[Any]], ctx: Context, payload: Any) -> Any:
+async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -> Any:
     run.admit()
-    run.lease.enter()
-    _attempt.set(run.lease)
+    work = begin(run.lease, None)
     try:
-        return await fn(ctx, payload)
+        try:
+            payload = decode(raw, task.payload_type, "payload")
+        except CodecError as exc:
+            await run.undecodable("payload", exc)
+        return await task.fn(ctx, payload)
     finally:
-        run.lease.leave()
+        run.lease.end(work)
 
 
-def _enter_sync(run: Run, fn: Callable[..., Any], ctx: SyncContext, payload: Any) -> Any:
+def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> Any:
     run.admit()
-    run.lease.enter()
-    _attempt.set(run.lease)
+    work = begin(run.lease, None)
     try:
-        return fn(ctx, payload)
+        try:
+            payload = decode(raw, task.payload_type, "payload")
+        except CodecError as exc:
+            ctx.undecodable_payload(exc)
+        return task.fn(ctx, payload)
     finally:
-        run.lease.leave()
+        run.lease.end(work)

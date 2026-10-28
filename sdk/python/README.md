@@ -149,21 +149,43 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   claim or the last renew was sent. A claim whose reply came late (another worker may have taken
   the task over meanwhile), or a sync handler that waited long in the thread pool's queue, is
   dropped without running and released, which the engine refuses if the lease is already gone.
-- **Handlers that don't stop are fenced by ending the process.** Some can't be stopped: a sync
-  handler (a thread), an async handler that blocks the event loop, one that swallows every
-  `CancelledError`, a step abandoned by its `timeout`, and work a handler started without
-  awaiting it: tasks it created, and what it handed the loop's default executor
-  (`asyncio.to_thread`, `run_in_executor(None, ...)`). The worker counts all of it as user code
-  of the attempt (it installs a task factory and a default executor on its event loop). If user code of an aborted attempt is still
-  running at the attempt's *local lease deadline* (the lease, measured from before the last
-  successful claim or renew was sent, less 5 % of it, 0.1 s to 1 s), the watchdog logs CRITICAL
-  and ends the process at once with `os._exit(ripresa.EXIT_STUCK_HANDLER)`, exit status **70**: no
-  `finally` blocks, no atexit handlers. The database can't let another worker take the task over
-  before that deadline, so no code of the old attempt runs once another worker can. The cost:
-  every other attempt in the process ends too, mid-flight, and its lease expires (it counts as a
-  lost lease and runs again elsewhere); run workers under a supervisor that restarts them.
-  `stuck_handler="warn"` logs CRITICAL instead and lets the handler run on, at your risk. The
-  watchdog is a Python thread: C code that holds the GIL longer than the margin delays it.
+- **No outcome while the attempt's code can still act.** The worker tracks the user code of each
+  attempt: the handler, the step bodies it runs on their own (for a timeout), `ctx.race`'s tasks,
+  and, through the task factory and default executor it installs on its loop, every task the
+  handler's code creates (however deep, whatever context it is given) and every job it hands the
+  default executor (`asyncio.to_thread`, `run_in_executor(None, ...)`). Payload decoding counts too
+  (pydantic validators, `__post_init__`). Before an outcome that ends the attempt (complete, fail,
+  release, the cancellation's acknowledgement) the worker waits for all of it, and before a sleep
+  for all of it but the code waiting for the sleep; the step failures survived meanwhile are
+  checkpointed first. Not tracked: callbacks scheduled with `loop.call_later` and the like, threads
+  and executors the application starts itself, and tasks created while the application had
+  replaced the loop's task factory (the worker installs its own again, with a warning, at the next
+  claim).
+- **What runs on is fenced by ending the process.** A lease is renewed only while its attempt may go
+  on: not once the attempt is aborted (a lost lease, a cancellation, a shutdown after its grace) or
+  its handler has settled. A step body its timeout gave up on keeps the deadline the lease had
+  then, however long the handler keeps the lease. If user code of an attempt is still running at
+  its *local lease deadline* (the lease, measured from before the last successful claim or renew
+  was sent, less 5 % of it, 0.1 s to 1 s), or a second after the engine let go of the attempt (it
+  suspended, or was cancelled or quarantined, and the handler caught that and ran on), the watchdog
+  ends the process at once with `os._exit(70)` (`ripresa.EXIT_STUCK_HANDLER`): no `finally` blocks,
+  no atexit handlers. The database can't let another worker take the task over before that
+  deadline, so no code of the old attempt runs once another worker can, except in that second
+  after a suspension: unguarded external effects made in it may overlap the next attempt. The cost:
+  every other attempt in the process ends too, mid-flight, and its lease expires (it runs again
+  elsewhere); run workers under a supervisor that restarts them. Some code can only be stopped this
+  way: a sync handler (a thread), an async handler that blocks the event loop or swallows every
+  `CancelledError`, a step body that ignores its timeout. `stuck_handler="warn"` logs CRITICAL
+  instead and lets the code run on, at your risk; the outcome is then given up at the deadline, and
+  `run()` returns at the deadline of what still runs, saying it runs on unguarded. The watchdog is
+  a Python thread: C code that holds the GIL longer than the margin delays it.
+- **Exit statuses**, shared with the TypeScript SDK: **70** (`ripresa.EXIT_STUCK_HANDLER`) when user
+  code of an attempt is still running at its local lease deadline or a second after the engine let
+  go of it; **71** (`ripresa.EXIT_KEEPER_FAILED`) when the lease keeper fails: if its renewal or
+  watchdog thread dies, whatever the reason (a log handler that raises, say), the process exits at
+  once, since nothing would renew or fence its leases any more. The watchdog itself never logs: its
+  messages go through a queue to a logging thread, so a log handler that blocks or raises can't
+  hold it.
 - **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
   `ValueProfileError` or a `CodecError`), reported as an error object with its type, message,
   module and as much of its traceback as fits. Reports never fail: NUL and lone surrogates become
@@ -172,10 +194,9 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   profile (over 1 MiB, say) fails the task without a retry (spec issue OI-12).
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
   then aborts them and releases their leases without using up attempts. A second signal skips the
-  grace period. A handler still running 5 s after the abort, or one that ended while work it
-  started still runs, keeps its lease unreleased: it is no longer renewed, the worker doesn't
-  return from `run()` while that code runs, and the watchdog ends the process at the lease's local
-  deadline.
+  grace period. The release waits for the attempt's tracked code, unrenewed: if it hasn't ended by
+  the local lease deadline, the lease isn't released, and the process ends there (exit status 70),
+  or with `stuck_handler="warn"`, `run()` returns then.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
   `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
   one dedicated connection in the renewal thread. The producer API has its own small pool (4).
@@ -212,11 +233,10 @@ What the logs say, by default:
 - An async handler that blocks the event loop (or spins the CPU) can't be interrupted until it
   yields; its lease stays renewed while renewals succeed, and it delays every other handler on that
   worker. Without renewals, the process ends at the local lease deadline (see above).
-- Work that outlives its handler (a step abandoned by its `timeout`, a task or thread the handler
-  didn't await) is fenced like a handler at the lease's local deadline, and a shutdown doesn't
-  release its lease; but an outcome that frees the task earlier (a failure retried at once, a
-  short sleep) doesn't wait for it. Threads a handler starts itself (`threading.Thread`, its own
-  executors) aren't counted.
+- The tracking of an attempt's code covers what the worker or its loop hooks start (see above):
+  callbacks scheduled on the loop, threads and executors the application starts itself, and tasks
+  created under a replaced task factory run unseen, so outcomes don't wait for them and the
+  watchdog doesn't fence them.
 - Behind a transaction-mode pooler: the timeouts travel in the `options` startup parameter, which
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.

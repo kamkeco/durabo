@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import uuid
 import weakref
 from collections.abc import Mapping
@@ -36,9 +37,10 @@ from ._errors import (
     WorkerStopping,
 )
 from ._failure import bounded, clean_json
-from ._lease import Lease
+from ._lease import Lease, Work
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
 from ._stepfail import survived
+from ._work import current
 
 wlog = log.getChild("worker")
 C = TypeVar("C")
@@ -75,7 +77,8 @@ class Run:
         expires = claimed.lease_expires_at
         self.claimed_at = claimed.now or (expires - timedelta(seconds=lease.lease_s) if expires else None)
         self._checkpoints: dict[int, Checkpoint] = {}
-        self._failed: dict[int, tuple[str, dict[str, JSON]]] = {}  # survived step failures by seq, not written yet
+        # Step failures by seq, not written yet: name, record, and what the handler got.
+        self._failed: dict[int, tuple[str, dict[str, JSON], BaseException]] = {}
         self._flushing = asyncio.Lock()
         self._loaded_through = -1
         self._more = True
@@ -189,7 +192,7 @@ class Run:
         imported, or the rebuilt exception differs from it) becomes a ``StepError`` now already, so
         the first run and every replay agree. Never raises, whatever ``exc`` does."""
         record, delivered = survived(exc)
-        self._failed[seq] = (name, record)
+        self._failed[seq] = (name, record, delivered)
         if delivered is not exc:
             wlog.warning(
                 "task %s: step %r failed with %s, which a replay couldn't raise again exactly: the handler gets a"
@@ -198,15 +201,44 @@ class Run:
             )  # fmt: skip
         return delivered
 
-    async def flush(self) -> None:
+    async def flush(self, propagated: BaseException | None = None) -> None:
         """Checkpoints the step failures the handler has survived so far, in seq order, once each
-        however many operations start at the same time (``asyncio.gather``)."""
+        however many operations start at the same time (``asyncio.gather``). Not ``propagated``,
+        the exception that ended the handler (by identity): a retry runs that step again."""
+        ended = [propagated] if propagated is not None else []
         async with self._flushing:
-            while self._failed:
-                seq = min(self._failed)
-                name, error = self._failed[seq]
-                await self.store(seq, "step", name, {"error": error})
-                del self._failed[seq]
+            while True:
+                pending = [seq for seq in sorted(self._failed) if not any(self._failed[seq][2] is e for e in ended)]
+                if not pending:
+                    return
+                name, error, _ = self._failed[pending[0]]
+                await self.store(pending[0], "step", name, {"error": error})
+                del self._failed[pending[0]]
+
+    async def quiesce(self, line: frozenset[Work] | None, propagated: BaseException | None = None) -> None:
+        """Before an outcome that ends the attempt (complete, fail, sleep, release): waits until no
+        tracked user code of the attempt runs but ``line`` (a sleep's caller and the pieces waiting
+        for it), then checkpoints the step failures survived meanwhile. ``None``: the handler has
+        settled, so whatever it started and still runs is abandoned; the lease is no longer
+        renewed, and the watchdog ends the process if it still runs at the local lease deadline.
+        Raises ``LeaseLost`` if the lease ran out meanwhile."""
+        lease = self.lease
+        here = current()
+        none: frozenset[Work] = frozenset()
+        keep = (line or none) | (here.line() if here is not None else none)
+        if line is None:
+            lease.settled = True
+        waited = False
+        while lease.others(keep) > 0:
+            if time.monotonic() >= lease.expires:
+                break  # stuck_handler='warn' (the watchdog ends the process otherwise): give up
+            if not waited:
+                waited = True
+                wlog.info("task %s: waiting for work its handler started before ending the attempt", self.task_id)
+            await asyncio.sleep(0.01)
+        if lease.state() in ("lost", "deadline"):
+            raise LeaseLost(f"task {self.task_id}: the lease ran out while work its handler started still ran")
+        await self.flush(propagated)
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins), in
@@ -226,17 +258,24 @@ class Run:
             self.lose("put_checkpoint")
         raise RipresaError(f"put_checkpoint returned {status!r}")
 
-    async def suspend(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> NoReturn:
-        """Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease."""
+    async def suspend(
+        self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None, line: frozenset[Work]
+    ) -> NoReturn:
+        """Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease.
+        Other work of the attempt (a step not awaited, a task the handler started) ends first, so
+        none of it runs once another worker can resume the task."""
+        await self.quiesce(line)
         self.check()
         rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms))
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status == "suspended":
+            self.lease.let_go()  # the handler has a second to end
             exc: ControlFlow = Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}")
             self.halt = exc
             raise exc
         if status == "cancelled":
+            self.lease.let_go()
             exc = Cancelled(f"task {self.task_id}: cancelled instead of sleeping (a cancellation was pending)")
             exc.acknowledged = True
             self.halt = exc
@@ -246,6 +285,7 @@ class Run:
             # attempt quarantined: stop like any quarantine, with nothing left to report.
             message = f"task {self.task_id}: quarantined by the engine: the checkpoint of sleep {name!r} at seq {seq} is corrupt"
             wlog.error("%s", message)
+            self.lease.let_go()
             exc = Quarantined(message)
             self.halt = exc
             raise exc
@@ -255,7 +295,7 @@ class Run:
             self.lose("sleep")
         raise RipresaError(f"sleep returned {status!r}")
 
-    async def resleep(self, seq: int, name: str, found: Checkpoint) -> None:
+    async def resleep(self, seq: int, name: str, found: Checkpoint, line: frozenset[Work]) -> None:
         """A replayed sleep returns once its wake time has passed by the database's clock at the
         claim. Before that (a task resumed early, say), the run suspends again until that same
         time: nothing after a durable sleep runs before its wake time (spec guarantee T8)."""
@@ -272,7 +312,7 @@ class Run:
         wlog.info(
             "task %s: sleep %r wakes at %s, after this claim: sleeping again until then", self.task_id, name, wake
         )
-        await self.suspend(seq, name, wake, None)
+        await self.suspend(seq, name, wake, None, line)
 
     def lose(self, where: str) -> NoReturn:
         self.lease.mark("lost")
@@ -325,5 +365,6 @@ class Run:
         rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))
         if first(rows[0] if rows else None) == "lease_lost":
             self.lose("quarantine")
+        self.lease.let_go()
         self.halt = flow
         raise flow

@@ -5,22 +5,29 @@ hangs on the network can stop a lease from being renewed or a handler from being
 
 * the **renewer** owns one dedicated synchronous connection and renews every held lease in one
   ``renew`` call every ``lease / 3``;
-* the **watchdog** does no I/O. It measures every lease from when the last successful claim or
-  renew was *sent*, so it errs early. It aborts a handler whose lease hasn't been renewed for
-  ``2 × lease / 3``, and delivers the abort again every 100 ms until the handler ends (an async
-  handler can catch ``CancelledError``). If user code of an attempt (its handler, or a step in a
-  helper thread) is still running at the **local lease deadline**, the lease less a margin of 5 %
-  (0.1 s to 1 s) for the watchdog's own latency, the watchdog logs CRITICAL and ends the process
-  at once with ``os._exit(EXIT_STUCK_HANDLER)``: no code of an attempt runs once another worker can
-  take its task over. ``stuck_handler="warn"`` only logs, at the user's risk. The watchdog also
-  shuts down the renewal socket when a call has been in flight longer than its timeout, which
-  unblocks the renewer whatever the kernel's TCP timeouts are.
+* the **watchdog** does no I/O and doesn't log itself (a log handler that raises or blocks can't
+  stop it: its messages go through a queue to a logging thread). It measures every lease from when
+  the last successful claim or renew was *sent*, so it errs early. It aborts a handler whose lease
+  hasn't been renewed for ``2 × lease / 3``, and delivers the abort again every 100 ms until the
+  handler ends (an async handler can catch ``CancelledError``). If user code of an attempt is still
+  running at the **local lease deadline**, the lease less a margin of 5 % (0.1 s to 1 s) for the
+  watchdog's own latency, or 1 s after the attempt suspended, the watchdog ends the process at once
+  with ``os._exit(EXIT_STUCK_HANDLER)``: no code of an attempt runs once another worker can take its
+  task over. ``stuck_handler="warn"`` only logs, at the user's risk. The watchdog also shuts down
+  the renewal socket when a call has been in flight longer than its timeout, which unblocks the
+  renewer whatever the kernel's TCP timeouts are.
+
+A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
+a cancellation, a shutdown), its handler has settled, or a step body was given up by its timeout.
+What still runs then has until the local deadline to end. If either thread dies, the process exits
+at once with ``EXIT_KEEPER_FAILED``: nothing would renew or fence the leases any more.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import queue
 import socket
 import threading
 import time
@@ -40,7 +47,13 @@ StuckHandler = Literal["exit", "warn"]
 
 EXIT_STUCK_HANDLER: int = 70
 """The exit status of a worker process that ended itself because user code of an attempt was still
-running at the attempt's local lease deadline (``stuck_handler="exit"``, the default)."""
+running at the attempt's local lease deadline, or 1 s after the attempt suspended
+(``stuck_handler="exit"``, the default). Shared with the TypeScript SDK."""
+EXIT_KEEPER_FAILED: int = 71
+"""The exit status of a worker process whose lease keeper (the renewal or the watchdog thread)
+failed: nothing would renew or fence its leases any more. Shared with the TypeScript SDK."""
+SUSPEND_GRACE_S = 1.0
+"""How long a handler may run on after its attempt suspended (it caught ``Suspended``)."""
 
 _TICK_S = 0.05
 _REDELIVER_S = 0.1
@@ -51,6 +64,32 @@ wlog = log.getChild("worker")
 def deadline_margin(lease_s: float) -> float:
     """How long before the end of a lease its local deadline falls: 5 % of it, 0.1 s to 1 s."""
     return min(1.0, max(0.1, lease_s / 20))
+
+
+class Work:
+    """A piece of an attempt's user code the worker tracks: the handler, or what its code started (a
+    task, an executor job, a step body run on its own). ``parent`` is the piece that started it."""
+
+    __slots__ = ("__weakref__", "deadline", "lease", "parent")
+
+    def __init__(self, lease: Lease, parent: Work | None) -> None:
+        self.lease = lease
+        self.parent = parent
+        self.deadline: float | None = None  # given up by a step timeout: when it must have ended
+
+    def give_up(self) -> None:
+        """A step's timeout gave up on it: renewals the handler keeps making don't extend it, so it
+        has until the local deadline the lease has now."""
+        self.deadline = self.lease.expires
+
+    def line(self) -> frozenset[Work]:
+        """This piece and the pieces that started it, up to the handler: those wait for it."""
+        out: list[Work] = []
+        work: Work | None = self
+        while work is not None and len(out) < 10_000:
+            out.append(work)
+            work = work.parent
+        return frozenset(out)
 
 
 class Lease:
@@ -65,12 +104,14 @@ class Lease:
         self.reason: Reason | None = None
         self.held = True  # renewed until the attempt reports its outcome or gives the lease up
         self.final = False  # the outcome ended the task: nobody can take it over
-        self.running = 0  # user code of the attempt running now: the handler, steps in helper threads
+        self.settled = False  # the handler settled: what it started and still runs is abandoned
+        self.suspended_at: float | None = None  # when the attempt suspended (monotonic)
         self.abort_queued = False  # an abort waits for the event loop
         self.stuck_logged = False
         self._abort_sent = False
         self._redeliver_at = 0.0
         self._lock = threading.Lock()
+        self._work: set[Work] = set()  # the attempt's user code running now
 
     @property
     def deadline(self) -> float:
@@ -125,18 +166,44 @@ class Lease:
             if self.reason in (None, "cancel_requested", "stopping"):
                 self.renewed_at = max(self.renewed_at, sent_at)
 
-    def enter(self) -> None:
-        """User code of the attempt starts (the handler, or a step in a helper thread)."""
-        with self._lock:
-            self.running += 1
+    @property
+    def running(self) -> int:
+        """How many pieces of the attempt's user code are running."""
+        return len(self._work)
 
-    def leave(self) -> None:
+    def start(self, parent: Work | None) -> Work:
+        """A piece of the attempt's user code starts; ``end`` it when it has."""
+        work = Work(self, parent)
         with self._lock:
-            self.running -= 1
+            self._work.add(work)
+        return work
+
+    def end(self, work: Work) -> None:
+        with self._lock:
+            self._work.discard(work)
+
+    def others(self, line: frozenset[Work]) -> int:
+        """How many pieces are running, those of ``line`` aside."""
+        with self._lock:
+            return sum(1 for work in self._work if work not in line)
+
+    def let_go(self) -> None:
+        """The engine has let go of the attempt (it suspended, was cancelled or quarantined): no
+        more renewals, and its code must end within ``SUSPEND_GRACE_S``."""
+        self.held = False
+        self.suspended_at = time.monotonic()
+
+    def given_up_until(self) -> float | None:
+        """The earliest deadline of a step body given up by its timeout and still running."""
+        with self._lock:
+            deadlines = [work.deadline for work in self._work if work.deadline is not None]
+        return min(deadlines) if deadlines else None
 
     @property
     def renewable(self) -> bool:
-        return self.held and self.reason in (None, "cancel_requested", "stopping")
+        """Renewed while the attempt may go on: not once it is aborted (lost, cancelled, stopped)
+        or its handler has settled. What still runs then has until the local deadline to end."""
+        return self.held and self.reason is None and not self.settled
 
 
 class Keeper:
@@ -165,10 +232,13 @@ class Keeper:
         self._conn: psycopg.Connection[Any] | None = None
         self._dropped = False
         self._in_flight_since: float | None = None
-        self._renewer = threading.Thread(target=self._renew_loop, name="ripresa-renewer", daemon=True)
-        self._watchdog = threading.Thread(target=self._watch_loop, name="ripresa-watchdog", daemon=True)
+        self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
+        self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
+        self._logs: queue.SimpleQueue[tuple[int, str, tuple[Any, ...]]] = queue.SimpleQueue()
+        self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
     def start(self) -> None:
+        self._logger.start()
         self._renewer.start()
         self._watchdog.start()
 
@@ -196,9 +266,9 @@ class Keeper:
             if lease.final or lease.running <= 0:
                 self._forget(lease)
 
-    def lingering(self) -> bool:
-        """True while user code of an attempt that may run again elsewhere is still running."""
-        return any(lease.running > 0 and not lease.final for lease in self.snapshot())
+    def lingering(self) -> list[Lease]:
+        """The leases whose attempt may run again elsewhere while user code of it still runs."""
+        return [lease for lease in self.snapshot() if lease.running > 0 and not lease.final]
 
     def snapshot(self) -> list[Lease]:
         with self._lock:
@@ -304,33 +374,44 @@ class Keeper:
                         self._forget(lease)
                     continue
                 if lease.state() == "deadline" and lease.take_abort():
-                    wlog.error(
+                    self._on_abort(lease)  # first: logging comes after, and can't hold this thread
+                    self._log(
+                        40,
                         "task %s: lease not renewed for %.1f s (2/3 of the lease); aborting its handler",
-                        lease.task_id,
-                        now - lease.renewed_at,
-                    )
-                    self._on_abort(lease)
+                        lease.task_id, now - lease.renewed_at,
+                    )  # fmt: skip
                 elif lease.take_redelivery(now):
                     self._on_abort(lease)
                 if lease.running > 0 and not lease.final:
-                    if now >= lease.expires:
-                        self._stuck(lease)
+                    grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
+                    given_up = lease.given_up_until()
+                    if grace is not None and now >= grace:
+                        self._stuck(lease, f"{SUSPEND_GRACE_S:g} s after the engine let go of its attempt")
+                    elif now >= lease.expires:
+                        self._stuck(lease, "at its local lease deadline")
+                    elif given_up is not None and now >= given_up:
+                        self._stuck(lease, "at the local deadline of a step body its timeout gave up on")
                     else:
-                        wake = min(wake, lease.expires)
+                        for limit in (lease.expires, grace, given_up):
+                            if limit is not None:
+                                wake = min(wake, limit)
             since = self._in_flight_since
             if since is not None and since != cut_for and time.monotonic() - since > self._call_timeout:
                 cut_for = since
-                wlog.warning("lease renewal hung for %.1f s; closing its connection", time.monotonic() - since)
                 self._cut()
+                self._log(30, "lease renewal hung for %.1f s; closed its connection", time.monotonic() - since)
             time.sleep(max(0.0, wake - time.monotonic()))
 
-    def _stuck(self, lease: Lease) -> None:
-        """User code of the attempt still runs at its local lease deadline."""
-        why = f"aborted: {lease.reason}" if lease.reason is not None else "its outcome is already reported"
-        what = (
-            f"task {lease.task_id} (epoch {lease.epoch}): user code of this attempt is still running at its local"
-            f" lease deadline ({why})"
+    def _stuck(self, lease: Lease, when: str) -> None:
+        """User code of the attempt still runs when it must not any more."""
+        why = (
+            f"aborted: {lease.reason}"
+            if lease.reason is not None
+            else "it suspended"
+            if lease.suspended_at is not None
+            else "its handler has settled"
         )
+        what = f"task {lease.task_id} (epoch {lease.epoch}): user code of this attempt is still running {when} ({why})"
         if self._stuck_handler == "exit":
             exit_now(
                 f"{what}; ending the process (exit status {EXIT_STUCK_HANDLER}) so that it can't act once another"
@@ -338,7 +419,22 @@ class Keeper:
             )
         if not lease.stuck_logged:
             lease.stuck_logged = True
-            wlog.critical("%s; stuck_handler='warn': it keeps running, and another worker may take the task over", what)
+            self._log(
+                50, "%s; stuck_handler='warn': it keeps running unguarded, and another worker may take the task over",
+                what,
+            )  # fmt: skip
+
+    def _log(self, level: int, message: str, *args: Any) -> None:
+        """Logs from the watchdog without blocking it: the logging thread emits the record."""
+        self._logs.put((level, message, args))
+
+    def _log_loop(self) -> None:
+        while True:
+            level, message, args = self._logs.get()
+            try:
+                wlog.log(level, message, *args)
+            except BaseException:  # noqa: BLE001, S110 - a log handler's failure is not the watchdog's
+                pass
 
     def _cut(self) -> None:
         """Shuts the renewal socket down from this thread, which wakes the blocked renewer."""
@@ -358,20 +454,34 @@ class Keeper:
             sock.close()
 
 
-def exit_now(message: str) -> NoReturn:
-    """Logs ``message`` at CRITICAL and ends the process at once with ``EXIT_STUCK_HANDLER``: no
-    cleanup, no ``finally`` blocks, no atexit handlers. Logging takes locks a stuck thread may hold
-    (a full stderr pipe, say), so a backstop thread exits 20 ms later whatever happens."""
-    threading.Thread(target=_exit_after, args=(0.02,), name="ripresa-exit", daemon=True).start()
+def exit_now(message: str, status: int = EXIT_STUCK_HANDLER) -> NoReturn:
+    """Logs ``message`` at CRITICAL and ends the process at once with ``status``: no cleanup, no
+    ``finally`` blocks, no atexit handlers. Logging takes locks a stuck thread may hold (a full
+    stderr pipe, say) and log handlers can raise, so a backstop thread exits 20 ms later whatever
+    happens."""
     try:
+        threading.Thread(target=_exit_after, args=(0.02, status), name="ripresa-exit", daemon=True).start()
         wlog.critical("%s", message)
     finally:
-        os._exit(EXIT_STUCK_HANDLER)
+        os._exit(status)
 
 
-def _exit_after(seconds: float) -> None:
+def _exit_after(seconds: float, status: int) -> None:
     time.sleep(seconds)
-    os._exit(EXIT_STUCK_HANDLER)
+    os._exit(status)
+
+
+def _vital(loop: Callable[[], None]) -> None:
+    """Runs a keeper thread's loop; if it ever raises, the process exits at once: its leases would
+    no longer be renewed, or no longer fenced."""
+    try:
+        loop()
+    except BaseException as exc:  # noqa: BLE001 - whatever it is, the keeper is gone
+        exit_now(
+            f"the lease keeper's {threading.current_thread().name} thread failed ({describe(exc)}); ending the"
+            f" process (exit status {EXIT_KEEPER_FAILED}): nothing would renew or fence its leases any more",
+            EXIT_KEEPER_FAILED,
+        )
 
 
 def _token(token: Any) -> Any:

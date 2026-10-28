@@ -79,10 +79,11 @@ class StepError(RipresaError):
     run and on every replay alike, so both take the same branch. ``type_name`` is the original
     exception's ``module.QualifiedName`` and ``message`` its message."""
 
-    def __init__(self, type_name: str, message: str) -> None:
+    def __init__(self, type_name: str, message: str, retryable: bool = True) -> None:
         super().__init__(type_name, message)
         self.type_name = type_name
         self.message = message
+        self.retryable = retryable  # False when it stands for a NonRetryable: fails the task for good
 
     def __str__(self) -> str:
         return f"{self.type_name}: {self.message}"

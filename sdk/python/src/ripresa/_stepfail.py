@@ -28,7 +28,7 @@ import psycopg
 
 from ._codec import JSON
 from ._dberrors import db_message
-from ._errors import StepError
+from ._errors import NonRetryable, StepError
 from ._failure import CUT, bounded, clean_text, traceback_of
 from ._profile import MAX_SAFE_INT
 
@@ -73,6 +73,8 @@ def survived(exc: Exception) -> tuple[dict[str, JSON], Exception]:
     try:
         seen = _see(exc, 0)
         message = seen.message
+        if _aliased(seen):
+            raise ValueError("an object is shared within the exception's state: JSON can't say so")
         record = _record(seen, _traceback(exc))
         again = rebuild(jsonb_form(record))
         if again is not None and _same(seen, _see(again, 0)):
@@ -84,7 +86,7 @@ def survived(exc: Exception) -> tuple[dict[str, JSON], Exception]:
         text = db_message(exc)  # never its DETAIL, HINT, CONTEXT or statement
     if len(text) > STEP_ERROR_MESSAGE_CHARS:
         text = text[:STEP_ERROR_MESSAGE_CHARS] + CUT
-    substitute = StepError(f"{module}.{qualname}", clean_text(text))
+    substitute = StepError(f"{module}.{qualname}", clean_text(text), retryable=not isinstance(exc, NonRetryable))
     return _record(_see(substitute, 0), None), substitute
 
 
@@ -116,6 +118,31 @@ def _see(exc: BaseException, depth: int) -> _Seen:
     seen_cause = _see(cause, depth + 1) if cause is not None else None
     suppress = bool(exc.__suppress_context__)
     return _Seen(cls, message, cast("tuple[object, ...]", args), attrs, slots, suppress, seen_cause)
+
+
+def _aliased(seen: _Seen) -> bool:
+    """True when a list or dict appears twice in what was read (or inside itself): a rebuild from
+    JSON would make separate copies."""
+    stack: list[object] = []
+    node: _Seen | None = seen
+    while node is not None:
+        stack.extend(node.args)
+        stack.extend(value for _, value in node.attrs)
+        stack.extend(value for _, value in node.slots)
+        node = node.cause
+    ids: set[int] = set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (list, dict)):
+            key = id(cast("object", item))
+            if key in ids:
+                return True
+            ids.add(key)
+            if isinstance(item, dict):
+                stack.extend(cast("dict[object, object]", item).values())
+            else:
+                stack.extend(cast("list[object]", item))
+    return False
 
 
 def _slot_names(cls: type) -> list[str]:

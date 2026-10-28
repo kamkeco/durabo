@@ -1,0 +1,112 @@
+"""Tasks for the tests of the user code the worker tracks: no outcome that ends an attempt
+(complete, fail, sleep) is written while work its handler started can still act, a step body its
+timeout gave up on can't keep the task forever, and a handler that runs on after its suspension
+ends the process. Their late effects are unfenced, as an external call's would be.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextvars
+import time
+from typing import Any
+
+import ripresa
+from ripresa import Context
+
+from tasks import app, fx
+
+_background: set[Any] = set()
+
+
+def _keep(task: Any) -> None:
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+async def _late(ctx: Context, secs: float) -> None:
+    await asyncio.sleep(secs)
+    fx(ctx, "late", "done", fenced=False)
+
+
+@app.task("escape_sleep", queue="work")
+async def escape_sleep(ctx: Context, p: dict[str, Any]) -> int:
+    """Starts a task it never awaits, then sleeps briefly: the sleep waits for the task."""
+    if ctx.epoch == 1:
+        _keep(asyncio.create_task(_late(ctx, 1.0)))
+    await ctx.sleep(0.1)
+    fx(ctx, "after", "done")
+    return ctx.epoch
+
+
+@app.task("escape_complete", queue="work")
+async def escape_complete(ctx: Context, p: dict[str, Any]) -> str:
+    """Starts a task it never awaits and returns: the completion waits for the task."""
+    _keep(asyncio.create_task(_late(ctx, 1.0)))
+    return "done"
+
+
+@app.task("escape_empty_context", queue="work")
+async def escape_empty_context(ctx: Context, p: dict[str, Any]) -> str:
+    """A task given an empty context starts another: both are the attempt's, the completion waits."""
+
+    async def outer() -> None:
+        _keep(asyncio.create_task(_late(ctx, 1.0)))
+
+    _keep(asyncio.create_task(outer(), context=contextvars.Context()))
+    return "done"
+
+
+async def _fails_later(ctx: Context) -> str:
+    await asyncio.sleep(0.3)
+    fx(ctx, "bg", "done")
+    raise ValueError("background step failed")
+
+
+async def _catching(call: Any) -> str:
+    try:
+        return str(await call)
+    except ValueError as exc:
+        return f"caught {exc}"
+
+
+@app.task("failure_while_waiting", queue="work")
+async def failure_while_waiting(ctx: Context, p: dict[str, Any]) -> str:
+    """A step running in a task the handler doesn't await fails, caught, while the sleep waits for
+    it: that failure is checkpointed before the sleep, so the replay raises it, not runs it."""
+    step = ctx.step("bg", lambda: _fails_later(ctx))
+    background = asyncio.create_task(_catching(step))
+    _keep(background)
+    await ctx.sleep(0.1)
+    return await background
+
+
+def _hangs(ctx: Context) -> str:
+    fx(ctx, "body", "start", fenced=False)
+    if ctx.epoch == 1:
+        time.sleep(3600)
+    return "returned"
+
+
+@app.task("hanging_timeout", queue="work")
+async def hanging_timeout(ctx: Context, p: dict[str, Any]) -> str:
+    """A step whose body never returns, given up by its timeout; the handler catches the timeout
+    and returns. The completion waits for the body, unrenewed: the process ends at the deadline."""
+    try:
+        got = await ctx.step("hangs", lambda: _hangs(ctx), timeout=0.5)
+    except ripresa.StepTimeout:
+        got = "timed out"
+    return f"{got} at epoch {ctx.epoch}"
+
+
+@app.task("linger_after_sleep", queue="work")
+async def linger_after_sleep(ctx: Context, p: dict[str, Any]) -> int:
+    """Catches its suspension and runs on: the process ends a second later."""
+    try:
+        await ctx.sleep(0.2)
+    except BaseException:  # the point of the test: it runs on after its suspension
+        fx(ctx, "caught", "done", fenced=False)
+        await asyncio.sleep(3)
+        fx(ctx, "lingered", "done", fenced=False)
+        raise
+    return ctx.epoch

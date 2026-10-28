@@ -12,22 +12,23 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
-import functools
 import inspect
 import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import datetime, timedelta, timezone
-from typing import Any, NamedTuple, TypeVar, cast, overload
+from typing import Any, NamedTuple, NoReturn, TypeVar, cast, overload
 
 from ._codec import JSON, callable_result_type, decode, encode
 from ._conn import log
 from ._errors import CodecError, NonRetryable, RipresaError, StepTimeout, ValueProfileError, WorkerStopping
 from ._failure import describe
+from ._lease import Work
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
 from ._stepfail import rebuild
+from ._work import adopt, current, enter
 
 T = TypeVar("T")
 wlog = log.getChild("worker")
@@ -287,9 +288,9 @@ class Context(_Base):
     async def _sleep(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         found = await self._run.lookup(seq, "sleep", name)
         if found is None:
-            await self._run.suspend(seq, name, wake_at, delay_ms)
+            await self._run.suspend(seq, name, wake_at, delay_ms, _line())
         else:
-            await self._run.resleep(seq, name, found)
+            await self._run.resleep(seq, name, found, _line())
 
     def race(self, *calls: Awaitable[T]) -> Coroutine[Any, Any, T]:
         """Settles like the first of ``calls`` to settle, chosen once: the winner's index is
@@ -334,6 +335,7 @@ class Context(_Base):
                 futures.append(call)
             else:
                 owned = loop.create_task(cast("Coroutine[Any, Any, T]", call))
+                adopt(owned, run.lease, current())  # a piece of the attempt, whatever the task factory is
                 owned.add_done_callback(_retrieved)  # a loser's failure isn't "never retrieved"
                 futures.append(owned)
         try:
@@ -373,18 +375,36 @@ async def _invoke(run: Run, fn: Callable[[], Any], timeout: float | None) -> Any
     if timeout is None:
         result = fn()
         return await result if inspect.isawaitable(result) else result
+    parent = current()
+    if inspect.iscoroutinefunction(fn):
+        return await _bounded(run, parent, fn(), timeout)
     deadline = time.monotonic() + timeout
+    job, work = _in_helper(run, parent, fn)
     try:
-        if inspect.iscoroutinefunction(fn):
-            return await asyncio.wait_for(_counted(run, fn()), timeout)
-        tracked: Callable[[], Any] = functools.partial(_tracked, run, fn)
-        call = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, tracked)
-        result = await asyncio.wait_for(call, timeout)
-        if inspect.isawaitable(result):
-            result = await asyncio.wait_for(_counted(run, result), max(0.0, deadline - time.monotonic()))
-        return result
+        result = await asyncio.wait_for(asyncio.wrap_future(job), timeout)
     except asyncio.TimeoutError:
+        work.give_up()  # it runs on in its thread: it has until the lease's present deadline
         raise StepTimeout(f"step timed out after {timeout} s") from None
+    if inspect.isawaitable(result):
+        result = await _bounded(run, parent, result, max(0.0, deadline - time.monotonic()))
+    return result
+
+
+async def _bounded(run: Run, parent: Work | None, awaitable: Awaitable[T], timeout: float) -> T:
+    """A step body under a timeout, as a task of its own: when the time is up it is cancelled,
+    and if it ignores that, it runs on, given up, as a piece of the attempt."""
+    body = asyncio.ensure_future(awaitable)
+    work = adopt(body, run.lease, parent)
+    try:
+        done, _ = await asyncio.wait({body}, timeout=timeout)
+    except asyncio.CancelledError:
+        body.cancel()
+        raise
+    if body in done:
+        return body.result()
+    body.cancel()
+    work.give_up()  # if it ignores the cancellation, it has until the lease's present deadline
+    raise StepTimeout(f"step timed out after {timeout} s")
 
 
 class SyncContext(_Base):
@@ -491,45 +511,50 @@ class SyncContext(_Base):
         seq = self._run.reserve()
         found = self._call(self._run.lookup(seq, "sleep", name))
         if found is None:
-            self._call(self._run.suspend(seq, name, wake_at, delay_ms))
+            self._call(self._run.suspend(seq, name, wake_at, delay_ms, _line()))
         else:
-            self._call(self._run.resleep(seq, name, found))
+            self._call(self._run.resleep(seq, name, found, _line()))
+
+    def undecodable_payload(self, exc: CodecError) -> NoReturn:
+        """The payload doesn't decode into the handler's type: quarantine this task alone."""
+        self._call(self._run.undecodable("payload", exc))
+        raise AssertionError("unreachable")
 
 
 _helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-step")
 
 
-async def _counted(run: Run, awaitable: Awaitable[T]) -> T:
-    """A step body ``asyncio.wait_for`` runs: before Python 3.12 it is a task of its own, which a
-    cancellation delivered again can leave running after the handler ended, so it counts as user
-    code of the attempt while it runs, for the watchdog."""
-    run.lease.enter()
-    try:
-        return await awaitable
-    finally:
-        run.lease.leave()
+def _line() -> frozenset[Work]:
+    """The piece of the attempt's user code making a durable call, and those waiting for it."""
+    here = current()
+    return here.line() if here is not None else frozenset()
 
 
-def _tracked(run: Run, fn: Callable[[], T]) -> T:
-    """A step function in a helper thread, which a timeout abandons rather than kills: it counts as
-    user code of the attempt while it runs, so the watchdog fences it like the handler, and it
-    doesn't start once the attempt may no longer act."""
+def _in_helper(run: Run, parent: Work | None, fn: Callable[[], T]) -> tuple[concurrent.futures.Future[T], Work]:
+    """A step function in a helper thread, for its timeout: a piece of the attempt until it ends,
+    which a timeout gives up rather than kills. It doesn't start once the attempt may no longer act."""
+    work = run.lease.start(parent)
+    job = _helpers.submit(contextvars.copy_context().run, _helper, run, work, fn)
+    job.add_done_callback(lambda _: run.lease.end(work))
+    return job, work
+
+
+def _helper(run: Run, work: Work, fn: Callable[[], T]) -> T:
     run.check()
-    run.lease.enter()
-    try:
-        return fn()
-    finally:
-        run.lease.leave()
+    enter(work)
+    return fn()
 
 
 def _invoke_sync(run: Run, fn: Callable[[], T], timeout: float | None) -> T:
     if timeout is None:
         result = fn()
     else:
-        future = _helpers.submit(contextvars.copy_context().run, _tracked, run, fn)
+        job, work = _in_helper(run, current(), fn)
         try:
-            result = future.result(timeout)
+            result = job.result(timeout)
         except concurrent.futures.TimeoutError:
+            if not job.cancel():
+                work.give_up()  # it runs on in its thread: it has until the lease's present deadline
             raise StepTimeout(f"step timed out after {timeout} s") from None
     if inspect.isawaitable(result):
         raise TypeError("a synchronous handler's step must be synchronous; use an async handler for async steps")

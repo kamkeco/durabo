@@ -37,7 +37,7 @@ from ._errors import (
     ValueProfileError,
     WorkerStopping,
 )
-from ._lease import EXIT_STUCK_HANDLER
+from ._lease import EXIT_KEEPER_FAILED, EXIT_STUCK_HANDLER
 from ._profile import RetryPolicy
 from ._sql import CancelOutcome, TaskInfo, TaskState
 from ._task import EnqueueItem, EnqueueOptions, SyncTask, SyncTaskRef, Task, TaskRef
@@ -46,6 +46,7 @@ from ._worker import Worker
 __version__ = SDK_VERSION
 
 __all__ = [
+    "EXIT_KEEPER_FAILED",
     "EXIT_STUCK_HANDLER",
     "PROTOCOL",
     "App",

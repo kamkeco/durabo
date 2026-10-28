@@ -112,8 +112,10 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     const stopped = await a.terminate({ timeoutMs: 15_000 });
     const exitedBy = Date.now();
     expect(stopped).toMatchObject({ code: EXIT_STUCK_HANDLER, forced: false });
-    expect(a.output()).toContain(`task ${id}: work its handler started is still running; its lease is not released`);
-    expect(a.output()).toContain('work a handler started is still running; waiting for it before stopping');
+    // The release waits for that work, unrenewed: the process ends at the lease's local deadline.
+    expect(a.output()).toContain(`task ${id}: waiting for work its handler started before ending the attempt`);
+    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
+    expect(a.output()).not.toMatch(/released for another worker/);
     const lease = await db.one<{ expires_at: Date; epoch: string }>(
       'select l.expires_at, t.epoch from ripresa.tasks t join ripresa.leases l on l.task_id = t.id where t.id = $1',
       [id],
@@ -149,7 +151,7 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     // handler at 2/3 of the lease, before the lease expires.
     const cancelled = await waitForEffect(fx, id, 'work', { phase: 'cancelled', attempt: 1, timeoutMs: 10_000 });
     expect(cancelled.at.getTime()).toBeLessThan(lease.expires_at.getTime());
-    await a.waitForLine(/lease renewal hung for \S+ s; closing its connection/, { timeoutMs: 5_000 });
+    await a.waitForLine(/lease renewal hung for \S+ s; closed its connection/, { timeoutMs: 5_000 });
     await a.waitForLine(new RegExp(`task ${id}: attempt 1 abandoned after losing its lease`), { timeoutMs: 5_000 });
     const b = await python.worker(ARGS, { name: 'worker-b' });
 
