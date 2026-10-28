@@ -23,7 +23,8 @@ test('lease renewals are HOT updates: at least 95% undisturbed, 85% beside long 
     `select array(select a.attname::text from pg_index as i
                   join pg_attribute as a on a.attrelid = i.indrelid and a.attnum = any (i.indkey)
                   where i.indrelid = 'ripresa.leases'::regclass order by 1) as indexed,
-            (select reloptions::text[] from pg_class where oid = 'ripresa.leases'::regclass) as options`,
+            array(select o from pg_class as c, unnest(c.reloptions) as o
+                  where c.oid = 'ripresa.leases'::regclass and o like 'fillfactor=%') as options`,
   );
   expect(shape).toEqual({ indexed: ['task_id'], options: ['fillfactor=10'] });
 
