@@ -18,6 +18,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ._conn import PROTOCOL, log
+from ._dberrors import TRANSIENT_RETRIES, db_message, transient
 from ._errors import NotInstalled, ProtocolMismatch, RipresaError
 from ._sql import PROTOCOL_RANGE
 
@@ -94,6 +95,25 @@ def check_protocol(row: Mapping[str, Any] | None) -> None:
         raise ProtocolMismatch(f"the database speaks protocols {low}..{high}; this SDK speaks {PROTOCOL}")
 
 
+def in_file(name: str, exc: psycopg.Error) -> BaseException:
+    """What an error in one of the engine's files raises: a serialization failure or a deadlock
+    unchanged, marked with the file, so the caller runs the whole migration again; anything else
+    a ``RipresaError`` naming the file, with the SQLSTATE and the primary message only."""
+    if transient(exc):
+        exc.ripresa_file = name  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
+        return exc
+    return RipresaError(f"sql/ripresa/{name}: {db_message(exc)}")
+
+
+def migration_failed(exc: psycopg.Error) -> BaseException:
+    """A transient error that outlasted the retries: named like any error in a file, if it came
+    from one; otherwise unchanged."""
+    name = getattr(exc, "ripresa_file", None)
+    if not isinstance(name, str):
+        return exc
+    return RipresaError(f"sql/ripresa/{name}: {db_message(exc)}; retried {TRANSIENT_RETRIES} times")
+
+
 async def migrate_async(conn: psycopg.AsyncConnection[Any], directory: Path | None = None) -> bool:
     """Installs the engine if absent; returns True when it installed. ``conn`` must be idle."""
     async with conn.transaction():
@@ -115,7 +135,7 @@ async def migrate_async(conn: psycopg.AsyncConnection[Any], directory: Path | No
             try:
                 await cur.execute(text.encode())
             except psycopg.Error as exc:
-                raise RipresaError(f"sql/ripresa/{name}: {exc}") from exc
+                raise in_file(name, exc) from None
         await cur.execute(PROTOCOL_RANGE)
         check_protocol(await cur.fetchone())
         await _record(cur, files)
@@ -151,7 +171,7 @@ def migrate_sync(conn: psycopg.Connection[Any], directory: Path | None = None) -
             try:
                 cur.execute(text.encode())
             except psycopg.Error as exc:
-                raise RipresaError(f"sql/ripresa/{name}: {exc}") from exc
+                raise in_file(name, exc) from None
         cur.execute(PROTOCOL_RANGE)
         check_protocol(cur.fetchone())
         cur.execute(_HAS_INSTALLATION_ROW)

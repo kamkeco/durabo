@@ -141,6 +141,25 @@ test.describe('python sdk: producers', () => {
     }
   });
 
+  for (const mode of ['async', 'sync'] as const) {
+    test(`migrate reruns the whole migration after a serialization failure in a file, and names the file of an error without its DETAIL (${mode})`, { timeout: 60_000 }, async ({ python }) => {
+      const name = `t_${Date.now()}_pymigr${randomBytes(3).toString('hex')}`;
+      await admin((c) => c.query(`create database "${name}"`));
+      try {
+        const run = await python.run('producer.py', ['migrate_retry', urlFor(name), mode]);
+        expect(run.code).toBe(0);
+        expect(parse(run.stdout)).toEqual({
+          installed: true,
+          attempts: 3,
+          failed: { type: 'RipresaError', message: 'sql/ripresa/000_retry_probe.sql: injected failure (SQLSTATE P0001)', cause: 'None' },
+        });
+        expect(run.process.output()).not.toMatch(/RV_SECRET/);
+      } finally {
+        await admin((c) => c.query(`drop database if exists "${name}" with (force)`));
+      }
+    });
+  }
+
   for (const [what, setup, message] of [
     ['only protocol_range()', ['create schema ripresa_v1', 'create function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no ripresa.installation table'],
     ['no installation record', ['create schema ripresa', 'create table ripresa.installation (protocol int not null, source_hash text, installed_at timestamptz not null)', 'create schema ripresa_v1', 'create function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 1, 1 $$'], 'no installation record: the install never finished'],

@@ -15,9 +15,12 @@ import functools
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -273,10 +276,46 @@ def migrate(dsn: str) -> int:
     return 0
 
 
+def migrate_retry(dsn: str, mode: str) -> int:
+    """migrate() on a copy of the engine's files with a first file that raises 40001 twice, counted
+    by a sequence outside the transaction, then a second one whose error carries a DETAIL: the whole
+    migration runs again until it installs; then an error names the file, without the DETAIL."""
+    source = Path(__file__).resolve().parents[3] / "sql" / "ripresa"
+    with tempfile.TemporaryDirectory() as tmp:
+        for path in source.glob("*.sql"):
+            shutil.copy(path, tmp)
+        Path(tmp, "000_retry_probe.sql").write_text(
+            "do $$ begin if nextval('public.migrate_probe') <= 2 then raise exception using errcode = '40001',"
+            " message = 'injected serialization failure in a migration'; end if; end $$;\n",
+            encoding="utf-8",
+        )
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute("create sequence public.migrate_probe")
+        app = ripresa.App(dsn, sql_dir=tmp)
+        installed = asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            row = admin.execute("select last_value from public.migrate_probe").fetchone()
+            admin.execute("drop schema ripresa cascade; drop schema ripresa_v1 cascade")
+        Path(tmp, "000_retry_probe.sql").write_text(
+            "do $$ begin raise exception using errcode = 'P0001', message = 'injected failure',"
+            " detail = 'RV_SECRET_DETAIL', hint = 'RV_SECRET_HINT'; end $$;\n",
+            encoding="utf-8",
+        )
+        try:
+            asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()
+            failed: Any = None
+        except ripresa.RipresaError as exc:
+            failed = {"type": type(exc).__name__, "message": str(exc), "cause": repr(exc.__cause__)}
+    print(json.dumps({"installed": installed, "attempts": row[0] if row else None, "failed": failed}))
+    return 0
+
+
 def main() -> int:
     command = sys.argv[1]
     if command == "migrate":
         return migrate(sys.argv[2])
+    if command == "migrate_retry":
+        return migrate_retry(sys.argv[2], sys.argv[3])
     scenario = {"tx": tx, "profile": profile, "api": api, "mapping": mapping, "versions": versions}[command]
     print(json.dumps(asyncio.run(scenario()), default=str))
     return 0

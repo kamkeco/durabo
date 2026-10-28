@@ -47,6 +47,20 @@ def transient(exc: BaseException) -> bool:
     return isinstance(exc, psycopg.Error) and exc.sqlstate in TRANSIENT_SQLSTATES
 
 
+def db_message(exc: psycopg.Error, limit: int = 2_000) -> str:
+    """A database error as the SDK reports and logs it: the primary message and the SQLSTATE,
+    bounded. Never its DETAIL, HINT, CONTEXT or statement, which can quote the values sent."""
+    try:
+        primary = exc.diag.message_primary
+        state = exc.sqlstate
+    except BaseException:  # noqa: BLE001 - a broken error object still gets a description
+        primary, state = None, None
+    text = primary if isinstance(primary, str) and primary else type(exc).__name__
+    if len(text) > limit:
+        text = text[:limit] + "…"
+    return f"{text} (SQLSTATE {state or 'unknown'})"
+
+
 def backoff(attempt: int) -> float:
     """Seconds before retry ``attempt`` (1, 2, ...): 25 ms doubling up to 1 s, with full jitter."""
     return random.uniform(0.0, min(1.0, 0.025 * 2**attempt))

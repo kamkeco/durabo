@@ -24,7 +24,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
-from ._migrate import migrate_async, migrate_sync, sql_dir
+from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
 from ._profile import MAX_BATCH, RetryPolicy
 from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
@@ -146,7 +146,10 @@ class App:
                 await conn.execute("set statement_timeout = 0")
                 return await migrate_async(conn, self._sql_dir or sql_dir())
 
-        return await call_async(attempt)
+        try:
+            return await call_async(attempt)  # a serialization failure or deadlock reruns it all
+        except psycopg.Error as exc:
+            raise migration_failed(exc) from None
 
     async def enqueue(
         self, task: Task[Any, R], payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Any
@@ -255,7 +258,10 @@ class SyncApp:
                 conn.execute("set statement_timeout = 0")
                 return migrate_sync(conn, directory)
 
-        return call_sync(attempt)
+        try:
+            return call_sync(attempt)
+        except psycopg.Error as exc:
+            raise migration_failed(exc) from None
 
     def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None
