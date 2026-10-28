@@ -148,7 +148,9 @@ begin
 end $$;
 
 -- Every privilege held on an object in Ripresa's schemas: schemas, functions and procedures,
--- relations, sequences, columns (kind 'column', object the relation) and types. Array and
+-- relations, sequences, columns (kind 'column', object the relation) and types. An object whose
+-- ACL is NULL has PostgreSQL's default for its kind (acldefault), which gives PUBLIC EXECUTE on
+-- functions and USAGE on types: those count as held, since PostgreSQL applies them. Array and
 -- multirange types are left out: PostgreSQL checks their element's or range's privileges instead.
 create function ripresa.present_privileges()
 returns table (kind text, object oid, owner oid, grantor oid, grantee oid, privilege text, grantable boolean)
@@ -156,18 +158,18 @@ language sql stable
 as $$
   select 'schema', n.oid, n.nspowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
   from pg_namespace as n
-  cross join lateral aclexplode(n.nspacl) as a
+  cross join lateral aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) as a
   where n.nspname in ('ripresa', 'ripresa_v1')
   union all
   select 'function', p.oid, p.proowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
   from pg_proc as p
-  cross join lateral aclexplode(p.proacl) as a
+  cross join lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) as a
   where p.pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
   union all
   select case when c.relkind = 'S' then 'sequence' else 'table' end, c.oid, c.relowner,
          a.grantor, a.grantee, a.privilege_type, a.is_grantable
   from pg_class as c
-  cross join lateral aclexplode(c.relacl) as a
+  cross join lateral aclexplode(coalesce(c.relacl, acldefault(case when c.relkind = 'S' then 's'::"char" else 'r'::"char" end, c.relowner))) as a
   where c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
     and c.relkind in ('r', 'p', 'v', 'm', 'f', 'S')
   union all
@@ -179,7 +181,7 @@ as $$
   union all
   select 'type', t.oid, t.typowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
   from pg_type as t
-  cross join lateral aclexplode(t.typacl) as a
+  cross join lateral aclexplode(coalesce(t.typacl, acldefault('T', t.typowner))) as a
   where t.typnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
     and t.typtype <> 'm'
     and not (t.typelem <> 0 and t.typsubscript = 'array_subscript_handler'::regproc)

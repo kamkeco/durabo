@@ -12,6 +12,15 @@ revoke all on all tables in schema ripresa_v1 from public;
 revoke all on all sequences in schema ripresa from public;
 revoke all on all sequences in schema ripresa_v1 from public;
 
+-- Then everything else in the two schemas, by the convergence configure_grants runs
+-- (960_roles.sql): PUBLIC's default USAGE on types, which no ALL ... IN SCHEMA form reaches, and
+-- at an upgrade (E17) the stored role mapping, applied to the new functions.
+do $$
+begin
+  update ripresa.grants_lock set calls = calls + 1;
+  perform * from ripresa.apply_grants();
+end $$;
+
 -- Functions are executable by PUBLIC by default, and a per-schema default can't revoke that: only
 -- the installing role's global default can. So no function this role creates in this database
 -- later (an upgrade's, or one added by hand) is executable by PUBLIC either. That includes its
@@ -46,6 +55,11 @@ begin
             when c.relkind = 'S'
               then has_sequence_privilege('public', c.oid, 'usage,select,update')
           end
+    union all
+    select 'type ' || t.oid::regtype::text
+    from pg_type as t
+    where t.typnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+      and has_type_privilege('public', t.oid, 'usage')
     union all
     select 'default privileges of ' || current_user
     where not exists (

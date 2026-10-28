@@ -161,6 +161,35 @@ test('configure_grants revokes every privilege the mapping does not give: CREATE
   });
 });
 
+test('a function created under PostgreSQL default privileges is callable by PUBLIC until configure_grants revokes it', async ({ db }) => {
+  await withRoles(db, ['producer'], async (roles) => {
+    const producer = roles.producer ?? '';
+    await configure(db, { producer: [producer] });
+    // A migration run by a role with PostgreSQL's defaults: the new function's ACL is NULL, which
+    // means EXECUTE for PUBLIC.
+    await db.query('alter default privileges grant execute on functions to public');
+    await db.query(`create function ripresa_v1.added_with_defaults() returns int language sql security definer
+                    set search_path = pg_catalog, ripresa, pg_temp as $$ select 1 $$`);
+    const state = () =>
+      db.one<{ acl_null: boolean; public: boolean }>(
+        `select p.proacl is null as acl_null, has_function_privilege('public', p.oid, 'execute') as public
+           from pg_proc p where p.oid = 'ripresa_v1.added_with_defaults()'::regprocedure`,
+      );
+    expect(await state()).toEqual({ acl_null: true, public: true });
+    const s = await db.session();
+    await s.query(`set role ${quoteIdent(producer)}`);
+    expect((await s.query('select ripresa_v1.added_with_defaults() as n')).rows).toEqual([{ n: 1 }]);
+
+    expect(await configure(db, {})).toEqual([
+      { action: 'revoke', grantee: 'PUBLIC', privilege: 'execute', object: 'function ripresa_v1.added_with_defaults()' },
+    ]);
+    expect(await state()).toEqual({ acl_null: false, public: false });
+    expect((await sqlError(s.query('select ripresa_v1.added_with_defaults()')))?.code).toBe('42501');
+    expect(await configure(db, {})).toEqual([]);
+    await s.query('reset role');
+  });
+});
+
 test('a concurrent replacement whose snapshot is older than the other call fails with 40001 under REPEATABLE READ', async ({ db }) => {
   await withRoles(db, ['old', 'a', 'b'], async (roles) => {
     const [old, a, b] = [roles.old ?? '', roles.a ?? '', roles.b ?? ''];
