@@ -36,6 +36,11 @@ const INVALID: [string, string, unknown[]][] = [
   ['payload integer 2^53', ENQ, enq({}, '{"n": 9007199254740992}', 'never')],
   ['payload integer -2^53', ENQ, enq({}, '[-9007199254740992]', 'never')],
   ['payload number 1e400', ENQ, enq({}, '[1e400]', 'never')],
+  ['payload number 1e20', ENQ, enq({}, '[1e20]', 'never')],
+  ['payload 2^53 written as a fraction', ENQ, enq({}, '[9007199254740992.0]', 'never')],
+  ['payload fraction just above 2^53 - 1', ENQ, enq({}, '[9007199254740991.5]', 'never')],
+  ['payload fraction below -(2^53 - 1)', ENQ, enq({}, '{"a": [-9007199254740991.01]}', 'never')],
+  ['payload large fraction', ENQ, enq({}, '[123456789012345678901234567890.5]', 'never')],
   ['payload fraction beyond a double', ENQ, enq({}, `[${'9'.repeat(400)}.5]`, 'never')],
   ['payload over 1 MiB', ENQ, enq({}, j('x'.repeat(1_048_577)), 'never')],
   ['options not an object', ENQ, ['q', 'job', '{}', '[]']],
@@ -210,7 +215,8 @@ test.describe('value profile', () => {
       default_retry: { kind: 'exponential', base_ms: 604_800_000, factor: 10, max_ms: 604_800_000, jitter: 1 },
     });
     const payload = `{"deep": ${nested(63)}, "max": 9007199254740991, "min": -9007199254740991,
-      "fraction": 123456789012345678901234567890.5, "tiny": 1e-300, "text": ${j('x'.repeat(1_040_000))}}`;
+      "fraction": 9007199254740990.5, "negative": -9007199254740990.75, "tiny": 1e-300, "subnormal": 5e-324,
+      "underflow": 1e-400, "text": ${j('x'.repeat(1_040_000))}}`;
     const max = 3_153_600_000_000;
     const options = {
       priority: 32767,
@@ -255,6 +261,29 @@ test.describe('value profile', () => {
           or state = 'quarantined'`,
     );
     expect(bounds.bad).toBe('0');
+  });
+
+  test('an accepted value survives an SDK round trip: claimed, decoded, encoded and completed as the result', async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    // As JSON text, so every decimal reaches the engine exactly as written.
+    const payload = `{"max": 9007199254740991, "min": -9007199254740991, "near": 9007199254740990.9,
+      "nearNegative": -9007199254740990.9, "fractions": [0.1, 1.5, 4.35, 0.30000000000000004, 99999999999999.99,
+      123456789.123456789123456789], "small": [1e-7, 1e-300, 2.2250738585072014e-308, 5e-324, 1e-400],
+      "zero": -0, "integral": [1.0, 1e15, 9007199254740990.0], "nested": {"a": [[[0.5, -2.5e-10]]]}}`;
+    const id = (await e.one<{ task_id: string }>(ENQ, ['q', 'job', payload, '{}'])).task_id;
+    const c = await e.claimOne('q');
+    // pg decodes jsonb with JSON.parse, as the TypeScript SDK will; the handler returns its input.
+    const encoded = JSON.stringify(c.payload);
+    const step = await e.one(PUT, [c.task_id, c.epoch, c.lease_token, 0, 'step', 'echo', `{"ok": ${encoded}}`]);
+    expect(step).toMatchObject({ status: 'stored' });
+    expect(await e.one(COMPLETE + ' as s', [c.task_id, c.epoch, c.lease_token, encoded])).toEqual({ s: 'ok' });
+
+    // The stored result decodes and encodes to the same text, and is accepted as a payload again.
+    const result = (await e.task(id)).result;
+    expect(JSON.stringify(result)).toBe(encoded);
+    expect(await e.one(ENQ, ['q', 'job', JSON.stringify(result), '{}'])).toMatchObject({ created: true });
   });
 
   test('a task fails 1000 times with the steepest backoff without overflowing', { timeout: 120_000 }, async ({ db }) => {

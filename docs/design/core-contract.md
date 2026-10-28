@@ -110,7 +110,7 @@ What the engine accepts, every SDK can process (design rule 2). Each function va
 
 | Value | Rule |
 |---|---|
-| JSON (payload, result, checkpoint value, message) | valid `jsonb`; nesting depth ≤ 64 containers; at most 1 MiB as `jsonb` text; integers within ±(2⁵³−1) and other numbers finite as doubles. `jsonb` writes exponents out in full, so `1e20` is the integer `100000000000000000000` and is rejected. SQL `NULL` is stored as JSON `null` |
+| JSON (payload, result, checkpoint value, message) | valid `jsonb`; nesting depth ≤ 64 containers; at most 1 MiB as `jsonb` text; every number, integer or fraction, within ±9,007,199,254,740,991 (±(2⁵³−1)): larger exact numbers go as strings. `jsonb` writes exponents out in full, so `1e20` is the integer `100000000000000000000` and is rejected, and sizes are measured on `jsonb`'s own text rendering, not the caller's. SQL `NULL` is stored as JSON `null`. The rule is closed under SDK round trips: JavaScript and Python decode an accepted number to a double (or a Python `int`) that is still within the bound and encode it back to a number the engine accepts, so a handler can return any value it received. A round trip may change a number's digits (`1e-400` decodes to `0`, `9007199254740990.9` to `9007199254740991`), and so a value's size by a few bytes |
 | error | a JSON object with at least `type` and `message` strings; at most 64 KiB |
 | headers | a JSON object of string to string, at most 16 KiB |
 | queue and task names | `^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$` |
