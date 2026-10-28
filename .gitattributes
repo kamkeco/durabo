@@ -1,0 +1,9 @@
+# Normalise line endings: scripts and SQL must keep LF to run on every platform.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.gif binary
+
+# Research evidence is kept byte for byte, mixed line endings included.
+research/** -text
