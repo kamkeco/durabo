@@ -1,71 +1,267 @@
 // Step failures in checkpoints. A step's checkpoint value is an envelope: {"ok": value}, or
-// {"error": {...}} for a failure the handler survived (caught and moved past). A replay throws the
-// recorded error again without running the step. To keep `instanceof` working on replay, the
-// error's name, message and own properties are recorded, and classes registered with
-// registerError() are rebuilt as instances of themselves (without calling their constructor); an
-// unregistered class replays as an Error with the same name, message and properties.
+// {"error": record} for a failure the handler survived (caught and moved past). A replay throws the
+// failure again without running the step, and the handler must see what it saw the first time:
+//
+// - A thrown JSON primitive (a string, a safe finite number, a boolean, null) stays itself.
+// - An instance of a registered class keeps its class, name, message, own enumerable properties
+//   (as [key, JSON text] pairs: jsonb would reorder object keys), cause and (AggregateError)
+//   errors, the last two recorded the same way. The built-in errors and
+//   Ripresa's are registered; registerError() adds yours. The first run throws the original, a
+//   replay a rebuilt one (made from the class's prototype, without running its constructor).
+// - Anything else (an unregistered class, a symbol, a function, a plain object, a property JSON
+//   can't carry exactly such as a Date, a getter, a cycle, a record over 64 KiB) reaches the
+//   handler as a StepError with the original's type and message, on the first run too, so both
+//   runs take the same branch. The log names the class to register.
+//
+// A record this code can't rebuild any more (its class was renamed or not registered) is
+// nondeterminism: the run quarantines the task.
 
-import { NonRetryableError, ProtocolMismatchError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
-import { encodeJson, type JsonValue, utf8Bytes } from './profile.ts';
-import { cleanText, truncate } from './run.ts';
+import {
+  NonRetryableError, ProtocolMismatchError, ResultTimeoutError, RipresaError, StepError, StepTimeoutError, TaskCancelledError,
+  TaskFailedError, ValueProfileError,
+} from './errors.ts';
+import { checkText, encodeJson, type JsonValue, MAX_DEPTH, MAX_ERROR_BYTES } from './profile.ts';
+import { bounded, guard, messageOf, prop, textProp, typeOf } from './safe.ts';
 
 type ErrorClass = abstract new (...args: never[]) => Error;
+type Rec = { [key: string]: JsonValue };
 
-const registry = new Map<string, ErrorClass>();
+const classes = new Map<string, ErrorClass>();
+const keyOf = new Map<object, string>();
 
 /**
- * Lets a replayed step failure be rebuilt as an instance of `cls` (so `instanceof` works), keyed by
- * `name` (default: the class name). Built-in errors and Ripresa's are registered already.
+ * Lets a step failure of class `cls` replay as itself: same class (`instanceof` works), name,
+ * message, own enumerable properties, cause and errors. `name` is the key stored in checkpoints
+ * (default: the class name): keep it stable, a checkpoint whose class isn't registered quarantines
+ * its task. Built-in errors and Ripresa's are registered already.
  */
 export function registerError(cls: ErrorClass, name: string = cls.name): void {
-  registry.set(name, cls);
+  if (typeof cls !== 'function' || !(cls === Error || cls.prototype instanceof Error)) throw new RipresaError('registerError takes a class that extends Error');
+  checkText('registerError name', name, 200);
+  const known = classes.get(name);
+  if (known !== undefined && known !== cls) throw new RipresaError(`registerError: another class is registered as ${JSON.stringify(name)}`);
+  const key = keyOf.get(cls.prototype);
+  if (key !== undefined && key !== name) throw new RipresaError(`registerError: this class is registered as ${JSON.stringify(key)} already`);
+  classes.set(name, cls);
+  keyOf.set(cls.prototype, name);
 }
 
 for (const cls of [Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError, AggregateError]) registerError(cls);
-for (const cls of [RipresaError, NonRetryableError, StepTimeoutError, ValueProfileError, ProtocolMismatchError]) registerError(cls);
+for (const cls of [
+  RipresaError, NonRetryableError, StepTimeoutError, ValueProfileError, ProtocolMismatchError, StepError, TaskFailedError,
+  TaskCancelledError, ResultTimeoutError,
+]) {
+  registerError(cls);
+}
 
-const RESERVED = new Set(['name', 'message', 'stack', 'cause']);
+/** Why a failure can't be recorded exactly: words for the log, never a value. */
+class Inexact extends Error {}
 
-/** The checkpoint form of a step failure: `type` (name), `message`, `class`, own `properties`, `stack`. */
-export function serializeError(err: unknown, maxBytes = 32_768): { [key: string]: JsonValue } {
-  if (!(err instanceof Error)) {
-    return { type: 'Error', class: 'Error', message: truncate(cleanText(String(err)), 8000), properties: { thrown: truncate(cleanText(typeof err), 100) } };
+/** A recorded failure this code can't rebuild. */
+export class Unrebuildable extends Error {}
+
+const MAX_NESTED = 8;
+const STACK_BYTES = 8000;
+
+export interface RecordedFailure {
+  /** The checkpoint value: {"error": record}, the record at most 64 KiB. */
+  readonly json: string;
+  /** What the handler gets, now and on replay: the original, or a StepError. */
+  readonly thrown: unknown;
+  /** Set when `thrown` is a StepError: the original's type and why it can't be replayed (no values). */
+  readonly inexact?: { readonly type: string; readonly why: string };
+}
+
+/** Records a step failure for its checkpoint, and decides what the handler gets. Never throws. */
+export function recordFailure(err: unknown): RecordedFailure {
+  let why: string;
+  try {
+    return { json: envelope(err, true), thrown: err };
+  } catch (e) {
+    why = e instanceof Inexact ? e.message : 'reading it threw';
   }
-  const properties: { [key: string]: JsonValue } = {};
-  for (const key of Object.keys(err)) {
-    if (RESERVED.has(key)) continue;
+  if (why === 'over 64 KiB') {
     try {
-      properties[cleanText(key)] = JSON.parse(encodeJson(key, (err as unknown as Record<string, unknown>)[key], 8192)) as JsonValue;
+      return { json: envelope(err, false), thrown: err }; // without stacks
     } catch {
-      // a property JSON can't carry is left out
+      // it stays a StepError
     }
   }
-  const out: { [key: string]: JsonValue } = {
-    type: truncate(cleanText(err.name), 200),
-    class: truncate(cleanText(err.constructor?.name ?? 'Error'), 200),
-    message: truncate(cleanText(err.message), 8000),
-    properties,
-  };
-  if (utf8Bytes(JSON.stringify(out)) > maxBytes / 2) out.properties = {};
-  if (typeof err.stack === 'string') {
-    const room = maxBytes - utf8Bytes(JSON.stringify(out)) - 64;
-    if (room > 0) out.stack = truncate(cleanText(err.stack), Math.min(room, 8000));
+  const type = typeOf(err);
+  const step = new StepError(type, messageOf(err, 8000));
+  return { json: stepErrorEnvelope(step), thrown: step, inexact: { type, why } };
+}
+
+/** The record of a StepError the SDK made: built field by field, so it can't fail. */
+function stepErrorEnvelope(step: StepError): string {
+  const rec: Rec = { type: 'StepError', message: step.message, class: 'StepError', properties: [['name', '"StepError"'], ['type', JSON.stringify(step.type)]] };
+  const stack = guard(() => step.stack, undefined);
+  if (typeof stack === 'string') rec.stack = bounded(stack, STACK_BYTES);
+  try {
+    return `{"error":${encodeJson('step error', rec, MAX_ERROR_BYTES)}}`;
+  } catch {
+    return '{"error":{"type":"StepError","message":"","class":"StepError","properties":[["name","\\"StepError\\""],["type","\\"unknown\\""]]}}';
   }
+}
+
+function envelope(err: unknown, stacks: boolean): string {
+  const rec = record(err, 0, new Set(), stacks);
+  let text: string;
+  try {
+    text = encodeJson('step error', rec, MAX_ERROR_BYTES);
+  } catch {
+    throw new Inexact('over 64 KiB');
+  }
+  return `{"error":${text}}`;
+}
+
+function record(value: unknown, depth: number, seen: Set<object>, stacks: boolean): Rec {
+  switch (typeof value) {
+    case 'string':
+      return { type: 'string', message: bounded(value, 1000), value: exact(value, 0, seen) };
+    case 'number':
+    case 'boolean':
+      return { type: typeof value, message: String(value), value: exact(value, 0, seen) };
+    case 'object':
+      if (value === null) return { type: 'null', message: 'null', value: null };
+      break;
+    default:
+      throw new Inexact(`a thrown ${typeof value}`);
+  }
+  const obj = value as object;
+  if (seen.has(obj)) throw new Inexact('a cycle among its causes');
+  if (depth > MAX_NESTED) throw new Inexact(`causes nested deeper than ${MAX_NESTED}`);
+  seen.add(obj);
+  const proto = Object.getPrototypeOf(obj) as object | null;
+  const key = proto === null ? undefined : keyOf.get(proto);
+  if (key === undefined) {
+    const name = textProp(prop(proto, 'constructor'), 'name');
+    throw new Inexact(`its class${name ? ` ${bounded(name, 100)}` : ''} isn't registered (registerError)`);
+  }
+  const name: unknown = (obj as { name?: unknown }).name;
+  const message: unknown = (obj as { message?: unknown }).message;
+  if (typeof name !== 'string' || typeof message !== 'string') throw new Inexact('a name or message that isn\'t a string');
+  const out: Rec = { type: exact(name, 0, seen) as string, message: exact(message, 0, seen) as string, class: key };
+  const properties: Array<[string, string]> = [];
+  for (const k of Reflect.ownKeys(obj)) {
+    if (typeof k === 'symbol') throw new Inexact('a property keyed by a symbol');
+    const d = Object.getOwnPropertyDescriptor(obj, k) as PropertyDescriptor;
+    const label = `property ${bounded(k, 100)}`;
+    if (k === 'stack' && !d.enumerable) {
+      // An accessor of V8's own in recent versions; not part of what must replay exactly.
+      const stack = stacks ? guard(() => (obj as { stack?: unknown }).stack, undefined) : undefined;
+      if (typeof stack === 'string') out.stack = bounded(stack, STACK_BYTES);
+      continue;
+    }
+    if (!('value' in d)) throw new Inexact(`${label} is a getter`);
+    if (k === 'message' && !d.enumerable) {
+      // recorded above
+    } else if (k === 'cause' && !d.enumerable) {
+      out.cause = record(d.value, depth + 1, seen, false);
+    } else if (k === 'errors' && !d.enumerable && Array.isArray(d.value)) {
+      const list = d.value as unknown[];
+      const errors: Rec[] = [];
+      for (let i = 0; i < list.length; i += 1) {
+        if (!Object.hasOwn(list, i)) throw new Inexact('a sparse errors list');
+        errors.push(record(list[i], depth + 1, seen, false));
+      }
+      out.errors = errors;
+    } else if (!d.enumerable) {
+      throw new Inexact(`${label} isn't enumerable`);
+    } else {
+      properties.push([k, JSON.stringify(exact(d.value, 0, new Set()))]);
+    }
+  }
+  if (properties.length > 0) out.properties = properties;
   return out;
 }
 
-/** The error a replay throws for a recorded step failure. */
-export function rebuildError(recorded: unknown): Error {
-  const r = (typeof recorded === 'object' && recorded !== null ? recorded : {}) as Record<string, unknown>;
+/** `value` if JSON carries it exactly (same types, same structure); throws Inexact otherwise. */
+function exact(value: unknown, level: number, seen: Set<object>): JsonValue {
+  switch (typeof value) {
+    case 'string':
+      if (value.includes('\u0000') || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value)) {
+        throw new Inexact('a string PostgreSQL can\'t store (NUL or a lone surrogate)');
+      }
+      return value;
+    case 'number':
+      if (!Number.isFinite(value) || Math.abs(value) > Number.MAX_SAFE_INTEGER) throw new Inexact('a number JSON can\'t carry exactly');
+      return value;
+    case 'boolean':
+      return value;
+    case 'object':
+      if (value === null) return null;
+      break;
+    default:
+      throw new Inexact(`a property holding a ${typeof value}`);
+  }
+  const obj = value as object;
+  if (level >= MAX_DEPTH) throw new Inexact(`properties nested deeper than ${MAX_DEPTH}`);
+  if (seen.has(obj)) throw new Inexact('a cycle in a property');
+  seen.add(obj);
+  const proto = Object.getPrototypeOf(obj) as unknown;
+  if (Array.isArray(obj) && proto === Array.prototype) {
+    const out: JsonValue[] = [];
+    for (let i = 0; i < obj.length; i += 1) {
+      if (!Object.hasOwn(obj, i)) throw new Inexact('a sparse array in a property');
+      out.push(exact((obj as unknown[])[i], level + 1, seen));
+    }
+    if (Reflect.ownKeys(obj).length !== obj.length + 1) throw new Inexact('an array with extra properties');
+    seen.delete(obj);
+    return out;
+  }
+  if (proto !== Object.prototype) throw new Inexact('a property holding an object of a class (a Date, a Map...)');
+  const out: Rec = {};
+  for (const k of Reflect.ownKeys(obj)) {
+    const d = typeof k === 'string' ? Object.getOwnPropertyDescriptor(obj, k) : undefined;
+    if (d === undefined || !('value' in d) || !d.enumerable) throw new Inexact('an object with a getter, a symbol key or a hidden property');
+    Object.defineProperty(out, k, { value: exact(d.value, level + 1, seen), enumerable: true, writable: true, configurable: true });
+  }
+  seen.delete(obj);
+  return out;
+}
+
+/** What a replay throws for a recorded step failure; Unrebuildable if this code can't rebuild it. */
+export function rebuildFailure(rec: unknown, depth = 0): unknown {
+  if (typeof rec !== 'object' || rec === null || Array.isArray(rec)) throw new Unrebuildable('the step failure record isn\'t an object');
+  const r = rec as Record<string, unknown>;
+  if (depth > MAX_NESTED + 1) throw new Unrebuildable('the step failure record nests too deep');
+  if (!Object.hasOwn(r, 'class')) {
+    const v = r.value;
+    if (Object.hasOwn(r, 'value') && (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean')) return v;
+    throw new Unrebuildable('the step failure record has neither a class nor a value');
+  }
+  const key = r.class;
+  const cls = typeof key === 'string' ? classes.get(key) : undefined;
+  if (cls === undefined) throw new Unrebuildable(`its class ${typeof key === 'string' ? bounded(key, 200) : '?'} isn't registered (registerError)`);
   const type = typeof r.type === 'string' ? r.type : 'Error';
   const message = typeof r.message === 'string' ? r.message : '';
-  const cls = (typeof r.class === 'string' ? registry.get(r.class) : undefined) ?? registry.get(type);
-  const err: Error = cls !== undefined ? (Object.create(cls.prototype) as Error) : new Error(message);
-  Object.defineProperty(err, 'message', { value: message, writable: true, configurable: true, enumerable: false });
-  if (err.name !== type) Object.defineProperty(err, 'name', { value: type, writable: true, configurable: true, enumerable: false });
-  const properties = r.properties;
-  if (typeof properties === 'object' && properties !== null && !Array.isArray(properties)) Object.assign(err, properties);
-  const stack = typeof r.stack === 'string' ? r.stack : `${type}: ${message}\n    (replayed from a checkpoint)`;
-  Object.defineProperty(err, 'stack', { value: stack, writable: true, configurable: true, enumerable: false });
+  const err = Object.create(cls.prototype as object) as Error;
+  const define = (k: string, v: unknown, enumerable: boolean): void => {
+    Object.defineProperty(err, k, { value: v, writable: true, configurable: true, enumerable });
+  };
+  define('stack', typeof r.stack === 'string' ? r.stack : `${type}: ${message}\n    (replayed from a checkpoint)`, false);
+  define('message', message, false);
+  if (Object.hasOwn(r, 'cause')) define('cause', rebuildFailure(r.cause, depth + 1), false);
+  if (Array.isArray(r.errors)) define('errors', r.errors.map((e: unknown) => rebuildFailure(e, depth + 1)), false);
+  const props = r.properties ?? [];
+  if (!Array.isArray(props)) throw new Unrebuildable('the step failure record\'s properties aren\'t a list');
+  for (const pair of props as unknown[]) {
+    if (!Array.isArray(pair) || typeof pair[0] !== 'string' || typeof pair[1] !== 'string') throw new Unrebuildable('a property that isn\'t a [key, JSON text] pair');
+    let v: unknown;
+    try {
+      v = JSON.parse(pair[1]) as unknown;
+    } catch {
+      throw new Unrebuildable('a property whose JSON text doesn\'t parse');
+    }
+    define(pair[0], v, true);
+  }
+  let name: unknown;
+  try {
+    name = err.name;
+  } catch {
+    name = undefined;
+  }
+  if (name !== type) define('name', type, false);
   return err;
 }

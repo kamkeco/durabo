@@ -13,7 +13,7 @@ export { Context, type SleepOptions, type StepCall, type StepOptions, type StepR
 export { registerError } from './step-errors.ts';
 export {
   Cancelled, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError, Quarantined,
-  ResultTimeoutError, rethrowControlFlow, RipresaError, StepTimeoutError, Suspended, TaskCancelledError, TaskFailedError,
+  ResultTimeoutError, rethrowControlFlow, RipresaError, StepError, StepTimeoutError, Suspended, TaskCancelledError, TaskFailedError,
   ValueProfileError, WorkerStopping,
 } from './errors.ts';
 export { ConsoleLogger, type ConsoleLoggerOptions, type LogFields, type Logger, type LogLevel } from './log.ts';

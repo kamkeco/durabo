@@ -74,15 +74,59 @@ test.describe('typescript sdk: control flow', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
 
     // Run again, x would succeed and the handler would take the other branch: the replay must not.
-    // A registered class replays as itself; an unregistered one as an Error with its name and fields.
-    const z = { name: 'Unregistered', message: 'nope', retryIn: 5, isError: true };
-    expect(await taskRow(db, id)).toMatchObject({ result: { x: 'declined:R01', z: { ...z, isUnregistered: false } }, failures: 0 });
+    // A registered class replays as itself; an unregistered one is a StepError on both runs.
+    const z = { name: 'StepError', message: 'nope', type: 'Unregistered', isStepError: true, isUnregistered: false };
+    expect(await taskRow(db, id)).toMatchObject({ result: { x: 'declined:R01', z }, failures: 0 });
     expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 1, 'seen/done@1': 1, 'seen/done@2': 1, 'y/done@2': 1 });
     const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => e.detail);
-    expect(seen).toEqual([{ x: 'declined:R01', z: { ...z, isUnregistered: true } }, { x: 'declined:R01', z: { ...z, isUnregistered: false } }]);
+    expect(seen).toEqual([{ x: 'declined:R01', z }, { x: 'declined:R01', z }]);
     const values = await db.query<{ seq: number; value: Record<string, unknown> }>('select seq, value from ripresa_v1.checkpoints($1) order by seq', [id]);
-    expect(values[0]?.value).toMatchObject({ error: { type: 'PaymentDeclined', class: 'PaymentDeclined', message: 'card declined', properties: { code: 'R01' } } });
-    expect(values[1]?.value).toMatchObject({ error: { type: 'Unregistered', message: 'nope', properties: { retryIn: 5 } } });
+    expect(values[0]?.value).toMatchObject({
+      error: { type: 'PaymentDeclined', class: 'PaymentDeclined', message: 'card declined', properties: [['name', '"PaymentDeclined"'], ['code', '"R01"']] },
+    });
+    expect(values[1]?.value).toMatchObject({
+      error: { type: 'StepError', class: 'StepError', message: 'nope', properties: [['name', '"StepError"'], ['type', '"Unregistered"']] },
+    });
+  });
+
+  test('every kind of step failure replays as the handler first saw it: primitives, built-ins with cause and errors, StepError', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const worker = await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'thrown', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => [e.attempt, e.detail]);
+    expect(seen.map(([attempt]) => attempt)).toEqual([1, 2]);
+    expect(seen[1]?.[1]).toEqual(seen[0]?.[1]); // the replay saw exactly what the first run saw
+    const [primitive, text, nothing, aggregate, cause, unregistered, symbol, dated, order] = seen[0]?.[1] as Array<Record<string, unknown>>;
+    expect(order).toEqual({ keys: ['b', 'aa', 'name'] }); // jsonb's key order, on both runs
+    expect(primitive).toEqual({ typeof: 'number', value: 42 });
+    expect(text).toEqual({ typeof: 'string', value: 'plain text' });
+    expect(nothing).toEqual({ typeof: 'object', value: null });
+    expect(aggregate).toMatchObject({
+      class: 'AggregateError', message: 'many', stepError: false,
+      errors: [{ class: 'TypeError', message: 't' }, { typeof: 'number', value: 7 }],
+      cause: { class: 'PaymentDeclined', code: 'R05', keys: ['name', 'code'] },
+    });
+    expect(cause).toMatchObject({ class: 'RangeError', message: 'out', cause: { typeof: 'number', value: 17 } });
+    expect(unregistered).toMatchObject({ class: 'StepError', name: 'StepError', type: 'Unregistered', message: 'nope', stepError: true });
+    expect(symbol).toMatchObject({ class: 'StepError', type: 'symbol', message: 's', stepError: true });
+    expect(dated).toMatchObject({ class: 'StepError', type: 'Error', message: 'when', stepError: true });
+    expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', result: seen[0]?.[1] });
+    expect(worker.output()).toMatch(/step "unregistered" \(seq 5\) failed with Unregistered, which a replay can't rebuild: its class Unregistered isn't registered \(registerError\)/);
+  });
+
+  test('a recorded failure whose class this worker does not register quarantines the task as nondeterminism', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const first = await typescript.worker(WORKER, { name: 'ts-registers', env: { E2E_REGISTER_GONE: '1' } });
+    const id = await enqueue(db, 'flow', 'gone', { ms: 3000 });
+    await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
+    first.signal('SIGTERM');
+    await first.waitForExit({ timeoutMs: 15_000 });
+
+    await typescript.worker(WORKER, { name: 'ts-forgets' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    const row = await taskRow(db, id);
+    expect(row.error).toMatchObject({ type: 'Nondeterminism', seq: 0, replayed: { kind: 'step', name: 'fails' } });
+    expect(row.error?.message).toMatch(/can't rebuild the failure recorded for step "fails": its class Gone isn't registered/);
   });
 
   test('a step failure that propagates is not checkpointed: the retry runs the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {

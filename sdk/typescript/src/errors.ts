@@ -71,6 +71,22 @@ export class ResultTimeoutError extends RipresaError {
   }
 }
 
+/**
+ * A step failure a replay couldn't rebuild as it was (a class not registered with registerError, a
+ * thrown symbol or plain object, a property JSON can't carry exactly...): the handler gets this in
+ * its place on the first run and on every replay, so both take the same branch.
+ */
+export class StepError extends RipresaError {
+  override name = 'StepError';
+  /** The original's type: an error's name, an object's class, or `typeof` (`symbol`, `function`). */
+  readonly type: string;
+
+  constructor(type: string, message: string) {
+    super(message);
+    this.type = type;
+  }
+}
+
 /** A step attempt that ran longer than its `timeoutMs`. Retried like any other step failure. */
 export class StepTimeoutError extends RipresaError {
   override name = 'StepTimeoutError';

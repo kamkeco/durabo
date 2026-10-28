@@ -60,10 +60,16 @@ console.log(await ref.result(120_000));
   `retry: { maxAttempts, delayMs, factor, maxDelayMs, jitter }` retries in-process; `NonRetryableError`
   is never retried; `timeoutMs` fails an attempt with `StepTimeoutError` and aborts its signal.
 - A step failure the handler survives (catches and goes on) is checkpointed as `{"error": {...}}`
-  before the handler's next durable operation or its completion; a replay throws the same error
-  without running the step. `registerError(Class)` rebuilds registered classes on replay, so
-  `instanceof` works; others replay as an `Error` with the same name, message and own properties. A
-  failure that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
+  before the handler's next durable operation or its completion; a replay throws it again without
+  running the step, and the handler sees what it saw the first time. A thrown string, safe number,
+  boolean or `null` stays itself. Built-in errors, Ripresa's and classes registered with
+  `registerError(Class, name?)` keep their class, name, message, own enumerable properties (exact
+  JSON values only), `cause` and `errors`. Anything else (an unregistered class, a symbol, a
+  `Date` property, a getter, a cycle, over 64 KiB) reaches the handler as a `StepError` (`type`,
+  `message`) on the first run too, with a warning naming the class to register. A checkpointed
+  failure whose class isn't registered any more quarantines the task (nondeterminism). A failure
+  that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
+- A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.
 - `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
   sleep hands the task back only once every step still in flight has finished and checkpointed.
 - Durable calls belong to the handler: `ctx.step` and `ctx.sleep` inside a step's function throw (a

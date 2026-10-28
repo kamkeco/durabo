@@ -57,6 +57,8 @@ export class Run {
   #bodies = 0;
   /** Steps in flight, from their call to their checkpoint. */
   #steps = 0;
+  /** Sleeps in flight, from their call until they return or suspend the run. */
+  #sleeps = 0;
   readonly #waiters: Array<{ readonly ready: () => boolean; readonly resolve: () => void }> = [];
   /** Set when the worker makes the run's final call: no durable call may start after that. */
   #closed = false;
@@ -133,15 +135,31 @@ export class Run {
     });
   }
 
-  /** Counts a step from its call to its checkpoint (see stepsSettled and quiet). */
-  stepOp<T>(op: () => Promise<T>): Promise<T> {
-    if (this.#closed) return Promise.reject(new RipresaError(`task ${this.taskId}: a durable call started after the handler returned; await every step inside the handler`));
-    this.#steps += 1;
-    const done = (): void => {
-      this.#steps -= 1;
-      this.#notify();
-    };
-    const result = op();
+  /**
+   * Runs a durable call (a step, a sleep), counted from the call until it settles (see
+   * stepsSettled and quiet). Its promise is observed at once, so a rejection nobody awaits (a step
+   * the handler left behind when a sleep suspended the run) can't end the process; a caller who
+   * awaits it still gets the rejection.
+   */
+  durable<T>(kind: 'step' | 'sleep', op: () => Promise<T>): Promise<T> {
+    let result: Promise<T>;
+    let done = (): void => undefined;
+    if (this.#closed) {
+      result = Promise.reject(new RipresaError(`task ${this.taskId}: a durable call started after the handler returned; await every durable call inside the handler`));
+    } else {
+      if (kind === 'step') this.#steps += 1;
+      else this.#sleeps += 1;
+      done = () => {
+        if (kind === 'step') this.#steps -= 1;
+        else this.#sleeps -= 1;
+        this.#notify();
+      };
+      try {
+        result = op();
+      } catch (err) {
+        result = Promise.reject(err);
+      }
+    }
     result.then(done, done);
     return result;
   }
@@ -151,9 +169,9 @@ export class Run {
     return this.#live;
   }
 
-  /** No user code of this run runs and no step is in flight. */
+  /** No user code of this run runs and no durable call is in flight. */
   get isQuiet(): boolean {
-    return this.#live === 0 && this.#steps === 0;
+    return this.#live === 0 && this.#steps === 0 && this.#sleeps === 0;
   }
 
   /** Resolves once isQuiet holds. */
@@ -302,7 +320,7 @@ export class Run {
     const row = rows[0];
     switch (row?.status) {
       case 'stored':
-        return JSON.parse(json) as unknown;
+        return row.value ?? null; // as jsonb stores it (its key order too), as a replay reads it
       case 'exists':
         return row.value ?? null;
       case 'conflict':
@@ -349,6 +367,12 @@ export class Run {
     this.lease.mark('lost');
     this.rt.logger.warn(`task ${this.taskId}: ${where} found the lease lost (epoch ${this.claimed.epoch})`, { taskId: this.taskId });
     throw this.stop(new LeaseLost(this.taskId, `task ${this.taskId}: the lease is lost (${where})`));
+  }
+
+  /** A recorded failure this code can't rebuild (its class isn't registered now): nondeterminism. */
+  async cannotReplay(seq: number, kind: string, name: string, why: string): Promise<never> {
+    const message = `replay diverged at seq ${seq}: can't rebuild the failure recorded for ${kind} ${JSON.stringify(name)}: ${why}`;
+    return this.quarantine({ type: 'Nondeterminism', message, seq, replayed: { kind, name } }, new Nondeterminism(this.taskId, message));
   }
 
   /** Nondeterminism: quarantine the task with the difference, then unwind. */

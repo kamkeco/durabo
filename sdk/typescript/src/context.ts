@@ -8,10 +8,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
-import { describe } from './log.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson } from './profile.ts';
 import type { Run } from './run.ts';
-import { rebuildError, serializeError } from './step-errors.ts';
+import { describeThrown, guard } from './safe.ts';
+import { rebuildFailure, recordFailure, Unrebuildable } from './step-errors.ts';
 
 /** In-process retries of a step: `maxAttempts` in all, with growing delays in between. */
 export interface StepRetry {
@@ -125,10 +125,11 @@ export class Context {
   /**
    * Runs `fn` once and checkpoints its result; a replay returns the checkpoint without running
    * `fn`. The value goes through JSON (a Date comes back as text), on the first run too. A step
-   * that fails for good throws StepFailedError, on replay as well once the handler has moved past it.
+   * that fails for good throws its error, on replay as well once the handler has moved past it
+   * (see step-errors.ts: what a replay can't rebuild is a StepError on both runs).
    */
   step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions = {}): Promise<T> {
-    return this.#run.stepOp(() => this.#step(name, fn, options));
+    return this.#run.durable('step', () => this.#step(name, fn, options));
   }
 
   async #step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions): Promise<T> {
@@ -150,14 +151,10 @@ export class Context {
       } catch (err) {
         if (isControlFlow(err)) throw err;
         run.check(); // the lease went while the attempt ran: stop here, don't retry
-        if (err instanceof NonRetryableError || attempt >= retry.maxAttempts) {
-          // Checkpointed only if the handler survives it (see Run.flushFailures); thrown as it is.
-          run.failed(seq, name, encodeJson(`step ${JSON.stringify(name)} error`, { error: serializeError(err) }));
-          throw err;
-        }
+        if (guard(() => err instanceof NonRetryableError, false) || attempt >= retry.maxAttempts) throw this.#failed(seq, name, err);
         const delay = retry.delay(attempt);
         run.rt.logger.warn(
-          `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${describe(err)}; retrying in ${delay} ms`,
+          `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${describeThrown(err)}; retrying in ${delay} ms`,
           { taskId: this.taskId, step: name },
         );
         await abortable(delay, this.signal);
@@ -168,9 +165,27 @@ export class Context {
     try {
       json = encodeJson(`step ${JSON.stringify(name)} result`, { ok: value === undefined ? null : value });
     } catch (err) {
-      throw err instanceof ValueProfileError ? new NonRetryableError(err.message, { cause: err }) : err;
+      throw this.#failed(seq, name, err instanceof ValueProfileError ? new NonRetryableError(err.message, { cause: err }) : err);
     }
     return unwrap<T>(run, seq, name, await run.store(seq, 'step', name, json));
+  }
+
+  /**
+   * A step failed for good: recorded by seq, checkpointed only if the handler survives it (see
+   * Run.flushFailures). Returns what the handler gets: the error itself, or a StepError when a
+   * replay couldn't rebuild it.
+   */
+  #failed(seq: number, name: string, err: unknown): unknown {
+    const failure = recordFailure(err);
+    if (failure.inexact !== undefined) {
+      this.#run.rt.logger.warn(
+        `task ${this.taskId}: step ${JSON.stringify(name)} (seq ${seq}) failed with ${failure.inexact.type}, which a replay can't rebuild: ` +
+          `${failure.inexact.why}; the handler gets a StepError instead, on this run and on replays`,
+        { taskId: this.taskId, step: name, seq },
+      );
+    }
+    this.#run.failed(seq, name, failure.json);
+    return failure.thrown;
   }
 
   async #attempt<T>(fn: (call: StepCall) => T | PromiseLike<T>, o: { attempt: number; key: string; timeoutMs: number | undefined }): Promise<T> {
@@ -207,13 +222,13 @@ export class Context {
   }
 
   /** Suspends the run for `ms`, measured by the database clock; it resumes on any worker. */
-  async sleep(ms: number, options: SleepOptions = {}): Promise<void> {
-    await this.#sleep(options.name ?? 'sleep', null, checkDuration('sleep ms', ms));
+  sleep(ms: number, options: SleepOptions = {}): Promise<void> {
+    return this.#run.durable('sleep', () => this.#sleep(options.name ?? 'sleep', null, checkDuration('sleep ms', ms)));
   }
 
   /** Suspends the run until `when`: a Date, or ISO 8601 text with an offset or Z. */
-  async sleepUntil(when: Date | string, options: SleepOptions = {}): Promise<void> {
-    await this.#sleep(options.name ?? 'sleep', checkTimestamp('sleepUntil', when), null);
+  sleepUntil(when: Date | string, options: SleepOptions = {}): Promise<void> {
+    return this.#run.durable('sleep', () => this.#sleep(options.name ?? 'sleep', checkTimestamp('sleepUntil', when), null));
   }
 
   async #sleep(name: string, wakeAt: string | null, delayMs: number | null): Promise<void> {
@@ -241,11 +256,22 @@ function notInStep(run: Run, what: string): void {
   }
 }
 
-/** A step's value from its envelope: returns `ok`, throws a recorded `error`, quarantines anything else. */
+/**
+ * A step's value from its envelope: returns `ok`, throws a recorded `error`, quarantines a record
+ * this code can't rebuild (nondeterminism) and anything else (undecodable).
+ */
 async function unwrap<T>(run: Run, seq: number, name: string, value: unknown): Promise<T> {
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    if ('ok' in value) return (value as { ok: T }).ok;
-    if ('error' in value) throw rebuildError((value as { error: unknown }).error);
+    if (Object.hasOwn(value, 'ok')) return (value as { ok: T }).ok;
+    if (Object.hasOwn(value, 'error')) {
+      let failure: unknown;
+      try {
+        failure = rebuildFailure((value as { error: unknown }).error);
+      } catch (err) {
+        return run.cannotReplay(seq, 'step', name, err instanceof Unrebuildable ? err.message : 'rebuilding it threw');
+      }
+      throw failure;
+    }
   }
   return run.undecodable(`checkpoint ${seq} (step ${JSON.stringify(name)})`, new Error('not a step envelope: {"ok": value} or {"error": {...}}'));
 }

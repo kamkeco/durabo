@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import pg from 'pg';
 
-import { connect, type Context, NonRetryableError, registerError, rethrowControlFlow } from '../../../sdk/typescript/src/index.ts';
+import { connect, type Context, NonRetryableError, registerError, rethrowControlFlow, StepError } from '../../../sdk/typescript/src/index.ts';
 
 export const app = connect();
 
@@ -166,13 +166,76 @@ export const caught = app.task<{ ms?: number }, { x: string; z: unknown }>('caug
     });
   } catch (err) {
     rethrowControlFlow(err);
-    const e = err as Unregistered;
-    z = { name: e.name, message: e.message, retryIn: e.retryIn, isError: e instanceof Error, isUnregistered: e instanceof Unregistered };
+    const e = err as StepError;
+    z = { name: e.name, message: e.message, type: e.type, isStepError: e instanceof StepError, isUnregistered: e instanceof Unregistered };
   }
   await fx(ctx, 'seen', 'done', { fenced: false, detail: { x, z } });
   await ctx.sleep(p.ms ?? 200);
   await ctx.step('y', () => fx(ctx, 'y'));
   return { x, z };
+});
+
+class Gone extends Error {
+  override name = 'Gone';
+}
+if (process.env.E2E_REGISTER_GONE === '1') registerError(Gone);
+
+/** A caught failure of a class only some workers register: a replay elsewhere can't rebuild it. */
+export const gone = app.task<{ ms?: number }, string>('gone', { queue: 'flow' }, async (ctx, p) => {
+  try {
+    await ctx.step('fails', () => {
+      throw new Gone('gone');
+    });
+  } catch (err) {
+    rethrowControlFlow(err);
+  }
+  await ctx.sleep(p.ms ?? 300);
+  return 'replayed';
+});
+
+/** What a handler can observe of a step failure. */
+function look(err: unknown, depth = 0): unknown {
+  if (typeof err !== 'object' || err === null) return { typeof: typeof err, value: err ?? null };
+  const e = err as Error & { code?: unknown; errors?: unknown[]; type?: unknown };
+  return {
+    class: e.constructor.name,
+    name: e.name,
+    message: e.message,
+    type: e.type ?? null,
+    code: e.code ?? null,
+    errors: Array.isArray(e.errors) && depth < 3 ? e.errors.map((x) => look(x, depth + 1)) : null,
+    cause: e.cause === undefined || depth >= 3 ? null : look(e.cause, depth + 1),
+    keys: Object.keys(e),
+    stepError: e instanceof StepError,
+  };
+}
+
+/** Step failures of every kind, caught: the handler records what it saw, on each run. */
+export const thrown = app.task<Record<string, never>, unknown[]>('thrown', { queue: 'flow' }, async (ctx) => {
+  const cases: Array<[string, () => unknown]> = [
+    ['primitive', () => { throw 42; }],
+    ['text', () => { throw 'plain text'; }],
+    ['nothing', () => { throw null; }],
+    ['aggregate', () => { throw new AggregateError([new TypeError('t'), 7], 'many', { cause: new PaymentDeclined('declined', 'R05') }); }],
+    ['cause', () => { throw new RangeError('out', { cause: 17 }); }],
+    ['unregistered', () => { throw new Unregistered('nope'); }],
+    ['symbol', () => { throw Symbol('s'); }],
+    ['dated', () => { throw Object.assign(new Error('when'), { at: new Date(0) }); }],
+  ];
+  const seen: unknown[] = [];
+  for (const [name, fn] of cases) {
+    try {
+      await ctx.step(name, fn);
+    } catch (err) {
+      rethrowControlFlow(err);
+      seen.push(look(err));
+    }
+  }
+  // A value comes back as jsonb stores it on the first run too, key order included.
+  seen.push({ keys: Object.keys(await ctx.step('order', () => ({ name: 1, b: 2, aa: 3 }))) });
+  await fx(ctx, 'seen', 'done', { fenced: false, detail: seen });
+  await ctx.sleep(100);
+  return seen;
 });
 
 /** Records an effect first thing, unguarded, the way a call to an external system would. */
