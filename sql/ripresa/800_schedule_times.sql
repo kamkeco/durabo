@@ -140,6 +140,24 @@ begin
   return array(select distinct v from unnest(v_values) as v order by v);
 end $$;
 
+-- Why a day field written with '*' beside a restricted other day field is refused (cron_parse):
+-- both readings, and how to write each. p_range is the field's values written out ('1-31', '0-6');
+-- p_all whether the field allows every one of them.
+create function ripresa.cron_ambiguous(
+  p_label text, p_text text, p_other_label text, p_other text, p_range text, p_all boolean)
+returns text
+language sql immutable
+as $$
+  select format('%s %s with %s %s reads differently across cron implementations: days matching '
+      || 'either field (Ripresa), or days matching both (Vixie cron, cronie). For either, write the '
+      || '%s as %s; for both, %s',
+    p_label, quote_literal(p_text), p_other_label, quote_literal(p_other),
+    p_label, quote_literal(replace(p_text, '*', p_range)),
+    case when p_all then format('write the %s as ''*''', p_label)
+         else format('no single expression does it: write the %s as %s, and skip the other days in the task',
+                     p_label, quote_literal('*')) end)
+$$;
+
 -- Parses a cron expression: five fields (minute, hour, day of month, month, day of week), or six
 -- with seconds first, or one of @yearly, @annually, @monthly, @weekly, @daily, @midnight and
 -- @hourly. Raises 22023 naming p_field when the expression is invalid or never fires.
@@ -179,6 +197,15 @@ begin
     order by 1);
   v.any_day := v_f[4] = '*';
   v.any_weekday := v_f[6] = '*';
+  -- A day field using '*' in more than a lone '*' (such as '*/2' or '*,5') while the other day
+  -- field is restricted means different days in different cron implementations: Vixie cron and
+  -- cronie take a field starting with '*' as unrestricted, so a day must match both fields;
+  -- Ripresa, where only a lone '*' is unrestricted, takes either. Refused, saying how to write each.
+  if not v.any_day and not v.any_weekday and (strpos(v_f[4], '*') > 0 or strpos(v_f[6], '*') > 0) then
+    perform ripresa.invalid(p_field, case when strpos(v_f[4], '*') > 0
+      then ripresa.cron_ambiguous('day-of-month', v_f[4], 'day-of-week', v_f[6], '1-31', cardinality(v.days) = 31)
+      else ripresa.cron_ambiguous('day-of-week', v_f[6], 'day-of-month', v_f[4], '0-6', cardinality(v.weekdays) = 7) end);
+  end if;
   -- With the day of week '*', the day of month alone decides: some allowed month must have one of
   -- its days (February counts 29).
   if v.any_weekday and not v.any_day and not exists (
