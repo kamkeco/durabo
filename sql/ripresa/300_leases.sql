@@ -130,8 +130,9 @@ end $$;
 -- Extends every lease in p_leases ([{"task_id", "epoch", "lease_token"}], at most 1,000) to
 -- p_lease_ms from the fence clock read after each row's lock. Rows are locked, and returned, in
 -- descending task_id order: a child's final transition (E06) locks the child and then its parent,
--- and a child's UUIDv7 sorts after its parent's, since it's made later (only ids made in the same
--- millisecond sort at random), so the two orders agree and can't deadlock. Status: ok, lost, or
+-- and a child's UUIDv7 usually sorts after its parent's, since it's made later, so the two orders
+-- usually agree. Ids made in the same millisecond sort at random, so renew can still deadlock with
+-- such a transition; that 40P01 is retried (contract section 3). Status: ok, lost, or
 -- cancel_requested (renewed, but the handler should stop and call acknowledge_cancel).
 create function ripresa_v1.renew(p_worker_id uuid, p_leases jsonb, p_lease_ms int)
 returns table (task_id uuid, status text, lease_expires_at timestamptz)
