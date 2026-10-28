@@ -23,8 +23,7 @@ export const MAX_LEASE_MS = 3_600_000;
 const MIN_TIME_MS = Date.UTC(1970, 0, 1);
 const MAX_TIME_MS = Date.UTC(9999, 11, 31);
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?([Zz]|[+-]\d{2}(:?\d{2})?)$/;
-const ISO_PARTS = /^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?([Zz]|[+-]\d{2}(?::?\d{2})?)$/;
+const ISO = /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:[Zz]|([+-])(\d{2})(?::?(\d{2}))?)$/;
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const encoder = new TextEncoder();
 
@@ -73,27 +72,42 @@ export function checkLease(field: string, value: unknown): number {
 
 /**
  * A timestamp for the engine: a valid Date, or ISO 8601 text with a UTC offset or Z (text without
- * one would depend on the session's time zone), from 1970-01-01 to 9999-12-31T00:00:00Z.
- * Returns it as UTC ISO 8601 text with Z, keeping any fraction of a second beyond milliseconds.
+ * one would depend on the session's time zone), from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z
+ * inclusive, the whole instant compared, fraction and offset included. Text must name a real date
+ * and time (no February 30, no hour 24, no second 60) and an offset within ±15:59. Returns UTC ISO
+ * 8601 text with Z, keeping any fraction of a second beyond milliseconds.
  */
 export function checkTimestamp(field: string, value: unknown): string {
   let ms: number;
   let fraction = '';
-  if (value instanceof Date) {
-    ms = value.getTime();
+  if (read(field, () => value instanceof Date)) {
+    ms = read(field, () => (value as Date).getTime());
     if (Number.isNaN(ms)) throw new ValueProfileError(field, 'is an invalid Date');
   } else if (typeof value === 'string') {
-    const m = ISO_PARTS.exec(value);
-    if (m === null || !ISO_WITH_OFFSET.test(value)) throw new ValueProfileError(field, 'must be an ISO 8601 timestamp with a UTC offset or Z');
-    const [, date, hm, sec, frac, zone] = m;
-    const offset = zone === undefined || /^[Zz]$/.test(zone) ? 'Z' : zone.length === 3 ? `${zone}:00` : zone.replace(/^([+-]\d{2})(\d{2})$/, '$1:$2');
-    ms = Date.parse(`${date}T${hm}:${sec ?? '00'}${offset}`);
-    if (Number.isNaN(ms)) throw new ValueProfileError(field, 'must be an ISO 8601 timestamp with a UTC offset or Z');
-    fraction = frac ?? '';
+    const m = ISO.exec(value);
+    if (m === null) throw new ValueProfileError(field, 'must be an ISO 8601 timestamp with a UTC offset or Z');
+    const [year, month, day, hour, minute, second] = m.slice(1, 7).map((part) => Number(part ?? '0')) as [number, number, number, number, number, number];
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day); // not Date.UTC, which reads years 0-99 as 1900-1999
+    date.setUTCHours(hour, minute, second, 0);
+    const parts = [date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCHours(), date.getUTCMinutes(), date.getUTCSeconds()];
+    if (parts.some((part, i) => part !== [year, month, day, hour, minute, second][i])) {
+      throw new ValueProfileError(field, 'is not a real date and time (a day the month doesn\'t have, an hour past 23, a second past 59...)');
+    }
+    let offsetMinutes = 0;
+    if (m[8] !== undefined) {
+      const hours = Number(m[9]);
+      const minutes = Number(m[10] ?? '0');
+      if (hours > 15 || minutes > 59) throw new ValueProfileError(field, 'has a UTC offset outside ±15:59');
+      offsetMinutes = (m[8] === '-' ? -1 : 1) * (hours * 60 + minutes);
+    }
+    ms = date.getTime() - offsetMinutes * 60_000;
+    fraction = m[7] ?? '';
   } else {
     throw new ValueProfileError(field, 'must be a Date or an ISO 8601 timestamp with a UTC offset or Z');
   }
-  if (ms < MIN_TIME_MS || ms > MAX_TIME_MS) {
+  // The whole instant: at the upper bound, any fraction of a second past it is too late.
+  if (ms < MIN_TIME_MS || ms > MAX_TIME_MS || (ms === MAX_TIME_MS && /[1-9]/.test(fraction))) {
     throw new ValueProfileError(field, 'must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z');
   }
   const iso = new Date(ms).toISOString(); // whole seconds here when parsed from text

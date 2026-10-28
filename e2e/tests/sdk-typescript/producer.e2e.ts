@@ -51,6 +51,11 @@ test.describe('typescript sdk: producers', () => {
     expect(by['throwing toJSON']).toMatch(/payload\.o: its toJSON method threw/);
     expect(by['throwing proxy']).toMatch(/payload\.o: reading it threw/);
     expect(by['throwing header getter']).toMatch(/options\.headers\.h: reading it threw/);
+    expect(by['February 30']).toMatch(/options\.runAt: is not a real date and time/);
+    expect(by['hour 24']).toMatch(/options\.runAt: is not a real date and time/);
+    expect(by['offset 16 hours']).toMatch(/options\.runAt: has a UTC offset outside ±15:59/);
+    expect(by['past the upper bound by a fraction']).toMatch(/options\.runAt: must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z/);
+    expect(by['year 0070']).toMatch(/options\.runAt: must be from 1970-01-01T00:00:00Z/);
   });
 
   test('array holes are stored as null and an own __proto__ key stays a key, in payloads and headers', { timeout: 60_000 }, async ({ typescript }) => {
@@ -61,6 +66,10 @@ test.describe('typescript sdk: producers', () => {
     expect(by['nested holes']).toMatchObject({ payload: { a: [null, 'x', null] } });
     expect(JSON.stringify(by['__proto__ key']?.payload)).toBe('{"y":2,"__proto__":{"x":1}}');
     expect(JSON.stringify(by['__proto__ header']?.headers)).toBe('{"safe":"s","__proto__":"rv"}');
+    // Timestamps at the inclusive bound, and offsets that move the instant across a month or 1970.
+    expect(by['the upper bound']).toMatchObject({ runAt: '9999-12-31T00:00:00.000000Z' });
+    expect(by['an offset across a month']).toMatchObject({ runAt: '2030-03-01T00:30:00.000000Z' });
+    expect(by['an offset across 1970']).toMatchObject({ runAt: '1970-01-01T00:30:00.250000Z' });
   });
 
   test('the engine accepts what the client checks let through, at the limits', { timeout: 60_000 }, async ({ db }) => {

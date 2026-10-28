@@ -49,7 +49,8 @@ console.log(await ref.result(120_000));
   302 decimal characters). As in `JSON.stringify`, `undefined` is dropped from objects and an array's
   holes and `undefined`s are stored as `null`; an own `__proto__` key stays a key. A getter, a
   `toJSON` method or a proxy trap that throws is a `ValueProfileError` naming the path. Timestamps in
-  options are a `Date` or ISO text with an offset, sent in UTC.
+  options are a `Date` or ISO text with an offset (a real date and time, an offset within ±15:59),
+  from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z inclusive, fraction included; sent in UTC.
   A task's `codec: { encode, decode }` can map or validate payloads (a throwing `decode` quarantines
   the task).
 - `app.migrate()` installs `sql/ripresa` (read from the repository for now, or `RIPRESA_SQL_DIR`) when

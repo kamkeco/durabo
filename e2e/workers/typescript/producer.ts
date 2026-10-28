@@ -62,6 +62,11 @@ async function profile(): Promise<void> {
     ['too big', Array(4000).fill(1e-300)],
     ['run_at without offset', {}, { runAt: '2030-01-01T00:00:00' }],
     ['run_at before 1970', {}, { runAt: new Date('1969-12-31T23:59:59Z') }],
+    ['February 30', {}, { runAt: '2030-02-30T00:00:00Z' }],
+    ['hour 24', {}, { runAt: '2030-01-01T24:00:00Z' }],
+    ['offset 16 hours', {}, { runAt: '2030-01-01T00:00:00+16:00' }],
+    ['past the upper bound by a fraction', {}, { runAt: '9999-12-31T00:00:00.1Z' }],
+    ['year 0070', {}, { runAt: '0070-01-01T00:00:00Z' }],
     ['runAt and delayMs', {}, { runAt: new Date(), delayMs: 5 }],
     ['bad queue name', {}, { queue: '-q' }],
     ['idempotency key too long', {}, { idempotencyKey: 'k'.repeat(513) }],
@@ -90,13 +95,20 @@ async function shapes(): Promise<void> {
     ['nested holes', { a: [, 'x', ,] }],
     ['__proto__ key', JSON.parse('{"__proto__":{"x":1},"y":2}') as unknown],
     ['__proto__ header', {}, { headers: JSON.parse('{"__proto__":"rv","safe":"s"}') as Record<string, string> }],
+    ['the upper bound', {}, { runAt: '9999-12-31T00:00:00.000Z' }],
+    ['an offset across a month', {}, { runAt: '2030-02-28T23:30:00-01:00' }],
+    ['an offset across 1970', {}, { runAt: '1969-12-31T23:30:00.25-01:00' }],
   ];
   const results = [];
   for (const [name, payload, options] of cases) {
     try {
       const ref = await add.enqueue(payload as { a: number; b: number }, options);
-      const row = (await app.pool.query('select payload, headers from ripresa.tasks where id = $1', [ref.taskId])).rows[0] as { payload: unknown; headers: unknown };
-      results.push({ case: name, payload: row.payload, headers: row.headers });
+      const row = (await app.pool.query('select payload, headers, ripresa.iso(run_at) as run_at from ripresa.tasks where id = $1', [ref.taskId])).rows[0] as {
+        payload: unknown;
+        headers: unknown;
+        run_at: string;
+      };
+      results.push({ case: name, payload: row.payload, headers: row.headers, runAt: row.run_at });
     } catch (err) {
       results.push({ case: name, ...failure(err) });
     }
