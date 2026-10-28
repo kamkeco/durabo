@@ -19,7 +19,16 @@ from psycopg.types.json import Jsonb
 
 from ._codec import JSON
 from ._conn import log
-from ._errors import Cancelled, ControlFlow, LeaseLost, Nondeterminism, RipresaError, Suspended, WorkerStopping
+from ._errors import (
+    Cancelled,
+    ControlFlow,
+    LeaseLost,
+    Nondeterminism,
+    Quarantined,
+    RipresaError,
+    Suspended,
+    WorkerStopping,
+)
 from ._lease import Lease
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
 
@@ -157,13 +166,21 @@ class Run:
             "replayed": {"kind": kind, "name": name},
             "recorded": recorded,
         }
-        wlog.error("task %s quarantined: %s", self.task_id, message)
+        await self.quarantine(reason, Nondeterminism(message))
+
+    async def undecodable(self, what: str, exc: Exception) -> NoReturn:
+        """A payload or checkpoint this code can't decode: quarantine this task alone (core
+        contract, section 6), so the rest of a claimed batch carries on."""
+        message = f"can't decode the {what}: {exc}"
+        await self.quarantine({"type": type(exc).__name__, "message": message[:4000]}, Quarantined(message))
+
+    async def quarantine(self, reason: dict[str, Any], flow: Quarantined) -> NoReturn:
+        wlog.error("task %s quarantined: %s", self.task_id, reason["message"])
         rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))
         if first(rows[0] if rows else None) == "lease_lost":
             self.lose("quarantine")
-        exc = Nondeterminism(message)
-        self.halt = exc
-        raise exc
+        self.halt = flow
+        raise flow
 
 
 def _preview(value: JSON, limit: int = 2000) -> JSON:

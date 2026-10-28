@@ -35,15 +35,15 @@ from ._errors import (
     CodecError,
     ControlFlow,
     LeaseLost,
-    Nondeterminism,
     NonRetryable,
+    Quarantined,
     Suspended,
     ValueProfileError,
     WorkerStopping,
 )
 from ._lease import Keeper, Lease
 from ._migrate import check_protocol
-from ._profile import MAX_ERROR_BYTES, check_int, check_name, lease_ms
+from ._profile import MAX_BATCH, MAX_ERROR_BYTES, check_int, check_name, lease_ms
 from ._run import Run
 from ._sql import (
     ACKNOWLEDGE_CANCEL,
@@ -107,7 +107,8 @@ class Worker:
         self.app = app
         names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
         self.queues = [check_name("queue", q) for q in names]
-        self.concurrency = check_int("concurrency", concurrency, 1, 100_000)
+        # The engine takes at most 1,000 leases per renew and 1,000 tasks per claim.
+        self.concurrency = check_int("concurrency", concurrency, 1, MAX_BATCH)
         self.lease_ms = lease_ms("lease", lease)
         self.poll_interval = max(0.01, poll_interval)
         self.shutdown_grace = max(0.0, shutdown_grace)
@@ -115,9 +116,13 @@ class Worker:
         self.threads = threads or self.concurrency
         self.worker_id = worker_id or uuid.uuid4()
         self.handle_signals = handle_signals
-        self.checkpoint_page = checkpoint_page
+        self.checkpoint_page = check_int("checkpoint_page", checkpoint_page, 1, MAX_BATCH)
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
         self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
+        if not 1 <= len(self._caps) <= MAX_BATCH:
+            raise ValueProfileError(
+                "capabilities", f"a worker runs 1 to {MAX_BATCH} tasks, this app has {len(self._caps)}"
+            )
         self._running: dict[uuid.UUID, _Slot] = {}
         self._stopping = False
         self._forced = False
@@ -308,7 +313,10 @@ class Worker:
                     await self._quarantine_unknown(claimed)
                     return
                 await run.load(0)
-                payload = decode(claimed.payload, task.payload_type, "payload")
+                try:
+                    payload = decode(claimed.payload, task.payload_type, "payload")
+                except CodecError as exc:
+                    await run.undecodable("payload", exc)
                 wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
                 value: Any
                 if task.is_async:
@@ -362,7 +370,7 @@ class Worker:
                 wlog.info("task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
             wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
-        elif not isinstance(flow, Nondeterminism):
+        elif not isinstance(flow, Quarantined):
             wlog.error("task %s: unexpected control flow %r", tid, flow)
 
     async def _fail(self, run: Run, exc: Exception) -> None:

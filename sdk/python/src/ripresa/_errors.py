@@ -97,7 +97,12 @@ class LeaseLost(ControlFlow):
     """This worker no longer holds the task's lease; another attempt may already be running."""
 
 
-class Nondeterminism(ControlFlow):
+class Quarantined(ControlFlow):
+    """The task can't be processed safely and was quarantined for an operator: a payload or a
+    checkpoint this code can't decode, or nondeterminism."""
+
+
+class Nondeterminism(Quarantined):
     """The code diverged from the checkpoints it is replaying; the task is quarantined."""
 
 

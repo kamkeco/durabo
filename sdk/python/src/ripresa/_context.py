@@ -144,7 +144,7 @@ class Context(_Base):
         seq, found = await run.begin("step", name)
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
-            return decode(found.value, tp, f"step {name!r}")
+            return await self._decode(seq, name, found.value, tp)
         policy = retry or _DEFAULT_RETRY
         token = _current_step.set((seq, name))
         try:
@@ -164,7 +164,13 @@ class Context(_Base):
         finally:
             _current_step.reset(token)
         stored = await run.store(seq, "step", name, encode(value, f"step {name!r}"))
-        return decode(stored, tp, f"step {name!r}")
+        return await self._decode(seq, name, stored, tp)
+
+    async def _decode(self, seq: int, name: str, value: Any, tp: Any) -> Any:
+        try:
+            return decode(value, tp, f"step {name!r}")
+        except CodecError as exc:
+            await self._run.undecodable(f"checkpoint {seq} (step {name!r})", exc)
 
     async def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
         """Suspends the run for ``duration`` (seconds or a timedelta), measured by the database.
@@ -243,7 +249,7 @@ class SyncContext(_Base):
         seq, found = self._call(run.begin("step", name))
         tp = returns if returns is not None else callable_result_type(fn)
         if found is not None:
-            return decode(found.value, tp, f"step {name!r}")  # type: ignore[no-any-return]
+            return self._decode(seq, name, found.value, tp)  # type: ignore[no-any-return]
         policy = retry or _DEFAULT_RETRY
         token = _current_step.set((seq, name))
         try:
@@ -263,7 +269,13 @@ class SyncContext(_Base):
         finally:
             _current_step.reset(token)
         stored = self._call(run.store(seq, "step", name, encode(value, f"step {name!r}")))
-        return decode(stored, tp, f"step {name!r}")  # type: ignore[no-any-return]
+        return self._decode(seq, name, stored, tp)  # type: ignore[no-any-return]
+
+    def _decode(self, seq: int, name: str, value: Any, tp: Any) -> Any:
+        try:
+            return decode(value, tp, f"step {name!r}")
+        except CodecError as exc:
+            self._call(self._run.undecodable(f"checkpoint {seq} (step {name!r})", exc))
 
     def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:
         """Suspends the run for ``duration``; see ``Context.sleep``."""

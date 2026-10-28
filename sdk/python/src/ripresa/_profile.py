@@ -27,7 +27,8 @@ MIN_LEASE_MS, MAX_LEASE_MS = 1_000, 3_600_000
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_LAST = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+_LAST = datetime(9999, 12, 31, tzinfo=timezone.utc)  # inclusive: every time zone still shows year 9999
+MAX_BATCH = 1000  # enqueue_many items, renew leases, claim limit and capabilities
 
 
 def check_name(field: str, value: object) -> str:
@@ -87,7 +88,7 @@ def check_timestamp(field: str, value: object) -> str:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueProfileError(field, "must be timezone-aware: the worker's local time zone is not a clock we trust")
     if not _EPOCH <= value <= _LAST:
-        raise ValueProfileError(field, "must be between 1970-01-01 and 9999-12-31")
+        raise ValueProfileError(field, "must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z")
     return value.isoformat()
 
 

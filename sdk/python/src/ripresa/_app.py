@@ -22,9 +22,9 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from ._conn import Limits, connect_kwargs, log
-from ._errors import ResultTimeout, RipresaError
+from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._migrate import migrate_async, migrate_sync, sql_dir
-from ._profile import RetryPolicy, check_name
+from ._profile import MAX_BATCH, RetryPolicy
 from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
 
@@ -145,6 +145,7 @@ class App:
         """Enqueues all items or none, in one call; returns refs in request order."""
         if not items:
             return []
+        _check_batch(items)
         rows = await self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
         return [
             TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
@@ -232,6 +233,7 @@ class SyncApp:
     ) -> list[SyncTaskRef[R]]:
         if not items:
             return []
+        _check_batch(items)
         rows = self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
         return [
             SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type)
@@ -272,8 +274,13 @@ class SyncApp:
         self.close()
 
 
+def _check_batch(items: Sequence[object]) -> None:
+    if len(items) > MAX_BATCH:
+        raise ValueProfileError("items", f"at most {MAX_BATCH} per enqueue_many, got {len(items)}")
+
+
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(value)
 
 
-__all__ = ["App", "SyncApp", "check_name"]
+__all__ = ["App", "SyncApp"]

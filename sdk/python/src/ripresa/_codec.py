@@ -171,7 +171,10 @@ def _decode_dataclass(value: JSON, tp: type[Any], path: str) -> Any:
             kwargs[field.name] = decode(data[field.name], hints.get(field.name, Any), f"{path}.{field.name}")
         elif field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING:
             raise CodecError(f"{path}: missing field {field.name!r} of {tp.__name__}")
-    return tp(**kwargs)
+    try:
+        return tp(**kwargs)
+    except (TypeError, ValueError) as exc:
+        raise CodecError(f"{path}: {tp.__name__}: {exc}") from exc
 
 
 def handler_types(fn: Any) -> tuple[Any, Any]:
