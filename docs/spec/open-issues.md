@@ -8,11 +8,11 @@ Status: open, epic E02. Each item is a gap or flaw in [`docs/design/core-contrac
 | OI-2 | `cancel` on a `quarantined` task | gap | resolved as proposed |
 | OI-3 | maintenance quarantine from states other than `running` | gap | open |
 | OI-4 | `sleep` on a `seq` that already has a checkpoint | correctness: replay | resolved: stored `wake_at` wins; `conflict` status |
-| OI-5 | what `resume` does to `failures`, `result`, `error` | gap | resolved as proposed, except that the contract should say `epoch` is kept |
+| OI-5 | what `resume` does to `failures`, `result`, `error` | gap | resolved: `failures`, `result`, `finished_at`, `cancel_requested` and the start and total deadlines are cleared; `error` is **kept** (the proposal to clear it was not adopted), and the audit row records it with the cleared count; `epoch` is kept, which the contract should say outright |
 | OI-6 | deadline semantics | gap | resolved (run and progress deadlines end the attempt as `failed`, not `lost`) |
 | OI-7 | a worker that renews but never acknowledges cancellation | liveness | open |
 | OI-8 | `ripresa.fake_now` is honoured in every session | correctness and security | open; only the owner can call the API until E20 |
-| OI-9 | advisory-lock key space of `tick` | never-silent rule | partly: keys are `(ripresa.lock_space(), job)`; skipped jobs not reported |
+| OI-9 | advisory-lock key space of `tick` | never-silent rule | implemented: keys are `(ripresa.lock_space(), job)`, and a job whose lock is taken reports `{"skipped": true}` |
 | OI-10 | bounds of `p_limit`, `p_max_ms` and batch sizes | value profile | resolved (1,000 items; `p_max_ms` 1–60,000) |
 | OI-11 | an idempotent enqueue can return a `task_id` that `task()` no longer knows | API surprise | resolved: the contract says so |
 | OI-12 | results and errors that exceed the value profile | at-least-once side effects | open |
@@ -71,7 +71,7 @@ A `running` task with `cancel_requested` becomes `cancelled` only if its worker 
 
 ## OI-9 · Advisory-lock keys of `tick`
 
-`tick` jobs use `pg_try_advisory_xact_lock`. Advisory locks are database-wide, so an application using the same key would make the job skip silently for as long as it holds the lock, against design rule 6. **Proposal:** the contract reserves a key space (the two-argument form with a fixed class id per job), and `tick`'s report lists each job it skipped because the lock was taken.
+`tick` jobs use `pg_try_advisory_xact_lock`. Advisory locks are database-wide, so an application using the same key would make the job skip silently for as long as it holds the lock, against design rule 6. **Implemented** at 93add9e as proposed: every job takes the two-argument lock `(ripresa.lock_space(), job)`, and a job that doesn't get it returns `{"skipped": true}` in `tick`'s report, so a skip is never silent; the contract reserves that key space. This is a skip of a whole job because another caller holds its advisory lock, unlike the row-level `SKIP LOCKED` inside a job, which passes over one task row that a transaction holds and leaves it to a later pass (state-machine §5). No further implementation is needed.
 
 ## OI-10 · Unbounded batch arguments
 
