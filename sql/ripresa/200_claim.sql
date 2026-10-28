@@ -94,6 +94,8 @@ declare
   v_ctid tid;
   v_start_deadline timestamptz;
   v_total_deadline timestamptz;
+  v_parent_id uuid;
+  v_got boolean;
   v_task ripresa.tasks;
   v_claimed int := 0;
   v_expired int := 0;
@@ -158,34 +160,43 @@ begin
     end loop;
 
     -- Rows another transaction holds are skipped, and so are rows no longer ready.
-    select t.ctid, t.start_deadline_at, t.total_deadline_at
-    into v_ctid, v_start_deadline, v_total_deadline
+    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id
+    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id
     from ripresa.tasks as t
     where t.id = v_h_id[v_j] and t.state = 'ready'
     for no key update skip locked;
+    v_got := found;
 
-    if found then
+    if v_got then
       -- The database time now, after the lock: a claim that runs late (it waited, or an earlier
       -- part of the calling statement took time) judges deadlines and mints the lease from the
       -- time it takes the task, never from the statement's start: the fence clock (005_clock.sql).
       v_at := ripresa.fence_now();
     end if;
 
-    if found and (v_start_deadline <= v_at or v_total_deadline <= v_at) then
-      -- Past a deadline: fail it as tick would (T18), so no claim reads it again.
-      v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
-      update ripresa.tasks as t set
-        state = 'failed', finished_at = v_at,
-        error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
-          'message', format('the task passed its %s deadline', v_which))
-      where t.ctid = v_ctid;
-      v_expired := v_expired + 1;
-      exit when v_expired >= 100;
-    elsif found and ripresa.add_ms(v_at, v_lease_ms) <= v_at then
+    if v_got and (v_start_deadline <= v_at or v_total_deadline <= v_at) then
+      -- Past a deadline: fail it as tick would (T18), so no claim reads it again. Failing a child
+      -- makes a trigger (E06) write its parent: the parent is taken first without waiting, child
+      -- before parent, and a head whose parent another transaction holds is left for tick.
+      if v_parent_id is not null then
+        perform 1 from ripresa.tasks as p where p.id = v_parent_id for no key update skip locked;
+        v_got := found or not exists (select 1 from ripresa.tasks as p where p.id = v_parent_id);
+      end if;
+      if v_got then
+        v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
+        update ripresa.tasks as t set
+          state = 'failed', finished_at = v_at,
+          error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
+            'message', format('the task passed its %s deadline', v_which))
+        where t.ctid = v_ctid;
+        v_expired := v_expired + 1;
+        exit when v_expired >= 100;
+      end if;
+    elsif v_got and ripresa.add_ms(v_at, v_lease_ms) <= v_at then
       -- At the upper bound of the value profile no lease can be live: one that ends at the bound
       -- is already over. Mint nothing and leave the task ready (contract section 4).
       exit;
-    elsif found then
+    elsif v_got then
       -- We hold the row lock, so the row version at v_ctid is the current one.
       update ripresa.tasks as t set
         state = 'running',

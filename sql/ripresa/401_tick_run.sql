@@ -1,0 +1,199 @@
+-- A job's run through its batches (400_tick.sql has the rules). A job holds one ripresa.tick_run
+-- and drives each batch with the same loop (405_tick_promote.sql):
+--   v_run := ripresa.tick_batch(v_run, <ids it holds>, <oldest due>, <from its deferrals>);
+--   loop
+--     v_run := ripresa.tick_next(v_run);           -- a slice, with its scopes charged, or none
+--     exit when v_run.lo is null;
+--     begin
+--       v_run := ripresa.tick_ok(v_run, <its statement on v_run.ids[v_run.lo:v_run.hi]>);
+--     exception
+--       when serialization_failure or deadlock_detected then raise;
+--       when others then
+--         if ripresa.tick_error_kind(sqlstate) = 'fatal' then raise; end if;
+--         v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
+--     end;
+--   end loop;
+-- A clean batch costs one scope. A batch that raises is retried in halves, down to the bad row,
+-- which is quarantined, or reported and deferred: one bad row in 500 costs about twenty scopes.
+
+create type ripresa.tick_run as (
+  job int,                 -- the job's number, its advisory-lock key
+  name text,               -- its name in the report
+  budget int,              -- the exception scopes it may open (rule a)
+  used int,                -- the scopes it opened
+  quarantines boolean,     -- whether a row it can't process is quarantined, or only reported
+  now timestamptz,         -- the tick's now
+  started timestamptz,     -- the wall clock at its start, for duration_ms
+  at timestamptz,          -- the fence time of the current batch, read after its locks
+  ids uuid[],              -- the current batch
+  todo int[],              -- its slices still to run, as (lo, hi) pairs; the last pair is next
+  lo int,                  -- the slice being run, or null
+  hi int,
+  bad_lo int,              -- the last slice that raised
+  bad_hi int,
+  deferred_batch boolean,  -- whether the batch is the job's deferred rows
+  counts jsonb,            -- the job's own counters of rows processed
+  extra jsonb,             -- its other counters
+  quarantined int,
+  errors int,
+  locked int,
+  deferred int,
+  batches int,
+  split int,
+  oldest timestamptz,      -- the due time of the oldest due item found
+  more boolean             -- stopped on a budget with work left
+);
+
+create function ripresa.tick_start(
+  p_job int, p_name text, p_budget int, p_quarantines boolean, p_now timestamptz, p_counts jsonb)
+returns ripresa.tick_run
+language plpgsql volatile
+as $$
+declare
+  v_run ripresa.tick_run;
+begin
+  v_run := row(p_job, p_name, greatest(coalesce(p_budget, 0), 0), 0, p_quarantines, p_now,
+    clock_timestamp(), null, '{}', '{}', null, null, null, null, false, p_counts, '{}', 0, 0, 0, 0, 0,
+    0, null, false);
+  return v_run;
+end $$;
+
+-- Starts a batch: p_ids, whose rows the job holds, related rows included; p_due, the oldest due
+-- time among them. Reads the fence clock, after the locks.
+create function ripresa.tick_batch(
+  p_run ripresa.tick_run, p_ids uuid[], p_due timestamptz, p_deferred boolean)
+returns ripresa.tick_run
+language plpgsql
+as $$
+begin
+  p_run.ids := coalesce(p_ids, '{}');
+  p_run.todo := case when cardinality(p_run.ids) > 0 then array[1, cardinality(p_run.ids)] else '{}' end;
+  p_run.bad_lo := null;
+  p_run.bad_hi := null;
+  p_run.deferred_batch := p_deferred;
+  p_run.oldest := least(p_run.oldest, p_due);
+  p_run.at := ripresa.fence_now();
+  return p_run;
+end $$;
+
+-- The next slice to run, in lo and hi, with its scope charged: one, or for a single row two, the
+-- second for its quarantine. lo is null when the batch is done, or when the budget can't cover the
+-- slice: then the job stops with more = true, and what's left of the last slice that raised is
+-- deferred, due at once, so the next tick starts there instead of halving the same batch again.
+create function ripresa.tick_next(p_run ripresa.tick_run) returns ripresa.tick_run
+language plpgsql
+as $$
+declare
+  v_n int := cardinality(p_run.todo);
+  v_lo int;
+  v_hi int;
+begin
+  p_run.lo := null;
+  p_run.hi := null;
+  if v_n = 0 then
+    return p_run;
+  end if;
+  v_lo := p_run.todo[v_n - 1];
+  v_hi := p_run.todo[v_n];
+  if p_run.used + (case when v_lo = v_hi and p_run.quarantines then 2 else 1 end) > p_run.budget then
+    p_run.more := true;
+    if p_run.bad_lo is not null then
+      p_run.deferred := p_run.deferred + ripresa.tick_defer(p_run.job, array(
+        select p_run.ids[g]
+        from generate_series(1, v_n / 2) as s(k)
+        cross join lateral generate_series(p_run.todo[2 * s.k - 1], p_run.todo[2 * s.k]) as g
+        where p_run.todo[2 * s.k - 1] >= p_run.bad_lo and p_run.todo[2 * s.k] <= p_run.bad_hi),
+        p_run.now, 0, false, 'suspect', null, null);
+    end if;
+    p_run.todo := '{}';
+    return p_run;
+  end if;
+  p_run.todo := p_run.todo[1:v_n - 2];
+  p_run.lo := v_lo;
+  p_run.hi := v_hi;
+  p_run.used := p_run.used + 1;
+  p_run.batches := p_run.batches + 1;
+  return p_run;
+end $$;
+
+-- After a slice's statement ran: its counters; a deferred row it processed is done with.
+create function ripresa.tick_ok(p_run ripresa.tick_run, p_counts jsonb) returns ripresa.tick_run
+language plpgsql
+as $$
+begin
+  p_run.counts := ripresa.tick_add_counts(p_run.counts, p_counts);
+  if p_run.deferred_batch then
+    delete from ripresa.tick_deferrals as d
+    where d.job = p_run.job and d.task_id = any (p_run.ids[p_run.lo:p_run.hi]);
+  end if;
+  return p_run;
+end $$;
+
+-- After a slice's statement raised a row's own error ('data' or 'locked'; the job re-raised any
+-- other): halves the slice, or deals with its single row. A row whose related row is held is
+-- skipped and tried again in a second; a bad row is quarantined when the job quarantines and that
+-- works, else reported in maintenance_errors and deferred with a backoff (rule d).
+create function ripresa.tick_failed(p_run ripresa.tick_run, p_sqlstate text, p_message text)
+returns ripresa.tick_run
+language plpgsql
+as $$
+declare
+  v_id uuid;
+  v_mid int;
+  v_outcome text := 'failed';
+begin
+  if p_run.lo < p_run.hi then
+    if p_run.lo = 1 and p_run.hi = cardinality(p_run.ids) then
+      p_run.split := p_run.split + 1;
+    end if;
+    v_mid := (p_run.lo + p_run.hi) / 2;
+    -- The left half runs first.
+    p_run.todo := p_run.todo || array[v_mid + 1, p_run.hi, p_run.lo, v_mid];
+    p_run.bad_lo := p_run.lo;
+    p_run.bad_hi := p_run.hi;
+    return p_run;
+  end if;
+  v_id := p_run.ids[p_run.lo];
+  if ripresa.tick_error_kind(p_sqlstate) = 'locked' then
+    v_outcome := 'locked';
+  elsif p_run.quarantines then
+    -- tick_next charged this scope with the row's own.
+    v_outcome := ripresa.quarantine_row(v_id, p_run.name, p_sqlstate, p_message, p_run.at);
+    if v_outcome <> 'locked' then
+      p_run.used := p_run.used + 1;
+    end if;
+  end if;
+  case v_outcome
+    when 'quarantined' then
+      p_run.quarantined := p_run.quarantined + 1;
+      delete from ripresa.tick_deferrals as d where d.job = p_run.job and d.task_id = v_id;
+    when 'locked' then
+      p_run.locked := p_run.locked + 1;
+      perform ripresa.tick_defer(p_run.job, array[v_id], p_run.now, 1000, false, 'locked', p_sqlstate, p_message);
+    else
+      p_run.errors := p_run.errors + 1;
+      p_run.deferred := p_run.deferred + 1;
+      perform ripresa.maintenance_error(p_run.name, v_id, p_sqlstate, p_message, p_run.now);
+      perform ripresa.tick_defer(p_run.job, array[v_id], p_run.now, 1000, true, 'failed', p_sqlstate, p_message);
+  end case;
+  return p_run;
+end $$;
+
+-- A job's report (contract section 8): the standard keys, then the job's own counters and p_extra.
+-- next_due_at is p_next, the job's own probe, which folds its deferred rows.
+create function ripresa.tick_report(p_run ripresa.tick_run, p_next timestamptz, p_extra jsonb)
+returns jsonb
+language plpgsql volatile
+as $$
+begin
+  return jsonb_build_object(
+    'processed', (select coalesce(sum(c.value::int), 0) from jsonb_each_text(p_run.counts) as c),
+    'quarantined', p_run.quarantined, 'errors', p_run.errors, 'locked', p_run.locked,
+    'deferred', p_run.deferred,
+    'lag_ms', case when p_run.oldest is not null then greatest(0, ripresa.ms_between(p_run.oldest, p_run.now)) end,
+    'next_due_at', ripresa.iso(p_next),
+    'more', p_run.more, 'batches', p_run.batches, 'split', p_run.split, 'subxacts', p_run.used,
+    -- The job's own wall-clock time: the one other use of the wall clock, for the report only.
+    'duration_ms', round(extract(epoch from (clock_timestamp() - p_run.started)) * 1000, 3)
+  ) || p_run.counts || p_run.extra || coalesce(p_extra, '{}');
+end $$;

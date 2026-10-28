@@ -21,102 +21,89 @@ begin
   return v_n;
 end $$;
 
--- When deadlines' next item falls due: the head of tasks_pending_deadline.
-create function ripresa.deadlines_next_due() returns timestamptz
-language sql stable
+-- When deadlines' next item falls due: the head of tasks_pending_deadline past the rows it
+-- deferred, or the earliest of those.
+create function ripresa.deadlines_next_due(p_now timestamptz, p_clear boolean default false) returns timestamptz
+language plpgsql stable
 as $$
-  select least(t.start_deadline_at, t.total_deadline_at)
-  from ripresa.tasks as t
-  where t.state in ('scheduled', 'ready', 'held', 'waiting')
-    and (t.start_deadline_at is not null or t.total_deadline_at is not null)
-  order by least(t.start_deadline_at, t.total_deadline_at), t.id
-  limit 1
-$$;
+begin
+  return least(
+    (select least(t.start_deadline_at, t.total_deadline_at)
+     from ripresa.tasks as t
+     where t.state in ('scheduled', 'ready', 'held', 'waiting')
+       and (t.start_deadline_at is not null or t.total_deadline_at is not null)
+       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 3 and d.task_id = t.id))
+     order by least(t.start_deadline_at, t.total_deadline_at), t.id
+     limit 1),
+    case when not p_clear then ripresa.tick_deferred_next(3) end);
+end $$;
 
+-- Job 3, deadlines (405_tick_promote.sql is the template). A task touches two rows, itself and its
+-- parent, so a batch selects at most 250.
 create function ripresa.tick_deadlines(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
 as $$
 declare
-  v_started timestamptz := clock_timestamp();
+  v_run ripresa.tick_run := ripresa.tick_start(3, 'deadlines', p_subxacts, true, p_now, '{"failed": 0}');
   v_items ripresa.tick_item[];
-  v_at timestamptz;
   v_ids uuid[];
-  v_n int;
   v_after_due timestamptz := '-infinity';
   v_after_id uuid := '00000000-0000-0000-0000-000000000000';
-  v_oldest timestamptz;
-  v_next timestamptz;
-  v_todo int[];
-  v_lo int;
-  v_hi int;
-  v_processed int := 0;
-  v_quarantined int := 0;
-  v_errors int := 0;
-  v_batches int := 0;
-  v_split int := 0;
-  v_subxacts int := 0;
-  v_more boolean := false;
+  v_clear boolean := ripresa.tick_deferred_next(3) is null;
+  v_pass int := 0;
 begin
   if not ripresa.tick_lock(3) then
-    return ripresa.tick_skipped(ripresa.deadlines_next_due());
+    return ripresa.tick_skipped(ripresa.deadlines_next_due(p_now));
   end if;
   loop
-    v_items := array(
-      select row(least(t.start_deadline_at, t.total_deadline_at), t.id, null)::ripresa.tick_item
-      from ripresa.tasks as t
-      where t.state in ('scheduled', 'ready', 'held', 'waiting')
-        and (t.start_deadline_at is not null or t.total_deadline_at is not null)
-        and least(t.start_deadline_at, t.total_deadline_at) <= p_now
-        and (least(t.start_deadline_at, t.total_deadline_at), t.id) > (v_after_due, v_after_id)
-      order by least(t.start_deadline_at, t.total_deadline_at), t.id
-      limit 500
-      for no key update skip locked);
-    v_n := cardinality(v_items);
-    exit when v_n = 0;
-    v_ids := array(select i.id from unnest(v_items) as i);
-    v_oldest := coalesce(v_oldest, (v_items[1]).due);
-    v_after_due := (v_items[v_n]).due;
-    v_after_id := (v_items[v_n]).id;
-    v_at := ripresa.fence_now();
-
-    v_todo := array[1, v_n];
-    while cardinality(v_todo) > 0 loop
-      if v_subxacts >= p_subxacts then
-        v_more := true;
+    if v_pass = 0 then
+      v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(3, p_now, 250) end;
+      v_items := array(select row(least(t.start_deadline_at, t.total_deadline_at), t.id, null)::ripresa.tick_item
+                       from ripresa.tasks as t
+                       where t.id = any (v_ids) order by t.id for no key update skip locked);
+    else
+      if v_pass > 1 and clock_timestamp() >= p_budget_end then
+        v_run.more := true;
         exit;
       end if;
-      v_lo := v_todo[cardinality(v_todo) - 1];
-      v_hi := v_todo[cardinality(v_todo)];
-      v_todo := v_todo[1:cardinality(v_todo) - 2];
-      v_subxacts := v_subxacts + 1;
-      v_batches := v_batches + 1;
+      v_items := array(
+        select row(least(t.start_deadline_at, t.total_deadline_at), t.id, null)::ripresa.tick_item
+        from ripresa.tasks as t
+        where t.state in ('scheduled', 'ready', 'held', 'waiting')
+          and (t.start_deadline_at is not null or t.total_deadline_at is not null)
+          and least(t.start_deadline_at, t.total_deadline_at) <= p_now
+          and (least(t.start_deadline_at, t.total_deadline_at), t.id) > (v_after_due, v_after_id)
+          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
+                                      where d.job = 3 and d.task_id = t.id))
+        order by least(t.start_deadline_at, t.total_deadline_at), t.id
+        limit 250
+        for no key update skip locked);
+      exit when cardinality(v_items) = 0;
+      v_after_due := (v_items[cardinality(v_items)]).due;
+      v_after_id := (v_items[cardinality(v_items)]).id;
+    end if;
+    v_pass := v_pass + 1;
+    continue when cardinality(v_items) = 0;
+    -- A failed task's parent too, which E06's trigger writes, without waiting (rule c).
+    v_run := ripresa.tick_batch(v_run,
+      ripresa.tick_lock_related(array(select i.id from unnest(v_items) as i), false, true),
+      (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
+    loop
+      v_run := ripresa.tick_next(v_run);
+      exit when v_run.lo is null;
       begin
-        v_processed := v_processed + ripresa.deadline_rows(v_ids[v_lo:v_hi], v_at);
-      exception when others then
-        if v_lo = v_hi then
-          v_subxacts := v_subxacts + 1;
-          if ripresa.quarantine_row(v_ids[v_lo], 'deadlines', sqlstate, sqlerrm, p_now) then
-            v_quarantined := v_quarantined + 1;
-          else
-            v_errors := v_errors + 1;
-          end if;
-        else
-          if v_lo = 1 and v_hi = v_n then
-            v_split := v_split + 1;
-          end if;
-          v_todo := v_todo || array[(v_lo + v_hi) / 2 + 1, v_hi, v_lo, (v_lo + v_hi) / 2];
-        end if;
+        v_run := ripresa.tick_ok(v_run, jsonb_build_object('failed',
+          ripresa.deadline_rows(v_run.ids[v_run.lo:v_run.hi], v_run.at)));
+      exception
+        when serialization_failure or deadlock_detected then raise;
+        when others then
+          if ripresa.tick_error_kind(sqlstate) = 'fatal' then raise; end if;
+          v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
       end;
     end loop;
-    exit when v_more or v_n < 500;
-    if clock_timestamp() >= p_budget_end then
-      v_more := true;
-      exit;
-    end if;
+    exit when v_run.more or (v_pass > 1 and cardinality(v_items) < 250);
   end loop;
-
-  v_next := ripresa.deadlines_next_due();
-  return ripresa.tick_job_report(v_started, p_now, v_processed, v_quarantined, v_errors, v_oldest,
-    v_next, v_more, v_batches, v_split, v_subxacts, jsonb_build_object('failed', v_processed));
+  return ripresa.tick_report(v_run, ripresa.deadlines_next_due(p_now, v_clear and v_run.deferred + v_run.locked = 0), null);
 end $$;

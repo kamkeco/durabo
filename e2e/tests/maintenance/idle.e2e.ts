@@ -34,7 +34,8 @@ test(`an idle tick and next_due_at touch a small constant number of buffers with
 
   expect(empty.problems).toEqual([]);
   expect(full.problems).toEqual([]);
-  expect(full.buffers).toBeLessThanOrEqual(80);
+  // Each job's probes, its deferred rows and retention's sweep: a constant, whatever the backlog.
+  expect(full.buffers).toBeLessThanOrEqual(160);
   expect(full.buffers - empty.buffers).toBeLessThanOrEqual(10);
 
   // Nothing was due; the next item is the oldest finished task's retention, from the index head.

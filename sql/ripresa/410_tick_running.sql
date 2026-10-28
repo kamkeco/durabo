@@ -15,15 +15,6 @@ as $$
   end
 $$;
 
--- Adds the counters of p_add to p_counts.
-create function ripresa.tick_add_counts(p_counts jsonb, p_add jsonb) returns jsonb
-language sql immutable
-as $$
-  select coalesce(jsonb_object_agg(k.key,
-    coalesce((p_counts ->> k.key)::int, 0) + coalesce((p_add ->> k.key)::int, 0)), '{}')
-  from jsonb_object_keys(p_counts || p_add) as k(key)
-$$;
-
 -- running's set-based statement for one batch of locked running tasks. Decides each row's fate
 -- from its own columns and lease, then ends attempts, drops or extends leases and moves tasks in
 -- one statement. p_now is the time sampled after the batch's locks. Returns the count of each
@@ -131,110 +122,91 @@ begin
   return v_counts;
 end $$;
 
--- When running's next item falls due: the running set is bounded, so a scan of it.
-create function ripresa.running_next_due(p_now timestamptz) returns timestamptz
-language sql stable
+-- When running's next item falls due: the running set is bounded, so a scan of it, past the rows
+-- it deferred, or the earliest of those.
+create function ripresa.running_next_due(p_now timestamptz, p_clear boolean default false) returns timestamptz
+language plpgsql stable
 as $$
-  select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
-           case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
-           ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)))
-  from ripresa.tasks as t
-  left join ripresa.leases as l on l.task_id = t.id
-  where t.state = 'running'
-$$;
+begin
+  return least(
+    (select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
+              case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
+              ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)))
+     from ripresa.tasks as t
+     left join ripresa.leases as l on l.task_id = t.id
+     where t.state = 'running'
+       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 2 and d.task_id = t.id))),
+    case when not p_clear then ripresa.tick_deferred_next(2) end);
+end $$;
 
+-- Job 2, running (405_tick_promote.sql is the template). A task touches four rows: itself, its
+-- lease, its attempt and its parent, so a batch selects at most 125.
 create function ripresa.tick_running(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
 as $$
 declare
-  v_started timestamptz := clock_timestamp();
+  v_run ripresa.tick_run := ripresa.tick_start(2, 'running', p_subxacts, true, p_now, '{}');
   v_items ripresa.tick_item[];
-  v_at timestamptz;
   v_ids uuid[];
-  v_n int;
   v_after_id uuid := '00000000-0000-0000-0000-000000000000';
-  v_oldest timestamptz;
-  v_next timestamptz;
-  v_counts jsonb := '{}';
-  v_todo int[];
-  v_lo int;
-  v_hi int;
-  v_quarantined int := 0;
-  v_errors int := 0;
-  v_batches int := 0;
-  v_split int := 0;
-  v_subxacts int := 0;
-  v_more boolean := false;
-  v_processed int;
+  v_clear boolean := ripresa.tick_deferred_next(2) is null;
+  v_pass int := 0;
 begin
   if not ripresa.tick_lock(2) then
     return ripresa.tick_skipped(ripresa.running_next_due(p_now));
   end if;
   loop
-    -- The next batch of due running tasks. Running tasks without a lease row are due too.
-    v_items := array(
-      select row(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
-              case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
-              ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)
-            ), t.id, null)::ripresa.tick_item
-          from ripresa.tasks as t
-          left join ripresa.leases as l on l.task_id = t.id
-          where t.state = 'running' and t.id > v_after_id
-            and (l.task_id is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
-                 or t.total_deadline_at <= p_now
-                 or (t.progress_ms is not null and ripresa.add_ms_saturating(t.progress_at, t.progress_ms) <= p_now)
-                 or ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now) <= p_now)
-          order by t.id
-          limit 500
-          for no key update of t skip locked);
-    v_n := cardinality(v_items);
-    exit when v_n = 0;
-    v_ids := array(select i.id from unnest(v_items) as i);
-    v_oldest := least(v_oldest, (select min(i.due) from unnest(v_items) as i));
-    v_after_id := (v_items[v_n]).id;
-    v_at := ripresa.fence_now();
-
-    v_todo := array[1, v_n];
-    while cardinality(v_todo) > 0 loop
-      if v_subxacts >= p_subxacts then
-        v_more := true;
+    if v_pass = 0 then
+      v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(2, p_now, 125) end;
+      v_items := array(select row(p_now, t.id, null)::ripresa.tick_item from ripresa.tasks as t
+                       where t.id = any (v_ids) order by t.id for no key update skip locked);
+    else
+      if v_pass > 1 and clock_timestamp() >= p_budget_end then
+        v_run.more := true;
         exit;
       end if;
-      v_lo := v_todo[cardinality(v_todo) - 1];
-      v_hi := v_todo[cardinality(v_todo)];
-      v_todo := v_todo[1:cardinality(v_todo) - 2];
-      v_subxacts := v_subxacts + 1;
-      v_batches := v_batches + 1;
+      -- The next batch of due running tasks. Running tasks without a lease row are due too.
+      v_items := array(
+        select row(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
+                case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
+                ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now)
+              ), t.id, null)::ripresa.tick_item
+        from ripresa.tasks as t
+        left join ripresa.leases as l on l.task_id = t.id
+        where t.state = 'running' and t.id > v_after_id
+          and (l.task_id is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
+               or t.total_deadline_at <= p_now
+               or (t.progress_ms is not null and ripresa.add_ms_saturating(t.progress_at, t.progress_ms) <= p_now)
+               or ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms, p_now) <= p_now)
+          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
+                                      where d.job = 2 and d.task_id = t.id))
+        order by t.id
+        limit 125
+        for no key update of t skip locked);
+      exit when cardinality(v_items) = 0;
+      v_after_id := (v_items[cardinality(v_items)]).id;
+    end if;
+    v_pass := v_pass + 1;
+    continue when cardinality(v_items) = 0;
+    -- Its lease, attempt and parent too, without waiting (rule c).
+    v_run := ripresa.tick_batch(v_run,
+      ripresa.tick_lock_related(array(select i.id from unnest(v_items) as i), true, true),
+      (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
+    loop
+      v_run := ripresa.tick_next(v_run);
+      exit when v_run.lo is null;
       begin
-        v_counts := ripresa.tick_add_counts(v_counts,
-          ripresa.running_rows(v_ids[v_lo:v_hi], v_at));
-      exception when others then
-        if v_lo = v_hi then
-          v_subxacts := v_subxacts + 1;
-          if ripresa.quarantine_row(v_ids[v_lo], 'running', sqlstate, sqlerrm, p_now) then
-            v_quarantined := v_quarantined + 1;
-          else
-            v_errors := v_errors + 1;
-          end if;
-        else
-          if v_lo = 1 and v_hi = v_n then
-            v_split := v_split + 1;
-          end if;
-          v_todo := v_todo || array[(v_lo + v_hi) / 2 + 1, v_hi, v_lo, (v_lo + v_hi) / 2];
-        end if;
+        v_run := ripresa.tick_ok(v_run, ripresa.running_rows(v_run.ids[v_run.lo:v_run.hi], v_run.at));
+      exception
+        when serialization_failure or deadlock_detected then raise;
+        when others then
+          if ripresa.tick_error_kind(sqlstate) = 'fatal' then raise; end if;
+          v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
       end;
     end loop;
-    exit when v_more or v_n < 500;
-    if clock_timestamp() >= p_budget_end then
-      v_more := true;
-      exit;
-    end if;
+    exit when v_run.more or (v_pass > 1 and cardinality(v_items) < 125);
   end loop;
-
-  v_next := ripresa.running_next_due(p_now);
-
-  select coalesce(sum(c.value::int), 0) into v_processed from jsonb_each_text(v_counts) as c;
-  return ripresa.tick_job_report(v_started, p_now, v_processed, v_quarantined, v_errors, v_oldest,
-    v_next, v_more, v_batches, v_split, v_subxacts, v_counts);
+  return ripresa.tick_report(v_run, ripresa.running_next_due(p_now, v_clear and v_run.deferred + v_run.locked = 0), null);
 end $$;

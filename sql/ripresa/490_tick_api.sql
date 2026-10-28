@@ -10,14 +10,30 @@ as $$
          else '{}'::jsonb end
 $$;
 
--- The subtransactions the jobs so far left for the next one.
-create function ripresa.tick_subxacts_left(p_report jsonb) returns int
+-- The jobs tick runs, in order: a new job adds its name here and its line below, so the jobs
+-- before it leave it its share.
+create function ripresa.tick_jobs() returns text[]
 language sql immutable
+as $$ select array['running', 'promote', 'deadlines', 'retention'] $$;
+
+-- Exception scopes every job is sure of in each tick, whatever the jobs before it used.
+create function ripresa.tick_min_share() returns int
+language sql immutable
+as $$ select 4 $$;
+
+-- The exception scopes the next job may open: what the jobs so far left of the tick's one budget
+-- (tick_max_subxacts, rule a), less the minimum share of each job of tick_jobs() still to come
+-- after it, so running and promote can't exhaust the jobs after them (no job starves).
+create function ripresa.tick_subxacts_left(p_report jsonb) returns int
+language plpgsql immutable
 as $$
-  select ripresa.tick_max_subxacts() - coalesce(sum((j.value ->> 'subxacts')::int), 0)::int
-  from jsonb_each(p_report) as j
-  where jsonb_typeof(j.value) = 'object'
-$$;
+begin
+  return greatest(0, ripresa.tick_max_subxacts()
+    - coalesce((select sum((j.value ->> 'subxacts')::int) from jsonb_each(p_report) as j
+                where jsonb_typeof(j.value) = 'object'), 0)::int
+    - ripresa.tick_min_share() * greatest(0, (select count(*) from unnest(ripresa.tick_jobs()) as n(name)
+                                              where not p_report ? n.name)::int - 1));
+end $$;
 
 -- Runs every maintenance job once, for about p_max_ms (1 to 60,000) of work in all, and returns
 -- when the next item falls due (never before now; NULL when nothing is pending) and a report of

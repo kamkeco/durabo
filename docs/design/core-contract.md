@@ -233,19 +233,28 @@ The envelope as a whole is one JSON value of the profile: at most 1 MiB, and 64 
 
 ### Adding a job
 
-A job is one function in its owner's file range plus one line in `ripresa_v1.tick` (`490_tick_api.sql`); `ripresa.tick_promote` in `400_tick.sql` is the template.
+A job is one function in its owner's file range plus one line in `ripresa_v1.tick` (`490_tick_api.sql`) and its name in `ripresa.tick_jobs()`; `ripresa.tick_promote` in `405_tick_promote.sql` is the template, and `400_tick.sql` and `401_tick_run.sql` are the runner every job uses. The job's line passes `ripresa.tick_subxacts_left(v_report)`: the scopes the jobs before it left.
 
 ```sql
 create function ripresa.tick_<job>(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb language plpgsql
 ```
 
-1. **Lock first:** `if not ripresa.tick_lock(<n>) then return ripresa.tick_skipped(ripresa.<job>_next_due(...)); end if;`, `n` from the table below: a skipped job still reports its next due time.
-2. **Find due work with an index probe:** at most `ripresa.tick_batch_size()` (500) rows per batch, in due order, after the previous batch's key, locked `FOR NO KEY UPDATE SKIP LOCKED`. Never a scan that grows with the backlog or the history, and no recursion: a cascade moves one level per batch.
-3. **One set-based statement per batch**, inside one `begin … exception` block: a function like `ripresa.<job>_rows(p_ids uuid[], p_now timestamptz) returns int`, in which a row's outcome never depends on the other rows of the batch.
-4. **Isolate a bad row by halving.** When the statement raises, retry the batch's two halves, each in its own block, down to single rows; a single row that still raises goes to `ripresa.quarantine_row` (T13). A clean batch costs one subtransaction, and one bad row in 500 about ten, where a block per row would cost 500.
-5. **Budgets.** Stop between batches when `clock_timestamp() >= p_budget_end`, and before an exception block once you've used `p_subxacts` of them, then report `more: true`. Every block that writes is a subtransaction; more than 64 in one transaction overflow PostgreSQL's per-backend cache and slow every snapshot in the cluster until it ends, so `tick` gives all its jobs 48 together.
-6. **Report** with `ripresa.tick_job_report(...)`: the keys below, plus the job's own counters (`promoted`, `reaped`, …). Name the counters after what happened to the rows.
+The rules every job follows, whoever owns it:
+
+- **(a) One budget of exception scopes.** A `begin … exception` block is a subtransaction; more than 64 in one transaction overflow PostgreSQL's per-backend cache and slow every snapshot in the cluster until it ends. `tick` gives all its jobs 48 together (`ripresa.tick_max_subxacts()`), and `p_subxacts` is what is left for this job, less a minimum share (`ripresa.tick_min_share()`, 4) for each job still to come, so the jobs before it can never exhaust it. A job charges every scope it may open before opening it: one for a slice, two for a single row (its own and its quarantine's). Logging opens none: `ripresa.maintenance_error` is a plain insert, and a failure of the table itself aborts the tick.
+- **(b) Retry errors are never caught.** Every handler starts with `when serialization_failure or deadlock_detected then raise;`, and re-raises anything `ripresa.tick_error_kind(sqlstate)` doesn't call `data` or `locked` (resource, connection, configuration errors): the tick aborts and the caller reruns it with a fresh snapshot. Only a row's own deterministic error (classes `09`, `20`–`23`, `27`, `2F`, `38`, `39`, `44`, `54`, `P0`, `XX001`, `XX002`) isolates and quarantines it; `55P03` (`locked`) skips the row and tries it again a second later, never as an error.
+- **(c) Never waiting.** The job takes every row it will touch with `SKIP LOCKED` (or `NOWAIT`) before changing anything: the task rows in its selector, then with `ripresa.tick_lock_related` their lease and current attempt, and the parent a trigger (E06) writes when a child finishes, child before parent. A task whose rows it can't all take is skipped, counted as `locked`, and stays due. `claim` follows the same rule for the deadline transition it makes (section 7).
+- **(d) Nothing starves.** Rows a job can't finish are set aside in `ripresa.tick_deferrals` (job, task, reason, until): a row that fails both processing and quarantine is logged in `ripresa.maintenance_errors` and backs off (1 s, doubling to 1 h); a row whose related row is held waits a second; when the budget runs out in the middle of halving a batch, what's left of the slice that raised waits for the next tick. A job's selectors pass over its deferred rows, and its first batch of each tick takes those due again, so a locked or poisoned prefix never stops the rows behind it. Every job runs at least its first batch whatever the time budget.
+- **(e) Due times are folded.** A job reports when its next item falls due, its deferred rows included, through its own probe (`ripresa.<job>_next_due`), also when another caller's lock makes it skip: `{"skipped": true, "next_due_at"}`. `tick`'s `next_due_at` is the earliest of every job's, or now when a job reports `more`.
+- **(f) A batch is bounded by the rows it touches.** At most `ripresa.tick_batch_size()` (500) rows per batch, related rows included: `promote` selects 500 tasks, `deadlines` 250 (a task and its parent), `running` 125 (a task, its lease, its attempt and its parent), and `retention` 100 with at most 300 rows of their history.
+
+How a job works:
+
+1. **Lock first:** `if not ripresa.tick_lock(<n>) then return ripresa.tick_skipped(ripresa.<job>_next_due(...)); end if;`, `n` from the table below.
+2. **Its deferred rows due again** (`ripresa.tick_deferred_due`), then **due work by index probe**, in due order, after the previous batch's key, past its deferred rows, locked `FOR NO KEY UPDATE SKIP LOCKED`. Never a scan that grows with the backlog or the history, and no recursion: a cascade moves one level per batch.
+3. **One set-based statement per slice,** driven by `ripresa.tick_batch`, `tick_next`, `tick_ok` and `tick_failed` on a `ripresa.tick_run`: a function like `ripresa.<job>_rows(p_ids uuid[], p_now timestamptz)`, in which a row's outcome never depends on the other rows of the batch. When it raises a row's own error, the runner retries the two halves, down to the single row, which it quarantines (`ripresa.quarantine_row`, T13) or reports and defers. A clean batch costs one scope; one bad row in 500 about twenty.
+4. **Report** with `ripresa.tick_report(...)`: the keys below, plus the job's own counters (`promoted`, `reaped`, …), named after what happened to the rows.
 
 ### Report
 
@@ -263,18 +272,28 @@ A job's report:
 |---|---|
 | `processed` | rows processed by this call |
 | `quarantined` | rows quarantined (T13) |
-| `errors` | rows that could be neither processed nor quarantined, each logged in `ripresa.maintenance_errors` and raised as a warning |
+| `errors` | rows that could be neither processed nor quarantined, each logged in `ripresa.maintenance_errors`, raised as a warning and deferred with a backoff |
+| `locked` | rows skipped because another transaction held them or a row they need; they stay due |
+| `deferred` | rows this call set aside (rule d) |
 | `lag_ms` | how late the job is: `now` minus the due time of the oldest due item it found; `null` when nothing was due |
-| `next_due_at` | when its next item falls due, ISO 8601, `null` when none is pending. `tick`'s `next_due_at` is the earliest of these, or now when a job reports `more` |
+| `next_due_at` | when its next item falls due, its deferred rows included, ISO 8601, `null` when none is pending |
 | `more` | it stopped on a budget with work left |
 | `batches` | set-based statements run |
 | `split` | batches whose statement raised and were retried in halves |
-| `subxacts` | subtransactions used |
+| `subxacts` | exception scopes it opened |
 | `duration_ms` | wall-clock milliseconds, measured by `tick` |
 
-A skipped job's report is `{"skipped": true, "next_due_at"}`: the job still probes when its next item falls due (or reports now when it can't tell within its bound), and `tick`'s `next_due_at` folds it like any other job's, so work another caller holds is never forgotten. That is the only meaning of `skipped`. Rows another transaction holds are passed over by `SKIP LOCKED` without a count; they stay due, so the job's `next_due_at` is now. Retention counts the finished tasks it left because a producer held their idempotency reservation as `reservation_locked`.
+A skipped job's report is `{"skipped": true, "next_due_at"}`: the job still probes when its next item falls due (or reports now when it can't tell within its bound), and `tick`'s `next_due_at` folds it like any other job's, so work another caller holds is never forgotten. That is the only meaning of `skipped`. A task row another transaction holds is passed over by `SKIP LOCKED` and stays due, so the job's `next_due_at` is now; a row the job set aside is due when its deferral ends.
 
-**Never throwing, never waiting.** Selectors and next-due computations use saturating arithmetic (`ripresa.add_ms_saturating`), so a corrupt stored timestamp can't fail a job: risky work happens only in the isolated set-based statement. Every row a job touches, idempotency reservations included, is taken with `SKIP LOCKED`, so a producer's open transaction never blocks `tick` (nor, through the advisory locks `tick` holds, the jobs of concurrent callers). Retention asks `ripresa.retention_blocked(task_id)` before taking a finished task: E06 replaces it with its rule that a task a live child or a waiting parent references stays.
+**Never throwing on data.** Selectors and next-due computations use saturating arithmetic (`ripresa.add_ms_saturating`), so a corrupt stored timestamp can't fail a job: risky work happens only in the isolated set-based statement.
+
+### Retention
+
+`retention` (T22) deletes a finished task once its queue's `retention_ms` has passed since `finished_at`, keeping its idempotency key reserved for one more retention period, then drops reservations that have run out (at most 500 a call). It adds to the report `deleted` (tasks), `history` (their checkpoints and attempts), `kept`, `keys_expired` and `reservation_locked` (tasks left because a producer held their reservation).
+
+- **The sweep** visits only queues with finished tasks, skipping along `tasks_finished` (one index probe per such queue, none for a queue without), checks the time budget after every queue, an empty one included, and resumes the next tick where the budget stopped it (`ripresa.retention_sweep`). Until a sweep has visited every queue it reports `more`, so `next_due_at` is now; then it reports the earliest due time it saw.
+- **History first.** A task's checkpoints and attempts are deleted in chunks, without waiting, within the batch's bound, before the task row, so the task row's foreign-key cascades find nothing to lock. A task whose history doesn't fit is due again at once and continues on later batches or ticks; one whose history another transaction holds waits a second.
+- **Keeping.** `ripresa.retention_keeps(task_id)` is asked for each candidate after its row is taken: a `VOLATILE` hook, false here, that E06 replaces with its rule (a finished task a live descendant or an unresolved wait of its parent still needs stays). It takes what it reads without waiting and keeps the task when it can't, and never raises. A kept task is deferred and asked again a minute later, doubling up to an hour. A per-queue cursor (`ripresa.retention_cursors`) passes over what the job set aside, so kept tasks don't cost a rescan every tick; it restarts from the queue's start every `ripresa.retention_recheck_ms()` (a minute), so nothing is passed over for good.
 
 ### Advisory-lock keys
 

@@ -51,10 +51,12 @@ test.describe('tick faults', () => {
     expect(await producer.enqueue('q', 'job', {}, { idempotency_key: 'k' })).toBe(id);
     await e.query("set statement_timeout = '5s'");
     const blocked = await e.tick();
-    expect(blocked.report.retention).toMatchObject({ deleted: 0, reservation_locked: 1, errors: 0 });
+    expect(blocked.report.retention).toMatchObject({ deleted: 0, reservation_locked: 1, locked: 1, errors: 0 });
     expect((blocked.report as Record<string, unknown>).skipped).toEqual([]);
-    expect(blocked.next_due_at?.getTime()).toBe(e.now.getTime());
+    // Skipped and rescheduled: tried again a second later.
+    expect(blocked.next_due_at?.getTime()).toBe(e.now.getTime() + 1000);
     await producer.query('commit');
+    await e.advance(1000);
     expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
   });
 

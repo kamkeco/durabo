@@ -59,18 +59,52 @@ function scansOf(node: PlanNode): string[] {
 }
 
 /**
- * What makes a hot-path plan grow with the data: a sequential scan of any table, a sort whose
- * input reads a table (sorting a capability list or a batch's ids is fine), and JIT.
+ * Tables whose size doesn't grow with the workload: one row each (the installation record of the
+ * notifications-and-security stream, retention's sweep position). Node-type checks skip them; the
+ * row bound still applies.
  */
-export function planProblems(statements: StatementPlan[]): string[] {
+const FIXED_SIZE = new Set(['installation', 'retention_sweep']);
+
+/**
+ * Indexes whose size worker concurrency bounds, not the backlog: the running set (contract section
+ * 8). A full scan of one is fine; the row bound still applies.
+ */
+const BOUNDED_INDEXES = new Set(['tasks_running']);
+
+/** Rows one scan node may read (returned or filtered out) in a hot-path statement. */
+export const MAX_SCAN_ROWS = 1_000;
+
+/**
+ * What makes a hot-path plan grow with the data, on tables that grow with the workload: a
+ * sequential scan; a full index scan (no index condition) that no LIMIT bounds; a sort whose
+ * input reads a table (sorting a capability list or a batch's ids is fine); JIT; and on any table,
+ * a scan node that actually read more than MAX_SCAN_ROWS rows, returned or removed by a filter.
+ */
+export function planProblems(statements: StatementPlan[], maxRows = MAX_SCAN_ROWS): string[] {
   const problems: string[] = [];
   for (const s of statements) {
     const where = s.query.replace(/\s+/g, ' ').slice(0, 120);
     if (s.jit) problems.push(`JIT in: ${where}`);
-    walk(s.plan, (n) => {
-      if (n['Node Type'] === 'Seq Scan') problems.push(`Seq Scan on ${n['Relation Name']} in: ${where}`);
-      if (/Sort/.test(n['Node Type']) && scansOf(n).length > 0) {
+    walk(s.plan, (n, path) => {
+      const rel = n['Relation Name'];
+      const grows = rel !== undefined && !FIXED_SIZE.has(rel);
+      if (grows && n['Node Type'] === 'Seq Scan') problems.push(`Seq Scan on ${rel} in: ${where}`);
+      if (
+        grows &&
+        /^Index (Only )?Scan$/.test(n['Node Type']) &&
+        n['Index Cond'] === undefined &&
+        !BOUNDED_INDEXES.has(String(n['Index Name'])) &&
+        !path.some((p) => p['Node Type'] === 'Limit')
+      ) {
+        problems.push(`full ${n['Node Type']} on ${rel} in: ${where}`);
+      }
+      if (/Sort/.test(n['Node Type']) && scansOf(n).some((r) => !FIXED_SIZE.has(r))) {
         problems.push(`${n['Node Type']} over ${scansOf(n).join(', ')} in: ${where}`);
+      }
+      if (rel !== undefined) {
+        const loops = Number(n['Actual Loops'] ?? 1);
+        const read = loops * (Number(n['Actual Rows'] ?? 0) + Number(n['Rows Removed by Filter'] ?? 0));
+        if (read > maxRows) problems.push(`${n['Node Type']} on ${rel} read ${read} rows in: ${where}`);
       }
     });
   }
