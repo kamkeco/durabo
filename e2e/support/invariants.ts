@@ -9,9 +9,16 @@
 import pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
+import { backendPidOf, stopBackend } from './backends.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
 import { INVARIANTS } from './invariant-catalog.ts';
-import { sleep } from './wait.ts';
+import { settlesWithin, sleep } from './wait.ts';
+
+/** Each query's deadline in the fixture's checks and watches, unless `statementTimeoutMs` says otherwise. */
+export const STATEMENT_TIMEOUT_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+/** How long stop() gives a cancelled check, then a terminated backend, to wind down. */
+const STOP_GRACE_MS = 1_000;
 
 export interface Invariant {
   /** A stable id, as in docs/spec/invariants.md. */
@@ -57,6 +64,15 @@ export interface CheckOptions {
   readonly only?: readonly string[];
   /** Violating rows kept per invariant. Default 5. */
   readonly sampleRows?: number;
+  /**
+   * A deadline for each query (statement_timeout, local to the check's transaction): a query still
+   * running after it, blocked on a lock say, makes its invariant 'error' instead of holding the
+   * check up. The fixture's check() and watch() default to STATEMENT_TIMEOUT_MS (30 s);
+   * checkInvariants on its own sets none.
+   */
+  readonly statementTimeoutMs?: number;
+  /** Abandons the check: once it aborts no query starts, and the check rejects with no verdict. */
+  readonly signal?: AbortSignal;
 }
 
 /** Evaluates `invariants` against the database at `url`, on one snapshot. */
@@ -66,12 +82,18 @@ export async function checkInvariants(
   options: CheckOptions = {},
 ): Promise<InvariantReport> {
   const sampleRows = options.sampleRows ?? 5;
+  const { signal, statementTimeoutMs } = options;
   const selected = options.only === undefined ? invariants : invariants.filter((inv) => options.only?.includes(inv.id));
   const results: InvariantResult[] = [];
+  signal?.throwIfAborted();
   await client.query('begin isolation level repeatable read read only');
   try {
+    if (statementTimeoutMs !== undefined) {
+      await client.query(`set local statement_timeout = ${Math.max(1, Math.ceil(statementTimeoutMs))}`);
+    }
     const at = (await client.query<{ at: Date }>('select statement_timestamp() as at')).rows[0]?.at ?? new Date();
     for (const invariant of selected) {
+      signal?.throwIfAborted();
       const missing: string[] = [];
       for (const relation of invariant.requires ?? []) {
         const { rows } = await client.query<{ ok: boolean }>('select to_regclass($1) is not null as ok', [relation]);
@@ -85,6 +107,7 @@ export async function checkInvariants(
       const rows: Record<string, unknown>[] = [];
       let failure: string | undefined;
       for (const [index, violations] of queries.entries()) {
+        signal?.throwIfAborted();
         // Newlines around the query, so a comment on its last line can't swallow the closing parenthesis.
         const query = violations.trim().replace(/;+\s*$/, '');
         await client.query('savepoint invariant');
@@ -93,8 +116,13 @@ export async function checkInvariants(
           await client.query('release savepoint invariant');
           rows.push(...result.rows.map((row) => (queries.length > 1 ? { check: index + 1, ...row } : row)));
         } catch (error) {
+          // Cancelled because the check was abandoned: no verdict on this invariant.
+          if (signal?.aborted) throw error;
           await client.query('rollback to savepoint invariant');
-          failure = `${queries.length > 1 ? `check ${index + 1}: ` : ''}${(error as Error).message}`;
+          const err = error as Error & { code?: string };
+          const timedOut = err.code === '57014' && statementTimeoutMs !== undefined && /statement timeout/.test(err.message);
+          const reason = timedOut ? `did not finish within ${statementTimeoutMs} ms (${err.message})` : err.message;
+          failure = `${queries.length > 1 ? `check ${index + 1}: ` : ''}${reason}`;
           break;
         }
       }
@@ -110,6 +138,7 @@ export async function checkInvariants(
         });
       }
     }
+    signal?.throwIfAborted();
     const failures = results.filter((r) => r.status === 'violated' || r.status === 'error');
     return { at, results, failures, ok: failures.length === 0 };
   } finally {
@@ -141,32 +170,45 @@ export class InvariantViolation extends Error {
   }
 }
 
-/** A background check loop started by `invariants.watch()`. */
+/**
+ * A background check loop started by `invariants.watch()`, on its own connection (connect timeout
+ * 10 s), each query under a statement deadline (`statementTimeoutMs`, default 30 s). stop() never
+ * waits on a lock: it cancels the check in flight from a separate connection (pg_cancel_backend),
+ * terminates the backend when that isn't enough, and drops the connection as a last resort.
+ */
 export class InvariantWatch {
   readonly #reports: InvariantReport[] = [];
+  readonly #url: string;
+  readonly #abort = new AbortController();
   #checks = 0;
-  #stopped = false;
   #loop: Promise<void>;
   #error: Error | undefined;
+  #client: pg.Client | undefined;
+  #halted: Promise<void> | undefined;
 
   constructor(url: string, invariants: () => readonly Invariant[], options: CheckOptions & { intervalMs?: number }) {
+    this.#url = url;
     const intervalMs = options.intervalMs ?? 100;
+    const signal = this.#abort.signal;
+    const checkOptions: CheckOptions = { ...options, statementTimeoutMs: options.statementTimeoutMs ?? STATEMENT_TIMEOUT_MS, signal };
     this.#loop = (async () => {
-      const client = new pg.Client({ connectionString: url, application_name: 'e2e:invariants' });
+      const client = new pg.Client({ connectionString: url, application_name: 'e2e:invariants', connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
       client.on('error', () => {});
-      await client.connect();
+      this.#client = client;
       try {
-        while (!this.#stopped) {
-          const report = await checkInvariants(client, invariants(), options);
+        await client.connect();
+        while (!signal.aborted) {
+          const report = await checkInvariants(client, invariants(), checkOptions);
           this.#checks += 1;
           if (!report.ok) this.#reports.push(report);
-          await sleep(intervalMs);
+          await sleep(intervalMs, signal);
         }
       } finally {
         await client.end().catch(() => {});
       }
     })().catch((error: Error) => {
-      this.#error = error;
+      // A check that failed because stop() cancelled it is no failure of the watch.
+      if (!signal.aborted) this.#error = error;
     });
   }
 
@@ -181,18 +223,37 @@ export class InvariantWatch {
   }
 
   get stopped(): boolean {
-    return this.#stopped;
+    return this.#abort.signal.aborted;
   }
 
-  /** Stops the loop. Throws InvariantViolation if any check failed, unless `throwOnFailure` is false. */
+  /**
+   * Stops the loop, within a few seconds whatever the check in flight is waiting for: a cancelled
+   * check counts for nothing. Throws InvariantViolation if any check failed, unless
+   * `throwOnFailure` is false.
+   */
   async stop(options: { throwOnFailure?: boolean } = {}): Promise<readonly InvariantReport[]> {
-    this.#stopped = true;
-    await this.#loop;
+    await this.#halt();
     if (this.#error !== undefined) throw new Error(`the invariant watch stopped with an error: ${this.#error.message}`);
     if (options.throwOnFailure !== false && this.#reports.length > 0) {
       throw new InvariantViolation(this.#reports, `during the scenario, ${this.#reports.length} of ${this.#checks} checks`);
     }
     return this.#reports;
+  }
+
+  /** Ends the loop without waiting on any lock. */
+  #halt(): Promise<void> {
+    this.#halted ??= (async () => {
+      this.#abort.abort();
+      // Between checks, or in a quick one, the loop notices at once.
+      if (await settlesWithin(this.#loop, 100)) return;
+      // Stuck in a query: cancel it, then terminate the backend.
+      const pid = this.#client === undefined ? undefined : backendPidOf(this.#client);
+      if (pid !== undefined && (await stopBackend(this.#url, pid, this.#loop, STOP_GRACE_MS)) !== 'unresponsive') return;
+      // Still connecting, or a backend that won't go: drop the connection on our side.
+      await settlesWithin(this.#client?.end().catch(() => {}) ?? Promise.resolve(), STOP_GRACE_MS);
+      await settlesWithin(this.#loop, STOP_GRACE_MS);
+    })();
+    return this.#halted;
   }
 }
 
@@ -220,11 +281,11 @@ export class InvariantChecks implements EvidenceSource {
     }
   }
 
-  /** Evaluates the invariants now, on one snapshot. */
+  /** Evaluates the invariants now, on one snapshot; each query has `statementTimeoutMs` (default 30 s). */
   async check(options: CheckOptions = {}): Promise<InvariantReport> {
     const client = await this.#db.pool.connect();
     try {
-      this.#last = await checkInvariants(client, this.all, options);
+      this.#last = await checkInvariants(client, this.all, { ...options, statementTimeoutMs: options.statementTimeoutMs ?? STATEMENT_TIMEOUT_MS });
       return this.#last;
     } finally {
       client.release();
@@ -248,13 +309,21 @@ export class InvariantChecks implements EvidenceSource {
     return watch;
   }
 
-  /** Teardown: stops the watches still running and throws if one saw a failure. */
+  /**
+   * Teardown: stops the watches still running, all at once and without waiting on any lock (a
+   * failed scenario's sessions may still hold one: the db fixture ends them only later), then
+   * throws if one saw a failure.
+   */
   async dispose(): Promise<void> {
     const running = this.#watches.filter((watch) => !watch.stopped);
     const errors: string[] = [];
-    for (const watch of running) {
-      await watch.stop().catch((error: Error) => errors.push(error.message));
-    }
+    await Promise.all(
+      running.map((watch) =>
+        watch.stop().catch((error: Error) => {
+          errors.push(error.message);
+        }),
+      ),
+    );
     if (errors.length > 0) throw new Error(errors.join('\n'));
   }
 

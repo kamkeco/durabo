@@ -1,0 +1,222 @@
+# A release dry run: build everything a release would publish, check that the builds are
+# reproducible, and generate SBOMs, but publish nothing: no PyPI, no npm, no container registry, no
+# GitHub release. Run it by hand from the Actions tab. Signing and build provenance are prepared
+# in the "sign" job, which only runs when asked to because it writes to the public Sigstore log.
+#
+# A real release will add PyPI trusted publishing (with its PEP 740 attestations), npm publish
+# --provenance and an image push. Those wait for the project lead: they need the package names
+# and accounts. Nothing here needs secrets.
+name: Release dry run
+
+on:
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: >-
+          Also sign the packages with Sigstore and attest their build provenance. This writes
+          entries to the public Sigstore transparency log, so leave it off until the project lead
+          approves.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-dry-run-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  packages:
+    name: Build the packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # Two fresh checkouts at different paths, built one after the other: the rebuild can't reuse
+      # anything the first build generated, and output that depends on the directory or on the
+      # time of the build shows up as a difference. Only download caches are shared, and the
+      # lockfiles pin what they hold.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: rebuild
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        if: hashFiles('build/sdk/python/pyproject.toml') != ''
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Pin build timestamps to the commit
+        run: echo "SOURCE_DATE_EPOCH=$(git -C build log -1 --format=%ct)" >>"$GITHUB_ENV"
+      - name: Build the Python sdist and wheel and the npm packages
+        run: build/.github/scripts/build-packages.sh dist
+      - name: Build them again from the second checkout and check that the two builds are identical
+        run: |
+          rebuild/.github/scripts/build-packages.sh "$RUNNER_TEMP/rebuild-dist" >/dev/null
+          if ! diff dist/SHA256SUMS "$RUNNER_TEMP/rebuild-dist/SHA256SUMS"; then
+            echo "::error::two builds of the same commit differ, so the packages aren't reproducible"
+            exit 1
+          fi
+      - name: SBOM for the Python SDK
+        if: hashFiles('build/sdk/python/pyproject.toml') != ''
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: build/sdk/python
+          format: spdx-json
+          output-file: dist/sbom/ripresa-python.spdx.json
+          upload-artifact: false
+      - name: SBOM for the TypeScript SDK
+        if: hashFiles('build/sdk/typescript/package.json') != ''
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: build/sdk/typescript
+          format: spdx-json
+          output-file: dist/sbom/ripresa-typescript.spdx.json
+          upload-artifact: false
+      - name: SBOM for the tools
+        if: hashFiles('build/tools/**/package.json', 'build/tools/**/pyproject.toml') != ''
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: build/tools
+          format: spdx-json
+          output-file: dist/sbom/ripresa-tools.spdx.json
+          upload-artifact: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 7
+
+  image:
+    name: Build the tools image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      built: ${{ steps.source.outputs.exists }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: build
+          persist-credentials: false
+      - name: Look for the image's source
+        id: source
+        run: |
+          if [ -f build/tools/Dockerfile ]; then
+            echo 'exists=true' >>"$GITHUB_OUTPUT"
+          else
+            echo 'exists=false' >>"$GITHUB_OUTPUT"
+            echo "::notice title=Tools image::tools/Dockerfile doesn't exist yet, so there's no image to build."
+          fi
+      # Like the packages, the image is built twice, from two fresh checkouts at different paths,
+      # each time by a new builder with no cache, so the second build reuses nothing.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.source.outputs.exists == 'true'
+        with:
+          path: rebuild
+          persist-credentials: false
+      - name: Pin build timestamps to the commit
+        if: steps.source.outputs.exists == 'true'
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git -C build log -1 --format=%ct)" >>"$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/image" "$RUNNER_TEMP/rebuild-image"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: builder
+        if: steps.source.outputs.exists == 'true'
+      # Built into an OCI archive with an SBOM and provenance attached, and never pushed.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.source.outputs.exists == 'true'
+        with:
+          builder: ${{ steps.builder.outputs.name }}
+          context: build
+          file: build/tools/Dockerfile
+          no-cache: true
+          push: false
+          sbom: true
+          provenance: mode=max
+          tags: ripresa-tools:dry-run
+          outputs: type=oci,dest=${{ runner.temp }}/image/ripresa-tools.oci.tar,rewrite-timestamp=true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: rebuilder
+        if: steps.source.outputs.exists == 'true'
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        if: steps.source.outputs.exists == 'true'
+        with:
+          builder: ${{ steps.rebuilder.outputs.name }}
+          context: rebuild
+          file: rebuild/tools/Dockerfile
+          no-cache: true
+          push: false
+          sbom: true
+          provenance: mode=max
+          tags: ripresa-tools:dry-run
+          outputs: type=oci,dest=${{ runner.temp }}/rebuild-image/ripresa-tools.oci.tar,rewrite-timestamp=true
+      # The attestations record when and how each build ran, so they differ; the images must not.
+      - name: Check that the two images are identical, and write the checksums
+        if: steps.source.outputs.exists == 'true'
+        run: |
+          digests=build/.github/scripts/oci-image-digests.sh
+          "$digests" "$RUNNER_TEMP/image/ripresa-tools.oci.tar" >"$RUNNER_TEMP/image/ripresa-tools.digests"
+          "$digests" "$RUNNER_TEMP/rebuild-image/ripresa-tools.oci.tar" >"$RUNNER_TEMP/rebuild-image/ripresa-tools.digests"
+          cat "$RUNNER_TEMP/image/ripresa-tools.digests"
+          if ! diff "$RUNNER_TEMP/image/ripresa-tools.digests" "$RUNNER_TEMP/rebuild-image/ripresa-tools.digests"; then
+            echo "::error::two builds of the tools image differ, so it isn't reproducible"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/image"
+          sha256sum ripresa-tools.oci.tar ripresa-tools.digests >SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.source.outputs.exists == 'true'
+        with:
+          name: release-dry-run-image
+          path: ${{ runner.temp }}/image/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign and attest the packages and the tools image
+    needs: [packages, image]
+    if: inputs.sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # keyless Sigstore signing with GitHub's OIDC token
+      attestations: write # build provenance attestations
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dry-run
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.image.outputs.built == 'true'
+        with:
+          name: release-dry-run-image
+          path: image
+      # Every file the packages' and the image's SHA256SUMS list is signed, and the two lists
+      # together are the subjects of the provenance attestation.
+      - name: List what to sign
+        id: subjects
+        run: |
+          files=()
+          : >SHA256SUMS
+          for dir in dist image; do
+            [ -s "$dir/SHA256SUMS" ] || continue
+            cat "$dir/SHA256SUMS" >>SHA256SUMS
+            while read -r _ name; do files+=("$dir/${name#\*}"); done <"$dir/SHA256SUMS"
+          done
+          echo "files=${files[*]}" >>"$GITHUB_OUTPUT"
+          [ ${#files[@]} -gt 0 ] || echo "::notice::there's nothing to sign yet"
+      - uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
+        if: steps.subjects.outputs.files != ''
+        with:
+          inputs: ${{ steps.subjects.outputs.files }}
+          upload-signing-artifacts: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.subjects.outputs.files != ''
+        with:
+          subject-checksums: SHA256SUMS
