@@ -10,13 +10,14 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
+import functools
 import inspect
 import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import datetime, timedelta
-from typing import Any, TypeVar, cast, overload
+from typing import Any, NamedTuple, TypeVar, cast, overload
 
 from ._codec import callable_result_type, decode, encode
 from ._conn import log
@@ -29,6 +30,18 @@ wlog = log.getChild("worker")
 _NOT_RETRIED = (NonRetryable, ValueProfileError, CodecError)
 _current_step: contextvars.ContextVar[tuple[int, str] | None] = contextvars.ContextVar("ripresa_step", default=None)
 _DEFAULT_RETRY = RetryPolicy.exponential(1.0, max_delay=60.0)
+
+
+class FencingToken(NamedTuple):
+    """Who may act for a task: its id and the epoch of the attempt. An external system that keeps,
+    per task id, the highest epoch it has seen and refuses anything older fences out an attempt
+    that outlived its lease. Its string form is ``"<task_id>:<epoch>"``."""
+
+    task_id: uuid.UUID
+    epoch: int
+
+    def __str__(self) -> str:
+        return f"{self.task_id}:{self.epoch}"
 
 
 class _Base:
@@ -51,6 +64,11 @@ class _Base:
     def epoch(self) -> int:
         """The claim number: 1 for the first attempt, and the fencing token."""
         return self._run.claimed.epoch
+
+    @property
+    def fencing_token(self) -> FencingToken:
+        """The task id and this attempt's epoch, for external systems that can fence writes."""
+        return FencingToken(self._run.claimed.task_id, self._run.claimed.epoch)
 
     @property
     def failures(self) -> int:
@@ -152,7 +170,7 @@ class Context(_Base):
             while True:
                 run.check()
                 try:
-                    value = await _invoke(fn, timeout)
+                    value = await _invoke(run, fn, timeout)
                     break
                 except _NOT_RETRIED:
                     raise
@@ -192,7 +210,7 @@ class Context(_Base):
             await self._run.suspend(seq, name, wake_at, delay_ms)
 
 
-async def _invoke(fn: Callable[[], Any], timeout: float | None) -> Any:
+async def _invoke(run: Run, fn: Callable[[], Any], timeout: float | None) -> Any:
     if timeout is None:
         result = fn()
         return await result if inspect.isawaitable(result) else result
@@ -200,8 +218,9 @@ async def _invoke(fn: Callable[[], Any], timeout: float | None) -> Any:
     try:
         if inspect.iscoroutinefunction(fn):
             return await asyncio.wait_for(fn(), timeout)
-        ctx = contextvars.copy_context()
-        result = await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(None, ctx.run, fn), timeout)
+        tracked: Callable[[], Any] = functools.partial(_tracked, run, fn)
+        call = asyncio.get_running_loop().run_in_executor(None, contextvars.copy_context().run, tracked)
+        result = await asyncio.wait_for(call, timeout)
         if inspect.isawaitable(result):
             result = await asyncio.wait_for(result, max(0.0, deadline - time.monotonic()))
         return result
@@ -257,7 +276,7 @@ class SyncContext(_Base):
             while True:
                 run.check()
                 try:
-                    value = _invoke_sync(fn, timeout)
+                    value = _invoke_sync(run, fn, timeout)
                     break
                 except _NOT_RETRIED:
                     raise
@@ -296,11 +315,23 @@ class SyncContext(_Base):
 _helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-step")
 
 
-def _invoke_sync(fn: Callable[[], T], timeout: float | None) -> T:
+def _tracked(run: Run, fn: Callable[[], T]) -> T:
+    """A step function in a helper thread, which a timeout abandons rather than kills: it counts as
+    user code of the attempt while it runs, so the watchdog fences it like the handler, and it
+    doesn't start once the attempt may no longer act."""
+    run.lease.enter()
+    try:
+        run.check()
+        return fn()
+    finally:
+        run.lease.leave()
+
+
+def _invoke_sync(run: Run, fn: Callable[[], T], timeout: float | None) -> T:
     if timeout is None:
         result = fn()
     else:
-        future = _helpers.submit(contextvars.copy_context().run, fn)
+        future = _helpers.submit(contextvars.copy_context().run, _tracked, run, fn)
         try:
             result = future.result(timeout)
         except concurrent.futures.TimeoutError:

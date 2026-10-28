@@ -218,6 +218,68 @@ async def hold(ctx: Context, p: dict[str, Any]) -> str:
     return "held"
 
 
+# Handlers that don't stop when their lease is lost. Their effects are *not* guarded by
+# ensure_lease: each lands on its own direct connection, as a call to an external system would.
+# Epoch 1 works for ``secs`` and records a ``beat`` every 0.2 s; any later epoch returns at once.
+
+
+def effect(ctx: Context | SyncContext, phase: str) -> None:
+    ledger.record(FX_URL, f"{ctx.task_id}/work", phase, task_id=str(ctx.task_id), attempt=ctx.epoch)
+
+
+@app.task("stuck_sync", queue="stuck")
+def stuck_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
+    """A sync handler: a thread nothing can interrupt."""
+    effect(ctx, "start")
+    end = time.monotonic() + (float(p["secs"]) if ctx.epoch == 1 else 0)
+    while time.monotonic() < end:
+        time.sleep(0.2)
+        effect(ctx, "beat")
+    effect(ctx, "end")
+    return ctx.epoch
+
+
+@app.task("stuck_blocking", queue="stuck")
+async def stuck_blocking(ctx: Context, p: dict[str, Any]) -> int:
+    """An async handler that blocks the event loop: no cancellation can reach it."""
+    effect(ctx, "start")
+    end = time.monotonic() + (float(p["secs"]) if ctx.epoch == 1 else 0)
+    while time.monotonic() < end:
+        time.sleep(0.2)  # noqa: ASYNC251 - the point of the test
+        effect(ctx, "beat")
+    effect(ctx, "end")
+    return ctx.epoch
+
+
+@app.task("stuck_swallow", queue="stuck")
+async def stuck_swallow(ctx: Context, p: dict[str, Any]) -> int:
+    """An async handler that swallows every CancelledError."""
+    effect(ctx, "start")
+    end = time.monotonic() + (float(p["secs"]) if ctx.epoch == 1 else 0)
+    while time.monotonic() < end:
+        try:
+            await asyncio.sleep(0.2)
+        except asyncio.CancelledError:
+            effect(ctx, "cancelled")
+        effect(ctx, "beat")
+    effect(ctx, "end")
+    return ctx.epoch
+
+
+@app.task("swallow_once", queue="stuck")
+async def swallow_once(ctx: Context, p: dict[str, Any]) -> int:
+    """An async handler that swallows the first CancelledError and then waits again."""
+    effect(ctx, "start")
+    if ctx.epoch == 1:
+        try:
+            await asyncio.sleep(float(p["secs"]))
+        except asyncio.CancelledError:
+            effect(ctx, "cancelled")
+        await asyncio.sleep(float(p["secs"]))
+    effect(ctx, "end")
+    return ctx.epoch
+
+
 @dataclass
 class Order:
     order_id: str

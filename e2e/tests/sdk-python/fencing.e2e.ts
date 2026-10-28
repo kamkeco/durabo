@@ -111,8 +111,9 @@ test.describe('python sdk: leases', () => {
     await sleep(2_000);
     paused.resume();
     await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
-    // Never silent: the resumed worker says why it stopped...
-    await paused.waitForLine(/lease not renewed|lost the lease|lease is lost/, { timeoutMs: 5_000 });
+    // Never silent: the resumed worker says why it stopped. Its handler was still running past
+    // the local lease deadline, so the watchdog may get there first and end the process at once.
+    await paused.waitForLine(/lease not renewed|lost the lease|lease is lost|still running at its local lease deadline/, { timeoutMs: 5_000 });
     // ...and gets the time its step would have needed to "finish", if it weren't fenced.
     await sleep(3_000);
 
@@ -120,6 +121,8 @@ test.describe('python sdk: leases', () => {
     expect(late).toEqual([]);
     expect(await fxSummary(fx, id)).toEqual(RESUMED);
     expect(await taskRow(db, id)).toMatchObject({ result: { ok: true, epoch: 2 } });
-    expect(paused.running).toBe(true);
+    if (paused.running) return;
+    expect(paused.exitStatus?.code).toBe(70);
+    expect(paused.output()).toMatch(/CRITICAL ripresa\.worker: .* still running at its local lease deadline/);
   });
 });

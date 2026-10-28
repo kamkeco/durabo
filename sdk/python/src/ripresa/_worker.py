@@ -16,7 +16,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
@@ -41,7 +41,7 @@ from ._errors import (
     ValueProfileError,
     WorkerStopping,
 )
-from ._lease import Keeper, Lease
+from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._migrate import check_protocol
 from ._profile import MAX_BATCH, MAX_ERROR_BYTES, check_int, check_name, lease_ms
 from ._run import Run
@@ -74,6 +74,7 @@ class _Slot:
     lease: Lease
     runner: asyncio.Future[None] | None = None
     handler: asyncio.Future[Any] | None = None
+    warned: bool = False
 
 
 class Worker:
@@ -86,7 +87,12 @@ class Worker:
     * ``poll_interval``: the longest idle wait between claims, in seconds;
     * ``shutdown_grace``: how long running handlers get to finish after SIGTERM before their
       leases are released (a second signal skips it);
-    * ``pool_size``: connections on the event loop; ``threads``: threads for sync handlers.
+    * ``pool_size``: connections on the event loop; ``threads``: threads for sync handlers;
+    * ``stuck_handler``: what happens when user code of an attempt is still running at the
+      attempt's local lease deadline, after it was aborted. ``"exit"`` (the default) logs CRITICAL
+      and ends the process at once with exit status ``EXIT_STUCK_HANDLER`` (70), so no code of an
+      attempt runs once another worker can take its task over; every other attempt in the process
+      ends with it. ``"warn"`` only logs, and the handler may act after another worker took over.
     """
 
     def __init__(
@@ -103,6 +109,7 @@ class Worker:
         worker_id: uuid.UUID | None = None,
         handle_signals: bool = True,
         checkpoint_page: int = 500,
+        stuck_handler: StuckHandler = "exit",
     ) -> None:
         self.app = app
         names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
@@ -117,6 +124,10 @@ class Worker:
         self.worker_id = worker_id or uuid.uuid4()
         self.handle_signals = handle_signals
         self.checkpoint_page = check_int("checkpoint_page", checkpoint_page, 1, MAX_BATCH)
+        policy: object = stuck_handler
+        if policy not in ("exit", "warn"):
+            raise ValueError(f"stuck_handler must be 'exit' or 'warn', got {policy!r}")
+        self.stuck_handler: StuckHandler = stuck_handler
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
         self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
@@ -171,7 +182,9 @@ class Worker:
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
                     "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
             await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
-            self._keeper = Keeper(self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe)
+            self._keeper = Keeper(
+                self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler
+            )
             self._keeper.start()
             if self.handle_signals and threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):
@@ -181,8 +194,9 @@ class Worker:
                     except (NotImplementedError, RuntimeError):
                         pass
             wlog.info(
-                "worker %s started: queues=%s concurrency=%d lease=%.1fs connections=%d+1",
+                "worker %s started: queues=%s concurrency=%d lease=%.1fs connections=%d+1 stuck_handler=%s",
                 self.worker_id, ",".join(self.queues), self.concurrency, self.lease_ms / 1000, self.pool_size,
+                self.stuck_handler,
             )  # fmt: skip
             ticker = asyncio.ensure_future(self._tick_loop())
             await self._claim_loop()
@@ -307,6 +321,7 @@ class Worker:
         run = Run(self, claimed, lease)
         task = self.app.tasks.get(claimed.task)
         loop = asyncio.get_running_loop()
+        final = False  # the reported outcome ended the task: nobody can take it over
         try:
             try:
                 if task is None:
@@ -320,48 +335,62 @@ class Worker:
                 wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
                 value: Any
                 if task.is_async:
-                    handler: asyncio.Future[Any] = asyncio.ensure_future(task.fn(Context(run), payload))
+                    entry = _enter_async(run, task.fn, Context(run), payload)
+                    handler: asyncio.Future[Any] = asyncio.ensure_future(entry)
                     slot.handler = handler
                     value = await handler
                 else:
-                    call = functools.partial(contextvars.copy_context().run, task.fn, SyncContext(run, loop), payload)
+                    entry_sync = functools.partial(_enter_sync, run, task.fn, SyncContext(run, loop), payload)
+                    call = functools.partial(contextvars.copy_context().run, entry_sync)
                     value = await loop.run_in_executor(self._executor, call)
                 run.check()
                 result = encode(value, "result")
             except ControlFlow as flow:
-                await self._after(run, flow)
+                final = await self._after(run, flow)
                 return
             except asyncio.CancelledError:
+                if lease.running > 0:
+                    # The worker itself is going away while user code still runs: releasing the
+                    # lease would let another worker in at once. It expires instead.
+                    wlog.error(
+                        "task %s: stopped waiting for a handler that is still running; its lease will expire",
+                        run.task_id,
+                    )
+                    raise
                 if run.halt is None and lease.reason is None:
                     await self._finish_call(run, RELEASE, ())
                     raise
                 try:
                     run.check()
                 except ControlFlow as flow:
-                    await self._after(run, flow)
+                    final = await self._after(run, flow)
                 return
             except Exception as exc:  # noqa: BLE001 - whatever a handler raises fails the task
                 if run.halt is not None:
-                    await self._after(run, run.halt)
+                    final = await self._after(run, run.halt)
                 else:
-                    await self._fail(run, exc)
+                    final = await self._fail(run, exc)
                 return
             status = await self._finish_call(run, COMPLETE, (Jsonb(result),))
+            final = status == "ok"
             if status == "ok":
                 wlog.info("task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
         finally:
             assert self._keeper is not None and self._wake is not None
-            self._keeper.remove(claimed.task_id)
-            self._running.pop(claimed.task_id, None)
+            self._keeper.finish(lease, final)
+            if self._running.get(claimed.task_id) is slot:
+                del self._running[claimed.task_id]
             self._wake.set()
 
-    async def _after(self, run: Run, flow: ControlFlow) -> None:
+    async def _after(self, run: Run, flow: ControlFlow) -> bool:
+        """Reports what ended the attempt; True when that ended the task."""
         tid = run.task_id
         if isinstance(flow, Suspended):
             wlog.debug("task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
             if flow.acknowledged or await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
                 wlog.info("task %s cancelled", tid)
+                return True
         elif isinstance(flow, WorkerStopping):
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
@@ -372,8 +401,10 @@ class Worker:
             wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
         elif not isinstance(flow, Quarantined):
             wlog.error("task %s: unexpected control flow %r", tid, flow)
+        return False
 
-    async def _fail(self, run: Run, exc: Exception) -> None:
+    async def _fail(self, run: Run, exc: Exception) -> bool:
+        """Reports a handler's exception; True when that ended the task."""
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
         err = error_object(exc, limit=MAX_ERROR_BYTES // 2)
         try:
@@ -382,7 +413,7 @@ class Worker:
             wlog.error(
                 "task %s failed (%s: %s) and reporting it failed too: %s", run.task_id, type(exc).__name__, exc, db_exc
             )
-            return
+            return False
         row = rows[0] if rows else {}
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
         tid, attempt = run.task_id, run.claimed.epoch
@@ -398,6 +429,7 @@ class Worker:
             wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
         else:
             wlog.warning("task %s failed on attempt %d but the lease was already lost (%s)", tid, attempt, status)
+        return status in ("failed", "cancelled")
 
     async def _finish_call(self, run: Run, sql: Any, extra: tuple[Any, ...]) -> Any:
         try:
@@ -419,21 +451,32 @@ class Worker:
     # -- aborting and stopping -----------------------------------------------------------------
 
     def _abort_threadsafe(self, lease: Lease) -> None:
+        """Called by the lease threads, again every 100 ms until the handler ends; at most one call
+        waits for the event loop at a time, however long a handler blocks it."""
         loop = self._loop
-        if loop is not None:
-            try:
-                loop.call_soon_threadsafe(self._abort, lease)
-            except RuntimeError:
-                pass
+        if loop is None or lease.abort_queued:
+            return
+        lease.abort_queued = True
+        try:
+            loop.call_soon_threadsafe(self._abort, lease)
+        except RuntimeError:
+            lease.abort_queued = False
 
     def _abort(self, lease: Lease) -> None:
+        lease.abort_queued = False
         slot = self._running.get(lease.task_id)
         if slot is None or slot.lease is not lease:
             return
-        if slot.handler is not None and not slot.handler.done():
-            slot.handler.cancel()
-        elif slot.runner is not None and slot.handler is None and lease.reason in ("lost", "deadline"):
-            wlog.warning("task %s: its sync handler keeps running until its next durable call", lease.task_id)
+        if slot.handler is not None:
+            if not slot.handler.done():
+                slot.handler.cancel()  # again and again: a handler may catch CancelledError
+        elif lease.running > 0 and not slot.warned and lease.reason in ("lost", "deadline"):
+            slot.warned = True
+            wlog.warning(
+                "task %s: its sync handler can't be interrupted: its next durable call raises, and the process ends"
+                " (exit status %d) if it is still running at the local lease deadline",
+                lease.task_id, EXIT_STUCK_HANDLER,
+            )  # fmt: skip
 
     def _request_stop(self) -> None:
         assert self._wake is not None and self._force is not None
@@ -464,12 +507,22 @@ class Worker:
         leftover = [s for s in self._running.values() if s.runner is not None and not s.runner.done()]
         for slot in leftover:
             slot.lease.mark("stopping")
-            slot.lease.take_abort()
-            target = slot.handler if slot.handler is not None and not slot.handler.done() else slot.runner
-            if target is not None:
-                target.cancel()
+            slot.lease.take_abort()  # the watchdog delivers it again until the handler ends
+            if slot.handler is not None:
+                if not slot.handler.done():
+                    slot.handler.cancel()
+            elif slot.lease.running == 0 and slot.runner is not None:
+                slot.runner.cancel()  # a sync handler that hasn't started, or SDK work
         if leftover:
             await asyncio.wait([s.runner for s in leftover if s.runner is not None], timeout=5.0)
+        for slot in list(self._running.values()):
+            if slot.lease.running > 0 and self._keeper is not None:
+                # Never released while it runs: the lease expires, and the watchdog ends the
+                # process at its local deadline if the handler is still running then.
+                wlog.error(
+                    "task %s: its handler ignores the shutdown; its lease is no longer renewed", slot.lease.task_id
+                )
+                self._keeper.finish(slot.lease)
         if ticker is not None:
             ticker.cancel()
         try:
@@ -483,3 +536,26 @@ class Worker:
         if self._executor is not None:
             self._executor.shutdown(wait=False, cancel_futures=True)
         wlog.info("worker %s stopped", self.worker_id)
+
+
+# The first frames of a handler: the lease counts its user code as running from here until it ends,
+# so the watchdog can fence a handler that doesn't stop, and nothing runs once the attempt may no
+# longer act (a sync handler can wait in the executor's queue).
+
+
+async def _enter_async(run: Run, fn: Callable[..., Awaitable[Any]], ctx: Context, payload: Any) -> Any:
+    run.lease.enter()
+    try:
+        run.check()
+        return await fn(ctx, payload)
+    finally:
+        run.lease.leave()
+
+
+def _enter_sync(run: Run, fn: Callable[..., Any], ctx: SyncContext, payload: Any) -> Any:
+    run.lease.enter()
+    try:
+        run.check()
+        return fn(ctx, payload)
+    finally:
+        run.lease.leave()

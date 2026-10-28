@@ -22,17 +22,18 @@ class Order:
 
 @app.task("charge", queue="orders", max_attempts=5)
 async def charge(ctx: ripresa.Context, order: Order) -> int:
-    key = ctx.idempotency_key("charge")                   # stable across retries
+    key = ctx.idempotency_key("charge")  # stable across retries
     charged = await ctx.step("charge", lambda: call_payment_api(order, key))
-    await ctx.sleep(60)                                   # durable: the worker lets go of the task
+    await ctx.sleep(60)  # durable: the worker lets go of the task
     await ctx.step("email", lambda: send_receipt(order))
     return charged
 
 
 async def main() -> None:
-    await app.migrate()                                   # installs the engine if absent
-    ref = await charge.enqueue(Order("o-1", 1250))        # checked against the handler's types
+    await app.migrate()  # installs the engine if absent
+    ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
     print(await ref.result(timeout=120))
+
 
 # In a worker process:  asyncio.run(app.worker(concurrency=16).run())
 ```
@@ -61,8 +62,13 @@ producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.res
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
   clock decides when the task wakes, on any worker.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
+- `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An
+  external system that keeps the highest epoch it has seen per task id and refuses older ones
+  fences out an attempt that outlived its lease, which nothing on the worker's side can do.
 - `ctx.ensure_lease()`: raises `LeaseLost` once this attempt may no longer act. Call it right before
-  an external side effect: after a long pause it fails *before* the effect.
+  an external side effect: after a long pause it fails *before* the effect. It narrows the window
+  but can't close it (the effect can still be in flight when the lease runs out), so external
+  effects need an idempotency key, or the fencing token, to be safe.
 - Raise `ripresa.NonRetryable` to fail a task without retrying.
 - Durable operations are numbered in program order. A replay that meets a different operation at
   a number quarantines the task, with the difference in its error. So does a payload or a
@@ -74,7 +80,7 @@ producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.res
 ## Workers
 
 `app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
-pool_size=None, threads=None)`:
+pool_size=None, threads=None, stuck_handler="exit")`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
@@ -82,12 +88,27 @@ pool_size=None, threads=None)`:
 - **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
-  lease, measured from when the last successful renew was sent, even when `renew` hangs; it also
-  shuts down the renewal socket of a call that hangs longer than its timeout. A lost lease, a
-  cancellation request and the local deadline all abort the handler (cancelled `cancel_requested`
-  tasks are acknowledged).
+  lease, measured from when the last successful claim or renew was sent, even when `renew` hangs;
+  it also shuts down the renewal socket of a call that hangs longer than its timeout. A lost lease,
+  a cancellation request and the local deadline all abort the handler (cancelled `cancel_requested`
+  tasks are acknowledged). An async handler is cancelled again every 100 ms until it ends, so
+  catching `CancelledError` once doesn't keep it running.
+- **Handlers that don't stop are fenced by ending the process.** Some can't be stopped: a sync
+  handler (a thread), an async handler that blocks the event loop, one that swallows every
+  `CancelledError`, a step abandoned by its `timeout`. If user code of an aborted attempt is still
+  running at the attempt's *local lease deadline* (the lease, measured from before the last
+  successful claim or renew was sent, less 5 % of it, 0.1 s to 1 s), the watchdog logs CRITICAL
+  and ends the process at once with `os._exit(ripresa.EXIT_STUCK_HANDLER)`, exit status **70**: no
+  `finally` blocks, no atexit handlers. The database can't let another worker take the task over
+  before that deadline, so no code of the old attempt runs once another worker can. The cost:
+  every other attempt in the process ends too, mid-flight, and its lease expires (it counts as a
+  lost lease and runs again elsewhere); run workers under a supervisor that restarts them.
+  `stuck_handler="warn"` logs CRITICAL instead and lets the handler run on, at your risk. The
+  watchdog is a Python thread: C code that holds the GIL longer than the margin delays it.
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
-  then releases their leases without using up attempts. A second signal skips the grace period.
+  then aborts them and releases their leases without using up attempts. A second signal skips the
+  grace period. A handler still running 5 s after the abort keeps its lease unreleased: it is no
+  longer renewed, and the watchdog ends the process at its local deadline.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
   `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
   one dedicated connection in the renewal thread. The producer API has its own small pool (4).
@@ -106,10 +127,11 @@ a stderr handler at INFO. The connection pools log reconnections under `psycopg.
 ## Known limits of this slice
 
 - An async handler that blocks the event loop (or spins the CPU) can't be interrupted until it
-  yields; its lease stays renewed, and `ensure_lease()` and every durable call still fence it. It
-  also delays every other handler on that worker.
-- A sync handler can't be interrupted: after its lease is lost its next durable call raises, and the
-  worker process can't exit until the handler's thread returns.
+  yields; its lease stays renewed while renewals succeed, and it delays every other handler on that
+  worker. Without renewals, the process ends at the local lease deadline (see above).
+- A step abandoned by its `timeout` keeps running in its thread. The watchdog fences it like a
+  handler, but an outcome that frees the task before the local lease deadline (a failure retried
+  at once, a short sleep) doesn't wait for it.
 - Behind a transaction-mode pooler: the timeouts travel in the `options` startup parameter, which
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.

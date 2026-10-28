@@ -16,7 +16,7 @@ await app.worker(concurrency=8).run()   # in a worker process
 
 from ._app import App, SyncApp
 from ._conn import PROTOCOL, SDK_VERSION, enable_logging
-from ._context import Context, SyncContext
+from ._context import Context, FencingToken, SyncContext
 from ._errors import (
     Cancelled,
     CodecError,
@@ -36,6 +36,7 @@ from ._errors import (
     ValueProfileError,
     WorkerStopping,
 )
+from ._lease import EXIT_STUCK_HANDLER
 from ._profile import RetryPolicy
 from ._sql import CancelOutcome, TaskInfo, TaskState
 from ._task import EnqueueItem, EnqueueOptions, SyncTask, SyncTaskRef, Task, TaskRef
@@ -44,6 +45,7 @@ from ._worker import Worker
 __version__ = SDK_VERSION
 
 __all__ = [
+    "EXIT_STUCK_HANDLER",
     "PROTOCOL",
     "App",
     "CancelOutcome",
@@ -53,6 +55,7 @@ __all__ = [
     "ControlFlow",
     "EnqueueItem",
     "EnqueueOptions",
+    "FencingToken",
     "LeaseLost",
     "NonRetryable",
     "Nondeterminism",
