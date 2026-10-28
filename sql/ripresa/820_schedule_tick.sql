@@ -305,8 +305,10 @@ begin
     from unnest(v_plans) as p);
 end $$;
 
--- Handles a schedule that tick couldn't fire. A key another transaction holds (55P03) leaves its
--- occurrence due, rechecked a second later: 'contended'. Anything else quarantines the schedule,
+-- Handles a schedule that tick couldn't fire. A full queue (RP001) or a key another transaction
+-- holds (55P03) isn't the schedule's fault: it stays active with its occurrence due, rechecked
+-- after a tenth of the time the occurrence has been due, 1 to 10 seconds: 'backpressure' or
+-- 'contended'. Anything else quarantines the schedule,
 -- recording the error: 'quarantined'. When its row can't even be updated, it is parked
 -- (ripresa.schedule_parked: passed over until a backoff of 1 s, doubling to an hour, runs out) and
 -- the error recorded in ripresa.maintenance_errors: 'parked'; failing that too, 'error'. Opens at
@@ -318,9 +320,12 @@ as $$
 begin
   begin
     delete from ripresa.schedule_parked as k where k.name = p_name;
-    if p_sqlstate = '55P03' then
-      update ripresa.schedules as s set due_at = ripresa.add_ms(p_now, 1000) where s.name = p_name;
-      return 'contended';
+    if p_sqlstate in ('RP001', '55P03') then
+      update ripresa.schedules as s set
+        due_at = ripresa.add_ms(p_now, least(greatest(ripresa.ms_between(
+          coalesce(least(s.next_fire_at, s.pending_fire_at), p_now), p_now) / 10, 1000), 10000))
+      where s.name = p_name;
+      return case p_sqlstate when 'RP001' then 'backpressure' else 'contended' end;
     end if;
     update ripresa.schedules as s set
       state = 'quarantined', updated_at = p_now,
@@ -386,6 +391,7 @@ declare
   v_outcome text;
   v_quarantined int := 0;
   v_contended int := 0;
+  v_backpressure int := 0;
   v_parked int := 0;
   v_errors int := 0;
   v_batches int := 0;
@@ -442,6 +448,7 @@ begin
           case v_outcome
             when 'quarantined' then v_quarantined := v_quarantined + 1;
             when 'contended' then v_contended := v_contended + 1;
+            when 'backpressure' then v_backpressure := v_backpressure + 1;
             when 'parked' then v_parked := v_parked + 1; v_errors := v_errors + 1;
             else v_errors := v_errors + 1;
           end case;
@@ -471,7 +478,7 @@ begin
                            order by k.until limit 1));
   return jsonb_build_object(
       'processed', (v_counts ->> 'processed')::int, 'quarantined', v_quarantined, 'errors', v_errors,
-      'contended', v_contended, 'parked', v_parked,
+      'contended', v_contended, 'backpressure', v_backpressure, 'parked', v_parked,
       'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
       'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
       'subxacts', v_subxacts,
