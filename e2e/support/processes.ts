@@ -173,6 +173,9 @@ export class ManagedProcess {
     this.exited = new Promise((resolve) => {
       child.on('exit', (code, signal) => {
         this.#exit = { code, signal };
+        // Marking the group gone as early as possible keeps a later signal from ever reaching
+        // another group that reused the id.
+        if (!isAlive(this.pid)) this.#markGone();
         this.#notify();
         resolve(this.#exit);
       });
@@ -369,15 +372,19 @@ export class ManagedProcess {
     for (;;) {
       if (this.#gone) return true;
       if (this.#exit !== undefined && !isAlive(this.pid)) {
-        this.#gone = true;
-        this.#paused = false;
-        live.delete(this);
-        reaper.unregister(this.pid);
+        this.#markGone();
         return true;
       }
       if (Date.now() >= deadline) return false;
       await sleep(10);
     }
+  }
+
+  #markGone(): void {
+    this.#gone = true;
+    this.#paused = false;
+    live.delete(this);
+    reaper.unregister(this.pid);
   }
 
   #error(what: string): Error {

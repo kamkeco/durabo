@@ -75,8 +75,15 @@ function reasonOf(error: unknown): string {
 }
 
 // Once the server has been found unreachable, every later test of this process fails at once with
-// the same message instead of waiting for its own connect timeout.
+// the same message instead of waiting for its own connect timeout. Only for failures that won't go
+// away by themselves: a full server ("too many clients") is worth another try.
 let unreachable: Error | undefined;
+
+function isPermanent(error: unknown): boolean {
+  const err = error as Error & { code?: string; errors?: { code?: string }[] };
+  const code = err.code ?? err.errors?.[0]?.code ?? '';
+  return /^E[A-Z]+$/.test(code) || /timeout/i.test(err.message ?? '') || ['28P01', '28000', '3D000'].includes(code);
+}
 
 async function connectAdmin(): Promise<pg.Client> {
   if (unreachable !== undefined) throw unreachable;
@@ -95,8 +102,9 @@ async function connectAdmin(): Promise<pg.Client> {
         ? 'scripts/e2e.sh starts it with scripts/dev-postgres.sh, which needs Docker running; ' +
           'or point RIPRESA_TEST_ADMIN_URL at another PostgreSQL 16+ server'
         : 'check RIPRESA_TEST_ADMIN_URL';
-    unreachable = new Error(`cannot reach the test PostgreSQL at ${redactUrl(ADMIN_URL)}: ${reasonOf(error)}. ${hint}.`);
-    throw unreachable;
+    const failure = new Error(`cannot reach the test PostgreSQL at ${redactUrl(ADMIN_URL)}: ${reasonOf(error)}. ${hint}.`);
+    if (isPermanent(error)) unreachable = failure;
+    throw failure;
   }
 }
 
