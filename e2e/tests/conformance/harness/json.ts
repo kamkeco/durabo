@@ -110,14 +110,27 @@ export function canonicalNumber(text: string): string {
   return negative ? `-${out}` : out;
 }
 
+/**
+ * A JSON string in which every character a reviewer couldn't see or tell apart is escaped:
+ * controls, format characters (BOM, bidi marks), line and paragraph separators, combining marks
+ * (so "e" + U+0301 doesn't pass for "é"), private-use and unassigned code points.
+ */
+export function jsonString(text: string): string {
+  return JSON.stringify(text).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Mn}\p{Co}\p{Cn}]/gu, (ch) =>
+    [...ch].map((c) => {
+      const units = c.length === 2 ? [c.charCodeAt(0), c.charCodeAt(1)] : [c.charCodeAt(0)];
+      return units.map((u) => `\\u${u.toString(16).padStart(4, '0')}`).join('');
+    }).join(''));
+}
+
 /** Compact JSON with keys in code-point order and numbers in canonical form. */
 export function canonical(value: Json): string {
   if (value === null || typeof value === 'boolean') return String(value);
-  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'string') return jsonString(value);
   if (value instanceof Num) return canonicalNumber(value.text);
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k]!)}`).join(',')}}`;
+  return `{${keys.map((k) => `${jsonString(k)}:${canonical(value[k]!)}`).join(',')}}`;
 }
 
 /** Converts a plain JS value (from JSON.parse or pg) to Json; numbers must be exact. */
@@ -154,7 +167,7 @@ export function sameJson(a: Json, b: Json): boolean {
 /** One golden line: a top-level object keeps the writer's key order (call before args); values inside are canonical. */
 export function canonicalLine(value: Json): string {
   if (!isObject(value)) return canonical(value);
-  return `{${Object.keys(value).map((k) => `${JSON.stringify(k)}:${canonical(value[k]!)}`).join(',')}}`;
+  return `{${Object.keys(value).map((k) => `${jsonString(k)}:${canonical(value[k]!)}`).join(',')}}`;
 }
 
 /**

@@ -11,7 +11,7 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
 import {
-  type Command, durationMs, encodeTagged, type HandlerOutcome, type Instruction, type KillPoint, PROTOCOL,
+  type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, PROTOCOL,
   Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
@@ -315,6 +315,13 @@ export class SqlRunner {
           }
           case 'sleep': {
             await flush();
+            // Arguments are checked before the operation takes a sequence number: one the value
+            // profile refuses takes none, so a replay meets the same operations at the same numbers.
+            const args = this.sleepArgs(ins);
+            if (args instanceof ValueProfileError) {
+              this.rejectedOp(lease, attempt, op, ins, args);
+              break;
+            }
             const replay = stored.get(seq);
             if (replay !== undefined) {
               if (replay.kind !== 'sleep' || replay.name !== name) return this.diverged(lease, seq, 'sleep', name!, replay);
@@ -322,8 +329,7 @@ export class SqlRunner {
               break; // the engine woke the task, so the sleep is over
             }
             // An operation the value profile refuses takes no sequence number (conformance/README.md).
-            const outcome = await this.sleep(lease, seq, ins, op, attempt, abort.signal);
-            if (outcome === 'rejected') break;
+            const outcome = await this.sleep(lease, seq, ins, args, op, attempt, abort.signal);
             seq++;
             if (outcome !== undefined) return outcome;
             break;
@@ -437,27 +443,24 @@ export class SqlRunner {
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
-  /** A durable sleep: one call writes the checkpoint, schedules the task and ends the lease. */
-  async sleep(lease: Lease, seq: number, ins: Instruction, op: number, attempt: number, signal: AbortSignal): Promise<HandlerOutcome | 'rejected' | undefined> {
-    const name = ins.name as string;
-    let wakeAt: string | null = null;
-    let delay: number | string | null = null;
+  /** A sleep's wake time or delay, or the value-profile error that refuses it. */
+  sleepArgs(ins: Instruction): { wakeAt: string | null; delay: number | null } | ValueProfileError {
     try {
-      if (ins.until !== undefined) wakeAt = String(ins.until);
-      else delay = durationMs(ins.delay_ms, 'delay_ms');
+      if (ins.until !== undefined) return { wakeAt: instant(ins.until, 'until'), delay: null };
+      return { wakeAt: null, delay: durationMs(ins.delay_ms, 'delay_ms') };
     } catch (error) {
-      if (error instanceof ValueProfileError) return this.rejectedOp(lease, attempt, op, ins, error);
+      if (error instanceof ValueProfileError) return error;
       throw error;
     }
+  }
+
+  /** A durable sleep: one call writes the checkpoint, schedules the task and ends the lease. */
+  async sleep(lease: Lease, seq: number, ins: Instruction, args: { wakeAt: string | null; delay: number | null }, op: number, attempt: number,
+    signal: AbortSignal): Promise<HandlerOutcome | undefined> {
+    const name = ins.name as string;
     await this.checkpointGate('before_sleep', lease, attempt, signal, op, name);
-    let row: { status: string; wake_at: string | null };
-    try {
-      [row] = (await this.call<{ status: string; wake_at: string | null }>(
-        'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, wakeAt, delay])) as [typeof row];
-    } catch (error) {
-      if (!sqlstate(error)?.startsWith('22')) throw error;
-      return this.rejectedOp(lease, attempt, op, ins, error as Error);
-    }
+    const [row] = (await this.call<{ status: string; wake_at: string | null }>(
+      'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, args.wakeAt, args.delay])) as [{ status: string; wake_at: string | null }];
     if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
     if (row.status === 'conflict') {
       const stored = (await this.loadCheckpoints(lease.taskId)).get(seq)!;

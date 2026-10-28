@@ -8,8 +8,22 @@ import type { WireCall } from './wire.ts';
 
 /** Calls about the session or about time, never about one task's progress (rule 3). */
 const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task']);
+/**
+ * Producer calls (rule 2): the runner's client API, driven by the script. They run concurrently with
+ * the worker's own calls for the same task, so the two are kept as separate lists, each in order.
+ */
+export const PRODUCER_CALLS = new Set(['enqueue', 'enqueue_many', 'cancel', 'resume', 'put_queue']);
 /** Lease-owned calls: (p_task_id, p_epoch, p_lease_token) become one `lease` field (rule 5). */
 const LEASE_ARGS = ['p_task_id', 'p_epoch', 'p_lease_token'];
+/** Option objects: absent, SQL NULL and {} are the same, and a member whose value is null counts as absent. */
+const OPTION_ARGS = new Set(['p_options', 'p_info']);
+
+function withoutNulls(value: Json): Json {
+  if (value === null) return obj([]);
+  if (!isObject(value)) return value;
+  return obj(Object.entries(value).filter(([, v]) => v !== null));
+}
+
 /** Arguments that depend on the worker, not the scenario (rule 6). */
 const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq']);
 /**
@@ -116,13 +130,13 @@ function answer(call: WireCall, fn: string): Json {
  * Builds each task's trace from the proxy's record. Returns the traces by alias and the leases the
  * claims handed out (`alias@epoch` by token), which histories don't need but failures print.
  */
-export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<string, Json[]> {
-  const traces = new Map<string, Json[]>();
+export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<string, { producer: Json[]; worker: Json[] }> {
+  const traces = new Map<string, { producer: Json[]; worker: Json[] }>();
   const leases = new Map<string, Lease>();
   const push = (alias: string, entry: JsonObject): void => {
-    const list = traces.get(alias) ?? [];
-    list.push(entry);
-    traces.set(alias, list);
+    const lists = traces.get(alias) ?? { producer: [], worker: [] };
+    (PRODUCER_CALLS.has(String(entry.call)) ? lists.producer : lists.worker).push(entry);
+    traces.set(alias, lists);
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
     if (!call.done) continue; // rule 9: no answer, so it may never have run
@@ -145,7 +159,12 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       const args: Array<[string, Json]> = [];
       for (const [name, arg] of parsed.args) {
         if (LEASE_ARGS.includes(name) || DROPPED_ARGS.has(name)) continue;
-        let value = typed(arg.type, textOf(arg) ?? null, ctx, leases);
+        const text = textOf(arg) ?? null;
+        // Rule 6: SQL NULL means the parameter's default, so it is left out, except for JSON, where
+        // the contract stores it as JSON null (and an option object as {}).
+        if (text === null && arg.type !== 'jsonb' && arg.type !== 'json') continue;
+        let value = typed(arg.type, text, ctx, leases);
+        if (OPTION_ARGS.has(name)) value = withoutNulls(value);
         if (name === 'p_error' || name === 'p_reason') value = normalizeError(value, ctx.knownErrors);
         if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value, ctx.knownErrors);
         args.push([name.replace(/^p_/, ''), value]);
@@ -171,11 +190,17 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       }
       if (fn === 'checkpoints') {
         // Rule 4: page size and prefetching vary; one entry per run of reads.
-        const last = traces.get(alias)?.at(-1);
+        const last = traces.get(alias)?.worker.at(-1);
         if (isObject(last) && last.call === 'checkpoints') continue;
         push(alias, obj([['call', 'checkpoints']]));
         continue;
       }
+      for (const name of OPTION_ARGS) {
+        const short = name.replace(/^p_/, '');
+        const sig = ctx.signatures.get(fn)?.[0];
+        if (sig?.params.some((p) => p.name === name) && !args.some(([k]) => k === short)) args.push([short, obj([])]);
+      }
+      args.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       entry.push(['args', obj(args)], ['result', answer(call, fn)]);
       push(alias, obj(entry));
     }

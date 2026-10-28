@@ -288,8 +288,16 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const traces = buildTraces(recording.calls, { signatures, aliases, knownErrors });
   const tasks: Array<[string, Json]> = [];
   for (const alias of Object.keys(scenario.tasks)) {
+    const owner = aliases.get(ids.get(alias) ?? '');
+    if (owner !== undefined && owner !== alias) {
+      tasks.push([alias, obj([['same_task_as', owner]])]);
+      continue;
+    }
     const history = await readHistory(session, ids.get(alias), alias, effects, knownErrors);
-    if (scenario.ignore.trace === undefined) history.trace = traces.get(alias) ?? [];
+    if (scenario.ignore.trace === undefined) {
+      history.producer_calls = traces.get(alias)?.producer ?? [];
+      history.worker_calls = traces.get(alias)?.worker ?? [];
+    }
     for (const field of Object.keys(scenario.ignore)) delete history[field];
     tasks.push([alias, history]);
   }
@@ -298,7 +306,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
   for (const v of violations) problems.push(`state predicate broken (T18): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
   for (const [alias, trace] of traces) {
-    if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${trace.map(canonical).join('; ')}`);
+    if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${[...trace.producer, ...trace.worker].map(canonical).join('; ')}`);
   }
   return { problems, actual, events };
 }

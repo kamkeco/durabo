@@ -4,6 +4,7 @@
   "id": "recovery/kill-after-sleep",
   "title": "killed after a durable sleep committed: no attempt is lost, the next worker wakes it",
   "guarantees": [
+    "recovery",
     "T10",
     "T11",
     "T8"

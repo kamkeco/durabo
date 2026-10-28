@@ -4,6 +4,7 @@
   "id": "recovery/kill-before-complete",
   "title": "killed before completing: the next attempt replays both steps and completes",
   "guarantees": [
+    "recovery",
     "T9",
     "T11"
   ],

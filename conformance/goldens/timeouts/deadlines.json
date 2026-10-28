@@ -1,0 +1,90 @@
+{
+  "scenario": "timeouts/deadlines",
+  "tasks": {
+    "t-start-zero": {
+      "state": "failed",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"deadline":"start","message":"the task passed its start deadline","type":"deadline_exceeded"},
+      "transitions": [
+        "enqueued ready",
+        "ready → failed"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-total-zero": {
+      "state": "failed",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"deadline":"total","message":"the task passed its total deadline","type":"deadline_exceeded"},
+      "transitions": [
+        "enqueued ready",
+        "ready → failed"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-total-century": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"deadlines":{"total_ms":3153600000000}},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-total-century@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-total-century@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    },
+    "t-start-negative": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-run-nan": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-progress-infinite": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-total-too-long": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-run-fraction": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

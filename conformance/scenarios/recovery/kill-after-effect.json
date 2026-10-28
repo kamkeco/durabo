@@ -4,6 +4,7 @@
   "id": "recovery/kill-after-effect",
   "title": "killed after a step's effect, before its checkpoint: the effect happens again (at least once), the checkpoint once",
   "guarantees": [
+    "recovery",
     "T9",
     "T11",
     "T21"

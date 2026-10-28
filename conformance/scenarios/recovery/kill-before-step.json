@@ -4,6 +4,7 @@
   "id": "recovery/kill-before-step",
   "title": "killed before a step's body: the step runs once, on the next attempt",
   "guarantees": [
+    "recovery",
     "T9",
     "T11"
   ],

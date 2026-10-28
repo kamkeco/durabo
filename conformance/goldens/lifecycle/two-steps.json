@@ -17,20 +17,22 @@
         {"attempt":1,"outcome":"succeeded"}
       ],
       "checkpoints": [
-        {"attempt":1,"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},
-        {"attempt":1,"kind":"step","name":"charge","seq":1,"value":{"ok":4200}}
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"12A"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"charge","value":{"ok":4200},"attempt":1}
       ],
       "effects": [
-        {"attempt":1,"op":0,"step":"reserve"},
-        {"attempt":1,"op":1,"step":"charge"}
+        {"step":"reserve","op":0,"attempt":1},
+        {"step":"charge","op":1,"attempt":1}
       ],
-      "trace": [
-        {"args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"call":"enqueue","result":"created"},
-        {"args":{"queue":"q"},"call":"claim","result":"t1@1"},
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
         {"call":"checkpoints"},
-        {"args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"call":"put_checkpoint","lease":"t1@1","result":"stored"},
-        {"args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"call":"put_checkpoint","lease":"t1@1","result":"stored"},
-        {"args":{"result":{"booked":true}},"call":"complete","lease":"t1@1","result":"ok"}
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"result":"stored"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"booked":true}},"result":"ok"}
       ]
     }
   }

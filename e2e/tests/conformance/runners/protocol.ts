@@ -3,9 +3,15 @@
 // JSON object per line, and its logs to stderr. Any TypeScript runner can reuse this file; a
 // runner in another language implements the same few messages.
 
-import { createInterface } from 'node:readline';
-
 export const PROTOCOL = 1;
+
+/**
+ * One message as one line: JSON with U+2028 and U+2029 escaped, since JSON allows them raw but
+ * line readers in several languages (Node's readline among them) end a line there.
+ */
+export function frame(message: unknown): string {
+  return `${JSON.stringify(message).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}\n`;
+}
 
 export type Instruction = { op: string; [key: string]: unknown };
 
@@ -50,26 +56,37 @@ export class Protocol {
   #onCommand: (command: Command) => void = () => {};
 
   constructor() {
-    const lines = createInterface({ input: process.stdin });
-    lines.on('line', (line) => {
-      if (line.trim() === '') return;
-      let command: Command;
-      try {
-        command = JSON.parse(line) as Command;
-      } catch {
-        this.emit({ event: 'fatal', message: `not a JSON command: ${line.slice(0, 200)}` });
-        return;
+    // Lines end at \n only (see frame()).
+    let buffer = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk: string) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        this.#receive(line);
       }
-      if (command.type === 'continue') {
-        const resume = this.#waiting.get(command.id);
-        this.#waiting.delete(command.id);
-        resume?.();
-        return;
-      }
-      this.#onCommand(command);
     });
     // The suite closing stdin means it is gone: so is the runner.
-    lines.on('close', () => process.exit(0));
+    process.stdin.on('end', () => process.exit(0));
+  }
+
+  #receive(line: string): void {
+    if (line.trim() === '') return;
+    let command: Command;
+    try {
+      command = JSON.parse(line) as Command;
+    } catch {
+      this.emit({ event: 'fatal', message: `not a JSON command: ${line.slice(0, 200)}` });
+      return;
+    }
+    if (command.type === 'continue') {
+      const resume = this.#waiting.get(command.id);
+      this.#waiting.delete(command.id);
+      resume?.();
+      return;
+    }
+    this.#onCommand(command);
   }
 
   onCommand(handler: (command: Command) => void): void {
@@ -77,7 +94,7 @@ export class Protocol {
   }
 
   emit(event: Record<string, unknown>): void {
-    process.stdout.write(`${JSON.stringify(event)}\n`);
+    process.stdout.write(frame(event));
   }
 
   /** Reports a kill point and returns once the suite says go on. The suite may kill us instead. */
@@ -145,17 +162,34 @@ function encodeObject(value: Record<string, unknown>, path: string, literal: boo
   return `{${members.join(',')}}`;
 }
 
-/** A duration in milliseconds from the tagged encoding, or a ValueProfileError for NaN and infinities. */
-export function durationMs(value: unknown, path: string): number | string {
-  if (typeof value === 'number') return value;
-  if (value !== null && typeof value === 'object') {
+const MAX_DURATION_MS = 3_153_600_000_000; // 100 years (contract section 4)
+const MIN_INSTANT = Date.parse('1970-01-01T00:00:00Z');
+const MAX_INSTANT = Date.parse('9999-12-31T00:00:00Z');
+
+/**
+ * A duration in milliseconds from the tagged encoding, checked against the value profile here,
+ * before the operation takes a sequence number: an integer from 0 to 100 years.
+ */
+export function durationMs(value: unknown, path: string): number {
+  let text: string | undefined;
+  if (typeof value === 'number') text = String(value);
+  else if (value !== null && typeof value === 'object') {
     const tagged = value as Record<string, unknown>;
-    if (typeof tagged.$int === 'string') return tagged.$int;
-    if (typeof tagged.$float === 'string') {
-      const n = Number(tagged.$float);
-      if (!Number.isFinite(n)) throw new ValueProfileError(`${path}: ${tagged.$float} is not a duration`);
-      return tagged.$float;
-    }
+    text = typeof tagged.$int === 'string' ? tagged.$int : typeof tagged.$float === 'string' ? tagged.$float : undefined;
   }
-  throw new ValueProfileError(`${path}: not a duration`);
+  const n = Number(text);
+  if (text === undefined || !Number.isInteger(n) || n < 0 || n > MAX_DURATION_MS) {
+    throw new ValueProfileError(`${path}: must be an integer from 0 to ${MAX_DURATION_MS}, not ${text ?? 'that'}`);
+  }
+  return n;
+}
+
+/** An absolute time: ISO 8601 with Z or an offset, from 1970-01-01 to 9999-12-31 (contract section 4). */
+export function instant(value: unknown, path: string): string {
+  const text = typeof value === 'string' ? value : '';
+  const ms = Date.parse(text);
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$/.test(text) || Number.isNaN(ms) || ms < MIN_INSTANT || ms > MAX_INSTANT) {
+    throw new ValueProfileError(`${path}: must be ISO 8601 with Z or an offset, from 1970-01-01 to 9999-12-31`);
+  }
+  return text;
 }

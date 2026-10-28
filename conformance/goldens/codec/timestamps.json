@@ -1,0 +1,95 @@
+{
+  "scenario": "codec/timestamps",
+  "tasks": {
+    "t-offset": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"run_at":"2030-01-01T02:00:00+02:00"},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-offset@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-offset@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    },
+    "t-epoch": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"run_at":"1970-01-01T00:00:00Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-epoch@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-epoch@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    },
+    "t-last-day": {
+      "state": "scheduled",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued scheduled"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"run_at":"9999-12-31T00:00:00Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": []
+    },
+    "t-after-last": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-before-epoch": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-no-offset": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-not-a-time": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

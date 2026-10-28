@@ -18,12 +18,14 @@
       ],
       "checkpoints": [],
       "effects": [],
-      "trace": [
+      "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"},
+        {"call":"cancel","args":{},"result":"already_finished"}
+      ],
+      "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
         {"call":"checkpoints"},
-        {"call":"complete","lease":"t1@1","args":{"result":1},"result":"ok"},
-        {"call":"cancel","args":{},"result":"already_finished"}
+        {"call":"complete","lease":"t1@1","args":{"result":1},"result":"ok"}
       ]
     }
   }

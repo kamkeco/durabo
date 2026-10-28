@@ -20,8 +20,10 @@
       "effects": [
         {"step":"reserve","op":0,"attempt":1}
       ],
-      "trace": [
-        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"},
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
         {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"}

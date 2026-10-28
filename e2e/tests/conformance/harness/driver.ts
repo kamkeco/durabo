@@ -56,7 +56,8 @@ export class RunnerProcess {
   }
 
   send(command: Record<string, unknown>): void {
-    if (this.proc.running) this.proc.write(`${JSON.stringify(command)}\n`);
+    // U+2028 and U+2029 escaped: a runner's line reader may end a line there (runner-protocol.md).
+    if (this.proc.running) this.proc.write(`${JSON.stringify(command).replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')}\n`);
   }
 
   /** Sends a command and waits for the event answering it (same id). */

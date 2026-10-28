@@ -4,6 +4,7 @@
   "id": "recovery/kill-after-checkpoint",
   "title": "killed after a step's checkpoint: the next attempt replays it without running it",
   "guarantees": [
+    "recovery",
     "T2",
     "T9",
     "T11"
