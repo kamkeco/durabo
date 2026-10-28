@@ -16,10 +16,13 @@
 -- (same channel and payload, across subtransactions), so a transaction sends at most one per
 -- channel: one wake-up per shard however many tasks it readies. e2e/tests/notify measures it.
 --
--- The first ready task of a shard in a transaction marks the shard decided (a transaction-local
--- setting), and the wake triggers' WHEN clauses skip the shard's later rows: enqueue_many's
--- inserts, a BEFORE trigger, enter the function once per shard. The update trigger runs AFTER,
--- so that updates that ready nothing (claims, completions) cost nothing but its WHEN clause; the
+-- The first ready task of a shard whose wake-up is actually sent marks the shard notified (a
+-- transaction-local setting), and the wake triggers' WHEN clauses skip the shard's later rows:
+-- enqueue_many's inserts, a BEFORE trigger, enter the function once per shard. A wake-up that's
+-- suppressed (a switch off, or the queue-usage limit) marks nothing, so the transaction's later
+-- ready rows decide again with what they see then: a switch turned on, or a queue that drained,
+-- in the middle of a transaction still gets its wake-up out. The update trigger runs AFTER, so
+-- that updates that ready nothing (claims, completions) cost nothing but its WHEN clause; the
 -- rows of one multi-row statement are queued before the first one runs, and return at once.
 
 -- The switches, one row per scope: '*' for the installation, or a queue name (never '*'). A
@@ -35,7 +38,9 @@ create table ripresa.notify_settings (
 -- Above this share of PostgreSQL's notification queue, wake-ups and result notifications stop
 -- until it drains. The queue is shared by the whole cluster and holds every notification until
 -- the slowest listener (in any database) has read it; when it fills, every commit that notifies
--- fails. Stopping at half keeps a stuck listener elsewhere from ever failing an enqueue here.
+-- fails. Stopping at half leaves the other half as headroom for a stuck listener elsewhere. It's
+-- not a guarantee: the check runs before commit, not atomically with it, so commits that pass it
+-- together can still fill the queue (contract, "Notifications").
 create function ripresa.notify_queue_limit() returns double precision
 language sql immutable parallel safe
 as $$ select 0.5::double precision $$;
@@ -58,9 +63,9 @@ create function ripresa.result_channel(p_task_id uuid) returns text
 language sql immutable parallel safe
 as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 
--- The transaction-local setting that says this transaction has decided the wake-up of the
--- queue's shard: ripresa.wake_<shard>, at most 64 per session, reset at every commit or abort and
--- rolled back with a subtransaction, like the notification itself.
+-- The transaction-local setting that says this transaction has sent the wake-up of the queue's
+-- shard: ripresa.wake_<shard>, at most 64 per session, reset at every commit or abort and rolled
+-- back with a subtransaction, like the notification itself.
 create function ripresa.wake_mark(p_queue text) returns text
 language sql immutable parallel safe
 as $$
@@ -68,8 +73,8 @@ as $$
     || ((hashtextextended(p_queue, 0) & 9223372036854775807) % ripresa.wake_shards())::text
 $$;
 
--- True until this transaction has decided the wake-up of the queue's shard. The wake triggers'
--- WHEN clauses call it, and PostgreSQL inlines it there, so deciding costs no function call.
+-- True until this transaction has sent the wake-up of the queue's shard. The wake triggers' WHEN
+-- clauses call it, and PostgreSQL inlines it there, so a notified shard costs no function call.
 create function ripresa.wake_undecided(p_queue text) returns boolean
 language sql stable parallel safe
 as $$ select coalesce(current_setting(ripresa.wake_mark(p_queue), true), '') = '' $$;
@@ -91,9 +96,11 @@ end $$;
 
 -- Wakes the queue's shard: the task becomes ready (inserted ready, promoted, released, retried at
 -- once, resumed, or woken from a wait). The triggers' WHEN clauses pick the rows, so other
--- updates, and other ready rows of a decided shard, never enter this function. The shard stays
--- undecided only when this queue's own switch is off, since another queue of the shard may
--- still need its wake-up.
+-- updates, and other ready rows of a notified shard, never enter this function. The shard is
+-- marked only once pg_notify has queued its wake-up: while a switch is off or the queue is above
+-- its limit, every ready row of the shard checks again, since the switch may be turned on, or the
+-- queue drain, before the transaction's next ready row (another queue of the shard may also have
+-- its own switch on).
 create function ripresa.notify_ready() returns trigger
 language plpgsql
 as $$
@@ -101,14 +108,11 @@ begin
   if not ripresa.wake_undecided(new.queue) then
     return new;
   end if;
-  if ripresa.notify_enabled(new.queue, 'wake') then
-    if pg_notification_queue_usage() < ripresa.notify_queue_limit() then
-      perform pg_notify(ripresa.wake_channel(new.queue), '');
-    end if;
-  elsif ripresa.notify_enabled(null, 'wake') then
-    return new;
+  if ripresa.notify_enabled(new.queue, 'wake')
+     and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+    perform pg_notify(ripresa.wake_channel(new.queue), '');
+    perform set_config(ripresa.wake_mark(new.queue), 'notified', true);
   end if;
-  perform set_config(ripresa.wake_mark(new.queue), 'decided', true);
   return new;
 end $$;
 
