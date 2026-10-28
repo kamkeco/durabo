@@ -23,6 +23,8 @@ export interface WaitOptions {
 
 /** How long `describe` may take to say what was awaited, once the wait has timed out. */
 const DESCRIBE_TIMEOUT_MS = 2_000;
+/** Even a probe that starts at the deadline (the last one) gets this long before it counts as stuck. */
+const MIN_PROBE_MS = 100;
 
 const TIMED_OUT = Symbol('timed out');
 
@@ -61,10 +63,10 @@ async function describeWithin(describe: () => string | Promise<string>): Promise
  * deadline it throws an error built from `describe` (called once, at the end), the last probe
  * error, if the probe threw, and the time that really passed.
  *
- * Each probe races the time left. A probe still running at the deadline (a query blocked on a
- * lock, a connection into a blackhole) is abandoned, and the AbortSignal it was given is aborted
- * so it can cancel what it started: `db.query(sql, params, { signal })` cancels its statement on
- * the server.
+ * Each probe races the time left (at least 100 ms). A probe still running then (a query blocked
+ * on a lock, a connection into a blackhole) is abandoned, and the AbortSignal it was given is
+ * aborted so it can cancel what it started: `db.query(sql, params, { signal })` cancels its
+ * statement on the server.
  */
 export async function waitUntil<T>(
   probe: (signal: AbortSignal) => T | undefined | Promise<T | undefined>,
@@ -82,7 +84,7 @@ export async function waitUntil<T>(
     const probeStarted = Date.now();
     const outcome = await settleWithin(
       Promise.resolve().then(() => probe(controller.signal)),
-      deadline - probeStarted,
+      Math.max(deadline - probeStarted, MIN_PROBE_MS),
     );
     if (outcome === TIMED_OUT) {
       abandonedAfterMs = Date.now() - probeStarted;

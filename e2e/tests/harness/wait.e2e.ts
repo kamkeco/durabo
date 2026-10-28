@@ -43,6 +43,14 @@ test('waitUntil gives up on a probe stuck on a lock at its deadline, and cancels
   await holder.rollback();
 });
 
+test('a quick probe that never succeeds times out without being called stuck', async ({ db }) => {
+  // The last probe starts at the deadline: it still gets a moment to answer.
+  const error = await rejection(
+    waitUntil(async (signal) => (await db.query('select 1 where false', [], { signal }))[0], 'a row that never comes', { timeoutMs: 200, intervalMs: 20 }),
+  );
+  expect(error.message).toMatch(/^timed out after \d+ ms: a row that never comes$/);
+});
+
 test('a wait that times out reports the time that really passed', async () => {
   // A probe that ignores its signal still can't hold the wait past its deadline.
   const started = Date.now();
