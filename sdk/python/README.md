@@ -65,7 +65,8 @@ producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.res
   an external side effect: after a long pause it fails *before* the effect.
 - Raise `ripresa.NonRetryable` to fail a task without retrying.
 - Durable operations are numbered in program order. A replay that meets a different operation at
-  a number quarantines the task, with the difference in its error.
+  a number quarantines the task, with the difference in its error. So does a payload or a
+  checkpoint the handler's types can't decode: only that task, the rest of a claimed batch runs.
 - Control flow (`Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism`, `WorkerStopping`) are
   `BaseException` subclasses: `except Exception` can't swallow them, and after one has been raised
   every further durable call in that attempt raises it again without running anything.
@@ -109,6 +110,10 @@ a stderr handler at INFO. The connection pools log reconnections under `psycopg.
   also delays every other handler on that worker.
 - A sync handler can't be interrupted: after its lease is lost its next durable call raises, and the
   worker process can't exit until the handler's thread returns.
+- Behind a transaction-mode pooler: the timeouts travel in the `options` startup parameter, which
+  PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
+  PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
+- A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
 - Not in this slice yet: transactional steps, send/receive, child workflows, patches, continue as
   new, push wake-ups, liveness endpoints, OpenTelemetry, the testing kit and packaged SQL files.
 

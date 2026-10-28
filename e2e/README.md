@@ -246,6 +246,20 @@ the same snapshot (one repeatable-read transaction). The registered set is
 (`docs/spec/invariants.md`) are merged; `requires` skips an invariant while its tables don't
 exist. A watch still running at teardown fails the test if it saw a violation.
 
+### `python`: Python SDK workers and scripts
+
+```ts
+test('a step runs once', async ({ db, fx, python }) => {
+  const worker = await python.worker(['--queues', 'fencing', '--lease', '2']); // ready once claiming
+  const run = await python.run('producer.py', ['tx']);                          // to completion
+  worker.pause();                                                               // a procs process
+});
+```
+
+It runs the scripts in `e2e/workers/python` with the SDK's own virtualenv (`sdk/python/.venv`, made
+with `uv sync` on first use) through `procs`, with `RIPRESA_DSN` set to `db.url` and `FX_URL` to
+`fx.url`. `tasks.py` records effects as `<task_id>/<step>`, with the epoch as the attempt.
+
 ### Randomised scenarios
 
 ```ts
