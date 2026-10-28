@@ -131,7 +131,7 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       const args: Array<[string, Json]> = [];
       for (const [name, arg] of parsed.args) {
         if (LEASE_ARGS.includes(name) || DROPPED_ARGS.has(name)) continue;
-        let value = typed(arg.type, textOf(arg), ctx, leases);
+        let value = typed(arg.type, textOf(arg) ?? null, ctx, leases);
         if (name === 'p_error' || name === 'p_reason') value = normalizeError(value);
         if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value);
         args.push([name.replace(/^p_/, ''), value]);

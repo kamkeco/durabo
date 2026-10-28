@@ -78,7 +78,7 @@ export async function readHistory(sql: Sql, id: string | undefined, alias: strin
   } else {
     for (const field of TASK_FIELDS) {
       if (!(field in row)) continue;
-      let value = row[field]!;
+      let value: Json = row[field] ?? null;
       if (field === 'error') value = normalizeError(value);
       if (field === 'cancel_requested' && value === false) continue;
       entries.push([field, value]);

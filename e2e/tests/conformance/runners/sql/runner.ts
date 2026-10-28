@@ -1,0 +1,506 @@
+// The SQL reference runner: a complete Ripresa worker that calls the ripresa_v1 functions
+// directly, with no SDK, following the SDK steps of docs/design/core-contract.md section 6. It is
+// the example SDK authors read (conformance/README.md walks through it), and the runner every
+// scenario's golden was first generated with. Comments cite the contract's step numbers.
+//
+// JSON stays text end to end: the runner never decodes a payload, checkpoint or result into
+// JavaScript values, so it can't lose precision or reorder anything an SDK's codec might.
+
+import { randomUUID } from 'node:crypto';
+
+import pg from 'pg';
+
+import {
+  type Command, durationMs, encodeTagged, type HandlerOutcome, type Instruction, type KillPoint, PROTOCOL,
+  Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
+} from '../protocol.ts';
+
+const SUPPORTS = ['step', 'sleep', 'complete', 'fail', 'block'];
+const RAW = (text: string): string => text;
+// jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
+pg.types.setTypeParser(3802, RAW);
+pg.types.setTypeParser(114, RAW);
+pg.types.setTypeParser(1184, RAW);
+
+export interface Lease {
+  taskId: string;
+  epoch: string;
+  token: string;
+}
+
+interface Claimed {
+  task_id: string;
+  epoch: string;
+  lease_token: string;
+  task: string;
+  payload: string;
+}
+
+interface Running {
+  lease: Lease;
+  abort: AbortController;
+  /** Real time of the last successful renewal (step 5's local deadline). */
+  renewedAt: number;
+}
+
+interface StoredCheckpoint {
+  kind: string;
+  name: string;
+  value: string;
+}
+
+/** Why a handler stopped early: the lease is gone, the task was cancelled, or the worker is stopping. */
+class Stop extends Error {
+  constructor(readonly outcome: HandlerOutcome) {
+    super(outcome);
+  }
+}
+
+/** A user error raised by a step or by the handler: what `fail` writes. */
+class UserError extends Error {
+  constructor(readonly error: { type: string; message: string }, readonly retryable: boolean, readonly op?: number) {
+    super(error.message);
+  }
+}
+
+/** Errors after which the same call is simply sent again: a lost connection, a deadlock, a serialization failure. */
+function retriable(error: unknown): boolean {
+  const code = sqlstate(error);
+  return code === undefined || code.startsWith('08') || code === '57P01' || code === '40001' || code === '40P01';
+}
+
+function sqlstate(error: unknown): string | undefined {
+  return (error as { code?: string }).code;
+}
+
+export class SqlRunner {
+  readonly protocol = new Protocol();
+  readonly workerId = randomUUID();
+  pool!: pg.Pool;
+  renewer!: pg.Client;
+  options!: WorkerOptions;
+  handlers: Record<string, Instruction[]> = {};
+  readonly running = new Map<string, Running>();
+  stopping = false;
+  config!: pg.ClientConfig;
+  #loops: Array<Promise<void>> = [];
+
+  async connectRenewer(): Promise<pg.Client> {
+    const client = new pg.Client(this.config);
+    client.on('error', (error) => process.stderr.write(`renewal connection lost: ${error.message}\n`));
+    await client.connect();
+    return client;
+  }
+
+  /** Runs `body` until the worker stops; an error is logged and the loop goes on after a pause. */
+  async loop(name: string, until: () => boolean, body: () => Promise<number>): Promise<void> {
+    while (!until()) {
+      let pause: number;
+      try {
+        pause = await body();
+      } catch (error) {
+        process.stderr.write(`${name}: ${(error as Error).message}\n`);
+        pause = 100;
+      }
+      if (pause > 0) await new Promise((r) => setTimeout(r, pause));
+    }
+  }
+
+  constructor() {
+    this.protocol.onCommand((command) => {
+      this.handle(command).catch((error: unknown) => {
+        this.protocol.emit({ event: 'fatal', message: String((error as Error).stack ?? error) });
+        process.exit(70);
+      });
+    });
+  }
+
+  async handle(command: Command): Promise<void> {
+    switch (command.type) {
+      case 'start': return this.start(command);
+      case 'enqueue': return this.enqueue(command);
+      case 'cancel': {
+        const { rows } = await this.pool.query<{ status: string }>('select ripresa_v1.cancel($1) as status', [command.task_id]);
+        this.protocol.emit({ event: 'cancel_result', id: command.id, status: rows[0]!.status });
+        return;
+      }
+      case 'stop': return this.stop(command.id);
+      default: return;
+    }
+  }
+
+  // Step 1: check the protocol, register, then run the claim, tick and renew loops.
+  async start(command: StartCommand): Promise<void> {
+    if (command.protocol !== PROTOCOL) throw new Error(`runner protocol ${PROTOCOL}, suite sent ${command.protocol}`);
+    this.options = command.worker;
+    this.handlers = command.handlers;
+    // Step 5: every connection gets a statement timeout well under lease_ms / 3.
+    const timeout = Math.max(500, Math.floor(this.options.lease_ms / 4));
+    const config = { connectionString: command.database_url, statement_timeout: timeout, keepAlive: true };
+    this.pool = new pg.Pool({ ...config, max: this.options.concurrency + 2 });
+    this.pool.on('error', (error) => process.stderr.write(`idle connection lost: ${error.message}\n`));
+    this.config = config;
+    this.renewer = await this.connectRenewer();
+    const range = await this.pool.query<{ min: number; max: number }>('select * from ripresa_v1.protocol_range()');
+    if (range.rows[0]!.min > 1 || range.rows[0]!.max < 1) throw new Error('the engine does not speak protocol 1');
+    await this.pool.query('select ripresa_v1.register_worker($1, $2)', [this.workerId, JSON.stringify({
+      queues: this.options.queues, capabilities: this.capabilities(), sdk: 'ripresa-sql-reference', pid: process.pid,
+    })]);
+    this.#loops = [this.claimLoop(), this.tickLoop(), this.renewLoop()];
+    this.protocol.emit({ event: 'ready', runner: 'sql', protocol: PROTOCOL, supports: SUPPORTS });
+  }
+
+  capabilities(): Array<{ task: string; version: number }> {
+    return Object.keys(this.handlers).sort().map((task) => ({ task, version: 1 }));
+  }
+
+  // The producer side: enqueue and cancel through ripresa_v1, as a client library would.
+  async enqueue(command: Extract<Command, { type: 'enqueue' }>): Promise<void> {
+    try {
+      const payload = encodeTagged(command.payload ?? null, 'payload') ?? 'null';
+      const options = encodeTagged(command.options ?? {}, 'options') ?? '{}';
+      const { rows } = await this.pool.query<{ task_id: string; created: boolean }>(
+        'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
+        [command.queue, command.task, payload, options]);
+      this.protocol.emit({ event: 'enqueued', id: command.id, task_id: rows[0]!.task_id, created: rows[0]!.created });
+    } catch (error) {
+      // Input the value profile excludes: refused here (no JSON form) or by the engine (class 22).
+      if (!(error instanceof ValueProfileError) && !sqlstate(error)?.startsWith('22')) throw error;
+      this.protocol.emit({ event: 'rejected', id: command.id, error: 'value_profile', message: (error as Error).message });
+    }
+  }
+
+  // Step 2: claim up to the free slots; when nothing comes, wait a poll interval.
+  async claimLoop(): Promise<void> {
+    let turn = 0;
+    await this.loop('claim', () => this.stopping, async () => {
+      const free = this.options.concurrency - this.running.size;
+      if (free <= 0) return this.options.poll_ms;
+      const queue = this.options.queues[turn++ % this.options.queues.length]!;
+      const { rows } = await this.pool.query<Claimed>(
+        'select task_id, epoch::text, lease_token, task, payload from ripresa_v1.claim($1, $2, $3, $4, $5)',
+        [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
+      // A claim reply that comes back after the worker started stopping is given back at once.
+      for (const row of rows) this.launch(row);
+      return rows.length === 0 ? this.options.poll_ms : 0;
+    });
+  }
+
+  // Step 3: tick at least once a second, busy or not, so expired leases get reaped.
+  async tickLoop(): Promise<void> {
+    await this.loop('tick', () => this.stopping, async () => {
+      await this.pool.query('select * from ripresa_v1.tick($1)', [this.workerId]);
+      return Math.min(1000, this.options.poll_ms * 10);
+    });
+  }
+
+  // Step 4: renew every held lease in one call every lease_ms / 3, on its own connection.
+  // Step 5: abort a handler whose lease hasn't been renewed for 2 × lease_ms / 3.
+  async renewLoop(): Promise<void> {
+    const every = Math.floor(this.options.lease_ms / 3);
+    while (!this.stopping || this.running.size > 0) {
+      await new Promise((r) => setTimeout(r, Math.min(every, 250)));
+      const due = [...this.running.values()].filter((r) => Date.now() - r.renewedAt >= every);
+      for (const r of this.running.values()) {
+        if (Date.now() - r.renewedAt > (2 * this.options.lease_ms) / 3) r.abort.abort(new Stop('lease_lost'));
+      }
+      if (due.length === 0) continue;
+      const leases = due.map((r) => ({ task_id: r.lease.taskId, epoch: Number(r.lease.epoch), lease_token: r.lease.token }));
+      try {
+        const { rows } = await this.renewer.query<{ task_id: string; status: string }>(
+          'select task_id, status from ripresa_v1.renew($1, $2, $3)', [this.workerId, JSON.stringify(leases), this.options.lease_ms]);
+        for (const row of rows) {
+          const r = this.running.get(row.task_id);
+          if (r === undefined) continue;
+          if (row.status === 'lost') r.abort.abort(new Stop('lease_lost'));
+          else r.renewedAt = Date.now();
+          if (row.status === 'cancel_requested') r.abort.abort(new Stop('cancelled'));
+        }
+      } catch (error) {
+        process.stderr.write(`renew failed: ${(error as Error).message}\n`);
+        await this.renewer.end().catch(() => {});
+        this.renewer = await this.connectRenewer().catch(() => this.renewer);
+      }
+    }
+  }
+
+  launch(row: Claimed): void {
+    const lease: Lease = { taskId: row.task_id, epoch: row.epoch, token: row.lease_token };
+    const running: Running = { lease, abort: new AbortController(), renewedAt: Date.now() };
+    this.running.set(row.task_id, running);
+    this.runTask(row, running)
+      .catch((error: unknown) => {
+        process.stderr.write(`task ${row.task_id}: ${(error as Error).stack ?? String(error)}\n`);
+        return 'aborted' as const;
+      })
+      .then((outcome) => {
+        this.running.delete(row.task_id);
+        this.protocol.emit({ event: 'handler_done', task_id: row.task_id, attempt: Number(row.epoch), outcome });
+      });
+  }
+
+  // Steps 6 and 7: replay from the checkpoints, run the instructions, then complete or fail.
+  async runTask(row: Claimed, running: Running): Promise<HandlerOutcome> {
+    const { lease, abort } = running;
+    const attempt = Number(lease.epoch);
+    const at = (point: KillPoint, op?: number, name?: string): Promise<void> =>
+      this.checkpointGate(point, lease, attempt, abort.signal, op, name);
+    try {
+      await at('after_claim');
+      const stored = await this.loadCheckpoints(lease.taskId);
+      const instructions = this.instructionsFor(row.task);
+      let seq = 0;
+      let pending: { seq: number; op: number; name: string; error: { type: string; message: string } } | undefined;
+      // A step failure the handler survived is checkpointed before the next durable operation or
+      // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
+      const flush = async (): Promise<void> => {
+        if (pending === undefined) return;
+        const p = pending;
+        pending = undefined;
+        await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: p.error }), abort.signal);
+        await at('after_checkpoint', p.op, p.name);
+      };
+      for (const [op, ins] of instructions.entries()) {
+        const name = typeof ins.name === 'string' ? ins.name : undefined;
+        switch (ins.op) {
+          case 'step': {
+            const s = seq++;
+            await flush();
+            let outcome: { ok: string } | { error: { type: string; message: string }; retryable: boolean };
+            const replay = stored.get(s);
+            if (replay !== undefined) {
+              if (replay.kind !== 'step' || replay.name !== name) return this.diverged(lease, s, 'step', name!, replay);
+              const value = JSON.parse(replay.value) as { error?: { type: string; message: string } };
+              outcome = value.error !== undefined ? { error: value.error, retryable: true } : { ok: replay.value };
+            } else {
+              await at('before_step', op, name);
+              outcome = this.runStepBody(ins, attempt);
+              this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name });
+              await at('after_effect', op, name);
+              if ('ok' in outcome) {
+                const r = await this.putStep(lease, s, name!, outcome.ok, abort.signal);
+                if (r.status === 'conflict') {
+                  return this.diverged(lease, s, 'step', name!, (await this.loadCheckpoints(lease.taskId)).get(s)!);
+                }
+                if (r.status === 'exists') outcome = { ok: r.value }; // the first write wins
+                await at('after_checkpoint', op, name);
+              }
+            }
+            if ('error' in outcome) {
+              if (ins.caught === true) {
+                if (replay === undefined) pending = { seq: s, op, name: name!, error: outcome.error };
+                continue;
+              }
+              throw new UserError(outcome.error, outcome.retryable, op);
+            }
+            break;
+          }
+          case 'sleep': {
+            await flush();
+            const replay = stored.get(seq);
+            if (replay !== undefined) {
+              if (replay.kind !== 'sleep' || replay.name !== name) return this.diverged(lease, seq, 'sleep', name!, replay);
+              seq++;
+              break; // the engine woke the task, so the sleep is over
+            }
+            // An operation the value profile refuses takes no sequence number (conformance/README.md).
+            const outcome = await this.sleep(lease, seq, ins, op, attempt, abort.signal);
+            if (outcome === 'rejected') break;
+            seq++;
+            if (outcome !== undefined) return outcome;
+            break;
+          }
+          case 'complete': {
+            await flush();
+            const result = ins.echo === 'payload' ? row.payload : (encodeTagged(ins.result, 'result') ?? 'null');
+            return await this.finish(lease, attempt, op, result, abort.signal);
+          }
+          case 'fail': {
+            const on = ins.on_attempts as number[] | undefined;
+            if (on !== undefined && !on.includes(attempt)) break;
+            throw new UserError(ins.error as { type: string; message: string }, ins.retryable !== false, op);
+          }
+          case 'block': // until the worker stops the handler: a cancellation, a lost lease or shutdown
+            await new Promise<void>((resolve) => {
+              if (abort.signal.aborted) resolve();
+              else abort.signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+            throw abort.signal.reason as Error;
+          default:
+            throw new UserError({ type: 'unsupported_instruction', message: `the SQL runner has no ${ins.op}` }, false, op);
+        }
+      }
+      await flush();
+      return await this.finish(lease, attempt, instructions.length, 'null', abort.signal);
+    } catch (error) {
+      if (error instanceof UserError) return this.fail(lease, attempt, error, abort.signal);
+      if (error instanceof Stop) return this.stopped(lease, error.outcome);
+      throw error;
+    }
+  }
+
+  /** One engine call, sent again after a lost connection, deadlock or serialization failure. */
+  async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+    for (let tries = 1; ; tries++) {
+      try {
+        return (await this.pool.query<R>(sql, args)).rows;
+      } catch (error) {
+        if (!retriable(error) || tries === 3) throw error;
+        await new Promise((r) => setTimeout(r, 50 * tries));
+      }
+    }
+  }
+
+  /** The (task, epoch, token) every lease-owned call starts with (contract section 3). */
+  leaseArgs(lease: Lease): [string, string, string] {
+    return [lease.taskId, lease.epoch, lease.token];
+  }
+
+  /** Reports a kill point and waits for the suite; stops if the lease ended meanwhile. */
+  async checkpointGate(point: KillPoint, lease: Lease, attempt: number, signal: AbortSignal, op?: number, name?: string): Promise<void> {
+    if (signal.aborted) throw signal.reason as Error;
+    await this.protocol.killPoint(point, { task_id: lease.taskId, attempt, ...(op === undefined ? {} : { op }), ...(name === undefined ? {} : { name }) });
+    if (signal.aborted) throw signal.reason as Error;
+  }
+
+  /** Step 6: every checkpoint of the task, in pages of 1,000. Read without the lease. */
+  async loadCheckpoints(taskId: string): Promise<Map<number, StoredCheckpoint>> {
+    const out = new Map<number, StoredCheckpoint>();
+    for (let after = -1; ;) {
+      const rows = await this.call<StoredCheckpoint & { seq: number }>(
+        'select seq, kind, name, value from ripresa_v1.checkpoints($1, $2, 1000)', [taskId, after]);
+      for (const row of rows) out.set(row.seq, row);
+      if (rows.length < 1000) return out;
+      after = rows.at(-1)!.seq;
+    }
+  }
+
+  instructionsFor(task: string): Instruction[] {
+    return this.handlers[task] ?? [];
+  }
+
+  /** The step's body: the stand-in for user code. Returns the checkpoint value text, or the error. */
+  runStepBody(ins: Instruction, attempt: number): { ok: string } | { error: { type: string; message: string }; retryable: boolean } {
+    const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[] } | undefined;
+    if (raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt))) {
+      return { error: raises.error, retryable: raises.retryable !== false };
+    }
+    return { ok: `{"ok":${encodeTagged(ins.returns ?? null, 'returns') ?? 'null'}}` };
+  }
+
+  /** put_checkpoint for a step. The first write wins: on `exists` the stored value is the step's value. */
+  async putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal): Promise<{ status: string; value: string }> {
+    if (signal.aborted) throw signal.reason as Error;
+    const [taskId, epoch, token] = this.leaseArgs(lease);
+    const [row] = await this.call<{ status: string; value: string }>(
+      'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [taskId, epoch, token, seq, 'step', name, value]);
+    if (row!.status === 'lease_lost') throw new Stop('lease_lost');
+    return row!;
+  }
+
+  /** Step 6: a replay that reaches `seq` with another kind or name diverged; quarantine with the diff. */
+  async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint): Promise<HandlerOutcome> {
+    const reason = { type: 'nondeterminism', message: `operation ${seq}: the handler ran ${kind} "${name}", the history has ${stored.kind} "${stored.name}"` };
+    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+  }
+
+  /** A durable sleep: one call writes the checkpoint, schedules the task and ends the lease. */
+  async sleep(lease: Lease, seq: number, ins: Instruction, op: number, attempt: number, signal: AbortSignal): Promise<HandlerOutcome | 'rejected' | undefined> {
+    const name = ins.name as string;
+    let wakeAt: string | null = null;
+    let delay: number | string | null = null;
+    try {
+      if (ins.until !== undefined) wakeAt = String(ins.until);
+      else delay = durationMs(ins.delay_ms, 'delay_ms');
+    } catch (error) {
+      if (error instanceof ValueProfileError) return this.rejectedOp(lease, attempt, op, ins, error);
+      throw error;
+    }
+    await this.checkpointGate('before_sleep', lease, attempt, signal, op, name);
+    let row: { status: string; wake_at: string | null };
+    try {
+      [row] = (await this.call<{ status: string; wake_at: string | null }>(
+        'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6, $7)', [...this.leaseArgs(lease), seq, name, wakeAt, delay])) as [typeof row];
+    } catch (error) {
+      if (!sqlstate(error)?.startsWith('22')) throw error;
+      return this.rejectedOp(lease, attempt, op, ins, error as Error);
+    }
+    if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
+    if (row.status === 'conflict') {
+      const stored = (await this.loadCheckpoints(lease.taskId)).get(seq)!;
+      return this.diverged(lease, seq, 'sleep', name, stored);
+    }
+    if (row.status === 'lease_lost') return 'lease_lost';
+    this.running.delete(lease.taskId); // the lease ended with the call
+    if (row.status === 'cancelled') return 'cancelled';
+    await this.protocol.killPoint('after_sleep', { task_id: lease.taskId, attempt, op, name });
+    return 'suspended';
+  }
+
+  /** An operation the value profile refused: expected when the scenario says so, else a handler error. */
+  rejectedOp(lease: Lease, attempt: number, op: number, ins: Instruction, error: Error): 'rejected' {
+    if (ins.rejected === undefined) throw new UserError({ type: 'value_profile', message: error.message }, false, op);
+    this.protocol.emit({ event: 'op_rejected', task_id: lease.taskId, attempt, op, error: 'value_profile', message: error.message });
+    return 'rejected';
+  }
+
+  /** Step 7: the handler returned. A result the value profile refuses fails the task (OI-12). */
+  async finish(lease: Lease, attempt: number, op: number, result: string, signal: AbortSignal): Promise<HandlerOutcome> {
+    await this.checkpointGate('before_complete', lease, attempt, signal, op);
+    let status: string;
+    try {
+      [{ status }] = (await this.call<{ status: string }>(
+        'select ripresa_v1.complete($1, $2, $3, $4::jsonb) as status', [...this.leaseArgs(lease), result])) as [{ status: string }];
+    } catch (error) {
+      if (!sqlstate(error)?.startsWith('22')) throw error;
+      return this.fail(lease, attempt, new UserError({ type: 'result_rejected', message: (error as Error).message }, false, op), signal);
+    }
+    if (status !== 'ok') return 'lease_lost';
+    this.running.delete(lease.taskId);
+    await this.protocol.killPoint('after_complete', { task_id: lease.taskId, attempt, op });
+    return 'completed';
+  }
+
+  /** Step 7: the handler raised. Non-retryable errors say so; the engine decides about retries. */
+  async fail(lease: Lease, attempt: number, error: UserError, signal: AbortSignal): Promise<HandlerOutcome> {
+    try {
+      await this.checkpointGate('before_fail', lease, attempt, signal, error.op);
+    } catch (stop) {
+      if (stop instanceof Stop) return this.stopped(lease, stop.outcome);
+      throw stop;
+    }
+    const [row] = await this.call<{ status: string }>(
+      'select status from ripresa_v1.fail($1, $2, $3, $4::jsonb, $5)', [...this.leaseArgs(lease), JSON.stringify(error.error), error.retryable]);
+    if (row!.status === 'lease_lost') return 'lease_lost';
+    this.running.delete(lease.taskId);
+    await this.protocol.killPoint('after_fail', { task_id: lease.taskId, attempt, ...(error.op === undefined ? {} : { op: error.op }) });
+    return row!.status === 'cancelled' ? 'cancelled' : 'failed';
+  }
+
+  /** The worker stopped the handler: acknowledge a cancellation (step 4), release on shutdown (step 8). */
+  async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
+    if (outcome === 'cancelled') {
+      const [row] = await this.call<{ status: string }>('select ripresa_v1.acknowledge_cancel($1, $2, $3) as status', this.leaseArgs(lease));
+      return row!.status === 'cancelled' ? 'cancelled' : 'lease_lost';
+    }
+    if (outcome === 'released') {
+      const [row] = await this.call<{ status: string }>('select ripresa_v1.release($1, $2, $3) as status', this.leaseArgs(lease));
+      return row!.status === 'ok' ? 'released' : row!.status === 'cancelled' ? 'cancelled' : 'lease_lost';
+    }
+    return outcome; // a lost lease: do nothing (step 7)
+  }
+
+  // Step 8: stop claiming, give handlers the grace period, then release what is still running.
+  async stop(id: number): Promise<void> {
+    this.stopping = true;
+    const deadline = Date.now() + this.options.shutdown_grace_ms;
+    while (this.running.size > 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    for (const r of this.running.values()) r.abort.abort(new Stop('released'));
+    await Promise.all(this.#loops);
+    await this.pool.end();
+    await this.renewer.end();
+    this.protocol.emit({ event: 'stopped', id });
+    process.exit(0);
+  }
+}
