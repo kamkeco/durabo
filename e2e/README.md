@@ -76,6 +76,9 @@ Rules of thumb:
   full logs are written under `e2e/.e2e/logs/` and named in the message), proxy modes and traffic,
   each session's lock waits, the virtual clock, and the latest ledger entries. A test that hits
   the test timeout gets none of this, which is one more reason to give every wait its own deadline.
+- Qualify the tables a test creates for itself (`create table public.orders`): the test role is
+  named `ripresa`, so the default search path (`"$user", public`) would put an unqualified table
+  in the engine's own schema, where it can collide with the engine's tables.
 - No agent steps (`agent.*`): they need a model.
 - Fixtures aren't lazy: every fixture is set up for every test, so each one costs nothing until
   used (only `db` and `fx` touch the database up front).

@@ -7,18 +7,18 @@ import { rejection, sleep, waitUntil } from '../../support/wait.ts';
 const NOT_OVERDRAWN: Invariant = {
   id: 'BANK-1',
   title: 'no account is overdrawn',
-  violations: 'select id, balance from accounts where balance < 0',
+  violations: 'select id, balance from public.accounts where balance < 0',
 };
 
 const CONSERVED: Invariant = {
   id: 'BANK-2',
   title: 'transfers conserve money',
-  violations: 'select sum(balance) as total from accounts having sum(balance) <> 300;',
+  violations: 'select sum(balance) as total from public.accounts having sum(balance) <> 300;',
 };
 
 async function openBank(db: TestDb): Promise<void> {
-  await db.query('create table accounts (id int primary key, balance int not null)');
-  await db.query('insert into accounts values (1, 100), (2, 100), (3, 100)');
+  await db.query('create table public.accounts (id int primary key, balance int not null)');
+  await db.query('insert into public.accounts values (1, 100), (2, 100), (3, 100)');
 }
 
 test('the catalog starts empty, and a test adds its own invariants', async ({ db, invariants }) => {
@@ -39,7 +39,7 @@ test('the catalog starts empty, and a test adds its own invariants', async ({ db
 test('a violation is reported with the offending rows', async ({ db, invariants }) => {
   await openBank(db);
   invariants.add(NOT_OVERDRAWN, CONSERVED);
-  await db.query('update accounts set balance = -50 where id = 2');
+  await db.query('update public.accounts set balance = -50 where id = 2');
 
   const error = await rejection(invariants.expectHold());
   expect(error.message).toContain('BANK-1 violated: no account is overdrawn');
@@ -64,7 +64,7 @@ test('an invariant can be several checks, written the way the spec writes them',
     ],
   });
   expect((await invariants.check()).ok).toBe(true);
-  await db.query('update accounts set balance = 5000 where id = 1');
+  await db.query('update public.accounts set balance = 5000 where id = 1');
   const report = await invariants.check();
   expect(report.failures.map((r) => [r.id, r.rows])).toEqual([['BANK-3', [{ check: 2, id: 1 }]]]);
 });
@@ -101,7 +101,7 @@ test('every check in a set judges the same snapshot', async ({ db, invariants })
   const started = Date.now();
   const checking = invariants.check();
   await sleep(150); // SLOW-1 is running: the snapshot is already taken
-  await db.query('update accounts set balance = -1 where id = 1');
+  await db.query('update public.accounts set balance = -1 where id = 1');
   const report = await checking;
   expect(Date.now() - started).toBeGreaterThanOrEqual(500);
   expect(report.results.map((r) => r.status)).toEqual(['holds', 'holds']);
@@ -114,9 +114,9 @@ test('a background watch catches a violation that lasts only a moment', async ({
   const watch = invariants.watch({ intervalMs: 10 });
   await waitUntil(() => (watch.checks >= 2 ? true : undefined), 'the watch should run');
 
-  await db.query('update accounts set balance = -1 where id = 3');
+  await db.query('update public.accounts set balance = -1 where id = 3');
   await waitUntil(() => (watch.failures.length > 0 ? true : undefined), 'the watch should see the violation');
-  await db.query('update accounts set balance = 100 where id = 3');
+  await db.query('update public.accounts set balance = 100 where id = 3');
   await invariants.expectHold(); // it holds again now
 
   const error = await rejection(watch.stop());
@@ -135,7 +135,7 @@ test('a watch over a scenario that keeps the invariants stops quietly', async ({
     const to = 1 + ((i + 1) % 3);
     // One transaction per transfer: every snapshot sees it whole or not at all.
     await db.query(
-      `begin; update accounts set balance = balance - 5 where id = ${from}; update accounts set balance = balance + 5 where id = ${to}; commit`,
+      `begin; update public.accounts set balance = balance - 5 where id = ${from}; update public.accounts set balance = balance + 5 where id = ${to}; commit`,
     );
   }
   await waitUntil(() => (watch.checks >= 3 ? true : undefined), 'the watch should run');

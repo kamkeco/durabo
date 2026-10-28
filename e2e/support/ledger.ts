@@ -9,7 +9,7 @@
 // From Python:        support/fx.py         From Node: recordEffect() below.
 //
 // The table lives in its own schema, e2e, so it never collides with a table a test creates itself
-// (the Python SDK's tests have their own public.fx) or with the engine's objects.
+// (the Python SDK's tests make a research-style fx of their own) or with the engine's objects.
 
 import pg from 'pg';
 

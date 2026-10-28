@@ -141,11 +141,11 @@ test("a failing test's error carries what every fixture saw", async (fixtures) =
   await procs.node('talker', TICKER, ['--interval', '20'], { ready: 'ready', env: { TICKER_GREETING: 'hello from talker' } });
   const proxy = await network.proxy({ name: 'pg-a' });
   proxy.blackhole();
-  await db.query('create table t (id int primary key)');
-  await db.query('insert into t values (1)');
-  const holder = await sessions.holding('holder', 'select * from t for update');
+  await db.query('create table public.t (id int primary key)');
+  await db.query('insert into public.t values (1)');
+  const holder = await sessions.holding('holder', 'select * from public.t for update');
   const waiter = await sessions.open('waiter');
-  void waiter.start('select * from t for update');
+  void waiter.start('select * from public.t for update');
   await waiter.expectBlocked({ by: holder });
   await clock.set('2030-01-01T00:00:00Z');
   await fx.record('charge:1');

@@ -87,21 +87,21 @@ test('waitFor sees an effect a process records later', async ({ fx, procs }) => 
 test('an effect lands in fx even when the transaction around it rolls back', async ({ db, fx, sessions }) => {
   const worker = await sessions.open('worker');
   await worker.begin();
-  await worker.query("create table orders (id int primary key, state text not null)");
-  await worker.query("insert into orders values (1, 'paid')");
+  await worker.query("create table public.orders (id int primary key, state text not null)");
+  await worker.query("insert into public.orders values (1, 'paid')");
   await fx.record('charge:order-1'); // its own connection: the outside world
   await worker.rollback();
-  expect(await db.query("select to_regclass('orders') as t")).toEqual([{ t: null }]);
+  expect(await db.query("select to_regclass('public.orders') as t")).toEqual([{ t: null }]);
   await fx.expectExactlyOnce('charge:order-1');
 });
 
 test("the ledger lives in its own schema, so a test's own fx table doesn't collide with it", async ({ db, fx }) => {
-  // The Python SDK's tests create a research-style public.fx of their own.
-  await db.query('create table fx (id bigserial primary key, task_id uuid, step text, what text)');
-  await db.query("insert into fx (step, what) values ('s1', 'exec')");
+  // The Python SDK's tests create a research-style fx table of their own.
+  await db.query('create table public.fx (id bigserial primary key, task_id uuid, step text, what text)');
+  await db.query("insert into public.fx (step, what) values ('s1', 'exec')");
   await fx.record('charge:3');
   await fx.expectExactlyOnce('charge:3');
-  expect(await db.query('select step, what from fx')).toEqual([{ step: 's1', what: 'exec' }]);
+  expect(await db.query('select step, what from public.fx')).toEqual([{ step: 's1', what: 'exec' }]);
   expect(await db.query("select e2e.fx_record('email:3') > 0 as ok")).toEqual([{ ok: true }]);
   await fx.expectExactlyOnce('email:3');
 });

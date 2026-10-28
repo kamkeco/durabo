@@ -16,10 +16,10 @@ interface Bank {
 
 async function openBank(db: TestDb, invariants: InvariantChecks): Promise<Bank> {
   await db.query('drop table if exists accounts');
-  await db.query('create table accounts (id int primary key, balance int not null check (balance >= 0))');
-  await db.query(`insert into accounts select id, 100 from generate_series(0, ${ACCOUNTS - 1}) id`);
+  await db.query('create table public.accounts (id int primary key, balance int not null check (balance >= 0))');
+  await db.query(`insert into public.accounts select id, 100 from generate_series(0, ${ACCOUNTS - 1}) id`);
   if (!invariants.all.some((inv) => inv.id === 'BANK-1')) {
-    invariants.add({ id: 'BANK-1', title: 'no account is overdrawn', violations: 'select * from accounts where balance < 0' });
+    invariants.add({ id: 'BANK-1', title: 'no account is overdrawn', violations: 'select * from public.accounts where balance < 0' });
   }
   return { db, balances: Array.from({ length: ACCOUNTS }, () => 100) };
 }
@@ -30,7 +30,7 @@ const deposit: Operation<Bank> = {
     const id = rng.int(0, ACCOUNTS - 1);
     const amount = rng.int(1, 50);
     note(`${amount} into ${id}`);
-    await state.db.query('update accounts set balance = balance + $2 where id = $1', [id, amount]);
+    await state.db.query('update public.accounts set balance = balance + $2 where id = $1', [id, amount]);
     state.balances[id] = (state.balances[id] as number) + amount;
   },
 };
@@ -43,7 +43,7 @@ const withdraw: Operation<Bank> = {
     const id = rng.pick(state.balances.flatMap((balance, i) => (balance > 0 ? [i] : [])));
     const amount = rng.int(1, state.balances[id] as number);
     note(`${amount} from ${id}`);
-    const rows = await state.db.query('update accounts set balance = balance - $2 where id = $1 and balance >= $2 returning id', [id, amount]);
+    const rows = await state.db.query('update public.accounts set balance = balance - $2 where id = $1 and balance >= $2 returning id', [id, amount]);
     if (rows.length !== 1) throw new Error(`withdrawal of ${amount} from ${id} was refused`);
     state.balances[id] = (state.balances[id] as number) - amount;
   },
@@ -59,8 +59,8 @@ const transfer: Operation<Bank> = {
     const amount = rng.int(1, state.balances[from] as number);
     note(`${amount} from ${from} to ${to}`);
     await state.db.query(
-      `begin; update accounts set balance = balance - ${amount} where id = ${from};
-              update accounts set balance = balance + ${amount} where id = ${to}; commit`,
+      `begin; update public.accounts set balance = balance - ${amount} where id = ${from};
+              update public.accounts set balance = balance + ${amount} where id = ${to}; commit`,
     );
     state.balances[from] = (state.balances[from] as number) - amount;
     state.balances[to] = (state.balances[to] as number) + amount;
@@ -75,13 +75,13 @@ const skim: Operation<Bank> = {
   async run({ rng, state, note }) {
     const id = rng.pick(state.balances.flatMap((balance, i) => (balance > 0 ? [i] : [])));
     note(`1 from ${id}, unrecorded`);
-    await state.db.query('update accounts set balance = balance - 1 where id = $1', [id]);
+    await state.db.query('update public.accounts set balance = balance - 1 where id = $1', [id]);
   },
 };
 
 function checkAgainstModel(invariants: InvariantChecks) {
   return async ({ state }: { state: Bank }): Promise<void> => {
-    const rows = await state.db.query<{ balance: number }>('select balance from accounts order by id');
+    const rows = await state.db.query<{ balance: number }>('select balance from public.accounts order by id');
     const actual = rows.map((row) => row.balance);
     if (JSON.stringify(actual) !== JSON.stringify(state.balances)) {
       throw new Error(`the database has ${JSON.stringify(actual)}, the model ${JSON.stringify(state.balances)}`);

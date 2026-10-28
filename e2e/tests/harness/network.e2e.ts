@@ -93,21 +93,21 @@ test('blackhole leaves a new connection hanging, not refused', async ({ network 
 });
 
 test('a client that gives up during a blackhole leaves its backend holding its transaction until the partition heals', async ({ db, network }) => {
-  await db.query('create table t (id int primary key)');
-  await db.query('insert into t values (1)');
+  await db.query('create table public.t (id int primary key)');
+  await db.query('insert into public.t values (1)');
   const proxy = await network.proxy();
   await withClients(async (connect) => {
     const client = await connect(proxy.url);
     const pid = await backendPid(client);
     await client.query('begin');
-    await client.query('select id from t where id = 1 for update');
+    await client.query('select id from public.t where id = 1 for update');
 
     proxy.blackhole();
     (client as unknown as { connection: { stream: net.Socket } }).connection.stream.destroy();
     await sleep(500);
     // The server can't know: the backend is still there, in its transaction, holding the row lock.
     expect(await backend(db, pid)).toEqual({ state: 'idle in transaction' });
-    const blocked = await rejection(db.query('select id from t where id = 1 for update nowait'));
+    const blocked = await rejection(db.query('select id from public.t where id = 1 for update nowait'));
     expect(blocked.message).toContain('could not obtain lock');
 
     proxy.pass(); // the healed link resets the orphaned connection, and the backend ends
