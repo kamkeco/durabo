@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Start the shared development PostgreSQL that the e2e suite uses, if it isn't running.
 # One container serves every worktree: each test creates and drops its own database in it.
+# With RIPRESA_TEST_ADMIN_URL set, the suite uses that server instead (CI's service containers,
+# or your own PostgreSQL), so there is no container to start and this script does nothing.
 set -euo pipefail
+
+if [ -n "${RIPRESA_TEST_ADMIN_URL:-}" ]; then
+  exit 0
+fi
 
 name=ripresa-dev-pg
 port=${RIPRESA_DEV_PG_PORT:-55440}
