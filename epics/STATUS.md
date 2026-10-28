@@ -13,14 +13,16 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 
 | Workstream | Branch | Base | Epics | State |
 |---|---|---|---|---|
-| Foundation | `ws/foundation` | `main` | E01 | built (14 commits); in review |
+| Foundation | `ws/foundation` | `main` | E01 | review found 4 blockers and 1 should-fix; being fixed |
 | Engine core | `ws/engine-core` | `main` | E03, with a basic claim and `tick` that E04 and E05 replace | built (9 commits, 56 e2e tests); in review |
 | Workbench | `ws/workbench` | `main` | E15, first slice: process, network, race, clock, ledger and invariant fixtures | built (17 commits, 57 harness tests); in review |
-| Specification | `ws/spec` | `main` | E02 | building |
-| Python SDK | `ws/python-sdk` | `main` | E12, first slice: client, worker, leases, steps and sleep | building; told to merge the engine core and adopt the workbench fixtures |
+| Specification | `ws/spec` | `main` | E02 | built (15 commits; TLC finds no violation in 4 models and catches all 7 broken variants); in review |
+| Python SDK | `ws/python-sdk` | `main` | E12, first slice: client, worker, leases, steps and sleep | built (28 SDK tests, 140 on the branch; merged the engine core and the workbench); in review |
 | Hot path | `ws/hot-path` | `int/round1` | E04, E05 | building |
 | Waits | `ws/waits` | `int/round1` | E06 | building |
 | Notifications and security | `ws/notify-security` | `int/round1` | E07 (SQL side), E20 | building |
+| TypeScript SDK | `ws/typescript-sdk` | `int/round1` | E13, first slice mirroring the Python one | building |
+| Schedules | `ws/schedules` | `int/round1` | E10 | building |
 
 `int/round1` is `main` plus `ws/engine-core` and `ws/workbench`, merged before their reviews finished (112 of 112 e2e tests pass on it), so round 2 didn't have to wait for the reviews. Review fixes reach the round-2 branches through `main`. File ranges keep the round-2 streams apart: the hot path owns `sql/ripresa/200–299` and `400–499`, waits `500–599`, notifications `600–699` and security `950–999`.
 
