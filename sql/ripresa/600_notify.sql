@@ -15,6 +15,12 @@
 -- PostgreSQL drops a notification that duplicates one already pending in the same transaction
 -- (same channel and payload, across subtransactions), so a transaction sends at most one per
 -- channel: one wake-up per shard however many tasks it readies. e2e/tests/notify measures it.
+--
+-- The first ready task of a shard in a transaction marks the shard decided (a transaction-local
+-- setting), and the wake triggers' WHEN clauses skip the shard's later rows: enqueue_many's
+-- inserts, a BEFORE trigger, enter the function once per shard. The update trigger runs AFTER,
+-- so that updates that ready nothing (claims, completions) cost nothing but its WHEN clause; the
+-- rows of one multi-row statement are queued before the first one runs, and return at once.
 
 -- The switches, one row per scope: '*' for the installation, or a queue name (never '*'). A
 -- missing row means on. A queue's notifications go out only while both its row and the
@@ -52,7 +58,24 @@ create function ripresa.result_channel(p_task_id uuid) returns text
 language sql immutable parallel safe
 as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 
--- Whether notifications of a kind ('wake' or 'results') go out for a queue now.
+-- The transaction-local setting that says this transaction has decided the wake-up of the
+-- queue's shard: ripresa.wake_<shard>, at most 64 per session, reset at every commit or abort and
+-- rolled back with a subtransaction, like the notification itself.
+create function ripresa.wake_mark(p_queue text) returns text
+language sql immutable parallel safe
+as $$
+  select 'ripresa.wake_'
+    || ((hashtextextended(p_queue, 0) & 9223372036854775807) % ripresa.wake_shards())::text
+$$;
+
+-- True until this transaction has decided the wake-up of the queue's shard. The wake triggers'
+-- WHEN clauses call it, and PostgreSQL inlines it there, so deciding costs no function call.
+create function ripresa.wake_undecided(p_queue text) returns boolean
+language sql stable parallel safe
+as $$ select coalesce(current_setting(ripresa.wake_mark(p_queue), true), '') = '' $$;
+
+-- Whether notifications of a kind ('wake' or 'results') go out for a queue now; for the
+-- installation alone when p_queue is NULL.
 create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean
 language plpgsql stable
 as $$
@@ -66,18 +89,27 @@ begin
   return v_on;
 end $$;
 
--- Wakes the queue's shard: the task became ready (inserted ready, promoted, released, retried at
+-- Wakes the queue's shard: the task becomes ready (inserted ready, promoted, released, retried at
 -- once, resumed, or woken from a wait). The triggers' WHEN clauses pick the rows, so other
--- updates never enter this function.
+-- updates, and other ready rows of a decided shard, never enter this function. The shard stays
+-- undecided only when this queue's own switch is off, since another queue of the shard may
+-- still need its wake-up.
 create function ripresa.notify_ready() returns trigger
 language plpgsql
 as $$
 begin
-  if ripresa.notify_enabled(new.queue, 'wake')
-     and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
-    perform pg_notify(ripresa.wake_channel(new.queue), '');
+  if not ripresa.wake_undecided(new.queue) then
+    return new;
   end if;
-  return null;
+  if ripresa.notify_enabled(new.queue, 'wake') then
+    if pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+      perform pg_notify(ripresa.wake_channel(new.queue), '');
+    end if;
+  elsif ripresa.notify_enabled(null, 'wake') then
+    return new;
+  end if;
+  perform set_config(ripresa.wake_mark(new.queue), 'decided', true);
+  return new;
 end $$;
 
 -- Tells a client waiting for this task's result that it finished.
@@ -105,13 +137,13 @@ begin
 end $$;
 
 create trigger tasks_notify_ready_insert
-  after insert on ripresa.tasks
-  for each row when (new.state = 'ready')
+  before insert on ripresa.tasks
+  for each row when (new.state = 'ready' and ripresa.wake_undecided(new.queue))
   execute function ripresa.notify_ready();
 
 create trigger tasks_notify_ready
   after update of state on ripresa.tasks
-  for each row when (new.state = 'ready' and old.state <> 'ready')
+  for each row when (new.state = 'ready' and old.state <> 'ready' and ripresa.wake_undecided(new.queue))
   execute function ripresa.notify_ready();
 
 create trigger tasks_notify_finished
