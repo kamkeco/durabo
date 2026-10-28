@@ -1,11 +1,29 @@
 -- tick jobs for E06: wait timeouts, and the cancellation cascade. Each one runs under its own
--- advisory lock, (ripresa.lock_space(), 501) and (ripresa.lock_space(), 502), in batches of up to
--- 100 rows locked with SKIP LOCKED and processed by set-based statements: no subtransaction per
--- row or per batch. The whole fast path of one call runs in a single subtransaction; if it raises,
--- its work is rolled back and one batch is redone row by row, each row in its own subtransaction,
--- quarantining the row that fails (design rule 3), and the report says more = true.
--- Reports: what the job did, quarantined, errors, batches, more (work is left that is due now) and
--- next_due_at (when the job next has work, or NULL).
+-- advisory lock, (ripresa.lock_space(), 10) and (ripresa.lock_space(), 11) (E06 owns 10 to 19), in
+-- batches of up to 100 rows locked with SKIP LOCKED and processed by set-based statements: no
+-- subtransaction per row or per batch. The whole fast path of one call runs in a single
+-- subtransaction; if it raises, its work is rolled back and one batch is redone row by row, each
+-- row in its own subtransaction (at most p_subxacts in all), quarantining the row that fails
+-- (design rule 3), and the report says more = true. Signature and report follow tick's job
+-- framework: (p_now, p_budget_end, p_subxacts), and {processed, quarantined, errors, lag_ms,
+-- next_due_at, more, batches, split, subxacts, duration_ms} plus the job's own counters.
+
+create function ripresa.wait_job_report(
+  p_started timestamptz, p_now timestamptz, p_processed int, p_quarantined int, p_errors int,
+  p_oldest_due timestamptz, p_next_due timestamptz, p_more boolean, p_batches int, p_subxacts int,
+  p_extra jsonb)
+returns jsonb
+language sql volatile
+as $$
+  select jsonb_build_object(
+    'processed', p_processed, 'quarantined', p_quarantined, 'errors', p_errors,
+    'lag_ms', case when p_oldest_due <= p_now then ripresa.ms_between(p_oldest_due, p_now) end,
+    'next_due_at', ripresa.iso(p_next_due), 'more', p_more, 'batches', p_batches, 'split', 0,
+    'subxacts', p_subxacts,
+    -- The job's own elapsed time, for the report only.
+    'duration_ms', round(extract(epoch from (clock_timestamp() - p_started)) * 1000, 3)
+  ) || p_extra
+$$;
 
 -- Up to 100 due waits, locked through their task rows (the lock protocol): task ids.
 create function ripresa.due_waits(p_now timestamptz) returns uuid[]
@@ -62,10 +80,15 @@ begin
   return v_count;
 end $$;
 
-create function ripresa.tick_waits(p_now timestamptz, p_budget_end timestamptz) returns jsonb
+create function ripresa.tick_waits(
+  p_now timestamptz, p_budget_end timestamptz, p_subxacts int default 64)
+returns jsonb
 language plpgsql
 as $$
 declare
+  v_started timestamptz := clock_timestamp();
+  v_oldest timestamptz;
+  v_subxacts int := 0;
   v_resolved int := 0;
   v_batches int := 0;
   v_quarantined int := 0;
@@ -75,9 +98,15 @@ declare
   v_id uuid;
   v_next timestamptz;
 begin
-  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 501) then
+  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 10) then
     return jsonb_build_object('skipped', true);
   end if;
+  select min(w.deadline_at) into v_oldest from ripresa.waits as w where w.deadline_at is not null;
+  if v_oldest is null or v_oldest > p_now or coalesce(p_subxacts, 64) < 1 then
+    return ripresa.wait_job_report(v_started, p_now, 0, 0, 0, v_oldest, v_oldest,
+      v_oldest <= p_now, 0, 0, jsonb_build_object('resolved', 0));
+  end if;
+  v_subxacts := 1;
   begin
     loop
       v_ids := ripresa.due_waits(p_now);
@@ -97,6 +126,8 @@ begin
     v_batches := 1;
     v_more := true;
     foreach v_id in array ripresa.due_waits(p_now) loop
+      exit when v_subxacts >= p_subxacts;
+      v_subxacts := v_subxacts + 1;
       begin
         v_resolved := v_resolved + ripresa.time_out_waits(array[v_id], p_now);
       exception when others then
@@ -109,9 +140,9 @@ begin
     end loop;
   end;
   select min(w.deadline_at) into v_next from ripresa.waits as w where w.deadline_at is not null;
-  return jsonb_build_object('resolved', v_resolved, 'batches', v_batches,
-    'quarantined', v_quarantined, 'errors', v_errors, 'more', v_more,
-    'next_due_at', ripresa.iso(v_next));
+  return ripresa.wait_job_report(v_started, p_now, v_resolved, v_quarantined, v_errors, v_oldest,
+    case when v_more then p_now else v_next end, v_more, v_batches, v_subxacts,
+    jsonb_build_object('resolved', v_resolved));
 end $$;
 
 -- Cancels the tasks in p_ids, which the caller has locked: a running one gets cancel_requested
@@ -208,10 +239,16 @@ end $$;
 -- The cancellation cascade (ownership). A final task with children (cascade_pending) has its open
 -- children cancelled; they become final parents in turn, so each batch takes the next level and a
 -- tree of any depth is cancelled iteratively, never by recursion. It also drains cancel_queue.
-create function ripresa.tick_cascade(p_now timestamptz, p_budget_end timestamptz) returns jsonb
+create function ripresa.tick_cascade(
+  p_now timestamptz, p_budget_end timestamptz, p_subxacts int default 64)
+returns jsonb
 language plpgsql
 as $$
 declare
+  v_started timestamptz := clock_timestamp();
+  v_oldest timestamptz;
+  v_next timestamptz;
+  v_subxacts int := 0;
   v_cancelled int := 0;
   v_requested int := 0;
   v_parents_done int := 0;
@@ -224,9 +261,20 @@ declare
   v_id uuid;
   v_one record;
 begin
-  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 502) then
+  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 11) then
     return jsonb_build_object('skipped', true);
   end if;
+  -- The oldest work: a final parent with children to cancel, or a queued cancellation.
+  select least(
+    (select min(t.finished_at) from ripresa.tasks as t
+     where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')),
+    (select min(q.queued_at) from ripresa.cancel_queue as q))
+  into v_oldest;
+  if v_oldest is null or coalesce(p_subxacts, 64) < 1 then
+    return ripresa.wait_job_report(v_started, p_now, 0, 0, 0, v_oldest, v_oldest,
+      v_oldest is not null, 0, 0, '{}');
+  end if;
+  v_subxacts := 1;
   begin
     loop
       v_batch := ripresa.cascade_batch(p_now);
@@ -254,6 +302,8 @@ begin
     foreach v_id in array ripresa.cascade_victims(ripresa.cascade_parents())
                           || array(select q.task_id from ripresa.cancel_queue as q
                                    order by q.task_id limit 100) loop
+      exit when v_subxacts >= p_subxacts;
+      v_subxacts := v_subxacts + 1;
       begin
         v_one := ripresa.cancel_tasks(array[v_id],
           case when exists (select 1 from ripresa.cancel_queue as q where q.task_id = v_id)
@@ -271,8 +321,14 @@ begin
       end;
     end loop;
   end;
-  return jsonb_build_object('cancelled', v_cancelled, 'cancel_requested', v_requested,
-    'parents_done', v_parents_done, 'dequeued', v_dequeued, 'batches', v_batches,
-    'quarantined', v_quarantined, 'errors', v_errors, 'more', v_more,
-    'next_due_at', case when v_more then ripresa.iso(p_now) end);
+  -- Work left that no batch could take (rows other transactions hold) is due again now.
+  select least(
+    (select min(t.finished_at) from ripresa.tasks as t
+     where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')),
+    (select min(q.queued_at) from ripresa.cancel_queue as q))
+  into v_next;
+  return ripresa.wait_job_report(v_started, p_now, v_cancelled + v_requested, v_quarantined,
+    v_errors, v_oldest, case when v_next is not null then p_now end, v_more, v_batches, v_subxacts,
+    jsonb_build_object('cancelled', v_cancelled, 'cancel_requested', v_requested,
+      'parents_done', v_parents_done, 'dequeued', v_dequeued));
 end $$;
