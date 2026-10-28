@@ -37,6 +37,14 @@ once it's 6 hours old, no live run holds its lease and nobody is connected to it
 once no live run holds its lease and no run has used it for 6 hours; never the current template.
 So a live run's database is never dropped for being idle, nor for a fault having cut its sessions.
 
+A live run can lose its lease connection too, and it fails closed. Each test database names its
+owner (pid and host) in its comment, and the cleanup keeps one whose owner is a live process on its
+host, lease or not. The run's handles on its databases wait while it takes the leases back on a new
+connection, and it checks each database is still the one it leased (by oid): one that was dropped,
+or replaced by another of the same name, fails every later use of its handle, and the test with
+it at teardown, with an `e2e: lost the lease on database ...` error; and that name is never
+dropped.
+
 ## Layout
 
 | Path | What |
