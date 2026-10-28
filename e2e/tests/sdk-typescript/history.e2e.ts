@@ -46,12 +46,20 @@ test.describe('typescript sdk: unexpected histories', () => {
     expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['suspended', 'succeeded']);
   });
 
-  test('a sleep checkpoint without a readable wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {
-    const ids = [await enqueue(db, 'flow', 'nap', { ms: 1500 }), await enqueue(db, 'flow', 'nap', { ms: 1500 })];
+  test('a sleep checkpoint without a valid wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {
+    // Missing, unparsable, and (re-review R3-3) parseable by Date.parse without being the engine's
+    // form: "0" reads as the year 2000, a day February lacks rolls over, no offset reads as local time.
+    const values = [
+      {}, { wake_at: 'soon' }, { wake_at: '0' }, { wake_at: '2026-02-30T00:00:00Z' }, { wake_at: '2020-01-01T00:00:00' },
+      { wake_at: '2020-01-01T00:00:00Z', extra: 1 }, { wake_at: 0 },
+    ];
+    const ids: string[] = [];
+    for (let i = 0; i < values.length; i += 1) ids.push(await enqueue(db, 'flow', 'nap', { ms: 1500 }));
     await typescript.worker(WORKER);
     for (const id of ids) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('scheduled');
-    await db.query(`update ripresa.checkpoints set value = '{}'::jsonb where task_id = $1 and seq = 0`, [ids[0]]);
-    await db.query(`update ripresa.checkpoints set value = '{"wake_at": "soon"}'::jsonb where task_id = $1 and seq = 0`, [ids[1]]);
+    for (const [i, id] of ids.entries()) {
+      await db.query('update ripresa.checkpoints set value = $2::jsonb where task_id = $1 and seq = 0', [id, JSON.stringify(values[i])]);
+    }
 
     for (const id of ids) {
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');

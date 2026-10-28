@@ -287,11 +287,9 @@ export class Context {
     const { seq, found } = await run.begin('sleep', name);
     if (found !== undefined) {
       // Replayed: the sleep is over, unless the task runs again before its wake-up (a resumed task).
-      const value = found.value;
-      const stored = typeof value === 'object' && value !== null && Object.hasOwn(value, 'wake_at') ? (value as { wake_at: unknown }).wake_at : undefined;
-      const wake = typeof stored === 'string' ? Date.parse(stored) : Number.NaN;
-      // A record without a readable wake time isn't a sleep that ended: quarantine (re-review R5).
-      if (Number.isNaN(wake)) return run.undecodable(`checkpoint ${seq} (sleep ${JSON.stringify(name)})`, new Error('not {"wake_at": a timestamp}'));
+      const wake = storedWakeMs(found.value);
+      // A record without a valid wake time isn't a sleep that ended: quarantine (re-reviews R5, R3-3).
+      if (wake === null) return run.undecodable(`checkpoint ${seq} (sleep ${JSON.stringify(name)})`, new Error('not {"wake_at": an ISO 8601 timestamp with a UTC offset or Z}'));
       if (!(wake > run.claimedAtMs)) return;
     }
     // Steps still running (not awaited, or abandoned after a timeout) finish and checkpoint first,
@@ -302,6 +300,24 @@ export class Context {
       await run.flushFailures();
     } while (!run.flushed || !run.stepsIdle);
     await run.suspend(seq, name, wakeAt, delayMs);
+  }
+}
+
+/**
+ * The wake time of a stored sleep, in ms, if its value has the engine's form: `{"wake_at": text}` and
+ * nothing else, the text an ISO 8601 timestamp with a UTC offset or Z, a real date and time within
+ * the value profile (what ripresa.sleep_wake_at accepts). Anything else, `"0"` included (which
+ * Date.parse reads as the year 2000), is null.
+ */
+function storedWakeMs(value: unknown): number | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
+  const keys = Object.keys(value);
+  if (keys.length !== 1 || keys[0] !== 'wake_at') return null;
+  try {
+    const ms = Date.parse(checkTimestamp('wake_at', (value as { wake_at: unknown }).wake_at));
+    return Number.isNaN(ms) ? null : ms;
+  } catch {
+    return null;
   }
 }
 
