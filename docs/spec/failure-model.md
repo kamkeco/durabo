@@ -62,7 +62,7 @@ Every API call is one transaction, so a crash either happens before its commit (
 | Worker, after `put_checkpoint` commits, before the reply | stored | the replay returns the stored value; the step doesn't run again |
 | Worker, during `complete`, `fail`, `sleep`, `release` | rolled back; still `running` | as for a crash inside a step: reaped, retried, replayed |
 | Worker, after a transition commits | done | nothing; a restarted worker has nothing to redo |
-| `tick`, at any point before it commits | `tick` is one transaction: a crash or a rollback (including the caller's own transaction rolling back around it) undoes every batch of every job it ran, finished ones included, and releases its advisory locks. Its subtransactions only isolate errors; none is durable on its own | the next `tick` redoes all of it; a row that makes a job raise is quarantined on its own (T13), in the same transaction |
+| `tick`, at any point before it commits | `tick` is one transaction: a crash or a rollback (including the caller's own transaction rolling back around it) undoes every batch of every job it ran, finished ones included, and releases its advisory locks. Its subtransactions only isolate errors; none is durable on its own. A `40001` or `40P01` inside it aborts the whole tick, by rule (no job catches them) | the next `tick` redoes all of it; a row that makes a job raise is quarantined on its own (T13), in the same transaction; a row a job can't lock is skipped and rescheduled, never waited for |
 
 ## Lost leases
 
