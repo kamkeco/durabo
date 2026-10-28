@@ -282,6 +282,13 @@ end $$;
 --   loses its wait: cancel writes {"outcome": "cancelled"} as its checkpoint; a deadline or a
 --   quarantine leaves no checkpoint, so a resumed task waits again.
 -- - A final child wakes its parent when the parent's wait is satisfied.
+-- - A final child made open again (resume) writes its parent's row, as a final transition does,
+--   child before parent: a parent transaction whose snapshot predates the resume gets 40001 under
+--   REPEATABLE READ and SERIALIZABLE instead of acting on the child as still final (a new wait
+--   recording an outcome the child no longer has), and spawn's count of open children sees it
+--   (520_children.sql). What the parent's resolved waits recorded doesn't change. resume is an
+--   administrator's action and isn't refused at the bound on open children: it may take the
+--   parent above it (the bound applies to spawn).
 create function ripresa.tasks_wait_trigger() returns trigger
 language plpgsql
 as $$
@@ -299,6 +306,8 @@ begin
   end if;
   if new.parent_id is not null and new.state in ('succeeded', 'failed', 'cancelled') then
     perform ripresa.child_finished(new.parent_id, new.id, null);
+  elsif new.parent_id is not null and old.state in ('succeeded', 'failed', 'cancelled') then
+    update ripresa.tasks as t set wait_version = t.wait_version + 1 where t.id = new.parent_id;
   end if;
   return null;
 end $$;
@@ -307,7 +316,9 @@ create trigger tasks_wait after update of state on ripresa.tasks
 for each row
 when (old.state is distinct from new.state
       and (old.state = 'waiting'
-           or (new.parent_id is not null and new.state in ('succeeded', 'failed', 'cancelled'))))
+           or (new.parent_id is not null
+               and (new.state in ('succeeded', 'failed', 'cancelled')
+                    or old.state in ('succeeded', 'failed', 'cancelled')))))
 execute function ripresa.tasks_wait_trigger();
 
 -- Every child of a parent, whatever its state: whether a task still has children (retention).

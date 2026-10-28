@@ -121,7 +121,13 @@ begin
     return next;
     return;
   end if;
-  -- The bound on children that aren't final (RP003), per the caller's queue.
+  -- The bound on children that aren't final (RP003), per the caller's queue. The lock protocol
+  -- (500_waits.sql) holds for the bound too: every operation that adds an open child (spawn, and
+  -- resume through the trigger in 500_waits.sql) writes the parent's row before it counts, so a
+  -- spawn whose snapshot predates another's commit gets 40001 under REPEATABLE READ and
+  -- SERIALIZABLE instead of counting without the other's child, and under READ COMMITTED it
+  -- counts in a new statement after the other committed. A retry counts again.
+  update ripresa.tasks as t set wait_version = t.wait_version + 1 where t.id = p_task_id;
   perform ripresa.check_task_bound('children', p_task_id,
     (select count(*) from (select 1 from ripresa.tasks as c
                            where c.parent_id = p_task_id and c.state not in ('succeeded', 'failed', 'cancelled')
