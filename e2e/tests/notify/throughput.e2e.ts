@@ -70,9 +70,9 @@ test('notifications cost little enqueue throughput with 8 producer sessions', { 
       `${(total * 100).toFixed(1)}% against no trigger at all; ${received} wake-ups received`,
   );
   expect(received).toBeGreaterThan(0);
-  // Loose on purpose. Alone on the server, the cost measured 1-8%. With the 2 vCPUs saturated by
-  // other suites it measured 36-39%: committing notifiers queue on NOTIFY's cluster-wide lock, and
-  // each hand-off waits for the scheduler. The report above has the numbers; this bound only
+  // Loose on purpose. The cost measured 1-9% in most runs, and 20-39% while other suites saturated
+  // the server's 2 vCPUs: committing notifiers queue on NOTIFY's cluster-wide lock, and each
+  // hand-off waits for the scheduler. The report above has the numbers; this bound only
   // catches a pathology, such as per-row work in the trigger.
   expect(cost).toBeLessThanOrEqual(0.6);
 });
