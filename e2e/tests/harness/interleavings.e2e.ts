@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { expect, test } from '../../fixtures/index.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { expectBlocked } from '../../support/sessions.ts';
-import { rejection, waitUntil } from '../../support/wait.ts';
+import { rejection, waitUntil, within } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
 const byNumber = (a: number, b: number): number => a - b;
@@ -90,6 +90,41 @@ test('a process waits at a gate until the test opens it', async ({ db, sessions,
   await gate.open();
   expect(await participant.waitForExit()).toEqual({ code: 0, signal: null });
   expect(JSON.parse(participant.output('out'))).toEqual([{ status: 'passed' }]);
+});
+
+test('gates made at once get their own keys, and opening or closing one twice is harmless', async ({ sessions }) => {
+  // Each gate reserves its id before it awaits anything, so none waits for another's key.
+  const [a, b, c] = await within(Promise.all([sessions.gate('a'), sessions.gate('b'), sessions.gate()]), 5_000, 'three gates made at once');
+  expect(new Set([a.id, b.id, c.id]).size).toBe(3);
+  expect(c.label).toBe(`gate${c.id}`);
+  expect([a.isOpen, b.isOpen, c.isOpen]).toEqual([false, false, false]);
+
+  // Two opens at once open it once; two closes at once take its lock once, so one open lets the
+  // next participant through.
+  await within(Promise.all([a.open(), a.open()]), 5_000, 'opening a gate twice at once');
+  expect(a.isOpen).toBe(true);
+  await within(Promise.all([a.close(), a.close()]), 5_000, 'closing a gate twice at once');
+  expect(a.isOpen).toBe(false);
+  const late = await sessions.open('late');
+  const passing = late.start(a.sql);
+  await late.expectBlocked({ on: 'advisory' });
+  await a.open();
+  await within(passing, 5_000, 'the late participant passing the reopened gate');
+
+  // A participant still inside a transaction past the gate: close() gives up at its deadline,
+  // names it, and leaves the gate open.
+  const inside = await sessions.open('inside');
+  await inside.begin();
+  await inside.query(a.sql);
+  expect(await a.inside()).toEqual([inside.pid]);
+  const started = Date.now();
+  const error = await rejection(within(a.close({ timeoutMs: 300 }), 5_000, 'closing a gate a participant is past'));
+  expect(Date.now() - started).toBeLessThan(3_000);
+  expect(error.message).toContain(`gate a did not close within 300 ms: participants still inside a transaction past it: pid ${inside.pid}`);
+  expect(a.isOpen).toBe(true);
+  await inside.commit();
+  await within(a.close(), 5_000, 'closing the gate once the participant is through');
+  expect(a.isOpen).toBe(false);
 });
 
 test("a worker process's backend can be asserted blocked, and a db.session() client adopted", async ({ db, sessions, procs }) => {

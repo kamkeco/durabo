@@ -180,6 +180,12 @@ client the test already has. Gates use two-key advisory locks, which never colli
 single-key ones. Each session is named in `pg_stat_activity.application_name`, and a failing test
 shows what each one was running and waiting on.
 
+Gates made at once (`Promise.all`) get distinct keys. `open()` and `close()` are safe to repeat and
+to call at the same time (they apply one at a time, in call order), and each gives up after
+`{ timeoutMs }` (default 10 s). `close()` waits for participants still inside a transaction past
+the gate (`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays
+open.
+
 ### `clock`: virtual time
 
 ```ts

@@ -13,7 +13,7 @@ import type pg from 'pg';
 
 import type { TestDb } from '../fixtures/db.ts';
 import { EVIDENCE, type EvidenceSource } from './evidence.ts';
-import { waitUntil } from './wait.ts';
+import { waitUntil, within } from './wait.ts';
 
 /**
  * The first key of every gate's `pg_advisory_lock(int, int)`. Two-key advisory locks live apart
@@ -213,11 +213,22 @@ export class Session {
   }
 }
 
+export interface GateOptions {
+  /** Give up after this many milliseconds. Default 10 s. */
+  readonly timeoutMs?: number;
+}
+
+const GATE_TIMEOUT_MS = 10_000;
+
 /**
  * An advisory-lock barrier. The test's holder session takes it exclusively; a participant waits at
  * `gate.sql` (a shared, transaction-scoped lock) until `open()`. Shared, so every waiter passes at
  * once; transaction-scoped, so a waiter holds nothing once its transaction ends. Any process can
  * participate: hand it `gate.sql`, or the two keys.
+ *
+ * `open()` and `close()` are safe to repeat and to call at the same time: they run one at a time,
+ * in call order, and opening an open gate (or closing a closed one) does nothing. Each gives up
+ * after its `timeoutMs` (default 10 s).
  */
 export class Gate {
   readonly label: string;
@@ -225,6 +236,7 @@ export class Gate {
   readonly #holder: pg.Client;
   readonly #db: TestDb;
   #open = false;
+  #queue: Promise<unknown> = Promise.resolve();
 
   constructor(db: TestDb, label: string, id: number, holder: pg.Client) {
     this.#db = db;
@@ -260,6 +272,19 @@ export class Gate {
     return rows.map((row) => row.pid);
   }
 
+  /** Pids of the backends past the gate and still inside the transaction that passed it. */
+  async inside(): Promise<number[]> {
+    const rows = await this.#db.query<{ pid: number }>(
+      `select pid from pg_locks
+        where locktype = 'advisory' and granted and mode = 'ShareLock' and objsubid = 2
+          and classid = $1::int::oid and objid = $2::int::oid
+          and database = (select oid from pg_database where datname = current_database())
+        order by pid`,
+      [GATE_NAMESPACE, this.id],
+    );
+    return rows.map((row) => row.pid);
+  }
+
   /** Waits until at least `count` backends wait at the gate, and returns their pids. */
   async waitForWaiters(count: number, options: { timeoutMs?: number } = {}): Promise<number[]> {
     let last: number[] = [];
@@ -273,19 +298,55 @@ export class Gate {
     );
   }
 
-  /** Lets every waiter through, and every later arrival until `close()`. */
-  async open(): Promise<void> {
-    if (this.#open) return;
-    const { rows } = await this.#holder.query<{ ok: boolean }>('select pg_advisory_unlock($1, $2) as ok', [...this.key]);
-    if (rows[0]?.ok !== true) throw new Error(`gate ${this.label}: the holder did not hold it`);
-    this.#open = true;
+  /** Lets every waiter through, and every later arrival until `close()`. Does nothing when open. */
+  open(options: GateOptions = {}): Promise<void> {
+    return this.#inTurn(async () => {
+      if (this.#open) return;
+      const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
+      const { rows } = await within(
+        this.#holder.query<{ ok: boolean }>('select pg_advisory_unlock($1, $2) as ok', [...this.key]),
+        timeoutMs,
+        `opening gate ${this.label}`,
+      );
+      if (rows[0]?.ok !== true) throw new Error(`gate ${this.label}: the holder did not hold it`);
+      this.#open = true;
+    });
   }
 
-  /** Closes the gate again; waits for participants still inside a transaction past it. */
-  async close(): Promise<void> {
-    if (!this.#open) return;
-    await this.#holder.query('select pg_advisory_lock($1, $2)', [...this.key]);
-    this.#open = false;
+  /**
+   * Closes the gate again, so later arrivals wait. Waits for participants still inside a
+   * transaction past it, for up to `timeoutMs`; then throws, naming them, and the gate stays open.
+   * Does nothing when closed.
+   */
+  close(options: GateOptions = {}): Promise<void> {
+    return this.#inTurn(async () => {
+      if (!this.#open) return;
+      const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
+      const ms = Math.max(1, Math.ceil(timeoutMs));
+      try {
+        // One implicit transaction: SET LOCAL bounds this wait only, and on a lock timeout the lock
+        // isn't taken, so the gate is still open and nothing is left behind.
+        await within(
+          this.#holder.query(`set local lock_timeout = ${ms}; select pg_advisory_lock(${GATE_NAMESPACE}, ${this.id})`),
+          ms + 5_000,
+          `closing gate ${this.label}`,
+        );
+      } catch (error) {
+        if ((error as { code?: string }).code !== '55P03') throw error;
+        const inside = await this.inside().catch((): number[] => []);
+        throw new Error(
+          `gate ${this.label} did not close within ${timeoutMs} ms: participants still inside a transaction past it: ${inside.length === 0 ? 'none left' : `pid ${inside.join(', ')}`}`,
+        );
+      }
+      this.#open = false;
+    });
+  }
+
+  /** Runs open() and close() one at a time, in call order, so each sees the state the last one left. */
+  #inTurn(step: () => Promise<void>): Promise<void> {
+    const run = this.#queue.then(step);
+    this.#queue = run.catch(() => {});
+    return run;
   }
 }
 
@@ -294,6 +355,7 @@ export class Sessions implements EvidenceSource {
   readonly #db: TestDb;
   readonly #sessions: Session[] = [];
   readonly #gates: Gate[] = [];
+  #lastGateId = 0;
 
   constructor(db: TestDb) {
     this.#db = db;
@@ -327,13 +389,31 @@ export class Sessions implements EvidenceSource {
     return session;
   }
 
-  /** A closed gate, held by its own connection. */
-  async gate(label = `gate${this.#gates.length + 1}`): Promise<Gate> {
-    const id = this.#gates.length + 1;
-    const holder = await this.#db.session();
-    await holder.query("select set_config('application_name', $1, false)", [`gate:${label}`]);
-    await holder.query('select pg_advisory_lock($1, $2)', [GATE_NAMESPACE, id]);
-    const gate = new Gate(this.#db, label, id, holder);
+  /**
+   * A closed gate, held by its own connection. Its id is reserved before anything is awaited, so
+   * gates made at the same time (`Promise.all`) get distinct keys, and a key another holder already
+   * has on this database is skipped rather than waited for. Gives up after `timeoutMs` (default 10 s).
+   */
+  async gate(label?: string, options: GateOptions = {}): Promise<Gate> {
+    let id = (this.#lastGateId += 1);
+    const timeoutMs = options.timeoutMs ?? GATE_TIMEOUT_MS;
+    const what = `making gate ${label ?? `gate${id}`}`;
+    const holder = await within(this.#db.session(), timeoutMs, what);
+    const take = async (key: number): Promise<boolean> => {
+      const { rows } = await within(
+        holder.query<{ ok: boolean }>('select pg_try_advisory_lock($1, $2) as ok', [GATE_NAMESPACE, key]),
+        timeoutMs,
+        what,
+      );
+      return rows[0]?.ok === true;
+    };
+    for (let tries = 1; !(await take(id)); tries += 1) {
+      if (tries >= 100) throw new Error(`${what}: the next 100 gate keys are all held by someone else`);
+      id = this.#lastGateId += 1;
+    }
+    const name = label ?? `gate${id}`;
+    await holder.query("select set_config('application_name', $1, false)", [`gate:${name}`]);
+    const gate = new Gate(this.#db, name, id, holder);
     this.#gates.push(gate);
     return gate;
   }
