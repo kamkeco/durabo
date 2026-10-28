@@ -1,24 +1,29 @@
 -- Durable waits (E06): the one wait primitive under receive and the child waits, the mailboxes,
 -- and the lock protocol between registering, feeding, resolving and cancelling a wait (contract
--- section 8).
+-- section 9).
 --
--- The lock protocol. Every transaction that registers a wait, feeds it (a message, a finished
--- child), resolves it (timeout) or ends it (cancel, deadline) first locks the waiting task's row
--- FOR NO KEY UPDATE, explicitly, and writes that row in the same transaction:
+-- The lock protocol. Every transaction that can affect a wait (register it; feed it with a
+-- message or a finished child; resolve it by timeout; end it by cancel, deadline or quarantine)
+-- first locks the waiting task's row FOR NO KEY UPDATE, explicitly, and writes that row, whatever
+-- it then finds, before it reads the state the wait depends on:
 -- - registration (receive, wait_tasks) locks it through ripresa.lock_lease, then looks at the
 --   mailbox or the children, and either resolves at once or registers the wait and sets the task
 --   waiting;
--- - send locks the target's row, bumps its mailbox_seq, then resolves a matching wait or queues
+-- - send locks the target's row and bumps its mailbox_seq, then resolves a matching wait or queues
 --   the message;
--- - a child reaching a final state locks its parent's row (the trigger below), then resolves the
---   parent's wait when it's satisfied;
--- - the timeout job and cancel lock the task's row before they resolve or drop its wait.
+-- - a child reaching a final state locks its parent's row and bumps its wait_version (the trigger
+--   below), then resolves the parent's wait when it's satisfied;
+-- - the timeout job and cancel lock the task's row and change its state as they resolve or drop
+--   its wait.
 -- So these operations run one after another on any one task. In READ COMMITTED a function that
 -- waited for the lock reads with its next statement's new snapshot, which holds what the other
 -- transaction committed: the message, the wait, the finished child. In REPEATABLE READ or
 -- SERIALIZABLE the later transaction fails with 40001 instead of acting on an old snapshot, because
--- the earlier one updated the very row it locks. Either way no wake-up is lost and no wait resolves
--- twice. Nothing relies on the lock a foreign key check takes implicitly.
+-- the earlier one wrote the very row it locks: a lock alone wouldn't do, as a row that was only
+-- locked can be locked again from an older snapshot without an error. Either way no wake-up is
+-- lost and no wait resolves twice. Nothing relies on the lock a foreign key check takes
+-- implicitly. The engine can't choose the isolation level (the session's default applies), so all
+-- three must be correct; the SDKs retry 40001.
 --
 -- A wait row exists exactly while its task is waiting: registration inserts it as the task enters
 -- waiting, and every way out deletes it in the transaction that moves the task.
@@ -26,6 +31,9 @@
 -- Per-task message counter: the position of the next message, so a task's messages keep the
 -- order in which their sends committed. It also makes every send write the task row (see above).
 alter table ripresa.tasks add column mailbox_seq bigint not null default 0;
+-- Bumped on a parent by each of its children's final transitions: the write of the lock protocol
+-- (see above), whether or not the parent waits. Not indexed, so the update stays HOT.
+alter table ripresa.tasks add column wait_version bigint not null default 0;
 -- Set by spawn on the parent: once the parent is final, the cascade job cancels its open children,
 -- then clears the flag.
 alter table ripresa.tasks add column cascade_pending boolean not null default false;
@@ -154,8 +162,13 @@ as $$
 $$;
 
 -- A child reached a final state: resolve its parent's wait if it waits on this child and is now
--- satisfied. Locks the parent's row first (the lock protocol), always: an unlocked look could miss
--- a wait that commits a moment later. Locks go child, then parent, everywhere.
+-- satisfied. First locks and writes the parent's row (the lock protocol), always, whatever the
+-- parent's state: an unlocked look could miss a wait that commits a moment later, and a lock
+-- without a write would let a concurrent transaction whose snapshot predates this one's commit
+-- (REPEATABLE READ, SERIALIZABLE) lock the parent next without an error and act on that snapshot:
+-- a registration that doesn't see this child final and suspends for good, or a sibling's final
+-- transition that doesn't see this one and leaves a satisfied wait-for-all waiting. With the
+-- write, either gets 40001 and is retried. Locks go child, then parent, everywhere.
 create function ripresa.child_finished(p_parent_id uuid, p_child_id uuid, p_now timestamptz)
 returns void
 language plpgsql
@@ -165,10 +178,13 @@ declare
   v_wait ripresa.waits;
   v_value jsonb;
 begin
-  select t.state into v_state from ripresa.tasks as t where t.id = p_parent_id for no key update;
+  update ripresa.tasks as t set wait_version = t.wait_version + 1
+  where t.id = p_parent_id
+  returning t.state into v_state;
   if v_state is distinct from 'waiting' then
     return;
   end if;
+  -- New statements under the lock: the wait and the siblings as committed before it was granted.
   select * into v_wait from ripresa.waits as w where w.task_id = p_parent_id;
   if not found or v_wait.kind <> 'wait' or not (p_child_id = any (v_wait.children)) then
     return;
