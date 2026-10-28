@@ -1,8 +1,14 @@
 // The invariants fixture: SQL invariants evaluated on one snapshot, after or during a scenario.
 
+import { join } from 'node:path';
+
+import pg from 'pg';
+
+import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test, type Invariant, type TestDb } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
 import { InvariantChecks } from '../../support/invariants.ts';
+import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection, sleep, waitUntil, within } from '../../support/wait.ts';
 
 const NOT_OVERDRAWN: Invariant = {
@@ -205,4 +211,24 @@ test('a watch check stuck past its statement deadline is reported, not waited fo
   const error = await rejection(watch.stop());
   expect(error.message).toContain('BANK-1 could not be checked: no account is overdrawn');
   expect(error.message).toContain('did not finish within 200 ms (canceling statement due to statement timeout)');
+});
+
+test('stopping a watch whose control connection falls into a blackhole still finishes', async ({ procs }) => {
+  // The child swaps pg.Client.prototype.query to time the fault, so it gets a process of its own.
+  const child = await procs.node('watch-blackhole', join(SCRIPTS_DIR, 'watch-blackhole.ts'), [], { ready: 'ready' });
+  const name = /^ready (\S+)$/m.exec(child.output('out'))?.[1] as string;
+  try {
+    const exit = await child.waitForExit({ timeoutMs: 30_000 }).catch((error: Error) => error.message);
+    expect(exit, child.tail()).toEqual({ code: 0, signal: null });
+    const took = Number(/^stopped in (\d+) ms$/m.exec(child.output('out'))?.[1]);
+    expect(took).toBeLessThan(12_000);
+  } finally {
+    if (child.running) {
+      // Stuck: its test database is left behind, unless dropped here.
+      await child.kill();
+      const admin = new pg.Client({ connectionString: ADMIN_URL });
+      await admin.connect();
+      await admin.query(`drop database if exists "${name}" with (force)`).finally(() => admin.end());
+    }
+  }
 });
