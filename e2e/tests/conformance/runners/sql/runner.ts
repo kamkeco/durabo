@@ -260,10 +260,14 @@ export class SqlRunner {
         await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: p.error }), abort.signal);
         await at('after_checkpoint', p.op, p.name);
       };
+      // Returning while recorded operations remain unreplayed is nondeterminism too (STATUS).
+      const unreplayed = (): boolean => [...stored.keys()].some((k) => k >= seq);
       for (const [op, ins] of instructions.entries()) {
         const name = typeof ins.name === 'string' ? ins.name : undefined;
         switch (ins.op) {
           case 'step': {
+            const only = ins.on_attempts as number[] | undefined;
+            if (only !== undefined && !only.includes(attempt)) break; // a nondeterministic handler
             const s = seq++;
             await flush();
             let outcome: { ok: string } | { error: { type: string; message: string }; retryable: boolean };
@@ -312,6 +316,7 @@ export class SqlRunner {
           }
           case 'complete': {
             await flush();
+            if (unreplayed()) return this.unreplayed(lease, seq, stored);
             const result = ins.echo === 'payload' ? row.payload : (encodeTagged(ins.result, 'result') ?? 'null');
             return await this.finish(lease, attempt, op, result, abort.signal);
           }
@@ -331,6 +336,7 @@ export class SqlRunner {
         }
       }
       await flush();
+      if (unreplayed()) return this.unreplayed(lease, seq, stored);
       return await this.finish(lease, attempt, instructions.length, 'null', abort.signal);
     } catch (error) {
       if (error instanceof UserError) return this.fail(lease, attempt, error, abort.signal);
@@ -401,6 +407,15 @@ export class SqlRunner {
   /** Step 6: a replay that reaches `seq` with another kind or name diverged; quarantine with the diff. */
   async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint): Promise<HandlerOutcome> {
     const reason = { type: 'nondeterminism', message: `operation ${seq}: the handler ran ${kind} "${name}", the history has ${stored.kind} "${stored.name}"` };
+    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+  }
+
+  /** The handler returned before replaying everything recorded: quarantine, naming no values. */
+  async unreplayed(lease: Lease, seq: number, stored: Map<number, StoredCheckpoint>): Promise<HandlerOutcome> {
+    const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
+    const c = stored.get(first)!;
+    const reason = { type: 'nondeterminism', message: `the handler returned before operation ${first} (${c.kind} "${c.name}"), which the history has` };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }

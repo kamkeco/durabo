@@ -1,0 +1,304 @@
+// Plays one scenario against one runner: sets up queues and the virtual clock, starts runner
+// processes behind the recording proxy (and a fault proxy each), follows the script, then reads
+// the database and the wire record into the scenario's normalized history and trace and checks
+// the scenario's own expectations. Golden comparison is in golden.ts.
+
+import type pg from 'pg';
+
+import type { FaultProxy, Network, Processes, TestDb, VirtualClock } from '../../../fixtures/index.ts';
+import { loadSignatures } from './calls.ts';
+import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
+import { type Effect, installTransitionLog, readHistory } from './history.ts';
+import { canonical, isObject, type Json, type JsonObject, Num, obj, toPlain } from './json.ts';
+import type { RunnerSpec, Scenario } from './scenario.ts';
+import { buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
+import { RecordingProxy } from './wire.ts';
+
+export interface PlayFixtures {
+  db: TestDb;
+  procs: Processes;
+  network: Network;
+  clock: VirtualClock;
+}
+
+export interface PlayOptions {
+  runner: RunnerSpec;
+  /** Extra arguments for the runner's command (the broken runners take their defect here). */
+  args?: string[];
+  /** Default deadline of each await in the script. */
+  awaitTimeoutMs?: number;
+}
+
+export interface PlayResult {
+  /** Script failures and unmet expectations, one line each. Empty when the scenario passed. */
+  problems: string[];
+  /** The normalized history and trace of every task: what goldens hold. */
+  actual: JsonObject;
+  /** Every runner's events, for failure messages. */
+  events: Map<string, RunnerEvent[]>;
+}
+
+/** Scenario values in the tagged encoding, as the JSON an exact codec writes. */
+export function untag(value: Json): Json {
+  if (Array.isArray(value)) return value.map(untag);
+  if (!isObject(value)) return value;
+  const keys = Object.keys(value);
+  if (keys.length === 1 && keys[0]!.startsWith('$')) {
+    const inner = value[keys[0]!]!;
+    switch (keys[0]) {
+      case '$int': case '$float': return new Num(String(inner));
+      case '$timestamp': return new Date(String(inner)).toISOString().replace(/Z$/, '000Z');
+      case '$object': return inner;
+      default: return null;
+    }
+  }
+  const out: JsonObject = Object.create(null) as JsonObject;
+  for (const [k, v] of Object.entries(value)) {
+    if (isObject(v) && Object.keys(v).length === 1 && '$absent' in v) continue;
+    out[k] = untag(v);
+  }
+  return out;
+}
+
+function num(value: Json | undefined): number | undefined {
+  return value instanceof Num ? Number(value.text) : undefined;
+}
+
+export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOptions): Promise<PlayResult> {
+  const { db, procs, network, clock } = fx;
+  const awaitMs = options.awaitTimeoutMs ?? 30_000;
+  const problems: string[] = [];
+  const ids = new Map<string, string>(); // alias → task id
+  const aliases = new Map<string, string>(); // task id → alias
+  const runners = new Map<string, { runner: RunnerProcess; proxy: FaultProxy }>();
+  const events = new Map<string, RunnerEvent[]>();
+
+  const session: pg.Client = await clock.session();
+  await installTransitionLog(session);
+  let now = await clock.set(scenario.clock);
+  const target = new URL(db.url);
+  const recording = new RecordingProxy({ host: target.hostname, port: Number(target.port || 5432) });
+  await recording.start();
+  recording.setClock(now);
+  const signatures = await loadSignatures(session);
+  for (const [name, queue] of Object.entries(scenario.queues)) {
+    await session.query('select * from ripresa_v1.put_queue($1, $2::jsonb)', [name, canonical(untag(queue))]);
+  }
+
+  // Kill points the script waits for, in script order. A reported kill point is held by the first
+  // unclaimed one it matches; every other kill point is answered at once.
+  const armed = scenario.script.flatMap((action, index) => (action.do === 'await_kill_point' ? [{ index, action, event: undefined as RunnerEvent | undefined }] : []));
+  const policy: HoldPolicy = (runner, event) => {
+    for (const slot of armed) {
+      const a = slot.action;
+      if (slot.event !== undefined || (a.runner !== undefined && a.runner !== runner.label) || a.point !== event.point) continue;
+      if (num(a.op) !== undefined && num(a.op) !== event.op) continue;
+      if (num(a.attempt) !== undefined && num(a.attempt) !== event.attempt) continue;
+      if (typeof a.task === 'string') {
+        const alias = aliases.get(event.task_id ?? '');
+        if (alias === undefined) return 'undecided';
+        if (alias !== a.task) continue;
+      }
+      slot.event = event;
+      return 'hold';
+    }
+    return 'continue';
+  };
+  const learn = (alias: string, id: string): void => {
+    ids.set(alias, id);
+    aliases.set(id, alias);
+    for (const { runner } of runners.values()) runner.redecide();
+  };
+  const runnerFor = (label: Json | undefined): RunnerProcess => {
+    const found = typeof label === 'string' ? runners.get(label) : runners.values().next().value;
+    if (found === undefined) throw new Error(`no runner ${typeof label === 'string' ? label : ''} started`);
+    return found.runner;
+  };
+  const taskId = (alias: Json | undefined): string => {
+    const id = ids.get(String(alias));
+    if (id === undefined) throw new Error(`task ${String(alias)} was not enqueued`);
+    return id;
+  };
+  const stateOf = async (id: string): Promise<string> => {
+    const { rows } = await session.query<{ state: string }>('select state from ripresa.tasks where id = $1', [id]);
+    return rows[0]?.state ?? 'deleted';
+  };
+
+  const actions: Record<string, (a: JsonObject) => Promise<void>> = {
+    start: async (a) => {
+      const label = String(a.runner ?? 'A');
+      const proxy = await network.proxy({ name: `runner-${label}`, url: recording.route(db.url) });
+      const url = new URL(proxy.url);
+      url.searchParams.set('application_name', `conformance-${label}`);
+      const worker = { ...scenario.worker, ...(isObject(a.worker ?? null) ? (toPlain(a.worker!) as object) : {}) };
+      const runner = await RunnerProcess.start({
+        procs, label, spec: options.runner, policy, ...(options.args ? { args: options.args } : {}),
+        start: { protocol: 1, database_url: url.toString(), worker, handlers: toPlain(obj(Object.entries(scenario.handlers))) },
+      });
+      runners.set(label, { runner, proxy });
+      events.set(label, runner.events);
+      const missing = [...new Set(Object.values(scenario.handlers).flat().map((i) => String((i as JsonObject).op)))].filter((op) => !runner.supports.includes(op));
+      if (missing.length > 0) throw new Error(`runner ${options.runner.name} doesn't support ${missing.join(', ')}`);
+    },
+    stop: async (a) => {
+      const runner = runnerFor(a.runner);
+      await runner.request({ type: 'stop' }, awaitMs);
+      await runner.proc.waitForExit({ timeoutMs: awaitMs });
+    },
+    kill: async (a) => runnerFor(a.runner).kill(),
+    pause: async (a) => runnerFor(a.runner).proc.pause(),
+    resume: async (a) => runnerFor(a.runner).proc.resume(),
+    network: async (a) => {
+      const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
+      if (proxy === undefined) throw new Error(`no runner ${String(a.runner)}`);
+      if (a.mode === 'blackhole') proxy.blackhole();
+      else if (a.mode === 'reset') proxy.reset();
+      else proxy.pass();
+    },
+    enqueue: async (a) => {
+      const alias = String(a.task);
+      const task = scenario.tasks[alias]!;
+      const expect = isObject(a.expect ?? null) ? (a.expect as JsonObject) : {};
+      let reply: RunnerEvent;
+      if (a.via === 'suite') {
+        const { rows } = await session.query<{ task_id: string; created: boolean }>(
+          'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
+          [task.queue, task.task, canonical(untag(task.payload)), canonical(untag(task.options ?? {}))]);
+        reply = { event: 'enqueued', task_id: rows[0]!.task_id, created: rows[0]!.created };
+      } else {
+        reply = await runnerFor(a.via).request({
+          type: 'enqueue', queue: task.queue, task: task.task, payload: toPlain(task.payload), ...(task.options === null ? {} : { options: toPlain(task.options) }),
+        }, awaitMs);
+      }
+      if (expect.rejected !== undefined) {
+        if (reply.event !== 'rejected') throw new Error(`enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`);
+        return;
+      }
+      if (reply.event !== 'enqueued') throw new Error(`enqueue ${alias}: ${JSON.stringify(reply)}`);
+      const created = expect.created === undefined ? true : expect.created === true;
+      if (reply.created !== created) throw new Error(`enqueue ${alias}: created is ${String(reply.created)}, expected ${String(created)}`);
+      if (typeof expect.same_as === 'string' && reply.task_id !== ids.get(expect.same_as)) {
+        throw new Error(`enqueue ${alias}: got another task than ${expect.same_as}`);
+      }
+      if (!aliases.has(String(reply.task_id))) learn(alias, String(reply.task_id));
+    },
+    cancel: async (a) => {
+      const id = taskId(a.task);
+      let status: string;
+      if (a.via === 'suite') status = (await session.query<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).rows[0]!.s;
+      else status = String((await runnerFor(a.via).request({ type: 'cancel', task_id: id }, awaitMs)).status);
+      if (typeof a.expect === 'string' && status !== a.expect) throw new Error(`cancel ${String(a.task)}: ${status}, expected ${a.expect}`);
+    },
+    resume_task: async (a) => {
+      const { rows } = await session.query<{ s: string }>('select ripresa_v1.resume($1) as s', [taskId(a.task)]);
+      if (rows[0]!.s !== 'resumed') throw new Error(`resume ${String(a.task)}: ${rows[0]!.s}`);
+    },
+    await_kill_point: async (a) => {
+      const slot = armed.find((s) => s.action === a)!;
+      const runner = runnerFor(a.runner);
+      await runner.waitFor(() => slot.event !== undefined, num(a.timeout_ms) ?? awaitMs, `kill point ${String(a.point)} of ${String(a.task ?? 'any task')}`);
+    },
+    continue: async (a) => runnerFor(a.runner).continueAll(),
+    await_state: async (a) => {
+      const id = taskId(a.task);
+      const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      let state = await stateOf(id);
+      while (state !== a.state && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+        state = await stateOf(id);
+      }
+      if (state !== a.state) throw new Error(`task ${String(a.task)} is ${state}, not ${String(a.state)}, after ${num(a.timeout_ms) ?? awaitMs} ms`);
+    },
+    await_handler: async (a) => {
+      const id = taskId(a.task);
+      await runnerFor(a.runner).waitFor((e) => e.event === 'handler_done' && e.task_id === id
+        && (a.outcome === undefined || e.outcome === a.outcome) && (num(a.attempt) === undefined || e.attempt === num(a.attempt)),
+      num(a.timeout_ms) ?? awaitMs, `handler of ${String(a.task)} ending ${String(a.outcome ?? '')}`);
+    },
+    advance_clock: async (a) => {
+      now = await clock.advance(num(a.ms) ?? 0);
+      recording.setClock(now);
+    },
+    set_clock: async (a) => {
+      now = await clock.set(String(a.at));
+      recording.setClock(now);
+    },
+    tick: async () => {
+      await session.query('select * from ripresa_v1.tick()');
+    },
+  };
+
+  for (const [k, action] of scenario.script.entries()) {
+    try {
+      await actions[String(action.do)]!(action);
+    } catch (error) {
+      problems.push(`script step ${k} (${canonical(action)}): ${(error as Error).message}`);
+      break;
+    }
+  }
+  if (recording.clockError !== undefined) problems.push(`the proxy could not set the clock: ${recording.clockError}`);
+
+  // Freeze the record: no runner may write while it is read.
+  for (const { runner } of runners.values()) await runner.kill();
+  await recording.close();
+
+  const effects: Effect[] = [...runners.values()]
+    .flatMap(({ runner }) => runner.events.filter((e) => e.event === 'effect'))
+    .map((e) => ({ alias: aliases.get(e.task_id ?? '') ?? '?', attempt: e.attempt ?? 0, op: e.op ?? 0, name: e.name ?? '' }))
+    .sort((x, y) => x.attempt - y.attempt || x.op - y.op);
+  const knownErrors = new Set([...scenario.errorTypes, ...ENGINE_ERROR_TYPES]);
+  const traces = buildTraces(recording.calls, { signatures, aliases, knownErrors });
+  const tasks: Array<[string, Json]> = [];
+  for (const alias of Object.keys(scenario.tasks)) {
+    const history = await readHistory(session, ids.get(alias), alias, effects, knownErrors);
+    if (scenario.ignore.trace === undefined) history.trace = traces.get(alias) ?? [];
+    for (const field of Object.keys(scenario.ignore)) delete history[field];
+    tasks.push([alias, history]);
+  }
+  const actual = obj([['scenario', scenario.id], ['tasks', obj(tasks)]]);
+  problems.push(...checkExpectations(scenario, actual));
+  for (const [alias, trace] of traces) {
+    if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${trace.map(canonical).join('; ')}`);
+  }
+  return { problems, actual, events };
+}
+
+/** The scenario's hand-written expectations against the normalized result. */
+export function checkExpectations(scenario: Scenario, actual: JsonObject): string[] {
+  const out: string[] = [];
+  const tasks = actual.tasks as JsonObject;
+  for (const [alias, expected] of Object.entries(scenario.expect)) {
+    const h = tasks[alias] as JsonObject;
+    const say = (what: string, want: Json, got: Json | undefined): void => {
+      out.push(`${alias}: ${what} is ${got === undefined ? 'missing' : canonical(got)}, expected ${canonical(want)}`);
+    };
+    for (const field of ['state', 'result', 'payload', 'failures', 'epoch'] as const) {
+      const want = expected[field];
+      if (want === undefined) continue;
+      const got = h[field];
+      if (got === undefined || canonical(untag(want)) !== canonical(got)) say(field, untag(want), got);
+    }
+    if (isObject(expected.error ?? null)) {
+      const got = isObject(h.error ?? null) ? (h.error as JsonObject) : {};
+      for (const [k, v] of Object.entries(expected.error as JsonObject)) if (canonical(v) !== canonical(got[k] ?? null)) say(`error.${k}`, v, got[k]);
+    }
+    if (Array.isArray(expected.attempts)) {
+      const got = (h.attempts as JsonObject[] | undefined)?.map((a) => a.outcome ?? null) ?? [];
+      if (canonical(expected.attempts) !== canonical(got)) say('attempts', expected.attempts, got);
+    }
+    if (Array.isArray(expected.checkpoints)) {
+      const got = (h.checkpoints as JsonObject[] | undefined) ?? [];
+      const ok = got.length === expected.checkpoints.length && expected.checkpoints.every((want, i) =>
+        Object.entries(want as JsonObject).every(([k, v]) => canonical(untag(v)) === canonical(got[i]![k] ?? null)));
+      if (!ok) say('checkpoints', expected.checkpoints, got);
+    }
+    if (isObject(expected.effects ?? null)) {
+      const got = (h.effects as JsonObject[] | undefined) ?? [];
+      for (const [step, count] of Object.entries(expected.effects as JsonObject)) {
+        const n = got.filter((e) => e.step === step).length;
+        if (n !== num(count)) out.push(`${alias}: step ${step} ran ${n} time(s), expected ${canonical(count)}`);
+      }
+    }
+  }
+  return out;
+}

@@ -12,18 +12,30 @@ const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'he
 const LEASE_ARGS = ['p_task_id', 'p_epoch', 'p_lease_token'];
 /** Arguments that depend on the worker, not the scenario (rule 6). */
 const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq']);
-/** Keys an error object keeps; SDKs may add others, such as stack traces (rule 8). */
-const ERROR_KEYS = ['type', 'message', 'deadline', 'job', 'sqlstate'];
+/**
+ * Rule 8: errors compare on their language-neutral fields only. SDKs add their own (module, args,
+ * a traceback) and rebuild them their own way on replay. The engine's own errors keep the fields
+ * the contract gives them.
+ */
+const ERROR_KEYS = ['type', 'message', 'retryable', 'deadline', 'job', 'sqlstate'];
+/** Error types the engine writes itself (contract section 2, STATUS). */
+export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'maintenance_error', 'recovery_budget_exhausted'];
 
-export function normalizeError(value: Json): Json {
+/**
+ * Keeps ERROR_KEYS. The message stays only for error types the scenario declares (it raised them,
+ * so it chose the message) and the engine's; an SDK's own errors, such as `nondeterminism`, keep
+ * their type, because each SDK words its diagnostics its own way.
+ */
+export function normalizeError(value: Json, known: ReadonlySet<string>): Json {
   if (!isObject(value)) return value;
-  return obj(ERROR_KEYS.map((k) => [k, value[k]]));
+  const keep = typeof value.type === 'string' && known.has(value.type);
+  return obj(ERROR_KEYS.filter((k) => k !== 'message' || keep).map((k) => [k, value[k]]));
 }
 
-/** A checkpoint or step value with any error inside normalized: {"error": {...}} keeps ERROR_KEYS. */
-export function normalizeValue(kind: string, value: Json): Json {
+/** A checkpoint or step value with any error inside normalized: {"error": {...}} as above. */
+export function normalizeValue(kind: string, value: Json, known: ReadonlySet<string>): Json {
   if (kind === 'step' && isObject(value) && isObject(value.error) && Object.keys(value).length === 1) {
-    return obj([['error', normalizeError(value.error)]]);
+    return obj([['error', normalizeError(value.error, known)]]);
   }
   return value;
 }
@@ -32,6 +44,8 @@ export interface TraceContext {
   signatures: Signatures;
   /** Task id → alias. */
   aliases: Map<string, string>;
+  /** Error types whose messages compare: the scenario's declared ones and the engine's. */
+  knownErrors: ReadonlySet<string>;
 }
 
 interface Lease {
@@ -132,8 +146,8 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       for (const [name, arg] of parsed.args) {
         if (LEASE_ARGS.includes(name) || DROPPED_ARGS.has(name)) continue;
         let value = typed(arg.type, textOf(arg) ?? null, ctx, leases);
-        if (name === 'p_error' || name === 'p_reason') value = normalizeError(value);
-        if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value);
+        if (name === 'p_error' || name === 'p_reason') value = normalizeError(value, ctx.knownErrors);
+        if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value, ctx.knownErrors);
         args.push([name.replace(/^p_/, ''), value]);
       }
       let alias: string;

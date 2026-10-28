@@ -1,0 +1,188 @@
+// Loading scenarios and runners: conformance/scenarios/<area>/<name>.json, validated against
+// conformance/schema/scenario.schema.json by the small JSON Schema checker below (the subset of
+// draft 2020-12 the schema uses), with the defaults filled in.
+
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { checkPlainNumbers, isObject, type Json, type JsonObject, Num, parseJson, toPlain } from './json.ts';
+
+export const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+export const CONFORMANCE = join(ROOT, 'conformance');
+
+export interface Worker {
+  queues: string[];
+  concurrency: number;
+  lease_ms: number;
+  poll_ms: number;
+  shutdown_grace_ms: number;
+}
+
+export interface Scenario {
+  file: string;
+  id: string;
+  title: string;
+  guarantees: string[];
+  /** Error types the handlers raise; each runner maps them to a native error class. */
+  errorTypes: string[];
+  pending?: { waits_for: string; reason?: string };
+  requires: string[];
+  clock: string;
+  queues: Record<string, JsonObject>;
+  worker: Worker;
+  handlers: Record<string, Json[]>;
+  tasks: Record<string, { queue: string; task: string; payload: Json; options: Json }>;
+  script: JsonObject[];
+  expect: Record<string, JsonObject>;
+  ignore: Record<string, string>;
+}
+
+export interface RunnerSpec {
+  name: string;
+  description: string;
+  /** Run from the repository root; "node" means the suite's own Node. */
+  command: string[];
+  reference: boolean;
+  /** A path that must exist for the runner to be available (its SDK), relative to the root. */
+  requires?: string;
+}
+
+const schema = parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;
+
+function resolveRef(ref: string): JsonObject {
+  let node: Json = schema;
+  for (const part of ref.replace(/^#\//, '').split('/')) node = isObject(node) ? (node[part] ?? null) : null;
+  if (!isObject(node)) throw new Error(`schema: unresolved ${ref}`);
+  return node;
+}
+
+function typeOf(value: Json): string {
+  if (value === null) return 'null';
+  if (value instanceof Num) return Number.isInteger(Number(value.text)) && !/[.eE]/.test(value.text) ? 'integer' : 'number';
+  if (Array.isArray(value)) return 'array';
+  return typeof value === 'object' ? 'object' : typeof value;
+}
+
+/** Problems with `value` against `node`, as "path: what" lines; empty when it conforms. */
+export function validate(value: Json, node: Json = schema, path = '$'): string[] {
+  if (node === true || node === null || !isObject(node)) return [];
+  const out: string[] = [];
+  const s = node;
+  if (typeof s.$ref === 'string') out.push(...validate(value, resolveRef(s.$ref), path));
+  if (s.type !== undefined) {
+    const types = (Array.isArray(s.type) ? s.type : [s.type]) as string[];
+    const t = typeOf(value);
+    if (!types.some((x) => x === t || (x === 'number' && t === 'integer'))) out.push(`${path}: must be ${types.join(' or ')}`);
+  }
+  if (s.const !== undefined && JSON.stringify(toPlain(s.const)) !== JSON.stringify(toPlain(value))) out.push(`${path}: must be ${JSON.stringify(toPlain(s.const))}`);
+  if (Array.isArray(s.enum) && !s.enum.some((e) => JSON.stringify(toPlain(e)) === JSON.stringify(toPlain(value)))) {
+    out.push(`${path}: must be one of ${s.enum.map((e) => JSON.stringify(toPlain(e))).join(', ')}`);
+  }
+  if (typeof value === 'string') {
+    if (typeof s.pattern === 'string' && !new RegExp(s.pattern, 'u').test(value)) out.push(`${path}: must match ${s.pattern}`);
+    if (s.minLength instanceof Num && [...value].length < Number(s.minLength.text)) out.push(`${path}: too short`);
+    if (s.maxLength instanceof Num && [...value].length > Number(s.maxLength.text)) out.push(`${path}: too long`);
+  }
+  if (value instanceof Num) {
+    if (s.minimum instanceof Num && Number(value.text) < Number(s.minimum.text)) out.push(`${path}: below ${s.minimum.text}`);
+    if (s.maximum instanceof Num && Number(value.text) > Number(s.maximum.text)) out.push(`${path}: above ${s.maximum.text}`);
+  }
+  if (Array.isArray(value)) {
+    if (s.minItems instanceof Num && value.length < Number(s.minItems.text)) out.push(`${path}: needs ${s.minItems.text} item(s)`);
+    if (s.uniqueItems === true && new Set(value.map((v) => JSON.stringify(toPlain(v)))).size !== value.length) out.push(`${path}: items must be unique`);
+    if (s.items !== undefined) value.forEach((v, i) => out.push(...validate(v, s.items!, `${path}[${i}]`)));
+  }
+  if (isObject(value)) {
+    const props = isObject(s.properties) ? s.properties : {};
+    for (const key of (Array.isArray(s.required) ? s.required : []) as string[]) if (!(key in value)) out.push(`${path}: ${key} is required`);
+    for (const [key, v] of Object.entries(value)) {
+      if (s.propertyNames !== undefined) out.push(...validate(key, s.propertyNames, `${path}.${key} (name)`));
+      if (key in props) out.push(...validate(v, props[key]!, `${path}.${key}`));
+      else if (s.additionalProperties === false) out.push(`${path}: unknown key ${key}`);
+      else if (s.additionalProperties !== undefined) out.push(...validate(v, s.additionalProperties, `${path}.${key}`));
+    }
+  }
+  if (Array.isArray(s.allOf)) for (const sub of s.allOf) out.push(...validate(value, sub, path));
+  if (Array.isArray(s.anyOf) && !s.anyOf.some((sub) => validate(value, sub, path).length === 0)) out.push(`${path}: matches none of anyOf`);
+  if (Array.isArray(s.oneOf) && s.oneOf.filter((sub) => validate(value, sub, path).length === 0).length !== 1) out.push(`${path}: must match exactly one of oneOf`);
+  if (s.if !== undefined && validate(value, s.if, path).length === 0 && s.then !== undefined) out.push(...validate(value, s.then, path));
+  return out;
+}
+
+function str(value: Json | undefined, fallback: string): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function int(value: Json | undefined, fallback: number): number {
+  return value instanceof Num ? Number(value.text) : fallback;
+}
+
+/** Reads and checks one scenario file; throws with every problem found. */
+export function loadScenario(file: string): Scenario {
+  const raw = parseJson(readFileSync(file, 'utf8'), file);
+  const id = relative(join(CONFORMANCE, 'scenarios'), file).replace(/\\/g, '/').replace(/\.json$/, '');
+  const problems = validate(raw);
+  if (isObject(raw) && raw.id !== id) problems.push(`$.id: must be ${JSON.stringify(id)}, the file's path`);
+  if (problems.length > 0 || !isObject(raw)) throw new Error(`${id}: does not match the scenario schema:\n  ${problems.join('\n  ')}`);
+  for (const key of ['handlers', 'tasks', 'expect', 'queues'] as const) checkPlainNumbers(raw[key] ?? null, `${id}: $.${key}`);
+  const tasks: Scenario['tasks'] = {};
+  for (const [alias, t] of Object.entries(raw.tasks as JsonObject)) {
+    const task = t as JsonObject;
+    tasks[alias] = { queue: str(task.queue, ''), task: str(task.task, ''), payload: task.payload ?? null, options: task.options ?? null };
+  }
+  const worker = (raw.worker ?? {}) as JsonObject;
+  const queues = [...new Set(Object.values(tasks).map((t) => t.queue))].sort();
+  const script = raw.script as JsonObject[];
+  for (const [k, action] of script.entries()) {
+    const task = action.task;
+    if (typeof task === 'string' && !(task in tasks)) problems.push(`$.script[${k}]: unknown task ${task}`);
+  }
+  for (const alias of Object.keys(raw.expect as JsonObject)) if (!(alias in tasks)) problems.push(`$.expect: unknown task ${alias}`);
+  const errorTypes = (raw.error_types ?? []) as string[];
+  for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
+    for (const [k, ins] of (list as JsonObject[]).entries()) {
+      const error = (isObject(ins.raises ?? null) ? (ins.raises as JsonObject).error : ins.error) as JsonObject | undefined;
+      if (isObject(error ?? null) && !errorTypes.includes(String(error!.type))) {
+        problems.push(`$.handlers.${task}[${k}]: error type ${String(error!.type)} is not in $.error_types`);
+      }
+    }
+  }
+  if (problems.length > 0) throw new Error(`${id}:\n  ${problems.join('\n  ')}`);
+  const pending = isObject(raw.pending ?? null) ? (raw.pending as JsonObject) : undefined;
+  return {
+    file,
+    id,
+    title: str(raw.title, id),
+    guarantees: raw.guarantees as string[],
+    errorTypes,
+    ...(pending === undefined ? {} : { pending: { waits_for: str(pending.waits_for, ''), ...(typeof pending.reason === 'string' ? { reason: pending.reason } : {}) } }),
+    requires: (raw.requires ?? []) as string[],
+    clock: str(raw.clock, '2030-01-01T00:00:00.000Z'),
+    queues: (raw.queues ?? {}) as Record<string, JsonObject>,
+    worker: {
+      queues: Array.isArray(worker.queues) ? (worker.queues as string[]) : queues,
+      concurrency: int(worker.concurrency, 1),
+      lease_ms: int(worker.lease_ms, 30_000),
+      poll_ms: int(worker.poll_ms, 20),
+      shutdown_grace_ms: int(worker.shutdown_grace_ms, 0),
+    },
+    handlers: raw.handlers as Record<string, Json[]>,
+    tasks,
+    script,
+    expect: raw.expect as Record<string, JsonObject>,
+    ignore: (isObject(raw.compare ?? null) && isObject((raw.compare as JsonObject).ignore ?? null) ? (raw.compare as JsonObject).ignore : {}) as Record<string, string>,
+  };
+}
+
+/** Every scenario, sorted by id. */
+export function loadScenarios(): Scenario[] {
+  const dir = join(CONFORMANCE, 'scenarios');
+  const files = readdirSync(dir, { recursive: true, encoding: 'utf8' }).filter((f) => f.endsWith('.json')).sort();
+  return files.map((f) => loadScenario(join(dir, f)));
+}
+
+export function loadRunners(): RunnerSpec[] {
+  const raw = JSON.parse(readFileSync(join(CONFORMANCE, 'runners.json'), 'utf8')) as { runners: RunnerSpec[] };
+  return raw.runners;
+}

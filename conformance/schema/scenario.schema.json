@@ -23,6 +23,12 @@
       "minItems": 1,
       "uniqueItems": true
     },
+    "error_types": {
+      "description": "Every error type the handlers raise. A runner maps each to a native error class whose serialized type is this name.",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,63}$" },
+      "uniqueItems": true
+    },
     "pending": {
       "description": "The scenario describes behaviour the engine doesn't implement yet. It is listed, never run, and has no golden until the decision lands.",
       "type": "object",
@@ -142,7 +148,7 @@
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": { "enum": ["step", "sleep", "complete", "fail", "await_cancel", "wait", "send", "receive", "spawn", "transaction", "patch"] }
+        "op": { "enum": ["step", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "transaction", "patch"] }
       },
       "allOf": [
         {
@@ -164,7 +170,8 @@
                   "on_attempts": { "$ref": "#/$defs/attempts" }
                 }
               },
-              "caught": { "type": "boolean" }
+              "caught": { "type": "boolean" },
+              "on_attempts": { "$ref": "#/$defs/attempts" }
             }
           }
         },
@@ -205,7 +212,7 @@
           }
         },
         {
-          "if": { "properties": { "op": { "const": "await_cancel" } } },
+          "if": { "properties": { "op": { "const": "block" } } },
           "then": { "additionalProperties": false, "properties": { "op": true } }
         }
       ]

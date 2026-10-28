@@ -61,7 +61,9 @@ export interface Effect {
 const TASK_FIELDS = ['state', 'epoch', 'failures', 'losses', 'cancel_requested', 'payload', 'result', 'error'] as const;
 
 /** One task's normalized history; `null` when the task doesn't exist (never enqueued, or deleted). */
-export async function readHistory(sql: Sql, id: string | undefined, alias: string, effects: readonly Effect[]): Promise<JsonObject> {
+export async function readHistory(
+  sql: Sql, id: string | undefined, alias: string, effects: readonly Effect[], known: ReadonlySet<string>,
+): Promise<JsonObject> {
   if (id === undefined) return obj([['state', 'never enqueued']]);
   const task = await sql.query<{ row: string }>('select to_jsonb(t)::text as row from ripresa.tasks as t where t.id = $1', [id]);
   const transitions = await sql.query<{ from_state: string | null; to_state: string | null; epoch: string; cancel_requested: boolean }>(
@@ -79,7 +81,7 @@ export async function readHistory(sql: Sql, id: string | undefined, alias: strin
     for (const field of TASK_FIELDS) {
       if (!(field in row)) continue;
       let value: Json = row[field] ?? null;
-      if (field === 'error') value = normalizeError(value);
+      if (field === 'error') value = normalizeError(value, known);
       if (field === 'cancel_requested' && value === false) continue;
       entries.push([field, value]);
     }
@@ -95,13 +97,13 @@ export async function readHistory(sql: Sql, id: string | undefined, alias: strin
   entries.push(['attempts', attempts.rows.map((a) => obj([
     ['attempt', new Num(a.epoch)],
     ['outcome', a.outcome],
-    ['error', a.error === null ? undefined : normalizeError(parseJson(a.error))],
+    ['error', a.error === null ? undefined : normalizeError(parseJson(a.error), known)],
   ]))]);
   entries.push(['checkpoints', checkpoints.rows.map((c) => obj([
     ['seq', new Num(String(c.seq))],
     ['kind', c.kind],
     ['name', c.name],
-    ['value', normalizeValue(c.kind, parseJson(c.value))],
+    ['value', normalizeValue(c.kind, parseJson(c.value), known)],
     ['attempt', new Num(c.epoch)],
   ]))]);
   entries.push(['effects', effects
