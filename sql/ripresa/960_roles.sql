@@ -1,4 +1,4 @@
--- Roles and grants (E20). Contract: docs/design/core-contract.md, section 9.
+-- Roles and grants (E20). Contract: docs/design/core-contract.md, "Roles, privileges and audit".
 --
 -- Ripresa defines five roles but creates no database roles: roles are cluster-wide, and an
 -- install touches nothing outside its database. configure_grants maps each Ripresa role onto
@@ -204,7 +204,8 @@ begin
   end loop;
 end $$;
 
--- Maps Ripresa's roles onto the deployment's roles and applies the result (contract section 9).
+-- Maps Ripresa's roles onto the deployment's roles and applies the result (contract, "Roles,
+-- privileges and audit").
 -- p_mapping: {"producer": [role names], "worker": [...], "observer": [...], "administrator":
 -- [...]}; a key that's present replaces that role's list, an absent key keeps it, so
 -- configure_grants('{}') re-applies the current mapping after an upgrade. A role name must be an

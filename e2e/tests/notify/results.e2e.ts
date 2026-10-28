@@ -1,5 +1,5 @@
 // Result channels (E07): a task that finishes notifies its own channel once, and a client that
-// LISTENs before it reads the task can't miss the completion (contract section 8).
+// LISTENs before it reads the task can't miss the completion (contract, "Notifications").
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';

@@ -1,5 +1,5 @@
 -- The end of the install: lock the schemas down and record the installation.
--- Contract: docs/design/core-contract.md, sections 1 and 9.
+-- Contract: docs/design/core-contract.md, section 1 and "Roles, privileges and audit".
 
 -- PUBLIC can use nothing in Ripresa's schemas: no schema, no table, no function. Clients reach
 -- the API only through the roles configure_grants (960_roles.sql) maps onto their own roles.

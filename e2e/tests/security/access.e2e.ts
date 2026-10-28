@@ -1,5 +1,5 @@
 // The access matrix (E20): each role can call exactly the functions it should and nothing else,
-// PUBLIC can call nothing, and clients never touch tables (contract section 9).
+// PUBLIC can call nothing, and clients never touch tables (contract, "Roles, privileges and audit").
 //
 // The matrix below is written independently of the role map in sql/ripresa/960_roles.sql, and
 // fails on any ripresa_v1 function it doesn't know: a new function must be placed in both.

@@ -1,5 +1,5 @@
 // Wake-ups (E07): every transition that makes work claimable notifies its queue's shard channel,
-// once per transaction, without a payload; no other transition does (contract section 8).
+// once per transaction, without a payload; no other transition does (contract, "Notifications").
 
 import { expect, test } from '../../fixtures/index.ts';
 import { BOOM, Engine } from '../engine/helpers.ts';

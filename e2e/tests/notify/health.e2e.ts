@@ -1,5 +1,5 @@
 // Listener health and channel discovery (E07): ping_listener checks a listener end to end, and
-// queue_channels tells an SDK what to LISTEN on (contract section 8).
+// queue_channels tells an SDK what to LISTEN on (contract, "Notifications").
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';

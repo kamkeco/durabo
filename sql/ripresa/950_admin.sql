@@ -47,8 +47,9 @@ begin
     from ripresa.installation as i;
 end $$;
 
--- Records an administrative action (contract section 9): the authenticated caller (session_user,
--- whatever role SECURITY DEFINER runs as) and who it says it acts for: the function's
+-- Records an administrative action (contract, "Roles, privileges and audit"): the authenticated
+-- caller (session_user, whatever role SECURITY DEFINER runs as) and who it says it acts for: the
+-- function's
 -- on_behalf_of option, else the session's ripresa.on_behalf_of setting (1–255 bytes), which also
 -- attributes actions without such an option, like put_queue. Details never hold payloads,
 -- results, errors or checkpoint values (E20).

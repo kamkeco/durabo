@@ -1,5 +1,5 @@
 -- Push wake-ups (E07): notifications without payloads, sent at commit when work becomes
--- claimable and when a task finishes. Contract: docs/design/core-contract.md, section 8.
+-- claimable and when a task finishes. Contract: docs/design/core-contract.md, "Notifications".
 --
 -- A notification is only a hint. A worker that misses one still finds the work through claim and
 -- tick's next_due_at (the safety poll), so nothing here may make the transaction that triggers it

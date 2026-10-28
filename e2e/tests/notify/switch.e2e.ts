@@ -1,6 +1,6 @@
 // The switches (E07): notifications off for the installation or for one queue, where their
 // commit-time lock costs more than the latency is worth. Work is still found through claim and
-// tick's next_due_at (contract section 8).
+// tick's next_due_at (contract, "Notifications").
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';

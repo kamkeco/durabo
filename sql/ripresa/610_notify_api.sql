@@ -1,4 +1,4 @@
--- Push wake-ups, continued: what SDKs call. Contract: docs/design/core-contract.md, section 8.
+-- Push wake-ups, continued: what SDKs call. Contract: docs/design/core-contract.md, "Notifications".
 
 -- The wake channel to LISTEN on for each queue, in request order (a queue may repeat), and
 -- whether wake-ups are on for it now. Queues needn't exist yet. At most 1,000 names.

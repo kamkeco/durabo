@@ -1,6 +1,6 @@
 // No payloads leak (E20): a workload whose every payload, result, checkpoint, header and error
 // carries a canary never shows it in a notification, an error the engine raises, a notice, or the
-// audit log (contract section 9).
+// audit log (contract, "Roles, privileges and audit").
 
 import { randomBytes } from 'node:crypto';
 
