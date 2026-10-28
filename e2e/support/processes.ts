@@ -119,7 +119,8 @@ class Reaper {
 
   #send(line: string): void {
     if (this.#child === undefined || this.#child.exitCode !== null || this.#child.signalCode !== null) {
-      const child = spawn(process.execPath, [join(SUPPORT_DIR, 'reaper.ts')], { stdio: ['pipe', 'ignore', 'inherit'] });
+      // Its own process group, so whatever kills the worker's group doesn't take the reaper with it.
+      const child = spawn(process.execPath, [join(SUPPORT_DIR, 'reaper.ts')], { stdio: ['pipe', 'ignore', 'inherit'], detached: true });
       child.on('error', () => {});
       child.stdin?.on('error', () => {});
       // Neither the reaper nor its pipe may keep the e2e worker alive.
