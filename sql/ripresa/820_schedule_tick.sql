@@ -134,11 +134,13 @@ begin
   -- Every occurrence up to the latest this pass created, dropped or set waiting is handled.
   v_plan.handled_through := greatest(p_s.handled_through, v_due[cardinality(v_due)], v_plan.missed_through);
 
-  -- Recheck a waiting occurrence every tenth of the time it has waited, from 1 to 10 seconds.
+  -- Recheck a waiting occurrence every tenth of the time it has waited, from 1 to 10 seconds,
+  -- saturated at the profile's last instant (ripresa.add_ms): waiting work at the end of time stays
+  -- due then, and next_fire_at is NULL when no fire time is left.
   v_plan.due_at := v_plan.next_fire_at;
   if v_plan.pending_fire_at is not null then
-    v_plan.due_at := least(v_plan.due_at, p_now + least(greatest((p_now - v_plan.pending_since) / 10,
-      interval '1 second'), interval '10 seconds'));
+    v_plan.due_at := least(v_plan.due_at, ripresa.add_ms(p_now,
+      least(greatest(ripresa.ms_between(v_plan.pending_since, p_now) / 10, 1000), 10000)));
   end if;
   -- Capped, with occurrences still due: it keeps its place in the due order, at or before the
   -- pass's cursor, so the pass doesn't meet it again in a later batch (the cap holds per pass), and

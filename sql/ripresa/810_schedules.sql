@@ -54,6 +54,31 @@ create table ripresa.schedules (
   constraint schedules_catch_up check ((missed = 'catch_up') = (catch_up_max is not null))
 );
 
+-- Every time stored for a schedule is within the value profile's range (contract section 4), as
+-- 060_constraints.sql keeps the tasks' (a second line of defence: times the engine computes are
+-- saturated by ripresa.add_ms, and fire times past the range are NULL). NULL passes.
+alter table ripresa.schedules
+  add constraint schedules_anchor_in_profile
+    check (anchor between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_next_fire_at_in_profile
+    check (next_fire_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_pending_fire_at_in_profile
+    check (pending_fire_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_pending_since_in_profile
+    check (pending_since between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_due_at_in_profile
+    check (due_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_last_fire_at_in_profile
+    check (last_fire_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_handled_through_in_profile
+    check (handled_through between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_missed_through_in_profile
+    check (missed_through between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_created_at_in_profile
+    check (created_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  add constraint schedules_updated_at_in_profile
+    check (updated_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00');
+
 -- Finding due schedules is a probe of this index; a pass locks at most its batch.
 create index schedules_due on ripresa.schedules (due_at, name) where state = 'active';
 create index schedules_owner on ripresa.schedules (owner, name) where owner is not null;
@@ -76,7 +101,7 @@ create table ripresa.schedule_owners (
 -- due, or is deleted.
 create table ripresa.schedule_parked (
   name text primary key references ripresa.schedules (name) on delete cascade,
-  until timestamptz not null,
+  until timestamptz not null check (until between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
   failures int not null,
   sqlstate text,
   message text

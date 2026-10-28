@@ -255,7 +255,7 @@ A schedule has a name (the rule for queue and task names) and a definition, a JS
   - **a local time that occurs twice** (they go back) fires at its first occurrence only, whatever the expression: `*/30 * * * *` in New York doesn't fire during the repeated hour of 2030-11-03. A schedule that must keep its pace through the change is an interval schedule.
 - Offset changes that aren't daylight saving (a zone moving its standard time) follow the same rules. The engine assumes a zone changes its offset at most once within a day, as every zone has since 1970.
 - An interval schedule fires at `anchor + k × every_ms` for every integer k: elapsed time, which the clocks don't change.
-- Fire times fall within the value profile's timestamps; a schedule whose next one wouldn't has none left. They follow PostgreSQL's time-zone data as it is when they are computed: each schedule's next fire time is computed when the previous one is handled.
+- Fire times fall within the value profile's timestamps; a schedule whose next one wouldn't has none left. Every other time a schedule computes (a recheck, a backoff, a parking's end) saturates at the profile's last instant, so work still due at the end of time stays due then, and every time stored for a schedule is checked to be within the profile. They follow PostgreSQL's time-zone data as it is when they are computed: each schedule's next fire time is computed when the previous one is handled.
 
 ### Occurrences
 
