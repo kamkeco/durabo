@@ -3,16 +3,20 @@
 // merged: each invariant there that has a SQL predicate becomes one entry here, with the same id,
 // written as a query that returns the violating rows.
 //
-// Example, with provisional names:
+// Example, from I1 in the spec (provisional names):
 //   {
-//     id: 'INV-1',
-//     title: 'a running task has exactly one running attempt, at its epoch',
-//     violations: `select t.id from ripresa.tasks t
-//                   where t.state = 'running'
-//                     and (select count(*) from ripresa.attempts a
-//                           where a.task_id = t.id and a.outcome = 'running' and a.epoch = t.epoch) <> 1`,
+//     id: 'I1',
+//     title: 'at most one live lease per task, at the task\'s epoch',
+//     violations: [
+//       `SELECT task_id FROM ripresa.attempts WHERE outcome = 'running' GROUP BY task_id HAVING count(*) > 1`,
+//       `SELECT t.task_id, t.state, t.epoch, a.epoch AS attempt_epoch
+//          FROM ripresa.tasks t
+//          FULL JOIN (SELECT * FROM ripresa.attempts WHERE outcome = 'running') a ON a.task_id = t.task_id
+//         WHERE (t.state = 'running') IS DISTINCT FROM (a.task_id IS NOT NULL)
+//            OR a.epoch IS DISTINCT FROM CASE WHEN t.state = 'running' THEN t.epoch END`,
+//     ],
 //     requires: ['ripresa.tasks', 'ripresa.attempts'],
-//     source: 'docs/spec/invariants.md#inv-1',
+//     source: 'docs/spec/invariants.md#i1--one-live-lease-and-only-the-current-epoch-writes',
 //   },
 
 import type { Invariant } from './invariants.ts';

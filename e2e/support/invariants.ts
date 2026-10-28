@@ -18,8 +18,11 @@ export interface Invariant {
   readonly id: string;
   /** What must hold, in one sentence. */
   readonly title: string;
-  /** A SELECT returning the violating rows (no trailing semicolon). */
-  readonly violations: string;
+  /**
+   * A SELECT returning the violating rows, or several (the spec states some invariants as more
+   * than one check). A trailing semicolon and comments are fine.
+   */
+  readonly violations: string | readonly string[];
   /**
    * Relations the query reads (`schema.table`). While one is missing, the check is skipped
    * instead of failing: the spec names tables before the engine has them.
@@ -78,11 +81,26 @@ export async function checkInvariants(
         results.push({ id: invariant.id, title: invariant.title, status: 'skipped', rows: [], reason: `missing ${missing.join(', ')}` });
         continue;
       }
-      const query = invariant.violations.trim().replace(/;+\s*$/, '');
-      await client.query('savepoint invariant');
-      try {
-        const { rows } = await client.query(`select * from (${query}) as violations limit ${sampleRows + 1}`);
-        await client.query('release savepoint invariant');
+      const queries = typeof invariant.violations === 'string' ? [invariant.violations] : invariant.violations;
+      const rows: Record<string, unknown>[] = [];
+      let failure: string | undefined;
+      for (const [index, violations] of queries.entries()) {
+        // Newlines around the query, so a comment on its last line can't swallow the closing parenthesis.
+        const query = violations.trim().replace(/;+\s*$/, '');
+        await client.query('savepoint invariant');
+        try {
+          const result = await client.query(`select * from (\n${query}\n) as violations limit ${sampleRows + 1}`);
+          await client.query('release savepoint invariant');
+          rows.push(...result.rows.map((row) => (queries.length > 1 ? { check: index + 1, ...row } : row)));
+        } catch (error) {
+          await client.query('rollback to savepoint invariant');
+          failure = `${queries.length > 1 ? `check ${index + 1}: ` : ''}${(error as Error).message}`;
+          break;
+        }
+      }
+      if (failure !== undefined) {
+        results.push({ id: invariant.id, title: invariant.title, status: 'error', rows: [], reason: failure });
+      } else {
         results.push({
           id: invariant.id,
           title: invariant.title,
@@ -90,9 +108,6 @@ export async function checkInvariants(
           rows: rows.slice(0, sampleRows),
           ...(rows.length > sampleRows ? { reason: `more than ${sampleRows} violating rows` } : {}),
         });
-      } catch (error) {
-        await client.query('rollback to savepoint invariant');
-        results.push({ id: invariant.id, title: invariant.title, status: 'error', rows: [], reason: (error as Error).message });
       }
     }
     const failures = results.filter((r) => r.status === 'violated' || r.status === 'error');

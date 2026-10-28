@@ -52,6 +52,23 @@ test('a violation is reported with the offending rows', async ({ db, invariants 
   expect(one.failures[0]?.rows).toEqual([{ id: 2, balance: -50 }]);
 });
 
+test('an invariant can be several checks, written the way the spec writes them', async ({ db, invariants }) => {
+  await openBank(db);
+  invariants.add({
+    id: 'BANK-3',
+    title: 'balances stay in range',
+    violations: [
+      `-- An overdrawn account.
+       SELECT id FROM accounts WHERE balance < 0;`,
+      'SELECT id FROM accounts WHERE balance > 1000 -- more than the bank holds',
+    ],
+  });
+  expect((await invariants.check()).ok).toBe(true);
+  await db.query('update accounts set balance = 5000 where id = 1');
+  const report = await invariants.check();
+  expect(report.failures.map((r) => [r.id, r.rows])).toEqual([['BANK-3', [{ check: 2, id: 1 }]]]);
+});
+
 test('an invariant over missing tables is skipped, and a broken one fails', async ({ invariants }) => {
   invariants.add(
     {
