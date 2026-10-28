@@ -3,7 +3,10 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 
-import { expect, test } from '../../fixtures/index.ts';
+import type pg from 'pg';
+
+import { expect, test, type QueryOptions } from '../../fixtures/index.ts';
+import { Ledger } from '../../support/ledger.ts';
 import { SCRIPTS_DIR, SUPPORT_DIR } from '../../support/paths.ts';
 import { rejection } from '../../support/wait.ts';
 
@@ -73,6 +76,32 @@ test('the assertions name every offending entry', async ({ fx }) => {
   expect(duplicates.message).toContain('1 effect(s) recorded more than once');
   expect(duplicates.message).toContain('"charge:2" 2 times');
   expect((await fx.entries()).map((e) => e.effect)).toEqual(['charge:2', 'charge:2', 'refund:2']);
+});
+
+test('a set of effects is judged on one snapshot, even with a writer still running', async ({ db, fx }) => {
+  await fx.record('a');
+  // A writer that lands right after the ledger's first read: it records a and b in one transaction.
+  let reads = 0;
+  const racing = new Ledger({
+    ...db,
+    async query<R extends pg.QueryResultRow>(text: string, params?: unknown[], options?: QueryOptions): Promise<R[]> {
+      const rows = await db.query<R>(text, params, options);
+      reads += 1;
+      if (reads === 1) await db.query("insert into e2e.fx (effect) values ('a'), ('b')");
+      return rows;
+    },
+  });
+  // Before the write a was recorded once and b never; after it, a twice and b once. At no instant
+  // were both recorded exactly once, so whichever instant the check judges, it must fail.
+  const error = await rejection(racing.expectExactlyOnce(['a', 'b']), 'expectExactlyOnce(a, b)');
+  expect(error.message).toContain('"b" (phase done) was recorded 0 time(s), expected exactly once');
+  expect(error.message).not.toContain('"a"');
+  expect(reads).toBe(1);
+
+  // At least once is monotonic for an append-only ledger: what held stays true while writers run.
+  await fx.expectAtLeastOnce(['a', 'b']);
+  const twice = await rejection(fx.expectExactlyOnce(['a', 'b']));
+  expect(twice.message).toContain('"a" (phase done) was recorded 2 time(s), expected exactly once');
 });
 
 test('waitFor sees an effect a process records later', async ({ fx, procs }) => {

@@ -192,12 +192,18 @@ export class Ledger implements EvidenceSource {
     );
   }
 
-  /** Each effect was recorded exactly once. */
+  /**
+   * Each effect was recorded exactly once, all judged on one snapshot. A terminal check: stop the
+   * writers first (kill or drain the workers), or a later record can still make it false.
+   */
   expectExactlyOnce(effects: string | readonly string[], filter: FxFilter = {}): Promise<void> {
     return this.#expect(effects, filter, 'exactly once', (n) => n === 1);
   }
 
-  /** Each effect was recorded at least once (duplicates allowed: external effects are at least once). */
+  /**
+   * Each effect was recorded at least once (duplicates allowed: external effects are at least once).
+   * The ledger is append-only, so once this holds it keeps holding, writers running or not.
+   */
   expectAtLeastOnce(effects: string | readonly string[], filter: FxFilter = {}): Promise<void> {
     return this.#expect(effects, filter, 'at least once', (n) => n >= 1);
   }
@@ -219,10 +225,20 @@ export class Ledger implements EvidenceSource {
   }
 
   async #expect(effects: string | readonly string[], filter: FxFilter, want: string, ok: (count: number) => boolean): Promise<void> {
-    const list = typeof effects === 'string' ? [effects] : effects;
+    const list = typeof effects === 'string' ? [effects] : [...effects];
+    // One statement, so one snapshot: every effect is counted at the same instant. Separate reads
+    // let a writer land in between and pass a set that was never right at any one time.
+    const rows = await this.#db.query<FxRow>(
+      `select id, effect, phase, task_id, attempt, pid, source, detail, at from e2e.fx
+        where effect = any($1::text[]) and ($2::text = '*' or phase = $2)
+          and ($3::text is null or task_id = $3)
+        order by id`,
+      [list, filter.phase ?? 'done', filter.taskId ?? null],
+    );
+    const byEffect = Map.groupBy(rows.map(toEntry), (entry) => entry.effect);
     const failures: string[] = [];
     for (const effect of list) {
-      const entries = await this.entries(effect, filter);
+      const entries = byEffect.get(effect) ?? [];
       if (!ok(entries.length)) {
         const detail = entries.length === 0 ? '' : `:\n    ${entries.map(describeEntry).join('\n    ')}`;
         failures.push(`${JSON.stringify(effect)} (phase ${filter.phase ?? 'done'}) was recorded ${entries.length} time(s), expected ${want}${detail}`);

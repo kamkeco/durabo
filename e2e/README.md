@@ -238,7 +238,11 @@ never inside the worker's transaction), so the record lands the way an external 
 - Node: `recordEffect(url, 'email:order-42')` from `support/ledger.ts`.
 
 Assertions count phase `done` unless told otherwise (`{ phase: 'start' }`, or `'*'` for any), and a
-failure lists every matching entry with its time, attempt, pid and source.
+failure lists every matching entry with its time, attempt, pid and source. An assertion over several
+effects counts them all on one snapshot (one statement). `expectExactlyOnce` and `expectNever` are
+terminal checks: stop or drain the writers first, since a record that lands later can still make
+them false. `expectAtLeastOnce` can run while writers run: the ledger is append-only, so once it
+holds it keeps holding.
 
 ### `invariants`: SQL invariants, now or all along
 
