@@ -88,7 +88,7 @@ test.describe('a schedule that cannot be fired', () => {
     expect(n).toBe('249');
   });
 
-  test('a schedule that cannot even be quarantined is recorded, and the others keep firing', async ({ db }) => {
+  test('a schedule that cannot even be quarantined is recorded and parked, backing off, and the others keep firing', async ({ db }) => {
     const s = await Scheduler.open(db, T0);
     for (const name of ['a', 'b', 'cursed', 'd']) await s.put(name, { cron: '* * * * * *', queue: 'q', task: 'job' });
     await s.e.query(`
@@ -100,13 +100,66 @@ test.describe('a schedule that cannot be fired', () => {
         return new;
       end $$`);
     await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
-    for (let second = 1; second <= 3; second += 1) {
-      await s.advance(1000);
-      expect((await s.tick()).report).toMatchObject({ fired: 3, quarantined: 0, errors: 1 });
+    // Parked for 1 s, then tried again and parked for 2 s: passed over at the third second.
+    for (const [second, errors] of [[1, 1], [2, 1], [3, 0]] as const) {
+      await s.setNow(new Date(Date.parse(T0) + second * 1000));
+      expect([second, (await s.tick()).report]).toMatchObject([second, { fired: 3, quarantined: 0, errors, parked: errors }]);
     }
     const errors = await s.e.query<{ job: string; message: string }>('select job, message from ripresa.maintenance_errors order by at');
-    expect(errors).toHaveLength(3);
+    expect(errors).toHaveLength(2);
     expect(errors[0]).toMatchObject({ job: 'schedules', message: 'schedule cursed: cursed row' });
+    expect(await s.e.query('select name, failures, until from ripresa.schedule_parked')).toEqual([
+      { name: 'cursed', failures: 2, until: new Date(Date.parse(T0) + 4000) },
+    ]);
     expect((await s.list()).map((x) => [x.name, x.fired])).toEqual([['a', '3'], ['b', '3'], ['cursed', '0'], ['d', '3']]);
+
+    // Once its row can be written again, it fires when its parking ends, and is no longer parked.
+    await s.e.query('drop trigger curse on ripresa.schedules');
+    await s.setNow(new Date(Date.parse(T0) + 4000));
+    expect((await s.tick()).report).toMatchObject({ fired: 3 + 4, errors: 0 });
+    expect(await s.e.query('select name from ripresa.schedule_parked')).toEqual([]);
+  });
+
+  test('more unquarantinable schedules than a call\'s budget are parked over a few calls, and the healthy ones after them fire', async ({ db }) => {
+    const s = await Scheduler.open(db, T0);
+    await s.e.query(
+      `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+         from generate_series(1, 100) as i`,
+    );
+    // s001 to s060 head the due order and can't be updated at all, not even to quarantine them.
+    await s.e.query(`
+      create function public.curse() returns trigger language plpgsql as $$
+      begin
+        if new.name <= 's060' then
+          raise exception 'cursed row';
+        end if;
+        return new;
+      end $$`);
+    await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+    await s.advance(1000);
+
+    let fired = 0;
+    let parked = 0;
+    for (let call = 1; call <= 10 && fired < 40; call += 1) {
+      await s.e.query('begin');
+      const { report } = await s.e.tick(60_000);
+      // Every block counted (48 a call here), and the backend's subtransaction cache never overflows.
+      const cache = await s.e.one<{ overflowed: boolean }>(
+        `select subxact_overflowed as overflowed from pg_stat_get_backend_subxact(
+           (select id from pg_stat_get_backend_idset() as id where pg_stat_get_backend_pid(id) = pg_backend_pid()))`,
+      );
+      await s.e.query('commit');
+      const r = report.schedules as { fired: number; parked: number; subxacts: number; quarantined: number };
+      expect([call, r.subxacts <= 48, cache.overflowed, r.quarantined]).toEqual([call, true, false, 0]);
+      // Each call makes progress that outlives it.
+      expect([call, r.parked + r.fired > 0]).toEqual([call, true]);
+      fired += r.fired;
+      parked += r.parked;
+      console.log(`call ${call}: parked ${r.parked}, fired ${r.fired}, subxacts ${r.subxacts}`);
+    }
+    expect([fired, parked]).toEqual([40, 60]);
+    const counts = await s.e.query<{ n: string }>("select count(*) as n from ripresa.tasks group by headers ->> 'ripresa-schedule'");
+    expect(counts).toHaveLength(40);
+    expect(await s.e.one('select count(*)::int as n from ripresa.schedule_parked')).toEqual({ n: 60 });
   });
 });

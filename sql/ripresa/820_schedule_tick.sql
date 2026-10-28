@@ -291,6 +291,8 @@ begin
     missed_through = coalesce(p.missed_through, s.missed_through)
   from unnest(v_plans) as p
   where s.name = p.name and s.name = any (p_names);
+  -- Fired: no longer parked.
+  delete from ripresa.schedule_parked as k where k.name = any (p_names);
 
   return (
     select jsonb_build_object(
@@ -305,15 +307,17 @@ end $$;
 
 -- Handles a schedule that tick couldn't fire. A key another transaction holds (55P03) leaves its
 -- occurrence due, rechecked a second later: 'contended'. Anything else quarantines the schedule,
--- recording the error: 'quarantined'. If even that fails, records the error in
--- ripresa.maintenance_errors: 'error'. Opens at most two exception blocks: one, unless the first
--- fails.
+-- recording the error: 'quarantined'. When its row can't even be updated, it is parked
+-- (ripresa.schedule_parked: passed over until a backoff of 1 s, doubling to an hour, runs out) and
+-- the error recorded in ripresa.maintenance_errors: 'parked'; failing that too, 'error'. Opens at
+-- most two exception blocks: the second only when the first fails. 40001 and 40P01 propagate.
 create function ripresa.schedule_failed(p_name text, p_sqlstate text, p_message text, p_now timestamptz)
 returns text
 language plpgsql
 as $$
 begin
   begin
+    delete from ripresa.schedule_parked as k where k.name = p_name;
     if p_sqlstate = '55P03' then
       update ripresa.schedules as s set due_at = ripresa.add_ms(p_now, 1000) where s.name = p_name;
       return 'contended';
@@ -325,17 +329,30 @@ begin
     where s.name = p_name;
     raise warning 'ripresa: tick job schedules quarantined schedule %: % (%)', p_name, p_message, p_sqlstate;
     return 'quarantined';
-  exception when others then
+  exception
+    when serialization_failure or deadlock_detected then
+      raise;
+    when others then
     begin
+      insert into ripresa.schedule_parked as k (name, until, failures, sqlstate, message)
+      values (p_name, ripresa.add_ms(p_now, 1000), 1, p_sqlstate, left(p_message, 4000))
+      on conflict (name) do update set
+        failures = k.failures + 1, sqlstate = excluded.sqlstate, message = excluded.message,
+        until = ripresa.add_ms(p_now, least(1000 * power(2, least(k.failures, 12)), 3600000)::bigint);
       insert into ripresa.maintenance_errors (id, at, job, task_id, sqlstate, message)
       values (ripresa.uuidv7(), p_now, 'schedules', null, p_sqlstate,
               format('schedule %s: %s', p_name, p_message));
-    exception when others then
-      null;
+      raise warning 'ripresa: tick job schedules could not fire or quarantine schedule %, parked: % (%)',
+        p_name, p_message, p_sqlstate;
+      return 'parked';
+    exception
+      when serialization_failure or deadlock_detected then
+        raise;
+      when others then
+        raise warning 'ripresa: tick job schedules could not fire, quarantine or park schedule %: % (%)',
+          p_name, p_message, p_sqlstate;
+        return 'error';
     end;
-    raise warning 'ripresa: tick job schedules could not fire or quarantine schedule %: % (%)',
-      p_name, p_message, p_sqlstate;
-    return 'error';
   end;
 end $$;
 
@@ -343,10 +360,11 @@ end $$;
 -- job"): under its advisory lock, an index probe finds at most 100 due schedules after the
 -- previous batch's key, locked FOR NO KEY UPDATE SKIP LOCKED; one set-based statement fires the
 -- batch in one subtransaction, and only when it raises are the batch's halves retried, down to the
--- bad schedule, which is quarantined, so every other schedule keeps firing (design rule 3). It
--- stops between batches on the wall-clock budget, and before an exception block once it has used
--- p_subxacts of them, reporting more. Its report has E05's keys and its own counters: fired,
--- existed, overlapped and missed.
+-- bad schedule, which is quarantined, so every other schedule keeps firing (design rule 3); one
+-- that can't even be quarantined is parked, so the next calls serve the schedules after it. It
+-- stops between batches on the wall-clock budget, and before any exception block that could take
+-- it over p_subxacts (E05's one budget for the whole tick: the caller passes what is left),
+-- counting every block it opens, reporting more. Its report has E05's keys and its own counters.
 create function ripresa.tick_schedules(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -368,6 +386,7 @@ declare
   v_outcome text;
   v_quarantined int := 0;
   v_contended int := 0;
+  v_parked int := 0;
   v_errors int := 0;
   v_batches int := 0;
   v_split int := 0;
@@ -385,9 +404,10 @@ begin
     from (
       select s.name, s.due_at from ripresa.schedules as s
       where s.state = 'active' and s.due_at <= p_now and (s.due_at, s.name) > (v_after_due, v_after_name)
+        and not exists (select 1 from ripresa.schedule_parked as k where k.name = s.name and k.until > p_now)
       order by s.due_at, s.name
       limit 100
-      for no key update skip locked) as d;
+      for no key update of s skip locked) as d;
     v_n := cardinality(v_names);
     exit when v_n = 0;
     v_oldest := coalesce(v_oldest, v_dues[1]);
@@ -397,12 +417,14 @@ begin
     -- One statement for the whole batch; halves, down to single schedules, only when it raises.
     v_todo := array[1, v_n];
     while cardinality(v_todo) > 0 loop
-      if v_subxacts >= p_subxacts then
+      v_lo := v_todo[cardinality(v_todo) - 1];
+      v_hi := v_todo[cardinality(v_todo)];
+      -- The worst case, reserved before entering: one block for a range; for a single schedule,
+      -- three (firing it, then handling its failure, then parking it).
+      if v_subxacts + (case when v_lo = v_hi then 3 else 1 end) > p_subxacts then
         v_more := true;
         exit;
       end if;
-      v_lo := v_todo[cardinality(v_todo) - 1];
-      v_hi := v_todo[cardinality(v_todo)];
       v_todo := v_todo[1:cardinality(v_todo) - 2];
       v_subxacts := v_subxacts + 1;
       v_batches := v_batches + 1;
@@ -416,10 +438,11 @@ begin
         if v_lo = v_hi then
           v_outcome := ripresa.schedule_failed(v_names[v_lo], sqlstate, sqlerrm, p_now);
           -- Its blocks: one, and a second when the first failed.
-          v_subxacts := v_subxacts + case when v_outcome = 'error' then 2 else 1 end;
+          v_subxacts := v_subxacts + case when v_outcome in ('parked', 'error') then 2 else 1 end;
           case v_outcome
             when 'quarantined' then v_quarantined := v_quarantined + 1;
             when 'contended' then v_contended := v_contended + 1;
+            when 'parked' then v_parked := v_parked + 1; v_errors := v_errors + 1;
             else v_errors := v_errors + 1;
           end case;
         else
@@ -438,14 +461,17 @@ begin
     end if;
   end loop;
 
-  -- When a schedule is next due: the index head.
+  -- When a schedule is next due: the index head, past parked schedules, or a parking's end.
   select s.due_at into v_next from ripresa.schedules as s
   where s.state = 'active' and s.due_at is not null
+    and not exists (select 1 from ripresa.schedule_parked as k where k.name = s.name and k.until > p_now)
   order by s.due_at, s.name
   limit 1;
+  v_next := least(v_next, (select k.until from ripresa.schedule_parked as k where k.until > p_now
+                           order by k.until limit 1));
   return jsonb_build_object(
       'processed', (v_counts ->> 'processed')::int, 'quarantined', v_quarantined, 'errors', v_errors,
-      'contended', v_contended,
+      'contended', v_contended, 'parked', v_parked,
       'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
       'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
       'subxacts', v_subxacts,

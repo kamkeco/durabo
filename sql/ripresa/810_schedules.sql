@@ -69,6 +69,20 @@ create table ripresa.schedule_owners (
   changes bigint not null
 );
 
+-- Schedules tick could neither fire nor quarantine, because their row can't be updated (a trigger,
+-- a damaged row): each is passed over until `until`, so the schedules after it are served, and
+-- tried again then, backing off from 1 s to an hour. Progress that outlives the tick call, kept
+-- outside the row that can't be written. Deleted when the schedule fires, is quarantined or left
+-- due, or is deleted.
+create table ripresa.schedule_parked (
+  name text primary key references ripresa.schedules (name) on delete cascade,
+  until timestamptz not null,
+  failures int not null,
+  sqlstate text,
+  message text
+);
+create index schedule_parked_until on ripresa.schedule_parked (until);
+
 -- Locks and writes an owner's row (ripresa.schedule_owners): waits for a concurrent change of the
 -- same owner, and raises 40001 at REPEATABLE READ when one committed after the snapshot.
 create function ripresa.lock_schedule_owner(p_owner text) returns void
