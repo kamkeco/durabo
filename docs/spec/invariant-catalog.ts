@@ -8,7 +8,10 @@
 //   - checks that need the workbench's own records (I2 immutability, I6, I1's call log);
 //   - checks that compare with the checking session's clock (a `ready` task's run_at), which give
 //     false alarms when the scenario runs on virtual time (ripresa.fake_now) and the checker doesn't;
-//   - I3 and I7, whose tables E06 and E09 haven't designed yet.
+//   - I7, whose tables E09 hasn't designed yet.
+// I2r and I3 are E06's, provisional: written against ws/waits (27478fd), skipped (requires) on an
+// engine without its tables. Columns that only a later engine has (written_by, reset_epoch) are
+// read through to_jsonb, so every query also runs on the core engine.
 // Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
 // lock, so they hold on a database clock that doesn't run backwards, with every session of a
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
@@ -112,19 +115,69 @@ export const INVARIANTS: readonly Invariant[] = [
          LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
                       FROM ripresa.attempts GROUP BY task_id) a ON a.task_id = t.id
         WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch OR (a.n > 0 AND a.lo <> 1)`,
-      `SELECT t.id AS task_id, t.failures,
-              (SELECT count(*) FROM ripresa.attempts a
-                WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost')) AS failed_or_lost
-         FROM ripresa.tasks t
-        WHERE t.failures <> (SELECT count(*) FROM ripresa.attempts a
-                              WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost'))
-          AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = t.id AND r.action = 'resume')`,
+      // Today: failures = failed and lost attempts, less the counts each resume cleared (its audit
+      // row records them). Planned (revised OI-14, when tasks has reset_epoch): failures and losses
+      // each count their own outcome above reset_epoch.
+      `SELECT t.id AS task_id, t.failures, t.r ->> 'losses' AS losses, t.r ->> 'reset_epoch' AS reset_epoch
+         FROM (SELECT x.*, to_jsonb(x) AS r FROM ripresa.tasks x) t
+        WHERE CASE WHEN t.r ? 'reset_epoch' THEN
+                t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                                AND a.outcome = 'failed' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
+                OR (t.r ->> 'losses')::bigint <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                                AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
+              ELSE
+                t.failures <> (SELECT count(*) FROM ripresa.attempts a
+                                WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost'))
+                            - (SELECT coalesce(sum((r.details ->> 'failures')::bigint), 0) FROM ripresa.audit r
+                                WHERE r.task_id = t.id AND r.action = 'resume')
+              END`,
       `SELECT id AS task_id, state, failures, max_attempts
-         FROM ripresa.tasks
-        WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting') AND failures >= max_attempts`,
+         FROM (SELECT x.*, to_jsonb(x) AS r FROM ripresa.tasks x) t
+        WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
+          AND (failures >= max_attempts
+               OR coalesce((r ->> 'losses')::bigint >= (r ->> 'max_losses')::bigint, false))`,
     ],
     requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.audit'],
     source: `${spec}#i5--epochs-only-increase-suspensions-are-free`,
+  },
+  {
+    // E06, provisional: ripresa.waits holds a wait exactly while it is open; ripresa.messages the
+    // messages not yet received. Message cardinality is a history check (docs/spec/invariants.md I3).
+    id: 'I3',
+    title: 'a waiting task has exactly its open wait, nothing is left to wake it, and every wait outcome is recorded',
+    violations: [
+      `SELECT coalesce(t.id, w.task_id) AS task_id, t.state, w.seq, w.epoch, a.outcome
+         FROM ripresa.tasks t
+         FULL JOIN ripresa.waits w ON w.task_id = t.id
+         LEFT JOIN ripresa.attempts a ON a.task_id = w.task_id AND a.epoch = w.epoch
+        WHERE (t.state = 'waiting') IS DISTINCT FROM (w.task_id IS NOT NULL)
+           OR (w.task_id IS NOT NULL
+               AND (w.epoch IS DISTINCT FROM t.epoch OR a.outcome IS DISTINCT FROM 'waiting'))`,
+      `SELECT w.task_id, w.seq, w.kind, w.topic FROM ripresa.waits w
+        WHERE EXISTS (SELECT 1 FROM ripresa.checkpoints c WHERE c.task_id = w.task_id AND c.seq = w.seq)
+           OR (w.kind = 'receive'
+               AND EXISTS (SELECT 1 FROM ripresa.messages m WHERE m.task_id = w.task_id AND m.topic = w.topic))`,
+      `SELECT task_id, seq, value FROM ripresa.checkpoints
+        WHERE kind IN ('receive', 'wait')
+          AND (jsonb_typeof(value) IS DISTINCT FROM 'object'
+               OR value ->> 'outcome' IS NULL
+               OR value ->> 'outcome' NOT IN ('value', 'timeout', 'cancelled')
+               OR (value ->> 'outcome' = 'value') <> (value ? 'value'))`,
+      `SELECT a.task_id, a.epoch, t.state FROM ripresa.attempts a
+         JOIN ripresa.tasks t ON t.id = a.task_id
+        WHERE a.outcome = 'waiting'
+          AND NOT EXISTS (SELECT 1 FROM ripresa.waits w WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
+          AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
+                           WHERE c.task_id = a.task_id AND c.epoch = a.epoch
+                             AND to_jsonb(c) ->> 'written_by' = 'resolver')
+          AND t.state NOT IN ('quarantined', 'failed', 'cancelled')
+          AND NOT EXISTS (SELECT 1 FROM ripresa.audit r
+                           WHERE r.task_id = a.task_id AND r.action = 'resume' AND r.at > a.ended_at)
+          AND NOT EXISTS (SELECT 1 FROM ripresa.attempts s
+                           WHERE s.task_id = a.task_id AND s.outcome = 'succeeded' AND s.epoch > a.epoch)`,
+    ],
+    requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.checkpoints', 'ripresa.audit', 'ripresa.waits', 'ripresa.messages'],
+    source: `${spec}#i3--waits-resolve-exactly-once-e06-provisional`,
   },
   {
     // The JSON rules are common to every JSON value: depth <= 64 containers; every number, integer

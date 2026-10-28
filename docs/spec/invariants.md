@@ -135,29 +135,56 @@ A task leaving `waiting` other than through its wait (cancellation, a deadline, 
 
 **Kind.** State (3, and the consistency below); history (1, 4).
 
-**SQL check**, with placeholder tables `ripresa.waits (task_id, seq, outcome, resolved_at)` and `ripresa.messages (message_id, consumed_by_task, consumed_seq)`:
+**SQL check**, against E06's tables on `ws/waits` (27478fd; provisional until E06 is merged and revalidates them): `ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open, and `ripresa.messages (task_id, topic, position, payload, …)`, the messages not yet received. A resolved wait leaves no row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once.
 
 ```sql
--- A waiting task without exactly one open wait, or an open wait on a task
--- that is neither waiting nor quarantined.
-SELECT t.id FROM ripresa.tasks t
-LEFT JOIN ripresa.waits w ON w.task_id = t.id AND w.resolved_at IS NULL
-GROUP BY t.id, t.state
-HAVING (t.state = 'waiting' AND count(w.task_id) <> 1)
-    OR (t.state NOT IN ('waiting', 'quarantined') AND count(w.task_id) > 0);
+-- A waiting task without its wait, a wait on a task that isn't waiting, or a wait
+-- not registered by the task's latest attempt, which must have ended `waiting`.
+SELECT coalesce(t.id, w.task_id) AS task_id, t.state, w.seq
+FROM ripresa.tasks t
+FULL JOIN ripresa.waits w ON w.task_id = t.id
+LEFT JOIN ripresa.attempts a ON a.task_id = w.task_id AND a.epoch = w.epoch
+WHERE (t.state = 'waiting') IS DISTINCT FROM (w.task_id IS NOT NULL)
+   OR (w.task_id IS NOT NULL
+       AND (w.epoch IS DISTINCT FROM t.epoch OR a.outcome IS DISTINCT FROM 'waiting'));
 
--- A resolved wait without a matching checkpoint.
+-- An open wait whose seq already has a checkpoint (resolved but not closed), or a lost
+-- wake-up: a queued message on the very topic an open receive waits for.
 SELECT w.task_id, w.seq FROM ripresa.waits w
-LEFT JOIN ripresa.checkpoints c ON c.task_id = w.task_id AND c.seq = w.seq
-WHERE w.resolved_at IS NOT NULL
-  AND (w.outcome NOT IN ('value', 'timeout', 'cancelled')
-       OR c.value->>'outcome' IS DISTINCT FROM w.outcome);
+WHERE EXISTS (SELECT 1 FROM ripresa.checkpoints c
+              WHERE c.task_id = w.task_id AND c.seq = w.seq)
+   OR (w.kind = 'receive'
+       AND EXISTS (SELECT 1 FROM ripresa.messages m
+                   WHERE m.task_id = w.task_id AND m.topic = w.topic));
 
--- A message consumed twice.
-SELECT consumed_by_task, consumed_seq FROM ripresa.messages
-WHERE consumed_by_task IS NOT NULL
-GROUP BY consumed_by_task, consumed_seq HAVING count(*) > 1;
+-- A wait outcome that is null, not one of the three, or doesn't match its value.
+SELECT task_id, seq, value FROM ripresa.checkpoints
+WHERE kind IN ('receive', 'wait')
+  AND (jsonb_typeof(value) IS DISTINCT FROM 'object'
+       OR value->>'outcome' IS NULL
+       OR value->>'outcome' NOT IN ('value', 'timeout', 'cancelled')
+       OR (value->>'outcome' = 'value') <> (value ? 'value'));
+
+-- A registration that ended with no outcome other than by a drop (T11d): its attempt
+-- ended `waiting`, the wait isn't open, no resolver row carries its epoch, and the task
+-- has neither been dropped into quarantined, failed or cancelled, nor resumed since, nor
+-- continued as new (which deletes its checkpoints).
+SELECT a.task_id, a.epoch FROM ripresa.attempts a
+JOIN ripresa.tasks t ON t.id = a.task_id
+WHERE a.outcome = 'waiting'
+  AND NOT EXISTS (SELECT 1 FROM ripresa.waits w
+                  WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
+  AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
+                  WHERE c.task_id = a.task_id AND c.epoch = a.epoch
+                    AND c.written_by = 'resolver')
+  AND t.state NOT IN ('quarantined', 'failed', 'cancelled')
+  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r
+                  WHERE r.task_id = a.task_id AND r.action = 'resume' AND r.at > a.ended_at)
+  AND NOT EXISTS (SELECT 1 FROM ripresa.attempts s
+                  WHERE s.task_id = a.task_id AND s.outcome = 'succeeded' AND s.epoch > a.epoch);
 ```
+
+Message cardinality, I3(4), is a history check: `receive` deletes the message it takes and keeps its payload only as its checkpoint, so no snapshot shows a message twice. The workbench records each send (target, topic, `position`) and each receive's checkpoint, and checks both directions: each sent message is received by at most one wait, and each received value came from exactly one sent message (the inverse provenance). Making that a plain query needs the receive's checkpoint to record the message's `position`, which E06 should consider when its tables settle.
 
 pgtask's protection against lost wake-ups is an undocumented foreign-key lock, and its result waits had none ([pgtask report §3](../../research/pgtask-report.md#3-waits-and-timeouts)). Ripresa's rule: the waiter and every waker serialise on the waiting task's row lock (state-machine T11). The broken variant `WaitMailboxNoLock` drops it, and TLC finds the lost wake-up.
 
@@ -196,11 +223,14 @@ All three timestamp checks compare `fence_now()` samples taken under the task's 
 
 ## I5 · Epochs only increase; suspensions are free
 
-**Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. `failures` equals the number of attempts that ended `failed` or `lost` since the last resume; release, sleep, wait, cancellation and quarantine never change it. A task in a non-terminal state has `failures < max_attempts`.
+**Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. Release, sleep, wait, cancellation and quarantine never change the budget counters, and a task that can still run is inside its budget:
+
+- **Today** (engine at 93add9e): `failures` equals the number of attempts that ended `failed` or `lost` since the last resume, which sets it to 0 (T19), and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records the count it cleared in its audit row, so the attempts before the last resume are accounted for by the sum of those counts.
+- **Planned** (revised OI-14, not implemented yet): `failures` counts the attempts that ended `failed`, and `losses` those that ended `lost`, both since the last reset: with an epoch above `reset_epoch`, the epoch at the last resume (0 before any). Such a task has `failures < max_attempts` and `losses < max_losses`, and `failures + losses <= epoch - reset_epoch`.
 
 **Kind.** State; step for monotonicity.
 
-**SQL check:**
+**SQL check**, assuming the task's audit rows are retained (as every check assumes of retention):
 
 ```sql
 -- Attempt epochs are not exactly 1..epoch.
@@ -210,18 +240,28 @@ LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
 WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
    OR (a.n > 0 AND a.lo <> 1);
 
--- failures doesn't match the failed and lost attempts (tasks never resumed).
+-- Today: failures isn't the failed and lost attempts less the counts the resumes cleared.
 SELECT t.id FROM ripresa.tasks t
-WHERE t.failures <> (SELECT count(*) FROM ripresa.attempts a
-                     WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost'))
-  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r
-                  WHERE r.task_id = t.id AND r.action = 'resume');
+WHERE t.failures <>
+      (SELECT count(*) FROM ripresa.attempts a
+       WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost'))
+    - (SELECT coalesce(sum((r.details->>'failures')::bigint), 0) FROM ripresa.audit r
+       WHERE r.task_id = t.id AND r.action = 'resume');
 
--- A live task past its budget.
+-- Planned: each counter is its own outcome since reset_epoch.
+SELECT t.id FROM ripresa.tasks t
+WHERE t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                     AND a.outcome = 'failed' AND a.epoch > t.reset_epoch)
+   OR t.losses <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+                   AND a.outcome = 'lost' AND a.epoch > t.reset_epoch);
+
+-- A task that can still run, past its budget (planned: or past max_losses).
 SELECT id FROM ripresa.tasks
 WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
   AND failures >= max_attempts;
 ```
+
+The catalog picks the planned form when `tasks` has a `reset_epoch` column, and today's otherwise. Before this check, any resume in a task's history disabled the comparison for good; deriving the count from the audit rows keeps it on.
 
 Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no sample is lower than an earlier one.
 
