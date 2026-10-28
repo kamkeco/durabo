@@ -334,6 +334,56 @@ export const race = app.task<Record<string, never>, string>('race', { queue: 'fl
   return 'raced';
 });
 
+/**
+ * ctx.race of a slow and a fast step (which can fail), then a sleep. Each run records what the race
+ * gave it. On the replay both steps resolve at once, slow first; `shrink` passes only slow then.
+ */
+export const ctxRace = app.task<{ failFast?: boolean; shrink?: boolean }, unknown>('ctx_race', { queue: 'flow' }, async (ctx, p) => {
+  const calls = [
+    ctx.step('slow', async () => {
+      await delay(600);
+      await fx(ctx, 'slow', 'done', { fenced: false });
+      return 1;
+    }),
+    ctx.step('fast', async () => {
+      await fx(ctx, 'fast', 'done', { fenced: false });
+      if (p.failFast) throw new TypeError('fast failed');
+      return 2;
+    }),
+  ];
+  let seen: unknown;
+  try {
+    seen = await ctx.race(p.shrink === true && ctx.epoch > 1 ? calls.slice(0, 1) : calls);
+  } catch (err) {
+    rethrowControlFlow(err);
+    seen = `${(err as Error).name}: ${(err as Error).message}`;
+  }
+  await fx(ctx, 'seen', 'done', { fenced: false, detail: seen });
+  await ctx.sleep(150);
+  return seen;
+});
+
+/** What ctx.race and ctx.step refuse, each before taking a seq: the step after them gets seq 0. */
+export const raceRefusals = app.task<Record<string, never>, string[]>('race_refusals', { queue: 'flow' }, async (ctx) => {
+  const refused: string[] = [];
+  const tryIt = async (call: () => Promise<unknown>): Promise<void> => {
+    try {
+      await call();
+      refused.push('accepted');
+    } catch (err) {
+      rethrowControlFlow(err);
+      refused.push(`${(err as Error).name}: ${(err as Error).message}`);
+    }
+  };
+  await tryIt(() => ctx.step('ripresa:mine', () => 1));
+  await tryIt(() => ctx.race([]));
+  await tryIt(() => ctx.race([Promise.resolve(1)]));
+  await tryIt(() => ctx.race('not an array' as unknown as []));
+  await tryIt(() => ctx.step('outer', () => ctx.race([ctx.step('inner', () => 1)])));
+  await ctx.step('after', () => 'after');
+  return refused;
+});
+
 /** After a caught failure, two steps started together, then a sleep: the replay meets them at the same seqs. */
 export const together = app.task<Record<string, never>, number[]>('together', { queue: 'flow' }, async (ctx) => {
   try {

@@ -51,6 +51,11 @@ export interface SleepOptions {
 
 const currentStep = new AsyncLocalStorage<{ readonly run: Run; readonly seq: number; readonly name: string }>();
 
+/** Step names with this prefix are the SDK's own checkpoints; handlers can't use them. */
+const RESERVED = 'ripresa:';
+/** The step checkpoint ctx.race writes: `{"ok": index of the winner}`. */
+const RACE = 'ripresa:race';
+
 export class Context {
   readonly #run: Run;
 
@@ -135,6 +140,7 @@ export class Context {
   async #step<T>(name: string, fn: (call: StepCall) => T | PromiseLike<T>, options: StepOptions): Promise<T> {
     notInStep(this.#run, 'ctx.step');
     checkText('step name', name, 255);
+    if (name.startsWith(RESERVED)) throw new ValueProfileError('step name', `names starting with ${JSON.stringify(RESERVED)} are reserved for the SDK`);
     const retry = stepRetry(options.retry);
     if (options.timeoutMs !== undefined) checkInt('timeoutMs', options.timeoutMs, 1, 2_147_483_647);
     const run = this.#run;
@@ -219,6 +225,42 @@ export class Context {
       if (onAbort !== undefined) this.signal.removeEventListener('abort', onAbort);
       local.abort(new Error('the step attempt is over'));
     }
+  }
+
+  /**
+   * Settles like the first of `calls` to settle, chosen once: the winner's index is checkpointed (a
+   * step named `ripresa:race`), and a replay waits for that same call, whichever settles first
+   * then. Promise.race and Promise.any over durable calls may pick another winner on a replay, so
+   * use this instead (Promise.all and Promise.allSettled don't depend on order and are fine).
+   * `calls` are promises from this context's durable calls (step, sleep, race), made before this
+   * call; the losers run on and are checkpointed as usual. A sleep among them suspends the run as
+   * any sleep does.
+   */
+  race<T extends readonly unknown[] | []>(calls: T): Promise<Awaited<T[number]>> {
+    return this.#run.durable('race', () => this.#race(calls) as Promise<Awaited<T[number]>>);
+  }
+
+  async #race(calls: readonly unknown[]): Promise<unknown> {
+    notInStep(this.#run, 'ctx.race');
+    const run = this.#run;
+    if (!Array.isArray(calls) || calls.length === 0) throw new ValueProfileError('ctx.race', 'takes a non-empty array of durable calls');
+    calls.forEach((call, i) => {
+      if (!run.isCall(call)) throw new ValueProfileError(`ctx.race calls[${i}]`, 'must be the promise of a durable call of this context (ctx.step, ctx.sleep, ctx.race)');
+    });
+    const list = calls as ReadonlyArray<Promise<unknown>>;
+    const { seq, found } = await run.begin('step', RACE);
+    let stored = found?.value;
+    if (found === undefined) {
+      const first = await Promise.race(list.map((call, i) => call.then(() => i, () => i)));
+      run.check(); // the run stopped while waiting (a suspension, a lost lease): decide nothing
+      stored = await run.store(seq, 'step', RACE, JSON.stringify({ ok: first }));
+    }
+    const ok = typeof stored === 'object' && stored !== null && Object.hasOwn(stored, 'ok') ? (stored as { ok: unknown }).ok : undefined;
+    if (typeof ok !== 'number' || !Number.isInteger(ok) || ok < 0) {
+      return run.undecodable(`checkpoint ${seq} (step ${JSON.stringify(RACE)})`, new Error('not {"ok": the index of the winner}'));
+    }
+    if (ok >= list.length) return run.mismatch(seq, 'step', RACE, `the race recorded call ${ok} as its winner, and the code passes ${list.length} calls`);
+    return list[ok];
   }
 
   /** Suspends the run for `ms`, measured by the database clock; it resumes on any worker. */

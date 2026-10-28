@@ -62,6 +62,10 @@ export class Run {
   #steps = 0;
   /** Sleeps in flight, from their call until they return or suspend the run. */
   #sleeps = 0;
+  /** ctx.race calls in flight: not steps, so a sleep among their calls doesn't wait for them. */
+  #races = 0;
+  /** The promises durable calls returned: what ctx.race accepts. */
+  readonly #calls = new WeakSet<object>();
   readonly #waiters: Array<{ readonly ready: () => boolean; readonly resolve: () => void }> = [];
   /** Set when the worker makes the run's final call: no durable call may start after that. */
   #closed = false;
@@ -144,17 +148,15 @@ export class Run {
    * the handler left behind when a sleep suspended the run) can't end the process; a caller who
    * awaits it still gets the rejection.
    */
-  durable<T>(kind: 'step' | 'sleep', op: () => Promise<T>): Promise<T> {
+  durable<T>(kind: 'step' | 'sleep' | 'race', op: () => Promise<T>): Promise<T> {
     let result: Promise<T>;
     let done = (): void => undefined;
     if (this.#closed) {
       result = Promise.reject(new RipresaError(`task ${this.taskId}: a durable call started after the handler returned; await every durable call inside the handler`));
     } else {
-      if (kind === 'step') this.#steps += 1;
-      else this.#sleeps += 1;
+      this.#count(kind, 1);
       done = () => {
-        if (kind === 'step') this.#steps -= 1;
-        else this.#sleeps -= 1;
+        this.#count(kind, -1);
         this.#notify();
       };
       try {
@@ -164,7 +166,19 @@ export class Run {
       }
     }
     result.then(done, done);
+    this.#calls.add(result);
     return result;
+  }
+
+  #count(kind: 'step' | 'sleep' | 'race', by: number): void {
+    if (kind === 'step') this.#steps += by;
+    else if (kind === 'sleep') this.#sleeps += by;
+    else this.#races += by;
+  }
+
+  /** True for a promise a durable call of this run returned. */
+  isCall(value: unknown): boolean {
+    return (typeof value === 'object' || typeof value === 'function') && value !== null && this.#calls.has(value);
   }
 
   /** User code of this run still running (the handler and step functions). */
@@ -179,7 +193,7 @@ export class Run {
 
   /** No user code of this run runs and no durable call is in flight. */
   get isQuiet(): boolean {
-    return this.#live === 0 && this.#steps === 0 && this.#sleeps === 0;
+    return this.#live === 0 && this.#steps === 0 && this.#sleeps === 0 && this.#races === 0;
   }
 
   /** Resolves once isQuiet holds. */
@@ -399,7 +413,12 @@ export class Run {
 
   /** A recorded failure this code can't rebuild (its class isn't registered now): nondeterminism. */
   async cannotReplay(seq: number, kind: string, name: string, why: string): Promise<never> {
-    const message = `replay diverged at seq ${seq}: can't rebuild the failure recorded for ${kind} ${JSON.stringify(name)}: ${why}`;
+    return this.mismatch(seq, kind, name, `can't rebuild the failure recorded for ${kind} ${JSON.stringify(name)}: ${why}`);
+  }
+
+  /** The history at `seq` doesn't fit what the code does there now: nondeterminism, with `what`. */
+  async mismatch(seq: number, kind: string, name: string, what: string): Promise<never> {
+    const message = `replay diverged at seq ${seq}: ${what}`;
     return this.quarantine({ type: 'Nondeterminism', message, seq, replayed: { kind, name } }, new Nondeterminism(this.taskId, message));
   }
 

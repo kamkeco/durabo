@@ -81,8 +81,14 @@ console.log(await ref.result(120_000));
 - A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.
 - `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
   sleep hands the task back only once every step still in flight has finished and checkpointed.
-- Durable calls belong to the handler: `ctx.step` and `ctx.sleep` inside a step's function throw (a
-  replay returns the step's checkpoint without running its function).
+- Durable calls belong to the handler: `ctx.step`, `ctx.sleep` and `ctx.race` inside a step's function
+  throw (a replay returns the step's checkpoint without running its function).
+- Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
+- `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step`,
+  `ctx.sleep` or `ctx.race` promises of the same context), and records the winner's index as a
+  step checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after
+  its calls' numbers. A replay waits for the recorded winner, whatever settles first then. The
+  losers run on and checkpoint as usual; a sleep among the calls suspends the run like any sleep.
 - `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
   fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
@@ -90,8 +96,10 @@ console.log(await ref.result(120_000));
 - Durable operations are numbered in program order, at the call (calls started together with
   `Promise.all` keep their order). A replay that meets another operation at a number quarantines the
   task (nondeterminism), and so does a handler that returns while recorded history remains
-  unreplayed; an undecodable payload or checkpoint quarantines it too. `Promise.race` over durable
-  calls may pick another winner on replay, where every call resolves at once.
+  unreplayed; an undecodable payload or checkpoint quarantines it too.
+- **Native race combinators over durable calls are unsupported:** `Promise.race` and `Promise.any`
+  may pick another winner on replay, where replayed calls resolve at once; use `ctx.race`.
+  `Promise.all` and `Promise.allSettled` don't depend on order and are fine.
 
 ## Control flow
 
