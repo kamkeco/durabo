@@ -104,8 +104,11 @@ end $$;
 -- A send from inside a workflow: a durable operation of kind send, so a replay finds the
 -- checkpoint and doesn't send twice. The checkpoint's value is {"task_id", "delivery"}, delivery
 -- being the producer send's status. Status: stored, exists (this seq already sent; nothing is sent
--- again), conflict (the seq holds another operation) or lease_lost. Locks the sender's row, then
--- the target's.
+-- again), conflict (the seq holds another operation) or lease_lost. Locks the sender's row and the
+-- target's in one statement, in the order every other path takes them: a child before its parent
+-- (a child's final transition locks the child, then its parent), otherwise the later id first
+-- (ids are UUIDv7, so a descendant's id is later than its ancestors'). Locking the sender first
+-- would deadlock with a child of the sender finishing at that moment.
 create function ripresa_v1.send(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
   p_target jsonb, p_topic text, p_payload jsonb)
@@ -130,6 +133,14 @@ begin
   perform ripresa.check_text('topic', p_topic, 255);
   v_payload := ripresa.check_json('payload', p_payload);
 
+  v_id := ripresa.resolve_target(v_target);
+  if v_id is not null and v_id <> p_task_id then
+    perform 1 from ripresa.tasks as t
+    where t.id in (p_task_id, v_id)
+    order by t.parent_id is not distinct from (case when t.id = p_task_id then v_id else p_task_id end) desc,
+             t.id desc
+    for no key update;
+  end if;
   v_task := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token, v_now);
   if v_task.id is null then
     status := 'lease_lost';
@@ -143,7 +154,6 @@ begin
     return next;
     return;
   end if;
-  v_id := ripresa.resolve_target(v_target);
   v_value := jsonb_build_object('task_id', v_id, 'delivery',
     case when v_id is null then 'not_found'
          else ripresa.send_to(v_id, p_topic, v_payload, p_task_id, v_now) end);
