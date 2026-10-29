@@ -1,6 +1,6 @@
 # Specification (epic E02)
 
-What Ripresa guarantees, written down before and beside the engine. The normative source for the API is the core contract ([`docs/design/core-contract.md`](../design/core-contract.md), as revised on `ws/engine-core` at 93add9e and d2ddee5); these documents expand it and never override it. They are the reviewed core specification for E03; what they say for E06 (waits, children), E07 (notifications) and E09 (flow control) is **provisional** until those epics land and revalidate it, and is marked so.
+What Ripresa guarantees, written down before and beside the engine. The normative source for the API is the core contract ([`docs/design/core-contract.md`](../design/core-contract.md), as it stands on `main`, where the engine core is merged); these documents expand it and never override it. They are the reviewed core specification for E03; what they say for E06 (waits, children), E07 (notifications) and E09 (flow control) is **provisional** until those epics land and revalidate it, and is marked so.
 
 | Document | What it holds |
 |---|---|

@@ -18,7 +18,7 @@ Status: reviewed, epic E02. Each item is a gap or flaw in [`docs/design/core-con
 | OI-12 | results and errors that exceed the value profile | at-least-once side effects | decided as proposed: rejected by the engine; the SDK fails the task non-retryably; engine fixer and SDKs |
 | OI-13 | checkpoints don't record the writing epoch | testability | resolved: `checkpoints.epoch` |
 | OI-14 | a database outage or failover burns an attempt of every running task | availability | decided, revised: a separate recovery budget; **planned follow-up, not implemented** |
-| OI-15 | a retried lease-owned call after an ambiguous reply returns `lease_lost` | API correctness | decided and built: a durable response record per attempt (`ws/engine-core` d2ddee5, `055_attempt_responses.sql`) |
+| OI-15 | a retried lease-owned call after an ambiguous reply returns `lease_lost` | API correctness | decided and built: a durable response record per attempt (engine core on `main`, `055_attempt_responses.sql`); arguments match by `jsonb` equality; the only answer besides `lease_lost` after expiry |
 | OI-16 | `acknowledge_cancel` without a pending cancellation | gap | resolved as proposed |
 | OI-17 | nothing can raise `RP002` | gap | decided: a stateless `hello(p_protocol, p_client)`; `ws/notify-security` |
 

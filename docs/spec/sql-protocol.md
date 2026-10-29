@@ -83,7 +83,7 @@ Idempotency: a key's reservation lives while the task exists and for the queue's
 
 Retention (T22, `tick`'s `retention` job): a finished task is deleted once its queue's `retention_ms` has passed since `finished_at`, and its idempotency key stays reserved for one more `retention_ms`. With E06 it is kept while its parent isn't final and no resolved wait of the parent has recorded it, and while it has any descendant (`ripresa.retention_keeps`, the `VOLATILE` hook `ws/hot-path`'s job asks and `ws/waits` replaces; it never waits for a lock and keeps what it can't read). A child's recorded result outlives the child: that snapshot is what lets the child go.
 
-Engine-written errors: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, `{"type": "maintenance_error", "job", "sqlstate", "message"}`, `{"type": "corrupt_checkpoint", "message", "seq", "kind", "name"}` (a stored checkpoint the engine must read, such as a sleep's `wake_at`, fails its schema: the task is quarantined, T09).
+Engine-written errors: `{"type": "lease_expired", "message"}`, `{"type": "deadline_exceeded", "deadline": "start" | "run" | "progress" | "total", "message"}`, `{"type": "maintenance_error", "job", "sqlstate", "message"}`, `{"type": "cancel_enforced", "message"}` (T23, `ws/hot-path`), `{"type": "corrupt_checkpoint", "message", "seq", "kind", "name"}` (a stored checkpoint the engine must read, such as a sleep's `wake_at`, fails its schema: the task is quarantined, T09).
 
 ## 6. Durable operations
 

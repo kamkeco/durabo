@@ -302,7 +302,7 @@ The catalog inlines `sleeps` into each query. A malformed stored sleep is a viol
 
 **Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. Release, sleep, wait, cancellation and quarantine never change the budget counters, and a task that can still run is inside its budget:
 
-- **Today** (engine at 93add9e): `failures` equals the number of attempts that ended `failed` or `lost` since the last resume, which sets it to 0 (T19), and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records the count it cleared in its audit row, so the attempts before the last resume are accounted for by the sum of those counts.
+- **Today** (engine core on `main`): `failures` equals the number of attempts that ended `failed` or `lost` since the last reset: a resume, which sets it to 0 (T19), or E06's `continue_as_new`, which does the same while keeping the attempts, and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records the count it cleared in its audit row, so the attempts before the last resume are accounted for by the sum of those counts.
 - **Planned** (revised OI-14, not implemented yet): `failures` counts the attempts that ended `failed`, and `losses` those that ended `lost`, both since the last reset: with an epoch above `reset_epoch`, the epoch at the last resume (0 before any). Such a task has `failures < max_attempts` and `losses < max_losses`, and `failures + losses <= epoch - reset_epoch`.
 
 **Kind.** State; step for monotonicity.
