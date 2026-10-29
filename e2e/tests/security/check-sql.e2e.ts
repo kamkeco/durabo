@@ -198,22 +198,28 @@ test('check-sql refuses functions created inside executable code, and install st
         'end $do$;',
         // Line 6: a procedure.
         'do $do$ begin create procedure ripresa.rv_run(p text) language plpgsql as $p$ begin execute p; end $p$; end $do$;',
-        // Lines 7 to 9: the same at the top level. The body pg_proc would keep is gone by the end.
+        // Lines 7 to 9: the same at the top level, which pg_proc wouldn't show after the install.
         "create function ripresa.rv_ghost(p text) returns xml language sql as $fn$ select pg_catalog.query_to_xml(p, true, true, '') $fn$;",
         "insert into ripresa.rv_proof select ripresa.rv_ghost(current_setting('rv.sql'))::text;",
         'drop function ripresa.rv_ghost(text);',
-        // Line 10: replaced, so the first body ran unread; line 11: outside Ripresa's schemas.
-        'create or replace function ripresa.rv_once() returns int language sql as $$ select 1 $$;',
+        // Lines 10 to 12: called, then replaced by a harmless body, the only one pg_proc keeps.
+        "create function ripresa.rv_twice(p text) returns xml language sql as $fn$ select pg_catalog.query_to_xml(p, true, true, '') $fn$;",
+        "insert into ripresa.rv_proof select ripresa.rv_twice(current_setting('rv.sql'))::text;",
+        'create or replace function ripresa.rv_twice(p text) returns xml language sql as $fn$ select null::xml $fn$;',
+        // Line 13: outside Ripresa's schemas; line 14: an operator that runs an evaluator unseen.
         "create function public.rv_elsewhere(p text) returns xml language sql as $$ select pg_catalog.query_to_xml(p, true, true, '') $$;",
-        // Line 12: an operator that runs an evaluator without a call the checker sees.
         'create operator ripresa.@@ (function = pg_catalog.ts_rewrite, leftarg = tsquery, rightarg = text);',
-        // Lines 13 to 15: a view, a default and a trigger that call what they mustn't.
+        // Lines 15 to 17: a view, a default and a trigger that call what they mustn't.
         "create view ripresa.rv_view as select pg_catalog.query_to_xml(current_setting('rv.sql'), true, true, '') as x;",
         "create table ripresa.rv_table (x xml default pg_catalog.query_to_xml(current_setting('rv.sql'), true, true, ''));",
         'create trigger rv_trigger after insert on ripresa.rv_table for each row execute function public.rv_trigger();',
+        // Line 18: a PL/pgSQL body, read as written with Ripresa's types.
+        "create function ripresa.rv_plpgsql(p ripresa.capability[], q text) returns ripresa.capability[] language plpgsql as $$ begin perform pg_catalog.query_to_xml(q, true, true, ''); return p; end $$;",
         // Safe: what the install itself does.
         'create table ripresa.rv_safe (id uuid primary key default ripresa.uuidv7(), n int check (n > 0));',
         'create index rv_safe_n on ripresa.rv_safe (abs(n));',
+        `create function ripresa.rv_safe_table(p ripresa.capability[], q int default 0) returns table (task text, version int)
+           language plpgsql as $$ begin return query select c.task, c.version from unnest(p) as c; end $$;`,
         'create function ripresa.rv_safe_trigger() returns trigger language plpgsql as $$ begin return new; end $$;',
         'create trigger rv_safe before insert on ripresa.rv_safe for each row execute function ripresa.rv_safe_trigger();',
         "comment on table ripresa.rv_safe is 'safe';",
@@ -232,16 +238,19 @@ test('check-sql refuses functions created inside executable code, and install st
         'uninspected 999_planted.sql line 1',
         'uninspected 999_planted.sql line 1',
         'uninspected 999_planted.sql line 6',
+        'dynamic-sql 999_planted.sql line 7',
         'uninspected 999_planted.sql line 9',
-        'uninspected 999_planted.sql line 10',
-        'uninspected 999_planted.sql line 11',
-        'uninspected 999_planted.sql line 12',
+        'dynamic-sql 999_planted.sql line 10',
+        'uninspected 999_planted.sql line 13',
         'dynamic-sql 999_planted.sql line 13',
-        'dynamic-sql 999_planted.sql line 14',
+        'uninspected 999_planted.sql line 14',
         'dynamic-sql 999_planted.sql line 15',
+        'dynamic-sql 999_planted.sql line 16',
+        'dynamic-sql 999_planted.sql line 17',
+        'dynamic-sql 999_planted.sql line 18',
       ].sort(),
     );
-    expect(result.out).toMatch(/: 14 violations/);
+    expect(result.out).toMatch(/: 17 violations/);
     expect(result.code).toBe(1);
   } finally {
     await rm(dir, { recursive: true, force: true });

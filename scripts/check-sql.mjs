@@ -21,8 +21,9 @@
 //                statement of a kind it doesn't read where it stands (EXECUTABLE, TOP_LEVEL):
 //                above all a function or procedure created inside executable code, whose body
 //                nothing would read. Functions are created only at the top level of an install
-//                file, in ripresa or ripresa_v1, and never replaced, dropped, renamed or moved, so
-//                the body pg_proc keeps, which the checker reads, is the one the install ran.
+//                file, in ripresa or ripresa_v1, where the checker reads each body as written (so
+//                one a later file replaces is read too) and again as installed; nothing drops,
+//                renames or moves one.
 //   definer      Every ripresa_v1 function is SECURITY DEFINER with
 //                search_path = pg_catalog, ripresa, pg_temp; no ripresa function is.
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
@@ -152,17 +153,20 @@ class Inspector {
   statement(node, context, kinds = EXECUTABLE) {
     const [kind, stmt] = Object.entries(node ?? {})[0] ?? [];
     if (kind === 'CreateFunctionStmt' && kinds === TOP_LEVEL) {
-      // Its body is read from pg_proc after the install. That's the body the install ran as long
-      // as the function is where the checker looks and is never replaced; nothing can drop, rename
-      // or move it, since no statement that does is read anywhere.
+      // Its body is read as written, so one that ran before a later file replaced it is read too
+      // (and the installed one again, from pg_proc). Functions live only where the checker looks,
+      // and nothing drops, renames or moves one, since no statement that does is read anywhere.
       const name = (stmt.funcname ?? []).map(sval);
       if (name.length !== 2 || !SCHEMAS.includes(name[0])) {
         this.report('uninspected', `${context}: creates ${name.join('.')} outside ${SCHEMAS.join(' and ')}, where the checker doesn't read functions`);
-      } else if (stmt.replace) {
-        this.report('uninspected', `${context}: replaces ${name.join('.')}, so the body it had before is never read`);
       }
       // Parameter defaults run in the calls that omit them.
       this.sql(stmt.parameters ?? [], context);
+      const fn = writtenFunction(stmt);
+      const language = sval((stmt.options ?? []).find((o) => o.DefElem?.defname === 'language')?.DefElem?.arg);
+      const body = new Inspector(this.where, ALLOW[fn.signature]);
+      inspectBody(body, stmt, language ?? (stmt.sql_body !== undefined ? 'sql' : undefined), fn, `${context}, the body of ${name.join('.')}`);
+      this.found.push(...body.found);
       return;
     }
     if (!kinds.has(kind)) {
@@ -375,19 +379,111 @@ function dollarQuote(body) {
 }
 
 /**
- * The CREATE FUNCTION the PL/pgSQL compiler reads for an installed function: its body and its
- * parameters' names and modes as installed. The compiler here has no catalog, so types outside
- * pg_catalog (Ripresa's composites and their arrays) become text and text[]: types decide only
- * what a value may hold at run time, never which statements or SQL the body contains.
+ * The CREATE FUNCTION the PL/pgSQL compiler reads for a function: its body and its parameters'
+ * names and modes. The compiler here has no catalog: it takes a type it doesn't know for a record,
+ * which serves Ripresa's composites, but an array of records can't be returned or read INTO beside
+ * other targets. So arrays of types outside pg_catalog become text[], in the signature and in the
+ * body: types decide only what a value may hold at run time, never which statements or SQL the
+ * body contains.
  */
 function plpgsqlDefinition(fn) {
-  const typeOf = (t) => (t.catalog ? t.type : t.array ? 'text[]' : 'text');
+  const typeOf = (t) => (t.catalog || !t.array ? t.type : 'text[]');
   const modes = { i: '', o: 'out ', b: 'inout ', v: 'variadic ', t: 'out ' };
   const params = (fn.args ?? []).map((a) => `${modes[a.mode] ?? '?'}${a.name ? `"${a.name.replaceAll('"', '""')}" ` : ''}${typeOf(a)}`);
   const out = (fn.args ?? []).some((a) => ['o', 'b', 't'].includes(a.mode));
   const result = out ? 'record' : typeOf({ type: fn.rettype, catalog: fn.ret_catalog, array: fn.ret_array });
   return `create function pg_temp.ripresa_check(${params.join(', ')}) returns ${fn.retset ? 'setof ' : ''}${result} ` +
-    `language plpgsql as ${dollarQuote(fn.src ?? '')}`;
+    `language plpgsql as ${dollarQuote(arraysAsText(fn.src ?? ''))}`;
+}
+
+/**
+ * A PL/pgSQL body with every array of a schema-qualified type outside pg_catalog written as text[],
+ * found with PostgreSQL's lexer, so strings and comments stay as they are. Empty brackets follow a
+ * type, never an expression, so no call or SQL changes.
+ */
+function arraysAsText(body) {
+  let tokens;
+  try {
+    tokens = parser.scanSync(body).tokens;
+  } catch {
+    return body; // the compiler reports it
+  }
+  const name = (t) => t !== undefined && /^([A-Za-z_][A-Za-z0-9_$]*|"([^"]|"")+")$/.test(t.text);
+  const bytes = Buffer.from(body, 'utf8');
+  const parts = [];
+  let at = 0;
+  for (let i = 0; i + 4 < tokens.length; i++) {
+    const [schema, dot, type, open, close] = tokens.slice(i, i + 5);
+    if (name(schema) && dot.text === '.' && name(type) && open.text === '[' && close.text === ']' && !/^"?pg_catalog"?$/i.test(schema.text)) {
+      parts.push(bytes.subarray(at, schema.start), Buffer.from('text[]'));
+      at = close.end;
+      i += 4;
+    }
+  }
+  parts.push(bytes.subarray(at));
+  return Buffer.concat(parts).toString('utf8');
+}
+
+/** What plpgsqlDefinition needs, and the signature ALLOW is keyed by, from a CREATE FUNCTION as an install file writes it. */
+function writtenFunction(create) {
+  const modes = { FUNC_PARAM_IN: 'i', FUNC_PARAM_DEFAULT: 'i', FUNC_PARAM_OUT: 'o', FUNC_PARAM_INOUT: 'b', FUNC_PARAM_VARIADIC: 'v', FUNC_PARAM_TABLE: 't' };
+  // pg_catalog's names for the types the signature shows otherwise (format_type's).
+  const shown = { int2: 'smallint', int4: 'integer', int8: 'bigint', bool: 'boolean', float4: 'real', float8: 'double precision', varchar: 'character varying', bpchar: 'character', timestamptz: 'timestamp with time zone', timestamp: 'timestamp without time zone' };
+  const typeOf = (t) => {
+    const names = (t?.names ?? []).map(sval);
+    const array = (t?.arrayBounds ?? []).length > 0;
+    if (t?.pct_type) return { type: 'text', catalog: true, array: false, shown: '?' }; // a column's type
+    const catalog = names.length === 1 || names[0] === 'pg_catalog';
+    const base = catalog ? names.at(-1) : names.join('.');
+    return { type: `${names.join('.')}${array ? '[]' : ''}`, catalog, array, shown: `${shown[base] ?? base}${array ? '[]' : ''}` };
+  };
+  const params = (create.parameters ?? []).map((p) => ({ mode: modes[p.FunctionParameter?.mode] ?? '?', name: p.FunctionParameter?.name ?? '', ...typeOf(p.FunctionParameter?.argType) }));
+  const src = (create.options ?? []).find((o) => o.DefElem?.defname === 'as')?.DefElem?.arg?.List?.items?.map(sval);
+  const ret = create.returnType === undefined ? { type: 'void', catalog: true, array: false } : typeOf(create.returnType);
+  return {
+    signature: `${(create.funcname ?? []).map(sval).join('.')}(${params.filter((a) => ['i', 'b', 'v'].includes(a.mode)).map((a) => a.shown).join(',')})`,
+    args: params,
+    rettype: ret.type,
+    ret_catalog: ret.catalog,
+    ret_array: ret.array,
+    retset: create.returnType?.setof === true,
+    src: src?.length === 1 ? src[0] : undefined,
+  };
+}
+
+/**
+ * Reads a function's body: PL/pgSQL with the compiler (fn holds what plpgsqlDefinition needs), SQL
+ * statement by statement, a SQL-standard body as parsed with its CREATE FUNCTION.
+ */
+function inspectBody(ins, create, language, fn, context) {
+  if (language === 'plpgsql') {
+    if (typeof fn.src !== 'string') ins.report('uninspected', `${context}: a PL/pgSQL body the checker can't find`);
+    else ins.plpgsql(plpgsqlDefinition(fn), context);
+  } else if (language === 'sql') {
+    const body = create.sql_body;
+    if (body?.ReturnStmt !== undefined) {
+      // A SQL-standard body, parsed with the definition: RETURN and an expression ...
+      ins.sql(body, context);
+    } else if (body !== undefined) {
+      // ... or BEGIN ATOMIC and its statements.
+      const lists = body.List?.items;
+      if (!Array.isArray(lists) || !lists.every((l) => l?.List !== undefined)) {
+        ins.report('uninspected', `${context}: a SQL-standard body the checker can't read`);
+      } else {
+        for (const list of lists) for (const s of list.List.items ?? []) ins.statement(s, context);
+      }
+    } else {
+      const as = (create.options ?? []).find((o) => o.DefElem?.defname === 'as')?.DefElem?.arg;
+      const src = as?.List?.items?.map(sval);
+      if (src === undefined || src.length !== 1 || typeof src[0] !== 'string') {
+        ins.report('uninspected', `${context}: a SQL body the checker can't find`);
+      } else {
+        ins.statements(ins.parse(src[0], context), context);
+      }
+    }
+  } else {
+    ins.report('uninspected', `${context}: language ${language ?? 'unknown'}, which this checker can't read`);
+  }
 }
 
 /** Checks one installed function: its body, and its parameters' defaults. */
@@ -406,33 +502,7 @@ function inspectFunction(fn) {
   }
   // A parameter default runs in every call that omits the argument.
   ins.sql(create.parameters ?? [], 'a parameter default');
-  if (fn.language === 'plpgsql') {
-    ins.plpgsql(plpgsqlDefinition(fn), 'the body');
-  } else if (fn.language === 'sql') {
-    const body = create.sql_body;
-    if (body?.ReturnStmt !== undefined) {
-      // A SQL-standard body, parsed with the definition: RETURN and an expression ...
-      ins.sql(body, 'the body');
-    } else if (body !== undefined) {
-      // ... or BEGIN ATOMIC and its statements.
-      const lists = body.List?.items;
-      if (!Array.isArray(lists) || !lists.every((l) => l?.List !== undefined)) {
-        ins.report('uninspected', 'a SQL-standard body the checker can\'t read');
-      } else {
-        for (const list of lists) for (const s of list.List.items ?? []) ins.statement(s, 'the body');
-      }
-    } else {
-      const as = (create.options ?? []).find((o) => o.DefElem?.defname === 'as')?.DefElem?.arg;
-      const src = as?.List?.items?.map(sval);
-      if (src === undefined || src.length !== 1 || typeof src[0] !== 'string') {
-        ins.report('uninspected', 'a SQL body the checker can\'t find');
-      } else {
-        ins.statements(ins.parse(src[0], 'the body'), 'the body');
-      }
-    }
-  } else {
-    ins.report('uninspected', `language ${fn.language}, which this checker can't read`);
-  }
+  inspectBody(ins, create, fn.language, fn, 'the body');
   return ins.found;
 }
 
@@ -450,9 +520,8 @@ function lineOf(text, offset) {
 
 /**
  * Reads every statement of the install files (TOP_LEVEL): the DO blocks, code the install runs once
- * and pg_proc never keeps; the expressions in the DDL (defaults, checks, index expressions, views,
- * triggers); and the rules that keep pg_proc a complete record of the functions the install
- * defines, whose bodies check() reads there.
+ * and pg_proc never keeps; the functions as written, a body a later file replaces included; and the
+ * expressions in the DDL (defaults, checks, index expressions, views, triggers).
  */
 function inspectFiles(dir) {
   const found = [];
