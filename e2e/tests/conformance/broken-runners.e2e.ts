@@ -16,7 +16,8 @@ const BROKEN: RunnerSpec = {
 
 // Every wait gets the scenarios' own 30 s on the wall clock, room for a loaded machine (the review
 // saw rerun-step miss a 10 s one). A case marked `timesOut` fails on a wait for something the broken
-// runner never does, which a longer deadline wouldn't change: it keeps 10 s.
+// runner never does, which a longer deadline wouldn't change: its waits take 10 s at most, the
+// scenario's own longer ones (60 s for a cancellation a renewal delivers) included.
 const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true }> = [
   { defect: 'no-lease-token', what: 'writes checkpoints without its lease token', scenario: 'lifecycle/two-steps', reads: /with a token no claim returned/ },
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
@@ -81,7 +82,7 @@ for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
-    const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], awaitTimeoutMs: c.timesOut ? 10_000 : 30_000 });
+    const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
     if (c.passes) expect(problems).toBe('');
     else expect(problems).toMatch(c.reads!);

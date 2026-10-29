@@ -28,6 +28,11 @@ export interface PlayOptions {
   args?: string[];
   /** Default deadline of each await in the script. */
   awaitTimeoutMs?: number;
+  /**
+   * The longest any one wait may take, whatever the scenario's own `timeout_ms` says: for a broken
+   * runner that never does what a long wait waits for.
+   */
+  waitCapMs?: number;
 }
 
 export interface PlayResult {
@@ -101,6 +106,7 @@ const STATE_PREDICATES = `
 export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOptions): Promise<PlayResult> {
   const { db, procs, network, clock } = fx;
   const awaitMs = options.awaitTimeoutMs ?? 30_000;
+  const waitMs = (a: JsonObject): number => Math.min(num(a.timeout_ms) ?? awaitMs, options.waitCapMs ?? Number.POSITIVE_INFINITY);
   const problems: string[] = [];
   const ids = new Map<string, string>(); // alias → task id
   const aliases = new Map<string, string>(); // task id → alias
@@ -299,24 +305,24 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     await_kill_point: async (a) => {
       const slot = armed.find((s) => s.action === a)!;
       const runner = runnerFor(a.runner);
-      await runner.waitFor(() => slot.event !== undefined, num(a.timeout_ms) ?? awaitMs, `kill point ${String(a.point)} of ${String(a.task ?? 'any task')}`);
+      await runner.waitFor(() => slot.event !== undefined, waitMs(a), `kill point ${String(a.point)} of ${String(a.task ?? 'any task')}`);
     },
     continue: async (a) => runnerFor(a.runner).continueAll(),
     await_state: async (a) => {
       const id = taskId(a.task);
-      const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      const deadline = Date.now() + (waitMs(a));
       let state = await stateOf(id);
       while (state !== a.state && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 25));
         state = await stateOf(id);
       }
-      if (state !== a.state) throw new Error(`task ${String(a.task)} is ${state}, not ${String(a.state)}, after ${num(a.timeout_ms) ?? awaitMs} ms`);
+      if (state !== a.state) throw new Error(`task ${String(a.task)} is ${state}, not ${String(a.state)}, after ${waitMs(a)} ms`);
     },
     await_handler: async (a) => {
       const id = taskId(a.task);
       await runnerFor(a.runner).waitFor((e) => e.event === 'handler_done' && e.task_id === id
         && (a.outcome === undefined || e.outcome === a.outcome) && (num(a.attempt) === undefined || e.attempt === num(a.attempt)),
-      num(a.timeout_ms) ?? awaitMs, `handler of ${String(a.task)} ending ${String(a.outcome ?? '')}`);
+      waitMs(a), `handler of ${String(a.task)} ending ${String(a.outcome ?? '')}`);
     },
     // A clock step returns once every runner connection is on the new time (review F3).
     advance_clock: async (a) => {
@@ -335,9 +341,9 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const app = `conformance-${String(a.runner ?? 'A')}`;
       recording.holdCall(app, String(a.call));
       if (a.wait === false) return; // armed for whenever the call comes
-      const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      const deadline = Date.now() + (waitMs(a));
       while (!recording.holding(app)) {
-        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call to hold within ${num(a.timeout_ms) ?? awaitMs} ms`);
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call to hold within ${waitMs(a)} ms`);
         await new Promise((r) => setTimeout(r, 10));
       }
     },
@@ -348,18 +354,18 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const from = recording.calls.length;
       const app = `conformance-${String(a.runner ?? 'A')}`;
       const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\b`, 'i');
-      const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      const deadline = Date.now() + (waitMs(a));
       if (a.blocked === true) {
         // Until the call waits on a lock, such as the task row lock_task holds (review F12).
         const sql = "select 1 from pg_stat_activity where application_name = $1 and wait_event_type = 'Lock' and query ~* $2";
         while ((await session.query(sql, [app, `ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\M`])).rows.length === 0) {
-          if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} had no ${String(a.call)} call waiting on a lock within ${num(a.timeout_ms) ?? awaitMs} ms`);
+          if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} had no ${String(a.call)} call waiting on a lock within ${waitMs(a)} ms`);
           await new Promise((r) => setTimeout(r, 25));
         }
         return;
       }
       while (!recording.calls.slice(from).some((c) => c.app === app && c.done && pattern.test(c.sql))) {
-        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call within ${num(a.timeout_ms) ?? awaitMs} ms`);
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call within ${waitMs(a)} ms`);
         await new Promise((r) => setTimeout(r, 25));
       }
     },
