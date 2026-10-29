@@ -162,4 +162,45 @@ test.describe('a schedule that cannot be fired', () => {
     expect(counts).toHaveLength(40);
     expect(await s.e.one('select count(*)::int as n from ripresa.schedule_parked')).toEqual({ n: 60 });
   });
+
+  // The tick runner promises a job only four exception scopes whatever the jobs before it used.
+  // With that few, halving a poisoned batch (100, 50, 25, 13) once used them all: nothing parked,
+  // the next call did the same, and the healthy schedules behind the head never fired.
+  for (const budget of [4, 5, 6]) {
+    test(`with only ${budget} exception scopes a call, each call parks a row of a poisoned head or fires, and the healthy schedules fire`, async ({ db }) => {
+      const s = await Scheduler.open(db, T0);
+      await s.e.query(
+        `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+           from generate_series(1, 100) as i`,
+      );
+      // s001 to s030 head the due order and can't be updated at all, not even to quarantine them.
+      await s.e.query(`
+        create function public.curse() returns trigger language plpgsql as $$
+        begin
+          if new.name <= 's030' then
+            raise exception 'cursed row';
+          end if;
+          return new;
+        end $$`);
+      await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+      await s.advance(1000);
+
+      let fired = 0;
+      let parked = 0;
+      for (let call = 1; call <= 40 && fired < 70; call += 1) {
+        // The job on its own, as the runner calls it with what the earlier jobs left.
+        const { r } = await s.e.one<{ r: { fired: number; parked: number; quarantined: number; errors: number; subxacts: number } }>(
+          "select ripresa.tick_schedules(ripresa.now(), clock_timestamp() + interval '60 s', $1) as r",
+          [budget],
+        );
+        expect([call, r.subxacts <= budget, r.quarantined, r.errors - r.parked]).toEqual([call, true, 0, 0]);
+        // Each call makes progress that outlives it.
+        expect([call, r.parked + r.fired > 0]).toEqual([call, true]);
+        fired += r.fired;
+        parked += r.parked;
+      }
+      expect([fired, parked]).toEqual([70, 30]);
+      expect(await s.e.one('select count(*)::int as n from ripresa.schedule_parked')).toEqual({ n: 30 });
+    });
+  }
 });

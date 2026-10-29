@@ -374,7 +374,9 @@ end $$;
 -- previous batch's key, locked FOR NO KEY UPDATE SKIP LOCKED; one set-based statement fires the
 -- batch in one subtransaction, and only when it raises are the batch's halves retried, down to the
 -- bad schedule, which is quarantined, so every other schedule keeps firing (design rule 3); one
--- that can't even be quarantined is parked, so the next calls serve the schedules after it. It
+-- that can't even be quarantined is parked, so the next calls serve the schedules after it. A
+-- part is smaller than half when the scopes left couldn't take a half down to a single schedule
+-- and its handling, so a call with four scopes or more always fires, quarantines or parks one. It
 -- stops between batches on the wall-clock budget, and before any exception block that could take
 -- it over p_subxacts (E05's one budget for the whole tick: the caller passes what is left),
 -- counting every block it opens, reporting more. Its report has E05's keys and its own counters.
@@ -395,6 +397,7 @@ declare
   v_todo int[];
   v_lo int;
   v_hi int;
+  v_left int;
   v_counts jsonb := '{"processed": 0, "fired": 0, "existed": 0, "overlapped": 0, "dropped": 0, "missed": 0}';
   v_outcome text;
   v_quarantined int := 0;
@@ -464,8 +467,15 @@ begin
           if v_lo = 1 and v_hi = v_n then
             v_split := v_split + 1;
           end if;
-          -- The left half is processed first.
-          v_todo := v_todo || array[(v_lo + v_hi) / 2 + 1, v_hi, v_lo, (v_lo + v_hi) / 2];
+          -- The left part is processed first: half the range, or at most 2^(scopes left - 3)
+          -- schedules, so that halving it further reaches a single schedule with the three scopes
+          -- its handling may take. Plain halving would spend four scopes on a poisoned head (100,
+          -- 50, 25, 13), park nothing and leave the next call the same work.
+          v_left := (v_hi - v_lo + 2) / 2;
+          if p_subxacts - v_subxacts >= 3 then
+            v_left := least(v_left, 1 << least(p_subxacts - v_subxacts - 3, 20));
+          end if;
+          v_todo := v_todo || array[v_lo + v_left, v_hi, v_lo, v_lo + v_left - 1];
         end if;
       end;
     end loop;
