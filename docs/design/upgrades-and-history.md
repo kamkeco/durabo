@@ -332,7 +332,8 @@ So the newest-first read makes reads of live and recently finished tasks, the co
 producer reads a result soon after its notification), as cheap in buffers as L1's or L3's. The
 locks remain one per partition and index: past PostgreSQL 15 to 17's 16 fast-path slots per backend
 they go to the shared lock table, a contention point under many concurrent readers. That is why the
-recommendation below caps a table at about 16 partitions by widening buckets as retention grows.
+recommendation below caps a table at about 16 partitions by widening buckets as retention grows:
+a read then takes about 35 relation locks, not 74 or more.
 The layouts' run at six-hour buckets (500,000 finished tasks: 37 partitions a table for L2, 42 for
 L3; [`results/layouts_l2_500k_ppd4.json`](../../research/e17/results/layouts_l2_500k_ppd4.json),
 `_l3_`) shows the other side: L2's model read takes 69 buffers and 74 relation locks, 58 of them
