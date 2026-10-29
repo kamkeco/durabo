@@ -18,6 +18,15 @@ create table ripresa.queues (
   updated_at timestamptz not null
 );
 
+-- A ready task's place in the claim order (contract section 7): its ready time, never earlier than
+-- its enqueue, less one second per priority level, so priority is a head start in time and a task
+-- waiting behind higher priorities ages. The interval has no day or month part, so the result
+-- doesn't depend on the time zone and the function is immutable, as a generated column needs.
+create function ripresa.claim_rank(p_run_at timestamptz, p_enqueued_at timestamptz, p_priority smallint)
+returns timestamptz
+language sql immutable parallel safe
+as $$ select greatest(p_run_at, p_enqueued_at) - p_priority * interval '1 second' $$;
+
 create table ripresa.tasks (
   id uuid primary key,
   queue text not null references ripresa.queues (name),
@@ -26,8 +35,8 @@ create table ripresa.tasks (
     'scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined',
     'succeeded', 'failed', 'cancelled')),
   priority smallint not null default 0,
-  -- When the task is due: for a scheduled task the time it becomes ready, for a ready one its
-  -- place in the claim order.
+  -- When the task is due: for a scheduled task the time it becomes ready, for a ready one the
+  -- time it became ready, which places it in the claim order (claim_rank).
   run_at timestamptz not null
     check (run_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
   handler_version int not null default 1 check (handler_version >= 1),
@@ -59,6 +68,15 @@ create table ripresa.tasks (
   progress_at timestamptz,
   parent_id uuid,
   root_id uuid,
+  -- When cancellation of the running attempt was first requested, and the lease length in force
+  -- then: once cancel_requested_at + cancel_lease_ms has passed, tick cancels the task itself if the
+  -- lease holder hasn't (contract section 2, enforce cancel). Set once by cancel, cleared by a claim.
+  cancel_requested_at timestamptz,
+  cancel_lease_ms int,
+  -- The claim order of a ready task. Every transition that sets run_at, enqueued_at or priority
+  -- places the task, without knowing about the ready index.
+  claim_rank timestamptz not null
+    generated always as (ripresa.claim_rank(run_at, enqueued_at, priority)) stored,
   constraint tasks_lease_iff_running check (
     (state = 'running') = (lease_token is not null and worker_id is not null))
 ) with (fillfactor = 90);
@@ -75,18 +93,25 @@ create table ripresa.tasks (
 -- Hence a narrow row and the lowest fillfactor: 15 rows a page, a few pages for 1,000 leases.
 create table ripresa.leases (
   task_id uuid primary key references ripresa.tasks (id) on delete cascade,
-  expires_at timestamptz not null
+  expires_at timestamptz not null,
+  -- The length the last claim or renewal granted: "one lease" for tick's enforced cancellation
+  -- (contract section 2).
+  lease_ms int not null default 30000 check (lease_ms between 1000 and 3600000)
 ) with (fillfactor = 10);
 
--- The claim's index: ready tasks per queue in claim order. E04 replaces it.
-create index tasks_ready on ripresa.tasks (queue, priority desc, run_at, id) where state = 'ready';
+-- The ready structure (contract section 7): exactly the ready tasks, by queue, routing key
+-- (task, handler_version), then claim order. A claim probes the head of each routing key it
+-- serves, so it never steps over work it can't take; held, scheduled, waiting and finished tasks
+-- aren't in it at all.
+create index tasks_ready on ripresa.tasks (queue, task, handler_version, claim_rank, run_at, id)
+  where state = 'ready';
 -- Promotion: scheduled tasks by due time.
 create index tasks_scheduled on ripresa.tasks (run_at, id) where state = 'scheduled';
 -- The running set, bounded by worker concurrency, for the reaper. Renewals don't touch tasks.
 create index tasks_running on ripresa.tasks (id) where state = 'running';
 -- Start and total deadlines of tasks that aren't running. Running tasks are checked by scanning
 -- the running set.
-create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)))
+create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)), id)
   where state in ('scheduled', 'ready', 'held', 'waiting')
     and (start_deadline_at is not null or total_deadline_at is not null);
 -- Operators look for quarantined tasks.
