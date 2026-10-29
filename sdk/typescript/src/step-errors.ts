@@ -22,7 +22,7 @@
 import { types } from 'node:util';
 
 import {
-  NonRetryableError, ProtocolMismatchError, ResultTimeoutError, RipresaError, StepError, StepTimeoutError, TaskCancelledError,
+  NonRetryableError, ProtocolMismatchError, ResultTimeoutError, RipresaError, SDK_TYPES, StepError, StepTimeoutError, TaskCancelledError,
   TaskFailedError, ValueProfileError,
 } from './errors.ts';
 import { checkText, encodeJson, type JsonValue, MAX_DEPTH, MAX_ERROR_BYTES } from './profile.ts';
@@ -210,7 +210,8 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
   const name = dataProp(obj, 'name');
   const message = dataProp(obj, 'message');
   if (typeof name !== 'string' || typeof message !== 'string') throw new Inexact('a name or message that isn\'t a string');
-  const out: Rec = { type: exact(name, 0, seen) as string, message: exact(message, 0, seen) as string, class: key };
+  // The errors the SDK makes are stored with the shared snake_case types (STATUS, SDK round 3).
+  const out: Rec = { type: SDK_TYPES.get(proto as object) ?? (exact(name, 0, seen) as string), message: exact(message, 0, seen) as string, class: key };
   const properties: Array<[string, string]> = [];
   for (const k of Reflect.ownKeys(obj)) {
     if (typeof k === 'symbol') throw new Inexact('a property keyed by a symbol');
@@ -350,6 +351,6 @@ export function rebuildFailure(rec: unknown, depth = 0): unknown {
   } catch {
     name = undefined;
   }
-  if (name !== type) define('name', type, false);
+  if (name !== type && SDK_TYPES.get(proto) !== type) define('name', type, false);
   return err;
 }

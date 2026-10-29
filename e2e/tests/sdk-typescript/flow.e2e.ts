@@ -58,7 +58,7 @@ test.describe('typescript sdk: control flow', () => {
 
     const row = await taskRow(db, id);
     expect(row.error).toEqual({
-      type: 'Nondeterminism',
+      type: 'nondeterminism',
       message: 'replay diverged at seq 0: the code ran step "b", the history has step "a"',
       seq: 0,
       replayed: { kind: 'step', name: 'b' },
@@ -76,7 +76,7 @@ test.describe('typescript sdk: control flow', () => {
     for (const id of [none, paged]) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
 
     expect((await taskRow(db, none)).error).toEqual({
-      type: 'Nondeterminism',
+      type: 'nondeterminism',
       message: 'replay diverged at seq 0: the handler returned, the history has step "s0" there and later',
       seq: 0,
       replayed: { kind: 'return' },
@@ -153,7 +153,7 @@ test.describe('typescript sdk: control flow', () => {
     await typescript.worker(WORKER, { name: 'ts-forgets' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
     const row = await taskRow(db, id);
-    expect(row.error).toMatchObject({ type: 'Nondeterminism', seq: 0, replayed: { kind: 'step', name: 'fails' } });
+    expect(row.error).toMatchObject({ type: 'nondeterminism', seq: 0, replayed: { kind: 'step', name: 'fails' } });
     expect(row.error?.message).toMatch(/can't rebuild the failure recorded for step "fails": its class Gone isn't registered/);
   });
 

@@ -103,6 +103,10 @@ console.log(await ref.result(120_000));
   `Promise.all` keep their order). A replay that meets another operation at a number quarantines the
   task (nondeterminism), and so does a handler that returns while recorded history remains
   unreplayed; an undecodable payload or checkpoint quarantines it too.
+- Errors the SDK makes are stored with the shared snake_case `type`: quarantine reasons say
+  `nondeterminism`, `undecodable_checkpoint` or `unknown_task`, and a task error or step failure
+  record says `value_profile` (a `ValueProfileError`) or `step_timeout` (a `StepTimeoutError`). The
+  classes keep their names, and a replay throws them again; your errors keep their class name.
 - **Native race combinators over durable calls are unsupported:** `Promise.race` and `Promise.any`
   may pick another winner on replay, where replayed calls resolve at once; use `ctx.race`.
   `Promise.all` and `Promise.allSettled` don't depend on order and are fine.
@@ -110,7 +114,7 @@ console.log(await ref.result(120_000));
 ## Control flow
 
 JavaScript can't make an error uncatchable. `Suspended`, `Cancelled`, `LeaseLost`, `WorkerStopping`,
-`Quarantined` and `Nondeterminism` extend `ControlFlow`; once one has happened, every further durable
+`Quarantined`, `Nondeterminism` and `Abandoned` extend `ControlFlow`; once one has happened, every further durable
 call throws it again without running anything, and whatever the handler returns or throws afterwards
 is ignored. A `catch` can't run a later step early or turn a suspension into a failure. Rethrow them
 anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlFlow(err)`.

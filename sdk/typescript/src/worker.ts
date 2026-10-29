@@ -20,7 +20,7 @@ import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
 import { childLogger, describe, type Logger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
-import { acknowledged, errorObject, Run, type Runtime } from './run.ts';
+import { acknowledged, errorObject, Run, type Runtime, storedType } from './run.ts';
 import { forLog, guard, messageOf, prop, truncate, typeOf } from './safe.ts';
 import {
   ACKNOWLEDGE_CANCEL, CLAIM, claimedTask, COMPLETE, FAIL, fence, HEARTBEAT_WORKER, PROTOCOL_RANGE, QUARANTINE, REGISTER_WORKER,
@@ -317,7 +317,7 @@ export class Worker implements Runtime {
     try {
       if (this.#late(run, 'the claim reply was processed')) return;
       if (handle === undefined) {
-        await run.quarantine({ type: 'UnknownTask', message: `worker ${this.workerId} has no handler for task ${claimed.task}` }, new Quarantined(run.taskId, 'unknown task'));
+        await run.quarantine({ type: 'unknown_task', message: `worker ${this.workerId} has no handler for task ${claimed.task}` }, new Quarantined(run.taskId, 'unknown task'));
         return;
       }
       await run.load(0);
@@ -600,7 +600,7 @@ export class Worker implements Runtime {
 /** The smallest error report the engine accepts: storable type and message only, read safely. */
 function minimalError(error: unknown): string {
   return guard(
-    () => JSON.stringify({ type: truncate(typeOf(error), 100) || 'Error', message: messageOf(error, 1000) || 'no message', truncated: true }),
+    () => JSON.stringify({ type: truncate(storedType(error), 100) || 'Error', message: messageOf(error, 1000) || 'no message', truncated: true }),
     '{"type":"Error","message":"the error could not be read","truncated":true}',
   );
 }

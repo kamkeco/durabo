@@ -12,7 +12,7 @@ export {
 export { Context, type SleepOptions, type StepCall, type StepOptions, type StepRetry } from './context.ts';
 export { registerError } from './step-errors.ts';
 export {
-  Cancelled, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError, Quarantined,
+  Abandoned, Cancelled, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError, Quarantined,
   ResultTimeoutError, rethrowControlFlow, RipresaError, StepError, StepTimeoutError, Suspended, TaskCancelledError, TaskFailedError,
   ValueProfileError, WorkerStopping,
 } from './errors.ts';

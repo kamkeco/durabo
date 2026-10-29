@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { app, fx } from './tasks.ts';
 
-import { rethrowControlFlow } from '../../../sdk/typescript/src/index.ts';
+import { rethrowControlFlow, StepTimeoutError } from '../../../sdk/typescript/src/index.ts';
 
 /**
  * Survives a step's failure, then returns a result the value profile refuses (a BigInt) on epoch 1;
@@ -51,6 +51,24 @@ export const raceSuspending = app.task<{ mode: 'sleeps' | 'step' }, string>('rac
   await fx(ctx, 'raced', 'done', { fenced: false, detail: raced });
   await Promise.all([nap, other]);
   return ctx.step('after', () => raced);
+});
+
+/**
+ * Errors the SDK makes, stored (STATUS, SDK round 3): a step that times out, caught, then a sleep;
+ * each run records what it caught. After the sleep, a ValueProfileError the SDK throws (an empty
+ * ctx.race) fails the task.
+ */
+export const sdkTypes = app.task<Record<string, never>, never>('sdk_types', { queue: 'flow' }, async (ctx) => {
+  let caught: unknown = 'nothing';
+  try {
+    await ctx.step('slow', ({ signal }) => delay(5_000, undefined, { signal }), { timeoutMs: 50 });
+  } catch (err) {
+    rethrowControlFlow(err);
+    caught = { name: (err as Error).name, timeout: err instanceof StepTimeoutError };
+  }
+  await fx(ctx, 'caught', 'done', { fenced: false, detail: caught });
+  await ctx.sleep(100);
+  return ctx.race([]);
 });
 
 /**

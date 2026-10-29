@@ -2,7 +2,7 @@
 // before any outcome is written (a failure, a release), and no outcome is written without them.
 
 import { expect, type TestDb, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskState, waitForEffect } from './support.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
 
@@ -49,5 +49,22 @@ test.describe('typescript sdk: outcomes', () => {
     await typescript.worker(WORKER, { name: 'ts-next' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test("errors the SDK makes are stored with the shared snake_case types, and replay as the SDK's classes", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'sdk_types', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
+
+    // STATUS, SDK round 3: step_timeout in the step's record, value_profile as the task's error.
+    const record = (await db.one<{ value: { error: Record<string, unknown> } }>('select value from ripresa_v1.checkpoints($1) where seq = 0', [id])).value.error;
+    expect(record).toMatchObject({ type: 'step_timeout', class: 'StepTimeoutError', message: 'step attempt timed out after 50 ms' });
+    expect((await taskRow(db, id)).error).toMatchObject({
+      type: 'value_profile', message: expect.stringMatching(/^ctx\.race: takes a non-empty array/),
+    });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'failed' }]);
+    // The class's own name, on the first run and on the replay.
+    const caught = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/caught')).map((e) => [e.attempt, e.detail]);
+    expect(caught).toEqual([[1, { name: 'StepTimeoutError', timeout: true }], [2, { name: 'StepTimeoutError', timeout: true }]]);
   });
 });

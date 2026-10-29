@@ -67,6 +67,7 @@ test.describe('typescript sdk: unexpected histories', () => {
     for (const id of ids) {
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
       expect((await taskRow(db, id)).error?.message).toMatch(/^can't decode the checkpoint 0 \(sleep "sleep"\)/);
+      expect((await taskRow(db, id)).error?.type).toBe('undecodable_checkpoint'); // STATUS, SDK round 3
     }
   });
 

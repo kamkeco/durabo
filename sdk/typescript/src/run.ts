@@ -7,10 +7,10 @@
 
 import type { Lease } from './lease.ts';
 import { ABANDONED, IDLE, WORKING } from './lease-shared.ts';
-import { Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, Suspended, WorkerStopping } from './errors.ts';
+import { Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, SDK_TYPES, Suspended, WorkerStopping } from './errors.ts';
 import type { Logger } from './log.ts';
 import { encodeJson, type JsonValue, MAX_ERROR_BYTES, utf8Bytes } from './profile.ts';
-import { cleanText, describeThrown, isError, messageOf, prop, textProp, truncate, typeOf } from './safe.ts';
+import { cleanText, describeThrown, guard, messageOf, prop, textProp, truncate, typeOf } from './safe.ts';
 import { CHECKPOINTS, type ClaimedTask, fence, PUT_CHECKPOINT, QUARANTINE, SLEEP } from './sql.ts';
 
 /** What a run needs from its worker. */
@@ -498,7 +498,7 @@ export class Run {
     const message = `replay diverged at seq ${left.seq}: the handler returned, the history has ${left.kind} ${JSON.stringify(left.name)} there and later`;
     const recorded: Record<string, unknown> = { kind: left.kind, name: left.name };
     if (this.rt.debugValues) recorded.value = preview(left.value);
-    await this.quarantine({ type: 'Nondeterminism', message, seq: left.seq, replayed: { kind: 'return' }, recorded }, new Nondeterminism(this.taskId, message));
+    await this.quarantine({ type: 'nondeterminism', message, seq: left.seq, replayed: { kind: 'return' }, recorded }, new Nondeterminism(this.taskId, message));
   }
 
   /** A recorded failure this code can't rebuild (its class isn't registered now): nondeterminism. */
@@ -509,7 +509,7 @@ export class Run {
   /** The history at `seq` doesn't fit what the code does there now: nondeterminism, with `what`. */
   async mismatch(seq: number, kind: string, name: string, what: string): Promise<never> {
     const message = `replay diverged at seq ${seq}: ${what}`;
-    return this.quarantine({ type: 'Nondeterminism', message, seq, replayed: { kind, name } }, new Nondeterminism(this.taskId, message));
+    return this.quarantine({ type: 'nondeterminism', message, seq, replayed: { kind, name } }, new Nondeterminism(this.taskId, message));
   }
 
   /**
@@ -519,7 +519,7 @@ export class Run {
   async diverged(seq: number, kind: string, name: string, recorded: { kind: string; name: string } | null, value?: unknown): Promise<never> {
     const history = recorded === null ? 'another operation there' : `${recorded.kind} ${JSON.stringify(recorded.name)}`;
     const message = truncate(`replay diverged at seq ${seq}: the code ran ${kind} ${JSON.stringify(name)}, the history has ${history}`, 4000);
-    const reason: Record<string, unknown> = { type: 'Nondeterminism', message, seq, replayed: { kind, name } };
+    const reason: Record<string, unknown> = { type: 'nondeterminism', message, seq, replayed: { kind, name } };
     if (recorded !== null) reason.recorded = { ...recorded };
     if (this.rt.debugValues && value !== undefined) reason.recorded = { ...(recorded ?? {}), value: preview(value) };
     return this.quarantine(reason, new Nondeterminism(this.taskId, message));
@@ -529,7 +529,7 @@ export class Run {
   async undecodable(what: string, err: unknown): Promise<never> {
     // The decoder's message may quote the payload: only with debugValues.
     const message = truncate(`can't decode the ${what}: ${this.rt.debugValues ? describeThrown(err, 2000) : typeOf(err)}`, 4000);
-    return this.quarantine({ type: isError(err) ? typeOf(err) : 'DecodeError', message }, new Quarantined(this.taskId, message));
+    return this.quarantine({ type: 'undecodable_checkpoint', message }, new Quarantined(this.taskId, message));
   }
 
   async quarantine(reason: Record<string, unknown>, flow: Quarantined): Promise<never> {
@@ -547,6 +547,16 @@ export type CallKind = 'step' | 'sleep' | 'race';
 
 /** Control flow whose acknowledgement already happened (sleep returned `cancelled`). */
 export const acknowledged = new WeakSet<ControlFlow>();
+
+/**
+ * The `type` an error is stored with: the shared snake_case type for the errors the SDK makes
+ * (STATUS, SDK round 3: `value_profile`, `step_timeout`), the name for any other error, user
+ * subclasses of those included.
+ */
+export function storedType(err: unknown): string {
+  const proto = guard(() => (typeof err === 'object' && err !== null ? (Object.getPrototypeOf(err) as unknown) : undefined), undefined);
+  return (proto !== undefined && SDK_TYPES.get(proto as object)) || typeOf(err);
+}
 
 /** A checkpoint value small enough for a quarantine reason. */
 export function preview(value: unknown, limit = 2000): unknown {
@@ -566,7 +576,7 @@ function sanitize(value: Record<string, unknown>): Record<string, unknown> {
  * whose getters or proxy traps throw: each read is guarded and falls back to static text.
  */
 export function errorObject(err: unknown, limit = MAX_ERROR_BYTES - 4096): { [key: string]: JsonValue } {
-  const type = typeOf(err) || 'Error';
+  const type = storedType(err) || 'Error';
   const out: { [key: string]: JsonValue } = { type, message: messageOf(err, 8000) || type };
   const cause = prop(err, 'cause');
   if (cause !== undefined) out.cause = describeThrown(cause, 2000);

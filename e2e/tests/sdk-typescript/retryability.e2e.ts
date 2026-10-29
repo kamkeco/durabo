@@ -34,7 +34,7 @@ test.describe('typescript sdk: retryability', () => {
     const id = await enqueue(db, 'basic', 'loud', { secret: 'REFUSE_ME', succeed: true }, THRICE);
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
 
-    expect(await taskRow(db, id)).toMatchObject({ failures: 1, error: { type: 'ValueProfileError', message: expect.stringMatching(/result refused by the test/) } });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 1, error: { type: 'value_profile', message: expect.stringMatching(/result refused by the test/) } });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'failed' }]);
   });
 });

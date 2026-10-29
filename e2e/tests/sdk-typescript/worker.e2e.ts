@@ -85,7 +85,7 @@ test.describe('typescript sdk: workers', () => {
     expect(report.type).toBe('NonRetryableError');
     expect(report.message).toMatch(/^nul\uFFFDhere (😀)+…$/u);
     expect(await taskRow(db, badError)).toMatchObject({ failures: 1 });
-    expect(await taskRow(db, huge)).toMatchObject({ failures: 1, error: { type: 'ValueProfileError', message: expect.stringMatching(/^result: must be at most 1048576 bytes/) } });
+    expect(await taskRow(db, huge)).toMatchObject({ failures: 1, error: { type: 'value_profile', message: expect.stringMatching(/^result: must be at most 1048576 bytes/) } });
     // Logged with type and message (logging.e2e.ts checks the bounds and what's never logged).
     expect(worker.output()).toMatch(/WARN ripresa\.worker: task \S+ failed on attempt 1 \(Error: boom\); retry at/);
     expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2: Error: boom \{/);
@@ -138,7 +138,7 @@ test.describe('typescript sdk: workers', () => {
     await inject('checkpoints', '22023', 1_000_000, 'p_value: rejected for the test');
     const bad = await enqueue(db, 'basic', 'add', { a: 1, b: 1 }, { max_attempts: 3 });
     await expect.poll(() => taskState(db, bad), { timeout: 20_000 }).toBe('failed');
-    expect(await taskRow(db, bad)).toMatchObject({ failures: 1, error: { type: 'ValueProfileError', message: 'p_value: rejected for the test' } });
+    expect(await taskRow(db, bad)).toMatchObject({ failures: 1, error: { type: 'value_profile', message: 'p_value: rejected for the test' } });
   });
 
   test('a worker whose slots are all busy still ticks: an expired lease is reaped', { timeout: 60_000 }, async ({ db, fx, typescript }) => {

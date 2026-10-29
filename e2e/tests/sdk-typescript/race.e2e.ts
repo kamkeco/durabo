@@ -59,7 +59,7 @@ test.describe('typescript sdk: ctx.race', () => {
 
     expect(await taskRow(db, id)).toMatchObject({
       error: {
-        type: 'Nondeterminism',
+        type: 'nondeterminism',
         message: 'replay diverged at seq 2: the race recorded call 1 as its winner, and the code passes 1 calls',
         seq: 2,
         replayed: { kind: 'step', name: 'ripresa:race' },

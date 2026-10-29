@@ -155,6 +155,20 @@ export class Nondeterminism extends Quarantined {
   override name = 'Nondeterminism';
 }
 
+/**
+ * The attempt is ending (its handler settled, it suspends, it's quarantined): the work it started
+ * that still runs is aborted with this, and its durable calls fail with it (STATUS, SDK round 3).
+ */
+export class Abandoned extends ControlFlow {
+  override name = 'Abandoned';
+}
+
+/** The shared snake_case types the errors the SDK makes are stored with (STATUS, SDK round 3). */
+export const SDK_TYPES: ReadonlyMap<object, string> = new Map<object, string>([
+  [ValueProfileError.prototype, 'value_profile'],
+  [StepTimeoutError.prototype, 'step_timeout'],
+]);
+
 /** True for the signals a handler must let through: suspension, cancellation, a lost lease... */
 export function isControlFlow(err: unknown): err is ControlFlow {
   return typeof err === 'object' && err !== null && (err as { [CONTROL_FLOW]?: unknown })[CONTROL_FLOW] === true;
