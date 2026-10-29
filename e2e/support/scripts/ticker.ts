@@ -1,8 +1,10 @@
 // A generic long-running program for the process-control harness tests.
 //
 //   node ticker.ts [--interval <ms>] [--children <n>] [--ignore-term] [--no-ready] [--die-early]
-//                  [--exit-after <ms> --code <n>]
+//                  [--exit-after <ms> --code <n>] [--start-after <ms>]
 //
+// With --start-after it prints nothing at all for that long first, as a process slow to start (on
+// a loaded host) would.
 // Prints "pid <pid>", "child <pid>" for each child it starts in its own process group, "ready",
 // then "tick <n> <pid>" every interval, and "warn <n> <pid>" on stderr every third tick. Children
 // tick the same way into the same output. On SIGTERM it prints "terminating <pid>" and exits 0,
@@ -22,6 +24,8 @@ const interval = value('--interval', 50);
 const say = (text: string): void => {
   process.stdout.write(`${text}\n`);
 };
+
+if (args.includes('--start-after')) await new Promise((resolve) => setTimeout(resolve, value('--start-after', 0)));
 
 if (process.env.TICKER_GREETING !== undefined) say(`greeting ${process.env.TICKER_GREETING}`);
 

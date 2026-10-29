@@ -83,6 +83,7 @@ test.describe('retries', () => {
     const tasks = jitters.length * 10;
     const claimed = await e.claim('q', { limit: 1000, leaseMs: 1000 });
     expect(claimed).toHaveLength(tasks);
+    let readyAtOnce = 0;
     for (const c of claimed) {
       const jitter = Number(c.payload);
       const failed = await e.fail(c);
@@ -91,11 +92,16 @@ test.describe('retries', () => {
       // Less a random fraction of up to `jitter`, rounded down to a whole millisecond.
       expect(delay).toBeGreaterThanOrEqual(Math.floor(1000 * (1 - jitter)) - 1);
       expect(delay).toBeLessThanOrEqual(1000);
+      // A jitter near 1 can round the delay down to 0 ms, which makes the task ready at once.
+      const { state } = await e.task(c.task_id);
+      expect({ delay, state }).toEqual({ delay, state: delay === 0 ? 'ready' : 'scheduled' });
+      if (delay === 0) readyAtOnce++;
     }
 
-    // The second failure is a lost lease, which tick reaps through the same policy.
+    // The second failure is a lost lease, which tick reaps through the same policy. Tick promotes
+    // every retry that wasn't ready at once.
     await e.advance(1000);
-    expect((await e.tick()).report.promote).toMatchObject({ promoted: tasks, quarantined: 0, errors: 0 });
+    expect((await e.tick()).report.promote).toMatchObject({ promoted: tasks - readyAtOnce, quarantined: 0, errors: 0 });
     expect(await e.claim('q', { limit: 1000, leaseMs: 1000 })).toHaveLength(tasks);
     await e.advance(1000);
     expect((await e.tick()).report.running).toMatchObject({ reaped: tasks, quarantined: 0, errors: 0 });

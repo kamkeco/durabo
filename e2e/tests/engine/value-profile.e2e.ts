@@ -311,7 +311,11 @@ test.describe('value profile', () => {
     expect(near.report.deadlines).toMatchObject({ failed: 1, errors: 0, quarantined: 0 });
     for (const n of ['a', 'b', 'c']) await e.query(ENQ, [queue, task, j(n), j({ handler_version: 2_147_483_647 })]);
     const late = await e.claim(queue, { caps, limit: 10, leaseMs: 3_600_000 });
-    expect(late.map((c) => c.payload)).toEqual([3, 'a', 'b', 'c']);
+    // Claim order: task 3 fell due first; a, b and c fell due together, so their ids decide, and
+    // UUIDv7 ids made in the same millisecond sort at random.
+    expect(late[0]?.payload).toBe(3);
+    expect(late.slice(1).map((c) => c.payload).sort()).toEqual(['a', 'b', 'c']);
+    expect(late.slice(1).map((c) => c.task_id)).toEqual(late.slice(1).map((c) => c.task_id).sort());
     for (const c of late) expect(c.lease_expires_at.toISOString()).toBe(END);
     const renewed = await e.renew(late, 3_600_000);
     expect(renewed.map((r) => [r.status, r.lease_expires_at?.toISOString()])).toEqual(late.map(() => ['ok', END]));
@@ -343,18 +347,14 @@ test.describe('value profile', () => {
     ]);
   });
 
-  test(
-    'at the end of the range a claim mints no lease, since none could be live, and ready tasks stay ready',
-    { skip: "needs ws/hot-path's claim (200): a claim never mints a lease that is already over" },
-    async ({ db }) => {
-      const e = await Engine.open(db, '9999-12-31T00:00:00.000Z');
-      const id = await e.enqueue('q', 'job', {});
-      expect(await e.claim('q', { leaseMs: 1000 })).toEqual([]);
-      expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '0', failures: 0 });
-      const { report } = await e.tick();
-      expect(report.running).toMatchObject({ errors: 0, quarantined: 0 });
-    },
-  );
+  test('at the end of the range a claim mints no lease, since none could be live, and ready tasks stay ready', async ({ db }) => {
+    const e = await Engine.open(db, '9999-12-31T00:00:00.000Z');
+    const id = await e.enqueue('q', 'job', {});
+    expect(await e.claim('q', { leaseMs: 1000 })).toEqual([]);
+    expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '0', failures: 0 });
+    const { report } = await e.tick();
+    expect(report.running).toMatchObject({ errors: 0, quarantined: 0 });
+  });
 
   test('an accepted value survives an SDK round trip: claimed, decoded, encoded and completed as the result', async ({
     db,
