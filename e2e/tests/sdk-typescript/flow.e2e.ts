@@ -211,7 +211,7 @@ test.describe('typescript sdk: control flow', () => {
     expect(values.map((c) => Object.keys(c.value))).toEqual([['error'], ['error'], ['ok'], ['wake_at']]);
   });
 
-  test('a step a sleep leaves behind neither ends the worker nor outlives the suspension, awaited later or never', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+  test('a step a sleep leaves behind is aborted and runs again on the replay; awaited later or never, it never ends the worker', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     const worker = await typescript.worker(WORKER);
     const healthy = await enqueue(db, 'flow', 'repeat', { ms: 1500 });
     const awaited = await enqueue(db, 'flow', 'left_behind', { awaitIt: true });
@@ -223,40 +223,45 @@ test.describe('typescript sdk: control flow', () => {
     expect(await taskRow(db, healthy)).toMatchObject({ result: [1, 2, 3] });
     expect(await taskRow(db, awaited)).toMatchObject({ result: 'caught' });
     expect(await taskRow(db, never)).toMatchObject({ result: 'done' });
-    for (const id of [awaited, never]) {
-      // The step failed while the sleep waited for it: its failure was checkpointed before the sleep,
-      // so the replay throws it again without running the step (re-review R3).
-      expect(await fxSummary(fx, id)).toEqual({ 'long/start@1': 1 });
-      const history = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
-      expect(history.map((c) => [c.seq, c.name, Object.keys(c.value)])).toEqual([[0, 'long', ['error']], [1, 'sleep', ['wake_at']]]);
-    }
+    // The sleep aborted the step (STATUS, SDK round 3), so epoch 1 recorded no outcome of it. On the
+    // replay it ran again: awaited, its failure was caught and checkpointed; never awaited, the
+    // completion aborted it again.
+    const history = async (id: string): Promise<unknown[]> => (await db.query<{ seq: number; name: string; value: Record<string, unknown> }>(
+      'select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id],
+    )).map((c) => [c.seq, c.name, Object.keys(c.value)]);
+    expect(await history(awaited)).toEqual([[0, 'long', ['error']], [1, 'sleep', ['wake_at']]]);
+    expect(await history(never)).toEqual([[1, 'sleep', ['wake_at']]]);
+    for (const id of [awaited, never]) expect(await fxSummary(fx, id)).toMatchObject({ 'long/start@2': 1 });
   });
 
-  test('Promise.race: the losing step finishes and checkpoints before the run sleeps, and never runs again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+  test('Promise.race: the losing step still running at the sleep is aborted, the sleep written once it settled, and the replay runs it again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'race', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     await sleep(1_000); // a stray body would write by now
 
-    expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1 });
+    // The slow step ignores its signal: aborted by the sleep (epoch 1) and by the completion (epoch
+    // 2), it ran to its end each time, and nothing was written while it ran (STATUS, SDK round 3).
+    expect(await fxSummary(fx, id)).toEqual({ 'slow/done@1': 1, 'fast/done@1': 1, 'slow/done@2': 1 });
     const history = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
-    expect(history.map((c) => [c.seq, c.name])).toEqual([[0, 'slow'], [1, 'fast'], [2, 'sleep']]);
-    const slow = await waitForEffect(fx, id, 'slow');
-    expect(slow.at.getTime()).toBeLessThanOrEqual((history[2]?.created_at as Date).getTime());
+    expect(history.map((c) => [c.seq, c.name])).toEqual([[1, 'fast'], [2, 'sleep']]);
+    const slow = await waitForEffect(fx, id, 'slow', { attempt: 1 });
+    expect(slow.at.getTime()).toBeLessThanOrEqual((history[1]?.created_at as Date).getTime());
   });
 
-  test('a handler that fails while a step still runs hands the task back only once the step is done', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+  test('a handler that fails while a step still runs aborts it, and writes the failure only once it has settled', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     // The lease isn't renewed for b once the handler has failed (abandoned.e2e.ts): b has the rest
     // of the current lease, at least 2/3 of 4 s minus a renewal interval, and needs 600 ms.
     await typescript.worker(WORKER.map((arg, i) => (WORKER[i - 1] === '--lease' ? '4000' : arg)));
     const id = await enqueue(db, 'flow', 'straggler', { ms: 600 });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
 
-    // Attempt 1 failed with a while b ran on; b finished and checkpointed before attempt 2 started.
+    // Attempt 1 failed with a; the failure aborted b (STATUS, SDK round 3), which ignores its signal:
+    // the failure was written once b had run to its end, unrecorded, so attempt 2 ran b again.
     expect(await taskRow(db, id)).toMatchObject({ result: ['a', 'b'], failures: 1 });
     const order = (await taskEffects(fx, id)).map((e) => `${e.effect.slice(id.length + 1)}/${e.phase}@${e.attempt}`);
-    expect(order.slice(-2)).toEqual(['b/end@1', 'a/done@2']);
-    expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'b/start@1': 1, 'b/end@1': 1, 'a/done@2': 1 });
+    expect(order.indexOf('b/end@1')).toBeLessThan(order.indexOf('a/done@2'));
+    expect(await fxSummary(fx, id)).toEqual({ 'a/done@1': 1, 'b/start@1': 1, 'b/end@1': 1, 'a/done@2': 1, 'b/start@2': 1, 'b/end@2': 1 });
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'failed' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 

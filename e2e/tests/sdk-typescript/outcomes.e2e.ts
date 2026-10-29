@@ -51,6 +51,46 @@ test.describe('typescript sdk: outcomes', () => {
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
+  // STATUS, SDK round 3: a suspension or an outcome aborts the attempt's other tracked work, stops
+  // renewing for it, and is written once that work has settled. Before, a sleep waited for the step
+  // (5 s, renewed) and a completion left it running unrenewed until the process exited (70).
+  test("a sleep aborts a step the handler didn't await, is written once it settled, and the replay runs it again", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'left_running', { then: 'sleep' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: 'bg' });
+    expect(await fxSummary(fx, id)).toEqual({ 'bg/start@1': 1, 'bg/aborted@1': 1, 'bg/start@2': 1 });
+    const aborted = await waitForEffect(fx, id, 'bg', { phase: 'aborted' });
+    expect(aborted.detail).toBe('Abandoned');
+    const rows = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+    expect(rows.map((c) => [c.seq, c.name])).toEqual([[0, 'bg'], [1, 'sleep']]);
+    expect(aborted.at.getTime()).toBeLessThanOrEqual((rows[1]?.created_at as Date).getTime());
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test("a completion aborts a step the handler didn't await and is written once it settled", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const worker = await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'left_running', { then: 'return' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+    expect(await taskRow(db, id)).toMatchObject({ result: 'returned' });
+    expect(await fxSummary(fx, id)).toEqual({ 'bg/start@1': 1, 'bg/aborted@1': 1 });
+    expect((await waitForEffect(fx, id, 'bg', { phase: 'aborted' })).detail).toBe('Abandoned');
+    expect(await history(db, id)).toEqual([]);
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'succeeded' }]);
+    expect(worker.running).toBe(true);
+  });
+
+  test('a race of a sleep and a step that settles only when aborted is refused, and the task finishes (re-review R3-6)', { timeout: 60_000 }, async ({ db, typescript }) => {
+    // Accepted, the race held the task without bound: running, its lease renewed, no checkpoint.
+    await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'race_stuck', {});
+    await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
+    expect((await taskRow(db, id)).result).toMatch(/^ValueProfileError: ctx\.race calls\[0\]: is a sleep/);
+    expect((await history(db, id)).filter((c) => (c as unknown[])[1] === 'ripresa:race')).toEqual([]);
+  });
+
   test("errors the SDK makes are stored with the shared snake_case types, and replay as the SDK's classes", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'sdk_types', {});

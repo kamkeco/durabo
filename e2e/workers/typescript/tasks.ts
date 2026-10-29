@@ -495,8 +495,9 @@ export const race = app.task<Record<string, never>, string>('race', { queue: 'fl
 });
 
 /**
- * ctx.race of a slow and a fast step (which can fail), then a sleep. Each run records what the race
- * gave it. On the replay both steps resolve at once, slow first; `shrink` passes only slow then.
+ * ctx.race of a slow and a fast step (which can fail), then a sleep once both have settled (a sleep
+ * aborts steps still running). Each run records what the race gave it. On the replay both steps
+ * resolve at once, slow first; `shrink` passes only slow then.
  */
 export const ctxRace = app.task<{ failFast?: boolean; shrink?: boolean }, unknown>('ctx_race', { queue: 'flow' }, async (ctx, p) => {
   const calls = [
@@ -519,6 +520,7 @@ export const ctxRace = app.task<{ failFast?: boolean; shrink?: boolean }, unknow
     seen = `${(err as Error).name}: ${(err as Error).message}`;
   }
   await fx(ctx, 'seen', 'done', { fenced: false, detail: seen });
+  await Promise.allSettled(calls);
   await ctx.sleep(150);
   return seen;
 });

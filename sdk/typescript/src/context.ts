@@ -170,7 +170,7 @@ export class Context {
       }
     }
     let json: string;
-    run.check();
+    run.checkLease(); // a step that finished still checkpoints while the attempt ends
     try {
       // A returned object's toJSON and getters are user code: tracked (re-review R3-4).
       json = run.track(() => encodeJson(`step ${JSON.stringify(name)} result`, { ok: value === undefined ? null : value }));
@@ -302,13 +302,11 @@ export class Context {
       if (wake === null) return run.undecodable(`checkpoint ${seq} (sleep ${JSON.stringify(name)})`, new Error('not {"wake_at": an ISO 8601 timestamp with a UTC offset or Z}'));
       if (!(wake > run.claimedAtMs)) return;
     }
-    // Steps still running (not awaited, or abandoned after a timeout) finish and checkpoint first,
-    // failures included, those that came while waiting too: once the task sleeps, another worker
-    // may resume it, and the replay must see what this run saw.
-    do {
-      await run.stepsSettled();
-      await run.flushFailures();
-    } while (!run.flushed || !run.stepsIdle);
+    // The sleep ends the attempt (STATUS, SDK round 3): steps still running (not awaited, or given
+    // up on after a timeout) are aborted, and once they've settled the failures the handler survived
+    // are checkpointed and the sleep is written; a replay runs the aborted steps again.
+    await run.suspending(`sleep ${JSON.stringify(name)} (seq ${seq}) suspends it`);
+    await run.flushFailures();
     await run.suspend(seq, name, wakeAt, delayMs);
   }
 }

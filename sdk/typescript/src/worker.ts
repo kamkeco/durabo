@@ -13,7 +13,7 @@ import { clientConfig, isConnectionError, SDK_NAME, SDK_VERSION, workerLimits } 
 import { Context } from './context.ts';
 import { isTransient, mapDbError, sqlstate, TRANSIENT_RETRIES, transientDelay } from './dberrors.ts';
 import {
-  Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, StepError, Suspended, ValueProfileError, WorkerStopping,
+  Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, RipresaError, StepError, Suspended, ValueProfileError, WorkerStopping,
 } from './errors.ts';
 import { Leases } from './lease.ts';
 import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
@@ -335,13 +335,23 @@ export class Worker implements Runtime {
       const ctx = new Context(run);
       const work = run.invoke(() => handle.handler(ctx, payload), false);
       const outcome = await settle(work, run.controller.signal, this.abandonAfterMs);
-      // Steps the handler didn't wait for: the attempt isn't over, and the task isn't handed back,
-      // until they are (their functions count as running for the lease thread, see Run.invoke).
-      let abandoned = outcome.abandoned;
-      while (!abandoned && !run.isQuiet) abandoned = (await settle(run.quiet(), run.controller.signal, this.abandonAfterMs)).abandoned;
-      if (abandoned) {
+      // The result is encoded at once: a returned object's toJSON and getters are user code, tracked
+      // (re-review R3-4).
+      let encoded: { json: string } | { refused: unknown } | undefined;
+      if (outcome.ok && run.flow() === null) {
+        try {
+          encoded = { json: run.track(() => encodeJson('result', outcome.value)) };
+        } catch (err) {
+          encoded = { refused: err };
+        }
+      }
+      // The outcome aborts the attempt's other tracked work (steps the handler didn't wait for) and
+      // stops renewing the lease for it; nothing is written until it has settled (STATUS, SDK round
+      // 3). If it's still running at the lease deadline, the lease thread ends the process.
+      const stillRuns = outcome.abandoned || (await this.#endOthers(run, outcome.ok ? 'its handler returned' : 'its handler threw'));
+      if (outcome.abandoned) {
         this.logger.error(
-          `task ${run.taskId}: ${outcome.abandoned ? 'the handler' : 'a step\'s function'} ignored its AbortSignal for ${this.abandonAfterMs} ms; ` +
+          `task ${run.taskId}: the handler ignored its AbortSignal for ${this.abandonAfterMs} ms; ` +
             (this.stuckHandler === 'exit' ? 'the process will exit (status 70) if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),
           { taskId: run.taskId, epoch: claimed.epoch },
         );
@@ -349,18 +359,13 @@ export class Worker implements Runtime {
       run.close();
       const flow = run.flow();
       if (flow !== null) {
-        await this.#after(run, flow, abandoned);
+        await this.#after(run, flow, stillRuns);
       } else if (!outcome.ok) {
         await this.#fail(run, outcome.error, true);
+      } else if (encoded === undefined || 'refused' in encoded) {
+        await this.#fail(run, encoded === undefined ? new RipresaError('the result was not encoded') : encoded.refused);
       } else {
-        let result: string;
-        try {
-          // A returned object's toJSON and getters are user code: tracked (re-review R3-4).
-          result = run.track(() => encodeJson('result', outcome.value));
-        } catch (err) {
-          await this.#fail(run, err);
-          return;
-        }
+        const result = encoded.json;
         await run.checkReplayed(); // returning before the end of its history is nondeterminism
         await run.flushFailures(); // step failures the handler survived are part of its history
         let status: string | null;
@@ -390,6 +395,24 @@ export class Worker implements Runtime {
       }
       this.#wake.wake();
     }
+  }
+
+  /**
+   * The handler settled: aborts the attempt's other work and waits until it has settled (see
+   * Run.endOthers), or, once it ignored its abort for abandonAfterMs, until the run halts (the lease
+   * deadline at the latest). True if user code still runs then: no outcome may be written beside it.
+   */
+  async #endOthers(run: Run, why: string): Promise<boolean> {
+    const quiet = run.endOthers(why);
+    if ((await settle(quiet, run.controller.signal, this.abandonAfterMs)).abandoned) {
+      this.logger.error(
+        `task ${run.taskId}: a step's function ignored its AbortSignal for ${this.abandonAfterMs} ms after ${why}; nothing is written while it runs, and ` +
+          (this.stuckHandler === 'exit' ? 'the process will exit (status 70) if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),
+        { taskId: run.taskId, epoch: run.claimed.epoch },
+      );
+      if (run.halt === null) await Promise.race([quiet, run.halted()]);
+    }
+    return run.live > 0;
   }
 
   /**

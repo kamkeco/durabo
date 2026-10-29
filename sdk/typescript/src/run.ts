@@ -7,7 +7,7 @@
 
 import type { Lease } from './lease.ts';
 import { ABANDONED, IDLE, WORKING } from './lease-shared.ts';
-import { Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, SDK_TYPES, Suspended, WorkerStopping } from './errors.ts';
+import { Abandoned, Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, SDK_TYPES, Suspended, WorkerStopping } from './errors.ts';
 import type { Logger } from './log.ts';
 import { encodeJson, type JsonValue, MAX_ERROR_BYTES, utf8Bytes } from './profile.ts';
 import { cleanText, describeThrown, guard, messageOf, prop, textProp, truncate, typeOf } from './safe.ts';
@@ -76,6 +76,14 @@ export class Run {
   #handlerSettled = false;
   /** Step functions given up on (a timeout) that still run, with the deadline each had then. */
   readonly #givenUp = new Map<object, bigint>();
+  /**
+   * Set once the attempt is ending (a sleep, the handler settling, a quarantine; STATUS, SDK round
+   * 3): its other tracked work was aborted with it, its durable calls and new user code throw it,
+   * and the lease isn't renewed for it any more.
+   */
+  #ending: Abandoned | null = null;
+  /** A call that ends the attempt (sleep, quarantine, complete...) is being made: only one at a time. */
+  #final = false;
 
   constructor(rt: Runtime, claimed: ClaimedTask, lease: Lease, claimedAtMs: number) {
     this.rt = rt;
@@ -106,8 +114,17 @@ export class Run {
     return flow;
   }
 
-  /** Throws the run's control flow, if any. Before every durable call, and after the handler. */
+  /**
+   * Throws the run's control flow, or Abandoned once the attempt is ending. Before every durable
+   * call and every piece of user code the run starts.
+   */
   check(): void {
+    this.checkLease();
+    if (this.#ending !== null) throw this.#ending;
+  }
+
+  /** Throws the run's control flow, if any: for the piece ending the attempt, and checkpoint writes. */
+  checkLease(): void {
     const flow = this.flow();
     if (flow !== null) throw flow;
   }
@@ -117,7 +134,52 @@ export class Run {
     if (this.halt === null) this.halt = flow;
     this.#publish();
     if (!this.controller.signal.aborted) this.controller.abort(this.halt);
+    this.#notify(); // an ending waiting for work to settle stops waiting
     return this.halt;
+  }
+
+  /**
+   * The attempt is ending (STATUS, SDK round 3): aborts its other tracked work with Abandoned (step
+   * functions see their signal fire; durable calls and new user code throw it) and stops renewing
+   * the lease for it. Whatever still runs at the lease deadline ends the process (status 70).
+   */
+  #abandon(why: string): void {
+    if (this.#ending !== null) return;
+    this.#ending = new Abandoned(this.taskId, `task ${this.taskId}: ${why}; the work it started is aborted`);
+    if (!this.controller.signal.aborted) this.controller.abort(this.#ending);
+    this.#publish();
+  }
+
+  /**
+   * The handler settled: aborts the attempt's other work (#abandon), and resolves once no user code
+   * of the run runs and no durable call is in flight (isQuiet). Then the outcome is written.
+   */
+  endOthers(why: string): Promise<void> {
+    this.#abandon(why);
+    return this.#until(() => this.isQuiet);
+  }
+
+  /** Resolves once the run has a halt (a lost lease, a cancellation...). */
+  halted(): Promise<void> {
+    return this.#until(() => this.halt !== null);
+  }
+
+  /**
+   * A sleep suspends the run: aborts the attempt's other work (#abandon) and resolves once no step
+   * runs or checkpoints and no race is in flight; throws the run's control flow if it halts first.
+   * A replay runs the aborted steps again.
+   */
+  async suspending(why: string): Promise<void> {
+    this.checkLease();
+    this.#abandon(why);
+    await this.#until(() => this.halt !== null || (this.#steps === 0 && this.#bodies === 0 && this.#races === 0));
+    this.checkLease();
+  }
+
+  /** Before a call that ends the attempt: one at a time, the others throw what ended it. */
+  #takeFinal(): void {
+    if (this.#final) throw this.halt ?? this.#ending ?? new RipresaError(`task ${this.taskId}: the attempt is ending`);
+    this.#final = true;
   }
 
   /**
@@ -127,7 +189,7 @@ export class Run {
    * deadline to settle, or the process exits (stuckHandler).
    */
   #publish(): void {
-    this.lease.setRunning(this.#live === 0 ? IDLE : this.halt === null && !this.#handlerSettled ? WORKING : ABANDONED);
+    this.lease.setRunning(this.#live === 0 ? IDLE : this.halt === null && this.#ending === null && !this.#handlerSettled ? WORKING : ABANDONED);
   }
 
   /**
@@ -239,27 +301,6 @@ export class Run {
   }
 
   /**
-   * Resolves once no step is in flight and no step function runs, or throws the run's control
-   * flow: a sleep hands the task back only then, so no step of this run can still run when another
-   * worker resumes it.
-   */
-  async stepsSettled(): Promise<void> {
-    const signal = this.controller.signal;
-    let onAbort: (() => void) | undefined;
-    const aborted = new Promise<void>((resolve) => {
-      onAbort = () => resolve();
-      if (signal.aborted) resolve();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    });
-    try {
-      await Promise.race([this.#until(() => this.#steps === 0 && this.#bodies === 0), aborted]);
-    } finally {
-      if (onAbort !== undefined) signal.removeEventListener('abort', onAbort);
-    }
-    this.check();
-  }
-
-  /**
    * A step's attempt gave up on its function (a timeout) while the run goes on: the function has
    * until the lease deadline of now to settle, however long the lease is renewed for other work;
    * past it the lease thread ends the process (stuckHandler).
@@ -306,13 +347,15 @@ export class Run {
     }
   }
 
-  /** Runs a call that ends the lease when it succeeds (see Lease.finishing). */
+  /** Runs a call that ends the lease when it succeeds (see Lease.finishing), one at a time. */
   async final<T>(call: () => Promise<T>): Promise<T> {
+    this.#takeFinal();
     const previous = this.lease.finishing();
     try {
       return await call();
     } catch (err) {
       this.lease.restore(previous);
+      this.#final = false;
       throw err;
     }
   }
@@ -415,7 +458,8 @@ export class Run {
    * `halted`: also after a cancellation or a stop, while the lease still holds (see flushFailures).
    */
   async store(seq: number, kind: string, name: string, json: string, halted = false): Promise<unknown> {
-    if (!halted || !(this.halt instanceof Cancelled || this.halt instanceof WorkerStopping)) this.check();
+    // A step that finished still checkpoints while the attempt ends: what it did is recorded.
+    if (!halted || !(this.halt instanceof Cancelled || this.halt instanceof WorkerStopping)) this.checkLease();
     else if (this.lease.state() === 'lost' || this.lease.state() === 'deadline' || this.lease.state() === 'done') throw this.halt;
     const rows = await this.rt.fetch<{ status: string; value: unknown }>(PUT_CHECKPOINT, [...fence(this.claimed), seq, kind, name, json]);
     const row = rows[0];
@@ -447,13 +491,15 @@ export class Run {
 
   /** Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease. */
   async suspend(seq: number, name: string, wakeAt: string | null, delayMs: number | null): Promise<never> {
-    this.check();
+    this.checkLease();
+    this.#takeFinal();
     const previous = this.lease.finishing();
     let rows: Array<{ status: string; wake_at: Date | null }>;
     try {
       rows = await this.rt.fetch<{ status: string; wake_at: Date | null }>(SLEEP, [...fence(this.claimed), seq, name, wakeAt, delayMs]);
     } catch (err) {
       this.lease.restore(previous);
+      this.#final = false;
       throw err;
     }
     const row = rows[0];
@@ -468,6 +514,7 @@ export class Run {
       }
       case 'conflict':
         this.lease.restore(previous);
+        this.#final = false;
         return this.diverged(seq, 'sleep', name, null);
       case 'quarantined': // the checkpoint at seq is this sleep's but isn't a valid sleep: the engine quarantined the task
         this.rt.logger.error(`task ${id} quarantined by the engine: the sleep checkpoint at seq ${seq} is corrupt`, { taskId: id, epoch: this.claimed.epoch });
@@ -533,7 +580,11 @@ export class Run {
   }
 
   async quarantine(reason: Record<string, unknown>, flow: Quarantined): Promise<never> {
-    this.check();
+    // A quarantine ends the attempt: step functions still running are aborted and settle first.
+    this.checkLease();
+    this.#abandon('it is quarantined');
+    await this.#until(() => this.halt !== null || this.#bodies === 0);
+    this.checkLease();
     this.rt.logger.error(`task ${this.taskId} quarantined: ${String(reason.message)}`, { taskId: this.taskId, epoch: this.claimed.epoch });
     const json = encodeJson('quarantine reason', sanitize(reason), MAX_ERROR_BYTES);
     const rows = await this.final(() => this.rt.fetch<{ status: string }>(QUARANTINE, [...fence(this.claimed), json]));

@@ -109,7 +109,7 @@ test.describe('typescript sdk: ctx.race', () => {
         mode === 'sleeps' ? [1, 'sleep', 'longer', { wake_at: expect.stringMatching(/Z$/) }] : [1, 'step', 'other', { ok: 'step' }],
         [2, 'step', 'after', { ok: expect.stringMatching(refusal) }],
       ]);
-      if (mode === 'step') expect(await fxSummary(fx, id)).toMatchObject({ 'other/done@1': 1 });
+
     });
   }
 });

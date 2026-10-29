@@ -85,7 +85,8 @@ console.log(await ref.result(120_000));
   that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
 - A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.
 - `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
-  sleep hands the task back only once every step still in flight has finished and checkpointed.
+  sleep ends the attempt: steps still running (not awaited, or given up on after a timeout) are
+  aborted, and the sleep is written once they've settled; a replay runs them again.
 - Durable calls belong to the handler: `ctx.step`, `ctx.sleep` and `ctx.race` inside a step's function
   throw (a replay returns the step's checkpoint without running its function).
 - Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
@@ -93,7 +94,8 @@ console.log(await ref.result(120_000));
   `ctx.race` promises of the same context, each once), and records the winner's index as a step
   checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
   calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
-  run on and checkpoint as usual. Only calls that settle within the attempt can race: a sleep
+  run on and checkpoint as usual, unless the attempt ends first (a sleep, the handler settling)
+  and aborts them. Only calls that settle within the attempt can race: a sleep
   (`ctx.sleep`, `ctx.sleepUntil`, and the waits to come) suspends the run instead, so the race
   refuses it at the call (a `ValueProfileError`, before the race takes a number). To bound a step's
   time, give it `timeoutMs`.
@@ -142,10 +144,15 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   itself if the main thread is blocked: nothing else would renew leases or stop a stuck handler.
 - **Before user code starts**, at least half the lease must remain (a late claim reply, a slow
   prefetch); otherwise the task is dropped unrun and the reaper retries it.
-- **The attempt's user code** is the handler and every step function it started, including attempts
-  a step gave up on (a timeout, an abort) and steps the handler didn't await: each counts as running
-  until its promise settles. The task isn't completed, failed or handed back while any runs, and its
-  lease slot isn't reused.
+- **The attempt's user code** is everything the SDK starts or runs for it: the handler, every step
+  function it started (including attempts a step gave up on and steps the handler didn't await),
+  the payload codec's decode, and what encoding a result or reading an error runs (`toJSON`,
+  getters): each counts as running until it returns or its promise settles. The task isn't
+  completed, failed or handed back while any runs, and its lease slot isn't reused.
+- **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
+  abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
+  calls and new step attempts throw it), stop renewing the lease for it, and are written once it
+  has settled. A step whose function had already returned still checkpoints.
 - **Renewal stops for aborted and abandoned work:** a lease is renewed for the handler until it's
   aborted (a step timeout aborts only that attempt; a lost lease, a cancellation or a stop abort the
   handler) or settles, and for the step functions it starts meanwhile. Aborted code, and step
@@ -168,7 +175,8 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   thread asks the main thread, then has the inspector run `process.exit` there (which interrupts
   synchronous code; stderr then also says `Waiting for the debugger to disconnect...`), and sends
   `SIGKILL` if the process is still there, all within the lease's last 250 ms.
-- **Shutdown:** SIGTERM or SIGINT stops claiming, gives handlers `shutdownGraceMs`, aborts the rest
+- **Shutdown:** SIGTERM or SIGINT stops claiming, gives handlers `shutdownGraceMs` (their leases are
+  renewed meanwhile), aborts the rest
   and releases their leases without using attempts. A second signal skips the grace period. Code
   that ignores the abort for `abandonAfterMs` isn't released (another worker could run the task
   beside it): its lease runs out, and `run()` doesn't return while it runs. The lease thread stays
@@ -203,9 +211,10 @@ quote whatever your code put in it.
   wake-ups, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and Deno, a lint rule
   for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
 - `result()` polls.
-- The attempt's user code, for renewal and the exit rules, is the handler and the step functions it
-  starts. Timers, promises outside steps that nobody awaits, and threads or processes your code
-  starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops them.
+- The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it
+  (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
+  code starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops
+  them.
 
 ## Development
 

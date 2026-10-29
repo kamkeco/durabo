@@ -72,6 +72,49 @@ export const sdkTypes = app.task<Record<string, never>, never>('sdk_types', { qu
 });
 
 /**
+ * A step the handler starts and doesn't await (STATUS, SDK round 3), waiting on its signal for 5 s
+ * on epoch 1 (10 ms later): once it runs, the handler sleeps 100 ms (`sleep`) or returns at once
+ * (`return`). Each run of the step records its start, and its abort with the abort's reason.
+ */
+export const leftRunning = app.task<{ then: 'sleep' | 'return' }, string>('left_running', { queue: 'flow' }, async (ctx, p) => {
+  let started = (): void => undefined;
+  const ready = new Promise<void>((resolve) => (started = resolve));
+  const bg = ctx.step('bg', async ({ signal }) => {
+    await fx(ctx, 'bg', 'start', { fenced: false });
+    started();
+    try {
+      await delay(ctx.epoch === 1 ? 5_000 : 10, undefined, { signal });
+    } catch (err) {
+      await fx(ctx, 'bg', 'aborted', { fenced: false, detail: (signal.reason as Error | undefined)?.name ?? null });
+      throw err;
+    }
+    return 'bg';
+  });
+  await ready;
+  if (p.then === 'return') return 'returned';
+  await ctx.sleep(100);
+  return bg;
+});
+
+/**
+ * Re-review R3-6's last case: ctx.race of a sleep and a step that settles only when aborted. The
+ * race is refused, and the handler returns the refusal.
+ */
+export const raceStuck = app.task<Record<string, never>, string>('race_stuck', { queue: 'flow' }, async (ctx) => {
+  const calls = [
+    ctx.sleep(100, { name: 'nap' }),
+    ctx.step('stuck', ({ signal }) => new Promise<never>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason as Error), { once: true }))),
+  ];
+  try {
+    await ctx.race(calls);
+    return 'accepted';
+  } catch (err) {
+    rethrowControlFlow(err);
+    return `${(err as Error).name}: ${(err as Error).message}`;
+  }
+});
+
+/**
  * Returns, on epoch 1, an object whose toJSON (user code the SDK runs to encode the result) writes
  * `marker`, spins the CPU for `ms` without yielding, then writes `<marker>.late` (re-review R3-4).
  */
