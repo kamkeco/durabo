@@ -247,7 +247,9 @@ $$;
 -- (REPEATABLE READ, SERIALIZABLE) lock the parent next without an error and act on that snapshot:
 -- a registration that doesn't see this child final and suspends for good, or a sibling's final
 -- transition that doesn't see this one and leaves a satisfied wait-for-all waiting. With the
--- write, either gets 40001 and is retried. Locks go child, then parent, everywhere.
+-- write, either gets 40001 and is retried. The child is locked before its parent here; a
+-- transaction that holds the parent and then wants the child (renew's batch, a caller's own
+-- transaction) can deadlock with this, and the 40P01 is retried like 40001 (contract section 9).
 create function ripresa.child_finished(p_parent_id uuid, p_child_id uuid, p_now timestamptz)
 returns void
 language plpgsql
