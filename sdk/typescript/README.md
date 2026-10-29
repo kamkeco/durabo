@@ -1,0 +1,232 @@
+# ripresa (TypeScript SDK)
+
+Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in TypeScript
+on node-postgres. ESM, strict types, Node 22.22+ and 24. Node runs the sources directly through type
+stripping (`erasableSyntaxOnly`); `npm run build` emits `dist/` for publishing later. The engine
+contract is [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
+[E13](../../epics/E13-typescript-sdk.md). This is the first slice of E13, mirroring the Python SDK's.
+
+```ts
+import { connect, NonRetryableError } from 'ripresa';
+
+const app = connect(process.env.DATABASE_URL);          // or RIPRESA_DSN
+
+interface Order { orderId: string; cents: number }
+
+const charge = app.task<Order, { charged: number }>('charge', { queue: 'orders', maxAttempts: 5 }, async (ctx, order) => {
+  const charged = await ctx.step('charge', async ({ signal, idempotencyKey }) => {
+    const res = await fetch(PAYMENTS, { method: 'POST', signal, headers: { 'Idempotency-Key': idempotencyKey } });
+    if (res.status === 402) throw new NonRetryableError('card declined');
+    return order.cents;
+  }, { retry: { maxAttempts: 3, delayMs: 500 }, timeoutMs: 10_000 });
+  await ctx.sleep(60_000);                              // durable: the worker lets go of the task
+  await ctx.step('email', ({ signal }) => sendReceipt(order, signal));
+  return { charged };
+});
+
+await app.migrate();                                    // installs the engine if absent
+const ref = await charge.enqueue({ orderId: 'o-1', cents: 1250 });   // checked by tsc against Order
+console.log(await ref.result(120_000));
+// In a worker process: await app.worker({ concurrency: 16 }).run();
+```
+
+[`examples/orders.ts`](examples/orders.ts) shows the typed API, with the wrong calls tsc rejects.
+
+## Producers
+
+- `handle.enqueue(payload, { client?, queue?, runAt?, delayMs?, priority?, maxAttempts?, retry?,
+  idempotencyKey?, headers?, deadlines? })` returns a `TaskRef` (`taskId`, `created`, `result()`,
+  `info()`, `cancel()`). With `client` (a `pg.Client` or `PoolClient`), the enqueue runs on your
+  connection, inside your transaction: a rollback removes the task.
+- `app.enqueueMany([handle.item(payload, options), ...], { client? })`: all or nothing, at most 1,000.
+- `app.cancel(id)`, `app.info(id)`, `app.result(id, timeoutMs)` (polls; throws `TaskFailedError`,
+  `TaskCancelledError` or `ResultTimeoutError`).
+- Payloads, results and step values are JSON. The value profile is checked before any round trip,
+  with a `ValueProfileError` naming the path (`payload.items[3].price: ...`): numbers finite and within
+  ±(2⁵³ − 1) (`BigInt`, `NaN` and larger numbers are refused, never rounded: encode them as strings),
+  strings without NUL or lone surrogates, no `Map`, `Set` or functions, valid `Date`s (they become ISO
+  text with Z), at most 64 levels and 1 MiB as PostgreSQL writes the jsonb (`1e-300` counts as its
+  302 decimal characters). As in `JSON.stringify`, `undefined` is dropped from objects and an array's
+  holes and `undefined`s are stored as `null`; an own `__proto__` key stays a key. A getter, a
+  `toJSON` method or a proxy trap that throws is a `ValueProfileError` naming the path. Timestamps in
+  options are a `Date` or ISO text with an offset (a real date and time, an offset within ±15:59),
+  from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z inclusive, fraction included; sent in UTC.
+  A task's `codec: { encode, decode }` can map or validate payloads (a throwing `decode` quarantines
+  the task).
+- Engine errors: input the engine or PostgreSQL rejects (SQLSTATE 22023, 22P02, 22P05, 22021, 22003,
+  22007, 22008) is a `ValueProfileError` with its `sqlstate`. PostgreSQL's decoding errors (all but
+  22023) quote the value they refused, so their error and log lines carry the SQLSTATE and a fixed
+  description instead of PostgreSQL's message (a worker's `debugValues` keeps the message). A serialization failure or deadlock
+  (40001, 40P01) reruns the SDK's own call (its own transaction) up to 5 times, 50 ms to 800 ms
+  apart, in the producer API, the worker, the lease thread and `migrate`; with `client`, it's raised
+  at once: your transaction is aborted, and rerunning all of it is yours to do.
+- `app.migrate()` installs `sql/ripresa` (read from the repository for now, or `RIPRESA_SQL_DIR`) when
+  the database has no Ripresa; refuses a partial or foreign install and an unsupported protocol.
+
+## Durable API
+
+- `ctx.step(name, fn, { retry?, timeoutMs? })`: runs `fn({ signal, attempt, idempotencyKey })` once
+  and checkpoints its value as `{"ok": value}`; a replay returns it without running `fn`. The first
+  run also returns the value as stored (a `Date` comes back as text), so both see the same thing.
+  `retry: { maxAttempts, delayMs, factor, maxDelayMs, jitter }` retries in-process; `NonRetryableError`
+  is never retried; `timeoutMs` fails an attempt with `StepTimeoutError` and aborts its signal.
+- A step failure the handler survives (catches and goes on) is checkpointed as `{"error": {...}}`
+  before the handler's next durable operation or its completion; a replay throws it again without
+  running the step, and the handler sees what it saw the first time. A thrown string, safe number,
+  boolean or `null` stays itself. Built-in errors, Ripresa's and classes registered with
+  `registerError(Class, name?)` keep their class, name, message, own enumerable properties (exact
+  JSON values only), `cause` and `errors`. A replay rebuilds them as native errors of their class
+  without running its constructor, so private fields (`#x`) and other state the constructor sets
+  don't come back: keep what a handler reads in public properties. Anything else (an unregistered
+  class, a symbol, a `Date` property, a getter, a cycle, an object two properties share, `-0`,
+  over 64 KiB) reaches the handler as a `StepError` (`type`, `message`; not retried if the original
+  was a `NonRetryableError`) on the first run too, with a warning naming the class to register. A checkpointed
+  failure whose class isn't registered any more quarantines the task (nondeterminism). A failure
+  that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
+- A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.
+- `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
+  sleep ends the attempt: steps still running (not awaited, or given up on after a timeout) are
+  aborted, and the sleep is written once they've settled; a replay runs them again.
+- Durable calls belong to the handler: `ctx.step`, `ctx.sleep` and `ctx.race` inside a step's function
+  throw (a replay returns the step's checkpoint without running its function).
+- Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
+- `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step` or
+  `ctx.race` promises of the same context, each once), and records the winner's index as a step
+  checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
+  calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
+  run on and checkpoint as usual, unless the attempt ends first (a sleep, the handler settling)
+  and aborts them. Only calls that settle within the attempt can race: a sleep
+  (`ctx.sleep`, `ctx.sleepUntil`, and the waits to come) suspends the run instead, so the race
+  refuses it at the call (a `ValueProfileError`, before the race takes a number). To bound a step's
+  time, give it `timeoutMs`.
+- `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
+  fencing token for external systems.
+- `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
+  holds by the local deadline: call it right before an external effect.
+- Durable operations are numbered in program order, at the call (calls started together with
+  `Promise.all` keep their order). A replay that meets another operation at a number quarantines the
+  task (nondeterminism), and so does a handler that returns while recorded history remains
+  unreplayed; an undecodable payload or checkpoint quarantines it too.
+- Errors the SDK makes are stored with the shared snake_case `type`: quarantine reasons say
+  `nondeterminism`, `undecodable_checkpoint` or `unknown_task`, and a task error or step failure
+  record says `value_profile` (a `ValueProfileError`) or `step_timeout` (a `StepTimeoutError`). The
+  classes keep their names, and a replay throws them again; your errors keep their class name.
+- **Native race combinators over durable calls are unsupported:** `Promise.race` and `Promise.any`
+  may pick another winner on replay, where replayed calls resolve at once; use `ctx.race`.
+  `Promise.all` and `Promise.allSettled` don't depend on order and are fine.
+
+## Control flow
+
+JavaScript can't make an error uncatchable. `Suspended`, `Cancelled`, `LeaseLost`, `WorkerStopping`,
+`Quarantined`, `Nondeterminism` and `Abandoned` extend `ControlFlow`; once one has happened, every further durable
+call throws it again without running anything, and whatever the handler returns or throws afterwards
+is ignored. A `catch` can't run a later step early or turn a suspension into a failure. Rethrow them
+anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlFlow(err)`.
+
+## Workers
+
+`app.worker({ queues, concurrency = 10, leaseMs = 30_000, pollIntervalMs = 1000, shutdownGraceMs =
+30_000, abandonAfterMs = 5000, poolSize, stuckHandler = 'exit', checkpointPage = 500, debugValues = false })`, then
+`await worker.run()`:
+
+- **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at once,
+  and one worker serves several queues. When nothing is claimed it ticks and waits until the next due
+  time *on the database clock* (from `tick`'s report, so `ripresa.fake_now` works) or the poll
+  interval. It also ticks at least once a second while busy, and heartbeats every 5 s.
+- **The lease thread:** a `worker_thread` with its own connection renews every held lease in one
+  `renew` call every `lease / 3`, so a handler that blocks the event loop with synchronous CPU work
+  doesn't stop renewal. Its watchdog aborts a handler whose lease hasn't been renewed for `2/3` of
+  the lease (measured from when the last renew or the claim was *sent*), even while `renew` hangs; a
+  renew without an answer after `0.9 × lease / 3` has its socket destroyed. Lease states live in a
+  `SharedArrayBuffer`, so the main thread checks them synchronously before every durable call, even
+  when the thread's messages wait behind a blocked event loop. The thread failing (an uncaught
+  exception, an exit nobody asked for) ends the process at once with status 71, from the thread
+  itself if the main thread is blocked: nothing else would renew leases or stop a stuck handler.
+- **Before user code starts**, at least half the lease must remain (a late claim reply, a slow
+  prefetch); otherwise the task is dropped unrun and the reaper retries it.
+- **The attempt's user code** is everything the SDK starts or runs for it: the handler, every step
+  function it started (including attempts a step gave up on and steps the handler didn't await),
+  the payload codec's decode, and whatever of yours runs while the SDK reads what that code returned
+  or threw: a result's `toJSON`, getters and `then`, and the getters and `Proxy` traps of an error
+  from the handler, a step or the decoder while it's classified, recorded, logged or written into a
+  quarantine reason, and of a registered error class while a replay rebuilds it. Each counts as
+  running until it returns or its promise settles. The task isn't completed, failed or handed back
+  while any runs, and its lease slot isn't reused.
+- **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
+  abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
+  calls and new step attempts throw it), stop renewing the lease for it, and are written once it
+  has settled. A step whose function had already returned still checkpoints.
+- **Renewal stops for aborted and abandoned work:** a lease is renewed for the handler until it's
+  aborted (a step timeout aborts only that attempt; a lost lease, a cancellation or a stop abort the
+  handler) or settles, and for the step functions it starts meanwhile. Aborted code, and step
+  functions a settled handler left behind (one that outlived its step's timeout, a step nobody
+  awaited), keep no lease alive: they have until the current lease deadline to settle. A step
+  function given up on by its timeout gets the deadline the lease had then, even while the handler
+  goes on and keeps the lease renewed.
+- **Stuck handlers:** a handler or a step function can ignore its `AbortSignal`, and synchronous code
+  can't be preempted. If such code still runs at its local lease deadline, the process exits with
+  status 70, so none of it runs once another worker can take over, and the task is retried
+  elsewhere once its lease expires. A suspension (a sleep) hands the task back at once, and another
+  worker may resume it right away: if the handler catches the suspension and still runs 1 s later,
+  the process exits the same way. External effects in that second that `ctx.ensureLease()`, an
+  idempotency key or the fencing token don't guard may overlap the next attempt. `stuckHandler:
+  'warn'` only logs, at your risk. Short of an exit, every durable call of an aborted or suspended
+  attempt fails without running anything.
+- **Exit statuses,** shared with the Python SDK: 70 when user code still runs at its local lease
+  deadline or 1 s after a suspension (`stuckHandler: 'exit'`), 71 when the lease thread fails; let
+  your supervisor restart the worker. A worker thread can't end the process itself: the lease
+  thread asks the main thread and, at the same moment, has the inspector run `process.exit` there
+  through an in-process session, which never opens a network port (it interrupts synchronous code;
+  stderr then also says `Waiting for the debugger to disconnect...`). The exit gets the exit margin
+  before the lease deadline: 5% of the lease, at least 100 ms and at most 1 s. A process still there
+  just before the deadline (a loaded machine may not run the main thread in time) is killed with
+  `SIGKILL`, logged first: the deadline holds, but the status is a signal instead of 70 or 71. When
+  the process runs with `--inspect`, a debugger may hold the main thread, so the lease thread skips
+  the inspector.
+- **Shutdown:** SIGTERM or SIGINT stops claiming, gives handlers `shutdownGraceMs` (their leases are
+  renewed meanwhile), aborts the rest
+  and releases their leases without using attempts. A second signal skips the grace period. Code
+  that ignores the abort for `abandonAfterMs` isn't released (another worker could run the task
+  beside it): its lease runs out, and `run()` doesn't return while it runs. The lease thread stays
+  up and ends the process (status 70) at that lease's deadline unless the code stops first (with
+  `stuckHandler: 'warn'`, `run()` returns at the deadline, logging that the code runs on unfenced).
+- **Connections:** a pool of `poolSize` (default `min(concurrency, 4) + 1`) plus one in the lease
+  thread; the producer API has its own pool (4). Every connection has a connect timeout, a client-side
+  query timeout, `statement_timeout`, `idle_in_transaction_session_timeout` and TCP keepalives, all
+  below `lease / 3` for workers. node-postgres measures connect and query timeouts in milliseconds,
+  with no 2 s floor; Node can set only the keepalive idle time, not the probe count or TCP user timeout.
+- At most 1,000 handlers and 1,000 task types per worker: the engine's batch limits.
+
+## Logging
+
+A `Logger` (`debug`, `info`, `warn`, `error`, each `(message, fields?)`); the default `ConsoleLogger`
+writes one line per record to stderr at `RIPRESA_LOG_LEVEL` (default `info`). Lost leases, retries,
+permanent failures, quarantines, reconnections and stuck handlers are warnings or errors.
+
+A handler's or step's error is logged with its type, the first 2,000 bytes of its message and its
+stack's frames (the `stack` field; `ConsoleLogger` prints it on the lines after the record); the
+task's stored error keeps the message too. Otherwise diagnostics carry no values by default: logs,
+nondeterminism errors and quarantine reasons name the task, seq, kind and step name, never
+checkpoint values, payloads or results, nor a database error's DETAIL, HINT, CONTEXT or statement,
+nor the message of a PostgreSQL decoding error (22P02, 22P05, 22021, 22003, 22007, 22008).
+The worker option `debugValues: true` adds those database fields and messages to logs, decoder messages to
+quarantine reasons, and a preview of the checkpoint a diverging replay met. An error message can
+quote whatever your code put in it.
+
+## Known limits of this slice
+
+- Not yet: transactional steps, send/receive, child workflows, patches, continue as new, push
+  wake-ups, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and Deno, a lint rule
+  for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
+- `result()` polls.
+- The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it
+  (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
+  code starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops
+  them. Nor is a `logger` you pass: it's called as the worker logs, outside any attempt.
+
+## Development
+
+```sh
+npm ci && npm run typecheck          # tsc strict on src/ and examples/
+scripts/e2e.sh tests/sdk-typescript  # from the repository root: the SDK's end-to-end tests
+```
