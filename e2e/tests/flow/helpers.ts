@@ -14,8 +14,9 @@ import { Engine, type Lease } from '../engine/helpers.ts';
  * - running: a running task holds a slot of every limit it is under (valid while no limit was set
  *   after its claim, as in these tests);
  * - token_beside_debt: a limit with both a token and an owed row. A free that overlapped a lowering
- *   leaves one, until the limit's next claim pays the debt with the token; these tests check where
- *   no such free is in flight, or after that claim;
+ *   leaves one, and so does a raise of a limit that still owes, until the limit's next claims pay
+ *   the debt with the tokens; these tests check where no such free or raise is in flight, or after
+ *   those claims;
  * - running_over_limit: more tasks running under a limit than its max_running plus what it owes
  *   (valid while no limit was set after the claims of the tasks running);
  * - orphans: a token or an owed row of a limit that no longer exists. A free that overlapped a

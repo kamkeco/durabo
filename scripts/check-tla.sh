@@ -116,6 +116,13 @@ checks=(
   "FlowSlotsRetain         FlowSlots    reach:NeverAborted"
   "FlowSlotsNoKeyLock      FlowSlots    SlotsNeverOverAllocated"
   "FlowSlotsReapLeaks      FlowSlots    EligibleSlotFreedInPass"
+  "FlowSlotsChanges        FlowSlots    pass"
+  "FlowSlotsChanges        FlowSlots    reach:NeverPaidAtClaim"
+  "FlowSlotsChanges        FlowSlots    reach:NeverOrphanToken"
+  "FlowSlotsChangesRetain  FlowSlots    pass"
+  "FlowSlotsChangesRetain  FlowSlots    reach:NeverKeptPastRemoval"
+  "FlowSlotsRemoveHolders  FlowSlots    NoWorkerWaitsOnPutQueue"
+  "FlowSlotsIgnoreOwed     FlowSlots    NoGrantAtLimit"
 )
 
 die() { echo "check-tla: $*" >&2; exit 2; }

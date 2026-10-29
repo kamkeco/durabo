@@ -150,10 +150,12 @@ begin
 end $$;
 
 -- Sets limit (p_queue, p_key)'s size and keep_slots, creating it, or with p_max NULL removes it.
--- It touches no holder row and no task, so no worker call waits for it. A removed limit's tokens,
--- owed rows and row go, and it is recorded in flow_removed: its holders are deleted by their own
--- tasks' transactions or the flow job, which also releases the tasks it held. A raised limit's
--- held tasks are admitted by the flow job. The caller holds the queue's exclusive flow lock.
+-- It touches no holder row, no owed row and no task, so no worker call waits for it, and a free
+-- that runs meanwhile still sees what the limit owes (FlowSlots!NoGrantAtLimit). A removed limit's
+-- tokens and row go, and it is recorded in flow_removed: its owed rows are paid by frees or swept,
+-- and its holders are deleted by their own tasks' transactions or the flow job, which also releases
+-- the tasks it held. A raised limit's held tasks are admitted by the flow job. The caller holds the
+-- queue's exclusive flow lock.
 create function ripresa.flow_set_limit(
   p_queue text, p_key text, p_max int, p_keep boolean, p_now timestamptz)
 returns void
@@ -168,7 +170,6 @@ begin
   if p_max is null then
     if v_key.id is not null then
       delete from ripresa.flow_free as f where f.key_id = v_key.id;
-      delete from ripresa.flow_owed as o where o.key_id = v_key.id;
       delete from ripresa.flow_keys as k where k.id = v_key.id;
       insert into ripresa.flow_removed (key_id) values (v_key.id);
     end if;

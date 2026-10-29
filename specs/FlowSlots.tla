@@ -1,31 +1,40 @@
 ----------------------------- MODULE FlowSlots ------------------------------
 (***************************************************************************)
-(* Flow-control slots (E09): a concurrency limit per key.                   *)
+(* Flow-control slots (E09): a concurrency limit per key, and its changes.  *)
 (*                                                                          *)
 (* Sources: docs/spec/state-machine.md T03, T09, T17, T20, T21; invariant   *)
 (* I7 in docs/spec/invariants.md; epics/E09-flow-control.md; the SQL in     *)
-(* sql/ripresa/750_flow.sql and 200_claim.sql.                              *)
+(* sql/ripresa/750_flow.sql, 755_flow_claim.sql, 760_flow_tick.sql and      *)
+(* 200_claim.sql.                                                           *)
 (*                                                                          *)
-(* All tasks share one key with limit Limit. The key has Limit slot rows,   *)
-(* Slots. Each is either a free token (a row of ripresa.flow_free) or a     *)
-(* holder (a row of ripresa.flow_slots) owned by an attempt <<task,         *)
-(* epoch>>; every transaction that moves a slot deletes one row and inserts *)
-(* the other, so a slot is always exactly one of the two. No claim locks the *)
-(* key: claims spread over the tokens, so a hot key isn't one hot row.      *)
+(* All tasks share one key, whose limit starts at Limit. Its slots are      *)
+(* rows, each either a free token (a row of ripresa.flow_free) or a holder  *)
+(* (a row of ripresa.flow_slots) owned by an attempt <<task, epoch>>; every *)
+(* transaction that moves a slot deletes one row and inserts the other, so  *)
+(* a slot is always exactly one of the two. A lowered limit owes slots      *)
+(* (rows of ripresa.flow_owed, counted in owed): tokens + holders - owed =  *)
+(* the limit at every commit. No claim locks the key: claims spread over    *)
+(* the tokens, so a hot key isn't one hot row.                              *)
 (*                                                                          *)
 (*   claim: lock the task row (SKIP LOCKED); lock a free token (SKIP        *)
-(*     LOCKED); COMMIT turns the token into a holder for the new epoch and  *)
-(*     runs the task (T03). With no token it could lock (none free, or      *)
-(*     every free one locked by another claim) it parks the task as held    *)
-(*     (T20). A task that kept its slot through a sleep re-keys its holder  *)
-(*     to the new epoch instead. A claim can be killed before COMMIT: its   *)
-(*     transaction rolls back and changes nothing.                          *)
+(*     LOCKED). While an owed row it can lock (SKIP LOCKED) is beside the   *)
+(*     token, both pay the debt and it locks another token. COMMIT deletes  *)
+(*     the pairs and turns the last token into a holder for the new epoch  *)
+(*     (T03). With no token it could lock (none free, or every free one     *)
+(*     locked by another transaction) it parks the task as held (T20). A    *)
+(*     task that kept its slot through a sleep re-keys its holder to the    *)
+(*     new epoch instead; once the limit is removed, it drops it and runs   *)
+(*     without a slot. A claim can be killed before COMMIT: its transaction *)
+(*     rolls back and changes nothing.                                      *)
 (*   exit (complete, fail, ... by the lease holder) and expiry (T17, by     *)
-(*     tick): in the transaction that ends the attempt, turn the attempt's  *)
-(*     holder back into a token and admit one held task (T21), if the free  *)
-(*     tokens outnumber the tasks admitted and not yet claimed. Holder rows *)
-(*     are only ever locked by their own task's transactions, which hold    *)
-(*     its row first, so freeing never waits.                               *)
+(*     tick): in the transaction that ends the attempt, delete the          *)
+(*     attempt's holder; it pays an owed row the transaction can lock (SKIP *)
+(*     LOCKED), or becomes a token again and admits one held task (T21) if  *)
+(*     the free tokens outnumber the tasks admitted and not yet claimed, or *)
+(*     nothing when the limit is gone. Holder rows are locked only by their *)
+(*     own task's transactions, which hold its row first, and by the flow   *)
+(*     job's sweep, which takes the task's row first (SKIP LOCKED); never   *)
+(*     by put_queue. So freeing never waits.                                *)
 (*   sleep or wait (T09, T10): ends the attempt. By default the slot goes   *)
 (*     with it, as on exit; a limit configured to keep slots (Retain) lets  *)
 (*     the task keep it until it runs again or ends.                        *)
@@ -33,44 +42,72 @@
 (*     when the pass began; skips a row that is locked (SKIP LOCKED), and   *)
 (*     reaps the rest. So the recovery promise is the first *eligible*      *)
 (*     pass, one that can lock the row, not every pass.                     *)
-(*   admission job (tick): a held task becomes ready while the free tokens  *)
-(*     outnumber the admitted tasks not yet claimed (T21). A claim that     *)
-(*     parks while a slot frees, or while a claim it skipped rolls back,    *)
-(*     commits a held task that the freer couldn't see: this job is what    *)
-(*     admits it (NeverStranded shows the race happens).                    *)
+(*   flow job (tick): a held task becomes ready while the free tokens       *)
+(*     outnumber the admitted tasks not yet claimed (T21), and every held   *)
+(*     task once the limit is removed. A claim that parks while a slot      *)
+(*     frees, or while a claim it skipped rolls back, commits a held task   *)
+(*     that the freer couldn't see: this job is what admits it              *)
+(*     (NeverStranded shows the race happens). Once the limit is removed,   *)
+(*     the job also sweeps its tokens and the holders of tasks that aren't  *)
+(*     running, each after the task's row, all SKIP LOCKED.                 *)
+(*   put_queue (an administrator, up to MaxChanges times, one at a time:    *)
+(*     the queue's advisory lock): Lower deletes free tokens, waiting for   *)
+(*     claims that hold them, and owes the rest; its owed rows are          *)
+(*     invisible until it commits, so a free that runs meanwhile returns a  *)
+(*     token beside them, which the next claim pays with. Raise adds        *)
+(*     tokens, at once; claims pay what the limit still owes with them.     *)
+(*     Remove deletes the tokens, waiting for the claims that hold any,     *)
+(*     and the limit; a free that runs meanwhile still sees the limit and   *)
+(*     pays an owed row, or returns a token, which the flow job sweeps with *)
+(*     the owed rows left. It never takes an owed row or a holder row, and  *)
+(*     never a task. A removed limit isn't set again here: a new limit is a *)
+(*     new row, whose slots the tasks running under the old one don't      *)
+(*     hold.                                                                *)
 (*                                                                          *)
 (* PassStart only starts a pass that has something to visit, and every     *)
 (* finished state stutters explicitly, so TLC's deadlock check is on.       *)
 (*                                                                          *)
 (* Variant:                                                                 *)
-(*   "correct"    as above;                                                 *)
-(*   "nokeylock"  claim takes a free token without locking its row (it      *)
-(*                trusts what it read): must violate                        *)
-(*                SlotsNeverOverAllocated;                                  *)
-(*   "reapleaks"  expiry ends the attempt but leaves its holder, as an      *)
-(*                exception handler that rolls back the release would:      *)
-(*                must violate EligibleSlotFreedInPass.                     *)
+(*   "correct"       as above;                                              *)
+(*   "nokeylock"     claim takes a free token without locking its row (it   *)
+(*                   trusts what it read): must violate                     *)
+(*                   SlotsNeverOverAllocated;                               *)
+(*   "reapleaks"     expiry ends the attempt but leaves its holder, as an   *)
+(*                   exception handler that rolls back the release would:   *)
+(*                   must violate EligibleSlotFreedInPass;                  *)
+(*   "removeholders" Remove also deletes the limit's holder rows (review    *)
+(*                   F1): must violate NoWorkerWaitsOnPutQueue;             *)
+(*   "ignoreowed"    claim takes a token without looking for an owed row    *)
+(*                   beside it (review F2): must violate NoGrantAtLimit.    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
     Tasks,      \* task ids
-    Limit,      \* the key's concurrency limit
+    Limit,      \* the key's concurrency limit at the start
+    MaxLimit,   \* the largest limit Raise sets (>= Limit)
+    MaxChanges, \* put_queue's limit changes, all together
     MaxLost,    \* lost leases each task may retry after
     MaxSleeps,  \* sleeps or waits, all tasks together
     MaxAborts,  \* claims killed before COMMIT, all tasks together
     Retain,     \* TRUE: the limit keeps a sleeping or waiting task's slot
-    Variant     \* "correct", "nokeylock" or "reapleaks"
+    Variant     \* "correct", "nokeylock", "reapleaks", "removeholders" or "ignoreowed"
 
-ASSUME Limit \in Nat \ {0} /\ MaxLost \in Nat /\ MaxSleeps \in Nat /\ MaxAborts \in Nat
+ASSUME Limit \in Nat \ {0} /\ MaxLimit \in Nat /\ MaxLimit >= Limit
+ASSUME MaxChanges \in Nat /\ MaxLost \in Nat /\ MaxSleeps \in Nat /\ MaxAborts \in Nat
 ASSUME Retain \in BOOLEAN
-ASSUME Variant \in {"correct", "nokeylock", "reapleaks"}
+ASSUME Variant \in {"correct", "nokeylock", "reapleaks", "removeholders", "ignoreowed"}
 
 None == "none"
 Nobody == <<None, 0>>   \* a slot without a holder
 MaxEpoch == MaxLost + MaxSleeps + 1
 Epochs == 1..MaxEpoch
-Slots == 1..Limit
+\* Slot numbers: tokens + holders = the limit + what it owes, and a lowering
+\* owes fewer slots than there are tasks, so this many numbers never run out.
+SlotIds == 1..(MaxLimit + Cardinality(Tasks))
+\* No put_queue in flight.
+NoAdmin == [op |-> "none", to |-> 0, tokens |-> {}, holders |-> {}]
+Min(a, b) == IF a < b THEN a ELSE b
 
 VARIABLES
     state,      \* state[t]: "ready", "held", "running", "sleeping" or "done"
@@ -84,16 +121,25 @@ VARIABLES
     holder,     \* holder[s]: <<task, epoch>> of the attempt owning slot s (a flow_slots row), or Nobody
     slotLock,   \* slotLock[s]: the claim holding token s's row lock, or None
     admitted,   \* tasks admitted (T21) and not yet claimed
-    cpc,        \* cpc[t]: t's claim transaction, and the token it locked
+    cpc,        \* cpc[t]: t's claim transaction, the token it took and the tokens it pays debts with
     hpc,        \* hpc[t]: a lease-owned call of t's holder in flight
     pass,       \* the reaper pass: "off" or "on"
     todo,       \* tasks the current pass has still to visit
     eligible,   \* attempts the current pass found unlocked and expired
+    limit,      \* the limit committed: max_running, or 0 once removed
+    owed,       \* committed owed rows (flow_owed)
+    adm,        \* put_queue in flight: what it has locked, and its new limit
+    changes,    \* limit changes started so far
     skipped,    \* ghost: a pass skipped an expired holder because its row was locked
-    leakAtEnd   \* ghost: a pass ended with a slot of an attempt it found eligible
+    leakAtEnd,  \* ghost: a pass ended with a slot of an attempt it found eligible
+    overGrant,  \* ghost: a claim took a token while the slots in use reached the limit
+    waited,     \* ghost: a worker's transaction needed a row put_queue holds
+    paid,       \* ghost: a claim paid a debt with a token beside an owed row
+    orphaned    \* ghost: a removal committed beside a token a free returned meanwhile
 
 vars == <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
-          admitted, cpc, hpc, pass, todo, eligible, skipped, leakAtEnd>>
+          admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
+          leakAtEnd, overGrant, waited, paid, orphaned>>
 
 TypeOK ==
     /\ state \in [Tasks -> {"ready", "held", "running", "sleeping", "done"}]
@@ -103,15 +149,20 @@ TypeOK ==
     /\ aborts \in 0..MaxAborts
     /\ expired \in [Tasks -> BOOLEAN]
     /\ rowLocked \in [Tasks -> BOOLEAN]
-    /\ free \subseteq Slots
-    /\ holder \in [Slots -> (Tasks \X Epochs) \union {Nobody}]
-    /\ slotLock \in [Slots -> Tasks \union {None}]
+    /\ free \subseteq SlotIds
+    /\ holder \in [SlotIds -> (Tasks \X Epochs) \union {Nobody}]
+    /\ slotLock \in [SlotIds -> Tasks \union {None}]
     /\ admitted \subseteq Tasks
-    /\ cpc \in [Tasks -> [phase: {"idle", "took", "park", "kept"}, slot: Slots \union {0}]]
+    /\ cpc \in [Tasks -> [phase: {"idle", "took", "park", "kept", "free"}, slot: SlotIds \union {0},
+                          pay: SUBSET SlotIds]]
     /\ hpc \in [Tasks -> {"idle", "call"}]
     /\ pass \in {"off", "on"}
     /\ todo \subseteq Tasks /\ eligible \subseteq Tasks \X Epochs
-    /\ skipped \in BOOLEAN /\ leakAtEnd \in BOOLEAN
+    /\ limit \in 0..MaxLimit /\ owed \in 0..Cardinality(Tasks) /\ changes \in 0..MaxChanges
+    /\ adm \in [op: {"none", "lower", "remove"}, to: 0..MaxLimit, tokens: SUBSET SlotIds,
+                holders: SUBSET SlotIds]
+    /\ skipped \in BOOLEAN /\ leakAtEnd \in BOOLEAN /\ overGrant \in BOOLEAN
+    /\ waited \in BOOLEAN /\ paid \in BOOLEAN /\ orphaned \in BOOLEAN
 
 Init ==
     /\ state = [t \in Tasks |-> "ready"]
@@ -121,26 +172,47 @@ Init ==
     /\ aborts = 0
     /\ expired = [t \in Tasks |-> FALSE]
     /\ rowLocked = [t \in Tasks |-> FALSE]
-    /\ free = Slots
-    /\ holder = [s \in Slots |-> Nobody]
-    /\ slotLock = [s \in Slots |-> None]
+    /\ free = 1..Limit
+    /\ holder = [s \in SlotIds |-> Nobody]
+    /\ slotLock = [s \in SlotIds |-> None]
     /\ admitted = {}
-    /\ cpc = [t \in Tasks |-> [phase |-> "idle", slot |-> 0]]
+    /\ cpc = [t \in Tasks |-> [phase |-> "idle", slot |-> 0, pay |-> {}]]
     /\ hpc = [t \in Tasks |-> "idle"]
     /\ pass = "off"
     /\ todo = {}
     /\ eligible = {}
+    /\ limit = Limit
+    /\ owed = 0
+    /\ adm = NoAdmin
+    /\ changes = 0
     /\ skipped = FALSE
     /\ leakAtEnd = FALSE
+    /\ overGrant = FALSE
+    /\ waited = FALSE
+    /\ paid = FALSE
+    /\ orphaned = FALSE
 
 Running == {t \in Tasks : state[t] = "running"}
 Held == {t \in Tasks : state[t] = "held"}
+HolderSlots == {s \in SlotIds : holder[s] # Nobody}
 
 \* The slots t's current attempt holds (or kept through a sleep).
-SlotsOf(t) == {s \in Slots : holder[s] = <<t, epoch[t]>>}
+SlotsOf(t) == {s \in SlotIds : holder[s] = <<t, epoch[t]>>}
 
-\* The holders without the slots in S, which become tokens again.
-Without(S) == [s \in Slots |-> IF s \in S THEN Nobody ELSE holder[s]]
+\* The holders without the slots in S.
+Without(S) == [s \in SlotIds |-> IF s \in S THEN Nobody ELSE holder[s]]
+
+\* Owed rows no other transaction holds: claims hold one per token they pay
+\* with; put_queue holds none. A lowering's own owed rows are invisible until
+\* it commits.
+OwedFree == owed - Cardinality(UNION {cpc[u].pay : u \in Tasks})
+
+\* Tokens a claim can lock: no claim holds them and no put_queue deletes them.
+Lockable == {s \in free : slotLock[s] = None /\ s \notin adm.tokens}
+
+\* A worker's transaction deletes or updates the holders S: it would wait if
+\* put_queue held one.
+Touch(S) == waited' = (waited \/ S \cap adm.holders # {})
 
 \* Slots S were freed: admit one held task in the same transaction (T21), when
 \* the free tokens (fr, after the release) outnumber the admitted tasks.
@@ -152,67 +224,102 @@ AdmitOne(st, fr) ==
     ELSE /\ state' = st
          /\ UNCHANGED admitted
 
+\* The transaction that sets the task states st frees the holders S (at most
+\* one: there is one limit): each pays an owed row it can lock, or becomes a
+\* token and admits a held task, or, once the limit is removed, just goes.
+Release(S, st) ==
+    /\ holder' = Without(S)
+    /\ Touch(S)
+    /\ IF S = {}
+       THEN /\ state' = st
+            /\ UNCHANGED <<free, owed, admitted>>
+       ELSE IF OwedFree > 0
+       THEN /\ owed' = owed - 1
+            /\ state' = st
+            /\ UNCHANGED <<free, admitted>>
+       ELSE IF limit > 0
+       THEN /\ free' = free \union S
+            /\ AdmitOne(st, free \union S)
+            /\ UNCHANGED owed
+       ELSE /\ state' = st
+            /\ UNCHANGED <<free, owed, admitted>>
+
 (***************************************************************************)
 (* Claim                                                                    *)
 (***************************************************************************)
 
-\* Lock the task row (SKIP LOCKED) and, unless the task kept its slot, a free
-\* token another claim doesn't hold (SKIP LOCKED); with none, the claim will
-\* park. Both locks are taken in the claim's transaction before it decides
-\* and only it can release them, so one step stands for the two.
+\* Lock the task row (SKIP LOCKED) and, unless the task kept its slot, the
+\* tokens: pairs of a token and an owed row, both SKIP LOCKED, while there
+\* are, then one token for the task; with none left, the claim will park.
+\* Every lock is taken in the claim's transaction before it decides and only
+\* it can release them, so one step stands for them all.
 ClaimLock(t) ==
     /\ state[t] = "ready" /\ cpc[t].phase = "idle" /\ ~rowLocked[t]
     /\ rowLocked' = [rowLocked EXCEPT ![t] = TRUE]
-    /\ IF SlotsOf(t) # {}
+    /\ Touch(SlotsOf(t))
+    /\ IF limit = 0
+       THEN /\ cpc' = [cpc EXCEPT ![t].phase = "free"]
+            /\ UNCHANGED <<slotLock, overGrant, paid>>
+       ELSE IF SlotsOf(t) # {}
        THEN /\ cpc' = [cpc EXCEPT ![t].phase = "kept"]
-            /\ UNCHANGED slotLock
+            /\ UNCHANGED <<slotLock, overGrant, paid>>
        ELSE IF Variant = "nokeylock"
-       THEN IF free # {}
-            THEN /\ \E s \in free : cpc' = [cpc EXCEPT ![t] = [phase |-> "took", slot |-> s]]
-                 /\ UNCHANGED slotLock
-            ELSE /\ cpc' = [cpc EXCEPT ![t].phase = "park"]
-                 /\ UNCHANGED slotLock
-       ELSE IF \E s \in free : slotLock[s] = None
-            THEN \E s \in {u \in free : slotLock[u] = None} :
-                   /\ slotLock' = [slotLock EXCEPT ![s] = t]
-                   /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "took", slot |-> s]]
-            ELSE /\ cpc' = [cpc EXCEPT ![t].phase = "park"]
-                 /\ UNCHANGED slotLock
+       THEN /\ IF free # {}
+               THEN \E s \in free : cpc' = [cpc EXCEPT ![t] = [phase |-> "took", slot |-> s, pay |-> {}]]
+               ELSE cpc' = [cpc EXCEPT ![t].phase = "park"]
+            /\ UNCHANGED <<slotLock, overGrant, paid>>
+       ELSE LET k == IF Variant = "ignoreowed" THEN 0 ELSE Min(Cardinality(Lockable), OwedFree)
+            IN \E P \in SUBSET Lockable :
+                 /\ Cardinality(P) = k
+                 /\ paid' = (paid \/ P # {})
+                 /\ IF Lockable \ P # {}
+                    THEN \E s \in Lockable \ P :
+                           /\ slotLock' = [u \in SlotIds |-> IF u \in P \union {s} THEN t ELSE slotLock[u]]
+                           /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "took", slot |-> s, pay |-> P]]
+                           /\ overGrant' = (overGrant \/
+                                Cardinality(HolderSlots) + Cardinality({u \in Tasks : cpc[u].phase = "took"})
+                                  >= limit)
+                    ELSE /\ slotLock' = [u \in SlotIds |-> IF u \in P THEN t ELSE slotLock[u]]
+                         /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "park", slot |-> 0, pay |-> P]]
+                         /\ UNCHANGED overGrant
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, free, holder, admitted,
-                   hpc, pass, todo, eligible, skipped, leakAtEnd>>
+                   hpc, pass, todo, eligible, limit, owed, adm, changes, skipped, leakAtEnd,
+                   orphaned>>
 
 ClaimCommit(t) ==
     LET e == epoch[t] + 1
         c == cpc[t]
     IN
-    /\ c.phase \in {"took", "park", "kept"}
+    /\ c.phase # "idle"
     /\ IF c.phase = "park"
        THEN /\ state' = [state EXCEPT ![t] = "held"]          \* T20
-            /\ UNCHANGED <<epoch, expired, free, holder, slotLock>>
+            /\ UNCHANGED <<epoch, expired, holder>>
        ELSE /\ state' = [state EXCEPT ![t] = "running"]       \* T03
             /\ epoch' = [epoch EXCEPT ![t] = e]
             /\ expired' = [expired EXCEPT ![t] = FALSE]
-            /\ IF c.phase = "kept"
-               THEN /\ holder' = [s \in Slots |-> IF s \in SlotsOf(t) THEN <<t, e>> ELSE holder[s]]
-                    /\ UNCHANGED <<free, slotLock>>
-               ELSE /\ holder' = [holder EXCEPT ![c.slot] = <<t, e>>]
-                    /\ free' = free \ {c.slot}
-                    /\ slotLock' = IF slotLock[c.slot] = t
-                                   THEN [slotLock EXCEPT ![c.slot] = None] ELSE slotLock
+            /\ holder' = CASE c.phase = "kept" ->
+                                [s \in SlotIds |-> IF s \in SlotsOf(t) THEN <<t, e>> ELSE holder[s]]
+                           [] c.phase = "free" -> Without(SlotsOf(t))
+                           [] OTHER -> [holder EXCEPT ![c.slot] = <<t, e>>]
+    /\ free' = free \ (c.pay \union (IF c.phase = "took" THEN {c.slot} ELSE {}))
+    /\ owed' = owed - Cardinality(c.pay)
+    /\ slotLock' = [s \in SlotIds |-> IF slotLock[s] = t THEN None ELSE slotLock[s]]
     /\ admitted' = admitted \ {t}
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
-    /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "idle", slot |-> 0]]
-    /\ UNCHANGED <<lost, sleeps, aborts, hpc, pass, todo, eligible, skipped, leakAtEnd>>
+    /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "idle", slot |-> 0, pay |-> {}]]
+    /\ UNCHANGED <<lost, sleeps, aborts, hpc, pass, todo, eligible, limit, adm, changes,
+                   skipped, leakAtEnd, overGrant, waited, paid, orphaned>>
 
 \* The worker is killed mid-claim: the transaction rolls back.
 ClaimAbort(t) ==
     /\ cpc[t].phase # "idle" /\ aborts < MaxAborts
     /\ aborts' = aborts + 1
-    /\ slotLock' = [s \in Slots |-> IF slotLock[s] = t THEN None ELSE slotLock[s]]
+    /\ slotLock' = [s \in SlotIds |-> IF slotLock[s] = t THEN None ELSE slotLock[s]]
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
-    /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "idle", slot |-> 0]]
+    /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "idle", slot |-> 0, pay |-> {}]]
     /\ UNCHANGED <<state, epoch, lost, sleeps, expired, free, holder, admitted, hpc, pass,
-                   todo, eligible, skipped, leakAtEnd>>
+                   todo, eligible, limit, owed, adm, changes, skipped, leakAtEnd, overGrant,
+                   waited, paid, orphaned>>
 
 (***************************************************************************)
 (* The lease holder                                                         *)
@@ -222,7 +329,8 @@ LeaseRunsOut(t) ==
     /\ state[t] = "running" /\ ~expired[t]
     /\ expired' = [expired EXCEPT ![t] = TRUE]
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, rowLocked, free, holder, slotLock,
-                   admitted, cpc, hpc, pass, todo, eligible, skipped, leakAtEnd>>
+                   admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes,
+                   skipped, leakAtEnd, overGrant, waited, paid, orphaned>>
 
 \* A lease-owned call locks the task row ... A holder whose lease has run
 \* out gets lease_lost and stops (contract section 6, steps 5 and 7), but a
@@ -232,7 +340,8 @@ CallStart(t) ==
     /\ rowLocked' = [rowLocked EXCEPT ![t] = TRUE]
     /\ hpc' = [hpc EXCEPT ![t] = "call"]
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, free, holder, slotLock,
-                   admitted, cpc, pass, todo, eligible, skipped, leakAtEnd>>
+                   admitted, cpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
 
 \* ... and either changes nothing about slots (renew, a checkpoint, or
 \* lease_lost) ...
@@ -241,18 +350,17 @@ CallKeep(t) ==
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, free, holder, slotLock,
-                   admitted, cpc, pass, todo, eligible, skipped, leakAtEnd>>
+                   admitted, cpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
 
 \* ... or ends the attempt, freeing its slot in the same transaction ...
 CallExit(t) ==
     /\ hpc[t] = "call" /\ state[t] = "running"
-    /\ holder' = Without(SlotsOf(t))
-    /\ free' = free \union SlotsOf(t)
-    /\ AdmitOne([state EXCEPT ![t] = "done"], free \union SlotsOf(t))
+    /\ Release(SlotsOf(t), [state EXCEPT ![t] = "done"])
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, slotLock, cpc, pass, todo,
-                   eligible, skipped, leakAtEnd>>
+                   eligible, limit, adm, changes, skipped, leakAtEnd, overGrant, paid, orphaned>>
 
 \* ... or suspends it (sleep, wait), keeping the slot only if the limit says so.
 CallSleep(t) ==
@@ -261,24 +369,23 @@ CallSleep(t) ==
     /\ sleeps' = sleeps + 1
     /\ IF Retain
        THEN /\ state' = [state EXCEPT ![t] = "sleeping"]
-            /\ UNCHANGED <<holder, free, admitted>>
-       ELSE /\ holder' = Without(SlotsOf(t))
-            /\ free' = free \union SlotsOf(t)
-            /\ AdmitOne([state EXCEPT ![t] = "sleeping"], free \union SlotsOf(t))
+            /\ UNCHANGED <<holder, free, owed, admitted, waited>>
+       ELSE Release(SlotsOf(t), [state EXCEPT ![t] = "sleeping"])
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<epoch, lost, aborts, expired, slotLock, cpc, pass, todo, eligible,
-                   skipped, leakAtEnd>>
+                   limit, adm, changes, skipped, leakAtEnd, overGrant, paid, orphaned>>
 
 \* The sleep is over (tick promotes it) or the wait is resolved.
 Wake(t) ==
     /\ state[t] = "sleeping" /\ ~rowLocked[t]
     /\ state' = [state EXCEPT ![t] = "ready"]
     /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
-                   admitted, cpc, hpc, pass, todo, eligible, skipped, leakAtEnd>>
+                   admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes,
+                   skipped, leakAtEnd, overGrant, waited, paid, orphaned>>
 
 (***************************************************************************)
-(* tick: the reaper pass and the admission job                              *)
+(* tick: the reaper pass and the flow job                                   *)
 (***************************************************************************)
 
 PassStart ==
@@ -288,46 +395,129 @@ PassStart ==
     /\ todo' = {t \in Tasks : state[t] = "running" /\ expired[t]}
     /\ eligible' = {}
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
-                   slotLock, admitted, cpc, hpc, skipped, leakAtEnd>>
+                   slotLock, admitted, cpc, hpc, limit, owed, adm, changes, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
 
 \* A locked row is skipped. Otherwise reap (T17): the attempt is lost, the
-\* task retries or fails, the attempt's slot becomes a token again.
+\* task retries or fails, the attempt's slot is released.
 PassVisit(t) ==
     /\ pass = "on" /\ t \in todo
     /\ todo' = todo \ {t}
     /\ IF rowLocked[t] \/ ~(state[t] = "running" /\ expired[t])
        THEN /\ skipped' = (skipped \/ (rowLocked[t] /\ state[t] = "running" /\ expired[t]))
-            /\ UNCHANGED <<state, lost, free, holder, admitted, eligible>>
+            /\ UNCHANGED <<state, lost, free, holder, owed, admitted, eligible, waited>>
        ELSE LET S == IF Variant = "reapleaks" THEN {} ELSE SlotsOf(t) IN
             /\ eligible' = eligible \union {<<t, epoch[t]>>}
-            /\ holder' = Without(S)
-            /\ free' = free \union S
             /\ lost' = [lost EXCEPT ![t] = IF @ < MaxLost THEN @ + 1 ELSE @]
-            /\ AdmitOne([state EXCEPT ![t] = IF lost[t] < MaxLost THEN "ready" ELSE "done"],
-                        free \union S)
+            /\ Release(S, [state EXCEPT ![t] = IF lost[t] < MaxLost THEN "ready" ELSE "done"])
             /\ UNCHANGED skipped
     /\ UNCHANGED <<epoch, sleeps, aborts, expired, rowLocked, slotLock, cpc, hpc, pass,
-                   leakAtEnd>>
+                   limit, adm, changes, leakAtEnd, overGrant, paid, orphaned>>
 
 PassEnd ==
     /\ pass = "on" /\ todo = {}
     /\ pass' = "off"
-    /\ leakAtEnd' = (leakAtEnd \/ \E s \in Slots : holder[s] \in eligible)
+    /\ leakAtEnd' = (leakAtEnd \/ \E s \in SlotIds : holder[s] \in eligible)
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
-                   slotLock, admitted, cpc, hpc, todo, eligible, skipped>>
+                   slotLock, admitted, cpc, hpc, todo, eligible, limit, owed, adm, changes,
+                   skipped, overGrant, waited, paid, orphaned>>
 
-\* Admission job: a held task becomes ready while the free tokens, locked or
-\* not, outnumber the admitted tasks not yet claimed (T21).
+\* The flow job's admission: a held task becomes ready while the free tokens,
+\* locked or not, outnumber the admitted tasks not yet claimed (T21); once
+\* the limit is removed, it waits for nothing.
 AdmitJob(t) ==
-    /\ state[t] = "held" /\ Cardinality(free) > Cardinality(admitted)
+    /\ state[t] = "held"
+    /\ limit = 0 \/ Cardinality(free) > Cardinality(admitted)
     /\ state' = [state EXCEPT ![t] = "ready"]
-    /\ admitted' = admitted \union {t}
+    /\ admitted' = IF limit = 0 THEN admitted ELSE admitted \union {t}
     /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
-                   cpc, hpc, pass, todo, eligible, skipped, leakAtEnd>>
+                   cpc, hpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
+
+\* The flow job's sweep of a removed limit: the tokens and owed rows no claim
+\* holds, and the holders of tasks that aren't running, each after its task's
+\* row, all SKIP LOCKED.
+Sweep ==
+    LET T == {s \in free : slotLock[s] = None}
+        H == {s \in HolderSlots : state[holder[s][1]] # "running" /\ ~rowLocked[holder[s][1]]}
+    IN
+    /\ limit = 0 /\ (T \union H # {} \/ OwedFree > 0)
+    /\ free' = free \ T
+    /\ owed' = owed - OwedFree
+    /\ holder' = Without(H)
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, slotLock, admitted,
+                   cpc, hpc, pass, todo, eligible, limit, adm, changes, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
+
+(***************************************************************************)
+(* put_queue: the limit's changes                                           *)
+(***************************************************************************)
+
+\* Lowering to n: delete free tokens, waiting for the claims that hold any,
+\* and owe the rest, in rows nobody sees until COMMIT.
+LowerStart(n) ==
+    /\ adm.op = "none" /\ changes < MaxChanges /\ 0 < n /\ n < limit
+    /\ \A s \in free : slotLock[s] = None
+    /\ \E T \in SUBSET free :
+         /\ Cardinality(T) = Min(limit - n, Cardinality(free))
+         /\ adm' = [NoAdmin EXCEPT !.op = "lower", !.to = n, !.tokens = T]
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+                   slotLock, admitted, cpc, hpc, pass, todo, eligible, limit, owed, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
+
+LowerCommit ==
+    /\ adm.op = "lower"
+    /\ free' = free \ adm.tokens
+    /\ owed' = owed + (limit - adm.to - Cardinality(adm.tokens))
+    /\ limit' = adm.to
+    /\ adm' = NoAdmin
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, holder, slotLock,
+                   admitted, cpc, hpc, pass, todo, eligible, changes, skipped, leakAtEnd,
+                   overGrant, waited, paid, orphaned>>
+
+\* Raising to n adds tokens, at once: it locks nothing anyone else takes. What
+\* the limit still owes, the next claims pay with them, as they pay a token a
+\* free returned beside a lowering. The flow job admits what they make room for.
+Raise(n) ==
+    /\ adm.op = "none" /\ changes < MaxChanges /\ limit > 0 /\ limit < n /\ n <= MaxLimit
+    /\ \E N \in SUBSET (SlotIds \ (free \union HolderSlots)) :
+         /\ Cardinality(N) = n - limit
+         /\ free' = free \union N
+    /\ limit' = n
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, holder, slotLock,
+                   admitted, cpc, hpc, pass, todo, eligible, owed, adm, skipped, leakAtEnd,
+                   overGrant, waited, paid, orphaned>>
+
+\* Removing: delete the tokens, waiting for the claims that hold any, and the
+\* limit's row. Owed rows are left to frees and the sweep, so a free that runs
+\* meanwhile pays one instead of returning a token a claim could take; holders
+\* are left to their tasks and the sweep ("removeholders": deleted too).
+RemoveStart ==
+    /\ adm.op = "none" /\ changes < MaxChanges /\ limit > 0
+    /\ \A s \in free : slotLock[s] = None
+    /\ adm' = [NoAdmin EXCEPT !.op = "remove", !.tokens = free,
+                              !.holders = IF Variant = "removeholders" THEN HolderSlots ELSE {}]
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+                   slotLock, admitted, cpc, hpc, pass, todo, eligible, limit, owed, skipped,
+                   leakAtEnd, overGrant, waited, paid, orphaned>>
+
+RemoveCommit ==
+    /\ adm.op = "remove"
+    /\ free' = free \ adm.tokens
+    /\ holder' = Without(adm.holders)
+    /\ limit' = 0
+    /\ adm' = NoAdmin
+    /\ orphaned' = (orphaned \/ free \ adm.tokens # {})
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, slotLock, admitted,
+                   cpc, hpc, pass, todo, eligible, owed, changes, skipped, leakAtEnd, overGrant,
+                   waited, paid>>
 
 \* Every task is done and nothing is in flight: only stuttering is left.
 Done == /\ \A t \in Tasks : state[t] = "done" /\ cpc[t].phase = "idle" /\ hpc[t] = "idle"
-        /\ pass = "off"
+        /\ pass = "off" /\ adm.op = "none"
 Finished == Done /\ UNCHANGED vars
 
 Next ==
@@ -335,17 +525,19 @@ Next ==
          \/ ClaimLock(t) \/ ClaimCommit(t) \/ ClaimAbort(t)
          \/ LeaseRunsOut(t) \/ CallStart(t) \/ CallKeep(t) \/ CallExit(t)
          \/ CallSleep(t) \/ Wake(t) \/ PassVisit(t) \/ AdmitJob(t)
-    \/ PassStart \/ PassEnd \/ Finished
+    \/ \E n \in 1..MaxLimit : LowerStart(n) \/ Raise(n)
+    \/ PassStart \/ PassEnd \/ Sweep \/ LowerCommit \/ RemoveStart \/ RemoveCommit \/ Finished
 
 \* Holders may crash, so their calls get no fairness beyond finishing a
-\* transaction that holds a row lock. Claims, the clock, wake-ups and tick
-\* keep going.
+\* transaction that holds a row lock. Claims, the clock, wake-ups, tick and
+\* an administrator's transaction keep going; limit changes may never come.
 Fairness ==
     /\ \A t \in Tasks :
          /\ WF_vars(ClaimLock(t)) /\ WF_vars(ClaimCommit(t))
          /\ WF_vars(LeaseRunsOut(t)) /\ WF_vars(CallKeep(t)) /\ WF_vars(Wake(t))
          /\ WF_vars(PassVisit(t)) /\ WF_vars(AdmitJob(t))
-    /\ WF_vars(PassStart) /\ WF_vars(PassEnd)
+    /\ WF_vars(PassStart) /\ WF_vars(PassEnd) /\ WF_vars(Sweep)
+    /\ WF_vars(LowerCommit) /\ WF_vars(RemoveCommit)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -353,19 +545,32 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* Properties (I7 in docs/spec/invariants.md)                               *)
 (***************************************************************************)
 
-\* I7(1): never more running tasks than the limit, and every slot is exactly
-\* one of a free token and a holder (the catalog's conservation check: tokens
-\* plus holders equal the limit, with no slot both).
+\* I7(1): no slot is both a token and a holder, tokens plus holders equal the
+\* limit plus what it owes, and so never more running tasks than that, while
+\* the limit exists.
 SlotsNeverOverAllocated ==
-    /\ Cardinality(Running) <= Limit
-    /\ \A s \in Slots : (s \in free) = (holder[s] = Nobody)
+    /\ \A s \in SlotIds : ~(s \in free /\ holder[s] # Nobody)
+    /\ limit > 0 =>
+         /\ Cardinality(free) + Cardinality(HolderSlots) = limit + owed
+         /\ Cardinality(Running) <= limit + owed
 
-\* I7(2): every running attempt holds its own slot, and a slot belongs to its
-\* task's latest attempt: running, or (Retain) suspended or woken and not yet
-\* claimed again. Nothing else holds one, once every eligible pass has run.
+\* I7(1), changes: a claim takes a token only while the slots in use (holders
+\* and the tokens other claims are taking) are fewer than the limit in force,
+\* the committed one. A lowered limit grants nothing until running tasks fall
+\* below it.
+NoGrantAtLimit == ~overGrant
+
+\* I7(3), changes: no worker's transaction (a claim, a lease-owned call, the
+\* reaper) ever needs a row put_queue holds.
+NoWorkerWaitsOnPutQueue == ~waited
+
+\* I7(2): every running attempt holds its own slot while the limit exists,
+\* and a slot belongs to its task's latest attempt: running, or (Retain)
+\* suspended or woken and not yet claimed again. Nothing else holds one, once
+\* every eligible pass has run.
 SlotsOwnedByAttempts ==
-    /\ \A t \in Running : SlotsOf(t) # {}
-    /\ \A s \in Slots :
+    /\ \A t \in Running : limit > 0 => SlotsOf(t) # {}
+    /\ \A s \in SlotIds :
          holder[s] # Nobody =>
            LET t == holder[s][1] IN
            /\ holder[s][2] = epoch[t]
@@ -379,12 +584,15 @@ EligibleSlotFreedInPass == ~leakAtEnd
 \* that finds its row unlocked.
 ExpiredSlotEventuallyFreed ==
     \A t \in Tasks, e \in Epochs :
-        (/\ \E s \in Slots : holder[s] = <<t, e>>
+        (/\ \E s \in SlotIds : holder[s] = <<t, e>>
          /\ epoch[t] = e /\ state[t] = "running" /\ expired[t])
-            ~> ~\E s \in Slots : holder[s] = <<t, e>>
+            ~> ~\E s \in SlotIds : holder[s] = <<t, e>>
 
 \* A held task is eventually admitted, so nothing is stranded behind a limit.
 HeldEventuallyAdmitted == \A t \in Tasks : state[t] = "held" ~> state[t] # "held"
+
+\* A removed limit's rows all go: its tokens, owed rows and holders.
+RemovedLimitCleared == limit = 0 ~> (free = {} /\ owed = 0 /\ HolderSlots = {})
 
 \* No task is lost.
 EventuallyDone == <>[](\A t \in Tasks : state[t] = "done")
@@ -407,5 +615,13 @@ NeverStranded ==
     ~(/\ Held # {} /\ Cardinality(free) > Cardinality(admitted)
       /\ \A t \in Tasks : cpc[t].phase = "idle" /\ hpc[t] = "idle"
       /\ pass = "off")
+\* A free overlapped a lowering, and a claim paid the debt with its token.
+NeverPaidAtClaim == ~paid
+\* A free overlapped a removal and left a token of the removed limit.
+NeverOrphanToken == ~orphaned
+\* A task kept its slot past the removal of its limit (the sweep or its next
+\* claim deletes it).
+NeverKeptPastRemoval ==
+    ~(limit = 0 /\ \E s \in HolderSlots : state[holder[s][1]] # "running")
 
 =============================================================================

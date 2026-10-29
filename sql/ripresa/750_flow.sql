@@ -131,9 +131,11 @@ begin
   perform ripresa.flow_count_add(p_queue, 1);
 end $$;
 
--- Moves p_n slots into limit p_key_id (out of it when negative). Raised: cancels what it owes, then
--- adds tokens. Lowered: removes free tokens, waiting for a claim holding one, and owes the rest,
--- which freed slots pay. The caller holds the limit's row and set its max_running.
+-- Moves p_n slots into limit p_key_id (out of it when negative). Raised: adds tokens; what the limit
+-- still owes, claims pay with them (flow_claim), so put_queue never takes an owed row, which would
+-- hide the debt from a free that runs meanwhile. Lowered: removes free tokens, waiting for a claim
+-- holding one, and owes the rest, which freed slots pay. The caller holds the limit's row and set
+-- its max_running.
 create function ripresa.flow_resize(p_key_id bigint, p_n int) returns void
 language plpgsql
 as $$
@@ -141,14 +143,8 @@ declare
   v_k int;
 begin
   if p_n > 0 then
-    with d as (
-      delete from ripresa.flow_owed as o
-      where o.ctid = any (array(select o2.ctid from ripresa.flow_owed as o2
-                                where o2.key_id = p_key_id limit p_n for update))
-      returning 1)
-    select count(*) into v_k from d;
     insert into ripresa.flow_free (key_id)
-    select p_key_id from generate_series(1, p_n - v_k);
+    select p_key_id from generate_series(1, p_n);
   elsif p_n < 0 then
     with d as (
       delete from ripresa.flow_free as f

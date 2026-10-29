@@ -176,4 +176,28 @@ test.describe('limit changes', () => {
     expect(await i7Violations(e.client)).toEqual({});
     expect(ids).toHaveLength(6);
   });
+
+  for (const change of [{ max_running: null }, { max_running: 2 }]) {
+    test(`a ${change.max_running === null ? 'removal' : 'raise'} of a limit that still owes leaves the debt to frees, so a claim meanwhile parks instead of passing the limit in force (FlowSlots!NoGrantAtLimit)`, async ({ db }) => {
+      const e = await Engine.open(db);
+      await e.putQueue('q', { max_running: 2 });
+      await enqueueKeyed(e, 4, null);
+      const running = await e.claim('q', { limit: 2 });
+      await e.putQueue('q', { max_running: 1 });
+      const k = await keyId(e, null);
+      expect(await limitRows(e, k)).toEqual({ free: 0, held: 2, owed: 1 });
+      const held = await heldPutQueue(db, change);
+      await e.query("set lock_timeout = '500ms'");
+      // The free pays the debt, which put_queue leaves alone, instead of returning a token.
+      expect(await e.complete(lease(running[0] as never))).toBe('ok');
+      expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0 });
+      // Under the limit still in force, one task runs: the claim parks the next.
+      expect(await e.claim('q', { limit: 1 })).toEqual([]);
+      await held.commit();
+      await e.tick();
+      // Then the change holds: no limit, so both parked tasks run, or two slots, so one more does.
+      expect(await e.claim('q', { limit: 10 })).toHaveLength(change.max_running === null ? 2 : 1);
+      expect(await i7Violations(e.client)).toEqual({});
+    });
+  }
 });
