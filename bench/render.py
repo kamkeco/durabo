@@ -25,6 +25,10 @@ SKIP_KEYS = {"name", "labels", "latency_ms", "value", "unit", "buffers", "load_a
 def fmt(x) -> str:
     if x is None:
         return ""
+    if isinstance(x, list):
+        return f"({len(x)} items in the file)"
+    if isinstance(x, dict):
+        return "{" + ", ".join(f"{k} {fmt(v)}" for k, v in x.items()) + "}"
     if isinstance(x, float):
         if abs(x) >= 100:
             return f"{x:,.0f}"
@@ -71,7 +75,7 @@ def table(results: list[dict]) -> list[str]:
         labels = ", ".join(f"{k}={v}" for k, v in r.get("labels", {}).items())
         value = f"{fmt(r['value'])} {r.get('unit', '')}".strip() if "value" in r else ""
         other = [f"{k} {fmt(r[k])}" for k in EXTRA_KEYS if k in r]
-        other += [f"{k} {fmt(v)}" for k, v in r.items() if k not in SKIP_KEYS]
+        other += [f"{k} {fmt(v)}" for k, v in r.items() if k not in SKIP_KEYS and k != "last_report"]
         cells = [
             r["name"],
             labels,
