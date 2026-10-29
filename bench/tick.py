@@ -20,7 +20,6 @@ included; for the backlog shapes, rows per tick and per second come from tick's 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import json
 import time
 import uuid
@@ -29,6 +28,7 @@ from common import call_buffers, connect, enqueue_backlog, log, run_benchmark, t
 
 TICK = "select next_due_at, report from ripresa_v1.tick(null, 100)"
 CAPS = json.dumps([{"task": "job", "version": 1}])
+FINISHED = ["succeeded", "failed", "cancelled"]
 
 
 def idle(run, conn, shape: str, reps: int, labels: dict) -> None:
@@ -37,28 +37,35 @@ def idle(run, conn, shape: str, reps: int, labels: dict) -> None:
     run.record("tick", {"shape": shape, **labels}, samples_ms=samples, buffers=buffers)
 
 
-def until_done(run, conn, shape: str, job: str, expected: int, labels: dict, queue: str) -> None:
-    """Ticks, as an SDK's ticker would, until `job` has nothing due: it processed nothing, has no
-    more, and its next_due_at is later than the tick's now (retention's sweep reports a queue it
-    left behind as due now and takes it on the next tick). Records per-tick costs, the ticks that
-    did nothing, and what's left in `queue` by state."""
+def until_done(run, conn, shape: str, job: str, expected: int, labels: dict, queue: str, states: list[str]) -> None:
+    """Ticks as an SDK's ticker would, at once while there's work and at next_due_at otherwise,
+    until `queue` has no tasks left in `states`. The time to clear the backlog includes the
+    engine's own waits: a batch the tick's budget cut short leaves its rest deferred, and
+    retention's sweep reports a queue it left behind as due now. Records the ticks that did work
+    and, apart, how many did none."""
     samples, job_ms, rows = [], [], []
     idle_ticks = 0
+    left_sql = "select count(*) from ripresa.tasks where queue = %s and state = any(%s)"
     t0 = time.perf_counter()
     while True:
         t = time.perf_counter()
         report = conn.execute(TICK).fetchone()[1]
-        samples.append((time.perf_counter() - t) * 1000)
+        elapsed_ms = (time.perf_counter() - t) * 1000
         done = report[job]["processed"]
-        due = report[job].get("next_due_at")
-        if done == 0 and not report[job]["more"]:
-            samples.pop()
-            if due is None or dt.datetime.fromisoformat(due) > dt.datetime.fromisoformat(report["now"]):
-                break
-            idle_ticks += 1
+        if done:
+            samples.append(elapsed_ms)
+            job_ms.append(report[job]["duration_ms"])
+            rows.append(done)
             continue
-        job_ms.append(report[job]["duration_ms"])
-        rows.append(done)
+        if report[job]["more"]:
+            continue
+        if conn.execute(left_sql, (queue, states)).fetchone()[0] == 0:
+            break
+        if time.perf_counter() - t0 > 120:
+            raise RuntimeError(f"{shape}: the backlog wasn't cleared in 120 s; last report {report[job]}")
+        idle_ticks += 1
+        due = report.get("due_in_ms")
+        time.sleep(min(1.0, (due or 0) / 1000))
     elapsed = time.perf_counter() - t0
     total = sum(rows)
     run.record(
@@ -109,7 +116,7 @@ def body(run, url: str, backlog: int, reps: int) -> None:
     wait = conn.execute("select extract(epoch from %s - clock_timestamp())", (due_at,)).fetchone()[0]
     log(f"waiting {float(wait):.1f} s for the scheduled tasks to fall due")
     time.sleep(max(0.0, float(wait)) + 0.2)
-    until_done(run, conn, "promote", "promote", backlog, {"rows": backlog}, "sched")
+    until_done(run, conn, "promote", "promote", backlog, {"rows": backlog}, "sched", ["scheduled"])
 
     conn.execute("""select ripresa_v1.put_queue('reap', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')""")
     enqueue_backlog(url, "reap", small)
@@ -122,10 +129,10 @@ def body(run, url: str, backlog: int, reps: int) -> None:
         expires = rows[-1][0]
     wait = conn.execute("select extract(epoch from %s - clock_timestamp())", (expires,)).fetchone()[0]
     time.sleep(max(0.0, float(wait)) + 0.2)
-    until_done(run, conn, "reap", "running", small, {"rows": small}, "reap")
+    until_done(run, conn, "reap", "running", small, {"rows": small}, "reap", ["running"])
 
     conn.execute("""select ripresa_v1.put_queue('ret', '{"retention_ms": 0}')""")
-    until_done(run, conn, "retention", "retention", small, {"rows": small}, "ret")
+    until_done(run, conn, "retention", "retention", small, {"rows": small}, "ret", FINISHED)
     conn.close()
 
 
