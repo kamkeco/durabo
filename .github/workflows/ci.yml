@@ -205,10 +205,57 @@ jobs:
           RIPRESA_TLC_LOCAL: '1'
         run: scripts/check-tla.sh
 
+  # The benchmark regression gate (bench/README.md, "The CI regression gate"): buffers per call,
+  # buffer growth with the backlog, latency ratios measured side by side, and recovery after a
+  # killed worker, checked against bench/gate-baseline.json, which was measured on PostgreSQL 17.
+  bench-gate:
+    name: Bench gate (PostgreSQL 17)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: ripresa
+          POSTGRES_PASSWORD: ripresa
+          POSTGRES_DB: ripresa
+        ports:
+          - 5432:5432
+        options: >-
+          --shm-size 256m
+          --health-cmd "pg_isready -U ripresa -d postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      RIPRESA_BENCH_ADMIN_URL: postgres://ripresa:ripresa@127.0.0.1:5432/postgres
+      RIPRESA_BENCH_ENV: ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure PostgreSQL like the dev database
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+        run: .github/scripts/tune-postgres.sh "$CONTAINER"
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          python-version: '3.13'
+      - name: Run the bench gate
+        run: scripts/bench-gate.sh
+      - name: Keep the gate's results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-gate
+          path: bench/results/
+          if-no-files-found: ignore
+          retention-days: 30
+
   ci-passed:
     name: CI passed
     if: always()
-    needs: [lint, dco, e2e, tla]
+    needs: [lint, dco, e2e, tla, bench-gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
