@@ -7,7 +7,8 @@
 // It also keeps every runner connection on the suite's virtual clock: when the clock moves, it
 // sends `set ripresa.fake_now = '<instant>'` on each connection the next time that connection is
 // idle (no transaction, nothing in flight), before forwarding the client's next message, and
-// swallows the replies. An SDK can't tell, so any SDK runs on virtual time unchanged.
+// swallows the replies. An SDK can't tell, so any SDK runs on virtual time unchanged. setClock()
+// resolves once every idle connection has confirmed the new time (review F3).
 
 import net from 'node:net';
 
@@ -149,6 +150,9 @@ class Connection {
   #injecting = false;
   #losing: WireCall | undefined;
   #clock: string | null | undefined = undefined;
+  /** The clock the server confirmed for this session: the injected SET's ReadyForQuery arrived without an error. */
+  #acked: string | null | undefined = undefined;
+  #injectFailed = false;
   #status = 'I';
   /** A cancel request's connection: bytes pass through unparsed. */
   #raw = false;
@@ -187,6 +191,10 @@ class Connection {
     }
   }
 
+  get id(): number {
+    return this.#id;
+  }
+
   destroy(): void {
     this.#client.destroy();
     this.#server.destroy();
@@ -195,6 +203,20 @@ class Connection {
   /** Called when the virtual clock moves: catch up now if idle, else before the next message. */
   poke(): void {
     this.#pump();
+  }
+
+  /** The session can take the clock now: authenticated, no transaction, no open extended-protocol cycle, nothing unanswered. */
+  #idle(): boolean {
+    return this.#ready && this.#expect.length === 0 && this.#status === 'I' && !this.#cycleOpen;
+  }
+
+  /**
+   * The session is on `target`: it confirmed it, or it is busy (in a transaction, in an open
+   * extended-protocol cycle, a request unanswered, still authenticating) and takes it the moment it
+   * is idle, before anything it sends next.
+   */
+  caughtUp(target: string | null): boolean {
+    return this.#acked === target || (!this.#injecting && !this.#idle());
   }
 
   #fromClient(chunk: Buffer): void {
@@ -246,8 +268,9 @@ class Connection {
   #pump(): void {
     while (!this.#injecting) {
       const target = this.#proxy.clock;
-      if (this.#ready && this.#expect.length === 0 && this.#status === 'I' && !this.#cycleOpen && this.#clock !== target) {
+      if (this.#idle() && this.#clock !== target) {
         this.#injecting = true;
+        this.#injectFailed = false;
         this.#clock = target;
         this.#server.write(message('Q', target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`));
         return;
@@ -366,8 +389,12 @@ class Connection {
       const type = String.fromCharCode(msg[0]!);
       if (this.#injecting) {
         if (type === 'A') this.#client.write(msg); // a notification belongs to the client
-        if (type === 'E') this.#proxy.clockError = `connection ${this.#id}: ${msg.subarray(5).toString('utf8').replace(/\0/g, ' ')}`;
+        if (type === 'E') {
+          this.#injectFailed = true;
+          this.#proxy.clockError = `connection ${this.#id}: ${msg.subarray(5).toString('utf8').replace(/\0/g, ' ')}`;
+        }
         if (type === 'Z') {
+          if (!this.#injectFailed) this.#acked = this.#clock;
           this.#injecting = false;
           this.#pump();
         }
@@ -640,9 +667,24 @@ export class RecordingProxy {
     return true;
   }
 
-  setClock(instant: string | null): void {
+  /**
+   * Moves the virtual clock, and resolves once every connection is on it (review F3): each idle one
+   * has confirmed the new time (its SET answered), and each busy one (a transaction, an open
+   * extended-protocol cycle, a request unanswered) takes it the moment it is idle, before anything
+   * it sends next. Rejects when a connection refused the time or didn't confirm it within `timeoutMs`.
+   */
+  async setClock(instant: string | null, timeoutMs = 10_000): Promise<void> {
     this.clock = instant;
     for (const c of this.#connections) c.poke();
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if (this.clockError !== undefined) throw new Error(`the proxy could not set the clock: ${this.clockError}`);
+      // The latest target: a later setClock supersedes this one.
+      const behind = [...this.#connections].filter((c) => !c.caughtUp(this.clock));
+      if (behind.length === 0) return;
+      if (Date.now() > deadline) throw new Error(`connection(s) ${behind.map((c) => c.id).join(', ')} didn't confirm the clock within ${timeoutMs} ms`);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
   }
 
   /** Marks traffic the proxy can't record faithfully: the call (when there is one) and the scenario fail. */

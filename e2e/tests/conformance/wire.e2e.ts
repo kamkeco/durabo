@@ -3,6 +3,7 @@
 
 import { spawnSync } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
+import net from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -26,37 +27,115 @@ interface RawConnection extends EventEmitter {
   sync(): void;
 }
 
-test('conformance wire: the virtual clock waits until an open extended-protocol cycle ends (review F3)', async ({ db }) => {
+/** A TCP relay to PostgreSQL that holds what it is sent for `delay` ms, keeping the order: a slow link. */
+async function slowLink(target: { host: string; port: number }): Promise<{ port: number; delay: number; close: () => Promise<void> }> {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((client) => {
+    const upstream = net.connect(target);
+    sockets.add(client).add(upstream);
+    const queue: Array<{ at: number; chunk: Buffer }> = [];
+    let timer: NodeJS.Timeout | undefined;
+    const drain = (): void => {
+      timer = undefined;
+      while (queue.length > 0 && queue[0]!.at <= Date.now()) upstream.write(queue.shift()!.chunk);
+      if (queue.length > 0) timer = setTimeout(drain, queue[0]!.at - Date.now());
+    };
+    client.on('data', (chunk: Buffer) => {
+      queue.push({ at: Math.max(Date.now() + link.delay, queue.at(-1)?.at ?? 0), chunk });
+      if (timer === undefined) drain();
+    });
+    upstream.on('data', (chunk: Buffer) => client.write(chunk));
+    for (const s of [client, upstream]) for (const e of ['error', 'close']) s.on(e, () => (client.destroy(), upstream.destroy()));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const link = {
+    port: (server.address() as net.AddressInfo).port,
+    delay: 0,
+    close: async (): Promise<void> => {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+  return link;
+}
+
+test('conformance wire: a clock step returns once every idle connection confirmed the time, and busy ones take it when they are idle (review F3)', async ({ db }) => {
   const u = new URL(db.url);
-  const recording = new RecordingProxy({ host: u.hostname, port: Number(u.port || 5432) });
+  // The proxy reaches the server over a link that can be slowed, so a confirmation takes time.
+  const link = await slowLink({ host: u.hostname, port: Number(u.port || 5432) });
+  const recording = new RecordingProxy({ host: '127.0.0.1', port: link.port });
   await recording.start();
-  const client = new pg.Client({ connectionString: recording.route(db.url) });
-  await client.connect();
+  const routed = (app: string): string => {
+    const url = new URL(recording.route(db.url));
+    url.searchParams.set('application_name', app);
+    return url.toString();
+  };
+  const direct = new pg.Client({ connectionString: db.url });
+  const idle = new pg.Client({ connectionString: routed('wire-idle') });
+  const parsed = new pg.Client({ connectionString: routed('wire-parsed') });
+  const bound = new pg.Client({ connectionString: routed('wire-bound') });
+  const pool = new pg.Pool({ connectionString: routed('wire-pooled'), max: 1 });
+  pool.on('error', () => {});
+  for (const c of [direct, idle, parsed, bound]) {
+    c.on('error', () => {}); // the proxy closing at the end
+    await c.connect();
+  }
+  const last = async (app: string): Promise<unknown> =>
+    (await direct.query('select query, state from pg_stat_activity where application_name = $1', [app])).rows[0];
+  const fake = async (c: pg.PoolClient): Promise<unknown> => (await c.query("select current_setting('ripresa.fake_now', true) as v")).rows[0].v;
+  const at = (s: number): string => `2030-01-01T00:00:0${s}.000Z`;
+  let pooled: pg.PoolClient | undefined;
   try {
-    const con = (client as unknown as { connection: RawConnection }).connection;
-    for (const event of ['parseComplete', 'bindComplete', 'rowDescription', 'dataRow', 'commandComplete', 'readyForQuery', 'errorMessage', 'noData']) {
-      con.removeAllListeners(event);
-    }
-    const next = (event: string): Promise<unknown> => new Promise((resolve) => con.once(event, resolve));
+    await recording.setClock(at(1));
+    pooled = await pool.connect();
+    await pooled.query('begin'); // a pooled connection inside a transaction
+    expect(await fake(pooled)).toBe(at(1));
+    // Two cycles left open behind a Flush: the unnamed statement parsed; a portal bound.
+    const cons = [parsed, bound].map((c) => (c as unknown as { connection: RawConnection }).connection);
     const rows: unknown[] = [];
     const errors: string[] = [];
-    con.on('dataRow', (m: { fields: unknown[] }) => rows.push(m.fields));
-    con.on('errorMessage', (e: { code?: string; message?: string }) => errors.push(`${e.code}: ${e.message}`));
-    // Parse the unnamed statement and flush, then move the clock while the cycle is open.
-    con.parse({ text: 'select $1::int as n', types: [] });
-    con.flush();
-    await next('parseComplete');
-    recording.setClock('2030-01-01T00:00:01.000Z');
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    con.bind({ values: ['7'] });
-    con.describe({ type: 'P' });
-    con.execute({});
-    con.sync();
-    await next('readyForQuery');
-    expect({ errors, rows }).toEqual({ errors: [], rows: [['7']] });
+    const answered: Array<Promise<unknown>> = [];
+    for (const [k, con] of cons.entries()) {
+      for (const event of ['parseComplete', 'bindComplete', 'rowDescription', 'dataRow', 'commandComplete', 'readyForQuery', 'errorMessage', 'noData']) {
+        con.removeAllListeners(event);
+      }
+      con.on('dataRow', (m: { fields: unknown[] }) => rows.push(m.fields));
+      con.on('errorMessage', (e: { code?: string; message?: string }) => errors.push(`${e.code}: ${e.message}`));
+      con.parse({ text: 'select $1::int as n', types: [] });
+      if (k === 1) con.bind({ values: ['8'] });
+      con.flush();
+      await new Promise((resolve) => con.once(k === 0 ? 'parseComplete' : 'bindComplete', resolve));
+      answered.push(new Promise((resolve) => con.once('readyForQuery', resolve)));
+    }
+    link.delay = 300;
+    await recording.setClock(at(2));
+    // The idle connection confirmed the new time before the clock step returned, slow link or not.
+    expect(await last('wire-idle')).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
+    link.delay = 0;
+    // The transaction keeps its time until it ends, then takes the new one before its next statement.
+    expect(await fake(pooled)).toBe(at(1));
+    await pooled.query('commit');
+    expect(await fake(pooled)).toBe(at(2));
+    pooled.release();
+    pooled = undefined;
+    // The open cycles finish untouched: nothing was injected into them.
+    cons[0]!.bind({ values: ['7'] });
+    for (const con of cons) {
+      con.describe({ type: 'P' });
+      con.execute({});
+      con.sync();
+    }
+    await Promise.all(answered);
+    expect({ errors, rows: rows.sort() }).toEqual({ errors: [], rows: [['7'], ['8']] });
+    // Idle now, so the clock step waits for them too.
+    await recording.setClock(at(2));
+    for (const app of ['wire-parsed', 'wire-bound']) expect(await last(app)).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
   } finally {
-    await client.end().catch(() => {});
     await recording.close();
+    await link.close();
+    pooled?.release(true);
+    for (const c of [idle, parsed, bound, direct]) await c.end().catch(() => {});
+    await pool.end().catch(() => {});
   }
 });
 

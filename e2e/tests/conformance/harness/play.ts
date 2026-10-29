@@ -101,7 +101,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const target = new URL(db.url);
   const recording = new RecordingProxy({ host: target.hostname, port: Number(target.port || 5432) });
   await recording.start();
-  recording.setClock(now);
+  await recording.setClock(now);
   const signatures = await loadSignatures(session);
   for (const [name, queue] of Object.entries(scenario.queues)) {
     await session.query('select * from ripresa_v1.put_queue($1, $2::jsonb)', [name, canonical(untag(queue))]);
@@ -245,13 +245,14 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         && (a.outcome === undefined || e.outcome === a.outcome) && (num(a.attempt) === undefined || e.attempt === num(a.attempt)),
       num(a.timeout_ms) ?? awaitMs, `handler of ${String(a.task)} ending ${String(a.outcome ?? '')}`);
     },
+    // A clock step returns once every runner connection is on the new time (review F3).
     advance_clock: async (a) => {
       now = await clock.advance(num(a.ms) ?? 0);
-      recording.setClock(now);
+      await recording.setClock(now);
     },
     set_clock: async (a) => {
       now = await clock.set(String(a.at));
-      recording.setClock(now);
+      await recording.setClock(now);
     },
     lose_reply: async (a) => {
       recording.loseReply(`conformance-${String(a.runner ?? 'A')}`, String(a.call));

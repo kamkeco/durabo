@@ -98,14 +98,14 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `await_state` | `task`, `state`, `timeout_ms` | poll until the task is in that state |
 | `await_handler` | `runner`, `task`, `attempt`, `outcome`, `timeout_ms` | wait for a `handler_done` event |
 | `await_call` | `runner`, `call`, `timeout_ms` | wait for the runner's next such call on the wire |
-| `advance_clock`, `set_clock` | `ms`, `at` | move the database clock for the suite and every runner connection |
+| `advance_clock`, `set_clock` | `ms`, `at` | move the database clock for the suite and every runner connection; returns once every idle runner connection has confirmed the new time (a busy one takes it as soon as it is idle) |
 | `tick` | | call `tick` on the suite's session |
 
 Kill points a script waits for are armed from the start, so a runner that gets there before the script does is held anyway. Every wait has a deadline (30 s by default) and a failed step ends the script; the history is still read, so the failure shows what happened.
 
 ## Time
 
-The database clock is virtual: `ripresa.fake_now`, set on the suite's session and, by the recording proxy, on every runner connection whenever it is idle (no transaction, nothing in flight). Time moves only when the script moves it, so leases never expire, sleeps never end and retries never fall due by themselves: a scenario is deterministic however slow the machine. Real-time behaviour (renewal every `lease_ms / 3`, the local lease deadline) still runs on the runner's own clock; scenarios keep leases long enough that it never decides an outcome, except `cancel/running-acknowledged`, which waits for a renewal to deliver the cancellation.
+The database clock is virtual: `ripresa.fake_now`, set on the suite's session and, by the recording proxy, on every runner connection whenever it is idle (no transaction, no open extended-protocol cycle, nothing in flight); a clock step waits until every idle connection has confirmed it. Time moves only when the script moves it, so leases never expire, sleeps never end and retries never fall due by themselves: a scenario is deterministic however slow the machine. Real-time behaviour (renewal every `lease_ms / 3`, the local lease deadline) still runs on the runner's own clock; scenarios keep leases long enough that it never decides an outcome, except `cancel/running-acknowledged`, which waits for a renewal to deliver the cancellation.
 
 ## Expectations
 
