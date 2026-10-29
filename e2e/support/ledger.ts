@@ -76,6 +76,7 @@ const RECORD_SQL = 'select e2e.fx_record($1::text, $2::text, $3::text, $4::bigin
 /** Records an effect on its own connection to `url`: usable from any Node process. */
 export async function recordEffect(url: string, effect: string, options: RecordOptions = {}): Promise<number> {
   const client = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+  client.on('error', () => {});
   await client.connect();
   try {
     const { rows } = await client.query<{ id: string }>(RECORD_SQL, [

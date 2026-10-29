@@ -62,3 +62,22 @@ test('a wait that times out reports the time that really passed', async () => {
   expect(Number(reported)).toBeGreaterThanOrEqual(100);
   expect(Number(reported)).toBeLessThanOrEqual(elapsed);
 });
+
+test('a timed-out wait with a slow description reports the time the description took too', async () => {
+  const started = Date.now();
+  const error = await rejection(
+    waitUntil(
+      () => undefined,
+      async () => {
+        await sleep(300);
+        return 'a slow description';
+      },
+      { timeoutMs: 1 },
+    ),
+  );
+  const elapsed = Date.now() - started;
+  const reported = /^timed out after (\d+) ms: a slow description$/.exec(error.message)?.[1];
+  expect(reported, error.message).toBeDefined();
+  expect(Number(reported)).toBeGreaterThanOrEqual(300);
+  expect(Number(reported)).toBeLessThanOrEqual(elapsed);
+});
