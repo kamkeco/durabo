@@ -5,6 +5,7 @@
 
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { enqueue, taskRow, taskState } from './support.ts';
 
 const WORKER = ['--queues', 'diag', '--lease', '5', '--concurrency', '4', '--poll', '0.1'];
@@ -74,9 +75,11 @@ test.describe('python sdk: diagnostics', () => {
     await settle(db, inline, 'failed');
     await settle(db, keyed, 'quarantined');
     await settle(db, decoding, 'failed');
-    expect(worker.output()).toMatch(/RV_SECRET_DETAIL/);
-    expect(worker.output()).toMatch(/invalid input syntax for type uuid: "RV_SECRET_UUID"/);
-    expect(worker.output()).toMatch(/in _inline_db_error\n\s+conn\.execute\([^]{0,300}?detail = 'RV_SECRET_INLINE'/);
+    // A worker logs a task's failure after recording it, so the lines can follow the state change.
+    await worker.waitForLine(/RV_SECRET_DETAIL/);
+    await worker.waitForLine(/invalid input syntax for type uuid: "RV_SECRET_UUID"/);
+    const traceback = /in _inline_db_error\n\s+conn\.execute\([^]{0,300}?detail = 'RV_SECRET_INLINE'/;
+    await waitUntil(() => (traceback.test(worker.output()) ? true : undefined), 'the inline error traceback in the log', { timeoutMs: 10_000 });
     expect((await taskRow(db, keyed)).error?.message).toContain('payload.RV_SECRET_KEY: expected int, got str');
     expect((await taskRow(db, quarantined)).error?.message).toContain('refusing RV_SECRET_PAYLOAD');
   });
