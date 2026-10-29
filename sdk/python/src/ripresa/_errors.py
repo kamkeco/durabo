@@ -27,8 +27,11 @@ class ValueProfileError(RipresaError, ValueError):
     def __init__(self, field: str, message: str) -> None:
         # A path into a payload can hold its keys: at most about 200 characters of it.
         field = field if len(field) <= 200 else field[:200] + "…"
-        super().__init__(f"{field}: {message}")
+        super().__init__(field, message)  # both: a replay builds it again from its args
         self.field = field
+
+    def __str__(self) -> str:
+        return f"{self.field}: {self.args[1]}" if len(self.args) == 2 else super().__str__()
 
 
 class CodecError(RipresaError, ValueError):

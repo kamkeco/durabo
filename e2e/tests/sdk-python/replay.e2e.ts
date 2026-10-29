@@ -130,22 +130,30 @@ test.describe('python sdk: exact step failures', () => {
     expect(row.epoch).toBe('2');
     const { first, replay } = row.result as { first: Record<string, Record<string, unknown>>; replay: Record<string, Record<string, unknown>> };
     expect(replay).toEqual(first);
-    const stepError = (type: string) => ({ type: 'ripresa._errors.StepError', step_error: true, str: expect.stringContaining(`${type}: `) });
+    const stepError = (type: string) => ({ type: 'ripresa._errors.StepError', exact: true, step_error: true, str: expect.stringContaining(`${type}: `) });
     expect(first.tuple_args).toMatchObject({ ...stepError('builtins.ValueError'), str: "builtins.ValueError: ('x', 'y')" });
     expect(first.neg_zero).toMatchObject({ ...stepError('builtins.ValueError'), str: 'builtins.ValueError: -0.0' });
     expect(first.hostile_args).toMatchObject({ ...stepError('tasks_replay.BrokenArgs'), str: 'tasks_replay.BrokenArgs: (the exception could not be read)' });
     expect(first.hostile_str).toMatchObject(stepError('tasks_replay.BrokenStr'));
-    expect(first.open_missing).toMatchObject({ type: 'builtins.FileNotFoundError', filename: "'/nonexistent/ripresa-e2e'", step_error: false });
-    expect(first.chained).toMatchObject({ type: 'builtins.ValueError', str: 'outer', cause: "KeyError: 'missing'", step_error: false });
-    expect(first.hostile_rebuild).toMatchObject({ type: 'tasks_replay.BrokenRebuild', str: 'r', step_error: false });
+    expect(first.open_missing).toMatchObject({ type: 'builtins.FileNotFoundError', exact: true, filename: "'/nonexistent/ripresa-e2e'", step_error: false });
+    expect(first.chained).toMatchObject({ type: 'builtins.ValueError', exact: true, str: 'outer', cause: "KeyError: 'missing'", context_is_cause: true, step_error: false });
+    // Review 3, R3-3: a constructor that can't build the exception again gave the replay a look-alike
+    // subclass, and an implicit context was lost on the replay. Now: exactly the class on both runs
+    // (built without __init__), and the context kept, also when the handler is handling another
+    // exception at the replay.
+    expect(first.hostile_rebuild).toMatchObject({ type: 'tasks_replay.BrokenRebuild', exact: true, str: 'r', step_error: false });
+    const implicit = { type: 'builtins.ValueError', exact: true, str: 'outer', cause: null, context: "KeyError: 'inner'", context_is_cause: false, suppress_context: false, step_error: false };
+    expect(first.implicit_context).toMatchObject(implicit);
+    expect(first.context_in_handler).toMatchObject(implicit);
     // Each step ran once, in epoch 1, and each failure was checkpointed: epoch 2 raised them again.
-    const names = ['tuple_args', 'neg_zero', 'open_missing', 'chained', 'hostile_args', 'hostile_str', 'hostile_rebuild'];
+    const names = ['tuple_args', 'neg_zero', 'open_missing', 'chained', 'hostile_args', 'hostile_str', 'hostile_rebuild', 'implicit_context', 'context_in_handler'];
     expect(await fxSummary(fx, id)).toEqual(Object.fromEntries(names.map((n) => [`${n}/done@1`, 1])));
     const rows = await checkpoints(db, id);
     expect(rows.slice(0, names.length).map((c) => `${c.seq} ${c.name}`)).toEqual(names.map((n, i) => `${i} ${n}`));
     expect(rows[4]?.value).toMatchObject({ error: { type: 'StepError', module: 'ripresa._errors', args: ['tasks_replay.BrokenArgs', '(the exception could not be read)'] } });
     expect(rows[2]?.value).toMatchObject({ error: { type: 'FileNotFoundError', slots: expect.arrayContaining([['filename', '/nonexistent/ripresa-e2e']]) } });
-    expect(rows[3]?.value).toMatchObject({ error: { type: 'ValueError', cause: { type: 'KeyError', args: ['missing'] }, suppress_context: true } });
+    expect(rows[3]?.value).toMatchObject({ error: { type: 'ValueError', cause: { type: 'KeyError', args: ['missing'] }, context: 'cause', suppress_context: true } });
+    expect(rows[7]?.value).toMatchObject({ error: { type: 'ValueError', context: { type: 'KeyError', args: ['inner'] } } });
   });
 });
 

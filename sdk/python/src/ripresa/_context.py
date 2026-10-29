@@ -27,7 +27,7 @@ from ._failure import describe
 from ._lease import Work
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
-from ._stepfail import rebuild
+from ._stepfail import deliver, rebuild
 from ._work import adopt, current, enter
 
 T = TypeVar("T")
@@ -246,7 +246,7 @@ class Context(_Base):
         finally:
             _current_step.reset(token)
         if substitute is not None:
-            raise substitute  # outside the except block, so with no context or cause, as on replay
+            deliver(substitute)  # with no context or cause, as on replay
         stored = await run.store(seq, "step", name, {"ok": plain})
         return await self._replay(seq, name, stored, tp)
 
@@ -262,7 +262,7 @@ class Context(_Base):
         if outcome == "error":
             failure = rebuild(cast("dict[str, JSON]", inner))
             if failure is not None:
-                raise failure
+                deliver(failure)
             await self._run.unreplayable(seq, name, inner)
         await self._run.undecodable(f"checkpoint {seq} (step {name!r})", CodecError(_NOT_ENVELOPE))
 
@@ -485,7 +485,7 @@ class SyncContext(_Base):
         finally:
             _current_step.reset(token)
         if substitute is not None:
-            raise substitute  # outside the except block, so with no context or cause, as on replay
+            deliver(substitute)  # with no context or cause, as on replay
         stored = self._call(run.store(seq, "step", name, {"ok": plain}))
         return self._replay(seq, name, stored, tp)  # type: ignore[no-any-return]
 
@@ -499,7 +499,7 @@ class SyncContext(_Base):
         if outcome == "error":
             failure = rebuild(cast("dict[str, JSON]", inner))
             if failure is not None:
-                raise failure
+                deliver(failure)
             self._call(self._run.unreplayable(seq, name, inner))
         self._call(self._run.undecodable(f"checkpoint {seq} (step {name!r})", CodecError(_NOT_ENVELOPE)))
 

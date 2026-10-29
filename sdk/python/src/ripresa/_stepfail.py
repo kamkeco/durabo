@@ -4,15 +4,20 @@ A step's checkpoint is ``{"ok": value}``, or ``{"error": error}`` for a failure 
 survived. The error object records what it takes to raise the same exception again: the class's
 ``module`` and qualified name (``type``), its ``message``, its ``args``, its instance attributes
 (``attrs``) and the data descriptors its class defines (``slots``: ``OSError.filename``, a class's
-``__slots__``), as ``[name, value]`` pairs in order, and its ``__cause__`` chain (``cause``), each
-when it is plain JSON that survives the round trip unchanged.
+``__slots__``), as ``[name, value]`` pairs in order, its ``__cause__`` (``cause``) and its implicit
+``__context__`` (``context``, or ``"cause"`` when it is the cause), each when it is plain JSON that
+survives the round trip unchanged.
 
-Exact replay is checked when a failure is recorded: the exception is rebuilt from the record at once,
-as jsonb will give the record back, and compared with the original (class, ``str()``, args, the
-attributes, the data descriptors and the cause chain, with exact types). If anything differs, or the
-exception can't even be read (a hostile ``args`` getter, a ``__str__`` that raises), the handler gets
-a ``StepError`` instead, on the first run already: a static stand-in made from the class name and,
-when it could be read, the message, and recorded without touching the original again.
+A replay builds an instance of exactly the recorded class, by calling it with the recorded args, or
+without running ``__init__`` when the constructor doesn't take them back; never a look-alike (a
+record the code can no longer rebuild is nondeterminism). Exact replay is checked
+when a failure is recorded: the exception is rebuilt from the record at once, as jsonb will give the
+record back, and compared with the original (the class itself, ``str()``, args, the attributes, the
+data descriptors, the cause and the context, with exact types). If anything differs, or the exception
+can't even be read (a hostile ``args`` getter, a ``__str__`` that raises), the handler gets a
+``StepError`` instead, on the first run already: made from the class name and, when it could be read,
+the message, and recorded without touching the original again. Both runs raise the failure with the
+context it has (``deliver``), never the exception the handler happens to be handling.
 """
 
 from __future__ import annotations
@@ -20,9 +25,8 @@ from __future__ import annotations
 import importlib
 import math
 import types
-import weakref
 from collections.abc import Mapping
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, NoReturn, cast
 
 import psycopg
 
@@ -33,7 +37,10 @@ from ._failure import CUT, bounded, clean_text, traceback_of
 from ._profile import MAX_SAFE_INT
 
 CAUSE_DEPTH = 8
-"""How many links of a ``__cause__`` chain a record keeps; a longer chain can't be replayed."""
+"""How many links of ``__cause__`` and ``__context__`` a record keeps on any path; a longer chain
+can't be replayed."""
+CHAIN_EXCEPTIONS = 16
+"""How many exceptions a record keeps in all, the failure, its causes and contexts."""
 STEP_ERROR_MESSAGE_CHARS = 2_000
 _TRACEBACK_CHARS = 8_000
 _UNSET: Any = object()  # a data descriptor with nothing set: getattr raises AttributeError
@@ -62,6 +69,18 @@ class _Seen(NamedTuple):
     slots: list[tuple[str, object]]
     suppress: bool
     cause: _Seen | None
+    context: _Seen | None  # the implicit context, unless it is the cause
+    context_is_cause: bool
+
+
+def deliver(exc: Exception) -> NoReturn:
+    """Raises ``exc``, a step's failure, with the ``__context__`` it has: a plain ``raise`` here
+    would make the exception the handler happens to be handling its context instead."""
+    context = exc.__context__
+    try:
+        raise exc
+    finally:
+        exc.__context__ = context
 
 
 def survived(exc: Exception) -> tuple[dict[str, JSON], Exception]:
@@ -101,9 +120,14 @@ def _names(cls: type) -> tuple[str, str]:
     return "builtins", "<unknown>"
 
 
-def _see(exc: BaseException, depth: int) -> _Seen:
-    """Reads ``exc`` once; raises if any of it can't be read, or if its cause chain is too long."""
-    cls = _origins.get(type(exc), type(exc))
+def _see(exc: BaseException, depth: int, met: set[int] | None = None) -> _Seen:
+    """Reads ``exc`` once; raises if any of it can't be read, if its chain of causes and contexts
+    is too long, or if an exception appears in it twice (other than a context that is the cause)."""
+    met = set() if met is None else met
+    if id(exc) in met or len(met) >= CHAIN_EXCEPTIONS:
+        raise ValueError("an exception appears twice in the chain, or the chain is too long")
+    met.add(id(exc))
+    cls = type(exc)
     message: object = str(exc)
     args: object = exc.args
     state: object = exc.__dict__
@@ -112,24 +136,28 @@ def _see(exc: BaseException, depth: int) -> _Seen:
     items = cast("dict[object, object]", state).items()
     attrs = [(key, value) for key, value in items if not (isinstance(key, str) and key.startswith("_ripresa"))]
     slots = [(name, getattr(exc, name, _UNSET)) for name in _slot_names(cls)]
-    cause = exc.__cause__
-    if cause is not None and depth + 1 >= CAUSE_DEPTH:
-        raise ValueError("the cause chain is too long")
-    seen_cause = _see(cause, depth + 1) if cause is not None else None
+    cause, context = exc.__cause__, exc.__context__
+    if (cause is not None or context is not None) and depth + 1 >= CAUSE_DEPTH:
+        raise ValueError("the chain is too long")
+    seen_cause = _see(cause, depth + 1, met) if cause is not None else None
+    same = context is not None and context is cause
+    seen_context = _see(context, depth + 1, met) if context is not None and not same else None
     suppress = bool(exc.__suppress_context__)
-    return _Seen(cls, message, cast("tuple[object, ...]", args), attrs, slots, suppress, seen_cause)
+    known = cast("tuple[object, ...]", args)
+    return _Seen(cls, message, known, attrs, slots, suppress, seen_cause, seen_context, same)
 
 
 def _aliased(seen: _Seen) -> bool:
     """True when a list or dict appears twice in what was read (or inside itself): a rebuild from
     JSON would make separate copies."""
     stack: list[object] = []
-    node: _Seen | None = seen
-    while node is not None:
+    nodes: list[_Seen] = [seen]
+    while nodes:
+        node = nodes.pop()
         stack.extend(node.args)
         stack.extend(value for _, value in node.attrs)
         stack.extend(value for _, value in node.slots)
-        node = node.cause
+        nodes.extend(link for link in (node.cause, node.context) if link is not None)
     ids: set[int] = set()
     while stack:
         item = stack.pop()
@@ -177,6 +205,10 @@ def _record(seen: _Seen, traceback: str | None) -> dict[str, JSON]:
         err["suppress_context"] = True
     if seen.cause is not None:
         err["cause"] = _record(seen.cause, None)
+    if seen.context_is_cause:
+        err["context"] = "cause"
+    elif seen.context is not None:
+        err["context"] = _record(seen.context, None)
     if traceback:
         err["traceback"] = clean_text(traceback)
     return bounded(err) if traceback is not None else err
@@ -232,43 +264,71 @@ def _same(a: object, b: object) -> bool:
 
 
 def rebuild(error: Mapping[str, JSON], depth: int = 0) -> Exception | None:
-    """The exception a checkpointed step failure records: an instance of the recorded class, built
-    from its ``args`` when that gives the recorded message, otherwise an instance of a subclass of
-    it created without calling ``__init__``; with the recorded attributes, data descriptors and
-    cause chain. None when the class (or a cause's) can't be imported or the exception rebuilt."""
+    """The exception a checkpointed step failure records: an instance of exactly the recorded class,
+    with the recorded args and message, given the recorded attributes, data descriptors, cause and
+    context. None when the class (or a linked exception's) can't be imported, or the exception can't
+    be built again exactly."""
     cls = _sdk_class(error) or _importable(error.get("module"), error.get("type"))
-    if cls is None:
+    raw_args: object = error.get("args")
+    if cls is None or not isinstance(raw_args, list):
         return None
     message = error.get("message")
     text = message if isinstance(message, str) else ""
-    raw_args: object = error.get("args")
-    args = cast("list[object]", raw_args) if isinstance(raw_args, list) else None
-    state = _pairs(error.get("slots")) + _pairs(error.get("attrs"))
-    exc: Exception | None = None
-    if args is not None:
-        try:
-            made = cls(*args)
-            if isinstance(made, cls) and _restore(made, state) and str(made) == text:
-                exc = made
-        except BaseException:  # noqa: BLE001, S110 - the constructor doesn't take its args back
-            pass
-    if exc is None:
-        exc = _stand_in(cls, text, args, state)
+    exc = _built(cls, cast("list[object]", raw_args), _pairs(error.get("slots")) + _pairs(error.get("attrs")), text)
     if exc is None:
         return None
-    raw_cause = error.get("cause")
-    cause = None
-    if isinstance(raw_cause, dict):
-        cause = rebuild(cast("dict[str, JSON]", raw_cause), depth + 1) if depth + 1 < CAUSE_DEPTH else None
-        if cause is None:
-            return None
+    cause_ok, cause = _linked(error.get("cause"), depth)
+    raw_context = error.get("context")
+    context_ok, context = (cause is not None, cause) if raw_context == "cause" else _linked(raw_context, depth)
+    if not (cause_ok and context_ok):
+        return None
     try:
         if cause is not None:
-            exc.__cause__ = cause
+            exc.__cause__ = cause  # sets __suppress_context__ too: set after it
+        if context is not None:
+            exc.__context__ = context
         exc.__suppress_context__ = error.get("suppress_context") is True
     except BaseException:  # noqa: BLE001 - a class that refuses them can't be replayed
         return None
     return exc
+
+
+def _built(cls: type[Exception], args: list[object], state: list[tuple[str, object]], text: str) -> Exception | None:
+    """An instance of exactly ``cls`` with ``args``, ``state`` and the message ``text``: built by
+    calling the class with its args, or, when its constructor doesn't take them back (or raises),
+    without running ``__init__``. None when neither gives it."""
+    for way in (_called, _without_init):
+        try:
+            exc = way(cls, args)
+            if type(exc) is cls and _restore(exc, state) and str(exc) == text:
+                return exc
+        except BaseException:  # noqa: BLE001, S112 - try the next way, whatever this one raised
+            continue
+    return None
+
+
+def _called(cls: type[Exception], args: list[object]) -> Exception:
+    return cls(*args)
+
+
+def _without_init(cls: type[Exception], args: list[object]) -> Exception:
+    try:
+        exc = cls.__new__(cls, *args)
+    except BaseException:  # noqa: BLE001 - a __new__ that takes no args
+        exc = cls.__new__(cls)
+    exc.args = tuple(args)
+    return exc
+
+
+def _linked(raw: JSON, depth: int) -> tuple[bool, Exception | None]:
+    """The cause or context a record links to, if any, and first whether that is right: False when
+    the linked record can't be rebuilt."""
+    if raw is None:
+        return True, None
+    if not isinstance(raw, dict) or depth + 1 >= CAUSE_DEPTH:
+        return False, None
+    found = rebuild(cast("dict[str, JSON]", raw), depth + 1)
+    return found is not None, found
 
 
 def _pairs(raw: JSON) -> list[tuple[str, object]]:
@@ -286,52 +346,13 @@ def _pairs(raw: JSON) -> list[tuple[str, object]]:
     return pairs
 
 
-_stand_ins: dict[type, type] = {}
-_origins: dict[type, type] = {}  # a stand-in class -> the class it stands in for
-_messages: dict[int, str] = {}  # id of a stand-in -> its recorded message, while it lives
-
-
-def _stand_in(
-    cls: type[Exception], message: str, args: list[object] | None, state: list[tuple[str, object]]
-) -> Exception | None:
-    sub = _stand_ins.get(cls)
-    if sub is None:
-        try:
-            namespace = {"__module__": cls.__module__, "__qualname__": cls.__qualname__, "__doc__": cls.__doc__,
-                         "__str__": _recorded_str}  # fmt: skip
-            sub = types.new_class(cls.__name__, (cls,), exec_body=lambda ns: ns.update(namespace))
-        except BaseException:  # noqa: BLE001 - a class that can't be subclassed
-            return None
-        _stand_ins[cls] = sub
-        _origins[sub] = cls
-    exc: Exception | None = None
-    for new_args in ((), tuple(args or [message])):
-        try:
-            exc = cast("Exception", cls.__new__(sub, *new_args))
-            break
-        except BaseException:  # noqa: BLE001, S112 - try the next way; none calls __init__
-            continue
-    if exc is None:
-        return None
-    try:
-        exc.args = tuple(args) if args is not None else (message,)
-        key = id(exc)
-        _messages[key] = message
-        weakref.finalize(exc, _messages.pop, key, None)
-    except BaseException:  # noqa: BLE001 - not weakly referenceable, say
-        return None
-    return exc if _restore(exc, state) else None
-
-
-def _recorded_str(self: BaseException) -> str:
-    recorded = _messages.get(id(self))
-    return recorded if recorded is not None else BaseException.__str__(self)
-
-
 def _restore(exc: BaseException, state: list[tuple[str, object]]) -> bool:
-    """Sets the recorded attributes and data descriptors; False if one can't be set."""
+    """Sets the recorded attributes and data descriptors that differ (setting an OSError's
+    ``filename`` to None changes its ``str()``); False if one can't be set."""
     for key, value in state:
         try:
+            if _same(getattr(exc, key, _UNSET), value):
+                continue
             setattr(exc, key, value)
         except BaseException:  # noqa: BLE001 - read-only: the record-time check sees the difference
             return False

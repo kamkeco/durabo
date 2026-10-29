@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import importlib
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -203,6 +204,13 @@ def _chained() -> None:
         raise ValueError("outer") from exc
 
 
+def _implicit() -> None:
+    try:
+        raise KeyError("inner")
+    except KeyError:
+        raise ValueError("outer")  # with KeyError as its implicit context: the point
+
+
 def _open_missing() -> None:
     with open("/nonexistent/ripresa-e2e", encoding="utf-8"):
         pass
@@ -220,25 +228,39 @@ _FAILING: dict[str, Any] = {
     "hostile_args": lambda: _raises(BrokenArgs("b")),
     "hostile_str": lambda: _raises(BrokenStr("s")),
     "hostile_rebuild": lambda: _raises(BrokenRebuild("r")),
+    "implicit_context": _implicit,
 }
 
 
 def _counted_failure(ctx: Context, name: str) -> None:
     fx(ctx, name, "done")
-    _FAILING[name]()
+    _FAILING.get(name, _implicit)()
+
+
+def _named_class(cls: type) -> object:
+    """The class importable under ``cls``'s module and qualified name: ``cls`` itself, unless it is a
+    look-alike made to copy them."""
+    found: object = importlib.import_module(cls.__module__)
+    for part in cls.__qualname__.split("."):
+        found = getattr(found, part, None)
+    return found
 
 
 def _observed(exc: Exception) -> dict[str, Any]:
-    """What the handler sees of an exception."""
+    """What the handler sees of an exception: its class itself too, and its implicit context."""
     cls = type(exc)
-    cause = exc.__cause__
+    cause, context = exc.__cause__, exc.__context__
     return {
         "type": f"{cls.__module__}.{cls.__qualname__}",
+        "exact": _named_class(cls) is cls,
         "str": str(exc),
         "args": repr(exc.args),
         "vars": repr(vars(exc)),
         "filename": repr(getattr(exc, "filename", None)),
         "cause": None if cause is None else f"{type(cause).__qualname__}: {cause}",
+        "context": None if context is None else f"{type(context).__qualname__}: {context}",
+        "context_is_cause": context is not None and context is cause,
+        "suppress_context": exc.__suppress_context__,
         "step_error": isinstance(exc, ripresa.StepError),
     }
 
@@ -254,6 +276,14 @@ async def exact_failures(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
             await ctx.step(name, functools.partial(_counted_failure, ctx, name))
         except Exception as exc:  # noqa: BLE001 - observed
             seen[name] = _observed(exc)
+    try:
+        raise LookupError("handling")
+    except LookupError:
+        # Raised while the handler handles another exception: the failure keeps its own context.
+        try:
+            await ctx.step("context_in_handler", functools.partial(_counted_failure, ctx, "context_in_handler"))
+        except Exception as exc:  # noqa: BLE001 - observed
+            seen["context_in_handler"] = _observed(exc)
     first = await ctx.step("seen", lambda: seen)
     await ctx.sleep(float(p.get("secs", 0.2)))
     return {"first": first, "replay": seen}

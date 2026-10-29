@@ -104,13 +104,13 @@ def describe(exc: BaseException, *, debug: bool = False, limit: int = MESSAGE_CH
 
 def bounded(err: dict[str, JSON], limit: int = MAX_ERROR_BYTES) -> dict[str, JSON]:
     """Fits an error object into ``limit`` bytes of jsonb text (UTF-8, escapes included). The
-    traceback loses its head first; then ``attrs``, ``args``, ``slots``, ``cause`` and the traceback
-    go; then the message loses its tail. Every cut is marked with "…"."""
+    traceback loses its head first; then ``attrs``, ``args``, ``slots``, ``cause``, ``context`` and
+    the traceback go; then the message loses its tail. Every cut is marked with "…"."""
     if json_size(err) <= limit:
         return err
     if isinstance(err.get("traceback"), str):
         _cut(err, "traceback", limit, keep_tail=True)
-    for key in ("attrs", "args", "slots", "cause", "traceback"):
+    for key in ("attrs", "args", "slots", "cause", "context", "traceback"):
         if json_size(err) <= limit:
             return err
         err.pop(key, None)
