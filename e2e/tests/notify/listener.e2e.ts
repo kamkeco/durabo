@@ -4,6 +4,8 @@
 // the keys up and hands over. The SDK's filters (its own PID, a handover while it holds the arm)
 // are applied by the test's listener (wake.ts), as an SDK applies them.
 
+import pg from 'pg';
+
 import { expect, test } from '../../fixtures/index.ts';
 import { sqlError } from '../security/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
@@ -133,6 +135,39 @@ test("a covered worker tests its own claimable set: work only it can claim isn't
   // Paused, the queue's rows aren't claimable: nothing to test.
   await e.putQueue(second, { paused: true });
   expect(await b.check([ch])).toEqual([{ channel: ch, state: 'empty' }]);
+});
+
+test('S1: wake_arm and wake_check refuse every isolation level but READ COMMITTED, under which their reads would predate the key', async ({ db }) => {
+  const { e, ch } = await setup(db);
+  const w = await WakeListener.open(db, Q, [ch]);
+  // A REPEATABLE READ snapshot taken before the arm: a producer that decided silently and committed
+  // after it would be invisible to the test, and the worker would sleep armed beside its row.
+  await w.client.query('begin isolation level repeatable read');
+  await w.client.query('select 1');
+  await e.enqueue('q', 'job', {});
+  const err = await sqlError(w.arm([ch]));
+  await w.client.query('rollback');
+  expect(err).toMatchObject({ code: '25000', message: 'wake_arm: the listener session must run READ COMMITTED, not repeatable read' });
+  // A role's or database's default of REPEATABLE READ or SERIALIZABLE is refused too, in autocommit.
+  for (const level of ['repeatable read', 'serializable']) {
+    await w.client.query(`set default_transaction_isolation = '${level}'`);
+    expect(await sqlError(w.arm([ch]))).toMatchObject({ code: '25000', message: `wake_arm: the listener session must run READ COMMITTED, not ${level}` });
+    expect(await sqlError(w.check([ch]))).toMatchObject({ code: '25000', message: `wake_check: the listener session must run READ COMMITTED, not ${level}` });
+  }
+  expect(await w.locks(db)).toEqual([]);
+  // An SDK opens the listener with default_transaction_isolation=read committed in its startup
+  // options, which win over the database's default.
+  await db.query(`alter database ${db.name} set default_transaction_isolation = 'repeatable read'`);
+  const sdk = new pg.Client({ connectionString: db.directUrl, options: '-c default_transaction_isolation=read\\ committed' });
+  sdk.on('error', () => {});
+  await sdk.connect();
+  try {
+    const { rows } = await sdk.query('select * from ripresa_v1.wake_arm($1, $2)', [[ch], JSON.stringify(Q)]);
+    expect(rows).toEqual([{ channel: ch, key: 'arm', state: 'work' }]);
+  } finally {
+    await sdk.end();
+    await db.query(`alter database ${db.name} reset default_transaction_isolation`);
+  }
 });
 
 test('wake_arm, wake_check and wake_release validate their input', async ({ db }) => {

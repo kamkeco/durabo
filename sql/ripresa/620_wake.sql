@@ -8,9 +8,10 @@
 -- and the cover, 1100 + s, held shared by covered workers, which rely on the sentinel to hand over
 -- when it gives up the arm. Every lock call is a try: nobody ever waits on these keys.
 --
--- The calls run on the listener session only, in autocommit: the test that follows a key must
--- see every producer that held the arm key shared before it, so each of its statements takes its
--- snapshot after the key.
+-- The calls run on the listener session only, in autocommit and READ COMMITTED: the test that
+-- follows a key must see every producer that held the arm key shared before it, so each of its
+-- statements must take its snapshot after the key. Only READ COMMITTED does that, in a VOLATILE
+-- function; wake_arm and wake_check refuse any other level.
 
 -- The shards of p_channels, wake channels (ripresa_wake_0 to ripresa_wake_63), distinct, in
 -- order; 22023 for anything else. p_field names the argument in errors.
@@ -66,6 +67,19 @@ begin
     return query
       select distinct ripresa.wake_shard(v_queue), v_queue, c.task, c.version from unnest(v_caps) as c;
   end loop;
+end $$;
+
+-- wake_arm and wake_check read what committed before each of their statements: READ COMMITTED.
+-- Under REPEATABLE READ or SERIALIZABLE every statement of the call would read the snapshot taken
+-- when the call began, before the key, and miss a producer that committed in between.
+create function ripresa.wake_read_committed(p_call text) returns void
+language plpgsql
+as $$
+begin
+  if current_setting('transaction_isolation') <> 'read committed' then
+    raise exception '%: the listener session must run READ COMMITTED, not %', p_call, current_setting('transaction_isolation')
+      using errcode = 'invalid_transaction_state';
+  end if;
 end $$;
 
 -- What a worker holding a key on shard p_shard can claim there, for wake_arm and wake_check: the
@@ -139,6 +153,7 @@ declare
   v_w_versions int[];
   v_s int;
 begin
+  perform ripresa.wake_read_committed('wake_arm');
   v_shards := ripresa.wake_shards_of('channels', p_channels);
   select coalesce(array_agg(w.shard), '{}'), coalesce(array_agg(w.queue), '{}'),
          coalesce(array_agg(w.task), '{}'), coalesce(array_agg(w.version), '{}')
@@ -192,6 +207,7 @@ declare
   v_w_versions int[];
   v_s int;
 begin
+  perform ripresa.wake_read_committed('wake_check');
   v_shards := ripresa.wake_shards_of('channels', p_channels);
   select coalesce(array_agg(w.shard), '{}'), coalesce(array_agg(w.queue), '{}'),
          coalesce(array_agg(w.task), '{}'), coalesce(array_agg(w.version), '{}')
