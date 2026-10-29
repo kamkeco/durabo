@@ -16,6 +16,8 @@
 #   RIPRESA_E2E_KEEP_DB=1         keep each test's database afterwards; its name is printed
 #   RIPRESA_E2E_LOGS=1            echo the output of every process a test starts, live
 #   RIPRESA_E2E_SEED=<n>          replay a randomised scenario; RIPRESA_E2E_STEPS=<n> runs it longer
+#   RIPRESA_E2E_HEAVY=1           also run the heavy variants (more than ~100k rows or ~60 s, such as the
+#                                 1M-row claim backlogs); run their files one at a time, alone
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
