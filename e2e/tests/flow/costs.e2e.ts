@@ -58,6 +58,39 @@ test.describe('flow-control costs', () => {
     if (HEAVY) expect(big.ms).toBeLessThan(2);
   });
 
+  test("a claim that re-keys a kept slot, parks a head and makes a key's limit plans index probes on grown slot tables (review F7)", { timeout: 180_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running_per_key: 1, keep_slots_per_key: true });
+    // 10,000 other keys' limits, half their slots held by tasks of other attempts.
+    await e.query(`insert into ripresa.flow_keys (queue, key, max_running, keep_slots, created_at, updated_at)
+      select 'q', 'other' || g, 1, true, ${lit(T0)}, ${lit(T0)} from generate_series(1, 10000) as g`);
+    await e.query("insert into ripresa.flow_free (key_id) select k.id from ripresa.flow_keys as k where k.key like 'other%' and k.id % 2 = 0");
+    await e.query(`insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
+      select k.id, -k.id, gen_random_uuid(), 1, ${lit(T0)} from ripresa.flow_keys as k where k.key like 'other%' and k.id % 2 = 1`);
+    // A task that kept its slot through a sleep over at once; a ready head under a full key, with
+    // 10,000 held behind it; and the first task of a key without a limit yet.
+    const SLEEPER = [{ task: 'sleeper', version: 1 }];
+    await e.enqueue('q', 'sleeper', 'kept', { concurrency_key: 'kept' });
+    const kept = await e.claimOne('q', { caps: SLEEPER });
+    expect((await e.sleep(lease(kept), 0, 'nap', { delayMs: 0 })).status).toBe('suspended');
+    await e.enqueue('q', 'job', 'running', { concurrency_key: 'full' });
+    await e.enqueue('q', 'job', 'parks', { concurrency_key: 'full' });
+    await e.claimOne('q');
+    const fullId = Number((await e.query<{ id: string }>("select id from ripresa.flow_keys where key = 'full'"))[0]?.id);
+    await growHeld(e, fullId, 'full', 0, 10_000);
+    await e.enqueue('q', 'job', 'new', { concurrency_key: 'new' });
+    await e.query('vacuum analyze ripresa.tasks, ripresa.flow_keys, ripresa.flow_free, ripresa.flow_slots');
+    const plans = await statementPlans(e.client, claimSql('q', [...CAPS, ...SLEEPER], 3));
+    expect(planProblems(plans)).toEqual([]);
+    const ran = (pattern: RegExp) => plans.some((p) => pattern.test(p.query.replace(/\s+/g, ' ')));
+    expect({
+      keptProbe: ran(/from ripresa\.flow_slots as s where s\.key_id = .* and s\.task_id = /),
+      rekey: ran(/update ripresa\.flow_slots as s set epoch = /),
+      park: ran(/set state = 'held'/),
+      newKey: ran(/insert into ripresa\.flow_keys/),
+    }).toEqual({ keptProbe: true, rekey: true, park: true, newKey: true });
+  });
+
   test('a claim waits for no transaction holding the slot rows of its key, a token being taken or a holder being freed', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 2 });
