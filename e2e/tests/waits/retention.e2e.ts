@@ -3,7 +3,7 @@
 // registration at every isolation level. A child gone without a record is an error, never null.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { type Claimed, Engine } from '../engine/helpers.ts';
+import { type Claimed, Engine, sqlError } from '../engine/helpers.ts';
 import { LEVELS, childWaitAt, sessionAt, spawn, waitTasks } from './helpers.ts';
 
 const CAPS = [
@@ -11,6 +11,9 @@ const CAPS = [
   { task: 'child', version: 1 },
 ];
 const WAIT_SQL = 'select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[])';
+const TICK_SQL = 'select * from ripresa_v1.tick(null, 1000)';
+
+type Report = Record<string, Record<string, unknown>>;
 
 /** A parent with two children on a queue whose finished tasks retention may delete at once. */
 async function family(e: Engine) {
@@ -91,10 +94,62 @@ test.describe('retention of waits and child workflows', () => {
       await ticker.query('select 1');
       await worker.begin();
       expect(await worker.query(WAIT_SQL, [p.task_id, p.epoch, p.lease_token, 2, 'all', kids])).toMatchObject([{ status: 'waiting' }]);
-      await ticker.query('select * from ripresa_v1.tick(null, 1000)').catch(() => undefined);
+      // The parent the registration holds is taken SKIP LOCKED: the tick doesn't wait, and keeps it.
+      const [held] = await ticker.query<{ report: Report }>(TICK_SQL);
+      expect(held!.report.retention).toMatchObject({ kept: 1, deleted: 0 });
       await ticker.rollback();
       await worker.commit();
-      await ticker.query('select * from ripresa_v1.tick(null, 1000)');
+      await ticker.query(TICK_SQL);
+      expect(await exists(e, kids[0]!)).toBe(true);
+      expect(await e.complete(leases[1]!, 'second')).toBe('ok');
+      expect(await childWaitAt(e, parent, 2)).toMatchObject({ outcome: 'value', value: [{ task_id: kids[0], result: 'first' }, { task_id: kids[1] }] });
+    });
+
+    test(`${level}: retention racing a spawn and the wait it leads to keeps the finished child the parent's wait needs`, async ({ db, sessions }) => {
+      const e = await Engine.open(db);
+      const { parent, p, kids, leases } = await family(e);
+      expect(await e.complete(leases[0]!, 'first')).toBe('ok');
+      const worker = await sessionAt(sessions, 'worker', level);
+      const ticker = await sessionAt(sessions, 'ticker', level);
+      // The ticker's snapshot predates the worker's transaction, which spawns a third child, then
+      // waits for it and the finished one, and is still open while retention runs.
+      await ticker.begin();
+      await ticker.query('select 1');
+      await worker.begin();
+      const third = (await spawn(worker, p, 2, 's2', 'child', {})).child_id as string;
+      expect(await worker.query(WAIT_SQL, [p.task_id, p.epoch, p.lease_token, 3, 'w', [kids[0], third]])).toMatchObject([{ status: 'waiting' }]);
+      const [held] = await ticker.query<{ report: Report }>(TICK_SQL);
+      expect(held!.report.retention).toMatchObject({ kept: 1, deleted: 0 });
+      await ticker.rollback();
+      await worker.commit();
+      // Asked again a minute later, with the wait committed: kept, the parent waits for it.
+      await e.advance(60_000);
+      await ticker.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+      const [after] = await ticker.query<{ report: Report }>(TICK_SQL);
+      expect(after!.report.retention).toMatchObject({ kept: 1, deleted: 0 });
+      expect(await exists(e, kids[0]!)).toBe(true);
+      const t = await e.claimOne('q', { caps: CAPS });
+      expect(t.task_id).toBe(third);
+      expect(await e.complete(t, 'third')).toBe('ok');
+      expect(await childWaitAt(e, parent, 3)).toMatchObject({ outcome: 'value', value: [{ task_id: kids[0], result: 'first' }, { task_id: third, result: 'third' }] });
+    });
+  }
+
+  for (const level of ['repeatable read', 'serializable'] as const) {
+    test(`${level}: a tick whose snapshot predates a committed registration fails with 40001 in retention, and its rerun keeps the child`, async ({ db, sessions }) => {
+      const e = await Engine.open(db);
+      const { parent, p, kids, leases } = await family(e);
+      expect(await e.complete(leases[0]!, 'first')).toBe('ok');
+      const ticker = await sessionAt(sessions, 'ticker', level);
+      await ticker.begin();
+      await ticker.query('select 1');
+      // The registration commits after the ticker's snapshot and writes the parent's row.
+      expect((await waitTasks(e, p, 2, 'all', kids)).status).toBe('waiting');
+      // Retention's keep rule takes the parent FOR SHARE: 40001, which tick never catches.
+      expect((await sqlError(ticker.query(TICK_SQL)))?.code).toBe('40001');
+      await ticker.rollback();
+      const [rerun] = await ticker.query<{ report: Report }>(TICK_SQL);
+      expect(rerun!.report.retention).toMatchObject({ kept: 1, deleted: 0 });
       expect(await exists(e, kids[0]!)).toBe(true);
       expect(await e.complete(leases[1]!, 'second')).toBe('ok');
       expect(await childWaitAt(e, parent, 2)).toMatchObject({ outcome: 'value', value: [{ task_id: kids[0], result: 'first' }, { task_id: kids[1] }] });
