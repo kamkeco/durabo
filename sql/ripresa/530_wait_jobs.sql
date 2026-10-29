@@ -79,10 +79,11 @@ begin
 end $$;
 
 -- Job 10, waits (405_tick_promote.sql is the template). Due waits come from waits_deadline in
--- deadline order, locked through their task rows (the lock protocol of 500_waits.sql). A timeout
--- writes at most four rows (the wait, its task, its checkpoint and for a child wait one abandoned
--- row, which the cascade expands later however many children it names), so a batch selects at
--- most 75. Waking a task never finishes it, so no parent is written: nothing related to take.
+-- deadline order, locked through their task rows (the lock protocol of 500_waits.sql), at most 100
+-- a batch, admitted by the rows they'll write, 300 at most: three a timeout (the wait, its task,
+-- its checkpoint) and a fourth for a child wait's abandoned row, which the cascade expands later
+-- however many children it names. Waking a task never finishes it, so no parent is written:
+-- nothing related to take.
 create function ripresa.tick_waits(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -96,6 +97,10 @@ declare
   v_clear boolean := ripresa.tick_deferred_next(10) is null;
   v_pass int := 0;
   v_next timestamptz;
+  v_item ripresa.tick_item;
+  v_sel int;
+  v_rows int;
+  v_n int;
 begin
   if not ripresa.tick_lock(10) then
     return ripresa.tick_skipped(ripresa.waits_next_due(p_now));
@@ -110,8 +115,9 @@ begin
   loop
     if v_pass = 0 then
       -- First, the rows it deferred that are due again (rule d).
-      v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(10, p_now, 75) end;
-      v_items := array(select row(coalesce(w.deadline_at, p_now), t.id, null)::ripresa.tick_item
+      v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(10, p_now, 100) end;
+      v_items := array(select row(coalesce(w.deadline_at, p_now), t.id,
+                                  case when w.kind = 'wait' and w.cancel_on_timeout then '4' else '3' end)::ripresa.tick_item
                        from ripresa.tasks as t left join ripresa.waits as w on w.task_id = t.id
                        where t.id = any (v_ids) order by t.id for no key update of t skip locked);
     else
@@ -120,18 +126,32 @@ begin
         exit;
       end if;
       v_items := array(
-        select row(w.deadline_at, w.task_id, null)::ripresa.tick_item
+        select row(w.deadline_at, w.task_id,
+                   case when w.kind = 'wait' and w.cancel_on_timeout then '4' else '3' end)::ripresa.tick_item
         from ripresa.waits as w join ripresa.tasks as t on t.id = w.task_id
         where w.deadline_at <= p_now
           and (w.deadline_at, w.task_id) > (v_after_due, v_after_id)
           and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
                                       where d.job = 10 and d.task_id = w.task_id))
         order by w.deadline_at, w.task_id
-        limit 75
+        limit 100
         for no key update of t skip locked);
       exit when cardinality(v_items) = 0;
-      v_after_due := (v_items[cardinality(v_items)]).due;
-      v_after_id := (v_items[cardinality(v_items)]).id;
+    end if;
+    -- The prefix within 300 rows, by what each timeout writes (its key); the rest, which this
+    -- transaction holds now, starts the next batch.
+    v_sel := cardinality(v_items);
+    v_rows := 0;
+    v_n := 0;
+    foreach v_item in array v_items loop
+      exit when v_rows + v_item.key::int > 300;
+      v_rows := v_rows + v_item.key::int;
+      v_n := v_n + 1;
+    end loop;
+    v_items := v_items[1:v_n];
+    if v_pass > 0 and v_n > 0 then
+      v_after_due := (v_items[v_n]).due;
+      v_after_id := (v_items[v_n]).id;
     end if;
     v_pass := v_pass + 1;
     continue when cardinality(v_items) = 0;
@@ -150,7 +170,7 @@ begin
           v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
       end;
     end loop;
-    exit when v_run.more or (v_pass > 1 and cardinality(v_items) < 75);
+    exit when v_run.more or (v_pass > 1 and v_sel < 100 and v_n = v_sel);
   end loop;
   return ripresa.tick_report(v_run, ripresa.waits_next_due(p_now, v_clear and v_run.deferred + v_run.locked = 0), null);
 end $$;
@@ -437,6 +457,9 @@ declare
   v_owner uuid;
   v_todo int;
   v_take int;
+  v_children uuid[];
+  v_next int;
+  v_open int;
   v_planned int := 0;
 begin
   o_owners := '{}';
@@ -479,13 +502,25 @@ begin
       -- One row per owner, within the batch's 50 rows; a row stopped at starts the next batch, as
       -- does one partly queued.
       exit when v_owner = any (o_owners) or v_planned >= 49;
-      select cardinality(a.children) - a.next_idx into v_todo from ripresa.abandoned as a where a.id = v_item.id;
-      v_take := least(greatest(v_todo, 0), 49 - v_planned);
+      select a.children, a.next_idx into v_children, v_next from ripresa.abandoned as a where a.id = v_item.id;
+      v_todo := greatest(cardinality(v_children) - v_next, 0);
+      -- Admitted by the rows it will write (rule f): an entry for each next child still open, none
+      -- for one that's final or gone, and the row's update or delete. The chunk ends before the
+      -- open child that wouldn't fit.
+      select c.n - 1 into v_take
+      from unnest(v_children[v_next + 1 : cardinality(v_children)]) with ordinality as c(id, n)
+      cross join lateral (select 1 from ripresa.tasks as t
+                          where t.id = c.id and t.state not in ('succeeded', 'failed', 'cancelled')) as t
+      order by c.n
+      offset 49 - v_planned limit 1;
+      v_take := coalesce(v_take, v_todo);
+      select count(*)::int into v_open from ripresa.tasks as t
+      where t.id = any (v_children[v_next + 1 : v_next + v_take]) and t.state not in ('succeeded', 'failed', 'cancelled');
       o_owners := o_owners || v_owner;
       o_rows := o_rows || v_item.id;
       o_takes := o_takes || v_take;
       o_due := least(o_due, v_item.due);
-      v_planned := v_planned + v_take + 1;
+      v_planned := v_planned + v_open + 1;
       exit when v_take < v_todo;
     end if;
     o_last_at := v_item.due;

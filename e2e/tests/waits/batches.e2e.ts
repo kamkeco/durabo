@@ -4,7 +4,7 @@
 // which runs in a batch of its own; and each batch takes the time it writes after its own locks.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { type Claimed, Engine } from '../engine/helpers.ts';
+import { type Claimed, Engine, T0 } from '../engine/helpers.ts';
 import { LEVELS, type Runner, continueAsNew, receive, sessionAt, spawn, waitTasks } from './helpers.ts';
 
 const CAPS = [
@@ -161,6 +161,60 @@ test.describe("a held prefix never starves tick's E06 jobs", () => {
 });
 
 test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
+  test('a batch admits work by the rows it will write: 100 timeouts of three rows, 75 of four, the open children of an abandoned row', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    // 100 tasks waiting on a message, then 100 waiting on a child of their own, all due; and an owner
+    // whose abandoned row names 100 children, the first 60 of them cancelled already.
+    await e.query(
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at)
+       select ${id(1, 'g')}, 'q', 'job', 'waiting', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 1, $1::timestamptz, null::uuid, ${id(1, 'g')}, null::timestamptz
+       from generate_series(1, 200) as g
+       union all
+       select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, 'g + 100')}, ${id(1, 'g + 100')}, null::timestamptz
+       from generate_series(1, 100) as g
+       union all
+       select ${id(3, '1')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(3, '1')}, null::timestamptz
+       union all
+       select ${id(4, 'g')}, 'q', 'job', case when g <= 60 then 'cancelled' else 'ready' end, $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0,
+              $1::timestamptz, ${id(3, '1')}, ${id(3, '1')}, case when g <= 60 then $1::timestamptz end
+       from generate_series(1, 100) as g`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, created_at)
+       select ${id(1, 'g')}, 0, case when g <= 100 then 'receive' else 'wait' end, 'w', 1,
+              case when g <= 100 then 't' end, case when g > 100 then array[${id(2, 'g - 100')}] end, case when g > 100 then 'all' end,
+              $1::timestamptz - interval '1 second' + g * interval '1 millisecond', $1::timestamptz
+       from generate_series(1, 200) as g`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.abandoned (id, owner_id, children, queued_at)
+       select ${id(5, '1')}, ${id(3, '1')}, array_agg(${id(4, 'g')} order by g), $1::timestamptz from generate_series(1, 100) as g`,
+      [T0],
+    );
+    // Each call, its budget spent, runs one batch. The abandoned row's 40 open children fit one
+    // batch of the cascade, the 60 final ones costing nothing, so the row is done with.
+    const expanded = await measured<Job>(e, SPENT_SQL);
+    expect(expanded.rows[0]!.r).toMatchObject({ queued: 40, batches: 1, errors: 0 });
+    expect(expanded.written).toBe(40 + 1);
+    expect(await e.query('select 1 from ripresa.abandoned')).toEqual([]);
+    // 100 receive timeouts (three rows each), then 75 child-wait timeouts (four, with their
+    // abandoned rows), then the last 25.
+    const timeouts = 'select ripresa.tick_waits(ripresa.now(), clock_timestamp(), 40) as r';
+    for (const [resolved, rows] of [
+      [100, 300],
+      [75, 300],
+      [25, 100],
+    ] as const) {
+      const call = await measured<Job>(e, timeouts);
+      expect(call.rows[0]!.r).toMatchObject({ resolved, batches: 1, errors: 0, quarantined: 0 });
+      expect(call.written).toBe(rows);
+    }
+  });
+
   test('a timeout on 1,000 children, and the cancellations it leads to, stay within the bound', async ({ db }) => {
     const e = await Engine.open(db);
     const parent = await e.enqueue('q', 'parent', {});
