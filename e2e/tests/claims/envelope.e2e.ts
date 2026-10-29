@@ -2,6 +2,13 @@
 // The constant holds on a vacuumed ready structure; dead index entries, and entries an old snapshot
 // can still see, cost in proportion until vacuum removes them. These tests document that envelope
 // and check the aggressive per-table autovacuum settings that keep it small.
+//
+// A vacuum or analyze that changes ripresa.tasks's pg_class row makes each session's next claim
+// rebuild the relcache entries and replan its statements once: about 70 buffers, whatever the
+// backlog. So every claim measured here comes right after a claim on another queue, which pays
+// that and never reaches q's entries, and every vacuum round invalidates the entry outright.
+// Measured cold, the claim after vacuum read 105 buffers whenever the vacuum had changed pg_class:
+// on a truncated table, which vacuum scans in part and re-estimates, every vacuum did.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, claimSql, growBacklog, HEAVY, lit, record, T0 } from './helpers.ts';
@@ -38,9 +45,22 @@ test.describe('the vacuum envelope', () => {
     const s = await db.session();
     await s.query(`set ripresa.fake_now = ${lit(T0)}`);
     await s.query("select ripresa_v1.put_queue('q', '{}')");
+    await s.query("select ripresa_v1.put_queue('warm', '{}')");
     // Autovacuum stays out of the measurement.
     await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
     const claim = claimSql('q', CAPS, 1);
+    // One ready task in queue warm, whose claim plans every statement of the claim's path.
+    await growBacklog(s, { ...READY, queue: 'warm', series: 950 }, 0, 1);
+    const warm = claimSql('warm', CAPS, 1);
+    const measure = async () => {
+      await callBuffers(s, warm);
+      return callBuffers(s, claim);
+    };
+    // A vacuum round, ending with what a vacuum that changes pg_class does to every session.
+    const vacuum = async () => {
+      await s.query('vacuum ripresa.tasks');
+      await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    };
     const build = async (series: number) => {
       await growBacklog(s, { ...READY, series }, 0, ROWS);
       await s.query('vacuum analyze ripresa.tasks');
@@ -50,24 +70,23 @@ test.describe('the vacuum envelope', () => {
       await s.query(`delete from ripresa.tasks where queue = 'q' and id::text like ${lit(`00000000-0000-7000-${series.toString(16).padStart(4, '0')}-%`)}`);
       await growBacklog(s, { ...READY, series: series + 100, runAt: `${lit(T0)}::timestamptz` }, 0, 10);
     };
-    // The vacuumed baseline: ten ready rows, measured once the session has planned the claim.
+    // The vacuumed baseline: ten ready rows.
     await growBacklog(s, { ...READY, series: 900, runAt: `${lit(T0)}::timestamptz` }, 0, 10);
     await s.query('vacuum analyze ripresa.tasks');
-    await callBuffers(s, claim);
-    const baseline = await callBuffers(s, claim);
+    const baseline = await measure();
     await s.query("delete from ripresa.tasks where queue = 'q'");
     await s.query('vacuum ripresa.tasks');
 
     // Deleted, before vacuum: the probe steps over the dead entries.
     await build(1);
     await kill(1);
-    const dead = await callBuffers(s, claim);
+    const dead = await measure();
     // After vacuum: back to the constant. Another test's transaction can hold back the horizon
     // for a moment, so vacuum is retried until the dead entries are gone.
     let vacuumed = Number.POSITIVE_INFINITY;
     for (let i = 0; i < 20 && vacuumed > baseline + 10; i++) {
-      await s.query('vacuum ripresa.tasks');
-      vacuumed = Math.min(vacuumed, await callBuffers(s, claim));
+      await vacuum();
+      vacuumed = Math.min(vacuumed, await measure());
       if (vacuumed > baseline + 10) await new Promise((r) => setTimeout(r, 250));
     }
 
@@ -79,13 +98,13 @@ test.describe('the vacuum envelope', () => {
     await pinner.query('begin isolation level repeatable read');
     await pinner.query('select count(*) from ripresa.tasks');
     await kill(2);
-    await s.query('vacuum ripresa.tasks');
-    const pinned = await callBuffers(s, claim);
+    await vacuum();
+    const pinned = await measure();
     await pinner.query('rollback');
     let released = Number.POSITIVE_INFINITY;
     for (let i = 0; i < 20 && released > baseline + 10; i++) {
-      await s.query('vacuum ripresa.tasks');
-      released = Math.min(released, await callBuffers(s, claim));
+      await vacuum();
+      released = Math.min(released, await measure());
       if (released > baseline + 10) await new Promise((r) => setTimeout(r, 250));
     }
 
