@@ -166,6 +166,51 @@ def tx_ends_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
     return ctx.transaction("debit", debit)
 
 
+@app.task("tx_in_doubt", queue="tx")
+async def tx_in_doubt(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """A transactional step on the application's own connection, through the test's proxy (``url``),
+    which the test cuts while the step's COMMIT is in flight (review 6, R6-4). The handler catches
+    the step's failure, so it shows which outcome the step reported."""
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> dict[str, int]:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        return {"debited": 1}
+
+    async with await psycopg.AsyncConnection.connect(p["url"], autocommit=True, application_name="tx-in-doubt") as conn:
+        try:
+            out: dict[str, Any] = {"ok": await ctx.transaction("debit", debit, connection=conn)}
+        except Exception as exc:  # noqa: BLE001 - reported to the test
+            out = {"caught": type(exc).__name__}
+    return {"step": out, "epoch": ctx.epoch}
+
+
+@app.task("tx_survived", queue="tx")
+async def tx_survived(ctx: Context, p: dict[str, Any]) -> str:
+    """The step's function raises and the handler survives it; in epoch 1 it then waits for the
+    test's signal (a row in public.tx_signal), and its sleep writes the failure first (review 6,
+    R6-4: the test has stored another outcome for the step meanwhile)."""
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> int:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        raise ValueError("insufficient funds")
+
+    try:
+        await ctx.transaction("debit", debit)
+        outcome = "ok"
+    except ValueError:
+        outcome = "caught"
+    if ctx.epoch == 1:
+        fx(ctx, "debit", "survived", fenced=False)
+        async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+            for _ in range(400):
+                cur = await conn.execute("select 1 from public.tx_signal where task_id = %s", (ctx.task_id,))
+                if await cur.fetchone():
+                    break
+                await asyncio.sleep(0.05)
+    await ctx.sleep(0.1)
+    return outcome
+
+
 @app.task("tx_refused", queue="tx")
 async def tx_refused(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
     """Durable calls inside a transaction's function are refused; so is a connection in a transaction."""

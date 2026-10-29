@@ -265,16 +265,23 @@ class Run:
     async def flush(self, propagated: BaseException | None = None) -> None:
         """Checkpoints the step failures the handler has survived so far, in seq order, once each
         however many operations start at the same time (``asyncio.gather``). Not ``propagated``,
-        the exception that ended the handler (by identity): a retry runs that step again."""
+        the exception that ended the handler (by identity): a retry runs that step again. A write
+        that finds another outcome recorded for the step (``exists`` with another value) means the
+        run acted on a failure its history doesn't hold: it never carries on, it quarantines the
+        task as nondeterministic (review 6, R6-4)."""
         ended = [propagated] if propagated is not None else []
         async with self._flushing:
             while True:
                 pending = [seq for seq in sorted(self._failed) if not any(self._failed[seq][3] is e for e in ended)]
                 if not pending:
                     return
-                kind, name, error, _ = self._failed[pending[0]]
-                await self.store(pending[0], kind, name, {"error": error})
-                del self._failed[pending[0]]
+                seq = pending[0]
+                kind, name, error, _ = self._failed[seq]
+                written: JSON = {"error": error}
+                if await self.store(seq, kind, name, written) != written:
+                    note = "the step's record holds another outcome than the failure this run acted on"
+                    await self.diverged(seq, kind, name, {"kind": kind, "name": name, "note": note})
+                del self._failed[seq]
 
     def _check_ending(self) -> None:
         """Raises ``Abandoned`` in a piece of the attempt's code the ending attempt aborted."""
@@ -455,6 +462,19 @@ class Run:
             "task %s: sleep %r wakes at %s, after this claim: sleeping again until then", self.task_id, name, wake,
         )  # fmt: skip
         await self.suspend(seq, name, wake, None, line)
+
+    def abandon(self, why: str) -> NoReturn:
+        """Ends the attempt without recording anything, as after a lost lease, when it can't tell
+        what its history holds: no outcome is written, the lease isn't renewed or released but
+        expires, and the task runs again, replaying whatever the history holds by then."""
+        self.lease.mark("lost")
+        self.lease.log(
+            logging.ERROR, "task %s: %s; the attempt ends without recording anything, and its lease expires (epoch %d)",
+            self.task_id, why, self.claimed.epoch,
+        )  # fmt: skip
+        exc = LeaseLost(f"task {self.task_id}: {why}")
+        self.halt = exc
+        raise exc
 
     def lose(self, where: str) -> NoReturn:
         self.lease.mark("lost")

@@ -7,6 +7,7 @@
 import { createTestDb, urlFor } from '../../fixtures/db.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'tx', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
@@ -130,6 +131,56 @@ test.describe('python sdk: transactional steps', () => {
       }
     });
   }
+
+  // Review 6, R6-4: a COMMIT whose answer is lost while the server is still committing. Before, the
+  // SDK read the checkpoint back from a snapshot, found nothing yet, and failed the step; the
+  // handler survived that, and its failure, written later, found the step committed (exists) and
+  // was ignored: the run acted on a failure its history doesn't hold. Now the same checkpoint call,
+  // in a new transaction rolled back, waits on the task's row lock for that COMMIT and answers
+  // exists. The proxy forwards the COMMIT; a deferred trigger keeps it in flight for 1.5 s, during
+  // which the test cuts the connection.
+  test("a COMMIT whose answer is lost while it is still in flight is settled under the task's row lock: the step committed, and the handler gets its result", { timeout: 60_000 }, async ({ db, network, python }) => {
+    await ledgerTable(db);
+    await db.query('create function public.tx_slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return null; end $$');
+    await db.query('create constraint trigger tx_slow_commit after insert on public.tx_ledger deferrable initially deferred for each row execute function public.tx_slow_commit()');
+    const proxy = await network.proxy();
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_in_doubt', { url: proxy.url });
+    await waitUntil(
+      async () => ((await db.query("select 1 from pg_stat_activity where application_name = 'tx-in-doubt' and state = 'active' and query = 'COMMIT'")).length > 0 ? true : undefined),
+      'the step\'s COMMIT in flight',
+      { timeoutMs: 20_000, intervalMs: 10 },
+    );
+    proxy.reset();
+    proxy.pass();
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: { step: { ok: { debited: 1 } }, epoch: 1 }, epoch: '1' });
+    expect(await rows(db, id)).toEqual([{ epoch: '1', n: 1 }]);
+    expect(await checkpoints(db, id)).toEqual([{ seq: 0, kind: 'transaction', name: 'debit', value: { ok: { debited: 1 } } }]);
+    expect(worker.output()).toMatch(new RegExp(`task ${id}: the COMMIT of transactional step 'debit' failed with no answer`));
+    expect(worker.output()).toMatch(new RegExp(`task ${id}: transactional step 'debit' committed`));
+  });
+
+  // Review 6, R6-4: whenever writing a step's record answers exists with another value than the
+  // one the run acts on, the run doesn't carry on with its own. Here the handler survived the step's
+  // failure, and the test stores another outcome for the step before that failure is written (as a
+  // COMMIT taken for failed would have). Before, the write's exists was ignored: the attempt went
+  // on from the failure, and the next one replayed the stored result.
+  test("a survived failure whose record finds another outcome stored quarantines the task as nondeterministic", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await ledgerTable(db);
+    await db.query('create table public.tx_signal (task_id uuid primary key)');
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_survived', {});
+    await waitForEffect(fx, id, 'debit', { phase: 'survived', attempt: 1 });
+    await db.query(
+      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'transaction', 'debit', '{"ok": 1}', 1, clock_timestamp())`,
+      [id],
+    );
+    await db.query('insert into public.tx_signal values ($1)', [id]);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '1', error: { type: 'nondeterminism', message: expect.stringMatching(/^replay diverged at seq 0: the code ran transaction 'debit'/) } });
+    expect(await rows(db, id)).toEqual([]);
+  });
 
   test('durable calls inside the function are refused, and so is a connection already in a transaction', { timeout: 60_000 }, async ({ db, python }) => {
     await python.worker(WORKER);

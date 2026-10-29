@@ -57,6 +57,9 @@ end $$;
 --              "message", "seq", "kind", "name"}. The caller's transaction rolls back, so the engine
 --              can't quarantine from here: roll back, then call quarantine with that error.
 -- It ends no attempt and records no response: a repeat of a call that committed answers exists.
+-- So the same call made again in a new transaction, with that transaction's own id and rolled back
+-- afterwards, tells whether a COMMIT whose outcome is unknown committed (exists) or not (stored): it
+-- takes the task's row lock, which that COMMIT holds while it is in flight, so it answers after it.
 create function ripresa_v1.transaction_checkpoint(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text, p_value jsonb, p_xact_id xid8)
 returns table (status text, value jsonb)
