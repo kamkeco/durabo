@@ -7,9 +7,9 @@ Status: reviewed core specification, epic E02; the E06 and E09 parts (I2's resol
 - where possible, a **SQL check**: a query over the engine's tables that returns the violating rows, so it passes when it returns nothing. The E15 workbench runs every state check after each scenario and at random points during fault injection; history checks need the workbench's own records;
 - the **TLA+ property** that model-checks it (see [`specs/`](../../specs/)).
 
-**Executable form.** Every check that needs nothing but the engine's tables and one snapshot is also in [`invariant-catalog.ts`](invariant-catalog.ts), a drop-in replacement for the workbench's `e2e/support/invariant-catalog.ts` (branch `ws/workbench`), with ids `I1`, `I2`, `I4`, `I5`, `I8` and `S`, and the E06 checks `I2r` and `I3`, which the workbench skips until E06's tables exist. Those queries were run against the engine at 93add9e (and `I2r` and `I3` against `ws/waits` at 27478fd) on PostgreSQL 17: none returned a row after a scenario covering claim, checkpoints, complete, retry, sleep, release, cancellation, expiry, quarantine and resume, and each returned rows once a matching corruption was injected (the E02 review triggered `I1` check 1 and `I4` check 3, which the first run hadn't). Left out of the catalog: checks that need the workbench's records (I1's call log, I2 immutability, I3's message cardinality, I6), checks that compare with the checking session's clock (the first I4 query), and I7, whose tables don't exist yet.
+**Executable form.** Every check that needs nothing but the engine's tables and one snapshot is also in [`invariant-catalog.ts`](invariant-catalog.ts), a drop-in replacement for the workbench's `e2e/support/invariant-catalog.ts`, with ids `I1`, `I2`, `I4`, `I5`, `I8` and `S`, and the E06 checks `I2r`, `I3` and `I8w`, which the workbench skips until E06's tables exist. [`catalog-evidence.sh`](catalog-evidence.sh) runs them against real installs of `main` (88c1ca3, the engine core with the hot path) and `ws/waits` (cab578e) on PostgreSQL 17, with the core before the hot path merged (a870110) as the claim race's negative control: legal workloads (claim, checkpoints, sleep, reclaim, complete, fail, resume, an open and a resolved receive, a step committed before an earlier receive registers, a drop and a resume at one fixed clock reading, a child wait opened and resolved, a queued message, a retry followed by `continue_as_new`) leave every query empty (16 legal snapshots), and each of 26 kinds of injected corruption (35 injections in all) makes its query return rows, with no query raising. The claim race that made `I4` check 1 report a legal claim on the core before the hot path merged leaves it empty on `main` (I4). Run with `CATALOG` set to f691437's catalog, the same script fails 24 of its expectations: every reproduction of the re-review's F3, F6 and F11. **Wiring is an integration step still to do:** `main`'s `e2e/support/invariant-catalog.ts` exports an empty list, and the workbench's fixture imports that file, so nothing runs this catalog after a scenario until someone copies it there and every branch's suite passes with it. Left out of the catalog: checks that need the workbench's records (I1's call log, I2 immutability, I3's message cardinality, I6), checks that compare with the checking session's clock (the first I4 query), and I7, whose tables don't exist yet.
 
-Table and column names follow the engine's schema on `ws/engine-core` (commit 93add9e, `sql/ripresa/050_tables.sql`) and stay **provisional** until it is merged: `ripresa.tasks (id, state, epoch, failures, max_attempts, run_at, lease_token, worker_id, cancel_requested, result, error, finished_at, …)`, `ripresa.leases (task_id, expires_at)`, `ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome, error)`, `ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)`, with E06's `written_by` (I2), and `ripresa.audit (task_id, action, actor, at, details, …)`. E06's tables are those of `ws/waits` (27478fd); E09's are placeholders. Every SQL check assumes retention (T22) hasn't deleted rows since the scenario started.
+Table and column names follow the engine core's schema on `main` (`sql/ripresa/050_tables.sql`, `055_attempt_responses.sql`): `ripresa.tasks (id, state, epoch, failures, max_attempts, run_at, lease_token, worker_id, cancel_requested, result, error, finished_at, …)`, `ripresa.leases (task_id, expires_at)`, `ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome, error, and the response record: lease_token, operation, request_hash, response_status, response_at)`, `ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)`, with E06's `written_by` (I2), and `ripresa.audit (id, at, actor, on_behalf_of, action, task_id, details)`. E06's tables are those of `ws/waits` (2dbd74f); E09's are placeholders. Every SQL check assumes retention (T22) hasn't deleted rows since the scenario started.
 
 ## Summary
 
@@ -22,7 +22,7 @@ Table and column names follow the engine's schema on `ws/engine-core` (commit 93
 | I5 | epochs only increase; suspending or releasing never uses up a retry | state + step | yes | `LeaseFencing!EpochMonotonic`, `LeaseFencing!FailuresCountOnlyFailures` |
 | I6 | a committed task is never lost; a rolled-back enqueue never becomes visible | history + liveness | with workbench records | `LeaseFencing!EventuallyTerminal`, `ChildCancel!CascadeTerminates` |
 | I7 | flow-control slots are never over-allocated, belong to an attempt, and are freed by the first reaper pass that can lock a dead holder's row (E09, provisional) | state + history + liveness | yes (E09 tables) | `FlowSlots!SlotsNeverOverAllocated`, `FlowSlots!SlotsOwnedByAttempts`, `FlowSlots!EligibleSlotFreedInPass`, `FlowSlots!ExpiredSlotEventuallyFreed` |
-| I8 | every accepted value can be processed by every conforming SDK | state | yes | none: tested by E14 |
+| I8 | every accepted value can be processed by every conforming SDK | state | yes (E06's messages and child records: `I8w`) | none: tested by E14 |
 | S1–S6 | state predicates of [state-machine §3](state-machine.md#3-states) | state | yes | `LeaseFencing!StatePredicates` |
 
 ## I1 · One live lease, and only the current epoch writes
@@ -30,9 +30,9 @@ Table and column names follow the engine's schema on `ws/engine-core` (commit 93
 **Statement.** For every task, at every commit:
 
 1. at most one attempt has outcome `running`, and one does exactly when the task is `running`; its epoch is the task's `epoch`;
-2. every transition that requires the lease (state-machine §5) commits only if, under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`ripresa.leases.expires_at`) is later than `ripresa.fence_now()`, the database time sampled after that lock was taken;
+2. every write that requires the lease (state-machine §5: a transition, a checkpoint, a renewal) commits only if the whole fence holds at one sample: under the task row lock, `state = 'running'`, the caller's epoch and token equal the row's, and the lease expiry (`ripresa.leases.expires_at`) is later than `ripresa.fence_now()`, the database time sampled after that lock was taken. A call whose statement began while the lease was live, but which got the lock after the expiry, fails like one that began after it. Time that passes after a sample that passed doesn't revoke the transaction: it holds the row lock that any takeover needs;
 3. a takeover (a claim at epoch `e + 1`) is only possible after a transition out of `running` for epoch `e` has committed;
-4. on a database clock that doesn't run backwards, expired authority never revives: once `fence_now()` has passed a lease's expiry, no renewal extends it, so every lease-owned call whose statement starts after the expiry returns `lease_lost`.
+4. on a database clock that doesn't run backwards, expired authority never revives: once `fence_now()` has passed a lease's expiry, no renewal extends it and no call writes under it again. Every lease-owned call whose fence fails returns `lease_lost` (`lost` in `renew`) and writes nothing, with one exception (OI-15): an exact repeat of a call that ended the attempt before the expiry (the same task, epoch, token and operation, with arguments equal as `jsonb`) gets that call's recorded answer, a read-only acknowledgement that writes nothing and grants no authority. Any other call, a repeat with other arguments included, gets `lease_lost`.
 
 Several workers may *run* the same task at once: a worker cut off by a partition keeps executing after its lease has gone (see [failure-model](failure-model.md)). I1 says only one of them can *change* the task; the others' calls return `lease_lost` and write nothing.
 
@@ -55,7 +55,7 @@ WHERE (t.state = 'running') IS DISTINCT FROM (a.task_id IS NOT NULL)
    OR a.epoch IS DISTINCT FROM CASE WHEN t.state = 'running' THEN t.epoch END;
 ```
 
-For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lease_token)`, arguments and result. After a run, every call that returned something other than `lease_lost` must have used the epoch current when it committed, or (OI-15, built on `ws/engine-core` d2ddee5) be a replayed acknowledgement: a retry with the same token, operation and arguments as a call that committed, whose reply repeats that call's response exactly and which wrote nothing. Every other call made with an older epoch must have returned `lease_lost`. Neither may change the task row or the checkpoints (compare `xmin` and the checkpoint set before and after). For (4) the workbench also records each call's start time on the database clock and the lease expiry in force then: a call that started at or after that expiry must have returned `lease_lost`.
+For (2) the workbench logs every lease-owned call with its `(task_id, epoch, lease_token)`, arguments and result. After a run, every call that returned something other than `lease_lost` must have used the epoch current when it committed, or (OI-15, built in the engine core) be a replayed acknowledgement: a repeat with the same token and operation as a call that ended the attempt, with arguments equal as `jsonb`, whose reply repeats that call's response exactly and which wrote nothing. Every other call made with an older epoch must have returned `lease_lost`. Neither may change the task row or the checkpoints (compare `xmin` and the checkpoint set before and after). For (4) the workbench also records each call's start time on the database clock and the lease expiry in force then (the last one a committed claim or renewal set): a call that started at or after that expiry must have returned `lease_lost` or such an acknowledgement; and every timestamp a committed call wrote (a checkpoint's `created_at`, an attempt's `ended_at`, a renewal's new expiry less its `lease_ms`) must fall before the expiry in force when it committed, which catches a call that began while the lease was live and committed after waiting past the expiry. `LeaseFencing` checks both halves (`ExpiredCallsFail`), with the broken variants `LeaseFencingStaleCall` (the fence tested on the statement's start), `LeaseFencingReplayLoose` (a repeat matched on its operation alone) and `LeaseFencingReplayWrites` (a matched repeat runs its transition again).
 
 ## I2 · Checkpoints are fenced, or resolve one registered wait
 
@@ -80,20 +80,20 @@ WHERE c.written_by = 'holder'
        OR c.created_at < a.started_at
        OR c.created_at > coalesce(a.ended_at, 'infinity'));
 
--- A resolver row that doesn't resolve exactly one registration of its epoch: the attempt
--- of that epoch didn't end `waiting`, or ended after the row was written; one of its holder
--- rows sits at or after the row's seq (a wait is its attempt's last operation); another
--- resolver row has the same epoch; or a wait at that epoch or seq is still open.
-SELECT c.task_id, c.seq, c.epoch
+-- A resolver row that isn't a wait outcome for the attempt of its epoch (catalog I2r, a
+-- partial check): not a wait kind; that attempt didn't end `waiting`, or ended it on an
+-- operation that registers another kind (`receive` for receive, `wait_tasks` for wait), or
+-- ended after the row was written; another resolver row has the same epoch; or a wait at
+-- that epoch or seq is still open.
+SELECT c.task_id, c.seq, c.kind, c.epoch
 FROM ripresa.checkpoints c
 LEFT JOIN ripresa.attempts a ON a.task_id = c.task_id AND a.epoch = c.epoch
 WHERE c.written_by = 'resolver'
-  AND (a.task_id IS NULL
+  AND (c.kind NOT IN ('receive', 'wait')
+       OR a.task_id IS NULL
        OR a.outcome IS DISTINCT FROM 'waiting'
+       OR a.operation IS DISTINCT FROM CASE c.kind WHEN 'receive' THEN 'receive' ELSE 'wait_tasks' END
        OR c.created_at < a.ended_at
-       OR EXISTS (SELECT 1 FROM ripresa.checkpoints h
-                  WHERE h.task_id = c.task_id AND h.epoch = c.epoch
-                    AND h.written_by = 'holder' AND h.seq >= c.seq)
        OR EXISTS (SELECT 1 FROM ripresa.checkpoints r
                   WHERE r.task_id = c.task_id AND r.epoch = c.epoch
                     AND r.written_by = 'resolver' AND r.seq <> c.seq)
@@ -105,7 +105,7 @@ SELECT task_id, seq, written_by FROM ripresa.checkpoints
 WHERE written_by IS NULL OR written_by NOT IN ('holder', 'resolver');
 ```
 
-The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open. After the wait is resolved its `seq` is no longer stored apart from the row itself, so the query checks it indirectly: no holder row of the registering attempt at or after it, and at most one resolver row per registering epoch. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both.
+The resolver query reads E06's `ripresa.waits (task_id, seq, epoch, …)`, which holds a wait exactly while it is open, and the response record E06 leaves on the registering attempt (`operation`, OI-15). It is a **partial** check of "exactly one registration": once the wait resolves, its registration's `seq` and name are stored nowhere but the row itself, so the query can't confirm that the row sits at the registered `seq` under the registered name (a resolver row moved to another `seq` of the same kind passes). It checks what is durable: the kind against the operation that registered it, the epoch, that the row was written at or after that attempt ended, and at most one resolver row per registering epoch. It makes no assumption about the holder rows of that epoch: concurrent durable calls get their `seq` in program order but commit in any order (coordinator, concurrent durable calls), so a step at `seq` 1 can commit before the receive at `seq` 0 registers. Retaining the registration's `seq` and name after resolution (on the attempt, say) would make the check whole; that is E06's to decide. On an engine without the `written_by` column (the core, before E06), every row is a holder row; the catalog reads the column as `coalesce(to_jsonb(c)->>'written_by', 'holder')` so that the same query runs on both.
 
 Immutability: snapshot `ripresa.checkpoints` into `saved` before a fault-injection run and check afterwards that no saved row changed or disappeared while its task still exists:
 
@@ -136,7 +136,7 @@ Only a `waiting` task has an open wait, and it has exactly one: the one its late
 
 **Kind.** History (1, 4); state (2's consistency, 3); liveness (5).
 
-**SQL check**, against E06's tables on `ws/waits` (27478fd; provisional until E06 is merged and revalidates them): `ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open, and `ripresa.messages (task_id, topic, position, payload, …)`, the messages not yet received. A resolved wait leaves no row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once.
+**SQL check**, against E06's tables on `ws/waits` (2dbd74f; provisional until E06 is merged and revalidates them): `ripresa.waits (task_id, seq, kind, name, epoch, topic, children, mode, deadline_at, …)`, one row per task, which exists exactly while the wait is open; `ripresa.messages (task_id, topic, position, payload, …)`, the messages not yet received; and `ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at, recorded)`, what a child wait recorded when it resolved, one row per child in the caller's order (mode `all`) or the winner (mode `first`), immutable. A resolved wait leaves no `waits` row behind; its outcome is the checkpoint at its `seq`, a resolver row (I2) unless it resolved at once, and a child wait's outcome `{"outcome": "value", "value": {"mode": "all", "count"}}` or `{"mode": "first", "count": 1, "index"}` points at its rows.
 
 ```sql
 -- A waiting task without its wait, a wait on a task that isn't waiting, or a wait
@@ -150,13 +150,23 @@ WHERE (t.state = 'waiting') IS DISTINCT FROM (w.task_id IS NOT NULL)
        AND (w.epoch IS DISTINCT FROM t.epoch OR a.outcome IS DISTINCT FROM 'waiting'));
 
 -- An open wait whose seq already has a checkpoint (resolved but not closed), or a lost
--- wake-up: a queued message on the very topic an open receive waits for.
+-- wake-up: a queued message on the very topic an open receive waits for, or an open child
+-- wait whose condition holds (all: every child is a final task; first: one is). A child
+-- retention deleted counts as unfinished, so it never makes a false alarm.
 SELECT w.task_id, w.seq FROM ripresa.waits w
 WHERE EXISTS (SELECT 1 FROM ripresa.checkpoints c
               WHERE c.task_id = w.task_id AND c.seq = w.seq)
    OR (w.kind = 'receive'
        AND EXISTS (SELECT 1 FROM ripresa.messages m
-                   WHERE m.task_id = w.task_id AND m.topic = w.topic));
+                   WHERE m.task_id = w.task_id AND m.topic = w.topic))
+   OR (w.kind = 'wait' AND w.mode = 'all'
+       AND NOT EXISTS (SELECT 1 FROM unnest(w.children) AS ch(id)
+                       LEFT JOIN ripresa.tasks c ON c.id = ch.id
+                       WHERE c.state IS NULL OR c.state NOT IN ('succeeded', 'failed', 'cancelled')))
+   OR (w.kind = 'wait' AND w.mode = 'first'
+       AND EXISTS (SELECT 1 FROM unnest(w.children) AS ch(id)
+                   JOIN ripresa.tasks c ON c.id = ch.id
+                   WHERE c.state IN ('succeeded', 'failed', 'cancelled')));
 
 -- A wait outcome that is null, not one of the three, or doesn't match its value.
 SELECT task_id, seq, value FROM ripresa.checkpoints
@@ -166,24 +176,66 @@ WHERE kind IN ('receive', 'wait')
        OR value->>'outcome' NOT IN ('value', 'timeout', 'cancelled')
        OR (value->>'outcome' = 'value') <> (value ? 'value'));
 
--- A registration that ended with no outcome other than by a drop (T11d): its attempt
--- ended `waiting`, the wait isn't open, no resolver row carries its epoch, and the task
--- has neither been dropped into quarantined, failed or cancelled, nor resumed since, nor
--- continued as new (which deletes its checkpoints).
-SELECT a.task_id, a.epoch FROM ripresa.attempts a
-JOIN ripresa.tasks t ON t.id = a.task_id
-WHERE a.outcome = 'waiting'
-  AND NOT EXISTS (SELECT 1 FROM ripresa.waits w
-                  WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
-  AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
-                  WHERE c.task_id = a.task_id AND c.epoch = a.epoch
-                    AND c.written_by = 'resolver')
-  AND t.state NOT IN ('quarantined', 'failed', 'cancelled')
-  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r
-                  WHERE r.task_id = a.task_id AND r.action = 'resume' AND r.at > a.ended_at)
-  AND NOT EXISTS (SELECT 1 FROM ripresa.attempts s
-                  WHERE s.task_id = a.task_id AND s.outcome = 'succeeded' AND s.epoch > a.epoch);
+-- Registrations that ended with no outcome other than by a drop (T11d). Unresolved: the
+-- attempt ended `waiting`, no wait is open at its epoch, no resolver row carries it, and no
+-- later continue_as_new deleted its checkpoints. Each must be a drop the task still shows
+-- (quarantined, failed or cancelled at that epoch) or one a resume followed. A resume audit
+-- row that records the task's epoch pairs with its drop exactly; without one, a task may have
+-- no more unresolved registrations than resumes, plus one while it shows its drop.
+SELECT u.task_id, u.state, u.unresolved, u.unpaired, r.resumes
+FROM (SELECT a.task_id, t.state, count(*) AS unresolved,
+             count(*) FILTER (WHERE NOT (
+               (t.state IN ('quarantined', 'failed', 'cancelled') AND t.epoch = a.epoch)
+               OR EXISTS (SELECT 1 FROM ripresa.audit x
+                          WHERE x.task_id = a.task_id AND x.action = 'resume'
+                            AND x.details -> 'epoch' = to_jsonb(a.epoch)))) AS unpaired
+      FROM ripresa.attempts a
+      JOIN ripresa.tasks t ON t.id = a.task_id
+      WHERE a.outcome = 'waiting'
+        AND NOT EXISTS (SELECT 1 FROM ripresa.waits w
+                        WHERE w.task_id = a.task_id AND w.epoch = a.epoch)
+        AND NOT EXISTS (SELECT 1 FROM ripresa.checkpoints c
+                        WHERE c.task_id = a.task_id AND c.epoch = a.epoch
+                          AND c.written_by = 'resolver')
+        AND NOT EXISTS (SELECT 1 FROM ripresa.attempts s
+                        WHERE s.task_id = a.task_id AND s.epoch > a.epoch
+                          AND s.outcome = 'succeeded' AND s.operation = 'continue_as_new')
+      GROUP BY a.task_id, t.state) u
+CROSS JOIN LATERAL (SELECT count(*) AS resumes, bool_and(x.details ? 'epoch') AS paired
+                    FROM ripresa.audit x
+                    WHERE x.task_id = u.task_id AND x.action = 'resume') r
+WHERE CASE WHEN r.resumes = 0 OR r.paired THEN u.unpaired > 0
+           ELSE u.unresolved > r.resumes
+                + CASE WHEN u.state IN ('quarantined', 'failed', 'cancelled') THEN 1 ELSE 0 END
+      END;
+
+-- A child wait's records that don't match its outcome: a value outcome whose rows aren't
+-- exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
+-- such outcome; a recorded child that is still a task but not the waiter's child; a
+-- recorded failure without its error, or a result on a child that didn't succeed.
+WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM ripresa.checkpoints
+            WHERE kind = 'wait' AND value ->> 'outcome' = 'value'),
+     rs AS (SELECT task_id, seq, count(*) AS n, min(idx) AS lo, max(idx) AS hi
+            FROM ripresa.wait_results GROUP BY task_id, seq)
+SELECT coalesce(cw.task_id, rs.task_id) AS task_id, coalesce(cw.seq, rs.seq) AS seq
+FROM cw FULL JOIN rs ON rs.task_id = cw.task_id AND rs.seq = cw.seq
+WHERE cw.task_id IS NULL
+   OR CASE
+        WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
+          coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
+          AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
+        WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
+          cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
+        ELSE false END IS NOT TRUE
+UNION ALL
+SELECT r.task_id, r.seq FROM ripresa.wait_results r
+LEFT JOIN ripresa.tasks ch ON ch.id = r.child_id
+WHERE (ch.id IS NOT NULL AND ch.parent_id IS DISTINCT FROM r.task_id)
+   OR (r.state = 'failed' AND r.error IS NULL)
+   OR (r.result IS NOT NULL AND r.state <> 'succeeded');
 ```
+
+The fourth query places resets and drops by epochs and counts, never by time. Equal clock samples are legal (a fixed `ripresa.fake_now`, or a microsecond clock that doesn't advance), and audit rows carry `ripresa.now()`, the statement's start, so a resume issued in a statement that began before the drop it follows would carry an earlier time than the drop. The engine's resume audit row records the state it left and the count it cleared but not the task's epoch; until it does, the count form applies, which a corruption can hide behind an unrelated resume of the same task (a resume after a failure, say). Recording the epoch at resume, E03's to decide, makes it exact.
 
 Message cardinality, I3(4), is a history check: `receive` deletes the message it takes and keeps its payload only as its checkpoint, so no snapshot shows a message twice. The workbench records each send (target, topic, `position`) and each receive's checkpoint, and checks both directions: each sent message is received by at most one wait, and each received value came from exactly one sent message (the inverse provenance). Making that a plain query needs the receive's checkpoint to record the message's `position`, which E06 should consider when its tables settle.
 
@@ -191,11 +243,13 @@ pgtask's protection against lost wake-ups is an undocumented foreign-key lock, a
 
 **Isolation.** The lock alone is enough only under READ COMMITTED, where the statement that reads the mailbox or the children starts after the lock was granted. Under REPEATABLE READ or SERIALIZABLE a transaction reads through a snapshot taken at its first statement, possibly before it got the lock, and a lock without a write lets that stale snapshot act: the E06 review reproduced a permanent lost wake-up this way. The engine's rule, for every isolation level: **every operation that can affect a wait writes the waiting task's row before it reads what the wait depends on** (the mailbox, the children, the wait itself). Then, under REPEATABLE READ or SERIALIZABLE, a transaction whose snapshot predates another's write to that row fails with `40001` instead of acting on it, and the caller retries. `WaitMailbox` and `ChildCancel` model row locks and READ COMMITTED statement snapshots only; they say nothing about the other levels (traceability).
 
-E06's decisions refine this (coordinator, `epics/STATUS.md`): a wait on all children records each child's final state, result and error as of the resolution, one row per child in the caller's order and immutable afterwards, and a wait on the first child records its winner the same way; retention keeps a finished child while its parent isn't final and no resolved wait of the parent has recorded its outcome, so a recorded child result never points at a deleted row, and a missing child is an error, never a null success. The checks above will follow E06's final tables.
+E06's decisions refine this (coordinator, `epics/STATUS.md`): a wait on all children records each child's final state, result and error as of the resolution, one row per child in the caller's order and immutable afterwards, and a wait on the first child records its winner the same way. Those records are snapshots, so they are what lets retention delete the child afterwards: retention keeps a finished task while its parent isn't final and no resolved wait of the parent has recorded it, and while it has any descendant (`ws/waits` keeps a task while any child row of it exists, and while its cascade is pending); a recorded child result may outlive its child, and a later wait over a deleted child reads the parent's most recent record of it (by `recorded`). A child that is gone without a record is an error, never a null success. The checks above follow `ws/waits` at 2dbd74f and will follow E06's final tables.
 
 ## I4 · Nothing runs before its time
 
-**Statement.** A task is claimed only from `ready`; it becomes `ready` only when `run_at <= ripresa.fence_now()`, sampled under its row lock (T01, T02, T06, T08, T09, T11a, T11b, T21); and a claim samples its attempt's `started_at` the same way, after locking the row. So, on a database clock that doesn't run backwards, no attempt starts before the `run_at` in force. After a durable sleep, no durable operation after the sleep's `seq`, and no completion, commits before the stored `wake_at`. Worker clocks play no part (design rule 5).
+**Statement.** A task is claimed only from `ready`; it becomes `ready` only when `run_at <= ripresa.fence_now()`, sampled under its row lock (T01, T02, T06, T08, T09, T11a, T11b, T21); and a claim samples its attempt's `started_at` the same way, after locking the row. So, on a database clock that doesn't run backwards, no attempt starts before the `run_at` in force. After a durable sleep, no later attempt writes a checkpoint, and the task doesn't complete, before the stored `wake_at`, unless an administrator's resume made it ready earlier (a replayed sleep then suspends again until the same time, T8). Worker clocks play no part (design rule 5).
+
+**Built.** The lease-owned calls sample after their lock, and so does the claim since the hot path merged into `main` (2694f19): it samples `fence_now()` after each row lock (contract §7, the claimed row's `now` column). Before that, the engine core's claim computed `started_at`, the lease and the attempt deadline from `ripresa.now()`, the statement's start, so a claim whose statement began before a promotion and took the task after it recorded `started_at` before `run_at`, and check 1 reported a legal claim. `catalog-evidence.sh` runs that race on both: one row on a870110, the core before the merge, and none on `main`. `enqueue` has no task row to lock: it judges an idempotency reservation's liveness with `fence_now()` after the reservation's lock and computes `run_at` from the statement's time, which only makes a task due earlier than a post-lock time would, never runnable before its `run_at`.
 
 A backward jump of the database clock breaks this as the clock reads, though not in elapsed time: a task that became `ready` before a jump of *d* can be claimed at a reading up to *d* before its `run_at`, because a claim doesn't test `run_at` again, and the checks below then report it (failure-model, clock jumps).
 
@@ -213,24 +267,42 @@ SELECT t.id AS task_id, t.run_at, a.started_at FROM ripresa.tasks t
 JOIN ripresa.attempts a ON a.task_id = t.id AND a.epoch = t.epoch
 WHERE t.state = 'running' AND a.started_at < t.run_at;
 
--- Work after a sleep that committed before the wake time (checks 2 and 3).
-SELECT s.task_id, s.seq AS sleep_seq, c.seq FROM ripresa.checkpoints s
-JOIN ripresa.checkpoints c ON c.task_id = s.task_id AND c.seq > s.seq
-WHERE s.kind = 'sleep' AND c.created_at < (s.value->>'wake_at')::timestamptz;
+-- A sleep's stored wake time, or NULL when the value is malformed: jsonpath's datetime() in
+-- silent mode yields nothing instead of raising (PostgreSQL 13 and later). Strict mode, so
+-- an array isn't unwrapped; only a time with a zone or offset counts.
+CREATE TEMP VIEW sleeps AS
+SELECT task_id, seq, epoch, value,
+       (jsonb_path_query_first(value,
+          'strict $.wake_at.datetime() ? (@.type() == "timestamp with time zone")', '{}', true)
+        #>> '{}')::timestamptz AS wake_at
+FROM ripresa.checkpoints WHERE kind = 'sleep';
 
-SELECT s.task_id, s.seq AS sleep_seq FROM ripresa.checkpoints s
+-- A checkpoint of a later attempt written before the wake time (check 2), for a task no
+-- resume has let run before it.
+SELECT s.task_id, s.seq AS sleep_seq, c.seq FROM sleeps s
+JOIN ripresa.checkpoints c ON c.task_id = s.task_id AND c.seq > s.seq AND c.epoch > s.epoch
+WHERE c.created_at < s.wake_at
+  AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume');
+
+-- Success before the wake time (check 3).
+SELECT s.task_id, s.seq AS sleep_seq FROM sleeps s
 JOIN ripresa.tasks t ON t.id = s.task_id
-WHERE s.kind = 'sleep' AND t.state = 'succeeded'
-  AND t.finished_at < (s.value->>'wake_at')::timestamptz;
+WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at;
+
+-- A sleep value that isn't exactly {"wake_at": <time with a zone>} within the profile (check 4).
+SELECT task_id, seq, value FROM sleeps
+WHERE wake_at IS NULL
+   OR CASE WHEN jsonb_typeof(value) = 'object' THEN value - 'wake_at' <> '{}'::jsonb ELSE true END
+   OR wake_at < '1970-01-01T00:00:00Z' OR wake_at > '9999-12-31T00:00:00Z';
 ```
 
-All three timestamp checks compare `fence_now()` samples taken under the task's row lock, so they hold on a monotonic database clock and can report false violations after a backward jump. The sleep checks also assume sequential code: an SDK that runs durable operations concurrently can start a later `seq` beside a sleep.
+The catalog inlines `sleeps` into each query. A malformed stored sleep is a violation row of check 4, never an error that stops the other checks (the engine itself quarantines such a task with `corrupt_checkpoint` when `sleep` replays it). All three timestamp checks compare `fence_now()` samples taken under the task's row lock (with the claim caveat above for check 1), so they hold on a monotonic database clock and can report false violations after a backward jump. Check 2 compares only checkpoints of later attempts: durable calls made beside a sleep get later `seq`s but may commit before it in its own attempt (concurrent durable calls), and after a resume that let the task run before the wake time, beside the replayed sleep that suspends again; a task ever resumed is left out of check 2 for that reason.
 
 ## I5 · Epochs only increase; suspensions are free
 
 **Statement.** `epoch` increases by exactly one per claim and never decreases, not even on resume; a task's attempts have epochs `1..epoch` without gaps. Release, sleep, wait, cancellation and quarantine never change the budget counters, and a task that can still run is inside its budget:
 
-- **Today** (engine at 93add9e): `failures` equals the number of attempts that ended `failed` or `lost` since the last resume, which sets it to 0 (T19), and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records the count it cleared in its audit row, so the attempts before the last resume are accounted for by the sum of those counts.
+- **Today** (engine core on `main`): `failures` equals the number of attempts that ended `failed` or `lost` since the last reset: a resume, which sets it to 0 (T19), or E06's `continue_as_new`, which does the same while keeping the attempts, and a task in `scheduled`, `ready`, `held`, `running` or `waiting` has `failures < max_attempts`. Each resume records the count it cleared in its audit row, so the attempts before the last resume are accounted for by the sum of those counts.
 - **Planned** (revised OI-14, not implemented yet): `failures` counts the attempts that ended `failed`, and `losses` those that ended `lost`, both since the last reset: with an epoch above `reset_epoch`, the epoch at the last resume (0 before any). Such a task has `failures < max_attempts` and `losses < max_losses`, and `failures + losses <= epoch - reset_epoch`.
 
 **Kind.** State; step for monotonicity.
@@ -245,13 +317,29 @@ LEFT JOIN (SELECT task_id, count(*) AS n, min(epoch) AS lo, max(epoch) AS hi
 WHERE coalesce(a.n, 0) <> t.epoch OR coalesce(a.hi, 0) <> t.epoch
    OR (a.n > 0 AND a.lo <> 1);
 
--- Today: failures isn't the failed and lost attempts less the counts the resumes cleared.
-SELECT t.id FROM ripresa.tasks t
-WHERE t.failures <>
-      (SELECT count(*) FROM ripresa.attempts a
-       WHERE a.task_id = t.id AND a.outcome IN ('failed', 'lost'))
-    - (SELECT coalesce(sum((r.details->>'failures')::bigint), 0) FROM ripresa.audit r
-       WHERE r.task_id = t.id AND r.action = 'resume');
+-- Today: failures isn't the failed and lost attempts since the last continue_as_new (E06),
+-- less the counts the resumes since then cleared; or a resume row lacks its count. A resume
+-- row that records the task's epoch is placed by it; without one, the count must lie in the
+-- range every placement allows (exact without a continue_as_new or without resumes).
+SELECT t.id FROM
+  (SELECT x.*, (SELECT max(s.epoch) FROM ripresa.attempts s
+                WHERE s.task_id = x.id AND s.outcome = 'succeeded'
+                  AND s.operation = 'continue_as_new') AS cut
+   FROM ripresa.tasks x) t
+CROSS JOIN LATERAL (
+  SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
+            AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)) AS counted,
+         coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
+         coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
+         coalesce(bool_or(z.cleared IS NULL), false) AS malformed
+  FROM (SELECT CASE WHEN jsonb_typeof(r.details -> 'failures') = 'number'
+                    THEN (r.details ->> 'failures')::numeric END AS cleared,
+               CASE WHEN jsonb_typeof(r.details -> 'epoch') = 'number'
+                    THEN (r.details ->> 'epoch')::numeric END AS epoch
+        FROM ripresa.audit r WHERE r.task_id = t.id AND r.action = 'resume') z) k
+WHERE k.malformed
+   OR t.failures > k.counted - k.sure
+   OR t.failures < k.counted - k.sure - k.maybe;
 
 -- Planned: each counter is its own outcome since reset_epoch.
 SELECT t.id FROM ripresa.tasks t
@@ -266,7 +354,7 @@ WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
   AND failures >= max_attempts;
 ```
 
-The catalog picks the planned form when `tasks` has a `reset_epoch` column, and today's otherwise. Before this check, any resume in a task's history disabled the comparison for good; deriving the count from the audit rows keeps it on.
+The catalog picks the planned form when `tasks` has a `reset_epoch` column, and today's otherwise. Before this check, any resume in a task's history disabled the comparison for good; deriving the count from the audit rows keeps it on. Every reset is derived from durable records, none from time: a resume from its audit row and the count it cleared, and a `continue_as_new` (E06), which ends its attempt `succeeded` and sets `failures = 0` while the attempts stay, from that attempt's response record (`operation = 'continue_as_new'`). Audit rows carry the statement's time, so a resume isn't placed against a `continue_as_new` by time; until resume records the task's epoch, a task with both is checked against a range rather than one number. The planned form needs `continue_as_new` to set `reset_epoch` too.
 
 Monotonicity: the workbench samples `(task_id, epoch)` repeatedly and checks no sample is lower than an earlier one.
 
@@ -365,7 +453,7 @@ WITH pol (field, row_id, p) AS (
   UNION ALL SELECT 'queues.default_retry', name, default_retry FROM ripresa.queues
 )
 SELECT field, row_id FROM pol
-WHERE NOT CASE
+WHERE CASE
   WHEN jsonb_typeof(p) IS DISTINCT FROM 'object' THEN false
   WHEN p = '{"kind": "none"}' THEN true
   WHEN p->>'kind' = 'fixed' THEN
@@ -379,7 +467,7 @@ WHERE NOT CASE
           && @.base_ms >= 0 && @.base_ms <= 604800000 && @.factor >= 1 && @.factor <= 10
           && @.max_ms == @.max_ms.floor() && @.max_ms >= 0 && @.max_ms <= 604800000
           && @.jitter >= 0 && @.jitter <= 1)', '{}', true)
-  ELSE false END;
+  ELSE false END IS NOT TRUE;
 
 -- Queue settings.
 SELECT name FROM ripresa.queues
@@ -400,7 +488,32 @@ WHERE queue !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
    OR NOT coalesce(progress_ms, 0) BETWEEN 0 AND 3153600000000;
 ```
 
-The catalog adds checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected. Not covered yet: E06's message payloads and wait names, which join the first query when E06's tables settle, and E09's limits.
+The catalog adds checkpoint names (1–255 bytes). `priority` needs no check: its `smallint` column holds exactly the profile's range. Depth counts containers: `{"a": [1]}` has depth 2, so a container at `.**` level 64 is the 65th and is rejected.
+
+E06's stored values outside checkpoints (catalog `I8w`, provisional, needs `ripresa.messages` and `ripresa.wait_results`): a queued message must fit the profile in the form a `receive` stores it, `{"outcome": "value", "value": <payload>}`, 31 bytes and one level more (`send` checks exactly that), and a recorded child's result and error follow the task's rules:
+
+```sql
+WITH vals (field, row_id, val, max_bytes, max_depth) AS (
+  SELECT 'messages.payload', task_id::text || '/' || topic || '/' || position, payload, 1048545, 63
+  FROM ripresa.messages
+  UNION ALL SELECT 'wait_results.result', task_id::text || '/' || seq || '/' || idx, result, 1048576, 64
+  FROM ripresa.wait_results WHERE result IS NOT NULL
+  UNION ALL SELECT 'wait_results.error', task_id::text || '/' || seq || '/' || idx, error, 65536, 64
+  FROM ripresa.wait_results WHERE error IS NOT NULL
+)
+SELECT field, row_id FROM vals
+WHERE octet_length(val::text) > max_bytes
+   OR CASE WHEN max_depth = 63
+        THEN jsonb_path_exists(val, 'strict $.**{63 to last} ? (@.type() == "object" || @.type() == "array")')
+        ELSE jsonb_path_exists(val, 'strict $.**{64 to last} ? (@.type() == "object" || @.type() == "array")') END
+   OR jsonb_path_exists(val, 'strict $.** ? (@.type() == "number" && (@ > 9007199254740991 || @ < -9007199254740991))');
+
+SELECT task_id, seq, idx FROM ripresa.wait_results
+WHERE error IS NOT NULL AND (jsonb_typeof(error->'type') IS DISTINCT FROM 'string'
+                             OR jsonb_typeof(error->'message') IS DISTINCT FROM 'string');
+```
+
+Not covered yet: wait names and topics (E06 validates them on write), and E09's limits.
 
 The engine at 93add9e accepted fractional numbers beyond 2⁵³ − 1 up to the double range (it tested a number's scale, not its magnitude, so `9007199254740992.0` passed), and an SDK's decode and encode turned such a value into one that `complete` rejects. The profile above is the coordinator's decision; `ws/engine-core` enforces it from d2ddee5 (larger exact numbers go as strings), and the SDKs' conformance corpus (E14) must follow. On data written before that, this check reports those values.
 

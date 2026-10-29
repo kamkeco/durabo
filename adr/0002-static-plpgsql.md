@@ -8,7 +8,7 @@ Design rule 1 puts the state machine in the database, so that a worker in any la
 
 ## Decision
 
-Every public function in `ripresa_v1`, and every internal function on a hot path, is written in PL/pgSQL or SQL with static statements only. No dynamic SQL is ever built from parameters. Functions are `SECURITY DEFINER` with `SET search_path = pg_catalog, ripresa, pg_temp`. Validation of the value profile happens inside these functions, before anything is locked or written.
+Every public function in `ripresa_v1`, and every internal function on a hot path, is written in PL/pgSQL or SQL with static statements only. No dynamic SQL is ever built from parameters. One narrow exception, administrative and off every data path: the grant and revoke helper of the role map (`ripresa.set_privilege` on `ws/notify-security`, E20), because `GRANT` and `REVOKE` take no parameters. It builds its statement only from text PostgreSQL produces from catalog OIDs (quoted object names), a privilege keyword checked against a fixed list for the object's kind, and an existing role's name quoted with `%I`; no word of it is text a client supplied, and the static SQL check allow-lists it by name. Nothing else may build SQL dynamically. Functions are `SECURITY DEFINER` with `SET search_path = pg_catalog, ripresa, pg_temp`. Validation of the value profile happens inside these functions, before anything is locked or written.
 
 ## Consequences
 

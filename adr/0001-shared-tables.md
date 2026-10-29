@@ -8,7 +8,7 @@ A durable-execution engine on PostgreSQL can give each queue its own tables or p
 
 ## Decision
 
-All queues share one set of tables: `ripresa.tasks`, `ripresa.leases`, `ripresa.attempts`, `ripresa.checkpoints`, `ripresa.idempotency_keys`. The queue is a column. Queue settings are rows in `ripresa.queues`, and creating a queue is an `INSERT` (it happens on first use). Hot paths are served by partial indexes that lead with the queue, such as `tasks_ready (queue, priority desc, run_at, id) WHERE state = 'ready'`.
+All queues share one set of tables: `ripresa.tasks`, `ripresa.leases`, `ripresa.attempts`, `ripresa.checkpoints`, `ripresa.idempotency_keys`. The queue is a column. Queue settings are rows in `ripresa.queues`, and creating a queue is an `INSERT` (it happens on first use). Hot paths are served by partial indexes that lead with the queue, such as the ready index (E04) `tasks_ready (queue, task, handler_version, claim_rank, run_at, id) WHERE state = 'ready'`, routing key first so a claim's cost follows the capabilities it serves, then the claim order (`claim_rank = greatest(run_at, enqueued_at) − priority × 1 s`, then `run_at`, then `id`).
 
 ## Consequences
 

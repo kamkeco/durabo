@@ -37,16 +37,19 @@
 #   RIPRESA_TLC_WORKERS  TLC worker threads (default 2)
 #   RIPRESA_TLC_IMAGE    JRE image for Docker; must be pinned by digest (@sha256:)
 #   TLA2TOOLS_URL        where to fetch tla2tools.jar when specs/.tools has none
-#                        (the download must match the pinned SHA-256)
+#                        (default: the pinned release's immutable URL; whatever
+#                        is downloaded must match the pinned SHA-256, and a
+#                        failed or mismatched download leaves nothing behind)
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 specs="$root/specs"
 outdir="$specs/.out"
 jar="$specs/.tools/tla2tools.jar"
-# TLA+ Tools "2.0 2024-08-08" (TLC 2.19).
+# TLA+ Tools release v1.7.4 (manifest "2.0 2024-08-08", revision 5a47802; TLC 2.19),
+# fetched from that release's own URL, which never changes; the hash pins the file.
 jar_sha256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
-url=${TLA2TOOLS_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar}
+url=${TLA2TOOLS_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar}
 # eclipse-temurin:21-jre, pinned to the multi-platform index digest.
 image=${RIPRESA_TLC_IMAGE:-eclipse-temurin:21-jre@sha256:f37956012e0cb88400e5b3689aeae2d2d735364c1922ae2225536163b5a99f56}
 heap=${RIPRESA_TLC_HEAP:-1g}
@@ -62,6 +65,8 @@ checks=(
   "LeaseFencing            LeaseFencing reach:NeverStaleCallRaces"
   "LeaseFencing            LeaseFencing reach:NeverLateCallLocked"
   "LeaseFencing            LeaseFencing reach:NeverRetryCheckpoint"
+  "LeaseFencing            LeaseFencing reach:NeverExpiredAtLock"
+  "LeaseFencing            LeaseFencing reach:NeverRepeatAfterTakeover"
   "LeaseFencingSuspend     LeaseFencing pass"
   "LeaseFencingSuspend     LeaseFencing reach:NeverSuspendedThenSucceeded"
   "LeaseFencingSuspend     LeaseFencing reach:NeverStaleCallRaces"
@@ -72,6 +77,9 @@ checks=(
   "LeaseFencingNoExpiry    LeaseFencing ExpiredCallsFail"
   "LeaseFencingStaleClock  LeaseFencing NoRevival"
   "LeaseFencingNoForce     LeaseFencing temporal"
+  "LeaseFencingStaleCall   LeaseFencing ExpiredCallsFail"
+  "LeaseFencingReplayLoose LeaseFencing ExpiredCallsFail"
+  "LeaseFencingReplayWrites LeaseFencing OnlyCurrentEpochWrites"
   "WaitMailbox             WaitMailbox  pass"
   "WaitMailbox             WaitMailbox  reach:NeverWokenByMessage"
   "WaitMailbox             WaitMailbox  reach:NeverReceivedAtOnce"
@@ -133,13 +141,24 @@ sha256() {
 }
 
 ensure_jar() {
+  local got
   if [[ ! -f "$jar" ]]; then
+    command -v curl >/dev/null 2>&1 \
+      || die "no $jar, and no curl to fetch it: put the pinned TLA+ Tools jar (SHA-256 $jar_sha256) there"
     echo "check-tla: fetching tla2tools.jar from $url" >&2
     mkdir -p "$(dirname "$jar")"
-    curl -fsSL -o "$jar.tmp" "$url"
+    rm -f "$jar.tmp"
+    if ! curl -fsSL --connect-timeout 20 --max-time 300 -o "$jar.tmp" "$url"; then
+      rm -f "$jar.tmp"
+      die "could not download $url (offline, or the URL is unreachable). On a connected machine, fetch that file, check its SHA-256 is $jar_sha256 and put it at $jar; or set TLA2TOOLS_URL to a mirror of the same file"
+    fi
+    got=$(sha256 "$jar.tmp")
+    if [[ "$got" != "$jar_sha256" ]]; then
+      rm -f "$jar.tmp"
+      die "the file downloaded from $url has SHA-256 $got, expected $jar_sha256: refused, nothing kept"
+    fi
     mv "$jar.tmp" "$jar"
   fi
-  local got
   got=$(sha256 "$jar")
   if [[ "$got" != "$jar_sha256" ]]; then
     echo "check-tla: $jar has SHA-256 $got, expected $jar_sha256" >&2
@@ -176,15 +195,13 @@ choose_runner() {
 }
 
 # Deadlock detection stays on (no -deadlock flag): see the header.
-tlc_args() { echo -workers "$workers"; }
-
 run_tlc() { # module config-file (relative to specs/)
   local module=$1 cfg=$2 meta code
   if [[ $runner == local ]]; then
     meta=$(mktemp -d)
     set +e
     (cd "$specs" && "$java" -XX:+UseParallelGC "-Xmx$heap" -cp "$jar" tlc2.TLC \
-      $(tlc_args) -metadir "$meta" -config "$cfg" "$module.tla")
+      -workers "$workers" -metadir "$meta" -config "$cfg" "$module.tla")
     code=$?
     set -e
     rm -rf "$meta"
@@ -192,7 +209,7 @@ run_tlc() { # module config-file (relative to specs/)
   else
     docker run --rm --memory 1536m --cpus 2 -v "$specs":/specs:ro -w /specs "$image" \
       java -XX:+UseParallelGC "-Xmx$heap" -cp /specs/.tools/tla2tools.jar tlc2.TLC \
-      $(tlc_args) -metadir /tmp/tlc -config "$cfg" "$module.tla"
+      -workers "$workers" -metadir /tmp/tlc -config "$cfg" "$module.tla"
   fi
 }
 
