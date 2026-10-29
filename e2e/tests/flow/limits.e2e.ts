@@ -108,7 +108,7 @@ test.describe('concurrency limits', () => {
     }
   });
 
-  test('a lowered limit takes slots back as tasks finish, and a raised one admits held tasks at once', async ({ db }) => {
+  test("a lowered limit takes slots back as tasks finish, and a raised one's held tasks are admitted by the next tick", async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 3 });
     const ids = await enqueueKeyed(e, 6, 'k');
@@ -124,19 +124,23 @@ test.describe('concurrency limits', () => {
     await e.complete(lease(running[2] as never));
     expect(await keyUse(e, 'k')).toEqual({ inUse: 0, held: 2, owed: 0, max: 1 });
     expect(await e.claim('q', { limit: 10 })).toHaveLength(1);
+    // put_queue locks no task: the new tokens wait for tick's flow job to admit the held tasks.
     await e.putQueue('q', { max_running_per_key: 3 });
+    expect(await keyUse(e, 'k')).toEqual({ inUse: 1, held: 2, owed: 0, max: 3 });
+    expect((await e.tick()).report.flow).toMatchObject({ admitted: 2 });
     expect(await keyUse(e, 'k')).toEqual({ inUse: 1, held: 0, owed: 0, max: 3 });
     expect(await e.claim('q', { limit: 10 })).toHaveLength(2);
     expect(await i7Violations(e.client)).toEqual({});
     expect(ids).toHaveLength(6);
   });
 
-  test('removing a limit releases the tasks it held', async ({ db }) => {
+  test('removing a limit leaves the tasks it held to the next tick, which releases them', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 1 });
     await enqueueKeyed(e, 3, 'k');
     expect(await e.claim('q', { limit: 10 })).toHaveLength(1);
     await e.putQueue('q', { max_running_per_key: null });
+    expect((await e.tick()).report.flow).toMatchObject({ admitted: 2 });
     expect(await e.query("select count(*)::int as n from ripresa.tasks where state = 'held'")).toEqual([{ n: 0 }]);
     expect(await e.claim('q', { limit: 10 })).toHaveLength(2);
     expect(await e.query('select count(*)::int as n from ripresa.flow_keys')).toEqual([{ n: 0 }]);

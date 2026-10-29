@@ -38,11 +38,12 @@ end $$;
 
 -- The claim's slots (T03, T20), for task p_task_id's new epoch p_epoch, under its row lock: one per
 -- limit it is under, the queue's own (p_own) and its key's (p_per_key, p_key). A slot it kept
--- through a suspension is re-keyed to the new epoch; otherwise a free token is taken without
--- waiting. Returns 0 when it holds every slot it needs; a limit's id when that limit has no token
--- it can lock, and the caller parks the task as held by it (the tokens locked so far stay as they
--- are); -1 when a key's limit is being created or changed, and the caller leaves the task ready.
--- Every statement is an index probe, with LIMIT only as the constant 1 (200_claim.sql).
+-- through a suspension is re-keyed to the new epoch, and one it kept of a limit it is no longer
+-- under (removed since) is dropped; otherwise a free token is taken without waiting. Returns 0
+-- when it holds every slot it needs; a limit's id when that limit has no token it can lock, and
+-- the caller parks the task as held by it (the tokens locked so far stay as they are); -1 when a
+-- key's limit is being created or changed, and the caller leaves the task ready. Every statement
+-- is an index probe, with LIMIT only as the constant 1 (200_claim.sql).
 create function ripresa.flow_claim(
   p_task_id uuid, p_epoch bigint, p_queue text, p_own boolean, p_per_key boolean, p_key text,
   p_held boolean, p_now timestamptz)
@@ -54,6 +55,7 @@ declare
   v_slots bigint[] := '{}';
   v_id bigint;
   v_slot bigint;
+  r record;
 begin
   if p_own then
     select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue and k.key is null;
@@ -91,6 +93,14 @@ begin
     end if;
   end loop;
   if p_held then
+    -- A kept slot of a limit the task is no longer under goes back to that limit (a debt paid or a
+    -- token), or to nothing when the limit is gone (flow_release); the others follow the task.
+    for r in
+      delete from ripresa.flow_slots as s where s.task_id = p_task_id and s.key_id <> all (v_limits)
+      returning s.key_id, s.slot
+    loop
+      perform ripresa.flow_release(r.key_id, r.slot);
+    end loop;
     update ripresa.flow_slots as s set epoch = p_epoch where s.task_id = p_task_id;
   end if;
   for i in 1 .. cardinality(v_limits) loop
@@ -129,9 +139,11 @@ begin
   return null;
 end $$;
 
--- Sets limit (p_queue, p_key)'s size and keep_slots, creating it, or with p_max NULL removes it:
--- its slot rows go, and the tasks it held are ready again. The caller holds the queue's exclusive
--- flow lock.
+-- Sets limit (p_queue, p_key)'s size and keep_slots, creating it, or with p_max NULL removes it.
+-- It touches no holder row and no task, so no worker call waits for it. A removed limit's tokens,
+-- owed rows and row go, and it is recorded in flow_removed: its holders are deleted by their own
+-- tasks' transactions or the flow job, which also releases the tasks it held. A raised limit's
+-- held tasks are admitted by the flow job. The caller holds the queue's exclusive flow lock.
 create function ripresa.flow_set_limit(
   p_queue text, p_key text, p_max int, p_keep boolean, p_now timestamptz)
 returns void
@@ -147,12 +159,8 @@ begin
     if v_key.id is not null then
       delete from ripresa.flow_free as f where f.key_id = v_key.id;
       delete from ripresa.flow_owed as o where o.key_id = v_key.id;
-      delete from ripresa.flow_slots as s where s.key_id = v_key.id;
       delete from ripresa.flow_keys as k where k.id = v_key.id;
-      update ripresa.tasks as t set state = 'ready', run_at = p_now, held_by = null
-      where t.state = 'held' and t.held_by = v_key.id;
-      update ripresa.tasks as t set held_by = null
-      where t.state = 'ready' and t.held_by = v_key.id;
+      insert into ripresa.flow_removed (key_id) values (v_key.id);
     end if;
     return;
   end if;
@@ -165,8 +173,6 @@ begin
     update ripresa.flow_keys as k set max_running = p_max, keep_slots = p_keep, updated_at = p_now
     where k.id = v_key.id;
     perform ripresa.flow_resize(v_key.id, p_max - v_key.max_running);
-    -- A raised limit has room for the tasks it holds.
-    perform ripresa.flow_admit(v_key.id, greatest(p_max - v_key.max_running, 0));
   end if;
 end $$;
 

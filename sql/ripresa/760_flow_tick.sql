@@ -1,4 +1,5 @@
--- Job 40, flow (contract sections 8 and 9): admission's backstop, and the outstanding counts.
+-- Job 40, flow (contract section 8 and "Flow control (E09)"): admission's backstop, what removed
+-- limits left behind, and the outstanding counts.
 --
 -- A held task waits for a slot of the limit that holds it. The transaction that frees a slot admits
 -- one (T21), but a claim that parked a task while a slot was freeing commits after the freer looked
@@ -6,7 +7,8 @@
 -- locked and then rolled back. So the job visits the limits that hold tasks, from where it stopped,
 -- and admits as many as each has free tokens beyond the tasks it admitted that no claim has taken
 -- yet; the tasks of a limit that no longer exists are all admitted. A visit costs two index probes
--- for a limit without room. Then it folds each queue's outstanding-count rows into one.
+-- for a limit without room. Then it sweeps the rows of removed limits (flow_sweep_removed) and
+-- folds each queue's outstanding-count rows into one.
 
 -- Where the visit of the limits stopped: the last limit id done, -1 to start over.
 create table ripresa.flow_sweep (
@@ -28,6 +30,57 @@ begin
     held_by = case when exists (select 1 from ripresa.flow_keys as k where k.id = t.held_by) then t.held_by end
   where t.id = any (p_ids) and t.state = 'held';
   get diagnostics v_n = row_count;
+  return v_n;
+end $$;
+
+-- Deletes up to p_max rows that removed limits left (flow_removed), without waiting: their tokens
+-- and owed rows, SKIP LOCKED, and the holders of tasks that are neither running nor waiting, each
+-- after its task's row (SKIP LOCKED too: a holder row is only ever locked under its task's row,
+-- so nothing waits for this). A running or waiting task's holder is its own transactions' to
+-- delete. A removed limit is forgotten once none of its rows remain. Returns the rows deleted.
+create function ripresa.flow_sweep_removed(p_max int) returns int
+language plpgsql
+as $$
+declare
+  v_key bigint := -1;
+  v_n int := 0;
+  v_k int;
+begin
+  loop
+    select r.key_id into v_key from ripresa.flow_removed as r where r.key_id > v_key
+    order by r.key_id limit 1;
+    exit when not found or v_n >= p_max;
+    with d as (
+      delete from ripresa.flow_free as f
+      where f.ctid = any (array(select f2.ctid from ripresa.flow_free as f2 where f2.key_id = v_key
+                                limit p_max - v_n for update skip locked))
+      returning 1)
+    select count(*) into v_k from d;
+    v_n := v_n + v_k;
+    with d as (
+      delete from ripresa.flow_owed as o
+      where o.ctid = any (array(select o2.ctid from ripresa.flow_owed as o2 where o2.key_id = v_key
+                                limit greatest(p_max - v_n, 0) for update skip locked))
+      returning 1)
+    select count(*) into v_k from d;
+    v_n := v_n + v_k;
+    with d as (
+      delete from ripresa.flow_slots as s
+      where s.key_id = v_key and s.task_id = any (array(
+        select t.id from ripresa.tasks as t
+        where t.id = any (array(select h.task_id from ripresa.flow_slots as h where h.key_id = v_key
+                                limit greatest(p_max - v_n, 0)))
+          and t.state not in ('running', 'waiting')
+        for no key update skip locked))
+      returning 1)
+    select count(*) into v_k from d;
+    v_n := v_n + v_k;
+    if not exists (select 1 from ripresa.flow_free as f where f.key_id = v_key)
+       and not exists (select 1 from ripresa.flow_owed as o where o.key_id = v_key)
+       and not exists (select 1 from ripresa.flow_slots as s where s.key_id = v_key) then
+      delete from ripresa.flow_removed as r where r.key_id = v_key;
+    end if;
+  end loop;
   return v_n;
 end $$;
 
@@ -149,5 +202,5 @@ begin
   end loop;
   update ripresa.flow_sweep as s set after_key = v_after where s.one;
   return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
-    jsonb_build_object('counts_folded', ripresa.flow_fold_counts()));
+    jsonb_build_object('swept', ripresa.flow_sweep_removed(500), 'counts_folded', ripresa.flow_fold_counts()));
 end $$;

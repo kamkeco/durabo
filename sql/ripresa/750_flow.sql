@@ -1,5 +1,5 @@
 -- Flow control (E09): concurrency limits per queue and per key, and the admission limit (contract:
--- flow control); invariant I7 (docs/spec/invariants.md); the protocol is specs/FlowSlots.tla.
+-- "Flow control (E09)"); invariant I7 (docs/spec/invariants.md); the protocol is specs/FlowSlots.tla.
 --
 -- A concurrency limit is a row of ripresa.flow_keys: the queue's own (key NULL) or one key's. Its
 -- slots are rows too, each in exactly one of two tables: ripresa.flow_free, a token a claim takes,
@@ -10,7 +10,9 @@
 -- - a claim takes a token with SKIP LOCKED, so claims on one hot key spread over its tokens, and
 --   parks the task as held (T20) when it can't lock one, which takes it out of the ready structure;
 -- - a holder row is locked only by its own task's transactions, which hold the task's row first,
---   so freeing a slot never waits, in tick or anywhere;
+--   and by tick's flow job, which takes the task's row first too (SKIP LOCKED), so freeing a slot
+--   never waits, in tick or anywhere. put_queue never touches holder rows or tasks: a removed
+--   limit leaves its holders to their tasks and to the flow job (ripresa.flow_removed);
 -- - the transaction that frees a slot admits a held task (T21), and tick's flow job admits what a
 --   park that raced a free left behind (FlowSlots!NeverStranded).
 
@@ -67,6 +69,12 @@ create table ripresa.flow_owed (
   primary key (key_id, slot)
 );
 create sequence ripresa.flow_slot_ids;
+-- Limits put_queue removed whose rows may remain: tokens a free returned while the removal ran (it
+-- still saw the limit), and holders, which only their tasks' transactions and the flow job delete.
+-- The flow job sweeps them and forgets the limit once none remain (760_flow_tick.sql).
+create table ripresa.flow_removed (
+  key_id bigint primary key
+);
 -- Every claim and every exit deletes a row of one and inserts one into the other: vacuum them as
 -- often as leases.
 alter table ripresa.flow_free set (autovacuum_vacuum_scale_factor = 0, autovacuum_vacuum_threshold = 500);
