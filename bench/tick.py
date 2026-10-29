@@ -3,10 +3,11 @@
   uv run --project bench python bench/tick.py [--backlog 100000] [--reps 300]
 
   idle-empty     tick on a database with nothing in it.
-  idle-backlog   tick with nothing due over --backlog ready tasks, --backlog scheduled tasks due
-                 later and --backlog/5 finished tasks within retention.
-  promote        the --backlog scheduled tasks fall due at once; tick runs until it has promoted
-                 them all.
+  idle-backlog   tick with nothing due over --backlog ready tasks, --backlog/5 scheduled tasks due
+                 tomorrow and --backlog/5 finished tasks within retention.
+  promote        --backlog scheduled tasks fall due at once; tick runs until it has promoted them
+                 all. Nothing promotes them before the first tick, so they're enqueued due a little
+                 after the build is expected to end.
   reap           --backlog/5 running tasks whose 1 s leases have expired; tick runs until it has
                  reaped them all (the queue retries at once, so they go back to ready).
   retention      the --backlog/5 finished tasks pass their retention (set to 0); tick runs until it
@@ -93,30 +94,29 @@ def until_done(run, conn, shape: str, job: str, expected: int, labels: dict, que
 def body(run, url: str, backlog: int, reps: int) -> None:
     conn = connect(url)
     small = backlog // 5
-    labels = {"ready": backlog, "scheduled": backlog, "finished": small}
+    labels = {"ready": backlog, "scheduled": small, "finished": small}
     idle(run, conn, "idle-empty", reps, {})
 
     elapsed = enqueue_backlog(url, "ready", backlog)
+    enqueue_backlog(url, "later", small, options={"delay_ms": 86_400_000})
     enqueue_backlog(url, "ret", small)
     ids = [r[0] for r in conn.execute("select id from ripresa.tasks where queue = 'ret'").fetchall()]
     for i in range(0, len(ids), 1000):
         conn.execute("select count(ripresa_v1.cancel(x)) from unnest(%s::uuid[]) as x", (ids[i : i + 1000],))
-    # The scheduled tasks fall due once they're all enqueued and the idle shape is measured: three
-    # times as long as the ready tasks took, and 20 s more, since a shared machine's speed varies.
-    delay_s = 3 * elapsed + 20
-    due_at = conn.execute("select clock_timestamp() + %s * interval '1 second'", (delay_s,)).fetchone()[0]
-    enqueue_backlog(url, "sched", backlog, options={"run_at": due_at.isoformat()})
     conn.execute("vacuum (analyze) ripresa.tasks")
-    if conn.execute("select clock_timestamp() + interval '5 seconds' >= %s", (due_at,)).fetchone()[0]:
-        raise RuntimeError("the backlog took longer to build than the scheduled tasks' delay")
     idle(run, conn, "idle-backlog", reps, labels)
-    if conn.execute("select clock_timestamp() >= %s", (due_at,)).fetchone()[0]:
-        raise RuntimeError("the scheduled tasks fell due while the idle tick was measured")
 
+    # Due half as long again as the ready tasks took to enqueue, and 5 s more. A task whose time
+    # has come by the time it's enqueued would go straight to ready, so those are left out.
+    due_at = conn.execute("select clock_timestamp() + %s * interval '1 second'", (1.5 * elapsed + 5,)).fetchone()[0]
+    enqueue_backlog(url, "sched", backlog, options={"run_at": due_at.isoformat()})
+    scheduled = conn.execute(
+        "select count(*) from ripresa.tasks where queue = 'sched' and state = 'scheduled'"
+    ).fetchone()[0]
     wait = conn.execute("select extract(epoch from %s - clock_timestamp())", (due_at,)).fetchone()[0]
-    log(f"waiting {float(wait):.1f} s for the scheduled tasks to fall due")
+    log(f"{scheduled} scheduled; waiting {max(0.0, float(wait)):.1f} s for them to fall due")
     time.sleep(max(0.0, float(wait)) + 0.2)
-    until_done(run, conn, "promote", "promote", backlog, {"rows": backlog}, "sched", ["scheduled"])
+    until_done(run, conn, "promote", "promote", scheduled, {"rows": scheduled}, "sched", ["scheduled"])
 
     conn.execute("""select ripresa_v1.put_queue('reap', '{"default_retry": {"kind": "fixed", "delay_ms": 0}}')""")
     enqueue_backlog(url, "reap", small)
