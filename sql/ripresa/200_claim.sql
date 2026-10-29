@@ -58,8 +58,11 @@ end $$;
 -- deadline is failed instead of claimed, at most 100 per call. A claim gives up after 100 heads it
 -- couldn't take (another transaction holds them or a row they need, they are no longer ready, or a
 -- concurrency limit had no slot for them and they are now held), so locked work can't turn it into
--- a walk of the backlog; its rows then carry more = true, which tells the caller to claim again at
--- once.
+-- a walk of the backlog. A claim that stops at either bound flags its rows more = true, which tells
+-- the caller to claim again at once; one that stops there with nothing claimed returns the give-up
+-- row instead of nothing: task_id NULL, more = true, now, every other column NULL (contract section
+-- 5), so the caller claims again after a short backoff, not after its poll. A claim that found
+-- nothing to look at returns no rows.
 --
 -- Flow control (contract: flow control): a task under a concurrency limit runs only with a slot of
 -- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
@@ -230,7 +233,10 @@ begin
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
         v_expired := v_expired + 1;
-        exit when v_expired >= 100;
+        if v_expired >= 100 then
+          v_more := true;
+          exit;
+        end if;
       end if;
     elsif v_got and ripresa.add_ms(v_at, v_lease_ms) <= v_at then
       -- At the upper bound of the value profile no lease can be live: one that ends at the bound
@@ -333,4 +339,10 @@ begin
     more := v_more;
     return next;
   end loop;
+  if v_claimed = 0 and v_more then
+    -- The give-up row: every column NULL but now and more.
+    now := ripresa.fence_now();
+    more := true;
+    return next;
+  end if;
 end $$;
