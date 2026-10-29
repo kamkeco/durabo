@@ -45,7 +45,9 @@ test.describe('retention of waits and child workflows', () => {
         { task_id: kids[1], state: 'succeeded', result: 'second', error: null },
       ],
     });
-    // Recorded: the parent no longer needs them, though it isn't finished.
+    // Recorded: the parent no longer needs them, though it isn't finished. The child retention kept
+    // is asked again a minute later (contract section 8, "Retention").
+    await e.advance(60_000);
     await e.tick();
     expect([await exists(e, kids[0]!), await exists(e, kids[1]!), await exists(e, parent)]).toEqual([false, false, true]);
   });
@@ -65,8 +67,10 @@ test.describe('retention of waits and child workflows', () => {
     const grandchild = (await spawn(e, c, 0, 'g', 'child', {})).child_id as string;
     expect(await e.query('select root_id, parent_id from ripresa.tasks where id = $1', [grandchild])).toEqual([{ root_id: root, parent_id: child }]);
     expect(await e.acknowledgeCancel(c)).toBe('cancelled');
-    // Each pass deletes what nothing needs any more, never a task whose descendants remain.
+    // Each pass deletes what nothing needs any more, never a task whose descendants remain. A kept
+    // task is asked again a minute later, doubling up to an hour: each pass comes an hour later.
     for (let pass = 0; pass < 6; pass++) {
+      await e.advance(3_600_000);
       await e.tick();
       const left = await e.query<{ id: string; parent_id: string | null }>('select id, parent_id from ripresa.tasks');
       const ids = new Set(left.map((t) => t.id));

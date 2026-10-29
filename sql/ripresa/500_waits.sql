@@ -115,6 +115,8 @@ create table ripresa.abandoned (
   queued_at timestamptz not null
 );
 create index abandoned_queued on ripresa.abandoned (queued_at, id);
+-- The rows of given owners: the cascade's deferred owners, due again (530_wait_jobs.sql).
+create index abandoned_owner on ripresa.abandoned (owner_id);
 
 -- What a child wait recorded when it resolved: one row per child for mode all, in the caller's
 -- order, or the winner for mode first, each with the child's final state, result, error and

@@ -47,6 +47,10 @@ async function abandoned(e: Engine) {
 
 const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state;
 
+/** The exception scopes every job of a tick opened together. */
+const subxactsOf = (report: Report) =>
+  Object.values(report).reduce((sum, job) => sum + (typeof job === 'object' && job !== null ? Number(job.subxacts ?? 0) : 0), 0);
+
 test.describe("tick's wait and cascade jobs", () => {
   test('the cascade passes over a family whose parent a producer holds instead of waiting for it', async ({ db, sessions }) => {
     const e = await Engine.open(db);
@@ -65,9 +69,8 @@ test.describe("tick's wait and cascade jobs", () => {
 
     await producer.commit();
     const [done] = await ticker.query<{ next_due_at: Date | null; report: Report }>(TICK_SQL);
-    expect(done!.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1, quarantined: 0 });
+    expect(done!.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1, quarantined: 0, next_due_at: null });
     expect(await stateOf(e, child)).toBe('cancelled');
-    expect(done!.next_due_at).toBeNull();
   });
 
   test('a queued cancellation whose owner a producer holds waits for the next tick, not for the lock', async ({ db, sessions }) => {
@@ -130,14 +133,20 @@ test.describe("tick's wait and cascade jobs", () => {
     await db.query(`create trigger stuck_flag before update of cascade_pending on ripresa.tasks for each row
       when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
     const t = await e.tick();
-    expect(t.report.cascade).toMatchObject({ cancelled: 2, parents_done: 1, errors: 1, quarantined: 0, more: true });
+    // Reported and set aside with a backoff (rule d), never quarantined: it's a finished task.
+    expect(t.report.cascade).toMatchObject({ cancelled: 2, parents_done: 1, errors: 1, deferred: 1, quarantined: 0, more: false });
+    expect(t.report.cascade!.next_due_at).toBe('2030-01-01T00:00:01.000000Z');
     expect(await stateOf(e, badChild)).toBe('cancelled');
     expect(await stateOf(e, goodChild)).toBe('cancelled');
     expect(await e.query('select job, task_id, message from ripresa.maintenance_errors')).toEqual([
       { job: 'cascade', task_id: bad, message: 'injected flag fault' },
     ]);
-    // Reported again on every pass; never silent, never blocking the rest.
-    expect((await e.tick()).report.cascade).toMatchObject({ errors: 1 });
+    // Passed over until it's due again, then reported again, never silent, never blocking the rest.
+    expect((await e.tick()).report.cascade).toMatchObject({ errors: 0, batches: 0 });
+    await e.advance(1_000);
+    const again = await e.tick();
+    expect(again.report.cascade).toMatchObject({ errors: 1, deferred: 1 });
+    expect(again.report.cascade!.next_due_at).toBe('2030-01-01T00:00:03.000000Z');
   });
 
   test("a queue entry that can't be dequeued is reported without undoing the tick's other work", async ({ db }) => {
@@ -162,7 +171,7 @@ test.describe("tick's wait and cascade jobs", () => {
     ]);
   });
 
-  test('both jobs share one subtransaction budget, so failing rows never overflow the subtransaction cache', async ({ db }) => {
+  test('failing timeouts never take a tick past 48 subtransactions, and later ticks quarantine them all', async ({ db }) => {
     const e = await Engine.open(db);
     // 40 due waits whose timeouts fail: their seq already holds a checkpoint (23505).
     for (let i = 0; i < 40; i++) await e.enqueue('q', 'job', { i });
@@ -184,12 +193,19 @@ test.describe("tick's wait and cascade jobs", () => {
           )
         : [];
     await e.query('commit');
-    const used = (t.report.waits!.subxacts as number) + (t.report.cascade!.subxacts as number);
-    expect(used).toBeLessThanOrEqual(30);
-    expect(t.report.waits).toMatchObject({ quarantined: 9, more: true });
+    // Every job's scopes count against the tick's one budget; the waits job gets what the jobs
+    // before it left, less the cascade's and retention's minimum shares.
+    expect(subxactsOf(t.report)).toBeLessThanOrEqual(48);
+    expect(t.report.waits!.subxacts as number).toBeLessThanOrEqual(48 - 2 * 4);
+    expect(t.report.waits).toMatchObject({ more: true, errors: 0 });
+    expect(t.report.waits!.quarantined as number).toBeGreaterThan(0);
     if (v >= 160000) expect(stats).toMatchObject({ subxact_overflowed: false });
-    // Later ticks take the rest, a budget's worth at a time.
-    for (let i = 0; i < 4; i++) await e.tick();
+    if (v >= 160000) expect(stats!.subxact_count).toBeLessThanOrEqual(48);
+    // Later ticks take the rest, a budget's worth at a time, from where the halving stopped.
+    for (let i = 0; i < 10; i++) {
+      const later = await e.tick();
+      expect(subxactsOf(later.report)).toBeLessThanOrEqual(48);
+    }
     expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
   });
 

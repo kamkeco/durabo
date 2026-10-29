@@ -1,11 +1,11 @@
-// The batches of tick's E06 jobs: rows another transaction holds are skipped before a batch's limit
-// counts them, so a held prefix never starves the work after it; a batch writes at most 300 rows,
-// counting what the triggers write, however many children a wait names; and the fallback that
-// redoes a failed batch unit by unit takes every time it writes after its own locks.
+// The batches of tick's E06 jobs: rows another transaction holds are passed over, so a held prefix
+// never starves the work after it; a batch writes at most 300 rows, counting what the triggers
+// write, however many children a wait names, but for the one cancellation that resolves a wait,
+// which runs in a batch of its own; and each batch takes the time it writes after its own locks.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine } from '../engine/helpers.ts';
-import { LEVELS, continueAsNew, receive, sessionAt, spawn, waitTasks } from './helpers.ts';
+import { LEVELS, type Runner, continueAsNew, receive, sessionAt, spawn, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -31,7 +31,7 @@ async function spawnMany(e: Engine, p: Claimed, n: number): Promise<string[]> {
 }
 
 /** Runs sql in its own transaction on e; returns its rows and how many rows the transaction wrote. */
-async function measured<R extends Record<string, unknown>>(e: Engine, sql: string): Promise<{ rows: R[]; written: number }> {
+async function measured<R extends Record<string, unknown>>(e: Runner, sql: string): Promise<{ rows: R[]; written: number }> {
   await e.query('begin');
   // The view also counts what earlier transactions of the session wrote and the server hasn't
   // flushed yet (PostgreSQL 15 on), which nothing flushes inside a transaction: take the difference.
@@ -180,21 +180,19 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     const again = await e.claimOne('q', { caps: [CAPS[0]] });
     expect((await waitTasks(e, again, 1001, 'kids-again', kids, 'all')).status).toBe('waiting');
 
-    type Batch = { o_cancelled: number; o_dequeued: number; o_queued: number; o_rows: number };
-    const big: Array<{ batch: Batch; written: number }> = [];
-    let batches = 0;
-    for (;;) {
-      const { rows, written } = await measured<Batch>(e, 'select * from ripresa.cascade_batch(ripresa.now(), null)');
-      const batch = rows[0]!;
-      if (batch.o_rows === 0) break;
-      batches++;
-      expect(written).toBeLessThanOrEqual(Math.max(batch.o_rows, 0));
-      if (written > 300) big.push({ batch, written });
-      expect(batches).toBeLessThan(200);
+    // Each call, its budget spent, runs one batch of the cascade. Every batch writes at most 300
+    // rows but one: the cancellation that resolves the wait, alone in its batch.
+    const big: Array<{ job: Record<string, unknown>; written: number }> = [];
+    for (let calls = 0; ; calls++) {
+      expect(calls).toBeLessThan(200);
+      const { rows, written } = await measured<Job>(e, SPENT_SQL);
+      const job = rows[0]!.r;
+      expect(job).toMatchObject({ errors: 0, quarantined: 0 });
+      if (written > 300) big.push({ job, written });
+      if (!job.more && job.next_due_at === null) break;
     }
-    // Only the resolving cancellation exceeds 300 rows, alone in its batch.
     expect(big).toHaveLength(1);
-    expect(big[0]!.batch).toMatchObject({ o_cancelled: 1, o_dequeued: 1, o_queued: 0 });
+    expect(big[0]!.job).toMatchObject({ cancelled: 1, dequeued: 1, queued: 0, parents_done: 0 });
     expect(big[0]!.written).toBeLessThanOrEqual(1006);
     expect((await e.one<{ n: number }>("select count(*)::int as n from ripresa.tasks where parent_id = $1 and state = 'cancelled'", [parent])).n).toBe(1000);
     expect(await stateOf(e, parent)).toBe('ready');
@@ -206,13 +204,15 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     const { parent, x, y } = await resolvingUnit(e);
     // The batch that queues x and y stops short of x's cancellation, which shares no batch.
     const first = await measured<Job>(e, SPENT_SQL);
+    // One statement: the abandoned row's two children queued.
     expect(first.rows[0]!.r).toMatchObject({ batches: 1, queued: 2, cancelled: 0, more: true });
     expect(first.written).toBeLessThanOrEqual(300);
     expect(await stateOf(e, x)).toBe('waiting');
     // The next batch is that cancellation alone: x, its wait and checkpoint, its queue entry, the
     // parent's row twice, the parent's wait and checkpoint, and the 1,000 rows the wait records.
     const unit = await measured<Job>(e, SPENT_SQL);
-    expect(unit.rows[0]!.r).toMatchObject({ batches: 1, cancelled: 1, dequeued: 1, queued: 0, more: true });
+    // Two statements, the cancellation and its dequeue; the batch does nothing else.
+    expect(unit.rows[0]!.r).toMatchObject({ batches: 2, cancelled: 1, dequeued: 1, queued: 0, parents_done: 0, more: true });
     expect(unit.written).toBeGreaterThan(1000);
     expect(unit.written).toBeLessThanOrEqual(1000 + 8);
     expect(await stateOf(e, x)).toBe('cancelled');
@@ -227,10 +227,11 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
   });
 });
 
-test.describe("the cascade's fallback", () => {
-  test("takes the time it writes after its own locks, never the tick's start", async ({ db }) => {
+test.describe("the cascade's batches", () => {
+  test("take the time they write after their own locks, never the tick's start", async ({ db }) => {
     const e = await Engine.open(db);
-    // A finished parent's child, for the cascade, and an abandoned child, for the queue.
+    // A finished parent's child, which the cascade's first batch cancels, and an abandoned child,
+    // which that batch queues and the next one cancels.
     await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: [CAPS[0]] });
     const orphan = (await spawn(e, p, 0, 'spawn', 'child', {})).child_id as string;
@@ -239,58 +240,61 @@ test.describe("the cascade's fallback", () => {
     const o = await e.claimOne('q', { caps: [CAPS[0]] });
     const dropped = (await spawn(e, o, 0, 'spawn', 'child', {})).child_id as string;
     expect((await waitTasks(e, o, 1, 'kids', [dropped], 'all', 0)).status).toBe('resolved');
-    // Fault injection in this test's database: the first cancellation the tick attempts waits 200 ms
-    // and fails, so the fast path rolls back and the fallback redoes the batch unit by unit.
-    await db.query('create sequence public.fault_seq');
-    await db.query(`create function public.slow_fault() returns trigger language plpgsql as $$
-      begin
-        if nextval('public.fault_seq') = 1 then
-          perform pg_sleep(0.2);
-          raise exception 'injected fault';
-        end if;
-        return new;
-      end $$`);
-    await db.query(`create trigger slow_fault before update on ripresa.tasks for each row
-      when (new.state = 'cancelled' and old.state <> 'cancelled') execute function public.slow_fault()`);
+    // Fault injection in this test's database: the orphan's cancellation takes 200 ms.
+    await db.query(`create function public.slow() returns trigger language plpgsql as $$
+      begin perform pg_sleep(0.2); return new; end $$`);
+    await db.query(`create trigger slow before update on ripresa.tasks for each row
+      when (new.id = '${orphan}' and new.state = 'cancelled' and old.state <> 'cancelled') execute function public.slow()`);
     const real = await Engine.openRealClock(db);
     const t = await real.tick();
-    expect(t.report.cascade).toMatchObject({ cancelled: 2, errors: 0, quarantined: 0 });
-    for (const id of [orphan, dropped]) {
-      expect(
-        await real.one('select finished_at >= $2::timestamptz + interval \'200 milliseconds\' as late from ripresa.tasks where id = $1', [id, t.report.now]),
-      ).toEqual({ late: true });
-    }
+    expect(t.report.cascade).toMatchObject({ cancelled: 2, queued: 1, dequeued: 1, errors: 0, quarantined: 0 });
+    // What the statements after the slow one wrote is stamped after it: each read its own time.
+    expect(
+      await real.one("select finished_at >= $2::timestamptz + interval '200 milliseconds' as late from ripresa.tasks where id = $1", [dropped, t.report.now]),
+    ).toEqual({ late: true });
   });
 
-  test('leaves a cancellation that resolves a wait for 1,000 children to a batch of its own', async ({ db }) => {
-    const e = await Engine.open(db);
-    const { parent, x } = await resolvingUnit(e);
-    // A finished parent's open child, which the cascade cancels first.
-    await e.enqueue('r', 'parent', {});
-    const r = await e.claimOne('r', { caps: [CAPS[0]] });
-    const orphan = (await spawn(e, r, 0, 'spawn', 'child', {})).child_id as string;
-    expect(await e.complete(r, null)).toBe('ok');
-    // The first cancellation fails, so the fast path rolls back and the fallback redoes the batch
-    // unit by unit: the orphan, the parent's flag, queueing x and y, then the queue within what's left.
-    await db.query('create sequence public.fault_seq');
-    await db.query(`create function public.fault() returns trigger language plpgsql as $$
-      begin
-        if nextval('public.fault_seq') = 1 then
-          raise exception 'injected fault';
-        end if;
-        return new;
-      end $$`);
-    await db.query(`create trigger fault before update on ripresa.tasks for each row
-      when (new.state = 'cancelled' and old.state <> 'cancelled') execute function public.fault()`);
-    const redone = await measured<Job>(e, SPENT_SQL);
-    expect(redone.rows[0]!.r).toMatchObject({ cancelled: 1, parents_done: 1, queued: 2, dequeued: 0, errors: 0, quarantined: 0, more: true });
-    expect(redone.written).toBeLessThanOrEqual(300);
-    expect(await stateOf(e, orphan)).toBe('cancelled');
-    expect(await stateOf(e, x)).toBe('waiting');
-    // x's cancellation then runs alone.
-    const unit = await measured<Job>(e, SPENT_SQL);
-    expect(unit.rows[0]!.r).toMatchObject({ batches: 1, cancelled: 1, dequeued: 1, more: true });
-    expect(unit.written).toBeLessThanOrEqual(1000 + 8);
-    expect(await stateOf(e, parent)).toBe('ready');
-  });
+  for (const level of LEVELS) {
+    test(`${level}: a cancellation over the bound shares its batch with no other unit's writes, an error included (R4-1)`, async ({ db, sessions }) => {
+      const e = await Engine.open(db);
+      const { parent, x, y } = await resolvingUnit(e);
+      const ticker = await sessionAt(sessions, 'ticker', level);
+      await ticker.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+      // The first batch queues x and y.
+      expect((await measured<Job>(ticker, SPENT_SQL)).rows[0]!.r).toMatchObject({ queued: 2, cancelled: 0 });
+      // The review's schedule: another parent's wait times out at once and abandons its child,
+      // whose queue entry can't be inserted.
+      await e.enqueue('q', 'parent', {});
+      const o = await e.claimOne('q', { caps: [CAPS[0]] });
+      const kid = (await spawn(e, o, 0, 'spawn', 'child', {})).child_id as string;
+      expect((await waitTasks(e, o, 1, 'kids', [kid], 'all', 0)).status).toBe('resolved');
+      await db.query(`create function public.rv4_fault() returns trigger language plpgsql as $$
+        begin if new.task_id = '${kid}'::uuid then raise exception 'injected expansion failure'; end if; return new; end $$`);
+      await db.query('create trigger rv4_fault before insert on ripresa.cancel_queue for each row execute function public.rv4_fault()');
+      // The queue comes first in a batch, so x's cancellation, over the bound, starts one and runs
+      // alone: it writes nothing else, no other unit's error, no quarantine, not the job's cursor.
+      const unit = await measured<Job>(ticker, SPENT_SQL);
+      expect(unit.rows[0]!.r).toMatchObject({ cancelled: 1, dequeued: 1, queued: 0, errors: 0, quarantined: 0 });
+      expect(unit.written).toBeGreaterThan(1000);
+      expect(unit.written).toBeLessThanOrEqual(1000 + 8);
+      expect(await stateOf(e, x)).toBe('cancelled');
+      expect(await e.query('select * from ripresa.maintenance_errors')).toEqual([]);
+      // The next batch cancels y, and the expansion fails: reported and set aside by owner.
+      const next = await measured<Job>(ticker, SPENT_SQL);
+      expect(next.rows[0]!.r).toMatchObject({ cancelled: 1, dequeued: 1, queued: 0, errors: 1, quarantined: 0 });
+      expect(next.written).toBeLessThanOrEqual(300);
+      expect(await stateOf(e, y)).toBe('cancelled');
+      expect(await e.query('select job, task_id, message from ripresa.maintenance_errors')).toEqual([
+        { job: 'cascade', task_id: o.task_id, message: 'injected expansion failure' },
+      ]);
+      // Once the fault is gone and the owner's deferral has ended, the child is queued and cancelled.
+      await db.query('drop trigger rv4_fault on ripresa.cancel_queue');
+      await e.advance(1_000);
+      await ticker.query("select set_config('ripresa.fake_now', $1, false)", [e.now.toISOString()]);
+      const rest = await ticker.one<Job>("select ripresa.tick_cascade(ripresa.now(), clock_timestamp() + interval '10 seconds', 30) as r");
+      expect(rest.r).toMatchObject({ queued: 1, cancelled: 1, dequeued: 1, errors: 0, more: false });
+      expect(await stateOf(e, kid)).toBe('cancelled');
+      expect(await stateOf(e, parent)).toBe('ready');
+    });
+  }
 });

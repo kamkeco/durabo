@@ -48,8 +48,9 @@ async function cascadeToTheEnd(e: Engine): Promise<number> {
     const t = await e.tick(500);
     const job = t.report.cascade as { more: boolean; subxacts: number; batches: number; errors: number };
     expect(job).toMatchObject({ errors: 0, quarantined: 0 });
-    // One subtransaction per pass, however many batches it ran.
-    expect(job.subxacts).toBeLessThanOrEqual(1);
+    // A scope per statement, within the tick's one budget of 48 for every job.
+    const used = Object.values(t.report).reduce((n, r) => n + (typeof r === 'object' && r !== null ? Number(r.subxacts ?? 0) : 0), 0);
+    expect(used).toBeLessThanOrEqual(48);
     passes++;
     if (!job.more) return passes;
     expect(passes).toBeLessThan(2_000);
@@ -145,10 +146,16 @@ test.describe('the cancellation cascade', () => {
     const r = await e.claimOne('q', { caps: NODE_CAPS });
     const child = (await spawn(e, r, 0, 'child', 'node', {})).child_id as string;
     expect(await e.complete(r, 'done')).toBe('ok');
-    // Retention runs before the cascade in a pass: the parent is kept, the child cancelled.
-    await e.tick();
+    // Retention runs after the cascade in a pass: the cascade cancels the child and clears the
+    // parent's flag, then retention keeps the parent, which still has its child when asked, and
+    // deletes the child.
+    const t = await e.tick();
+    expect(t.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1 });
+    expect(t.report.retention).toMatchObject({ deleted: 1, kept: 1 });
     expect((await e.task(root)).state).toBe('succeeded');
-    expect((await e.task(child)).state).toBe('cancelled');
+    expect(await e.query('select id from ripresa.tasks where id = $1', [child])).toEqual([]);
+    // A kept task is asked again a minute later.
+    await e.advance(60_000);
     await e.tick();
     expect(await e.query('select id from ripresa.tasks')).toEqual([]);
   });
