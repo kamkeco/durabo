@@ -9,14 +9,17 @@
 (* keeps the shared lock to its end when the try succeeds, and calls       *)
 (* pg_notify when it fails. Locks are current state, outside MVCC.         *)
 (*                                                                         *)
-(*   worker   LISTEN, committed; claim until nothing; try to arm. Armed:   *)
-(*            recheck (claim again); work: unlock, hand over, process;     *)
-(*            nothing: check committed state without locking; nothing      *)
-(*            there either: sleep; ready rows that open transactions lock: *)
-(*            back off, still armed, and recheck. Not armed: take the      *)
-(*            cover key shared, then probe the arm shared; it fails while  *)
-(*            another worker is armed: sleep covered; otherwise drop the   *)
-(*            cover, back off and claim again. On a producer's             *)
+(*   worker   LISTEN, committed; claim until nothing; take a key: the arm, *)
+(*            or else the cover key shared and then a shared probe of the  *)
+(*            arm, which fails while another worker is armed (covered);    *)
+(*            if the probe succeeds, only producers hold the arm: drop the *)
+(*            cover, back off and claim again. With a key: recheck (claim  *)
+(*            again); work: release the key (a sentinel unlocks, then      *)
+(*            hands over), process; nothing: check committed state without *)
+(*            locking; nothing there either: sleep; ready rows that open   *)
+(*            transactions lock: back off, keeping the key, and recheck.   *)
+(*            Claims, rechecks and checks see only what this worker can    *)
+(*            claim (Split: two kinds of work). On a producer's            *)
 (*            notification: a sentinel unlocks first and hands over, a     *)
 (*            covered sleeper drops its cover; then claim. Handing over:   *)
 (*            try the cover key exclusively; it fails while covered        *)
@@ -74,6 +77,8 @@
 (*                  its SKIP LOCKED recheck returns nothing, so the        *)
 (*                  rollback of a lock it skipped leaves work behind it    *)
 (*                  (NoLostWakeup, on the reviewer's schedule)             *)
+(*   "nocoverrecheck" a covered worker sleeps without a recheck, missing   *)
+(*                  work the sentinel can't claim (NoLostWakeup, Split)    *)
 (*   "ownhandover"  the protocol before the filters: a session acts on its *)
 (*                  own handover as on a producer's notification, so two   *)
 (*                  workers hand over forever with nothing to do           *)
@@ -91,16 +96,18 @@ CONSTANTS
     MaxTx,      \* transactions per producer, one ready item each
     Lockers,    \* sessions with one transaction each that changes a ready row
     MaxAborts,  \* claim transactions that may roll back, in all
+    Split,      \* two kinds of work, served by different workers (CanClaim)
     NoOne,      \* model value: no session, no item
     Iso,        \* producers' isolation: "rc", "rr" or "ser"
     Variant     \* "correct", or a broken variant (see the configs)
 
 ASSUME MaxTx \in Nat \ {0} /\ MaxAborts \in Nat /\ NoOne \notin Workers \cup Lockers
+ASSUME Split \in BOOLEAN
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
                     "producerexclusive", "producerwaits", "workerwaits",
                     "keeparmed", "recheckhandover", "coverlate", "skiplocked",
-                    "ownhandover", "pidonly"}
+                    "nocoverrecheck", "ownhandover", "pidonly"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -186,6 +193,14 @@ Locked(i) == \/ \E w \in Workers : held[w] = i
              \/ \E l \in Lockers : lpc[l] = "locked" /\ ltarget[l] = i
 \* What a claim can take.
 Claimable == {i \in Ready : ~Locked(i)}
+\* Which items w's claims can take: all of them; or, with Split, the shard
+\* holds two kinds of work (two queues hashed to one shard, or old and new
+\* handler versions during a deploy), and one worker serves the items of the
+\* producers' odd transactions, the others those of the even ones.
+First == CHOOSE w \in Workers : TRUE
+CanClaim(w, i) == ~Split \/ ((w = First) = (i[2] % 2 = 1))
+ClaimableBy(w) == {i \in Claimable : CanClaim(w, i)}
+ReadyFor(w) == {i \in Ready : CanClaim(w, i)}
 SetPC(w, s) == wpc' = [wpc EXCEPT ![w] = s]
 \* w has a notification to act on.
 HasMail(w) == wmail[w] \/ hmail[w]
@@ -210,13 +225,13 @@ ListenCommit(w) ==
 
 \* One claim statement, FOR NO KEY UPDATE SKIP LOCKED: it locks one item
 \* committed before its snapshot that no other transaction locks, for its own
-\* transaction to commit or roll back; or it returns nothing. Nothing, not
-\* armed: try to arm. Nothing, armed (the recheck, a statement that starts
-\* after the arm returned): check. ("skiplocked" sleeps instead.)
+\* transaction to commit or roll back; or it returns nothing. Nothing,
+\* without a key: try to arm. Nothing, with a key (the recheck, a statement
+\* that starts after the key was taken): check. ("skiplocked" sleeps.)
 Claim(w) ==
     /\ wpc[w] \in {"claim", "recheck"}
-    /\ IF Claimable # {}
-       THEN \E i \in Claimable : held' = [held EXCEPT ![w] = i] /\ SetPC(w, "tx")
+    /\ IF ClaimableBy(w) # {}
+       THEN \E i \in ClaimableBy(w) : held' = [held EXCEPT ![w] = i] /\ SetPC(w, "tx")
        ELSE /\ held' = held
             /\ SetPC(w, CASE wpc[w] = "claim" -> "arm"
                           [] Variant = "skiplocked" -> "sleep"
@@ -225,27 +240,29 @@ Claim(w) ==
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* The claim's transaction commits: the item is the worker's. After a
-\* recheck, the sentinel unlocks the arm, then hands over, then processes it.
-\* ("keeparmed" keeps the arm through its task.)
+\* recheck the worker releases its key before it processes the item: a
+\* sentinel unlocks the arm, then hands over; a covered worker unlocks the
+\* cover. ("keeparmed" keeps the arm through its task.)
 CommitClaim(w) ==
     /\ wpc[w] = "tx"
     /\ work' = [work EXCEPT ![held[w]] = "claimed"]
     /\ held' = [held EXCEPT ![w] = NoOne]
     /\ waited' = waited \ {w}
+    /\ covered' = covered \ {w}
     /\ IF armHolder = w /\ Variant # "keeparmed"
        THEN armHolder' = NoOne /\ SetPC(w, "handover")
        ELSE armHolder' = armHolder /\ SetPC(w, "busy")
-    /\ UNCHANGED <<listening, mail, covered, aborts>>
+    /\ UNCHANGED <<listening, mail, aborts>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* Or it rolls back (an error, a lost connection): the item is as it was,
 \* claimable again, and nobody is notified. The worker claims again
-\* (rechecks, if armed).
+\* (rechecks, if it holds a key).
 AbortClaim(w) ==
     /\ wpc[w] = "tx" /\ aborts < MaxAborts
     /\ held' = [held EXCEPT ![w] = NoOne]
     /\ aborts' = aborts + 1
-    /\ SetPC(w, IF armHolder = w THEN "recheck" ELSE "claim")
+    /\ SetPC(w, IF armHolder = w \/ w \in covered THEN "recheck" ELSE "claim")
     /\ UNCHANGED <<listening, mail, armHolder, covered, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
@@ -286,30 +303,35 @@ Cover(w) ==
 \* Then pg_try_advisory_lock_shared on the arm key, unlocked at once when it
 \* succeeds. (The model folds that momentary hold into this step: it can
 \* only make another worker's arm fail, which then backs off like this one.)
-\* It fails while another worker holds the arm: sleep covered. Otherwise
-\* only producers hold the key: drop the cover, back off, claim again.
+\* It fails while another worker holds the arm: covered, recheck (the
+\* sentinel's recheck sees only what the sentinel can claim; "nocoverrecheck"
+\* sleeps at once). Otherwise only producers hold the key: drop the cover,
+\* back off, claim again.
 Probe(w) ==
     /\ wpc[w] = "probe"
-    /\ CASE Variant = "coverlate" -> covered' = covered \cup {w} /\ SetPC(w, "sleep")
-         [] armHolder # NoOne -> covered' = covered /\ SetPC(w, "sleep")
+    /\ CASE Variant = "coverlate" -> covered' = covered \cup {w} /\ SetPC(w, "recheck")
+         [] armHolder # NoOne ->
+              covered' = covered
+              /\ SetPC(w, IF Variant = "nocoverrecheck" THEN "sleep" ELSE "recheck")
          [] OTHER -> covered' = covered \ {w} /\ SetPC(w, "claim")
     /\ UNCHANGED <<listening, mail, armHolder, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* The check, after a recheck that returned nothing: a plain read of
 \* committed state, in a statement of its own, finds the rows whose committed
-\* version is ready, locked or not. None: sleep. Some (open transactions lock
-\* them, or did at the recheck): back off, still armed.
+\* version is ready, locked or not, among those w can claim. None: sleep.
+\* Some (open transactions lock them, or did at the recheck): back off,
+\* keeping the key.
 Check(w) ==
     /\ wpc[w] = "check"
-    /\ IF Ready # {}
+    /\ IF ReadyFor(w) # {}
        THEN SetPC(w, "backoff") /\ waited' = waited \cup {w}
        ELSE SetPC(w, "sleep") /\ waited' = waited
     /\ UNCHANGED <<listening, mail, armHolder, covered, held, aborts, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
-\* The back-off's timer (10 ms, doubling up to 1 s) fires: recheck, still
-\* armed. A notification ends the back-off first (Wake).
+\* The back-off's timer (10 ms, doubling up to 1 s) fires: recheck, with
+\* the key still held. A notification ends the back-off first (Wake).
 Retry(w) ==
     /\ wpc[w] = "backoff" /\ ~HasMail(w)
     /\ SetPC(w, "recheck")
@@ -522,27 +544,29 @@ ReviewerSchedule == \A p \in Producers : ppc[p] = "decided" => pnotify[p]
 Active == {"init", "claim", "arm", "cover", "probe", "recheck", "check",
            "backoff", "handover", "disarm"}
 
-\* About to claim: in an active step, a sentinel whose recheck holds an item
-\* (it hands over next, or rechecks), or asleep with a notification to read.
-Claimer(v) == \/ wpc[v] \in Active
-              \/ wpc[v] = "tx" /\ armHolder = v
-              \/ wpc[v] = "sleep" /\ HasMail(v)
+\* v will claim i, or wake those who can: v can claim i and is in an active
+\* step or asleep with a notification to read; or v gives up the arm, so the
+\* covered sleepers wake (it is handing over, its recheck holds an item, or
+\* it has a notification to read).
+Helps(v, i) ==
+    \/ CanClaim(v, i) /\ (wpc[v] \in Active \/ (wpc[v] = "sleep" /\ HasMail(v)))
+    \/ wpc[v] \in {"handover", "disarm"}
+    \/ armHolder = v /\ (wpc[v] = "tx" \/ (wpc[v] \in {"sleep", "backoff"} /\ HasMail(v)))
 
-\* Every sleeper holds a key: the arm, or the cover. A worker backs off only
-\* while armed.
+\* Every sleeper holds a key, the arm or the cover, and so does a worker
+\* backing off.
 SleeperHoldsKey ==
-    /\ \A w \in Workers : wpc[w] = "sleep" => armHolder = w \/ w \in covered
-    /\ \A w \in Workers : wpc[w] = "backoff" => armHolder = w
+    \A w \in Workers : wpc[w] \in {"sleep", "backoff"} => armHolder = w \/ w \in covered
 
-\* R1, no lost wake-up, as a state property: while work is claimable, a
-\* worker asleep with no notification to read is allowed only while another
-\* worker is about to claim (one busy with a task doesn't count: idle
-\* capacity would sleep beside waiting work). A row that a transaction locks
-\* counts once the lock is gone: a rollback frees it and notifies nobody.
+\* R1, no lost wake-up, as a state property: while an item is claimable, a
+\* worker that could claim it, asleep with no notification to read, is
+\* allowed only while another worker is about to claim it or to wake those
+\* who can (one busy with a task doesn't count: idle capacity would sleep
+\* beside waiting work). A row that a transaction locks counts once the lock
+\* is gone: a rollback frees it and notifies nobody.
 NoLostWakeup ==
-    Claimable # {} =>
-        \A w \in Workers : wpc[w] = "sleep" /\ ~HasMail(w) =>
-            \E v \in Workers : Claimer(v)
+    \A i \in Claimable : \A w \in Workers :
+        CanClaim(w, i) /\ wpc[w] = "sleep" /\ ~HasMail(w) => \E v \in Workers : Helps(v, i)
 
 \* R1 as liveness: every committed item is eventually claimed, or changed by
 \* a locker's commit.
@@ -633,5 +657,12 @@ NeverClaimAfterRollback ==
 NeverHandOverToArmed ==
     ~\E w \in Workers : wpc[w] \in {"handover", "disarm"} /\ covered # {}
                         /\ armHolder # NoOne
+
+\* A covered worker's recheck takes an item the sentinel can't claim.
+NeverCoveredRecheckFound ==
+    ~\E w \in covered : wpc[w] = "tx" /\ armHolder # NoOne /\ ~CanClaim(armHolder, held[w])
+
+\* A covered worker backing off on a locked row.
+NeverCoveredBackoff == ~\E w \in covered : wpc[w] = "backoff"
 
 =============================================================================

@@ -125,6 +125,9 @@ checks=(
   "WakeArmingPair          WakeArming   pass"
   "WakeArmingTrio          WakeArming   pass"
   "WakeArmingTrio          WakeArming   reach:NeverHandOverToArmed"
+  "WakeArmingSplit         WakeArming   pass"
+  "WakeArmingSplit         WakeArming   reach:NeverCoveredRecheckFound"
+  "WakeArmingSplit         WakeArming   reach:NeverCoveredBackoff"
   "WakeArmingSnapshotRead  WakeArming   NoLostWakeup"
   "WakeArmingNoRecheck     WakeArming   NoLostWakeup"
   "WakeArmingEarlyArm      WakeArming   NoLostWakeup"
@@ -136,6 +139,7 @@ checks=(
   "WakeArmingWorkerWaits   WakeArming   NoCrossWait"
   "WakeArmingKeepArmed     WakeArming   ArmedMeansIdle"
   "WakeArmingSkipLocked    WakeArming   NoLostWakeup"
+  "WakeArmingNoCoverRecheck WakeArming  NoLostWakeup"
   "WakeArmingOwnHandover   WakeArming   temporal"
   "WakeArmingPidOnly       WakeArming   temporal"
 )
