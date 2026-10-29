@@ -1,0 +1,158 @@
+"""Exceptions.
+
+Two families:
+
+* Ordinary errors (``RipresaError`` and friends) are ``Exception`` subclasses, raised to callers.
+* Control flow (``ControlFlow`` and its subclasses) are ``BaseException`` subclasses that the
+  worker uses to unwind a handler: a suspension, a cancellation, a lost lease, nondeterminism, a
+  shutdown. ``except Exception`` can't swallow them, and once one has been raised in a run, every
+  further durable call in that run raises it again without running anything.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+class RipresaError(Exception):
+    """Base class for Ripresa's ordinary errors."""
+
+
+class ValueProfileError(RipresaError, ValueError):
+    """A value is outside the engine's value profile, detected before any round trip.
+
+    ``field`` names the offending argument or option, like the engine's SQLSTATE 22023 errors.
+    """
+
+    def __init__(self, field: str, message: str) -> None:
+        # A path into a payload can hold its keys: at most about 200 characters of it.
+        field = field if len(field) <= 200 else field[:200] + "…"
+        super().__init__(field, message)  # both: a replay builds it again from its args
+        self.field = field
+
+    def __str__(self) -> str:
+        return f"{self.field}: {self.args[1]}" if len(self.args) == 2 else super().__str__()
+
+
+class CodecError(RipresaError, ValueError):
+    """A JSON value can't be decoded into the declared payload, result or step type."""
+
+
+class ProtocolMismatch(RipresaError):
+    """The database speaks a protocol range that doesn't include this SDK's protocol."""
+
+
+class NotInstalled(RipresaError):
+    """The database has no Ripresa engine installed; call ``migrate()`` first."""
+
+
+class TaskFailed(RipresaError):
+    """The awaited task ended in ``failed``. ``error`` is the engine's error object."""
+
+    def __init__(self, task_id: object, error: dict[str, Any] | None) -> None:
+        err = error or {}
+        super().__init__(f"task {task_id} failed: {err.get('type', 'Error')}: {err.get('message', '')}")
+        self.task_id = task_id
+        self.error = err
+
+
+class TaskCancelled(RipresaError):
+    """The awaited task ended in ``cancelled``."""
+
+    def __init__(self, task_id: object) -> None:
+        super().__init__(f"task {task_id} was cancelled")
+        self.task_id = task_id
+
+
+class TaskNotFound(RipresaError):
+    """No task has this id."""
+
+
+class ResultTimeout(RipresaError, TimeoutError):
+    """``result(timeout=...)`` ran out of time before the task finished."""
+
+
+class StepTimeout(RipresaError, TimeoutError):
+    """A step ran longer than its ``timeout``. Counts as a failed step attempt."""
+
+
+class StepError(RipresaError):
+    """A step failed with an exception a replay couldn't raise again: its class can't be imported
+    (one defined inside a function, say) or rebuilt. The handler gets this instead, on the first
+    run and on every replay alike, so both take the same branch. ``type_name`` is the original
+    exception's ``module.QualifiedName`` and ``message`` its message."""
+
+    def __init__(self, type_name: str, message: str, retryable: bool = True) -> None:
+        super().__init__(type_name, message)
+        self.type_name = type_name
+        self.message = message
+        self.retryable = retryable  # False when it stands for a NonRetryable: fails the task for good
+
+    def __str__(self) -> str:
+        return f"{self.type_name}: {self.message}"
+
+
+class NonRetryable(Exception):
+    """Raise this (or a subclass) from a handler or step to fail the task without retrying."""
+
+
+class ControlFlow(BaseException):
+    """Base of the exceptions the worker uses to unwind a handler. Never catch these."""
+
+
+class Suspended(ControlFlow):
+    """The run suspended (a durable sleep); the task resumes later from its checkpoints."""
+
+
+class Cancelled(ControlFlow):
+    """Cancellation of the task was requested; the worker acknowledges it.
+
+    ``acknowledged`` is True when the engine already cancelled the task (a durable call found the
+    cancellation pending), so the worker has nothing left to report.
+    """
+
+    acknowledged: bool = False
+
+
+class LeaseLost(ControlFlow):
+    """This worker no longer holds the task's lease; another attempt may already be running."""
+
+
+class Quarantined(ControlFlow):
+    """The task can't be processed safely and was quarantined for an operator: a payload or a
+    checkpoint this code can't decode, or nondeterminism."""
+
+
+class Nondeterminism(Quarantined):
+    """The code diverged from the checkpoints it is replaying; the task is quarantined."""
+
+
+class WorkerStopping(ControlFlow):
+    """The worker is shutting down and released the task; it will run again elsewhere."""
+
+
+class Abandoned(ControlFlow):
+    """The attempt is ending (it suspends, its handler has settled, or the task is quarantined)
+    while this piece of its code still runs: the worker aborted it (its task is cancelled), and its
+    durable calls raise this. The attempt's outcome is written once every such piece has ended."""
+
+
+# The ``type`` the database stores for an error the SDK made (STATUS: conformance conventions): one
+# snake_case vocabulary, shared with the TypeScript SDK, in task errors, quarantine reasons and step
+# failure records. The classes keep their Python names; a user's exception is stored with its class's.
+NONDETERMINISM = "nondeterminism"
+UNDECODABLE_CHECKPOINT = "undecodable_checkpoint"  # a payload or a checkpoint this code can't decode
+UNKNOWN_TASK = "unknown_task"  # no handler for the claimed task
+VALUE_PROFILE = "value_profile"
+STEP_TIMEOUT = "step_timeout"
+SDK_ERROR_TYPES: dict[type[BaseException], str] = {ValueProfileError: VALUE_PROFILE, StepTimeout: STEP_TIMEOUT}
+"""The stored type of each SDK exception class a task error or a step failure record can hold."""
+SDK_ERROR_CLASSES: dict[str, type[Exception]] = {VALUE_PROFILE: ValueProfileError, STEP_TIMEOUT: StepTimeout}
+"""The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
+
+
+def stored_type(cls: type) -> str:
+    """The ``type`` an exception of class ``cls`` is stored with: the shared name of an SDK-made
+    error, the class's qualified name otherwise."""
+    shared = SDK_ERROR_TYPES.get(cls)
+    return shared if shared is not None else str(cls.__qualname__)

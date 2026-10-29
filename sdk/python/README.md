@@ -1,0 +1,288 @@
+# ripresa (Python SDK)
+
+Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in plain
+Python on psycopg 3. Async first, with a synchronous facade. Python 3.10+. The engine contract is
+[`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
+[E12](../../epics/E12-python-sdk.md). This is the first slice of E12.
+
+```python
+import asyncio
+from dataclasses import dataclass
+
+import ripresa
+
+app = ripresa.App("postgresql://user:pass@host/db")  # or RIPRESA_DSN
+
+
+@dataclass
+class Order:
+    order_id: str
+    cents: int
+
+
+@app.task("charge", queue="orders", max_attempts=5)
+async def charge(ctx: ripresa.Context, order: Order) -> int:
+    key = ctx.idempotency_key("charge")  # stable across retries
+    charged = await ctx.step("charge", lambda: call_payment_api(order, key))
+    await ctx.sleep(60)  # durable: the worker lets go of the task
+    await ctx.step("email", lambda: send_receipt(order))
+    return charged
+
+
+async def main() -> None:
+    await app.migrate()  # installs the engine if absent
+    ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
+    print(await ref.result(timeout=120))
+
+
+# In a worker process:  asyncio.run(app.worker(concurrency=16).run())
+```
+
+Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
+producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`.
+`python -m ripresa migrate [DSN]` installs the engine from the command line. `migrate()` installs
+it when the database has none, checks the protocol when it is installed (an installation record
+and `protocol_range()`), and refuses anything in between, a partial or damaged install, saying so.
+
+## Producers
+
+- `await handle.enqueue(payload, *, conn=None, queue=, run_at=, delay=, priority=, max_attempts=,
+  retry=, idempotency_key=, headers=)` returns a `TaskRef` (`task_id`, `created`). With `conn`, the
+  enqueue runs on your psycopg connection, inside your transaction: a rollback removes the task.
+- `await app.enqueue_many([handle.item(payload, ...), ...], conn=None)`: all or nothing.
+- `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
+  `TaskFailed`, `TaskCancelled` or `ResultTimeout`).
+- Payloads, results and step values go through a JSON codec: JSON types, dataclasses, pydantic
+  models (pydantic is optional), enums, datetimes (aware ones in UTC), dates and UUIDs. The
+  engine's value profile is checked before any round trip and raises `ValueProfileError` naming
+  the field: no NUL and no lone surrogate in any string or key; every number finite and within
+  ±(2^53 − 1), fractions too (send larger exact numbers as strings); nesting depth 64; and sizes
+  measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
+  Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
+- What the engine still refuses raises `ValueProfileError` too: its `22023`, and PostgreSQL's
+  input-decoding errors (`22P02`, `22P05`, `22021`, `22003`, `22007`, `22008`), whose messages
+  quote the offending value: those give the SQLSTATE and a description of the SDK's own
+  (`value: a value is not valid input for its type (SQLSTATE 22P02)`). A serialization
+  failure (`40001`) or deadlock (`40P01`) runs the SDK's own call again, up to 5 times with a
+  jittered backoff (`migrate()` runs the whole migration again); with `conn=` the transaction is
+  yours, so it is raised for you to retry.
+
+## Durable API
+
+- `await ctx.step(name, fn, *, max_attempts=1, retry=None, timeout=None, returns=None)`: runs `fn`
+  once and checkpoints its result; a replay returns the checkpoint without running `fn`. The first
+  run also returns the value decoded from its checkpoint, so both see the same thing.
+- Durable calls take their sequence number **when they are made**, in program order: `ctx.step`,
+  `ctx.sleep` and `ctx.race` check their arguments, take the number and return a coroutine, which
+  runs the call when awaited or scheduled (`asyncio.gather`, `create_task`, `TaskGroup`). A call
+  its checks refuse takes no number. Durable calls belong to the handler: one made inside a step's
+  function raises `RipresaError` (a replay returns the step's checkpoint without running it). Step
+  names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
+- `await ctx.race(call, ...)`: settles like the first of these durable calls to settle (what
+  `ctx.step` or `ctx.race` of the same context returned, not started yet, or a task running it),
+  and records the winner's index as a step checkpoint named `ripresa:race`,
+  `{"ok": index}`, at its own number, taken at the call after its calls' numbers. A replay waits for
+  the recorded winner, whatever settles first then; code that passes fewer calls than the recorded
+  index is nondeterministic. A failed winner raises its exception. The race runs coroutines as
+  tasks; the losers run on and checkpoint as usual (pass a task to await a loser afterwards). A call
+  that suspends the run (`ctx.sleep`, `ctx.sleep_until`) is refused at the race with a
+  `ValueProfileError`, before the race takes its number: the engine keeps one wait per task, so
+  race a timeout with the step's own `timeout` instead.
+- **Order-dependent combinators over durable calls are unsupported:**
+  `asyncio.wait(return_when=FIRST_COMPLETED)` may pick another winner on a replay, where replayed
+  calls settle at once, and `asyncio.as_completed` may yield them in another order; use `ctx.race`.
+  `asyncio.gather` and `TaskGroup` don't depend on order and are fine.
+- **Step failures.** A step's checkpoint is `{"ok": value}` or `{"error": error}`. A failure the
+  handler survives (it catches what the step raised) is checkpointed before the handler's next
+  durable operation or its completion, and a replay raises it again without running `fn`, so
+  `except SomeError` takes the branch it took the first time. The record keeps the importable class,
+  the message, the args, the instance attributes and the data descriptors the class defines
+  (`OSError.filename`, `__slots__`), in order, its `__cause__` and its implicit `__context__` (8
+  links on any path, 16 exceptions in all), each when it is plain JSON. A replay builds an instance
+  of exactly the recorded class, from its args, or, when the constructor doesn't take them back,
+  without calling `__init__`, and raises it with the recorded context, never the exception the
+  handler happens to be handling then. **Exact replay is checked when the failure is recorded:** the
+  worker rebuilds the exception from the record at once, as jsonb gives it back, and compares the
+  class itself, `str()`, args, attributes, data descriptors, cause and context, with exact types. If
+  anything differs (args holding a tuple, bytes or a `-0.0`; an exception shared within the chain; an
+  attribute holding an object; a class defined inside a function; a message too big to record), or
+  the exception can't even be read (a `__str__` or an `args` getter that raises), the handler gets a
+  `ripresa.StepError` (`type_name`, `message`, cut at 2,000 characters) instead, on the first run
+  already and on every replay, with a warning in the log, so both runs take the same branch. A
+  recorded class that is gone since (removed or renamed) quarantines the task as nondeterministic. A
+  failure that ends the handler isn't checkpointed: a retry runs the step again. A `StepError`
+  standing for a `NonRetryable` is non-retryable too (`retryable=False`). The fields beyond `type`
+  and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `context`, `suppress_context`,
+  `traceback`) are
+  this SDK's own encoding; conformance compares type, message and retryability only.
+- `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
+  clock decides when the task wakes, on any worker. A sleep first aborts the attempt's other code
+  still running (a step it didn't await, a task it started; see Workers), waits for it to end and
+  checkpoints the failures survived meanwhile, then hands the task back. Its `Suspended` unwinds the
+  handler; one
+  that catches it and runs on gets a second before the process ends (exit status 70), and
+  unguarded external effects made in that second may overlap the next attempt. Nothing after a sleep runs before its wake
+  time: a replay that meets the sleep earlier (a task cancelled while asleep and resumed, say),
+  judged by the database's time at the claim, suspends again until that same time, unless the
+  engine's clock says that time has come, when the sleep is over and the handler goes on.
+- `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
+- `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An
+  external system that keeps the highest epoch it has seen per task id and refuses older ones
+  fences out an attempt that outlived its lease, which nothing on the worker's side can do.
+- `ctx.ensure_lease()`: raises `LeaseLost` once this attempt may no longer act. Call it right before
+  an external side effect: after a long pause it fails *before* the effect. It narrows the window
+  but can't close it (the effect can still be in flight when the lease runs out), so external
+  effects need an idempotency key, or the fencing token, to be safe.
+- Raise `ripresa.NonRetryable` to fail a task without retrying.
+- Durable operations are numbered in program order. A replay that meets a different operation at
+  a number quarantines the task, with the difference in its error. So does a payload or a
+  checkpoint the handler's types can't decode: only that task, the rest of a claimed batch runs.
+  A handler that returns while its history still holds operations it didn't replay (code that
+  dropped its last operations) has diverged too: it is quarantined, not completed. Diagnostics
+  name the seq, kinds, names and fields, never values: no payload, result or checkpoint value
+  reaches a task's error or the logs.
+- Control flow (`Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism`, `WorkerStopping`) are
+  `BaseException` subclasses: `except Exception` can't swallow them, and after one has been raised
+  every further durable call in that attempt raises it again without running anything.
+
+## Workers
+
+`app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
+pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
+
+- **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
+  once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
+  until the next due time or the poll interval. It also ticks at least once a second when busy.
+- **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
+  own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
+  renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
+  lease, measured from when the last successful claim or renew was sent, even when `renew` hangs;
+  it also shuts down the renewal socket of a call that hangs longer than its timeout. A lost lease,
+  a cancellation request and the local deadline all abort the handler (cancelled `cancel_requested`
+  tasks are acknowledged). An async handler is cancelled again every 100 ms until it ends, so
+  catching `CancelledError` once doesn't keep it running.
+- **Late claims run nothing:** right before a handler's first line (and before its payload is
+  decoded), the worker checks that at least half of the lease is left, measured from before the
+  claim or the last renew was sent. A claim whose reply came late (another worker may have taken
+  the task over meanwhile), or a sync handler that waited long in the thread pool's queue, is
+  dropped without running and released, which the engine refuses if the lease is already gone.
+- **No outcome while the attempt's code can still act.** The worker tracks the user code of each
+  attempt: the handler, the step bodies it runs on their own (for a timeout), `ctx.race`'s tasks,
+  and, through the task factory and default executor it installs on its loop, every task the
+  handler's code creates (however deep, whatever context it is given) and every job it hands the
+  default executor (`asyncio.to_thread`, `run_in_executor(None, ...)`). Payload decoding counts too
+  (pydantic validators, `__post_init__`), and so do encoding the result (`model_dump`) and describing
+  the handler's exception (`__str__`). An outcome that ends the attempt (complete, fail, release,
+  the cancellation's acknowledgement, a quarantine, a sleep) first aborts all of it but the code
+  that ends the attempt and the code waiting for that: its tasks are cancelled (again every 100 ms),
+  its durable calls raise `ripresa.Abandoned`, and the lease is no longer renewed for it. Only steps
+  whose function still runs are aborted: one whose function has returned still has its checkpoint
+  written (the engine's fenced write, while the lease is held), so a replay doesn't run its effect
+  again, and the next durable call of that code raises `Abandoned`. The
+  outcome is written once that code has ended, after the step failures survived meanwhile are
+  checkpointed; a thread ends only when its code returns. Not tracked: callbacks scheduled with
+  `loop.call_later` and the like, threads
+  and executors the application starts itself, and tasks created while the application had
+  replaced the loop's task factory (the worker installs its own again, with a warning, at the next
+  claim).
+- **What runs on is fenced by ending the process.** A lease is renewed only while its attempt may go
+  on: not once the attempt is aborted (a lost lease, a cancellation, a shutdown after its grace) or
+  ending (see above). A step body its timeout gave up on keeps the deadline the lease had
+  then, however long the handler keeps the lease. If user code of an attempt is still running at
+  its *local lease deadline* (the lease, measured from before the last successful claim or renew
+  was sent, less 5 % of it, 0.1 s to 1 s), or a second after the engine let go of the attempt (it
+  suspended, or was cancelled or quarantined, and the handler caught that and ran on), the watchdog
+  ends the process at once with `os._exit(70)` (`ripresa.EXIT_STUCK_HANDLER`): no `finally` blocks,
+  no atexit handlers. The database can't let another worker take the task over before that
+  deadline, so no code of the old attempt runs once another worker can, except in that second
+  after a suspension: unguarded external effects made in it may overlap the next attempt. The cost:
+  every other attempt in the process ends too, mid-flight, and its lease expires (it runs again
+  elsewhere); run workers under a supervisor that restarts them. Some code can only be stopped this
+  way: a sync handler (a thread), an async handler that blocks the event loop or swallows every
+  `CancelledError`, a step body that ignores its timeout. `stuck_handler="warn"` logs CRITICAL
+  instead and lets the code run on, at your risk; the outcome is then given up at the deadline, and
+  `run()` returns at the deadline of what still runs, saying it runs on unguarded. The watchdog is
+  a Python thread, which C code holding the GIL stops: as a backstop, while user code runs it keeps
+  `faulthandler.dump_traceback_later(..., exit=True)` armed for half the margin after its own exit
+  time, so faulthandler's thread, which needs no GIL, dumps every thread's traceback (files, lines
+  and functions, no values) and ends the process with status 1 if the watchdog couldn't. That uses
+  the process's one faulthandler timer; after SIGSTOP and SIGCONT past the deadline it may beat the
+  watchdog.
+- **Exit statuses**, shared with the TypeScript SDK: **70** (`ripresa.EXIT_STUCK_HANDLER`) when user
+  code of an attempt is still running at its local lease deadline or a second after the engine let
+  go of it; **71** (`ripresa.EXIT_KEEPER_FAILED`) when the lease keeper fails: if its renewal or
+  watchdog thread dies, whatever the reason (a log handler that raises, say), the process exits at
+  once, since nothing would renew or fence its leases any more; **1** when the faulthandler backstop
+  ended it (C code held the GIL past the deadline). The watchdog itself never logs: its
+  messages go through a queue to a logging thread, so a log handler that blocks or raises can't
+  hold it.
+- **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
+  `ValueProfileError` or a `CodecError`), reported as an error object with its type, message,
+  module and as much of its traceback as fits. Reports never fail: NUL and lone surrogates become
+  U+FFFD, the object is cut to the engine's 64 KiB (UTF-8 bytes of its JSON) with a "…" marker,
+  and should the engine still refuse it, a minimal one is reported. A result outside the value
+  profile (over 1 MiB, say) fails the task without a retry (spec issue OI-12).
+- **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
+  renewing their leases meanwhile, then aborts them and releases their leases without using up
+  attempts. A second signal skips the grace period. The release aborts the attempt's other tracked
+  code and waits for it, unrenewed: if it hasn't ended by
+  the local lease deadline, the lease isn't released, and the process ends there (exit status 70),
+  or with `stuck_handler="warn"`, `run()` returns then.
+- **Connections, bounded and fixed:** one pool of `pool_size` connections (default
+  `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
+  one dedicated connection in the renewal thread. The producer API has its own small pool (4).
+- **Timeouts on every connection:** connect timeout, TCP keepalives, TCP user timeout and a
+  statement timeout, all derived from the lease and shorter than `lease / 3` where libpq allows it
+  (its connect timeout can't go below 2 s and keepalive settings are whole seconds; TCP user timeout
+  only exists on Linux). The renewal connection is also bounded client-side by the watchdog.
+
+## Logging
+
+Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`). Lost
+leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
+so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
+a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
+
+What the logs say, by default:
+
+- A handler's error: its type, its message cut at 2,000 characters, and its traceback, causes and
+  contexts included. That text is your own code's, and the main thing to debug with. The task's
+  stored error keeps the whole message (within the engine's 64 KiB).
+- A database error (psycopg's), in the logs and in what a task stores: its primary message and
+  SQLSTATE only, never its DETAIL, HINT, CONTEXT or statement, which can quote the values sent; also
+  when it is the cause of another exception. PostgreSQL's input-decoding errors quote the value in
+  their primary message too: those show the SQLSTATE and the SDK's own words instead, wherever
+  they come from (your connection, the SDK's, a handler's own). A mapped `ValueProfileError`
+  carries none of it: not as its cause, not as its context.
+- Never payloads, results or checkpoint values. Messages the SDK makes (`ValueProfileError`,
+  `CodecError`, nondeterminism, quarantine reasons) name fields, JSON paths (cut at about 200
+  characters, since a path holds a payload's keys), seq numbers, kinds and names, never values; a
+  pydantic validation error is reported as each error's location and type (`int_parsing`,
+  `value_error`), because a custom validator's message can quote the rejected value.
+- `app.worker(..., debug_values=True)` shows what's otherwise held back: database errors in full
+  and validators' messages. For debugging only: they may carry payload values.
+
+## Known limits of this slice
+
+- An async handler that blocks the event loop (or spins the CPU) can't be interrupted until it
+  yields; its lease stays renewed while renewals succeed, and it delays every other handler on that
+  worker. Without renewals, the process ends at the local lease deadline (see above).
+- The tracking of an attempt's code covers what the worker or its loop hooks start (see above):
+  callbacks scheduled on the loop, threads and executors the application starts itself, and tasks
+  created under a replaced task factory run unseen, so outcomes don't wait for them and the
+  watchdog doesn't fence them.
+- Behind a transaction-mode pooler: the timeouts travel in the `options` startup parameter, which
+  PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
+  PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
+- A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
+- Not in this slice yet: transactional steps, send/receive, child workflows, patches, continue as
+  new, push wake-ups, liveness endpoints, OpenTelemetry, the testing kit and packaged SQL files.
+
+## Development
+
+```sh
+uv sync                      # Python 3.13
+uv run mypy && uv run pyright   # strict, on src/ and examples/
+uv run ruff check && uv run ruff format --check
+scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests, 3.10 included
+```
