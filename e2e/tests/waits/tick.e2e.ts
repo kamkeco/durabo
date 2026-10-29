@@ -178,6 +178,11 @@ test.describe("tick's E06 jobs on the runner", () => {
     await e.query("update ripresa.tasks set state = 'succeeded', finished_at = $2, cascade_pending = true where id = $1", [parent, T0]);
     await e.advance(5_000);
 
+    // Every job keeps a minimum share of 4 scopes for each job after it in tick's order.
+    const { jobs } = await e.one<{ jobs: string[] }>('select ripresa.tick_jobs() as jobs');
+    const after = (job: string) => jobs.length - 1 - jobs.indexOf(job);
+    const usedBefore = (report: Report, job: string) =>
+      jobs.slice(0, jobs.indexOf(job)).reduce((n, name) => n + Number((report[name] as { subxacts?: number } | undefined)?.subxacts ?? 0), 0);
     for (let i = 0; ; i++) {
       expect(i).toBeLessThan(60);
       const { t, cache } = await tickWithCache(e);
@@ -190,14 +195,15 @@ test.describe("tick's E06 jobs on the runner", () => {
         // still get theirs and make progress: waits what deadlines left less two minimum shares,
         // the cascade what waits left less retention's.
         expect(t.report.promote).toMatchObject({ more: true });
-        expect(t.report.promote!.subxacts as number).toBeGreaterThanOrEqual(48 - 4 * 4 - 1);
-        expect(t.report.promote!.subxacts as number).toBeLessThanOrEqual(48 - 4 * 4);
+        const promoteShare = 48 - usedBefore(t.report, 'promote') - 4 * after('promote');
+        expect(t.report.promote!.subxacts as number).toBeGreaterThanOrEqual(promoteShare - 1);
+        expect(t.report.promote!.subxacts as number).toBeLessThanOrEqual(promoteShare);
         const waits = t.report.waits!.subxacts as number;
         expect(waits).toBeGreaterThan(0);
-        expect(waits).toBeLessThanOrEqual(48 - 32 - 2 * 4);
+        expect(waits).toBeLessThanOrEqual(48 - usedBefore(t.report, 'waits') - 4 * after('waits'));
         expect(t.report.waits!.quarantined as number).toBeGreaterThan(0);
         expect(t.report.cascade!.subxacts as number).toBeGreaterThan(0);
-        expect(t.report.cascade!.subxacts as number).toBeLessThanOrEqual(48 - 32 - waits - 4);
+        expect(t.report.cascade!.subxacts as number).toBeLessThanOrEqual(48 - usedBefore(t.report, 'cascade') - 4 * after('cascade'));
         expect(t.report.cascade!.cancelled as number).toBeGreaterThan(0);
       }
       const left = await e.one<{ scheduled: number; waiting: number; open: number }>(
