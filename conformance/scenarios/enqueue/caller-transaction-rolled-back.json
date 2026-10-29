@@ -4,7 +4,7 @@
   "id": "enqueue/caller-transaction-rolled-back",
   "title": "an enqueue inside a transaction its caller owns and rolls back never becomes a task, and leaves its idempotency key free",
   "description": "The runner opens a transaction of its own as an application would, enqueues through the SDK's producer API on it, and rolls back (review F12): an SDK that commits or uses another connection would leave a task behind. The same key then enqueues for real in a caller's transaction that commits, and a plain enqueue with it finds that task.",
-  "guarantees": ["T12", "T23"],
+  "guarantees": ["T15", "T27"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": { "job": [{ "op": "complete", "echo": "payload" }] },
   "tasks": {

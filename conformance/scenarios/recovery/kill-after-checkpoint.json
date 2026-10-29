@@ -6,8 +6,8 @@
   "guarantees": [
     "recovery",
     "T2",
-    "T9",
-    "T11"
+    "T12",
+    "T14"
   ],
   "queues": {
     "q": {

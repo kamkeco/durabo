@@ -6,8 +6,8 @@
   "guarantees": [
     "codec",
     "timeouts",
-    "T8",
-    "T17"
+    "T11",
+    "T21"
   ],
   "queues": {
     "q": {

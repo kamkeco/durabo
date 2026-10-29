@@ -5,7 +5,7 @@
   "title": "NaN and the infinities have no JSON form and are refused at enqueue",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

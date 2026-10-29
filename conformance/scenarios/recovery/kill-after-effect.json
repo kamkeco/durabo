@@ -5,9 +5,9 @@
   "title": "killed after a step's effect, before its checkpoint: the effect happens again (at least once), the checkpoint once",
   "guarantees": [
     "recovery",
-    "T9",
-    "T11",
-    "T21"
+    "T12",
+    "T14",
+    "T25"
   ],
   "queues": {
     "q": {

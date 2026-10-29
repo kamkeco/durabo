@@ -65,7 +65,7 @@ function num(value: Json | undefined): number | undefined {
   return value instanceof Num ? Number(value.text) : undefined;
 }
 
-/** T18: each state has its predicate. Rows returned are violations. */
+/** T22: each state has its predicate. Rows returned are violations. */
 const STATE_PREDICATES = `
   select 'finished_at is set exactly when the task is terminal' as rule, t.id from ripresa.tasks as t
     where (t.state in ('succeeded', 'failed', 'cancelled')) <> (t.finished_at is not null)
@@ -446,7 +446,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const actual = obj([['scenario', scenario.id], ['tasks', obj(tasks)]]);
   problems.push(...checkExpectations(scenario, actual));
   const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
-  for (const v of violations) problems.push(`state predicate broken (T18): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
+  for (const v of violations) problems.push(`state predicate broken (T22): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
   for (const [alias, trace] of traces) {
     if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${[...trace.producer, ...trace.worker].map(canonical).join('; ')}`);
   }

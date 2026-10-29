@@ -5,7 +5,7 @@
   "title": "deadlines of zero have passed at once; a century is accepted; negative, NaN, infinite, fractional and longer ones are refused",
   "guarantees": [
     "timeouts",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

@@ -5,7 +5,8 @@
   "title": "a cancellation the holder never acknowledges is forced one lease after the request, though renewals continue",
   "guarantees": [
     "cancellation",
-    "T19"
+    "T5",
+    "T23"
   ],
   "queues": {
     "q": {

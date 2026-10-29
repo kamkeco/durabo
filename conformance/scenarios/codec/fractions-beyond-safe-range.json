@@ -5,7 +5,7 @@
   "title": "fractions beyond ±(2^53 − 1) are refused like integers",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

@@ -17,7 +17,7 @@
     "title": { "type": "string", "minLength": 1, "maxLength": 200 },
     "description": { "type": "string" },
     "guarantees": {
-      "description": "Traceability rows (T1..T23) and coverage topics (codec, timeouts, retries, cancellation, shutdown) the scenario exercises.",
+      "description": "Traceability rows (T1..T28, as docs/spec/traceability.md numbers them) and coverage topics (codec, timeouts, retries, cancellation, shutdown) the scenario exercises.",
       "type": "array",
       "items": { "type": "string", "pattern": "^(T[0-9]+|codec|timeouts|retries|cancellation|shutdown|recovery|clock)$" },
       "minItems": 1,

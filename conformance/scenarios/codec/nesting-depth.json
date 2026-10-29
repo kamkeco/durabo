@@ -5,7 +5,7 @@
   "title": "a value nested 64 containers deep round-trips; 65 is refused",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

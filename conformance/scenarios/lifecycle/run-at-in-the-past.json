@@ -4,7 +4,7 @@
   "id": "lifecycle/run-at-in-the-past",
   "title": "a task whose run_at has passed is ready at once",
   "guarantees": [
-    "T8"
+    "T11"
   ],
   "queues": {
     "q": {

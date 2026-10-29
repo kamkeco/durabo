@@ -4,7 +4,7 @@
   "id": "enqueue/key-after-retention",
   "title": "an idempotency key stays reserved one retention period after retention deletes its task: an enqueue returns the deleted task until then, and a new one from that time",
   "description": "Retention deletes a finished task once its queue's retention_ms has passed since it finished, and keeps its idempotency key reserved for one more retention period (contract section 8, Retention; review F12). Until the reservation's time an idempotent enqueue returns the original task, though it no longer exists; at that time, not a millisecond earlier, the key makes a new task.",
-  "guarantees": ["T13", "T23"],
+  "guarantees": ["T16", "T27"],
   "queues": { "q": { "retention_ms": 60000, "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": { "job": [{ "op": "complete", "echo": "payload" }] },
   "tasks": {

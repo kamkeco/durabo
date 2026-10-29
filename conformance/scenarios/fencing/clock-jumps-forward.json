@@ -6,7 +6,8 @@
   "guarantees": [
     "T1",
     "T3",
-    "T9"
+    "T4",
+    "T12"
   ],
   "queues": {
     "q": {

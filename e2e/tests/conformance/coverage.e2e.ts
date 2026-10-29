@@ -8,13 +8,16 @@ import { join, relative } from 'node:path';
 import { expect, test } from '../../fixtures/index.ts';
 import { goldenPath } from './harness/golden.ts';
 import { parseJson } from './harness/json.ts';
-import { CONFORMANCE, loadScenarios, validate } from './harness/scenario.ts';
+import { CONFORMANCE, loadScenarios, ROOT, validate } from './harness/scenario.ts';
 
-/** Guarantees this slice covers: the engine core's rows of the traceability table, and E14's topics. */
-const IN_SCOPE = ['T1', 'T2', 'T3', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T17', 'T18', 'T19', 'T21', 'T23',
+/**
+ * Guarantees this slice covers: the engine core's rows of the traceability table
+ * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
+ */
+const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
   'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery'];
 /** Rows that wait for another epic, or have no runner behaviour at all. */
-const LATER = ['T4', 'T5', 'T6', 'T7', 'T14', 'T15', 'T16', 'T20', 'T22'];
+const LATER = ['T6', 'T7', 'T8', 'T9', 'T10', 'T17', 'T18', 'T19', 'T20', 'T24', 'T26'];
 
 interface Row {
   running: string[];
@@ -78,6 +81,34 @@ test('conformance: the scenarios match the schema and the coverage table covers 
       problems.push(`${s.id} is pending, but coverage.md's list of pending scenarios doesn't name it with what it waits for`);
     }
   }
+  expect(problems).toEqual([]);
+});
+
+test('conformance: coverage.md numbers the guarantees as the specification does', async () => {
+  // Each row of the specification's traceability table: its number and its status cell.
+  const spec = new Map<string, string>();
+  for (const line of readFileSync(join(ROOT, 'docs', 'spec', 'traceability.md'), 'utf8').split('\n')) {
+    const m = /^\| (T[0-9]+) \| [^|]+ \| ([^|]+) \|/.exec(line);
+    if (m !== null) spec.set(m[1]!, m[2]!.trim());
+  }
+  expect(spec.size).toBeGreaterThan(20);
+  const table = coverageTable();
+  const problems: string[] = [];
+  for (const [g, status] of spec) {
+    const row = table.get(g);
+    if (row === undefined) {
+      problems.push(`coverage.md has no row for the specification's ${g}`);
+      continue;
+    }
+    // A row the specification keeps provisional for a later epic waits for that epic here; every
+    // other row is in scope, unless it has no runner behaviour.
+    const later = /^\*\*provisional, (E[0-9]+)\*\*$/.exec(status)?.[1];
+    if (later !== undefined && !row.cell.startsWith(`waits for ${later}`)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md doesn't say it waits for ${later}`);
+    if (later === undefined && !IN_SCOPE.includes(g) && !row.cell.startsWith('no runner behaviour')) problems.push(`the specification's ${g} is core, but coverage.md leaves it out of scope`);
+    if (later !== undefined && IN_SCOPE.includes(g)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md has it in scope`);
+  }
+  for (const g of table.keys()) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`coverage.md has ${g}, which the specification's traceability table doesn't`);
+  for (const g of [...IN_SCOPE, ...LATER]) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`${g} is listed in coverage.e2e.ts, but the specification has no such row`);
   expect(problems).toEqual([]);
 });
 

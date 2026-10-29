@@ -5,8 +5,8 @@
   "title": "a sleep of 0 wakes at once and one of 100 years is kept; refused durations take no sequence number",
   "guarantees": [
     "timeouts",
-    "T8",
-    "T10"
+    "T11",
+    "T13"
   ],
   "queues": {
     "q": {

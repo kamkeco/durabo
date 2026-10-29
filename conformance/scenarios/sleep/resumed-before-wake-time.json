@@ -3,11 +3,11 @@
   "format": 1,
   "id": "sleep/resumed-before-wake-time",
   "title": "a task cancelled while asleep and resumed before its wake time sleeps again until that same time, and nothing after the sleep runs earlier",
-  "description": "The replay meets a stored sleep whose wake time is after the claim's database time, so the sleep isn't over: the runner calls sleep again, and the engine suspends the task until the stored wake time, not a new delay from now (STATUS: sleeps keep their wake time on replay, T8). The step after the sleep runs only once the clock reaches that time.",
+  "description": "The replay meets a stored sleep whose wake time is after the claim's database time, so the sleep isn't over: the runner calls sleep again, and the engine suspends the task until the stored wake time, not a new delay from now (STATUS: sleeps keep their wake time on replay, T11). The step after the sleep runs only once the clock reaches that time.",
   "guarantees": [
-    "T8",
-    "T10",
+    "T11",
     "T13",
+    "T16",
     "cancellation"
   ],
   "queues": {

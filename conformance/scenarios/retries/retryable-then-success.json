@@ -5,8 +5,8 @@
   "title": "a retryable step failure retries after the policy's delay; the retry succeeds",
   "guarantees": [
     "retries",
-    "T9",
-    "T10"
+    "T12",
+    "T13"
   ],
   "error_types": [
     "PaymentDeclined"

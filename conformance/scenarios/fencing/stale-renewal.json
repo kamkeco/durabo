@@ -4,7 +4,7 @@
   "id": "fencing/stale-renewal",
   "title": "a renewal held until its lease has expired and been reaped is answered lost: the holder stops and sends nothing more for that attempt",
   "description": "The recording proxy holds the holder's next renewal, a deterministic stale-renew gate (review F6), while the clock passes the lease and tick reaps it. Released, the renewal carries the old epoch and token and is answered lost; it revives nothing. The handler, blocked until its worker stops it, must stop then, and the safety audit fails any call the runner makes for that attempt after the answer. The next attempt replays the first step.",
-  "guarantees": ["T1", "T3"],
+  "guarantees": ["T1", "T3", "T4"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "worker": { "lease_ms": 15000 },
   "handlers": {

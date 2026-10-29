@@ -5,7 +5,7 @@
   "title": "a step failure that propagates is not checkpointed, so the retry runs the step again",
   "guarantees": [
     "retries",
-    "T21"
+    "T25"
   ],
   "error_types": [
     "PaymentDeclined"

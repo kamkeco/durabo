@@ -38,7 +38,7 @@ const defects: Record<string, new () => SqlRunner> = {
       return super.fail(...args);
     }
   },
-  /** Treats every stored sleep as over when replaying it, whatever its wake time (T8). */
+  /** Treats every stored sleep as over when replaying it, whatever its wake time (T11). */
   'sleep-always-over': class extends SqlRunner {
     override sleepOver(): boolean {
       return true;

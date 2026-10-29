@@ -5,8 +5,8 @@
   "title": "an enqueue delay of 0 runs now and one of 100 years is accepted; negative, NaN, infinite, fractional and longer ones are refused",
   "guarantees": [
     "timeouts",
-    "T8",
-    "T17"
+    "T11",
+    "T21"
   ],
   "queues": {
     "q": {

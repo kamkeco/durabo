@@ -5,8 +5,8 @@
   "title": "killed before completing: the next attempt replays both steps and completes",
   "guarantees": [
     "recovery",
-    "T9",
-    "T11"
+    "T12",
+    "T14"
   ],
   "queues": {
     "q": {

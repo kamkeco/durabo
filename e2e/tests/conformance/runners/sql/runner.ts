@@ -577,7 +577,7 @@ export class SqlRunner {
             const replay = stored.get(seq);
             if (replay !== undefined) {
               if (replay.kind !== 'sleep' || replay.name !== name) return this.diverged(lease, seq, 'sleep', name!, replay);
-              // T8: a replayed sleep is over once its stored wake time is at or before the claim's
+              // T11: a replayed sleep is over once its stored wake time is at or before the claim's
               // database time. Otherwise it is called again: the engine keeps the stored wake time
               // and suspends the task until then (or answers elapsed if that time has passed since).
               const over = this.sleepOver(replay, claimedAt);
@@ -755,7 +755,7 @@ export class SqlRunner {
   }
 
   /**
-   * The claim's database time, which decides whether a replayed sleep is over (T8): the claim's
+   * The claim's database time, which decides whether a replayed sleep is over (T11): the claim's
    * `now` column, the post-lock time its lease was computed from (contract section 6, item 5); from
    * an engine without it, the lease's expiry less the lease the claim asked for.
    */

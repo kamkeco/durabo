@@ -6,7 +6,7 @@
   "description": "The first attempt's step value is a seeded marker that no diagnostic may carry (review F8).",
   "guarantees": [
     "T2",
-    "T18"
+    "T22"
   ],
   "error_types": [
     "Flaky"

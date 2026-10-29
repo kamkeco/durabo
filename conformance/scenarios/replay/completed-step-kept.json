@@ -4,7 +4,7 @@
   "id": "replay/completed-step-kept",
   "title": "a step whose function returned keeps its checkpoint when another step's failure ends the attempt, so the retry doesn't run it again",
   "description": "Two steps run at once, and both bodies return before either goes on: reserve with a value, charge with an error. The handler raises charge's error, which ends the attempt and aborts the attempt's other work, but reserve's function had already returned, so its checkpoint is still written (contract section 6, item 9). The retry replays reserve and runs only charge again.",
-  "guarantees": ["T2", "T21", "retries"],
+  "guarantees": ["T2", "T25", "retries"],
   "error_types": ["card_declined"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": {

@@ -6,7 +6,7 @@
   "description": "An SDK codec writes a timezone-aware timestamp as 2026-10-28T14:51:19.760000Z whatever its offset, inside payloads, step values and results (STATUS: timestamps in values). Nothing turns such a string back into a timestamp: the handler sees strings, so echoing the payload, or returning a replayed step value, writes the same text again. Exact to the microsecond (coordinator's decision: timestamps inside JSON values carry microseconds), so a sub-millisecond value comes back with all six digits, never rounded through a millisecond type.",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "error_types": [
     "flaky"

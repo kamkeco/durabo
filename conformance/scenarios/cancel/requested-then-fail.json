@@ -5,7 +5,7 @@
   "title": "a handler that fails after a cancellation was requested ends the task cancelled, not retried",
   "guarantees": [
     "cancellation",
-    "T19"
+    "T23"
   ],
   "error_types": [
     "PaymentDeclined"

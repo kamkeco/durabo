@@ -5,7 +5,7 @@
   "title": "a non-retryable error fails the task at once, attempts left or not",
   "guarantees": [
     "retries",
-    "T13"
+    "T16"
   ],
   "error_types": [
     "PaymentDeclined"

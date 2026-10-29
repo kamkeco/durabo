@@ -5,7 +5,7 @@
   "title": "integers beyond ±(2^53 − 1), anywhere in a payload, are refused at enqueue and create nothing",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

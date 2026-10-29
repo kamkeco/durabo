@@ -5,8 +5,8 @@
   "title": "killed right after completing: the task stays succeeded, nothing runs again",
   "guarantees": [
     "recovery",
-    "T11",
-    "T13"
+    "T14",
+    "T16"
   ],
   "queues": {
     "q": {

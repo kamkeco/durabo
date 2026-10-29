@@ -5,8 +5,8 @@
   "title": "a worker shutting down releases its running task without using an attempt; the next worker replays and finishes it",
   "guarantees": [
     "shutdown",
-    "T10",
-    "T11"
+    "T13",
+    "T14"
   ],
   "queues": {
     "q": {

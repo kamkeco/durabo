@@ -5,7 +5,7 @@
   "title": "null and an absent member stay distinct through every hop; null options count as absent",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

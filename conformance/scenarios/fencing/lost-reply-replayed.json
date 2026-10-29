@@ -6,8 +6,9 @@
   "description": "complete, sleep and fail each run and commit, but their replies never reach the runner; the runner repeats each call on a new connection and gets the recorded answer (ok; suspended with the same wake_at; retry_scheduled with the same retry_at) instead of lease_lost, so it reports the outcome that really happened and nothing runs twice.",
   "guarantees": [
     "T1",
-    "T9",
-    "T11"
+    "T12",
+    "T14",
+    "T28"
   ],
   "error_types": [
     "card_declined"

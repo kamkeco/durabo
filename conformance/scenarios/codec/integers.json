@@ -5,7 +5,7 @@
   "title": "integers up to ±(2^53 − 1) and finite fractions survive enqueue, checkpoint, replay by another worker and result",
   "guarantees": [
     "codec",
-    "T17"
+    "T21"
   ],
   "queues": {
     "q": {

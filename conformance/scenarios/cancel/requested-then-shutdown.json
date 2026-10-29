@@ -6,7 +6,7 @@
   "guarantees": [
     "cancellation",
     "shutdown",
-    "T19"
+    "T23"
   ],
   "queues": {
     "q": {

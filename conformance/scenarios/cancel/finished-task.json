@@ -5,7 +5,7 @@
   "title": "cancelling a finished task changes nothing",
   "guarantees": [
     "cancellation",
-    "T13"
+    "T16"
   ],
   "queues": {
     "q": {

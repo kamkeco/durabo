@@ -5,8 +5,8 @@
   "title": "a task failing on every attempt stops after max_attempts and stays failed",
   "guarantees": [
     "retries",
-    "T10",
-    "T13"
+    "T13",
+    "T16"
   ],
   "error_types": [
     "PaymentDeclined"

@@ -4,9 +4,9 @@
   "id": "sleep/durable-sleep",
   "title": "a durable sleep suspends the task without using an attempt and resumes after its wake time, replaying the steps before it",
   "guarantees": [
-    "T8",
-    "T9",
-    "T10"
+    "T11",
+    "T12",
+    "T13"
   ],
   "queues": {
     "q": {

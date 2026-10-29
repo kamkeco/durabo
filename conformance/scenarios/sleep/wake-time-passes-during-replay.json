@@ -5,8 +5,8 @@
   "title": "a replayed sleep whose wake time passes between the claim and the repeated sleep call is answered elapsed, and the attempt goes on",
   "description": "Claimed before its stored wake time, the replay calls sleep again; by then the database clock is at that time, so the engine answers elapsed and keeps the lease, and the steps after the sleep run in the same attempt instead of a suspension and another claim.",
   "guarantees": [
-    "T8",
-    "T10"
+    "T11",
+    "T13"
   ],
   "queues": {
     "q": {

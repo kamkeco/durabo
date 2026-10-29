@@ -36,7 +36,7 @@ A scenario is a JSON file, `scenarios/<area>/<name>.json`, checked against [`sch
 | `format` | 1 |
 | `id` | the file's path under `scenarios/` without `.json`; also names the golden |
 | `title`, `description` | what the scenario shows, in a sentence |
-| `guarantees` | traceability rows (`T1`…`T23`) and topics (`codec`, `timeouts`, `retries`, `cancellation`, `shutdown`, `recovery`, `clock`) it exercises; `coverage.md` must agree |
+| `guarantees` | traceability rows (`T1`…`T28`, the numbers of `docs/spec/traceability.md`) and topics (`codec`, `timeouts`, `retries`, `cancellation`, `shutdown`, `recovery`, `clock`) it exercises; `coverage.md` must agree |
 | `error_types` | every error type the handlers raise. A runner maps each to a native error class whose serialized type is that name (a Python exception class, a JavaScript `Error` with that `name`) |
 | `pending` | `{"waits_for", "reason"}`: the behaviour is decided but not built yet. The scenario is checked, listed, never run, and has no golden |
 | `requires` | features beyond the core instructions (reserved for later slices) |
@@ -118,4 +118,4 @@ The database clock is virtual: `ripresa.fake_now`, set on the suite's session an
 
 ## Expectations
 
-`expect` checks, for each alias: `state`, `result`, `payload`, `failures`, `epoch` (exact, in the tagged encoding); `error` (the fields given); `attempts` (the outcomes in order); `checkpoints` (the same count, each matching the fields given); `effects` (how many times each step's body ran). The suite also checks the state predicates (T18) on every task: finish time exactly when terminal, a lease row and a running attempt at the current epoch exactly when running, a result only when succeeded, attempts numbered 1..epoch.
+`expect` checks, for each alias: `state`, `result`, `payload`, `failures`, `epoch` (exact, in the tagged encoding); `error` (the fields given); `attempts` (the outcomes in order); `checkpoints` (the same count, each matching the fields given); `effects` (how many times each step's body ran). The suite also checks the state predicates (T22) on every task: finish time exactly when terminal, a lease row and a running attempt at the current epoch exactly when running, a result only when succeeded, attempts numbered 1..epoch.

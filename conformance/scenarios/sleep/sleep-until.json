@@ -4,7 +4,7 @@
   "id": "sleep/sleep-until",
   "title": "a sleep until an absolute time; one already past makes the task ready at once",
   "guarantees": [
-    "T8",
+    "T11",
     "timeouts"
   ],
   "queues": {

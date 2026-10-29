@@ -4,7 +4,7 @@
   "id": "codec/unicode",
   "title": "Unicode text, written literally and as escapes, survives enqueue, checkpoint, replay by another worker and result, byte for byte",
   "description": "Precomposed and decomposed forms must stay distinct (no normalization), characters outside the Basic Multilingual Plane must survive as one character whether written literally or as a surrogate-pair escape, and JSON escapes must decode the same in every codec. Keys are Unicode too.",
-  "guarantees": ["codec", "T17"],
+  "guarantees": ["codec", "T21"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": {
     "job": [

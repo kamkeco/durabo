@@ -5,7 +5,7 @@
   "title": "a durable sleep after a cancellation was requested cancels the task instead",
   "guarantees": [
     "cancellation",
-    "T19"
+    "T23"
   ],
   "queues": {
     "q": {

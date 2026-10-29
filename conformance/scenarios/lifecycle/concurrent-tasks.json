@@ -4,7 +4,7 @@
   "id": "lifecycle/concurrent-tasks",
   "title": "a worker with concurrency 3 runs three tasks at once, renews their leases together, and finishes each",
   "description": "All three handlers are held after their claims at the same time, which only a worker running three at once can reach, and stay held across a renewal of the three leases; then each finishes on its own.",
-  "guarantees": ["T1", "T11"],
+  "guarantees": ["T1", "T14"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "worker": { "concurrency": 3, "lease_ms": 3000 },
   "handlers": {

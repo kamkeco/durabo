@@ -5,7 +5,7 @@
   "title": "a worker with nothing running stops cleanly, and a task enqueued afterwards waits for the next worker",
   "guarantees": [
     "shutdown",
-    "T11"
+    "T14"
   ],
   "queues": {
     "q": {

@@ -4,8 +4,8 @@
   "id": "enqueue/rolled-back",
   "title": "an enqueue rolled back with its transaction never appears and leaves its idempotency key free",
   "guarantees": [
-    "T12",
-    "T23"
+    "T15",
+    "T27"
   ],
   "queues": {
     "q": {

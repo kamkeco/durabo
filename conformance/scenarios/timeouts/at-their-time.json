@@ -5,7 +5,7 @@
   "title": "a deadline has passed, a delayed task is due and a replayed sleep is over exactly at their time, not a millisecond earlier; an absent or null deadline never passes",
   "description": "Time conditions hold at or past their time (STATUS): a start deadline has passed at now >= deadline, a task is due at run_at <= now, and a sleep is over at wake_at <= now. The tasks with deadlines sit in a queue no worker claims from, so only tick decides them. Each napping task is cancelled asleep, resumed and claimed again before its wake time, then held until the clock is at its wake time or a millisecond before; the repeated sleep call is answered elapsed exactly at the wake time, and the attempt goes on, or suspended a millisecond earlier, and the next claim, at the wake time, finds the sleep over.",
   "guarantees": [
-    "T8",
+    "T11",
     "timeouts"
   ],
   "queues": {

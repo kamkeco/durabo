@@ -5,8 +5,8 @@
   "title": "cancelling a task that hasn't started cancels it at once, through the runner's producer API",
   "guarantees": [
     "cancellation",
-    "T13",
-    "T19"
+    "T16",
+    "T23"
   ],
   "queues": {
     "q": {

@@ -4,7 +4,7 @@
   "id": "enqueue/idempotency-key",
   "title": "a repeated idempotency key returns the original task, before and after it finishes",
   "guarantees": [
-    "T23"
+    "T27"
   ],
   "queues": {
     "q": {

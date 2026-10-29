@@ -5,7 +5,7 @@
   "title": "a handler that returns while recorded operations remain unreplayed is nondeterministic: quarantined",
   "guarantees": [
     "T2",
-    "T18"
+    "T22"
   ],
   "error_types": [
     "Flaky"

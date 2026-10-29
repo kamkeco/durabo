@@ -5,8 +5,8 @@
   "title": "killed right after its claim: the next worker runs every step, once",
   "guarantees": [
     "recovery",
-    "T9",
-    "T11"
+    "T12",
+    "T14"
   ],
   "queues": {
     "q": {

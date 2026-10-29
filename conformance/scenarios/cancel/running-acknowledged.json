@@ -5,7 +5,7 @@
   "title": "a running handler learns of its cancellation from a renewal, stops, and acknowledges it",
   "guarantees": [
     "cancellation",
-    "T19"
+    "T23"
   ],
   "queues": {
     "q": {

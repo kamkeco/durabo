@@ -5,8 +5,8 @@
   "title": "a cancelled task whose worker died is cancelled when its lease is reaped, not retried",
   "guarantees": [
     "cancellation",
-    "T19",
-    "T11"
+    "T23",
+    "T14"
   ],
   "queues": {
     "q": {

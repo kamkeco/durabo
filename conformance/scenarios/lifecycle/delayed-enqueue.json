@@ -4,8 +4,8 @@
   "id": "lifecycle/delayed-enqueue",
   "title": "a delayed task waits for its run_at on the database clock, then runs",
   "guarantees": [
-    "T8",
-    "T18"
+    "T11",
+    "T22"
   ],
   "queues": {
     "q": {

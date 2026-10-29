@@ -4,7 +4,7 @@
   "id": "codec/malformed-stored-values",
   "title": "stored values outside the value profile are quarantined as undecodable, one task at a time, and the healthy task claimed in the same batch finishes",
   "description": "The suite writes values the engine refuses straight into the rows (corrupt): payloads with an integer beyond 2^53 − 1 and with a fraction beyond it that a double rounds back into range, a step checkpoint holding such an integer, and one with no envelope. One claim takes them all with a healthy task. An SDK decodes a stored value exactly or not at all (contract section 6, item 14; review F10 and F12): each malformed task is quarantined as undecodable_checkpoint, naming no value, and the healthy one completes.",
-  "guarantees": ["codec", "T17"],
+  "guarantees": ["codec", "T21"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "worker": { "concurrency": 5 },
   "handlers": {

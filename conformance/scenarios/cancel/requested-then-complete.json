@@ -5,7 +5,7 @@
   "title": "a handler that completes after a cancellation was requested still succeeds",
   "guarantees": [
     "cancellation",
-    "T19"
+    "T23"
   ],
   "queues": {
     "q": {

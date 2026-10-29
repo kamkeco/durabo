@@ -4,7 +4,7 @@
   "id": "fencing/clock-back-after-takeover",
   "title": "after a takeover the clock goes back before the old lease's expiry: the old holder's write is still refused, and the new holder finishes",
   "description": "The old lease is reaped and another worker claims the task; then the database clock moves back, to a time at which the old lease would look live again (review F12). Fencing is by epoch and token, never by the clock alone, so the old holder's checkpoint write is answered lease_lost and revoked authority isn't revived. The old holder's renewals are held from the start, so it learns of the loss only from that refused write.",
-  "guarantees": ["T1", "T3"],
+  "guarantees": ["T1", "T3", "T4"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": {
     "job": [

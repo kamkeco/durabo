@@ -4,7 +4,7 @@
   "id": "lifecycle/empty-handler",
   "title": "a handler with nothing to do completes with a null result",
   "guarantees": [
-    "T18"
+    "T22"
   ],
   "queues": {
     "q": {

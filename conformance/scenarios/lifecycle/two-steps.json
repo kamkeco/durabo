@@ -3,7 +3,7 @@
   "format": 1,
   "id": "lifecycle/two-steps",
   "title": "two steps and a result: one claim, each step checkpointed once and in order, then complete",
-  "guarantees": ["T2", "T9", "T13", "T18"],
+  "guarantees": ["T2", "T12", "T16", "T22"],
   "queues": { "q": { "default_retry": { "kind": "none" } } },
   "handlers": {
     "job": [
