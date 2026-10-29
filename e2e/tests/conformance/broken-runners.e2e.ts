@@ -67,6 +67,10 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
   { defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable', reads: /state predicate broken \(T22\): a failed or quarantined task has an error, task t1/ },
   {
+    defect: 'rewrite-attempt-outcome', what: "rewrites a finished attempt's outcome and puts it back", scenario: 'lifecycle/two-steps',
+    reads: /attempt outcome written more than once \(T12\): t1 attempt 1 went created → running → succeeded → lost → succeeded/,
+  },
+  {
     defect: 'flag-scheduled-cancel', what: 'marks a scheduled task cancel-requested', scenario: 'timeouts/enqueue-delay',
     reads: /state predicate broken \(T22\): no cancellation is pending on a task that can still be promoted, claimed or woken, task t-century/,
   },

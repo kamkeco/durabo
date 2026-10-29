@@ -311,6 +311,21 @@ const defects: Record<string, new () => SqlRunner> = {
       };
     }
   },
+  /**
+   * Rewrites a finished attempt's outcome behind the engine's back and puts it back, two
+   * transactions: the final rows look untouched, only the attempt log shows it (T12).
+   */
+  'rewrite-attempt-outcome': class extends SqlRunner {
+    override async finish(...args: Parameters<SqlRunner['finish']>): Promise<HandlerOutcome> {
+      const outcome = await super.finish(...args);
+      if (outcome === 'completed') {
+        const [lease] = args;
+        await this.call("update ripresa.attempts set outcome = 'lost' where task_id = $1 and epoch = $2", [lease.taskId, lease.epoch]);
+        await this.call("update ripresa.attempts set outcome = 'succeeded' where task_id = $1 and epoch = $2", [lease.taskId, lease.epoch]);
+      }
+      return outcome;
+    }
+  },
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {

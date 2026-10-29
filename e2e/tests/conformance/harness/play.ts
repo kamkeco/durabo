@@ -9,7 +9,7 @@ import type { FaultProxy, Network, Processes, TestDb, VirtualClock } from '../..
 import { timestampText } from '../runners/protocol.ts';
 import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
-import { type Effect, installTransitionLog, readHistory } from './history.ts';
+import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
 import { canonical, isObject, type Json, type JsonObject, Num, obj, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
@@ -472,6 +472,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   problems.push(...checkExpectations(scenario, actual));
   const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
   for (const v of violations) problems.push(`state predicate broken (T22): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
+  problems.push(...(await attemptRewrites(session, aliases)));
   for (const [alias, trace] of traces) {
     if (alias.startsWith('<')) problems.push(`calls the suite could not attribute to a task (${alias}): ${[...trace.producer, ...trace.worker].map(canonical).join('; ')}`);
   }

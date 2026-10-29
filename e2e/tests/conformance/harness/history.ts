@@ -50,7 +50,57 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
       for each row when (old.state is distinct from new.state
                          or old.cancel_requested is distinct from new.cancel_requested)
       execute function conformance.log_transition();
+
+    -- Every change of an attempt's outcome, for T12: an attempt's outcome is written once.
+    create table if not exists conformance.attempt_outcomes (
+      n bigint generated always as identity primary key,
+      task_id uuid not null,
+      epoch bigint not null,
+      from_outcome text,
+      to_outcome text not null,
+      xact xid8 not null default pg_current_xact_id()
+    );
+    create or replace function conformance.log_attempt() returns trigger
+    language plpgsql as $$
+    begin
+      insert into conformance.attempt_outcomes (task_id, epoch, from_outcome, to_outcome)
+      values (new.task_id, new.epoch, case when tg_op = 'UPDATE' then old.outcome end, new.outcome);
+      return null;
+    end $$;
+    drop trigger if exists conformance_log_attempt on ripresa.attempts;
+    create trigger conformance_log_attempt after insert on ripresa.attempts
+      for each row execute function conformance.log_attempt();
+    drop trigger if exists conformance_log_attempt_update on ripresa.attempts;
+    create trigger conformance_log_attempt_update after update on ripresa.attempts
+      for each row when (old.outcome is distinct from new.outcome)
+      execute function conformance.log_attempt();
   `);
+}
+
+/**
+ * T12: every attempt is created `running`, and its outcome then changes once, to how it ended, and
+ * never again (state-machine section 7). One transaction's changes count as one, as for task states.
+ * Returns a line for each attempt that broke it.
+ */
+export async function attemptRewrites(sql: Sql, aliases: ReadonlyMap<string, string>): Promise<string[]> {
+  const { rows } = await sql.query<{ task_id: string; epoch: string; from_outcome: string | null; to_outcome: string; xact: string }>(
+    'select task_id, epoch::text, from_outcome, to_outcome, xact::text from conformance.attempt_outcomes order by n');
+  const changes = new Map<string, Array<{ from: string | null; to: string; xact: string }>>();
+  for (const r of rows) {
+    const key = `${aliases.get(r.task_id) ?? r.task_id} attempt ${r.epoch}`;
+    const list = changes.get(key) ?? [];
+    const last = list.at(-1);
+    if (last !== undefined && last.from !== null && r.from_outcome !== null && last.xact === r.xact) last.to = r.to_outcome;
+    else list.push({ from: r.from_outcome, to: r.to_outcome, xact: r.xact });
+    changes.set(key, list);
+  }
+  const out: string[] = [];
+  for (const [key, list] of changes) {
+    const path = [list[0]!.from ?? 'created', ...list.map((c) => c.to)].join(' → ');
+    if (list[0]!.from === null && list[0]!.to !== 'running') out.push(`attempt created ${list[0]!.to}, not running (T12): ${key} went ${path}`);
+    else if (list.some((c) => c.from !== null && c.from !== 'running' && c.from !== c.to)) out.push(`attempt outcome written more than once (T12): ${key} went ${path}`);
+  }
+  return out;
 }
 
 export interface Effect {
