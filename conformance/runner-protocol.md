@@ -52,6 +52,15 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 
 `attempt` is the claim's epoch. `op` is the instruction's index in its handler's list (from 0), not the durable sequence number. `handler_done`'s `outcome` is one of `completed`, `failed`, `suspended`, `lease_lost`, `cancelled`, `released`, `quarantined` and `aborted` (the runner itself failed).
 
+## Connections
+
+A runner reaches the test database only through `database_url`, which leads through the suite's recording proxy (normalization.md, "Traces"). Any client library works: simple or extended protocol, pipelined or not, named or unnamed statements and portals, text or binary formats, connection pools. The proxy keeps every connection on the suite's virtual clock by sending `set ripresa.fake_now` between transactions, only on a connection that is idle (no transaction, no open extended-protocol cycle, nothing unanswered), and swallows the reply. It refuses what it can't record faithfully, and the scenario then fails with `the runner sent traffic the recording proxy can't record`:
+
+- `COPY`, either way: `COPY ... FROM STDIN` is failed on the runner's behalf (its client sees SQLSTATE `57014`, and nothing is written); `COPY ... TO STDOUT`, which may already have run, closes the connection.
+- the `FunctionCall` message (the fast-path interface);
+- a binary-format value of a type the proxy doesn't decode exactly, or whose type the client never named (a binary parameter of a statement parsed with type 0 and never described);
+- two-phase commit (`PREPARE TRANSACTION`).
+
 ## Sequence numbers and refused operations
 
 The SDK numbers durable operations itself, in program order, and **validates an operation's arguments before the operation takes its number**: durations, absolute times, names, anything the value profile bounds, checked exactly as the engine would check them. An operation refused for its arguments takes no number, so the next operation gets the number it would have had, and a replay meets every operation at the same number. The runner reports the refusal as `op_rejected` when the instruction says `rejected`; otherwise the handler sees the SDK's `value_profile` error.

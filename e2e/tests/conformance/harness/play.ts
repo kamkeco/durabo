@@ -280,6 +280,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     }
   }
   if (recording.clockError !== undefined) problems.push(`the proxy could not set the clock: ${recording.clockError}`);
+  for (const what of recording.unsupported) problems.push(`the runner sent traffic the recording proxy can't record: ${what}`);
 
   // Freeze the record: no runner may write while it is read.
   for (const { runner } of runners.values()) await runner.kill();

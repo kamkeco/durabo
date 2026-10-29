@@ -218,6 +218,8 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       }
       args.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       entry.push(['args', obj(args)], ['result', answer(call, fn)]);
+      // Rule 11: a call whose transaction rolled back was made and answered, but had no effect.
+      if (call.rolledBack === true) entry.push(['rolled_back', true]);
       push(alias, obj(entry));
     }
   }
@@ -281,7 +283,7 @@ export function auditCalls(calls: readonly WireCall[], signatures: Signatures, a
       }
       const reply = answer(call, fn);
       const status = isObject(reply) ? reply.status : reply;
-      if (call.done && end === undefined && (status === 'lease_lost' || TERMINAL[fn]?.includes(String(status)))) ended.set(lease, call);
+      if (call.done && call.rolledBack !== true && end === undefined && (status === 'lease_lost' || TERMINAL[fn]?.includes(String(status)))) ended.set(lease, call);
       const task = text('p_task_id') ?? '';
       if (fn === 'put_checkpoint') {
         const set = secrets.get(task) ?? new Set<string>();

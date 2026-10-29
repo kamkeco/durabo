@@ -36,7 +36,16 @@ A task whose row doesn't exist is `{"state": "absent"}`; one the script never en
 
 ## Traces
 
-Every runner reaches the database through the suite's **recording proxy**, which decodes the PostgreSQL frontend protocol (`Query`; `Parse`, `Bind`, `Execute`, `Sync`, named statements included) and the replies (`RowDescription`, `DataRow`, `CommandComplete`, `ErrorResponse`, `ReadyForQuery`). The trace is built from what crossed the wire, never from what a runner reports. Each `ripresa_v1.<function>(...)` in a statement becomes a call: its arguments are matched to the function's parameters from the catalog, whether the runner wrote them positionally, by name (`p_seq => $4`), as `$n` parameters with casts, or as literals. Rules:
+Every runner reaches the database through the suite's **recording proxy**, which decodes the PostgreSQL frontend protocol (`Query`; `Parse`, `Bind`, `Describe`, `Execute`, `Close`, `Flush`, `Sync`, named statements and portals included) and the replies (`ParameterDescription`, `RowDescription`, `DataRow`, `CommandComplete`, `PortalSuspended`, `EmptyQueryResponse`, `ErrorResponse`, `ReadyForQuery`). The trace is built from what crossed the wire, never from what a runner reports. The proxy records what the server did, not what the client asked (review F4):
+
+- A simple `Query` holding several statements is recorded as one statement each, with its own answer; the statements after one that failed were never run.
+- In the extended protocol, the statement whose `Parse`, `Bind` or `Execute` failed carries the error, and every `Execute` after it up to the `Sync` was discarded by the server, so it is left out (rule 9), however a client pipelines them.
+- An `Execute` with a row limit and the `Execute`s that continue the same portal are one call, with one result.
+- Binary parameters and result columns are decoded to the text PostgreSQL itself would send (integers, `oid`, `float4`, `float8`, `numeric`, `bool`, `bytea`, text types, `json`, `jsonb`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`, and arrays of these), by the types `Parse`, `ParameterDescription` and `RowDescription` give. A binary value of another type, or of a type never named, fails the scenario: the proxy won't guess.
+- Transactions are followed: a call that ran in a transaction that then rolled back (an error later in an implicit transaction, `ROLLBACK`, `ROLLBACK TO` a savepoint taken before it, a `COMMIT` that failed, a session that ended inside a block) is marked rolled back (rule 11).
+- What it can't record faithfully, it refuses, and the scenario fails saying so (runner-protocol.md, "Connections"): `COPY` in either direction, the `FunctionCall` message, two-phase commit.
+
+Each `ripresa_v1.<function>(...)` in a statement becomes a call: its arguments are matched to the function's parameters from the catalog, whether the runner wrote them positionally, by name (`p_seq => $4`), as `$n` parameters with casts, or as literals. Rules:
 
 1. **Per task.** A call belongs to the task in its `p_task_id`; `enqueue` to the task it returned; `claim` to each task it returned (one entry per task).
 2. **Two lists.** `producer_calls` (`enqueue`, `enqueue_many`, `cancel`, `resume`, `put_queue`: the client API, driven by the script) and `worker_calls` (everything else). The two run concurrently for one task, so their interleaving is timing; each list keeps its own order.
@@ -46,11 +55,11 @@ Every runner reaches the database through the suite's **recording proxy**, which
 6. **Arguments that vary by worker are left out:** `p_worker_id`, `p_limit`, `p_lease_ms`, `p_capabilities`, `p_after_seq`. An argument passed as SQL `NULL` means its default and is left out, except JSON arguments, where the contract stores SQL `NULL` as JSON `null`. Option objects (`p_options`, `p_info`) treat absent, `NULL` and `{}` alike, and drop members whose value is `null` (they count as absent).
 7. **A stale holder's refused call is left out.** A lease-owned call answered `lease_lost` that carried the right token for its epoch is a worker that hadn't yet noticed it lost its lease; whether it makes one more call first is timing, and the fence made the call harmless. The history shows nothing changed. A call with a token no claim returned is always kept: that is a bug.
 8. **Answers.** A call's `result` is its `status` column (with `retry_at` or `wake_at` when set, and for `put_checkpoint` the stored value unless it was `stored`), or its only column, or `created`/`exists` for `enqueue`, or `{"error": "<SQLSTATE>"}`.
-9. **A call without an answer is left out:** its connection was cut before the server replied, so it may never have run. A call the server answered whose reply the client never saw (the `lose_reply` fault) is kept: it ran.
+9. **A call without an answer is left out:** its connection was cut before the server replied, so it may never have run, and so is one the server discarded after an earlier error in its `Query` or pipeline. A call the server answered whose reply the client never saw (the `lose_reply` fault) is kept: it ran.
 10. **Refused input is left out:** a call answered with SQLSTATE class 22 (invalid input) is dropped, because an SDK may refuse the same value before sending it. The runner's `rejected` answer and the unchanged history carry the check.
+11. **A rolled-back call is kept and marked** `"rolled_back": true`: the runner made it and was answered, but its transaction undid it. An `enqueue` in a transaction its caller rolls back (`enqueue/caller-transaction-rolled-back`) is the one place a conformant runner produces one. The safety audit doesn't count a rolled-back answer as ending an attempt.
 
 ## Not handled yet
 
-- Calls inside an explicit transaction that rolls back (transactional steps, E08) would be recorded as if they had committed; the proxy sees the `ReadyForQuery` status, so the rule can be added with E08.
-- Parameters sent in binary format are decoded for the common types (integers, `uuid`, `jsonb`, text, `timestamptz`, booleans) and shown as hex otherwise.
-- Pipelined clients work as long as they `Sync` per call; the proxy matches answers to requests in order.
+- `ROLLBACK TO` is matched to its savepoint by name as written in the statement; a savepoint created any other way (inside a function) isn't seen.
+- A connection cut after a statement's `CommandComplete` but before its implicit transaction's `ReadyForQuery` leaves the statement counted as run: the proxy can't tell whether it committed.

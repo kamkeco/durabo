@@ -70,6 +70,33 @@ function skipQuoted(sql: string, i: number): number {
   return i;
 }
 
+/**
+ * The statements of a simple Query, split at top-level semicolons as PostgreSQL splits them, with
+ * empty ones (whitespace and comments only) dropped: the server answers each of the rest on its own.
+ */
+export function splitStatements(sql: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  let depth = 0;
+  for (let i = 0; i < sql.length;) {
+    const skipped = skipQuoted(sql, i);
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
+    const c = sql[i];
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    else if (c === ';' && depth === 0) {
+      out.push(sql.slice(from, i));
+      from = i + 1;
+    }
+    i++;
+  }
+  out.push(sql.slice(from));
+  return out.map((s) => s.trim()).filter((s) => s.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, '').trim() !== '');
+}
+
 /** Splits `sql` from `start` (just after an opening parenthesis) at top-level commas. */
 function splitArgs(sql: string, start: number): { args: string[]; end: number } {
   const args: string[] = [];

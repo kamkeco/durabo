@@ -11,8 +11,14 @@
 
 import net from 'node:net';
 
+import { splitStatements } from './calls.ts';
+import { decodeBinary } from './pgbinary.ts';
+
 export interface WireResult {
   columns: string[];
+  /** Each column's type OID and format (0 text, 1 binary), when a RowDescription gave them. */
+  types?: number[];
+  formats?: number[];
   rows: Array<Array<string | null>>;
 }
 
@@ -22,12 +28,25 @@ export interface WireCall {
   conn: number;
   /** application_name from the connection's startup packet, when it set one. */
   app: string;
+  /** One statement: a simple Query holding several is recorded as one call per statement (review F4). */
   sql: string;
   params: Array<string | null>;
   results: WireResult[];
   error?: { code: string; message: string };
-  /** Whether the server answered (CommandComplete or ErrorResponse). Unanswered calls are dropped. */
+  /**
+   * Whether the server answered (CommandComplete, PortalSuspended, EmptyQueryResponse or
+   * ErrorResponse). Unanswered calls are dropped.
+   */
   done: boolean;
+  /** The server skipped it without running it: an earlier statement of its Query or pipeline failed. */
+  discarded?: boolean;
+  /**
+   * It ran, but its transaction rolled back (an error later in the same implicit transaction, a
+   * ROLLBACK, ROLLBACK TO a savepoint before it, a failed COMMIT): it had no effect.
+   */
+  rolledBack?: boolean;
+  /** Traffic the proxy can't record faithfully (COPY, a binary type it can't decode): the scenario fails with this. */
+  unsupported?: string;
   /** The transaction status after the call's ReadyForQuery: I, T or E. */
   txStatus?: string;
   /** When it was sent and when its ReadyForQuery arrived, on one clock shared by every connection. */
@@ -37,17 +56,37 @@ export interface WireCall {
   replyLost?: boolean;
 }
 
+interface Statement {
+  sql: string;
+  /** Parameter type OIDs: Parse's, replaced by a ParameterDescription's when the client asks for one. */
+  oids: number[];
+  columns?: string[];
+  types?: number[];
+}
+
+interface Portal {
+  statement: Statement;
+  /** Text as PostgreSQL would read it; a binary parameter is decoded once the server confirms the Bind. */
+  params: Array<string | null>;
+  binary: Array<[number, Buffer]>;
+  resultFormats: number[];
+  /** A Describe of the portal: its columns with their actual formats. */
+  described?: { columns: string[]; types: number[]; formats: number[] };
+  /** The call its first Execute recorded; a later Execute of the same portal continues it (review F4). */
+  call?: WireCall;
+}
+
 type Expect =
-  | { kind: 'parse' | 'bind' | 'close' | 'sync' }
-  | { kind: 'describe'; target: string; name: string }
-  | { kind: 'execute'; portal: string; call: WireCall }
-  | { kind: 'query'; call: WireCall };
+  | { kind: 'parse' | 'close' | 'sync' }
+  | { kind: 'bind'; portal: Portal }
+  | { kind: 'describe'; statement?: Statement | undefined; portal?: Portal | undefined }
+  | { kind: 'execute'; portal: Portal; call: WireCall }
+  | { kind: 'query'; calls: WireCall[]; at: number };
 
 const SSL_REQUEST = 80877103;
 const GSSENC_REQUEST = 80877104;
 /** A CancelRequest: 16 bytes of binary process id and key, on a connection of its own (review F5). */
 const CANCEL_REQUEST = 80877102;
-const PG_EPOCH_MS = Date.UTC(2000, 0, 1);
 
 /** A NUL-terminated string at `at`, and where the next field starts. Always moves forward. */
 function cstring(buf: Buffer, at: number): [string, number] {
@@ -56,30 +95,45 @@ function cstring(buf: Buffer, at: number): [string, number] {
   return [buf.toString('utf8', at, end), end + 1];
 }
 
-/** Decodes a binary-format parameter by type OID; unknown types come back as \x hex. */
-function decodeBinary(oid: number, value: Buffer): string {
-  switch (oid) {
-    case 16: return value[0] === 1 ? 'true' : 'false';
-    case 21: return String(value.readInt16BE(0));
-    case 23: return String(value.readInt32BE(0));
-    case 20: return value.readBigInt64BE(0).toString();
-    case 701: return String(value.readDoubleBE(0));
-    case 2950: {
-      const h = value.toString('hex');
-      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
-    }
-    case 3802: return value.toString('utf8', 1); // jsonb: a version byte, then text
-    case 25: case 114: case 705: case 1043: return value.toString('utf8');
-    case 1184: case 1114: {
-      // Exact to the microsecond, in ripresa.iso()'s form (review F9).
-      const micros = value.readBigInt64BE(0);
-      const seconds = micros >= 0n ? micros / 1_000_000n : (micros - 999_999n) / 1_000_000n;
-      const fraction = String(micros - seconds * 1_000_000n).padStart(6, '0');
-      return `${new Date(PG_EPOCH_MS + Number(seconds) * 1000).toISOString().slice(0, 19)}.${fraction}Z`;
-    }
-    default: return `\\x${value.toString('hex')}`;
-  }
+/** Format codes as a Bind gives them (none: all text; one: all alike; else one per column), for `n` columns. */
+function formatsFor(codes: number[], n: number): number[] {
+  return Array.from({ length: n }, (_, k) => (codes.length === 0 ? 0 : codes.length === 1 ? codes[0]! : (codes[k] ?? 0)));
 }
+
+/** A RowDescription: each column's name, type OID and format. */
+function rowDescription(body: Buffer): { columns: string[]; types: number[]; formats: number[] } {
+  const out = { columns: [] as string[], types: [] as number[], formats: [] as number[] };
+  for (let k = 0, at = 2, count = body.readInt16BE(0); k < count; k++) {
+    const [name, next] = cstring(body, at);
+    out.columns.push(name);
+    out.types.push(body.readInt32BE(next + 6));
+    out.formats.push(body.readInt16BE(next + 16));
+    at = next + 18;
+  }
+  return out;
+}
+
+function errorFields(body: Buffer): { code: string; message: string } {
+  const fields = new Map<string, string>();
+  for (let at = 0; at < body.length && body[at] !== 0;) {
+    const [value, next] = cstring(body, at + 1);
+    fields.set(String.fromCharCode(body[at]!), value);
+    at = next;
+  }
+  return { code: fields.get('C') ?? '?????', message: fields.get('M') ?? '' };
+}
+
+/** A frontend message whose body is one string: Query, CopyFail. */
+function message(type: string, text: string): Buffer {
+  const body = Buffer.from(`${text}\0`, 'utf8');
+  const head = Buffer.alloc(5);
+  head.write(type, 0);
+  head.writeInt32BE(body.length + 4, 1);
+  return Buffer.concat([head, body]);
+}
+
+/** Where a runner learns why the proxy refused its traffic. */
+const REFUSED = 'which the recording proxy refuses (conformance/runner-protocol.md, "Connections")';
 
 class Connection {
   readonly #client: net.Socket;
@@ -106,8 +160,13 @@ class Connection {
    */
   #cycleOpen = false;
   #expect: Expect[] = [];
-  #statements = new Map<string, { sql: string; oids: number[]; columns?: string[] }>();
-  #portals = new Map<string, { sql: string; params: Array<string | null>; columns?: string[] }>();
+  #statements = new Map<string, Statement>();
+  #portals = new Map<string, Portal>();
+  /** Calls that ran since the open transaction began: rolled back with it if it rolls back. */
+  #tx: WireCall[] = [];
+  /** Inside an explicit transaction block (BEGIN answered, no COMMIT or ROLLBACK yet). */
+  #block = false;
+  #savepoints: Array<{ name: string; at: number }> = [];
 
   constructor(proxy: RecordingProxy, id: number, client: net.Socket, server: net.Socket) {
     this.#proxy = proxy;
@@ -117,6 +176,7 @@ class Connection {
     client.on('data', (chunk: Buffer) => this.#fromClient(chunk));
     server.on('data', (chunk: Buffer) => this.#fromServer(chunk));
     const close = (): void => {
+      if (this.#block) this.#settle(true); // the server rolls back a block whose session ended
       client.destroy();
       server.destroy();
       proxy.forget(this);
@@ -187,14 +247,9 @@ class Connection {
     while (!this.#injecting) {
       const target = this.#proxy.clock;
       if (this.#ready && this.#expect.length === 0 && this.#status === 'I' && !this.#cycleOpen && this.#clock !== target) {
-        const sql = target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`;
-        const body = Buffer.from(`${sql}\0`, 'utf8');
-        const head = Buffer.alloc(5);
-        head.write('Q', 0);
-        head.writeInt32BE(body.length + 4, 1);
         this.#injecting = true;
         this.#clock = target;
-        this.#server.write(Buffer.concat([head, body]));
+        this.#server.write(message('Q', target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`));
         return;
       }
       const msg = this.#outbox.shift();
@@ -212,8 +267,18 @@ class Connection {
     else if (type === 'S') this.#cycleOpen = false;
     switch (type) {
       case 'Q': {
+        // One call per statement: the server answers each on its own, and skips the rest after an error.
         const [sql] = cstring(body, 0);
-        this.#expect.push({ kind: 'query', call: this.#proxy.record(this.#id, this.#app, sql, []) });
+        const statements = splitStatements(sql);
+        const calls = (statements.length === 0 ? [sql] : statements).map((s) => this.#proxy.record(this.#id, this.#app, s, []));
+        this.#expect.push({ kind: 'query', calls, at: 0 });
+        break;
+      }
+      case 'F': {
+        // The fast-path function call carries an OID, not SQL the trace could read.
+        const call = this.#proxy.record(this.#id, this.#app, '<FunctionCall message>', []);
+        this.#proxy.refuse(this.#id, call, `a FunctionCall message, ${REFUSED}`);
+        this.#expect.push({ kind: 'query', calls: [call], at: 0 });
         break;
       }
       case 'P': {
@@ -226,47 +291,55 @@ class Connection {
         break;
       }
       case 'B': {
-        const [portal, a] = cstring(body, 0);
-        const [name, b] = cstring(body, a);
-        const statement = this.#statements.get(name) ?? { sql: `<unknown statement ${name}>`, oids: [] };
+        const [name, a] = cstring(body, 0);
+        const [statementName, b] = cstring(body, a);
+        const statement = this.#statements.get(statementName) ?? { sql: `<unknown statement ${statementName}>`, oids: [] };
         let at = b;
         const nf = body.readInt16BE(at);
         const formats = Array.from({ length: nf }, (_, k) => body.readInt16BE(at + 2 + 2 * k));
         at += 2 + 2 * nf;
         const np = body.readInt16BE(at);
         at += 2;
-        const params: Array<string | null> = [];
+        const portal: Portal = { statement, params: [], binary: [], resultFormats: [] };
         for (let k = 0; k < np; k++) {
           const len = body.readInt32BE(at);
           at += 4;
           if (len < 0) {
-            params.push(null);
+            portal.params.push(null);
             continue;
           }
-          const raw = body.subarray(at, at + len);
+          const raw = Buffer.from(body.subarray(at, at + len));
           at += len;
-          const format = nf === 0 ? 0 : nf === 1 ? formats[0] : formats[k];
-          params.push(format === 1 ? decodeBinary(statement.oids[k] ?? 0, raw) : raw.toString('utf8'));
+          const binary = (nf === 0 ? 0 : nf === 1 ? formats[0] : formats[k]) === 1;
+          if (binary) portal.binary.push([k, raw]);
+          portal.params.push(binary ? null : raw.toString('utf8'));
         }
-        this.#portals.set(portal, { sql: statement.sql, params, ...(statement.columns ? { columns: statement.columns } : {}) });
-        this.#expect.push({ kind: 'bind' });
+        portal.resultFormats = Array.from({ length: body.readInt16BE(at) }, (_, k) => body.readInt16BE(at + 2 + 2 * k));
+        this.#portals.set(name, portal);
+        this.#expect.push({ kind: 'bind', portal });
         break;
       }
       case 'D': {
         const [name] = cstring(body, 1);
-        this.#expect.push({ kind: 'describe', target: String.fromCharCode(body[0]!), name });
+        this.#expect.push(body[0] === 0x53 ? { kind: 'describe', statement: this.#statements.get(name) } : { kind: 'describe', portal: this.#portals.get(name) });
         break;
       }
       case 'E': {
-        const [portal] = cstring(body, 0);
-        const bound = this.#portals.get(portal) ?? { sql: `<unknown portal ${portal}>`, params: [] };
-        const call = this.#proxy.record(this.#id, this.#app, bound.sql, bound.params);
-        if (bound.columns) call.results.push({ columns: bound.columns, rows: [] });
-        this.#expect.push({ kind: 'execute', portal, call });
+        const [name] = cstring(body, 0);
+        const portal = this.#portals.get(name) ?? { statement: { sql: `<unknown portal ${name}>`, oids: [] }, params: [], binary: [], resultFormats: [] };
+        if (portal.call === undefined) {
+          portal.call = this.#proxy.record(this.#id, this.#app, portal.statement.sql, portal.params);
+          const { columns, types } = portal.statement;
+          const shape = portal.described ?? (columns ? { columns, types: types ?? [], formats: formatsFor(portal.resultFormats, columns.length) } : undefined);
+          if (shape !== undefined) portal.call.results.push({ ...shape, rows: [] });
+        }
+        this.#expect.push({ kind: 'execute', portal, call: portal.call });
         break;
       }
       case 'C': {
-        if (body[0] === 'S'.charCodeAt(0)) this.#statements.delete(cstring(body, 1)[0]);
+        const [name] = cstring(body, 1);
+        if (body[0] === 0x53) this.#statements.delete(name);
+        else this.#portals.delete(name);
         this.#expect.push({ kind: 'close' });
         break;
       }
@@ -274,7 +347,7 @@ class Connection {
         this.#expect.push({ kind: 'sync' });
         break;
       default:
-        break; // Flush, Terminate, copy data: nothing to answer
+        break; // Flush, Terminate, CopyData, CopyDone, CopyFail: nothing to answer
     }
   }
 
@@ -300,9 +373,21 @@ class Connection {
         }
         continue;
       }
-      const head = this.#expect[0];
-      const target = head?.kind === 'execute' || head?.kind === 'query' ? head.call : undefined;
+      const target = this.#current();
       if (target !== undefined && this.#proxy.takeLostReply(this.#app, target)) this.#losing = target;
+      if (type === 'G' || type === 'H' || type === 'W') {
+        // COPY: its rows travel as CopyData the trace can't attribute to calls (review F4). COPY FROM
+        // STDIN is failed on the runner's behalf, so it gets an error and nothing is written; for
+        // COPY TO STDOUT, which may already have run, the connection is closed.
+        this.#proxy.refuse(this.#id, target, `COPY, ${REFUSED}`);
+        if (type === 'G') {
+          this.#server.write(message('f', `COPY is refused by the conformance recording proxy (conformance/runner-protocol.md)`));
+          continue;
+        }
+        this.#client.destroy();
+        this.#server.destroy();
+        return;
+      }
       if (this.#losing === undefined) this.#client.write(msg);
       this.#observe(type, msg.subarray(5));
       if (this.#losing !== undefined && type === 'Z') {
@@ -330,101 +415,188 @@ class Connection {
     }
     const head = this.#expect[0];
     switch (type) {
-      case '1': case '2': case '3': case 'n':
+      case '1': case '3': case 'n':
         this.#expect.shift();
         break;
-      case 'T': {
-        const count = body.readInt16BE(0);
-        const columns: string[] = [];
-        for (let k = 0, at = 2; k < count; k++) {
-          const [name, next] = cstring(body, at);
-          columns.push(name);
-          at = next + 18;
+      case '2':
+        if (head?.kind === 'bind') this.#decodeParams(head.portal);
+        this.#expect.shift();
+        break;
+      case 't': // ParameterDescription: the types the server gave a statement's parameters
+        if (head?.kind === 'describe' && head.statement !== undefined) {
+          head.statement.oids = Array.from({ length: body.readInt16BE(0) }, (_, k) => body.readInt32BE(2 + 4 * k));
         }
+        break;
+      case 'T': {
+        const shape = rowDescription(body);
         if (head?.kind === 'describe') {
           this.#expect.shift();
-          if (head.target === 'S') {
-            const statement = this.#statements.get(head.name);
-            if (statement) statement.columns = columns;
-          } else {
-            const exec = this.#expect.find((e) => e.kind === 'execute' && e.portal === head.name);
-            if (exec?.kind === 'execute') exec.call.results = [{ columns, rows: [] }];
+          if (head.statement !== undefined) Object.assign(head.statement, { columns: shape.columns, types: shape.types });
+          if (head.portal !== undefined) {
+            head.portal.described = shape;
+            if (head.portal.call?.results.length === 0) head.portal.call.results.push({ ...shape, rows: [] });
           }
-        } else if (head?.kind === 'query' || head?.kind === 'execute') {
-          head.call.results.push({ columns, rows: [] });
+        } else if (head?.kind === 'query') {
+          this.#current()?.results.push({ ...shape, rows: [] });
         }
         break;
       }
       case 'D': {
-        if (head?.kind !== 'query' && head?.kind !== 'execute') break;
+        const call = this.#current();
+        if (call === undefined) break;
+        if (call.results.length === 0) call.results.push({ columns: [], rows: [] });
+        const result = call.results.at(-1)!;
         const count = body.readInt16BE(0);
+        const formats = result.formats ?? (head?.kind === 'execute' ? formatsFor(head.portal.resultFormats, count) : []);
         const row: Array<string | null> = [];
         for (let k = 0, at = 2; k < count; k++) {
           const len = body.readInt32BE(at);
           at += 4;
-          row.push(len < 0 ? null : body.toString('utf8', at, at + len));
-          if (len > 0) at += len;
+          if (len < 0) {
+            row.push(null);
+            continue;
+          }
+          const raw = body.subarray(at, at + len);
+          at += len;
+          if (formats[k] !== 1) {
+            row.push(raw.toString('utf8'));
+            continue;
+          }
+          const oid = result.types?.[k];
+          const text = oid === undefined ? undefined : decodeBinary(oid, raw);
+          if (text === undefined) this.#proxy.refuse(this.#id, call, `a binary result column of type ${oid ?? '(never described)'} the proxy can't decode exactly, ${REFUSED}`);
+          row.push(text ?? `\\x${raw.toString('hex')}`);
         }
-        if (head.call.results.length === 0) head.call.results.push({ columns: [], rows: [] });
-        head.call.results.at(-1)!.rows.push(row);
+        result.rows.push(row);
         break;
       }
-      case 'C': case 's': case 'I':
-        if (head?.kind === 'execute') {
-          head.call.done = true;
-          head.call.answered ??= this.#proxy.tick();
-          this.#expect.shift();
-        } else if (head?.kind === 'query') {
-          head.call.done = true;
-          head.call.answered ??= this.#proxy.tick();
-        }
-        break;
-      case 'E': {
-        const fields = new Map<string, string>();
-        for (let at = 0; at < body.length && body[at] !== 0;) {
-          const code = String.fromCharCode(body[at]!);
-          const [value, next] = cstring(body, at + 1);
-          fields.set(code, value);
-          at = next;
-        }
-        const error = { code: fields.get('C') ?? '?????', message: fields.get('M') ?? '' };
-        if (head?.kind === 'query') {
-          head.call.error = error;
-          head.call.done = true;
-          head.call.answered ??= this.#proxy.tick();
+      case 'C': case 's': case 'I': {
+        // CommandComplete, PortalSuspended (an Execute with a row limit; the next one continues it),
+        // EmptyQueryResponse: the statement ran.
+        const call = this.#current();
+        if (call === undefined) {
+          if (head?.kind === 'query') this.#proxy.refuse(this.#id, head.calls.at(-1), `a Query the proxy split into fewer statements than the server ran, ${REFUSED}`);
           break;
         }
-        // Extended protocol: the server skips everything up to the next Sync.
-        while (this.#expect.length > 0 && this.#expect[0]!.kind !== 'sync') {
-          const skipped = this.#expect.shift()!;
-          if (skipped.kind === 'execute' && !skipped.call.done) {
-            skipped.call.error = error;
-            skipped.call.done = true;
+        call.done = true;
+        call.answered ??= this.#proxy.tick();
+        this.#ran(call, type === 'C' ? cstring(body, 0)[0] : undefined);
+        if (head?.kind === 'execute') this.#expect.shift();
+        else if (head?.kind === 'query') head.at += 1;
+        break;
+      }
+      case 'E': {
+        const error = errorFields(body);
+        if (head?.kind === 'query') {
+          const call = this.#current();
+          if (call !== undefined) Object.assign(call, { error, done: true, answered: call.answered ?? this.#proxy.tick() });
+          for (const skipped of head.calls.slice(head.at + 1)) skipped.discarded = true; // the rest of the Query never ran
+          head.at = head.calls.length;
+        } else {
+          // Extended protocol: the server skips every message up to the next Sync. The statement whose
+          // Parse, Bind or Execute failed carries the error; no Execute after it ran (review F4).
+          let owner = true;
+          while (this.#expect.length > 0 && this.#expect[0]!.kind !== 'sync') {
+            const skipped = this.#expect.shift()!;
+            if (skipped.kind === 'bind') this.#decodeParams(skipped.portal);
+            if (skipped.kind !== 'execute') continue;
+            if (owner) Object.assign(skipped.call, { error, done: true, answered: skipped.call.answered ?? this.#proxy.tick() });
+            else if (!skipped.call.done) skipped.call.discarded = true;
+            owner = false;
           }
         }
+        if (!this.#block) this.#settle(true); // an implicit transaction rolls back whole
         break;
       }
       case 'Z': {
         this.#status = String.fromCharCode(body[0]!);
         while (this.#expect.length > 0) {
           const e = this.#expect.shift()!;
-          if (e.kind === 'query' || e.kind === 'execute') {
-            e.call.txStatus = this.#status;
-            e.call.answered ??= this.#proxy.tick();
+          for (const call of e.kind === 'query' ? e.calls : e.kind === 'execute' ? [e.call] : []) {
+            if (call.discarded === true) continue;
+            call.txStatus = this.#status;
+            call.answered ??= this.#proxy.tick();
           }
           if (e.kind === 'sync' || e.kind === 'query') break;
         }
+        // Idle again: the transaction committed, unless a block is still open here (its COMMIT failed).
+        // Its portals are gone with it, so a later Execute of one can't continue an old call.
+        if (this.#status === 'I') {
+          this.#settle(this.#block);
+          this.#portals.clear();
+        } else this.#block = true;
         this.#pump();
         break;
       }
       default:
-        break; // notices, notifications, parameter status
+        break; // notices, notifications, parameter status, FunctionCallResponse
+    }
+  }
+
+  /** The call the server is answering now, if any. */
+  #current(): WireCall | undefined {
+    const head = this.#expect[0];
+    if (head?.kind === 'execute') return head.call;
+    if (head?.kind === 'query') return head.calls[head.at];
+    return undefined;
+  }
+
+  /** A statement ran: transaction control moves the transaction's bounds; anything else joins it. */
+  #ran(call: WireCall, tag: string | undefined): void {
+    const word = (tag ?? '').toUpperCase();
+    // A savepoint's name after `verb`: as written when quoted, else folded to lower case.
+    const named = (verb: string): string | undefined => {
+      const m = new RegExp(`^\\s*${verb}(?:"((?:[^"]|"")+)"|([^\\s;"]+))\\s*;?\\s*$`, 'is').exec(call.sql);
+      return m === null ? undefined : m[1] !== undefined ? m[1].replace(/""/g, '"') : m[2]!.toLowerCase();
+    };
+    if (word === 'BEGIN' || word === 'START TRANSACTION') this.#block = true;
+    else if (word === 'COMMIT') this.#settle(false);
+    else if (word === 'ROLLBACK') {
+      const name = named('rollback\\s+(?:work\\s+|transaction\\s+)?to\\s+(?:savepoint\\s+)?');
+      if (name === undefined) {
+        this.#settle(true);
+        return;
+      }
+      const k = this.#savepoints.map((s) => s.name).lastIndexOf(name);
+      if (k < 0) return;
+      for (const undone of this.#tx.splice(this.#savepoints[k]!.at)) undone.rolledBack = true;
+      this.#savepoints.length = k + 1;
+    } else if (word === 'SAVEPOINT') {
+      const name = named('savepoint\\s+');
+      if (name !== undefined) this.#savepoints.push({ name, at: this.#tx.length });
+    } else if (word === 'RELEASE') {
+      const name = named('release\\s+(?:savepoint\\s+)?');
+      const k = name === undefined ? -1 : this.#savepoints.map((s) => s.name).lastIndexOf(name);
+      if (k >= 0) this.#savepoints.length = k;
+    } else if (word.startsWith('PREPARE TRANSACTION')) {
+      this.#proxy.refuse(this.#id, call, `two-phase commit, whose outcome is decided on another session, ${REFUSED}`);
+      this.#settle(false);
+    } else if (!this.#tx.includes(call)) this.#tx.push(call);
+  }
+
+  /** The open transaction ended: committed, or rolled back with every call that ran in it. */
+  #settle(rolledBack: boolean): void {
+    if (rolledBack) for (const call of this.#tx) call.rolledBack = true;
+    this.#tx = [];
+    this.#block = false;
+    this.#savepoints = [];
+  }
+
+  /** A Bind's binary parameters, by the types its statement's Parse or ParameterDescription gave. */
+  #decodeParams(portal: Portal): void {
+    for (const [k, raw] of portal.binary.splice(0)) {
+      const oid = portal.statement.oids[k] ?? 0;
+      const text = oid === 0 ? undefined : decodeBinary(oid, raw);
+      if (text === undefined) this.#proxy.refuse(this.#id, portal.call, `a binary parameter of type ${oid === 0 ? '(unnamed)' : oid} the proxy can't decode exactly, ${REFUSED}`);
+      portal.params[k] = text ?? `\\x${raw.toString('hex')}`;
     }
   }
 }
 
 export class RecordingProxy {
   readonly calls: WireCall[] = [];
+  /** Traffic the proxy refused to record (COPY, values it can't decode exactly, FunctionCall): each fails the scenario. */
+  readonly unsupported: string[] = [];
   /** The instant every runner session should see, or null for the real clock. */
   clock: string | null = null;
   clockError: string | undefined;
@@ -471,6 +643,13 @@ export class RecordingProxy {
   setClock(instant: string | null): void {
     this.clock = instant;
     for (const c of this.#connections) c.poke();
+  }
+
+  /** Marks traffic the proxy can't record faithfully: the call (when there is one) and the scenario fail. */
+  refuse(conn: number, call: WireCall | undefined, what: string): void {
+    if (call !== undefined) call.unsupported ??= what;
+    const line = `connection ${conn}: ${what}${call === undefined ? '' : ` (in ${call.sql.slice(0, 80)})`}`;
+    if (!this.unsupported.includes(line)) this.unsupported.push(line);
   }
 
   record(conn: number, app: string, sql: string, params: Array<string | null>): WireCall {
