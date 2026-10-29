@@ -43,6 +43,8 @@
 (*   "nolock"       the producer looks at the arm and keeps nothing, so a  *)
 (*                  worker can arm between its decision and its commit     *)
 (*                  (NoLostWakeup)                                         *)
+(*   "producerexclusive" producers try the arm key exclusively, collide    *)
+(*                  with each other and notify (BusyMeansSilent)           *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -56,7 +58,8 @@ CONSTANTS
 
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
-ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock"}
+ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
+                    "producerexclusive"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -251,6 +254,11 @@ Decide(p) ==
               \* a momentary look at the arm: nothing kept to the commit
               /\ pnotify' = [pnotify EXCEPT ![p] = armHolder # NoOne]
               /\ shared' = shared
+         [] Variant = "producerexclusive" ->
+              \* pg_try_advisory_xact_lock fails while anyone else holds it
+              IF armHolder = NoOne /\ shared = {}
+              THEN pnotify' = pnotify /\ shared' = shared \cup {p}
+              ELSE pnotify' = [pnotify EXCEPT ![p] = TRUE] /\ shared' = shared
          [] OTHER ->
               IF armHolder # NoOne
               THEN pnotify' = [pnotify EXCEPT ![p] = TRUE] /\ shared' = shared
