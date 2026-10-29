@@ -155,9 +155,13 @@ def bench_database(tag: str):
         install_engine(url_for(name))
         yield url_for(name)
     finally:
-        with connect(url_for("postgres")) as admin:
-            admin.execute(f'drop database if exists "{name}" with (force)')
-        log(f"dropped database {name}")
+        try:
+            with connect(url_for("postgres")) as admin:
+                admin.execute(f'drop database if exists "{name}" with (force)')
+            log(f"dropped database {name}")
+        except BaseException:
+            log(f"could not drop database {name}: drop it by hand")
+            raise
 
 
 # --- what a run records -----------------------------------------------------------------------
@@ -421,9 +425,21 @@ class Run:
         return path
 
 
+def _terminated(*_) -> None:
+    # Later SIGTERMs are ignored, so they can't cut the cleanup short: `uv run` forwards the signal
+    # its process group already got, so the first one often comes twice.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    sys.exit(143)
+
+
+def exit_on_sigterm() -> None:
+    """Turns SIGTERM into an exit, so the database is dropped and the lock released."""
+    signal.signal(signal.SIGTERM, _terminated)
+
+
 def run_benchmark(benchmark: str, params: dict, body) -> Path:
     """Runs body(run, url) under the bench lock in a database of its own; writes the JSON file."""
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    exit_on_sigterm()
     with bench_lock():
         run = Run(benchmark, params)
         with bench_database(benchmark) as url:

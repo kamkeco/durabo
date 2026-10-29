@@ -43,6 +43,7 @@ from common import (
     call_buffers,
     connect,
     enqueue_backlog,
+    exit_on_sigterm,
     log,
     pct,
 )
@@ -174,6 +175,7 @@ def main() -> int:
     parser.add_argument("--write-baseline", action="store_true")
     args = parser.parse_args()
     baseline = json.loads(BASELINE.read_text()) if BASELINE.exists() else None
+    exit_on_sigterm()
     with bench_lock():
         run = Run("gate", {"small": SMALL, "large": LARGE, "tolerance": TOLERANCE})
         with bench_database("gate_s") as url_s, bench_database("gate_l") as url_l:
