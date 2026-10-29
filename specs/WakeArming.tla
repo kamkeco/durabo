@@ -31,6 +31,11 @@
 (*  - COMMIT makes the rows visible before it releases the locks: one      *)
 (*    step;                                                                *)
 (*  - the safety poll is left out, so no lost wake-up hides behind it.     *)
+(*                                                                         *)
+(* Broken variants (Variant), each caught by TLC, with the property:       *)
+(*   "snapshotread" the arm kept in a row, which the producer reads        *)
+(*                  through its snapshot, taking the shared lock anyway:   *)
+(*                  stale under REPEATABLE READ (NoLostWakeup)             *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -44,7 +49,7 @@ CONSTANTS
 
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
-ASSUME Variant \in {"correct"}
+ASSUME Variant \in {"correct", "snapshotread"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -221,9 +226,16 @@ Write(p) ==
 \* the immediate trigger and the deferred constraint trigger alike.
 Decide(p) ==
     /\ ppc[p] = "written"
-    /\ IF armHolder # NoOne
-       THEN pnotify' = [pnotify EXCEPT ![p] = TRUE] /\ shared' = shared
-       ELSE pnotify' = pnotify /\ shared' = shared \cup {p}
+    /\ CASE Variant = "snapshotread" ->
+              \* the arm row: READ COMMITTED reads it as now committed, the
+              \* others as of their snapshot
+              /\ pnotify' = [pnotify EXCEPT ![p] =
+                               IF Iso = "rc" THEN armHolder # NoOne ELSE psnap[p]]
+              /\ shared' = shared \cup {p}
+         [] OTHER ->
+              IF armHolder # NoOne
+              THEN pnotify' = [pnotify EXCEPT ![p] = TRUE] /\ shared' = shared
+              ELSE pnotify' = pnotify /\ shared' = shared \cup {p}
     /\ loudBusy' = (loudBusy \/ (pnotify'[p] /\ armHolder = NoOne))
     /\ ppc' = [ppc EXCEPT ![p] = "decided"]
     /\ UNCHANGED <<ptx, work, psnap>> /\ UNCHANGED wvars
