@@ -100,9 +100,9 @@ E06, E08 and E11 add `spawn`, `send`, `receive`, `wait_tasks`, `continue_as_new`
 
 ## 8. Guarantees a caller may rely on
 
-- A lease-owned function that returned a status other than `lease_lost` either made its writes atomically, under the fence, in the caller's transaction (I1, I2), or (OI-15, built on `ws/engine-core` d2ddee5) is a repeat of a call that ended the attempt: its response record matched the task, epoch, token, operation and arguments, and the reply repeats the original response exactly as a read-only acknowledgement, writing nothing and conferring no authority. Such a response means "your call took effect", never "you hold the lease".
+- A lease-owned function that returned a status other than `lease_lost` either made its writes atomically, under the fence, in the caller's transaction (I1, I2), or (OI-15, built in the engine core) is a repeat of a call that ended the attempt: its response record matched the task, epoch, token and operation, its arguments are equal as `jsonb` to that call's, and the reply repeats the original response exactly as a read-only acknowledgement, writing nothing and conferring no authority. Such a response means "your call took effect", never "you hold the lease".
 - `lease_lost` and `lost` mean nothing was written by this call.
-- A lease whose expiry has passed by `fence_now()` is never extended again (I1(4)): every call that starts after it gets `lease_lost`, on a monotonic database clock.
+- A lease whose expiry has passed by `fence_now()`, sampled under the row lock, is never extended again and nothing is written under it (I1(2), (4)): every call that finds it expired gets `lease_lost` (`lost` from `renew`), whether its statement began before or after the expiry, on a monotonic database clock. The only other answer after the expiry is the acknowledgement above: an exact repeat of a call that ended the attempt before the expiry gets that call's recorded answer, and a repeat with other arguments gets `lease_lost`.
 - A stored checkpoint never changes, so every replay of a `seq` sees the same value (I2, I3).
 - Nothing runs before its `run_at` or a sleep's `wake_at` by the database clock (I4); only failed attempts and lost leases use up `max_attempts` (I5).
 - External side effects are at least once ([failure model](failure-model.md)).

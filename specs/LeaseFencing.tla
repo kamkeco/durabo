@@ -33,11 +33,28 @@
 (*    until a requested cancellation is enforced (OI-7). Tick is enabled    *)
 (*    only while some timer runs, so a state with nothing pending can still *)
 (*    deadlock, and TLC's deadlock check means something.                   *)
-(*  - Start records whether the call's lease had already expired, unreaped, *)
-(*    when its statement began (`late`): that is what ExpiredCallsFail is   *)
-(*    about. A call that starts after its attempt ended is stopped by the   *)
-(*    fence's epoch test, which CheckpointsFenced and                       *)
-(*    OnlyCurrentEpochWrites cover.                                         *)
+(*  - Finish is the authoritative sample: fence_now is read under the row  *)
+(*    lock, the whole fence (state, epoch, expiry) is tested on it, and the *)
+(*    writes follow in the same step. ExpiredCallsFail asserts the expiry   *)
+(*    test at that sample, for every writer: a call whose statement began   *)
+(*    while its lease was live, but which waited for the lock past the      *)
+(*    expiry, must fail. Start also records whether the lease had already   *)
+(*    expired, unreaped, when the statement began (`late`). Time that       *)
+(*    passes after a sample that passed doesn't revoke the transaction: it  *)
+(*    holds the row lock that any takeover needs, so its writes stand even  *)
+(*    if the lease runs out before COMMIT. A call that starts after its     *)
+(*    attempt ended is stopped by the fence's epoch test, which             *)
+(*    CheckpointsFenced and OnlyCurrentEpochWrites cover.                   *)
+(*  - Replayed answers (OI-15): a call that ends the attempt (complete,     *)
+(*    fail, release or sleep, acknowledge_cancel) writes a response record *)
+(*    with it. If its reply is lost, the SDK repeats the call, exactly (the *)
+(*    same operation, with arguments equal as jsonb values) or, if it is    *)
+(*    buggy, with other arguments, and the repeat may reach the row after   *)
+(*    the lease's expiry and a takeover. Its fence fails; an exact repeat   *)
+(*    gets the recorded answer, a read-only acknowledgement that writes     *)
+(*    nothing and grants no authority, and any other call lease_lost. What  *)
+(*    an argument's spelling does (1 against 1.0, key order) is below this  *)
+(*    abstraction: the engine compares jsonb values, tested on its SQL.     *)
 (*  - A call's arguments that only matter if it commits are chosen when it *)
 (*    commits: whether a failure is retryable (T06 or T07), and whether a   *)
 (*    suspension is a release (T08) or a sleep (T09) and for how long.      *)
@@ -66,7 +83,17 @@
 (*                 computes the new expiry from it, so a renewal that       *)
 (*                 waited past the expiry revives the lease: must violate   *)
 (*                 NoRevival;                                               *)
-(*   "noforce"     no forced cancellation: must violate CancelEnforced.     *)
+(*   "noforce"     no forced cancellation: must violate CancelEnforced;     *)
+(*   "stalecall"   every call but renew tests expiry against its statement's *)
+(*                 start, read before the lock wait, so a checkpoint or a   *)
+(*                 transition that waited for the lock past the expiry      *)
+(*                 commits: must violate ExpiredCallsFail;                  *)
+(*   "replayloose" the response record is matched on the operation alone,  *)
+(*                 so a repeat with other arguments gets the original       *)
+(*                 answer: must violate ExpiredCallsFail;                   *)
+(*   "replaywrites" a repeat that matches its record runs its transition    *)
+(*                 again instead of answering from the record: must violate *)
+(*                 OnlyCurrentEpochWrites.                                  *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -87,7 +114,8 @@ ASSUME Seqs \subseteq Nat \ {0}
 ASSUME LeaseLen \in Nat /\ LeaseLen >= 2
 ASSUME MaxDelay \in Nat \ {0}
 ASSUME Jumps \in BOOLEAN
-ASSUME Variant \in {"correct", "nolock", "nofence", "noexpiry", "staleclock", "noforce"}
+ASSUME Variant \in {"correct", "nolock", "nofence", "noexpiry", "staleclock", "noforce",
+                    "stalecall", "replayloose", "replaywrites"}
 
 VARIABLES
     state,       \* state[t]: the task's state
@@ -107,11 +135,17 @@ VARIABLES
     staleWrite,  \* ghost: a transition was committed by a handler that wasn't live
     lateCommit,  \* ghost: a call that started after its lease expired committed
     expiredSeen, \* ghost: expiredSeen[t], the current attempt's lease has expired
-    forced       \* ghost: forced[t], tick enforced a cancellation (T23)
+    forced,      \* ghost: forced[t], tick enforced a cancellation (T23)
+    resp,        \* resp[t][e]: the response record of attempt e (OI-15): the
+                 \* operation of the call that ended it, or "none"
+    expiredCommit, \* ghost: a call committed although fence_now, sampled
+                   \* under its lock, had reached its lease's expiry
+    badReply     \* ghost: a call that failed the fence got an answer other
+                 \* than lease_lost, or the recorded one for an exact repeat
 
 vars == <<state, epoch, failures, runIn, lease, cancelReq, graceIn, attempt,
           lock, ckpt, pc, suspends, renews, badCkpt, staleWrite, lateCommit,
-          expiredSeen, forced>>
+          expiredSeen, forced, resp, expiredCommit, badReply>>
 
 MaxEpoch == MaxAttempts + MaxSuspends
 Epochs == 1..MaxEpoch
@@ -122,12 +156,14 @@ States == {"scheduled", "ready", "running"} \union Terminal
 Outcomes == {"none", "running", "succeeded", "failed", "lost",
              "released", "suspended", "cancelled"}
 MainOps == {"ckpt", "complete", "fail", "suspend", "ack"}
+EndOps == {"complete", "fail", "suspend", "ack"}   \* calls that end the attempt
+Reps == {"no", "exact", "other"}   \* an ordinary call, or a repeat (OI-15)
 Phases == {"off", "idle", "wait", "locked", "checked"}
 NoLease == -1
 Free == <<0, "none">>
 
-Off  == [phase |-> "off", op |-> "none", seq |-> 0, late |-> FALSE]
-Idle == [phase |-> "idle", op |-> "none", seq |-> 0, late |-> FALSE]
+Off  == [phase |-> "off", op |-> "none", seq |-> 0, late |-> FALSE, rep |-> "no"]
+Idle == [phase |-> "idle", op |-> "none", seq |-> 0, late |-> FALSE, rep |-> "no"]
 
 TypeOK ==
     /\ state \in [Tasks -> States]
@@ -141,12 +177,14 @@ TypeOK ==
     /\ lock \in [Tasks -> (Epochs \X Conns) \union {Free}]
     /\ ckpt \in [Tasks -> [Seqs -> 0..MaxEpoch]]
     /\ pc \in [Calls -> [phase: Phases, op: MainOps \union {"renew", "none"},
-                         seq: Seqs \union {0}, late: BOOLEAN]]
+                         seq: Seqs \union {0}, late: BOOLEAN, rep: Reps]]
     /\ suspends \in 0..MaxSuspends
     /\ renews \in 0..MaxRenews
     /\ badCkpt \in BOOLEAN /\ staleWrite \in BOOLEAN /\ lateCommit \in BOOLEAN
     /\ expiredSeen \in [Tasks -> BOOLEAN]
     /\ forced \in [Tasks -> BOOLEAN]
+    /\ resp \in [Tasks -> [Epochs -> EndOps \union {"none"}]]
+    /\ expiredCommit \in BOOLEAN /\ badReply \in BOOLEAN
 
 Init ==                                                 \* T01 enqueue
     /\ state \in [Tasks -> {"scheduled", "ready"}]
@@ -166,6 +204,8 @@ Init ==                                                 \* T01 enqueue
     /\ badCkpt = FALSE /\ staleWrite = FALSE /\ lateCommit = FALSE
     /\ expiredSeen = [t \in Tasks |-> FALSE]
     /\ forced = [t \in Tasks |-> FALSE]
+    /\ resp = [t \in Tasks |-> [e \in Epochs |-> "none"]]
+    /\ expiredCommit = FALSE /\ badReply = FALSE
 
 (***************************************************************************)
 (* Helpers                                                                  *)
@@ -178,7 +218,17 @@ Live(t, e) == state[t] = "running" /\ epoch[t] = e
 ExpiryOK(c) ==
     CASE Variant = "noexpiry" -> TRUE
       [] Variant = "staleclock" /\ pc[c].op = "renew" -> ~pc[c].late
+      [] Variant = "stalecall" /\ pc[c].op # "renew" -> ~pc[c].late
       [] OTHER -> lease[c[1]] > 0
+
+\* OI-15. The engine's lookup of a call that failed the fence: the record of
+\* the call's attempt holds this operation with these arguments ("replayloose"
+\* compares the operation alone). And what the call really is: an exact
+\* repeat of the call that ended its attempt.
+Matches(c) ==
+    /\ resp[c[1]][c[2]] = pc[c].op
+    /\ pc[c].rep = "exact" \/ Variant = "replayloose"
+ExactRepeat(c) == pc[c].rep = "exact" /\ resp[c[1]][c[2]] = pc[c].op
 
 \* Leaving `running` (or a state without a lease) for s, due in d if s is
 \* scheduled. The lease row and any pending cancellation go with the attempt.
@@ -212,7 +262,7 @@ Tick ==
     /\ graceIn' = [t \in Tasks |-> Dec(graceIn[t])]
     /\ expiredSeen' = [t \in Tasks |-> expiredSeen[t] \/ lease[t] = 1]
     /\ UNCHANGED <<state, epoch, failures, cancelReq, attempt, lock, ckpt, pc,
-                   suspends, renews, badCkpt, staleWrite, lateCommit, forced>>
+                   suspends, renews, badCkpt, staleWrite, lateCommit, forced, resp, expiredCommit, badReply>>
 
 \* A backward jump: any running timer moves back up.
 BackJump ==
@@ -229,7 +279,7 @@ BackJump ==
             /\ UNCHANGED <<lease, runIn>>
     /\ UNCHANGED <<state, epoch, failures, cancelReq, attempt, lock, ckpt, pc,
                    suspends, renews, badCkpt, staleWrite, lateCommit,
-                   expiredSeen, forced>>
+                   expiredSeen, forced, resp, expiredCommit, badReply>>
 
 (***************************************************************************)
 (* tick, claim and producers. Each is one transaction that needs the row.   *)
@@ -240,7 +290,7 @@ Promote(t) ==               \* T02: run_at <= fence_now
     /\ state' = [state EXCEPT ![t] = "ready"]
     /\ UNCHANGED <<epoch, failures, runIn, lease, cancelReq, graceIn, attempt,
                    lock, ckpt, pc, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced>>
+                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 Claim(t) ==                 \* T03: epoch + 1, a new attempt, lease fence_now + lease_ms
     /\ state[t] = "ready" /\ lock[t] = Free
@@ -252,7 +302,7 @@ Claim(t) ==                 \* T03: epoch + 1, a new attempt, lease fence_now + 
          /\ expiredSeen' = [expiredSeen EXCEPT ![t] = FALSE]
          /\ pc' = [pc EXCEPT ![<<t, e, "main">>] = Idle, ![<<t, e, "renewer">>] = Idle]
     /\ UNCHANGED <<failures, runIn, cancelReq, graceIn, lock, ckpt, suspends,
-                   renews, badCkpt, staleWrite, lateCommit, forced>>
+                   renews, badCkpt, staleWrite, lateCommit, forced, resp, expiredCommit, badReply>>
 
 Reap(t) ==                  \* T17: a lost lease counts as a failure
     /\ state[t] = "running" /\ lease[t] = 0 /\ lock[t] = Free
@@ -260,7 +310,7 @@ Reap(t) ==                  \* T17: a lost lease counts as a failure
     /\ failures' = [failures EXCEPT ![t] = @ + 1]
     /\ \E sd \in AfterFailure(t, TRUE) : Leave(t, sd[1], sd[2])
     /\ UNCHANGED <<epoch, lock, ckpt, pc, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced>>
+                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 ForceCancel(t) ==           \* T23: one lease after the request, renewed or not
     /\ Variant # "noforce"
@@ -269,13 +319,13 @@ ForceCancel(t) ==           \* T23: one lease after the request, renewed or not
     /\ Leave(t, "cancelled", 0)
     /\ forced' = [forced EXCEPT ![t] = TRUE]
     /\ UNCHANGED <<epoch, failures, lock, ckpt, pc, suspends, renews, badCkpt,
-                   staleWrite, lateCommit, expiredSeen>>
+                   staleWrite, lateCommit, expiredSeen, resp, expiredCommit, badReply>>
 
 CancelNow(t) ==             \* T14
     /\ state[t] \in {"scheduled", "ready"} /\ lock[t] = Free
     /\ Leave(t, "cancelled", 0)
     /\ UNCHANGED <<epoch, failures, attempt, lock, ckpt, pc, suspends, renews,
-                   badCkpt, staleWrite, lateCommit, expiredSeen, forced>>
+                   badCkpt, staleWrite, lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 RequestCancel(t) ==         \* T15: cancel_requested_at, once
     /\ state[t] = "running" /\ ~cancelReq[t] /\ lock[t] = Free
@@ -283,7 +333,7 @@ RequestCancel(t) ==         \* T15: cancel_requested_at, once
     /\ graceIn' = [graceIn EXCEPT ![t] = LeaseLen]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, attempt, lock, ckpt, pc,
                    suspends, renews, badCkpt, staleWrite, lateCommit,
-                   expiredSeen, forced>>
+                   expiredSeen, forced, resp, expiredCommit, badReply>>
 
 (***************************************************************************)
 (* Handlers: the lease holder, or a worker that still believes it is one.   *)
@@ -302,10 +352,11 @@ Start(c, op, s) ==
     /\ pc[c].phase = "idle"
     /\ CanStart(c, op, s)
     /\ pc' = [pc EXCEPT ![c] = [phase |-> "wait", op |-> op, seq |-> s,
-                                late |-> Live(c[1], c[2]) /\ lease[c[1]] = 0]]
+                                late |-> Live(c[1], c[2]) /\ lease[c[1]] = 0,
+                                rep |-> "no"]]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced>>
+                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 \* The SDK stops renewing once the handler's own connection is done.
 StopRenewing(c) ==
@@ -314,7 +365,7 @@ StopRenewing(c) ==
     /\ pc' = [pc EXCEPT ![c] = Off]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced>>
+                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 \* SELECT ... FOR NO KEY UPDATE. Every lease-owned function does this; in the
 \* "nolock" and "nofence" variants put_checkpoint doesn't.
@@ -326,9 +377,18 @@ Lock(c) ==
     /\ pc' = [pc EXCEPT ![c].phase = "locked"]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
                    attempt, ckpt, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced>>
+                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
+
+\* After a call that ended the attempt commits, its reply may be lost: the
+\* SDK repeats it, exactly or (a buggy SDK) with other arguments, at any time
+\* later, or gets the reply and stops. A repeat is never repeated again.
+AfterEnd(c) ==
+    IF pc[c].rep # "no" THEN {Off}
+    ELSE {Off} \union {[phase |-> "wait", op |-> pc[c].op, seq |-> 0,
+                        late |-> FALSE, rep |-> r] : r \in {"exact", "other"}}
 
 \* The writes of a call whose fence passed, all in the locking transaction.
+\* A call that ends the attempt writes its response record with them (OI-15).
 Commit(c) ==
     LET t == c[1]
         e == c[2]
@@ -336,58 +396,64 @@ Commit(c) ==
         s == pc[c].seq
     IN
     /\ lateCommit' = (lateCommit \/ pc[c].late)
+    /\ expiredCommit' = (expiredCommit \/ (Live(t, e) /\ lease[t] <= 0))
     /\ staleWrite' = (staleWrite \/ (op # "ckpt" /\ ~Live(t, e)))
     /\ badCkpt' = (badCkpt \/ (op = "ckpt" /\ ckpt[t][s] = 0 /\ ~Live(t, e)))
-    /\ UNCHANGED <<epoch, expiredSeen, forced>>
+    /\ UNCHANGED <<epoch, expiredSeen, forced, badReply>>
     /\ \/ /\ op = "ckpt"               \* stored, or exists: first write wins
           /\ ckpt' = [ckpt EXCEPT ![t][s] = IF @ = 0 THEN e ELSE @]
           /\ pc' = [pc EXCEPT ![c] = Idle]
           /\ UNCHANGED <<state, failures, runIn, lease, cancelReq, graceIn,
-                         attempt, suspends, renews>>
+                         attempt, suspends, renews, resp>>
        \/ /\ op = "renew"              \* T04: expiry fence_now + lease_ms
           /\ lease' = [lease EXCEPT ![t] = IF @ > 0 THEN LeaseLen ELSE LeaseLen - 1]
           /\ renews' = IF renews < MaxRenews THEN renews + 1 ELSE renews
           /\ pc' = [pc EXCEPT ![c] = Idle]
           /\ UNCHANGED <<state, failures, runIn, cancelReq, graceIn, attempt,
-                         ckpt, suspends>>
-       \/ /\ op = "complete"           \* T05, also when cancellation is pending
-          /\ attempt' = [attempt EXCEPT ![t][e] = "succeeded"]
-          /\ Leave(t, "succeeded", 0)
-          /\ pc' = [pc EXCEPT ![c] = Off]
-          /\ UNCHANGED <<failures, ckpt, suspends, renews>>
-       \/ /\ op = "fail"               \* T06 (retryable), T07
-          /\ attempt' = [attempt EXCEPT ![t][e] = "failed"]
-          /\ failures' = [failures EXCEPT ![t] = @ + 1]
-          /\ \E retryable \in BOOLEAN :
-               \E sd \in AfterFailure(t, retryable) : Leave(t, sd[1], sd[2])
-          /\ pc' = [pc EXCEPT ![c] = Off]
-          /\ UNCHANGED <<ckpt, suspends, renews>>
-       \/ /\ op = "suspend"            \* T08 release, T09 sleep: no failure counted
-          /\ suspends' = suspends + 1
-          /\ \E d \in 0..MaxDelay, out \in {"released", "suspended"} :
-               /\ out = "released" => d = 0       \* a release keeps run_at
-               /\ attempt' = [attempt EXCEPT ![t][e] = out]
-               /\ Leave(t, IF cancelReq[t] THEN "cancelled"
-                           ELSE IF d = 0 THEN "ready" ELSE "scheduled", d)
-          /\ pc' = [pc EXCEPT ![c] = Off]
-          /\ UNCHANGED <<failures, ckpt, renews>>
-       \/ /\ op = "ack"                \* T16
-          /\ attempt' = [attempt EXCEPT ![t][e] = "cancelled"]
-          /\ Leave(t, "cancelled", 0)
-          /\ pc' = [pc EXCEPT ![c] = Off]
-          /\ UNCHANGED <<failures, ckpt, suspends, renews>>
+                         ckpt, suspends, resp>>
+       \/ /\ op \in EndOps
+          /\ resp' = [resp EXCEPT ![t][e] = op]
+          /\ \E nxt \in AfterEnd(c) : pc' = [pc EXCEPT ![c] = nxt]
+          /\ \/ /\ op = "complete"     \* T05, also when cancellation is pending
+                /\ attempt' = [attempt EXCEPT ![t][e] = "succeeded"]
+                /\ Leave(t, "succeeded", 0)
+                /\ UNCHANGED <<failures, ckpt, suspends, renews>>
+             \/ /\ op = "fail"         \* T06 (retryable), T07
+                /\ attempt' = [attempt EXCEPT ![t][e] = "failed"]
+                /\ failures' = [failures EXCEPT ![t] = @ + 1]
+                /\ \E retryable \in BOOLEAN :
+                     \E sd \in AfterFailure(t, retryable) : Leave(t, sd[1], sd[2])
+                /\ UNCHANGED <<ckpt, suspends, renews>>
+             \/ /\ op = "suspend"      \* T08 release, T09 sleep: no failure counted
+                /\ suspends' = suspends + 1
+                /\ \E d \in 0..MaxDelay, out \in {"released", "suspended"} :
+                     /\ out = "released" => d = 0       \* a release keeps run_at
+                     /\ attempt' = [attempt EXCEPT ![t][e] = out]
+                     /\ Leave(t, IF cancelReq[t] THEN "cancelled"
+                                 ELSE IF d = 0 THEN "ready" ELSE "scheduled", d)
+                /\ UNCHANGED <<failures, ckpt, renews>>
+             \/ /\ op = "ack"          \* T16
+                /\ attempt' = [attempt EXCEPT ![t][e] = "cancelled"]
+                /\ Leave(t, "cancelled", 0)
+                /\ UNCHANGED <<failures, ckpt, suspends, renews>>
 
-\* Under the lock: sample fence_now, check the fence, then commit or return
-\* lease_lost (lost, for a renewal), which ends that connection's work.
+\* Under the lock: sample fence_now, check the fence, then commit; or, the
+\* fence failed, answer from the call's response record (OI-15) or return
+\* lease_lost (lost, for a renewal), writing nothing either way. That ends
+\* the connection's work.
 Finish(c) ==
     /\ pc[c].phase = "locked"
     /\ lock' = [lock EXCEPT ![c[1]] = Free]
     /\ IF Live(c[1], c[2]) /\ ExpiryOK(c)
        THEN Commit(c)
+       ELSE IF Variant = "replaywrites" /\ Matches(c)
+       THEN Commit(c)
        ELSE /\ pc' = [pc EXCEPT ![c] = Off]
+            /\ badReply' = (badReply \/ (Matches(c) # ExactRepeat(c)))
             /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq,
                            graceIn, attempt, ckpt, suspends, renews, badCkpt,
-                           staleWrite, lateCommit, expiredSeen, forced>>
+                           staleWrite, lateCommit, expiredSeen, forced, resp,
+                           expiredCommit>>
 
 \* Variant "nolock": the fence is a subquery on the statement's snapshot and
 \* the task row isn't locked. The checkpoint's foreign key takes FOR KEY SHARE
@@ -400,7 +466,7 @@ CheckUnlocked(c) ==
                                 THEN [@ EXCEPT !.phase = "checked"] ELSE Off]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
-                   lateCommit, expiredSeen, forced>>
+                   lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 \* The INSERT ... ON CONFLICT DO NOTHING commits: after CheckUnlocked in
 \* "nolock", straight away in "nofence".
@@ -415,10 +481,11 @@ InsertUnlocked(c) ==
     /\ ckpt' = [ckpt EXCEPT ![t][s] = IF @ = 0 THEN e ELSE @]
     /\ badCkpt' = (badCkpt \/ (ckpt[t][s] = 0 /\ ~Live(t, e)))
     /\ lateCommit' = (lateCommit \/ pc[c].late)
+    /\ expiredCommit' = (expiredCommit \/ (Live(t, e) /\ lease[t] <= 0))
     /\ pc' = [pc EXCEPT ![c] = Idle]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
                    attempt, lock, suspends, renews, staleWrite, expiredSeen,
-                   forced>>
+                   forced, resp, badReply>>
 
 \* Every task is terminal and every connection has stopped: the only
 \* behaviour left is stuttering, said explicitly so that TLC's deadlock check
@@ -467,9 +534,14 @@ OnlyCurrentEpochWrites == ~staleWrite
 \* I2: no checkpoint is stored by a handler whose claim isn't the live one.
 CheckpointsFenced == ~badCkpt
 
-\* I1(4): a call whose statement starts after its lease expired never
-\* commits, even while tick hasn't reaped the attempt yet.
-ExpiredCallsFail == ~lateCommit
+\* I1(2), I1(4) and OI-15: once a lease has expired by fence_now, sampled
+\* under the call's lock, the call commits nothing, whether its statement
+\* started after the expiry or waited for the lock past it, and even while
+\* tick hasn't reaped the attempt; and a call that fails the fence returns
+\* lease_lost, except an exact repeat of the call that ended its attempt
+\* (before the expiry, since that call passed the fence), which gets the
+\* recorded answer. Such answers write nothing (Finish; OnlyCurrentEpochWrites).
+ExpiredCallsFail == ~lateCommit /\ ~expiredCommit /\ ~badReply
 
 \* I1(4): expired authority never revives. Once the current attempt's lease
 \* has expired, it stays expired for as long as the attempt runs.
@@ -546,5 +618,16 @@ NeverLateCallLocked ==
     ~\E c \in Calls : pc[c].phase = "locked" /\ pc[c].late /\ Live(c[1], c[2])
 \* A retry replays past a checkpoint and writes the next one.
 NeverRetryCheckpoint == ~\E t \in Tasks, s \in Seqs : ckpt[t][s] > 1
+\* A call whose statement began while its lease was live gets the row lock
+\* after the expiry, its attempt still running and unreaped: only the expiry
+\* test on fence_now, sampled under the lock, can stop it.
+NeverExpiredAtLock ==
+    ~\E c \in Calls : /\ pc[c].phase = "locked" /\ pc[c].op # "renew"
+                      /\ ~pc[c].late /\ Live(c[1], c[2]) /\ lease[c[1]] = 0
+\* An exact repeat of the call that ended its attempt holds the row lock
+\* while a later claim of the task runs: it is answered from the record.
+NeverRepeatAfterTakeover ==
+    ~\E c \in Calls : /\ pc[c].phase = "locked" /\ pc[c].rep = "exact"
+                      /\ state[c[1]] = "running" /\ epoch[c[1]] > c[2]
 
 =============================================================================
