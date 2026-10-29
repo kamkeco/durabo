@@ -4,7 +4,9 @@
 //
 // The engine keeps a task's current state, its attempts and its checkpoints, but not the states it
 // went through, so the suite installs a trigger on ripresa.tasks in the test database (in its own
-// schema, `conformance`) that logs every state change in the transaction that makes it.
+// schema, `conformance`) that logs every state change in the transaction that makes it. Changes one
+// transaction makes are one transition: nobody can see a state a transaction passes through, and an
+// engine may update a row twice where another updates it once.
 
 import type pg from 'pg';
 
@@ -22,7 +24,8 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
       from_state text,
       to_state text,
       epoch bigint,
-      cancel_requested boolean
+      cancel_requested boolean,
+        xact xid8 not null default pg_current_xact_id()
     );
     create or replace function conformance.log_transition() returns trigger
     language plpgsql as $$
@@ -66,8 +69,16 @@ export async function readHistory(
 ): Promise<JsonObject> {
   if (id === undefined) return obj([['state', 'never enqueued']]);
   const task = await sql.query<{ row: string }>('select to_jsonb(t)::text as row from ripresa.tasks as t where t.id = $1', [id]);
-  const transitions = await sql.query<{ from_state: string | null; to_state: string | null; epoch: string; cancel_requested: boolean }>(
-    'select from_state, to_state, epoch::text, cancel_requested from conformance.transitions where task_id = $1 order by n', [id]);
+  const logged = await sql.query<{ from_state: string | null; to_state: string | null; epoch: string; cancel_requested: boolean; xact: string }>(
+    'select from_state, to_state, epoch::text, cancel_requested, xact::text from conformance.transitions where task_id = $1 order by n', [id]);
+  // One transaction, one transition: from its first state to its last.
+  const transitions = { rows: [] as typeof logged.rows };
+  for (const t of logged.rows) {
+    const last = transitions.rows.at(-1);
+    if (last !== undefined && last.xact === t.xact && last.to_state !== null) {
+      Object.assign(last, { to_state: t.to_state, epoch: t.epoch, cancel_requested: last.cancel_requested || t.cancel_requested });
+    } else transitions.rows.push({ ...t });
+  }
   const attempts = await sql.query<{ epoch: string; outcome: string; error: string | null }>(
     'select epoch::text, outcome, error::text from ripresa.attempts where task_id = $1 order by epoch', [id]);
   const checkpoints = await sql.query<{ seq: number; kind: string; name: string; value: string; epoch: string }>(
