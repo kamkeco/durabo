@@ -74,6 +74,17 @@ def _inline_db_error() -> None:
         )
 
 
+def _decoding_db_error() -> None:
+    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        conn.execute("select %s::uuid", ("RV_SECRET_UUID",))
+
+
+@app.task("decoding_db_error", queue="diag")
+async def decoding_db_error(ctx: Context, p: dict[str, Any]) -> None:
+    """A malformed value on the handler's own connection: PostgreSQL's message (22P02) quotes it."""
+    _decoding_db_error()
+
+
 @app.task("inline_db_error", queue="diag")
 async def inline_db_error(ctx: Context, p: dict[str, Any]) -> None:
     """The statement, with its values, is written out on the line that fails."""

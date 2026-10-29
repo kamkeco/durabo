@@ -60,7 +60,9 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
   Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
 - What the engine still refuses raises `ValueProfileError` too: its `22023`, and PostgreSQL's
-  input-decoding errors (`22P02`, `22P05`, `22021`, `22003`, `22007`, `22008`). A serialization
+  input-decoding errors (`22P02`, `22P05`, `22021`, `22003`, `22007`, `22008`), whose messages
+  quote the offending value: those give the SQLSTATE and a description of the SDK's own
+  (`value: a value is not valid input for its type (SQLSTATE 22P02)`). A serialization
   failure (`40001`) or deadlock (`40P01`) runs the SDK's own call again, up to 5 times with a
   jittered backoff (`migrate()` runs the whole migration again); with `conn=` the transaction is
   yours, so it is raised for you to retry.
@@ -245,7 +247,10 @@ What the logs say, by default:
   stored error keeps the whole message (within the engine's 64 KiB).
 - A database error (psycopg's), in the logs and in what a task stores: its primary message and
   SQLSTATE only, never its DETAIL, HINT, CONTEXT or statement, which can quote the values sent; also
-  when it is the cause of another exception. A mapped `ValueProfileError` doesn't chain it.
+  when it is the cause of another exception. PostgreSQL's input-decoding errors quote the value in
+  their primary message too: those show the SQLSTATE and the SDK's own words instead, wherever
+  they come from (your connection, the SDK's, a handler's own). A mapped `ValueProfileError`
+  carries none of it: not as its cause, not as its context.
 - Never payloads, results or checkpoint values. Messages the SDK makes (`ValueProfileError`,
   `CodecError`, nondeterminism, quarantine reasons) name fields, JSON paths (cut at about 200
   characters, since a path holds a payload's keys), seq numbers, kinds and names, never values; a

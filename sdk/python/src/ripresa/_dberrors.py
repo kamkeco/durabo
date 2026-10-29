@@ -5,6 +5,9 @@
   runs: ``22P02`` (invalid text representation), ``22P05`` (``\\u0000`` in jsonb), ``22021`` (a NUL
   byte or bytes that aren't UTF-8 in text), ``22003`` (a number beyond its type's range), ``22007``
   and ``22008`` (timestamps). The SDK checks values before sending them, so these are a second line.
+  PostgreSQL's messages for those quote the offending value: the SDK raises and logs them as the
+  SQLSTATE with a description of its own (``DECODING``), PostgreSQL's message only with the
+  worker's ``debug_values``.
 * A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
   SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
@@ -22,10 +25,20 @@ import psycopg
 
 from ._conn import log
 from ._errors import ValueProfileError
+from ._profile import debug_values
 
 T = TypeVar("T")
 
-VALUE_PROFILE_SQLSTATES = frozenset({"22023", "22P02", "22P05", "22021", "22003", "22007", "22008"})
+DECODING: dict[str, str] = {
+    "22P02": "a value is not valid input for its type",
+    "22P05": "a value holds a character the database can't store",
+    "22021": "a value holds a NUL byte or bytes that aren't valid in the database's encoding",
+    "22003": "a number is out of its type's range",
+    "22007": "a date or time is malformed",
+    "22008": "a date or time field is out of range",
+}
+"""PostgreSQL's input-decoding errors, whose messages quote the value, in the SDK's own words."""
+VALUE_PROFILE_SQLSTATES = frozenset({"22023", *DECODING})
 TRANSIENT_SQLSTATES = frozenset({"40001", "40P01"})
 TRANSIENT_RETRIES = 5
 
@@ -33,9 +46,14 @@ _log = log.getChild("client")
 
 
 def value_profile_error(exc: BaseException) -> ValueProfileError | None:
-    """The ``ValueProfileError`` a database error means, or None."""
+    """The ``ValueProfileError`` a database error means, or None. An input-decoding error gives
+    its SQLSTATE and the SDK's own description: PostgreSQL's message, which quotes the value, only
+    with ``debug_values``."""
     if not isinstance(exc, psycopg.Error) or exc.sqlstate not in VALUE_PROFILE_SQLSTATES:
         return None
+    own = DECODING.get(exc.sqlstate or "")
+    if own is not None and not debug_values.get():
+        return ValueProfileError("value", f"{own} (SQLSTATE {exc.sqlstate})")
     message = exc.diag.message_primary or str(exc)
     field, sep, problem = message.partition(": ")
     if not sep or not field or " " in field:
@@ -49,13 +67,16 @@ def transient(exc: BaseException) -> bool:
 
 def db_message(exc: psycopg.Error, limit: int = 2_000) -> str:
     """A database error as the SDK reports and logs it: the primary message and the SQLSTATE,
-    bounded. Never its DETAIL, HINT, CONTEXT or statement, which can quote the values sent."""
+    bounded, or for an input-decoding error, whose message quotes the value, the SDK's own
+    description (``DECODING``). Never its DETAIL, HINT, CONTEXT or statement, which can quote the
+    values sent."""
     try:
         primary = exc.diag.message_primary
         state = exc.sqlstate
     except BaseException:  # noqa: BLE001 - a broken error object still gets a description
         primary, state = None, None
-    text = primary if isinstance(primary, str) and primary else type(exc).__name__
+    own = DECODING.get(state or "")
+    text = own if own is not None else primary if isinstance(primary, str) and primary else type(exc).__name__
     if len(text) > limit:
         text = text[:limit] + "…"
     return f"{text} (SQLSTATE {state or 'unknown'})"
@@ -75,15 +96,16 @@ async def call_async(op: Callable[[], Awaitable[T]], *, retry: bool = True) -> T
             return await op()
         except psycopg.Error as exc:
             mapped = value_profile_error(exc)
-            if mapped is not None:
-                raise mapped from None  # the database error can quote the values sent
-            if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
-                raise
-            attempt += 1
-            _log.warning(
-                "%s (SQLSTATE %s); retry %d of %d", exc.diag.message_primary, exc.sqlstate, attempt, TRANSIENT_RETRIES
-            )
-            await asyncio.sleep(backoff(attempt))
+            if mapped is None:
+                if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
+                    raise
+                attempt += 1
+                _log.warning("%s; retry %d of %d", db_message(exc), attempt, TRANSIENT_RETRIES)
+                await asyncio.sleep(backoff(attempt))
+                continue
+        # Raised outside the handler: the database error, which can quote the values sent, isn't
+        # attached to it, not even as its context.
+        raise mapped from None
 
 
 def call_sync(op: Callable[[], T], *, retry: bool = True) -> T:
@@ -94,12 +116,11 @@ def call_sync(op: Callable[[], T], *, retry: bool = True) -> T:
             return op()
         except psycopg.Error as exc:
             mapped = value_profile_error(exc)
-            if mapped is not None:
-                raise mapped from None  # the database error can quote the values sent
-            if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
-                raise
-            attempt += 1
-            _log.warning(
-                "%s (SQLSTATE %s); retry %d of %d", exc.diag.message_primary, exc.sqlstate, attempt, TRANSIENT_RETRIES
-            )
-            time.sleep(backoff(attempt))
+            if mapped is None:
+                if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
+                    raise
+                attempt += 1
+                _log.warning("%s; retry %d of %d", db_message(exc), attempt, TRANSIENT_RETRIES)
+                time.sleep(backoff(attempt))
+                continue
+        raise mapped from None  # outside the handler, as in call_async

@@ -4,6 +4,8 @@ producer.py tx          enqueue inside the caller's transaction, rolled back and
 producer.py profile     values outside the value profile, against an unreachable database
 producer.py api         enqueue_many, idempotency keys, result, cancel and info
 producer.py mapping     what the engine refuses past the local checks, and transient retries
+producer.py decoding    PostgreSQL's input-decoding errors on a caller's connection: never the value
+producer.py decoding_debug   the same with debug_values: PostgreSQL's messages
 producer.py versions    timestamps from other SDKs, a step, a sleep and a typed result (any Python)
 producer.py hooks       a worker on the application's loop gives its executor and SIGTERM handler back
 producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
@@ -14,8 +16,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
 import math
 import os
+import re
 import shutil
 import signal
 import sys
@@ -28,7 +32,7 @@ from typing import Any
 
 import psycopg
 import ripresa
-from ripresa._profile import MAX_JSON_BYTES
+from ripresa._profile import MAX_JSON_BYTES, debug_values
 
 from tasks import Order, add_async, add_sync, app, fails, typed, until, when
 
@@ -213,6 +217,85 @@ async def mapping() -> dict[str, Any]:
     return out
 
 
+_DECODING: dict[str, tuple[str, tuple[Any, ...]]] = {
+    "22P02": ("select %s::uuid", ("RV_SECRET_UUID",)),
+    "22P05": ("select %s::jsonb", ('{"RV_SECRET_JSON": "x\\u0000y"}',)),
+    "22021": ("select convert_from(%s::bytea, 'UTF8')", (b"RV_SECRET_BYTES\xff",)),
+    "22003": ("select %s::int", ("98765432109876",)),
+    "22007": ("select %s::timestamptz", ("RV_SECRET_TIME",)),
+    "22008": ("select %s::timestamptz", ("2030-01-01 25:17:39",)),
+}
+_QUOTED = re.compile(r"RV_SECRET|98765432109876|25:17:39")
+
+
+async def decoding(debug: bool = False) -> dict[str, Any]:
+    """Malformed values passed through a caller's connection, async and sync: PostgreSQL's
+    input-decoding errors, whose messages quote the value, on the SDK's own call, then through
+    enqueue with a trigger refusing the row the way PostgreSQL would. Each ValueProfileError is
+    logged with its traceback as an application would; everything logs at DEBUG. ``debug`` sets
+    debug_values: PostgreSQL's messages then."""
+    dsn = os.environ["RIPRESA_DSN"]
+    logging.basicConfig(level=logging.DEBUG, format="%(levelname)s %(name)s: %(message)s")
+    debug_values.set(debug)
+    out: dict[str, Any] = {}
+
+    def note(case: str, exc: ripresa.ValueProfileError, quoted: bool | None = None) -> None:
+        logging.getLogger("app").error("%s: refused", case, exc_info=exc)
+        context = exc.__context__
+        out[case] = {"field": exc.field, "message": str(exc), "context": type(context).__name__ if context else None}
+        if quoted is not None:
+            out[case]["postgres_quotes_it"] = quoted
+
+    async with await psycopg.AsyncConnection.connect(dsn) as conn:
+        for state, (sql, params) in _DECODING.items():
+            quoted = False
+            try:
+                await conn.execute(sql, params)
+            except psycopg.Error as exc:
+                quoted = bool(_QUOTED.search(exc.diag.message_primary or ""))
+            await conn.rollback()
+            try:
+                await app._rows(sql, params, conn)
+            except ripresa.ValueProfileError as exc:
+                note(f"{state}/async", exc, quoted)
+            await conn.rollback()
+    with psycopg.connect(dsn) as sconn:
+        for state, (sql, params) in _DECODING.items():
+            try:
+                app.sync._rows(sql, params, sconn)
+            except ripresa.ValueProfileError as exc:
+                note(f"{state}/sync", exc)
+            sconn.rollback()
+    async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
+        await admin.execute(
+            "create function public.refuse_quoting() returns trigger language plpgsql as $$ begin raise exception"
+            " using errcode = '22P02', message = 'invalid input syntax for type uuid: \"RV_SECRET_ROW\"'; end $$"
+        )
+        await admin.execute(
+            "create trigger refuse_quoting before insert on ripresa.tasks execute function public.refuse_quoting()"
+        )
+        try:
+            async with await psycopg.AsyncConnection.connect(dsn) as conn:
+                try:
+                    await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", conn=conn)
+                except ripresa.ValueProfileError as exc:
+                    note("trigger/async", exc)
+            with psycopg.connect(dsn) as sconn:
+                try:
+                    add_sync.sync.enqueue({"a": 1, "b": 1}, queue="nobody", conn=sconn)
+                except ripresa.ValueProfileError as exc:
+                    note("trigger/sync", exc)
+        finally:
+            await admin.execute("drop trigger refuse_quoting on ripresa.tasks")
+            await admin.execute("drop function public.refuse_quoting()")
+    await app.close()
+    return out
+
+
+async def decoding_debug() -> dict[str, Any]:
+    return await decoding(debug=True)
+
+
 async def hooks() -> dict[str, Any]:
     """An application's own default executor and SIGTERM handler on the loop a worker runs on: both
     are its again once the worker has stopped."""
@@ -341,7 +424,16 @@ def main() -> int:
         return migrate(sys.argv[2])
     if command == "migrate_retry":
         return migrate_retry(sys.argv[2], sys.argv[3])
-    scenarios = {"tx": tx, "profile": profile, "api": api, "mapping": mapping, "versions": versions, "hooks": hooks}
+    scenarios = {
+        "tx": tx,
+        "profile": profile,
+        "api": api,
+        "mapping": mapping,
+        "decoding": decoding,
+        "decoding_debug": decoding_debug,
+        "versions": versions,
+        "hooks": hooks,
+    }
     scenario = scenarios[command]
     print(json.dumps(asyncio.run(scenario()), default=str))
     return 0

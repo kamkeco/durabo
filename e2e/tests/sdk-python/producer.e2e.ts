@@ -23,7 +23,52 @@ async function admin<T>(fn: (client: pg.Client) => Promise<T>, url = ADMIN_URL):
   }
 }
 
+const DECODING: Record<string, string> = {
+  '22P02': 'a value is not valid input for its type',
+  '22P05': "a value holds a character the database can't store",
+  '22021': "a value holds a NUL byte or bytes that aren't valid in the database's encoding",
+  '22003': "a number is out of its type's range",
+  '22007': 'a date or time is malformed',
+  '22008': 'a date or time field is out of range',
+};
+
+interface Refusal {
+  readonly field: string;
+  readonly message: string;
+  readonly context: string | null;
+  readonly postgres_quotes_it?: boolean;
+}
+
 test.describe('python sdk: producers', () => {
+  // STATUS, after review 4: PostgreSQL's input-decoding errors quote the offending value, so the
+  // SDK raises and logs their SQLSTATE in words of its own, PostgreSQL's message only with
+  // debug_values.
+  test("a malformed value passed through a caller's connection appears neither in the error nor in the logs: PostgreSQL's input-decoding errors are the SQLSTATE in the SDK's words", { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('producer.py', ['decoding']);
+    expect(run.code).toBe(0);
+    const out = parse(run.stdout) as Record<string, Refusal | undefined>;
+    for (const [state, words] of Object.entries(DECODING)) {
+      for (const where of ['async', 'sync']) {
+        expect(out[`${state}/${where}`]).toMatchObject({ field: 'value', message: `value: ${words} (SQLSTATE ${state})`, context: null });
+      }
+    }
+    // Not vacuous: PostgreSQL's own messages quote these values.
+    for (const state of ['22P02', '22003', '22007', '22008']) expect(out[`${state}/async`]?.postgres_quotes_it).toBe(true);
+    for (const where of ['async', 'sync']) {
+      expect(out[`trigger/${where}`]).toMatchObject({ field: 'value', message: `value: ${DECODING['22P02']} (SQLSTATE 22P02)`, context: null });
+    }
+    const logs = run.process.output();
+    expect(logs).toMatch(/ERROR app: 22P02\/async: refused\nTraceback \(most recent call last\):/);
+    expect(logs).not.toMatch(/RV_SECRET|98765432109876|25:17:39/);
+
+    const debug = await python.run('producer.py', ['decoding_debug']);
+    expect(debug.code).toBe(0);
+    const shown = parse(debug.stdout) as Record<string, Refusal | undefined>;
+    expect(shown['22P02/async']?.message).toContain('"RV_SECRET_UUID"');
+    expect(shown['22008/sync']?.message).toContain('25:17:39');
+    expect(shown['trigger/async']?.message).toContain('"RV_SECRET_ROW"');
+  });
+
   test('what the engine refuses past the local checks is a ValueProfileError; serialization failures retry the SDK\'s own calls', { timeout: 120_000 }, async ({ python }) => {
     const run = await python.run('producer.py', ['mapping']);
     expect(run.code).toBe(0);

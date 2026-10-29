@@ -28,8 +28,9 @@ test.describe('python sdk: diagnostics', () => {
       keyedPayload: await enqueue(db, 'diag', 'keyed_payload', { fine: 1, RV_SECRET_KEY: 'bad' }, ONCE),
       keyedResult: await enqueue(db, 'diag', 'keyed_result', {}, ONCE),
       keyedModel: await enqueue(db, 'diag', 'keyed_model', { lines: { fine: 1, RV_SECRET_KEY: 'x' } }, ONCE),
+      decoding: await enqueue(db, 'diag', 'decoding_db_error', {}, ONCE),
     };
-    for (const id of [ids.db, ids.chained, ids.long, ids.inline, ids.keyedResult]) await settle(db, id, 'failed');
+    for (const id of [ids.db, ids.chained, ids.long, ids.inline, ids.keyedResult, ids.decoding]) await settle(db, id, 'failed');
     for (const id of [ids.step, ids.line]) await settle(db, id, 'succeeded');
     for (const id of [ids.validator, ids.keyedPayload, ids.keyedModel]) await settle(db, id, 'quarantined');
 
@@ -56,6 +57,9 @@ test.describe('python sdk: diagnostics', () => {
     expect((await taskRow(db, ids.keyedPayload)).error).toMatchObject({ type: 'undecodable_checkpoint', message: "can't decode the payload: payload.<key 1>: expected int, got str" });
     expect((await taskRow(db, ids.keyedResult)).error).toMatchObject({ type: 'value_profile', message: 'result.<key 1>: sets have no stable order; pass a sorted list' });
     expect((await taskRow(db, ids.keyedModel)).error?.message).toBe("can't decode the payload: payload: lines.<key>: int_parsing");
+    // PostgreSQL's input-decoding errors quote the value: the SDK's own words and the SQLSTATE.
+    expect((await taskRow(db, ids.decoding)).error).toMatchObject({ type: 'InvalidTextRepresentation', message: 'a value is not valid input for its type (SQLSTATE 22P02)' });
+    expect(logs).toMatch(/InvalidTextRepresentation: a value is not valid input for its type \(SQLSTATE 22P02\)/);
   });
 
   test('with debug_values, the logs show what a database error and a validator say', { timeout: 60_000 }, async ({ db, python }) => {
@@ -66,9 +70,12 @@ test.describe('python sdk: diagnostics', () => {
     await settle(db, quarantined, 'quarantined');
     const keyed = await enqueue(db, 'diag', 'keyed_payload', { RV_SECRET_KEY: 'bad' }, ONCE);
     const inline = await enqueue(db, 'diag', 'inline_db_error', {}, ONCE);
+    const decoding = await enqueue(db, 'diag', 'decoding_db_error', {}, ONCE);
     await settle(db, inline, 'failed');
     await settle(db, keyed, 'quarantined');
+    await settle(db, decoding, 'failed');
     expect(worker.output()).toMatch(/RV_SECRET_DETAIL/);
+    expect(worker.output()).toMatch(/invalid input syntax for type uuid: "RV_SECRET_UUID"/);
     expect(worker.output()).toMatch(/in _inline_db_error\n\s+conn\.execute\([^]{0,300}?detail = 'RV_SECRET_INLINE'/);
     expect((await taskRow(db, keyed)).error?.message).toContain('payload.RV_SECRET_KEY: expected int, got str');
     expect((await taskRow(db, quarantined)).error?.message).toContain('refusing RV_SECRET_PAYLOAD');
