@@ -48,6 +48,8 @@
 (*   "producerwaits" producers wait for the shared lock                    *)
 (*                  (pg_advisory_xact_lock_shared) while a worker is armed *)
 (*                  (NoCrossWait)                                          *)
+(*   "workerwaits"  workers wait for the arm (pg_advisory_lock) while      *)
+(*                  producers hold it shared (NoCrossWait)                 *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -62,7 +64,7 @@ CONSTANTS
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
-                    "producerexclusive", "producerwaits"}
+                    "producerexclusive", "producerwaits", "workerwaits"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -153,10 +155,11 @@ Finish(w) ==
 \* pg_try_advisory_lock on the arm key: exclusive, never waits. It fails
 \* while producers hold the key shared or another worker holds the arm.
 Arm(w) ==
-    /\ wpc[w] = "arm"
+    /\ wpc[w] \in {"arm", "blocked"}
     /\ IF armHolder = NoOne /\ shared = {}
        THEN armHolder' = w /\ SetPC(w, IF Variant = "norecheck" THEN "sleep" ELSE "recheck")
-       ELSE armHolder' = armHolder /\ SetPC(w, "cover")
+       ELSE armHolder' = armHolder
+            /\ SetPC(w, IF Variant = "workerwaits" THEN "blocked" ELSE "cover")
     /\ UNCHANGED <<listening, inbox, covered, work>> /\ UNCHANGED pvars
 
 \* After a failed arm, first pg_try_advisory_lock_shared on the cover key,
