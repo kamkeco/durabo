@@ -58,7 +58,29 @@ test.describe('flow-control costs', () => {
     if (HEAVY) expect(big.ms).toBeLessThan(2);
   });
 
-  test('eight claimers on one hot key never wait on a row lock and never pass its limit', { timeout: 300_000 }, async ({ db }) => {
+  test('a claim waits for no transaction holding the slot rows of its key, a token being taken or a holder being freed', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running_per_key: 2 });
+    for (let i = 0; i < 3; i++) await e.enqueue('q', 'job', i, { concurrency_key: 'k' });
+    const [first] = await e.claim('q', { limit: 1 });
+    // Another transaction holds the free token (a claim taking it) and the holder row (an exit
+    // freeing it): a claim neither waits nor runs the task past the limit; it parks it.
+    const other = await Engine.open(db);
+    await other.client.query('begin');
+    await other.query('select 1 from ripresa.flow_free for update');
+    await other.query('delete from ripresa.flow_slots where task_id = $1', [first?.task_id]);
+    await e.query("set lock_timeout = '200ms'");
+    expect(await e.claim('q', { limit: 2 })).toEqual([]);
+    expect(await keyUse(e, 'k')).toMatchObject({ inUse: 1, held: 2 });
+    await other.client.query('rollback');
+    expect(await e.claim('q', { limit: 2 })).toEqual([]);
+    // The token frees nothing by itself: tick's flow job admits one of the held tasks for it.
+    await e.tick();
+    expect(await e.claim('q', { limit: 2 })).toHaveLength(1);
+    expect(await i7Violations(e.client)).toEqual({});
+  });
+
+  test('eight claimers on one hot key, measured beside eight keys, never pass its limit', { timeout: 300_000 }, async ({ db }) => {
     const e = await Engine.open(db);
     const LIMIT = 8;
     const TASKS = HEAVY ? 20_000 : 800;
@@ -135,7 +157,7 @@ test.describe('flow-control costs', () => {
     const spread = await run('spread');
     for (const m of [hot, spread]) {
       expect(m.done, m.queue).toBe(TASKS);
-      expect(m.claim_row_lock_waits_sampled, m.queue).toBe(0);
+
       expect(m.max_running_per_key, m.queue).toBeLessThanOrEqual(LIMIT);
     }
     expect(await i7Violations(e.client)).toEqual({});
