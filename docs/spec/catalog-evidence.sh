@@ -4,22 +4,22 @@
 # return rows, with no query raising. The evidence for the catalog's soundness claims
 # (docs/spec/invariants.md, "Executable form").
 #
-#   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [claim-ref]
+#   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref]
 #
-# Defaults: main (the engine core), ws/waits (E06) and ws/hot-path (the claim that samples its
-# times after the row lock). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
+# Defaults: main (the engine core with the hot path, whose claim samples its times after each row
+# lock), ws/waits (E06), and a870110, the engine core before the hot path merged, whose claim used
+# the statement's start: the negative control of the claim race (invariants.md I4). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
 # transaction, into a fresh database of its own, dropped at the end. Server: PGHOST, PGPORT, PGUSER,
 # PGPASSWORD (default 127.0.0.1:55440, ripresa). Needs psql, node (to read the catalog) and git.
 # CATALOG names another catalog file to run instead, such as an older revision's, to see which
 # expectations it fails.
-# Exit 0 when every expectation holds; the one known failure of the core's claim (I4 check 1, see
-# invariants.md I4) is reported as "dependency", not a failure.
+# Exit 0 when every expectation holds, the negative control's row included.
 set -uo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 core_ref=${1:-main}
 e06_ref=${2:-ws/waits}
-claim_ref=${3:-ws/hot-path}
+control_ref=${3:-a870110}
 export PGHOST=${PGHOST:-127.0.0.1} PGPORT=${PGPORT:-55440} PGUSER=${PGUSER:-ripresa}
 export PGPASSWORD=${PGPASSWORD:-ripresa}
 PSQL=${PSQL:-psql}
@@ -62,15 +62,16 @@ install() { # name ref
   "$PSQL" -X -q -v ON_ERROR_STOP=1 -1 -d "$db" -f "$work/$1.sql" >/dev/null 2>"$work/$1.err" \
     || { echo "install of $2 failed:"; cat "$work/$1.err"; exit 2; }
   : >"$work/$1.count.sql"
-  local q id t ok
-  for q in $(ls "$work/q"/*.sql | sort -V); do
+  local q id t ok tables
+  while IFS= read -r q; do
     id=$(basename "$q" .sql)
     ok=1
-    for t in $(cat "$work/q/${id%.*}.requires"); do
+    read -ra tables <"$work/q/${id%.*}.requires"
+    for t in "${tables[@]}"; do
       [[ $(sql "select to_regclass('$t') is not null") == t ]] || ok=0
     done
     [[ $ok == 1 ]] && printf "select '%s=' || count(*) from (%s) q;\n" "$id" "$(cat "$q")" >>"$work/$1.count.sql"
-  done
+  done < <(printf '%s\n' "$work/q"/*.sql | sort -V)
   echo "== $2 ($(git -C "$root" rev-parse --short "$2")) as $db: $(grep -c "^select '" "$work/$1.count.sql") queries apply"
   count="$work/$1.count.sql"
 }
@@ -104,14 +105,14 @@ lease() { echo "'$1', $2, '$3'"; } # task epoch token, as SQL arguments
 core_workload() {
   local t e k
   enq q >/dev/null; read -r t e k <<<"$(claim q)"
-  sql "select status from ripresa_v1.put_checkpoint($(lease $t $e $k), 0, 'step', 'one', '{\"ok\": 1}')" >/dev/null
+  sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 0, 'step', 'one', '{\"ok\": 1}')" >/dev/null
   legal running
   inject 'duplicate running attempt' I1.1 "insert into ripresa.attempts (task_id, epoch, worker_id, started_at, outcome) select task_id, epoch + 1, worker_id, started_at, 'running' from ripresa.attempts where task_id = '$t'"
   inject 'checkpoint of no attempt' I2.1 "update ripresa.checkpoints set epoch = 100 where task_id = '$t'"
-  sql "select status from ripresa_v1.sleep($(lease $t $e $k), 1, 'nap', null, 0)" >/dev/null
+  sql "select status from ripresa_v1.sleep($(lease "$t" "$e" "$k"), 1, 'nap', null, 0)" >/dev/null
   read -r t e k <<<"$(claim q)"
-  sql "select status from ripresa_v1.put_checkpoint($(lease $t $e $k), 2, 'step', 'after', '{\"ok\": 2}')" >/dev/null
-  sql "select ripresa_v1.complete($(lease $t $e $k), '1')" >/dev/null
+  sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 2, 'step', 'after', '{\"ok\": 2}')" >/dev/null
+  sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '1')" >/dev/null
   legal 'sleep, reclaim, complete'
   # F11: a corrupt stored wake time is a violation row, and no query raises.
   inject 'sleep wake_at not a timestamp' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"not-a-timestamp\"}' where task_id = '$t' and kind = 'sleep'"
@@ -120,7 +121,7 @@ core_workload() {
   inject 'checkpoint of a later attempt before the wake' I4.2 "update ripresa.checkpoints set value = jsonb_build_object('wake_at', ripresa.iso(clock_timestamp() + interval '1 hour')) where task_id = '$t' and kind = 'sleep'"
   inject 'success before the wake' I4.3 "update ripresa.tasks set finished_at = clock_timestamp() - interval '1 day' where id = '$t'"
   enq r >/dev/null; read -r t e k <<<"$(claim r)"
-  sql "select status from ripresa_v1.fail($(lease $t $e $k), '{\"type\": \"x\", \"message\": \"x\"}', false)" >/dev/null
+  sql "select status from ripresa_v1.fail($(lease "$t" "$e" "$k"), '{\"type\": \"x\", \"message\": \"x\"}', false)" >/dev/null
   sql "select ripresa_v1.resume('$t')" >/dev/null
   read -r t e k <<<"$(claim r)"
   legal 'fail, resume, reclaim'
@@ -145,7 +146,7 @@ e06_workload() {
   local t e k w p c m r fixed
   # A receive registered, then resolved by a send.
   w=$(enq wait); read -r t e k <<<"$(claim wait)"
-  sql "select status from ripresa_v1.receive($(lease $t $e $k), 0, 'recv', 'topic')" >/dev/null
+  sql "select status from ripresa_v1.receive($(lease "$t" "$e" "$k"), 0, 'recv', 'topic')" >/dev/null
   legal 'open receive'
   inject 'wait of another epoch' I3.1 "update ripresa.waits set epoch = 99 where task_id = '$w'"
   inject 'queued message beside its receive' I3.2 "insert into ripresa.messages (task_id, topic, position, payload, sent_at) values ('$w', 'topic', 99, '1', clock_timestamp())"
@@ -159,31 +160,31 @@ e06_workload() {
   inject 'resolver row deleted' I3.4 "delete from ripresa.checkpoints where task_id = '$w'"
   # F6, B: the step at seq 1 commits before the receive at seq 0 registers.
   enq order >/dev/null; read -r t e k <<<"$(claim order)"
-  sql "select status from ripresa_v1.put_checkpoint($(lease $t $e $k), 1, 'step', 'later', '{\"ok\": 1}')" >/dev/null
-  sql "select status from ripresa_v1.receive($(lease $t $e $k), 0, 'recv', 'topic')" >/dev/null
+  sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 1, 'step', 'later', '{\"ok\": 1}')" >/dev/null
+  sql "select status from ripresa_v1.receive($(lease "$t" "$e" "$k"), 0, 'recv', 'topic')" >/dev/null
   sql "select * from ripresa_v1.send(jsonb_build_object('task_id', '$t'::uuid), 'topic', '7')" >/dev/null
   legal 'seq 1 committed before receive 0, then resolved'
   # F6, A: drop and resume at one fixed clock reading.
   fixed=$(sql "select ripresa.iso(clock_timestamp() + interval '1 day')")
   export PGOPTIONS="-c ripresa.fake_now=$fixed"
   r=$(enq drop); read -r t e k <<<"$(claim drop)"
-  sql "select status from ripresa_v1.receive($(lease $t $e $k), 0, 'recv', 'never')" >/dev/null
+  sql "select status from ripresa_v1.receive($(lease "$t" "$e" "$k"), 0, 'recv', 'never')" >/dev/null
   sql "select ripresa.quarantine_row('$r', 'evidence', 'XX000', 'dropped', ripresa.fence_now())" >/dev/null
   sql "select ripresa_v1.resume('$r')" >/dev/null
   legal 'drop and resume at one clock reading'
   read -r t e k <<<"$(claim drop)"
-  sql "select status from ripresa_v1.receive($(lease $t $e $k), 0, 'recv', 'never')" >/dev/null
+  sql "select status from ripresa_v1.receive($(lease "$t" "$e" "$k"), 0, 'recv', 'never')" >/dev/null
   legal 're-registered after the resume, same reading'
   unset PGOPTIONS
   inject 'two unresolved registrations, one resume' I3.4 "delete from ripresa.waits where task_id = '$r'; update ripresa.tasks set state = 'ready' where id = '$r'"
   # Children: a parent waits on its child, which then completes.
   p=$(enq parent); read -r t e k <<<"$(claim parent)"
-  c=$(sql "select child_id from ripresa_v1.spawn($(lease $t $e $k), 0, 'spawn', 'test', '{}', '{\"queue\": \"child\"}')")
-  sql "select status from ripresa_v1.wait_tasks($(lease $t $e $k), 1, 'kids', array['$c']::uuid[])" >/dev/null
+  c=$(sql "select child_id from ripresa_v1.spawn($(lease "$t" "$e" "$k"), 0, 'spawn', 'test', '{}', '{\"queue\": \"child\"}')")
+  sql "select status from ripresa_v1.wait_tasks($(lease "$t" "$e" "$k"), 1, 'kids', array['$c']::uuid[])" >/dev/null
   legal 'open child wait'
   inject 'child finished, parent still waiting' I3.2 "alter table ripresa.tasks disable trigger tasks_wait; update ripresa.tasks set state = 'succeeded', finished_at = clock_timestamp() where id = '$c'"
   read -r t e k <<<"$(claim child)"
-  sql "select ripresa_v1.complete($(lease $t $e $k), '\"done\"')" >/dev/null
+  sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '\"done\"')" >/dev/null
   legal 'child wait resolved'
   inject 'child result row deleted' I3.5 "delete from ripresa.wait_results where task_id = '$p'"
   inject 'recorded child not a child' I3.5 "update ripresa.wait_results set child_id = '$w' where task_id = '$p'"
@@ -197,13 +198,13 @@ e06_workload() {
   inject 'queued payload too deep for its envelope' I8w.1 "update ripresa.messages set payload = (repeat('[', 64) || '0' || repeat(']', 64))::jsonb where task_id = '$m'"
   # F6 addendum: continue_as_new after a failed attempt resets failures.
   r=$(enq can '{"retry": {"kind": "fixed", "delay_ms": 0}, "max_attempts": 5}'); read -r t e k <<<"$(claim can)"
-  sql "select status from ripresa_v1.fail($(lease $t $e $k), '{\"type\": \"x\", \"message\": \"x\"}', true)" >/dev/null
+  sql "select status from ripresa_v1.fail($(lease "$t" "$e" "$k"), '{\"type\": \"x\", \"message\": \"x\"}', true)" >/dev/null
   read -r t e k <<<"$(claim can)"
-  sql "select status from ripresa_v1.continue_as_new($(lease $t $e $k), '{}')" >/dev/null
+  sql "select status from ripresa_v1.continue_as_new($(lease "$t" "$e" "$k"), '{}')" >/dev/null
   legal 'retry, then continue_as_new'
   inject 'failures after continue_as_new' I5.2 "update ripresa.tasks set failures = 1 where id = '$r'"
   read -r t e k <<<"$(claim can)"
-  sql "select status from ripresa_v1.fail($(lease $t $e $k), '{\"type\": \"x\", \"message\": \"x\"}', false)" >/dev/null
+  sql "select status from ripresa_v1.fail($(lease "$t" "$e" "$k"), '{\"type\": \"x\", \"message\": \"x\"}', false)" >/dev/null
   sql "select ripresa_v1.resume('$r')" >/dev/null
   legal 'continue_as_new, fail, resume'
   inject 'failures above the count since the reset' I5.2 "update ripresa.tasks set failures = 2 where id = '$r'"
@@ -211,13 +212,12 @@ e06_workload() {
 
 install core "$core_ref"
 core_workload
-claim_race "statement-time claim (known dependency, invariants.md I4)" 1 dependency
+claim_race "post-lock claim" 0
 install e06 "$e06_ref"
 core_workload
 e06_workload
-install claim "$claim_ref"
-core_workload
-claim_race "post-lock claim" 0
+install control "$control_ref"
+claim_race "statement-time claim (negative control)" 1 control
 
 if [[ $bad -gt 0 ]]; then echo "catalog-evidence: $bad expectations failed"; exit 1; fi
 echo "catalog-evidence: every expectation held"

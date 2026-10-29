@@ -99,8 +99,8 @@ export const INVARIANTS: readonly Invariant[] = [
     // A sleep's wake time is read with jsonpath's datetime() in silent mode, which yields nothing
     // for a malformed value instead of raising (PostgreSQL 13 and later, so 15 too): checks 2 and 3
     // compare only well-formed values, and check 4 reports every malformed one as a violation.
-    // Check 1 is sound only with a claim that samples started_at after its row lock (ws/hot-path's);
-    // main's claim records the statement's start, so a claim that waited can show up here.
+    // Check 1 is sound with a claim that samples started_at after its row lock, as main's has since
+    // the hot path merged; the engine core's earlier claim used the statement's start (invariants.md I4).
     // Check 2 looks only at checkpoints of later attempts: durable calls made beside a sleep may
     // commit before it in its own attempt, and in an attempt that a resume let start before the
     // wake time (T8, a replayed sleep suspends again), so a task ever resumed is left out.
