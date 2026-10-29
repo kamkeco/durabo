@@ -209,9 +209,10 @@ begin
 end $$;
 
 -- Quarantines a row that made a maintenance job fail (T13), from whatever state it's in. The caller
--- holds the task row and has charged one exception scope for this. Returns 'quarantined';
--- 'locked' when a row the quarantine touches is held (nothing opened); or 'failed' when the
--- quarantine raised a data error itself.
+-- holds the task row and has reserved one exception scope for this. Returns 'held' when a row the
+-- quarantine touches is held before it starts: it opened no scope. Otherwise it opened its scope,
+-- which the caller charges whatever the outcome: 'quarantined'; 'locked' when a row it touched was
+-- held after all (55P03 inside the scope); or 'failed' when the quarantine raised a data error.
 create function ripresa.quarantine_row(
   p_task_id uuid, p_job text, p_sqlstate text, p_message text, p_now timestamptz)
 returns text
@@ -224,7 +225,7 @@ declare
   v_task ripresa.tasks;
 begin
   if cardinality(ripresa.tick_lock_related(array[p_task_id], true, true)) = 0 then
-    return 'locked';
+    return 'held';
   end if;
   begin
     select * into v_task from ripresa.tasks as t where t.id = p_task_id;

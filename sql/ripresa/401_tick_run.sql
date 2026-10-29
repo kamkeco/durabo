@@ -76,8 +76,9 @@ begin
   return p_run;
 end $$;
 
--- The next slice to run, in lo and hi, with its scope charged: one, or for a single row two, the
--- second for its quarantine. lo is null when the batch is done, or when the budget can't cover the
+-- The next slice to run, in lo and hi, with its scope charged, and for a single row a second one
+-- kept for its quarantine, which tick_failed charges once the quarantine opens it. lo is null when
+-- the batch is done, or when the budget can't cover the
 -- slice: then the job stops with more = true, and what's left of the last slice that raised is
 -- deferred, due at once, so the next tick starts there instead of halving the same batch again.
 create function ripresa.tick_next(p_run ripresa.tick_run) returns ripresa.tick_run
@@ -157,9 +158,12 @@ begin
   if ripresa.tick_error_kind(p_sqlstate) = 'locked' then
     v_outcome := 'locked';
   elsif p_run.quarantines then
-    -- tick_next charged this scope with the row's own.
+    -- tick_next kept this scope with the row's own. Every outcome but 'held' opened it, a 55P03
+    -- caught inside it ('locked') included.
     v_outcome := ripresa.quarantine_row(v_id, p_run.name, p_sqlstate, p_message, p_run.at);
-    if v_outcome <> 'locked' then
+    if v_outcome = 'held' then
+      v_outcome := 'locked';
+    else
       p_run.used := p_run.used + 1;
     end if;
   end if;

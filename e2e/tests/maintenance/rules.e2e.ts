@@ -1,7 +1,8 @@
 // The tick runner's rules (contract section 8), each with the hot-path review's reproduction:
 // F2, a serialization failure or deadlock aborts the tick instead of quarantining a row (rule b);
-// F4 and F12, one budget of exception scopes covers every scope, and rows that fail both
-// processing and quarantine are deferred, so the healthy rows behind them run (rules a, d);
+// F4 and F12, one budget of exception scopes covers every scope, a quarantine that a held row
+// stops inside its scope included (third review, R2), and rows that fail both processing and
+// quarantine are deferred, so the healthy rows behind them run (rules a, d);
 // no job starves under the shared budget; F3, a job never waits on a row it touches (rule c).
 
 import type pg from 'pg';
@@ -127,6 +128,49 @@ test.describe('tick rules', () => {
     const next = await e.tick(60_000);
     expect(next.report.promote).toMatchObject({ batches: 0, errors: 0, subxacts: 0 });
     expect(next.next_due_at?.getTime()).toBeGreaterThan(e.now.getTime());
+  });
+
+  test('a quarantine stopped by a held row inside its scope is charged: 100 such rows open at most 48 scopes, each one reported', async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    // Promotion raises 23514 on every row; quarantine gets past its prelocks into its own scope and
+    // there meets a real 55P03, a FOR UPDATE NOWAIT on a gate row another session holds. Sequences
+    // don't roll back, so they count every scope entered, rolled-back ones included.
+    await e.query(`
+      create table public.gate (id int primary key);
+      insert into public.gate values (1);
+      create sequence public.batch_scopes;
+      create sequence public.quarantine_scopes;
+      create function public.gated() returns trigger language plpgsql as $$
+      begin
+        if new.state = 'quarantined' then
+          perform nextval('public.quarantine_scopes');
+          perform 1 from public.gate where id = 1 for update nowait;
+        else
+          perform nextval('public.batch_scopes');
+          raise exception using errcode = '23514', message = 'gated row ' || old.id;
+        end if;
+        return new;
+      end $$;
+      create trigger gated before update on ripresa.tasks for each row execute function public.gated();`);
+    await e.query(`select ripresa_v1.enqueue_many(jsonb_agg(jsonb_build_object('queue', 'q', 'task', 'job',
+                     'payload', i, 'options', '{"delay_ms": 1000}'::jsonb))) from generate_series(1, 100) as i`);
+    const holder = await db.session();
+    await holder.query('begin');
+    await holder.query('select 1 from public.gate where id = 1 for update');
+    await e.advance(2000);
+    await e.query('begin');
+    const { report } = await e.tick(60_000);
+    const entered = await e.one<{ batch: number; quarantine: number }>(`
+      select (select case when is_called then last_value else 0 end from public.batch_scopes)::int as batch,
+             (select case when is_called then last_value else 0 end from public.quarantine_scopes)::int as quarantine`);
+    await e.query('rollback');
+    await holder.query('rollback');
+    expect(entered.quarantine).toBeGreaterThan(0);
+    expect(report.promote).toMatchObject({ quarantined: 0, errors: 0, locked: entered.quarantine, more: true });
+    expect(entered.batch + entered.quarantine).toBeLessThanOrEqual(48);
+    expect({ reported: totalSubxacts(report) }).toEqual({ reported: entered.batch + entered.quarantine });
   });
 
   test('no job starves: with running and promote failing on every row, deadlines and retention still run in the same tick', async ({
