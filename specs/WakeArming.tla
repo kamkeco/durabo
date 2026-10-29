@@ -36,6 +36,8 @@
 (*   "snapshotread" the arm kept in a row, which the producer reads        *)
 (*                  through its snapshot, taking the shared lock anyway:   *)
 (*                  stale under REPEATABLE READ (NoLostWakeup)             *)
+(*   "norecheck"    the worker sleeps as soon as it is armed, without      *)
+(*                  claiming again (NoLostWakeup)                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -49,7 +51,7 @@ CONSTANTS
 
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
-ASSUME Variant \in {"correct", "snapshotread"}
+ASSUME Variant \in {"correct", "snapshotread", "norecheck"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -135,7 +137,7 @@ Finish(w) ==
 Arm(w) ==
     /\ wpc[w] = "arm"
     /\ IF armHolder = NoOne /\ shared = {}
-       THEN armHolder' = w /\ SetPC(w, "recheck")
+       THEN armHolder' = w /\ SetPC(w, IF Variant = "norecheck" THEN "sleep" ELSE "recheck")
        ELSE armHolder' = armHolder /\ SetPC(w, "cover")
     /\ UNCHANGED <<listening, inbox, covered, work>> /\ UNCHANGED pvars
 
