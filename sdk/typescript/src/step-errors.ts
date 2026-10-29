@@ -9,12 +9,17 @@
 //   Ripresa's are registered; registerError() adds yours. The first run throws the original, a
 //   replay a rebuilt one (made from the class's prototype, without running its constructor).
 // - Anything else (an unregistered class, a symbol, a function, a plain object, a property JSON
-//   can't carry exactly such as a Date, a getter, a cycle, a record over 64 KiB) reaches the
-//   handler as a StepError with the original's type and message, on the first run too, so both
-//   runs take the same branch. The log names the class to register.
+//   can't carry exactly such as a Date, a getter anywhere (a name, a message, an entry of errors),
+//   a Proxy, a cycle, an object held twice anywhere among the error, its causes and errors, a
+//   record over 64 KiB) reaches the handler as a StepError with the original's type and message,
+//   on the first run too, so both runs take the same branch. The log names the class to register.
+//   Each record is rebuilt at once and compared with the original (STATUS, SDK durable API):
+//   anything that differs makes it a StepError too.
 //
 // A record this code can't rebuild any more (its class was renamed or not registered) is
 // nondeterminism: the run quarantines the task.
+
+import { types } from 'node:util';
 
 import {
   NonRetryableError, ProtocolMismatchError, ResultTimeoutError, RipresaError, StepError, StepTimeoutError, TaskCancelledError,
@@ -109,17 +114,76 @@ function stepErrorEnvelope(step: StepError): string {
 }
 
 function envelope(err: unknown, stacks: boolean): string {
-  const rec = record(err, 0, new Set(), stacks);
+  // One set for the whole failure graph (re-review R3-1): an object shared by the error's property
+  // and its cause's would come back as two copies.
+  const rec = record(err, 0, new Set(), stacks, new Set());
   let text: string;
   try {
     text = encodeJson('step error', rec, MAX_ERROR_BYTES);
   } catch {
     throw new Inexact('over 64 KiB');
   }
+  // What a replay will throw, compared with the original now.
+  let rebuilt: unknown;
+  try {
+    rebuilt = rebuildFailure(JSON.parse(text));
+  } catch {
+    throw new Inexact('its record doesn\'t rebuild');
+  }
+  if (!sameFailure(err, rebuilt, 0)) throw new Inexact('a replay would rebuild it differently');
   return `{"error":${text}}`;
 }
 
-function record(value: unknown, depth: number, seen: Set<object>, stacks: boolean): Rec {
+/** The value `obj` has for `key`, own or inherited, read from its descriptor: a getter is Inexact. */
+function dataProp(obj: object, key: string): unknown {
+  for (let o: object | null = obj; o !== null; o = Object.getPrototypeOf(o) as object | null) {
+    const d = Object.getOwnPropertyDescriptor(o, key);
+    if (d === undefined) continue;
+    if (!('value' in d)) throw new Inexact(`its ${key} is a getter`);
+    return d.value;
+  }
+  return undefined;
+}
+
+/**
+ * Whether `b`, rebuilt from the record, is what a handler reads of `a`: the same prototype, name,
+ * message, cause and errors, and the same enumerable properties in the same order. Reads data
+ * properties only: record() refused getters and proxies.
+ */
+function sameFailure(a: unknown, b: unknown, depth: number): boolean {
+  if (typeof a !== 'object' || a === null) return Object.is(a, b);
+  if (typeof b !== 'object' || b === null || depth > MAX_NESTED + 1) return false;
+  if (Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  if (!Object.is(dataProp(a, 'name'), dataProp(b, 'name')) || !Object.is(dataProp(a, 'message'), dataProp(b, 'message'))) return false;
+  for (const k of ['cause', 'errors']) {
+    const da = Object.getOwnPropertyDescriptor(a, k);
+    const db = Object.getOwnPropertyDescriptor(b, k);
+    if (da === undefined || db === undefined || da.enumerable === true || db.enumerable === true) {
+      if ((da === undefined) !== (db === undefined) || da?.enumerable !== db?.enumerable) return false;
+      continue; // absent from both, or an enumerable property compared below
+    }
+    if (k === 'cause' && !sameFailure(da.value, db.value, depth + 1)) return false;
+    if (k === 'errors') {
+      const la = da.value as unknown[];
+      const lb = db.value as unknown;
+      if (!Array.isArray(lb) || la.length !== lb.length || !la.every((e, i) => sameFailure(e, lb[i], depth + 1))) return false;
+    }
+  }
+  const keys = Object.keys(a);
+  const others = Object.keys(b);
+  return keys.length === others.length && keys.every((k, i) => k === others[i] && sameJson((a as Rec)[k], (b as Rec)[k]));
+}
+
+/** Deep equality of JSON values, key order included; -0 differs from 0. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) return Object.is(a, b);
+  if (Array.isArray(a) !== Array.isArray(b) || Object.getPrototypeOf(a) !== Object.getPrototypeOf(b)) return false;
+  const ka = Object.keys(a);
+  const kb = Object.keys(b);
+  return ka.length === kb.length && ka.every((k, i) => k === kb[i] && sameJson((a as Rec)[k], (b as Rec)[k]));
+}
+
+function record(value: unknown, depth: number, seen: Set<object>, stacks: boolean, visited: Set<object>): Rec {
   switch (typeof value) {
     case 'string':
       return { type: 'string', message: bounded(value, 1000), value: exact(value, 0, seen) };
@@ -133,7 +197,8 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
       throw new Inexact(`a thrown ${typeof value}`);
   }
   const obj = value as object;
-  if (seen.has(obj)) throw new Inexact('a cycle among its causes');
+  if (types.isProxy(obj)) throw new Inexact('a Proxy, whose traps a replay wouldn\'t have');
+  if (seen.has(obj)) throw new Inexact('an error held twice among its causes and errors');
   if (depth > MAX_NESTED) throw new Inexact(`causes nested deeper than ${MAX_NESTED}`);
   seen.add(obj);
   const proto = Object.getPrototypeOf(obj) as object | null;
@@ -142,13 +207,11 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
     const name = textProp(prop(proto, 'constructor'), 'name');
     throw new Inexact(`its class${name ? ` ${bounded(name, 100)}` : ''} isn't registered (registerError)`);
   }
-  const name: unknown = (obj as { name?: unknown }).name;
-  const message: unknown = (obj as { message?: unknown }).message;
+  const name = dataProp(obj, 'name');
+  const message = dataProp(obj, 'message');
   if (typeof name !== 'string' || typeof message !== 'string') throw new Inexact('a name or message that isn\'t a string');
   const out: Rec = { type: exact(name, 0, seen) as string, message: exact(message, 0, seen) as string, class: key };
   const properties: Array<[string, string]> = [];
-  /** Objects met in any property: one met twice is shared, and a replay would make two copies. */
-  const visited = new Set<object>();
   for (const k of Reflect.ownKeys(obj)) {
     if (typeof k === 'symbol') throw new Inexact('a property keyed by a symbol');
     const d = Object.getOwnPropertyDescriptor(obj, k) as PropertyDescriptor;
@@ -163,13 +226,19 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
     if (k === 'message' && !d.enumerable) {
       // recorded above
     } else if (k === 'cause' && !d.enumerable) {
-      out.cause = record(d.value, depth + 1, seen, false);
+      out.cause = record(d.value, depth + 1, seen, false, visited);
     } else if (k === 'errors' && !d.enumerable && Array.isArray(d.value)) {
+      // Each entry through its descriptor (re-review R3-1): a getter would give the record one
+      // value and the handler another.
       const list = d.value as unknown[];
+      if (types.isProxy(list) || Object.getPrototypeOf(list) !== Array.prototype) throw new Inexact('an errors list that isn\'t a plain array');
+      if (Reflect.ownKeys(list).length !== list.length + 1) throw new Inexact('an errors list with holes or extra properties');
       const errors: Rec[] = [];
       for (let i = 0; i < list.length; i += 1) {
-        if (!Object.hasOwn(list, i)) throw new Inexact('a sparse errors list');
-        errors.push(record(list[i], depth + 1, seen, false));
+        const entry = Object.getOwnPropertyDescriptor(list, i);
+        if (entry === undefined) throw new Inexact('a sparse errors list');
+        if (!('value' in entry)) throw new Inexact('an entry of errors that is a getter');
+        errors.push(record(entry.value, depth + 1, seen, false, visited));
       }
       out.errors = errors;
     } else if (!d.enumerable) {
@@ -206,6 +275,7 @@ function exact(value: unknown, level: number, seen: Set<object>, visited: Set<ob
       throw new Inexact(`a property holding a ${typeof value}`);
   }
   const obj = value as object;
+  if (types.isProxy(obj)) throw new Inexact('a Proxy in a property');
   if (level >= MAX_DEPTH) throw new Inexact(`properties nested deeper than ${MAX_DEPTH}`);
   if (seen.has(obj)) throw new Inexact('a cycle in a property');
   if (visited.has(obj)) throw new Inexact('an object or array held twice (a replay would make two copies)');

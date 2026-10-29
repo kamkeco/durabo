@@ -18,6 +18,9 @@ test.describe('typescript sdk: unexpected histories', () => {
       step('negative zero'),
       step('array getter'),
       step('aliases'),
+      // Re-review R3-1: accepted as exact, these were rebuilt differently on the replay.
+      step('aggregate getter'),
+      step('shared with its cause'),
     ];
     const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => [e.attempt, e.detail]);
     expect(seen).toEqual([[1, expected], [2, expected]]);
