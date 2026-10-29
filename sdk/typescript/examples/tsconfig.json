@@ -1,0 +1,8 @@
+{
+  // Type-checks the examples against the source, strictly: wrong calls carry @ts-expect-error.
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM"]
+  },
+  "include": ["*.ts", "../src/**/*.ts"]
+}

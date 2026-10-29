@@ -7,7 +7,7 @@
 create type ripresa.enqueue_request as (
   queue text, task text, payload jsonb, run_at timestamptz, priority int, max_attempts int,
   retry jsonb, handler_version int, idempotency_key text, headers jsonb,
-  start_ms bigint, run_ms bigint, total_ms bigint, progress_ms bigint);
+  start_ms bigint, run_ms bigint, total_ms bigint, progress_ms bigint, notify_result boolean);
 
 -- Validates and normalizes one task to enqueue, without locking, reading or writing any table.
 -- p_field prefixes field names in errors ('' or 'items[3].').
@@ -29,9 +29,10 @@ begin
   r.priority := 0;
   r.handler_version := 1;
   r.headers := '{}'::jsonb;
+  r.notify_result := false;
   v_opts := ripresa.check_options(p_field || 'options', p_options, array[
     'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines']);
+    'idempotency_key', 'headers', 'deadlines', 'notify_result']);
 
   if ripresa.opt(v_opts, 'run_at') is not null and ripresa.opt(v_opts, 'delay_ms') is not null then
     perform ripresa.invalid(p_field || 'options', 'set run_at or delay_ms, not both');
@@ -75,6 +76,11 @@ begin
     if exists (select 1 from jsonb_object_keys(r.headers) as h (name) where starts_with(h.name, 'ripresa-')) then
       perform ripresa.invalid(p_field || 'options.headers', 'names starting with ripresa- are reserved');
     end if;
+  end if;
+  -- The result notification (600_notify.sql), for a client that will wait for the result.
+  v := ripresa.opt(v_opts, 'notify_result');
+  if v is not null then
+    r.notify_result := ripresa.json_bool(p_field || 'options.notify_result', v);
   end if;
   v := ripresa.opt(v_opts, 'deadlines');
   if v is not null then
@@ -154,7 +160,7 @@ begin
   insert into ripresa.tasks (
     id, queue, task, state, priority, run_at, handler_version, payload, headers,
     idempotency_key, max_attempts, retry, enqueued_at, start_deadline_at, total_deadline_at,
-    run_ms, progress_ms, root_id)
+    run_ms, progress_ms, root_id, notify_result)
   values (
     v_id, r.queue, r.task, case when r.run_at <= p_now then 'ready' else 'scheduled' end,
     r.priority, r.run_at, r.handler_version, r.payload, r.headers,
@@ -162,7 +168,7 @@ begin
     coalesce(r.retry, v_queue.default_retry), p_now,
     case when r.start_ms is not null then ripresa.add_ms(r.run_at, r.start_ms) end,
     case when r.total_ms is not null then ripresa.add_ms(p_now, r.total_ms) end,
-    r.run_ms, r.progress_ms, v_id);
+    r.run_ms, r.progress_ms, v_id, coalesce(r.notify_result, false));
   o_task_id := v_id;
   o_created := true;
 end $$;

@@ -1,0 +1,13 @@
+{
+  // Emits dist/ (JavaScript, declarations and source maps) for publishing later.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src",
+    "declaration": true,
+    "sourceMap": true,
+    "declarationMap": true
+  },
+  "include": ["src/**/*.ts"]
+}

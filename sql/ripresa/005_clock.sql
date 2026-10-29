@@ -9,12 +9,10 @@
 create function ripresa.fence_now() returns timestamptz
 language plpgsql volatile
 as $$
-declare
-  v_now timestamptz := ripresa.now();
 begin
-  -- ripresa.now() differs from the statement's start only when a fake clock is in effect.
-  if v_now is distinct from statement_timestamp() then
-    return v_now;
+  -- Without the setting there's no virtual clock (ripresa.fake_now(), 000_schemas.sql).
+  if coalesce(current_setting('ripresa.fake_now', true), '') = '' then
+    return clock_timestamp();
   end if;
-  return clock_timestamp();
+  return coalesce(ripresa.fake_now(), clock_timestamp());
 end $$;
