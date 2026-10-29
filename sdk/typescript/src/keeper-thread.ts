@@ -58,8 +58,8 @@ const marginMs = exitMarginMs(init.leaseMs);
 const stuckUs = stuckAfterUs(init.leaseMs);
 const leaseUs = BigInt(Math.floor(init.leaseMs * 1000));
 const marginUs = BigInt(Math.floor(marginMs * 1000));
-/** exitProcess's SIGKILL comes this long before its deadline, in case this thread wakes a little late. */
-const killSlackUs = BigInt(Math.max(5, Math.floor(marginMs / 10)) * 1000);
+/** exitProcess's SIGKILL comes this long before its deadline (a fifth of the margin, at least 10 ms), in case this thread wakes late. */
+const killSlackUs = BigInt(Math.max(10, Math.floor(marginMs / 5)) * 1000);
 const WATCH_MS = 50;
 // Lets this thread run code in the main thread even while synchronous code blocks it, through an
 // in-process session that never opens a network port (absent from Node builds without the
