@@ -92,6 +92,12 @@ export class WakeListener {
     return rows.map((r) => r.wake_release);
   }
 
+  /** wake_handover: the handover alone, for channels whose arm this session gave up without one. */
+  async handOver(channels: string[]): Promise<string[]> {
+    const { rows } = await this.client.query<{ wake_handover: string }>('select * from ripresa_v1.wake_handover($1)', [channels]);
+    return rows.map((r) => r.wake_handover);
+  }
+
   /** Clears and returns the flags of `channel`: what a wake-up on it acts on. */
   take(channel: string): { work: boolean; handover: boolean } {
     const flags = { work: this.work.has(channel), handover: this.handover.has(channel) };
@@ -115,4 +121,19 @@ export class WakeListener {
     );
     return rows.map((r) => r.lock);
   }
+}
+
+/**
+ * Makes an internal function fail as PostgreSQL does when its lock table is full (53200, out of
+ * shared memory): renames it away and puts a stub that raises in its place. Returns the undo.
+ */
+export async function failing(db: TestDb, name: string, args: string, returns: string): Promise<() => Promise<void>> {
+  await db.query(`alter function ripresa.${name}(${args}) rename to ${name}_real`);
+  await db.query(
+    `create function ripresa.${name}(${args}) returns ${returns} language plpgsql as $$ begin raise exception 'out of shared memory' using errcode = '53200'; end $$`,
+  );
+  return async () => {
+    await db.query(`drop function ripresa.${name}(${args})`);
+    await db.query(`alter function ripresa.${name}_real(${args}) rename to ${name}`);
+  };
 }

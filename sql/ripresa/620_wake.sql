@@ -8,6 +8,10 @@
 -- and the cover, 1100 + s, held shared by covered workers, which rely on the sentinel to hand over
 -- when it gives up the arm. Every lock call is a try: nobody ever waits on these keys.
 --
+-- Session-level locks ignore transactions: a key taken by a call that then fails stays taken, and
+-- an unlock holds even if its call fails afterwards. So wake_arm gives back every key it took when
+-- it fails, and wake_release finishes its unlocks before it fails.
+--
 -- The calls run on the listener session only, in autocommit and READ COMMITTED: the test that
 -- follows a key must see every producer that held the arm key shared before it, so each of its
 -- statements must take its snapshot after the key. Only READ COMMITTED does that, in a VOLATILE
@@ -134,6 +138,8 @@ end $$;
 --   state 'retry', and the SDK backs off and claims again.
 --   With a key, wake_test: state 'work' (claim now), 'locked' (back off, keeping the key), or,
 --   with nothing to claim, 'armed' or 'covered' (sleep).
+-- An error gives back every key the call took before it's raised again: the session then holds
+-- exactly what it held before the call.
 create function ripresa_v1.wake_arm(p_channels text[], p_work jsonb)
 returns table (channel text, key text, state text)
 language plpgsql volatile security definer
@@ -151,6 +157,10 @@ declare
   v_w_queues text[];
   v_w_tasks text[];
   v_w_versions int[];
+  -- The keys this call may hold, recorded before each try, so an error gives back at least them.
+  v_arms int[] := '{}';
+  v_covers int[] := '{}';
+  v_probe int;
   v_s int;
 begin
   perform ripresa.wake_read_committed('wake_arm');
@@ -159,30 +169,54 @@ begin
          coalesce(array_agg(w.task), '{}'), coalesce(array_agg(w.version), '{}')
   into v_w_shards, v_w_queues, v_w_tasks, v_w_versions
   from ripresa.wake_work('work', p_work) as w;
-  foreach v_s in array v_shards loop
-    channel := 'ripresa_wake_' || v_s;
-    key := null;
-    if pg_try_advisory_lock(ripresa.lock_space(), ripresa.wake_arm_key(v_s)) then
-      key := 'arm';
-    elsif pg_try_advisory_lock_shared(ripresa.lock_space(), ripresa.wake_cover_key(v_s)) then
-      if pg_try_advisory_lock_shared(ripresa.lock_space(), ripresa.wake_arm_key(v_s)) then
-        -- Only producers hold the arm key: give both back.
-        perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_arm_key(v_s));
-        perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_cover_key(v_s));
+  begin
+    foreach v_s in array v_shards loop
+      channel := 'ripresa_wake_' || v_s;
+      key := null;
+      v_arms := v_arms || v_s;
+      if pg_try_advisory_lock(ripresa.lock_space(), ripresa.wake_arm_key(v_s)) then
+        key := 'arm';
       else
-        key := 'cover';
+        v_arms := v_arms[1:cardinality(v_arms) - 1];
+        v_covers := v_covers || v_s;
+        if pg_try_advisory_lock_shared(ripresa.lock_space(), ripresa.wake_cover_key(v_s)) then
+          v_probe := v_s;
+          if pg_try_advisory_lock_shared(ripresa.lock_space(), ripresa.wake_arm_key(v_s)) then
+            -- Only producers hold the arm key: give both back.
+            perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_arm_key(v_s));
+            v_probe := null;
+            perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_cover_key(v_s));
+            v_covers := v_covers[1:cardinality(v_covers) - 1];
+          else
+            v_probe := null;
+            key := 'cover';
+          end if;
+        else
+          v_covers := v_covers[1:cardinality(v_covers) - 1];
+        end if;
       end if;
-    end if;
-    if key is null then
-      state := 'retry';
-    else
-      state := ripresa.wake_test(v_s, v_w_shards, v_w_queues, v_w_tasks, v_w_versions);
-      if state = 'empty' then
-        state := case key when 'arm' then 'armed' else 'covered' end;
+      if key is null then
+        state := 'retry';
+      else
+        state := ripresa.wake_test(v_s, v_w_shards, v_w_queues, v_w_tasks, v_w_versions);
+        if state = 'empty' then
+          state := case key when 'arm' then 'armed' else 'covered' end;
+        end if;
       end if;
+      return next;
+    end loop;
+  exception when query_canceled or others then
+    if v_probe is not null then
+      perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_arm_key(v_probe));
     end if;
-    return next;
-  end loop;
+    foreach v_s in array v_arms loop
+      perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_arm_key(v_s));
+    end loop;
+    foreach v_s in array v_covers loop
+      perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_cover_key(v_s));
+    end loop;
+    raise;
+  end;
 end $$;
 
 -- wake_test alone, for shards on which the session holds a key (after a back-off, after a claim
@@ -220,30 +254,84 @@ begin
   end loop;
 end $$;
 
--- Gives up the keys wake_arm gave this session: for each of p_armed, the arm, then its handover:
+-- Gives up keys and hands over, for wake_release and wake_handover: unlocks the arms of p_armed
+-- (when p_unlock) and the covers of p_covered, then hands over each of p_armed. The handover:
 -- the cover key, tried exclusively and unlocked at once, fails while covered workers hold it
--- shared, and then NOTIFY ripresa_wake_<s>, 'handover', unless wake-ups are off for the
--- installation or the notification queue is above its limit; for each of p_covered, the cover.
--- Returns the channels it handed over; in autocommit they're delivered when the call returns,
--- after the unlocks.
+-- shared; then NOTIFY ripresa_wake_<s>, 'handover', unless wake-ups are off for the installation
+-- or the notification queue is above its limit. Returns the channels it notified. An error
+-- finishes the unlocks first: every key of the call is given up, and the handovers, rolled back
+-- with the error, aren't sent.
+create function ripresa.wake_give_up(p_armed int[], p_covered int[], p_unlock boolean)
+returns setof text
+language plpgsql
+as $$
+declare
+  v_unlocked int := 0;
+  v_uncovered int := 0;
+  v_check int;
+begin
+  begin
+    if p_unlock then
+      for i in 1 .. cardinality(p_armed) loop
+        perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_arm_key(p_armed[i]));
+        v_unlocked := i;
+      end loop;
+    end if;
+    for i in 1 .. cardinality(p_covered) loop
+      perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_cover_key(p_covered[i]));
+      v_uncovered := i;
+    end loop;
+    for i in 1 .. cardinality(p_armed) loop
+      v_check := p_armed[i];
+      if pg_try_advisory_lock(ripresa.lock_space(), ripresa.wake_cover_key(p_armed[i])) then
+        perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_cover_key(p_armed[i]));
+        v_check := null;
+      else
+        v_check := null;
+        if ripresa.notify_enabled(null, 'wake') and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+          perform pg_notify('ripresa_wake_' || p_armed[i], 'handover');
+          return next 'ripresa_wake_' || p_armed[i];
+        end if;
+      end if;
+    end loop;
+  exception when query_canceled or others then
+    if v_check is not null then
+      perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_cover_key(v_check));
+    end if;
+    if p_unlock then
+      for i in v_unlocked + 1 .. cardinality(p_armed) loop
+        perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_arm_key(p_armed[i]));
+      end loop;
+    end if;
+    for i in v_uncovered + 1 .. cardinality(p_covered) loop
+      perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_cover_key(p_covered[i]));
+    end loop;
+    raise;
+  end;
+end $$;
+
+-- Gives up the keys wake_arm gave this session: the arm of each of p_armed, then its handover;
+-- the cover of each of p_covered. Returns the channels it handed over; in autocommit they're
+-- delivered when the call returns, after the unlocks. On an error every key passed is given up
+-- all the same, and no handover is sent: the SDK repeats them with wake_handover.
 create function ripresa_v1.wake_release(p_armed text[], p_covered text[])
 returns setof text
 language plpgsql volatile security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
-declare
-  v_s int;
 begin
-  foreach v_s in array ripresa.wake_shards_of('armed', p_armed) loop
-    perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_arm_key(v_s));
-    if pg_try_advisory_lock(ripresa.lock_space(), ripresa.wake_cover_key(v_s)) then
-      perform pg_advisory_unlock(ripresa.lock_space(), ripresa.wake_cover_key(v_s));
-    elsif ripresa.notify_enabled(null, 'wake') and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
-      perform pg_notify('ripresa_wake_' || v_s, 'handover');
-      return next 'ripresa_wake_' || v_s;
-    end if;
-  end loop;
-  foreach v_s in array ripresa.wake_shards_of('covered', p_covered) loop
-    perform pg_advisory_unlock_shared(ripresa.lock_space(), ripresa.wake_cover_key(v_s));
-  end loop;
+  return query select * from ripresa.wake_give_up(
+    ripresa.wake_shards_of('armed', p_armed), ripresa.wake_shards_of('covered', p_covered), true);
+end $$;
+
+-- The handover alone, for channels whose arm this session gave up without one: after a
+-- wake_release that failed, or from a new session for the shards an old listener was the
+-- sentinel of, once that listener has ended. Returns the channels it handed over.
+create function ripresa_v1.wake_handover(p_channels text[])
+returns setof text
+language plpgsql volatile security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+begin
+  return query select * from ripresa.wake_give_up(ripresa.wake_shards_of('channels', p_channels), '{}', false);
 end $$;

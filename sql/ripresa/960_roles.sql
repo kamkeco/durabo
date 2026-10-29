@@ -65,6 +65,7 @@ from (values
   ('worker', 'wake_arm(text[],jsonb)'),
   ('worker', 'wake_check(text[],jsonb)'),
   ('worker', 'wake_release(text[],text[])'),
+  ('worker', 'wake_handover(text[])'),
   -- E06's durable operations, lease-owned: the durable send is a worker's, not a producer's.
   ('worker', 'send(uuid,bigint,uuid,integer,text,jsonb,text,jsonb)'),                   -- E06
   ('worker', 'receive(uuid,bigint,uuid,integer,text,text,bigint)'),                      -- E06

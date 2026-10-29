@@ -10,7 +10,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { sqlError } from '../security/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
 import { wakeChannels } from './helpers.ts';
-import { JOB, WakeListener } from './wake.ts';
+import { failing, JOB, WakeListener } from './wake.ts';
 
 const Q = [{ queue: 'q', capabilities: JOB }];
 
@@ -168,6 +168,54 @@ test('S1: wake_arm and wake_check refuse every isolation level but READ COMMITTE
     await sdk.end();
     await db.query(`alter database ${db.name} reset default_transaction_isolation`);
   }
+});
+
+test('S2: a wake_arm that fails gives back the keys it took; a wake_release that fails gives up every key, and the handover is repeated alone', async ({ db }) => {
+  const e = await Engine.open(db);
+  // Four queues on four shards.
+  const names = Array.from({ length: 50 }, (_, i) => `queue-${i}`);
+  const map = await wakeChannels(db, names);
+  const picked: string[] = [];
+  for (const n of names) if (picked.length < 4 && !picked.some((p) => map.get(p) === map.get(n))) picked.push(n);
+  const [ch1, ch2, ch3, ch4] = picked.map((n) => map.get(n) ?? '') as [string, string, string, string];
+  const all = picked.map((queue) => ({ queue, capabilities: JOB }));
+  const a = await WakeListener.open(db, all, [ch1, ch2, ch3]);
+  const b = await WakeListener.open(db, all, [ch3]);
+  const c = await WakeListener.open(db, all, [ch1]);
+  const d = await WakeListener.open(db, all, [ch2, ch4]);
+  expect(await b.arm([ch3])).toEqual([{ channel: ch3, key: 'arm', state: 'armed' }]);
+  expect((await a.arm([ch1, ch2, ch3])).map((r) => r.key)).toEqual(['arm', 'arm', 'cover']);
+  expect(await c.arm([ch1])).toEqual([{ channel: ch1, key: 'cover', state: 'covered' }]);
+
+  // The test after the key fails: the call gives back the arm (a free shard) or the cover (a
+  // shard A is the sentinel of) that it took, so nothing outlives the error.
+  let undo = await failing(db, 'wake_test', 'int, int[], text[], text[], int[]', 'text');
+  try {
+    expect(await sqlError(d.arm([ch4]))).toMatchObject({ code: '53200' });
+    expect(await sqlError(d.arm([ch2]))).toMatchObject({ code: '53200' });
+  } finally {
+    await undo();
+  }
+  expect(await d.locks(db)).toEqual([]);
+  expect(await d.arm([ch4])).toEqual([{ channel: ch4, key: 'arm', state: 'armed' }]);
+
+  // The first handover fails (C is covered on ch1): every key passed is given up all the same, and
+  // the handovers roll back with the error.
+  undo = await failing(db, 'notify_enabled', 'text, text', 'boolean');
+  try {
+    expect(await sqlError(a.release([ch1, ch2, ch3]))).toMatchObject({ code: '53200' });
+  } finally {
+    await undo();
+  }
+  expect(await a.locks(db)).toEqual([]);
+  await c.settle(e.client);
+  expect(c.heard).toEqual([]);
+  // So the SDK owes a handover on every armed channel it passed, and repeats it alone: covered
+  // workers on ch1 are handed over to, nobody is covered on ch2.
+  expect(await a.handOver([ch1, ch2])).toEqual([ch1]);
+  await c.settle(e.client);
+  expect(c.heard).toEqual([{ channel: ch1, payload: 'handover', pid: a.pid }]);
+  expect(c.take(ch1)).toEqual({ work: false, handover: true });
 });
 
 test('wake_arm, wake_check and wake_release validate their input', async ({ db }) => {

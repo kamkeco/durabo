@@ -43,6 +43,7 @@ const MATRIX: Record<string, Role[]> = {
   'wake_arm(text[],jsonb)': ['worker'],
   'wake_check(text[],jsonb)': ['worker'],
   'wake_release(text[],text[])': ['worker'],
+  'wake_handover(text[])': ['worker'],
   'resume(uuid,jsonb)': ['administrator'],
   'put_queue(text,jsonb)': ['administrator'],
   'configure_notifications(text,jsonb)': ['administrator'],
