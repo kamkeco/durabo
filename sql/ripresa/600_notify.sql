@@ -64,21 +64,24 @@ create function ripresa.result_channel(p_task_id uuid) returns text
 language sql immutable parallel safe
 as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 
--- The transaction-local setting that says this transaction has sent the wake-up of the queue's
--- shard: ripresa.wake_<shard>, at most 64 per session, reset at every commit or abort and rolled
--- back with a subtransaction, like the notification itself.
+-- The shards whose wake-up this transaction has sent are marked in one transaction-local setting,
+-- ripresa.wake_marks: ',3,,17,' once shards 3 and 17 are notified. It's reset at every commit or
+-- abort and rolled back with a subtransaction, like the notifications themselves. Its name is a
+-- literal, as scripts/check-sql.mjs requires of every setting a function reads or changes. A
+-- queue's mark is its shard between commas, so no mark is found inside another.
 create function ripresa.wake_mark(p_queue text) returns text
 language sql immutable parallel safe
 as $$
-  select 'ripresa.wake_'
+  select ','
     || ((hashtextextended(p_queue, 0) & 9223372036854775807) % ripresa.wake_shards())::text
+    || ','
 $$;
 
 -- True until this transaction has sent the wake-up of the queue's shard. The wake triggers' WHEN
 -- clauses call it, and PostgreSQL inlines it there, so a notified shard costs no function call.
 create function ripresa.wake_undecided(p_queue text) returns boolean
 language sql stable parallel safe
-as $$ select coalesce(current_setting(ripresa.wake_mark(p_queue), true), '') = '' $$;
+as $$ select strpos(coalesce(current_setting('ripresa.wake_marks', true), ''), ripresa.wake_mark(p_queue)) = 0 $$;
 
 -- Whether notifications of a kind ('wake' or 'results') go out for a queue now; for the
 -- installation alone when p_queue is NULL.
@@ -112,7 +115,8 @@ begin
   if ripresa.notify_enabled(new.queue, 'wake')
      and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
     perform pg_notify(ripresa.wake_channel(new.queue), '');
-    perform set_config(ripresa.wake_mark(new.queue), 'notified', true);
+    perform set_config('ripresa.wake_marks',
+                       coalesce(current_setting('ripresa.wake_marks', true), '') || ripresa.wake_mark(new.queue), true);
   end if;
   return new;
 end $$;
