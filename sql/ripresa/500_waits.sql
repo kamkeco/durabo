@@ -1,6 +1,6 @@
 -- Durable waits (E06): the one wait primitive under receive and the child waits, the mailboxes,
 -- and the lock protocol between registering, feeding, resolving and cancelling a wait (contract
--- section 9).
+-- section "Waits, mailboxes and child workflows (E06)").
 --
 -- The lock protocol. Every transaction that can affect a wait (register it; feed it with a
 -- message or a finished child; resolve it by timeout; end it by cancel, deadline or quarantine)
@@ -72,7 +72,8 @@ create table ripresa.waits (
   created_at timestamptz not null,
   constraint waits_receive_has_topic check ((kind = 'receive') = (topic is not null)),
   constraint waits_children check ((kind = 'wait') = (children is not null and mode is not null)),
-  -- What bounds the rows a child wait's resolution records in one transaction (contract section 9).
+  -- What bounds the rows a child wait's resolution records in one transaction (contract section
+  -- "Waits, mailboxes and child workflows (E06)").
   constraint waits_children_bound check (cardinality(children) between 1 and 1000)
 );
 -- The timeout job's index: due waits by deadline.
@@ -256,7 +257,8 @@ $$;
 -- transition that doesn't see this one and leaves a satisfied wait-for-all waiting. With the
 -- write, either gets 40001 and is retried. The child is locked before its parent here; a
 -- transaction that holds the parent and then wants the child (renew's batch, a caller's own
--- transaction) can deadlock with this, and the 40P01 is retried like 40001 (contract section 9).
+-- transaction) can deadlock with this, and the 40P01 is retried like 40001 (contract section
+-- "Waits, mailboxes and child workflows (E06)").
 create function ripresa.child_finished(p_parent_id uuid, p_child_id uuid, p_now timestamptz)
 returns void
 language plpgsql
@@ -342,7 +344,8 @@ execute function ripresa.tasks_wait_trigger();
 -- Every child of a parent, whatever its state: whether a task still has children (retention).
 create index tasks_children on ripresa.tasks (parent_id) where parent_id is not null;
 
--- Retention's rule (contract section 9): whether a finished task must be kept, because
+-- Retention's rule (contract section "Waits, mailboxes and child workflows (E06)"): whether a
+-- finished task must be kept, because
 -- - the cascade hasn't passed it yet (cascade_pending), or it still has children: a task's
 --   children are deleted before it, so no descendant that isn't final ever loses an ancestor
 --   (its parent, its root);
@@ -426,10 +429,10 @@ begin
   return v_payload;
 end $$;
 
--- Per-task bounds (contract section 9), checked at send and spawn: RP003 once p_count, counted up
--- to the bound, has reached p_max. Per queue: max_task_messages, unconsumed messages per task, and
--- max_task_children, children per task that aren't final; continue_as_new bounds a long-lived
--- workflow.
+-- Per-task bounds (contract section "Waits, mailboxes and child workflows (E06)"), checked at
+-- send and spawn: RP003 once p_count, counted up to the bound, has reached p_max. Per queue:
+-- max_task_messages, unconsumed messages per task, and max_task_children, children per task that
+-- aren't final; continue_as_new bounds a long-lived workflow.
 alter table ripresa.queues
   add column max_task_messages int not null default 10000
     check (max_task_messages between 1 and 1000000),

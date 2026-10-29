@@ -1,8 +1,9 @@
--- tick jobs for E06 (contract sections 8 and 9): job 10, waits, times out due waits; job 11,
--- cascade, cancels what a final parent leaves open and what a timed-out wait or continue_as_new
--- abandoned. Both run on the hot path's runner (400_tick.sql has the rules, 401_tick_run.sql the
--- runner, 405_tick_promote.sql the template), and tick (490_tick_api.sql) runs them after
--- deadlines and before retention, each with the scopes the jobs before it left:
+-- tick jobs for E06 (contract section 8, and section "Waits, mailboxes and child workflows
+-- (E06)"): job 10, waits, times out due waits; job 11, cascade, cancels what a final parent leaves
+-- open and what a timed-out wait or continue_as_new abandoned. Both run on the hot path's runner
+-- (400_tick.sql has the rules, 401_tick_run.sql the runner, 405_tick_promote.sql the template),
+-- and tick (490_tick_api.sql) runs them after deadlines and before retention, each with the scopes
+-- the jobs before it left:
 -- (a) the runner charges every exception scope before it opens: one per slice, two for a single
 --     row the job may quarantine; nothing else here opens one (maintenance_error is a plain insert);
 -- (b) every handler re-raises 40001 and 40P01 and whatever tick_error_kind calls fatal;
@@ -21,10 +22,10 @@
 -- final transition and the resolution its trigger performs are one unit, which records up to 1,000
 -- rows (a wait covers at most 1,000 tasks) and writes at most 1,008 in all; it runs alone in its
 -- batch, which writes nothing else, the job's cursor and its deferral included (contract section
--- 9). A row that fails is no exception: the runner halves its batch down to the row, whose handling
--- runs alone and writes at most 4 rows (a running task's quarantine: its attempt, lease and row,
--- then a child's deferral; or an error row and a deferral), never inside a batch's 300. Nor does an
--- insert wait on another transaction's uncommitted insert or delete of the same key: every unique
+-- "Waits, mailboxes and child workflows (E06)"). A row that fails is no exception: the runner
+-- halves its batch down to the row, whose handling runs alone and writes at most 4 rows (a running
+-- task's quarantine: its attempt, lease and row, then a child's deferral; or an error row and a
+-- deferral), never inside a batch's 300. Nor does an insert wait on another transaction's uncommitted insert or delete of the same key: every unique
 -- key they write is a fresh uuidv7 (abandoned, maintenance_errors) or belongs to a task whose row
 -- the batch holds, and every other writer of that key holds that row until it commits (a
 -- checkpoint or a wait's records: the waiting task's row; a cancel_queue entry: the queued task's

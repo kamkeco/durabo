@@ -119,7 +119,8 @@ end $$;
 -- at that moment doesn't deadlock with it; otherwise the higher id first. That doesn't make send
 -- deadlock-free: ids made in the same millisecond sort at random, renew locks a batch in id order,
 -- and a caller's transaction can hold rows in any order. A deadlock aborts one transaction with
--- 40P01, retried as a whole transaction like 40001 (contract section 9).
+-- 40P01, retried as a whole transaction like 40001 (contract section "Waits, mailboxes and child
+-- workflows (E06)").
 create function ripresa_v1.send(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
   p_target jsonb, p_topic text, p_payload jsonb)
