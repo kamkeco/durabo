@@ -14,7 +14,7 @@ $$;
 -- before it leave it its share.
 create function ripresa.tick_jobs() returns text[]
 language sql immutable
-as $$ select array['running', 'promote', 'schedules', 'deadlines', 'retention'] $$;
+as $$ select array['running', 'promote', 'schedules', 'deadlines', 'waits', 'cascade', 'retention'] $$;
 
 -- Exception scopes every job is sure of in each tick, whatever the jobs before it used.
 create function ripresa.tick_min_share() returns int
@@ -61,7 +61,9 @@ begin
 
   -- The jobs, one line each; a new job adds its line here (contract section 8). A job runs after
   -- every job that can give it work, so its report's next_due_at is final: running schedules
-  -- retries for promote, and every job can finish tasks for retention.
+  -- retries for promote, every job can finish tasks for retention, and E06's waits and cascade
+  -- (530_wait_jobs.sql) run after the jobs that finish tasks, before retention: the cascade
+  -- cancels what a final parent leaves open, the waits job hands it abandoned children.
   v_report := ripresa.tick_add(v_report, 'running',
     ripresa.tick_running(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'promote',
@@ -70,6 +72,10 @@ begin
     ripresa.tick_schedules(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'deadlines',
     ripresa.tick_deadlines(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'waits',
+    ripresa.tick_waits(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'cascade',
+    ripresa.tick_cascade(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'retention',
     ripresa.tick_retention(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
 
