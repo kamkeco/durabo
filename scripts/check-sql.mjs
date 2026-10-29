@@ -1,11 +1,11 @@
 // Static checks on the engine's SQL (E20), run by scripts/check-sql.sh; docs/security/threat-model.md
 // explains why each rule exists.
 //
-// Every function in ripresa and ripresa_v1, and every DO block in the install files, is read with
+// Every function in ripresa and ripresa_v1, and every statement of the install files, is read with
 // PostgreSQL's own parser: libpg-query, the server's grammar and PL/pgSQL compiler built to WASM
 // (a dev dependency of e2e/). Nothing is tokenized by hand, so quoting, comments, dollar quotes
-// and SQL-standard bodies read exactly as the server reads them. A body the checker can't read
-// completely is a violation, never a pass.
+// and SQL-standard bodies read exactly as the server reads them. A body or statement the checker
+// can't read completely is a violation, never a pass.
 //
 //   dynamic-sql  Nothing runs SQL text built at run time. Every dynamic command (EXECUTE,
 //                FOR ... IN EXECUTE, RETURN QUERY EXECUTE, OPEN ... FOR EXECUTE) is one string
@@ -17,7 +17,12 @@
 //                ALLOW are the exceptions: each with its reason, and only for the exact command
 //                templates listed, filled with variables.
 //   uninspected  A function in another language than SQL and PL/pgSQL, a body or expression the
-//                parser rejects, or a PL/pgSQL statement kind this checker doesn't know.
+//                parser rejects, a PL/pgSQL statement kind this checker doesn't know, or a SQL
+//                statement of a kind it doesn't read where it stands (EXECUTABLE, TOP_LEVEL):
+//                above all a function or procedure created inside executable code, whose body
+//                nothing would read. Functions are created only at the top level of an install
+//                file, in ripresa or ripresa_v1, and never replaced, dropped, renamed or moved, so
+//                the body pg_proc keeps, which the checker reads, is the one the install ran.
 //   definer      Every ripresa_v1 function is SECURITY DEFINER with
 //                search_path = pg_catalog, ripresa, pg_temp; no ripresa function is.
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
@@ -27,7 +32,7 @@
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
 //   --url      check that database's engine; without it, install sql/ripresa into a scratch
 //              database, check it and drop it
-//   --sql-dir  the install files whose DO blocks are checked (default sql/ripresa)
+//   --sql-dir  the install files whose statements are checked (default sql/ripresa)
 // Exit status: 0 clean, 1 violations (one line each), 2 the check couldn't run.
 
 import { randomBytes } from 'node:crypto';
@@ -91,6 +96,29 @@ const STATEMENTS = new Set([
 /** Each PL/pgSQL statement's dynamic command, which must be one string literal. */
 const DYNAMIC = { PLpgSQL_stmt_dynexecute: 'query', PLpgSQL_stmt_dynfors: 'query', PLpgSQL_stmt_return_query: 'dynquery', PLpgSQL_stmt_open: 'dynquery' };
 
+/**
+ * The SQL statement kinds the checker reads inside executable code (function bodies, DO blocks and
+ * the SQL in EXECUTE literals): DML, whose every expression it walks, DO blocks, which it reads in
+ * turn, and LOCK, GRANT, REVOKE and ALTER DEFAULT PRIVILEGES, which run nothing. Any other kind is
+ * uninspected: CREATE FUNCTION and PROCEDURE above all (a DO block could create an evaluator, call
+ * it and drop it, leaving nothing in pg_proc), and whatever binds a function to syntax or events
+ * (operators, casts, aggregates, triggers, rules) or replaces, drops, renames or moves one.
+ */
+const EXECUTABLE = new Set([
+  'SelectStmt', 'InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'DoStmt', 'LockStmt', 'GrantStmt',
+  'AlterDefaultPrivilegesStmt',
+]);
+
+/**
+ * The kinds an install file may hold at its top level: those, and DDL whose every expression the
+ * checker walks (defaults, checks, index expressions, views, a trigger's function and condition)
+ * or that runs nothing. CREATE FUNCTION is read here only, under the rules in statement().
+ */
+const TOP_LEVEL = new Set([
+  ...EXECUTABLE, 'CreateSchemaStmt', 'CreateStmt', 'CompositeTypeStmt', 'CreateEnumStmt', 'CreateDomainStmt',
+  'CreateSeqStmt', 'IndexStmt', 'AlterTableStmt', 'ViewStmt', 'CommentStmt', 'CreateFunctionStmt', 'CreateTrigStmt',
+]);
+
 const sval = (node) => node?.String?.sval;
 
 /** Reads one piece of SQL or PL/pgSQL and reports what breaks the rules, as "<rule> <where>: <what>". */
@@ -115,7 +143,40 @@ class Inspector {
     }
   }
 
-  /** Walks a parse tree: function calls, DO blocks, prepared statements, SET search_path. */
+  /** Reads parsed SQL statement by statement. */
+  statements(tree, context, kinds = EXECUTABLE) {
+    for (const raw of tree?.stmts ?? []) this.statement(raw.stmt, context, kinds);
+  }
+
+  /** Reads one statement, if it's of a kind the checker reads where it stands (EXECUTABLE, TOP_LEVEL). */
+  statement(node, context, kinds = EXECUTABLE) {
+    const [kind, stmt] = Object.entries(node ?? {})[0] ?? [];
+    if (kind === 'CreateFunctionStmt' && kinds === TOP_LEVEL) {
+      // Its body is read from pg_proc after the install. That's the body the install ran as long
+      // as the function is where the checker looks and is never replaced; nothing can drop, rename
+      // or move it, since no statement that does is read anywhere.
+      const name = (stmt.funcname ?? []).map(sval);
+      if (name.length !== 2 || !SCHEMAS.includes(name[0])) {
+        this.report('uninspected', `${context}: creates ${name.join('.')} outside ${SCHEMAS.join(' and ')}, where the checker doesn't read functions`);
+      } else if (stmt.replace) {
+        this.report('uninspected', `${context}: replaces ${name.join('.')}, so the body it had before is never read`);
+      }
+      // Parameter defaults run in the calls that omit them.
+      this.sql(stmt.parameters ?? [], context);
+      return;
+    }
+    if (!kinds.has(kind)) {
+      const what =
+        kind === 'CreateFunctionStmt'
+          ? `creates a ${stmt.is_procedure ? 'procedure' : 'function'} inside executable code, where its body is never read`
+          : `${kind ?? 'a statement without a kind'}, which the checker doesn't read ${kinds === TOP_LEVEL ? 'in an install file' : 'inside executable code'}`;
+      this.report('uninspected', `${context}: ${what}`);
+      return;
+    }
+    this.sql(node, context);
+  }
+
+  /** Walks a parse tree: function calls, DO blocks, triggers, prepared statements, SET search_path. */
   sql(node, context) {
     if (Array.isArray(node)) {
       for (const n of node) this.sql(n, context);
@@ -125,6 +186,7 @@ class Inspector {
     for (const [key, value] of Object.entries(node)) {
       if (key === 'FuncCall') this.call(value, context);
       else if (key === 'DoStmt') this.doBlock(value, context);
+      else if (key === 'CreateTrigStmt') this.trigger(value, context);
       else if (key === 'PrepareStmt' || key === 'ExecuteStmt') this.report('dynamic-sql', `${context}: a prepared statement (${key})`);
       else if (key === 'VariableSetStmt' && value?.name === 'search_path') this.report('dynamic-sql', `${context}: SET search_path at run time`);
       this.sql(value, context);
@@ -146,6 +208,12 @@ class Inspector {
     } else if (name === 'set_config' && /^\s*search_path\s*$/i.test(fc.args?.[0]?.A_Const?.sval?.sval ?? '')) {
       this.report('dynamic-sql', `${context}: sets search_path at run time`);
     }
+  }
+
+  /** A trigger runs its function on the rows it fires for: checked as a call, and named with its schema. */
+  trigger(stmt, context) {
+    if ((stmt.funcname ?? []).length < 2) this.report('uninspected', `${context}: a trigger function named without its schema`);
+    else this.call({ funcname: stmt.funcname }, context);
   }
 
   doBlock(stmt, context) {
@@ -237,8 +305,7 @@ class Inspector {
         this.report('uninspected', `${context}: a PL/pgSQL expression in parse mode ${expr.parseMode}`);
         return;
     }
-    const tree = this.parse(sql, `${context}: the expression`);
-    if (tree !== undefined) this.sql(tree, context);
+    this.statements(this.parse(sql, `${context}: the expression`), context);
   }
 
   /** A dynamic command: one string literal (whose SQL is checked), or an allowed template. */
@@ -253,8 +320,7 @@ class Inspector {
     const value = tree.stmts?.length === 1 && targets?.length === 1 ? targets[0]?.ResTarget?.val : undefined;
     const literal = value?.A_Const?.sval?.sval;
     if (typeof literal === 'string') {
-      const inner = this.parse(literal, `${context}: the SQL in the EXECUTE literal`);
-      if (inner !== undefined) this.sql(inner, `${context}, inside the EXECUTE literal`);
+      this.statements(this.parse(literal, `${context}: the SQL in the EXECUTE literal`), `${context}, inside the EXECUTE literal`);
       return;
     }
     const fc = value?.FuncCall;
@@ -294,32 +360,44 @@ function plpgsqlDefinition(fn) {
     `language plpgsql as ${dollarQuote(fn.src ?? '')}`;
 }
 
-/** Checks one installed function's body. */
+/** Checks one installed function: its body, and its parameters' defaults. */
 function inspectFunction(fn) {
-  const allow = ALLOW[fn.signature];
-  const ins = new Inspector(fn.signature, allow);
+  const ins = new Inspector(fn.signature, ALLOW[fn.signature]);
   if (fn.kind === 'a' || typeof fn.def !== 'string') {
     ins.report('uninspected', `an aggregate or a function without a definition`);
-  } else if (fn.language === 'plpgsql') {
+    return ins.found;
+  }
+  const tree = ins.parse(fn.def, 'the definition');
+  if (tree === undefined) return ins.found;
+  const create = tree.stmts?.length === 1 ? tree.stmts[0].stmt?.CreateFunctionStmt : undefined;
+  if (create === undefined) {
+    ins.report('uninspected', 'a definition that is not one CREATE FUNCTION');
+    return ins.found;
+  }
+  // A parameter default runs in every call that omits the argument.
+  ins.sql(create.parameters ?? [], 'a parameter default');
+  if (fn.language === 'plpgsql') {
     ins.plpgsql(plpgsqlDefinition(fn), 'the body');
   } else if (fn.language === 'sql') {
-    const tree = ins.parse(fn.def, 'the definition');
-    const create = tree?.stmts?.[0]?.stmt?.CreateFunctionStmt;
-    if (tree !== undefined && create === undefined) {
-      ins.report('uninspected', 'a definition that is not CREATE FUNCTION');
-    } else if (create !== undefined) {
-      if (create.sql_body !== undefined) {
-        // A SQL-standard body (BEGIN ATOMIC or RETURN), parsed with the definition.
-        ins.sql(create.sql_body, 'the body');
+    const body = create.sql_body;
+    if (body?.ReturnStmt !== undefined) {
+      // A SQL-standard body, parsed with the definition: RETURN and an expression ...
+      ins.sql(body, 'the body');
+    } else if (body !== undefined) {
+      // ... or BEGIN ATOMIC and its statements.
+      const lists = body.List?.items;
+      if (!Array.isArray(lists) || !lists.every((l) => l?.List !== undefined)) {
+        ins.report('uninspected', 'a SQL-standard body the checker can\'t read');
       } else {
-        const as = (create.options ?? []).find((o) => o.DefElem?.defname === 'as')?.DefElem?.arg;
-        const src = as?.List?.items?.map(sval);
-        if (src === undefined || src.length !== 1 || typeof src[0] !== 'string') {
-          ins.report('uninspected', 'a SQL body the checker can\'t find');
-        } else {
-          const body = ins.parse(src[0], 'the body');
-          if (body !== undefined) ins.sql(body, 'the body');
-        }
+        for (const list of lists) for (const s of list.List.items ?? []) ins.statement(s, 'the body');
+      }
+    } else {
+      const as = (create.options ?? []).find((o) => o.DefElem?.defname === 'as')?.DefElem?.arg;
+      const src = as?.List?.items?.map(sval);
+      if (src === undefined || src.length !== 1 || typeof src[0] !== 'string') {
+        ins.report('uninspected', 'a SQL body the checker can\'t find');
+      } else {
+        ins.statements(ins.parse(src[0], 'the body'), 'the body');
       }
     }
   } else {
@@ -328,9 +406,9 @@ function inspectFunction(fn) {
   return ins.found;
 }
 
-/** The line a statement starts on, past the whitespace and line comments before it. */
+/** The line a statement starts on (offset in UTF-8 bytes, as the parser gives it), past the whitespace and line comments before it. */
 function lineOf(text, offset) {
-  let i = offset;
+  let i = Buffer.from(text, 'utf8').subarray(0, offset).toString('utf8').length;
   for (;;) {
     while (i < text.length && /\s/.test(text[i])) i++;
     if (!text.startsWith('--', i)) break;
@@ -341,8 +419,10 @@ function lineOf(text, offset) {
 }
 
 /**
- * Checks the DO blocks of the install files: code the install runs once, which pg_proc doesn't
- * keep. (The install's other statements are static SQL; its functions are checked in pg_proc.)
+ * Reads every statement of the install files (TOP_LEVEL): the DO blocks, code the install runs once
+ * and pg_proc never keeps; the expressions in the DDL (defaults, checks, index expressions, views,
+ * triggers); and the rules that keep pg_proc a complete record of the functions the install
+ * defines, whose bodies check() reads there.
  */
 function inspectFiles(dir) {
   const found = [];
@@ -351,9 +431,8 @@ function inspectFiles(dir) {
     const ins = new Inspector(file);
     const tree = ins.parse(text, 'the file');
     for (const raw of tree?.stmts ?? []) {
-      if (raw.stmt?.DoStmt === undefined) continue;
       ins.where = `${file} line ${lineOf(text, raw.stmt_location ?? 0)}`;
-      ins.doBlock(raw.stmt.DoStmt, 'a statement');
+      ins.statement(raw.stmt, 'a statement', TOP_LEVEL);
     }
     found.push(...ins.found);
   }

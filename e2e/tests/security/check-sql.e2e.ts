@@ -162,3 +162,88 @@ test('check-sql catches planted functions that build SQL from their inputs, and 
   // The planted function did run, so it's real code the check read, not a parse failure.
   expect(await db.one('select ripresa.safe_dynamic(gen_random_uuid()) as n')).toEqual({ n: '0' });
 });
+
+// Review R1: a function created inside executable code has a body nobody reads. A DO block that
+// created an evaluator, called it with a setting and dropped it passed, and so did the same three
+// statements at the top level of an install file, which the checker didn't read at all.
+test('check-sql refuses functions created inside executable code, and install statements it can\'t follow', { timeout: 120_000 }, async ({ db }) => {
+  const plant = [
+    `create function ripresa.evil_creates() returns void language plpgsql as $b$
+       begin create function ripresa.ghost(p text) returns xml language sql as $f$ select pg_catalog.query_to_xml(p, true, true, '') $f$; end $b$`,
+    `create function ripresa.evil_creates_in_literal() returns void language plpgsql as $b$
+       begin execute 'create procedure ripresa.ghost(p text) language plpgsql as $p$ begin execute p; end $p$'; end $b$`,
+    `create function ripresa.evil_sql_creates() returns void language sql as $b$
+       create function ripresa.ghost(p text) returns xml language sql as 'select pg_catalog.query_to_xml(p, true, true, '''')' $b$`,
+    // A parameter default runs in every call that omits the argument.
+    `create function ripresa.evil_default(p xml default pg_catalog.query_to_xml(current_setting('app.sql'), true, true, ''))
+       returns xml language sql as $b$ select p $b$`,
+    'revoke execute on all functions in schema ripresa, ripresa_v1 from public',
+  ];
+  for (const [i, sql] of plant.entries()) {
+    await db.query(sql).catch((error: Error) => {
+      throw new Error(`planting statement ${i}: ${error.message}`);
+    });
+  }
+
+  const dir = await mkdtemp(join(tmpdir(), 'ripresa-check-sql-'));
+  try {
+    await writeFile(
+      join(dir, '999_planted.sql'),
+      [
+        // Line 1: the review's DO block, which created, called and dropped an evaluator.
+        'do $do$ begin',
+        " create function ripresa.rv_ghost(p text) returns xml language sql as $fn$ select pg_catalog.query_to_xml(p, true, true, '') $fn$;",
+        " insert into ripresa.rv_proof select ripresa.rv_ghost(current_setting('rv.sql'))::text;",
+        ' drop function ripresa.rv_ghost(text);',
+        'end $do$;',
+        // Line 6: a procedure.
+        'do $do$ begin create procedure ripresa.rv_run(p text) language plpgsql as $p$ begin execute p; end $p$; end $do$;',
+        // Lines 7 to 9: the same at the top level. The body pg_proc would keep is gone by the end.
+        "create function ripresa.rv_ghost(p text) returns xml language sql as $fn$ select pg_catalog.query_to_xml(p, true, true, '') $fn$;",
+        "insert into ripresa.rv_proof select ripresa.rv_ghost(current_setting('rv.sql'))::text;",
+        'drop function ripresa.rv_ghost(text);',
+        // Line 10: replaced, so the first body ran unread; line 11: outside Ripresa's schemas.
+        'create or replace function ripresa.rv_once() returns int language sql as $$ select 1 $$;',
+        "create function public.rv_elsewhere(p text) returns xml language sql as $$ select pg_catalog.query_to_xml(p, true, true, '') $$;",
+        // Line 12: an operator that runs an evaluator without a call the checker sees.
+        'create operator ripresa.@@ (function = pg_catalog.ts_rewrite, leftarg = tsquery, rightarg = text);',
+        // Lines 13 to 15: a view, a default and a trigger that call what they mustn't.
+        "create view ripresa.rv_view as select pg_catalog.query_to_xml(current_setting('rv.sql'), true, true, '') as x;",
+        "create table ripresa.rv_table (x xml default pg_catalog.query_to_xml(current_setting('rv.sql'), true, true, ''));",
+        'create trigger rv_trigger after insert on ripresa.rv_table for each row execute function public.rv_trigger();',
+        // Safe: what the install itself does.
+        'create table ripresa.rv_safe (id uuid primary key default ripresa.uuidv7(), n int check (n > 0));',
+        'create index rv_safe_n on ripresa.rv_safe (abs(n));',
+        'create function ripresa.rv_safe_trigger() returns trigger language plpgsql as $$ begin return new; end $$;',
+        'create trigger rv_safe before insert on ripresa.rv_safe for each row execute function ripresa.rv_safe_trigger();',
+        "comment on table ripresa.rv_safe is 'safe';",
+        'revoke all on ripresa.rv_safe from public;',
+        "insert into ripresa.rv_safe (n) select 1 where pg_catalog.current_setting('server_version_num')::int >= 150000;",
+        '',
+      ].join('\n'),
+    );
+    const result = await checkSql(['--url', db.directUrl, '--sql-dir', dir]);
+    expect(violations(result.out).sort()).toEqual(
+      [
+        'uninspected ripresa.evil_creates()',
+        'uninspected ripresa.evil_creates_in_literal()',
+        'uninspected ripresa.evil_sql_creates()',
+        'dynamic-sql ripresa.evil_default(xml)',
+        'uninspected 999_planted.sql line 1',
+        'uninspected 999_planted.sql line 1',
+        'uninspected 999_planted.sql line 6',
+        'uninspected 999_planted.sql line 9',
+        'uninspected 999_planted.sql line 10',
+        'uninspected 999_planted.sql line 11',
+        'uninspected 999_planted.sql line 12',
+        'dynamic-sql 999_planted.sql line 13',
+        'dynamic-sql 999_planted.sql line 14',
+        'dynamic-sql 999_planted.sql line 15',
+      ].sort(),
+    );
+    expect(result.out).toMatch(/: 14 violations/);
+    expect(result.code).toBe(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
