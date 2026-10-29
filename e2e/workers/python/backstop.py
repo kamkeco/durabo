@@ -1,0 +1,134 @@
+"""The faulthandler backstop against C code holding the GIL, under a forced interleaving (review 4,
+R4-1): the watchdog's arming is held at the keeper's arm lock, from a tick that began with no user
+code running, while user code starts; that code then holds the GIL in one C call. The gate only
+orders threads: no SDK function, clock or faulthandler call is replaced. Before the fix the watchdog
+computed the backstop's time before taking the lock, so the held arming applied its "nothing runs"
+and cancelled the timer armed for the user code, which then ran on past its lease.
+
+backstop.py race           a bare keeper, no database: a 1 s lease, a 3 s C call
+backstop.py worker LEASE   a worker of queue work whose first handler (gil_takeover) starts that way
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import logging
+import sys
+import threading
+import time
+import uuid
+from typing import Any
+
+import ripresa
+from ripresa._lease import Keeper, Lease
+
+import tasks  # first: it puts e2e/support, with the ledger, on the path
+import tasks_work
+
+
+class Gate:
+    """A keeper's arm lock. Once ``armed`` is set, the watchdog's next acquisition waits for ``go``
+    before it takes the lock; ``applied`` is set when that acquisition is released, and the watchdog
+    then sleeps a moment, so the user code waiting for it takes the GIL first."""
+
+    def __init__(self, lock: Any) -> None:
+        self._lock = lock
+        self.armed = threading.Event()
+        self.held = threading.Event()
+        self.go = threading.Event()
+        self.applied = threading.Event()
+        self._owner: int | None = None
+        self._depth = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        me = threading.current_thread()
+        gated = me.name == "ripresa-watchdog" and self.armed.is_set() and not self.held.is_set()
+        if gated:
+            self.held.set()
+            if not self.go.wait(10):
+                print("GATE: the user code never started", flush=True)
+        got = bool(self._lock.acquire(blocking, timeout))
+        if got and self._owner == me.ident:
+            self._depth += 1
+        elif got and gated:
+            self._owner, self._depth = me.ident, 1
+        return got
+
+    def release(self) -> None:
+        self._lock.release()
+        if self._owner == threading.get_ident():
+            self._depth -= 1
+            if self._depth == 0:
+                self._owner = None
+                self.applied.set()
+                time.sleep(0.2)
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *exc: object) -> None:
+        self.release()
+
+
+def gate(keeper: Keeper) -> Gate:
+    """Puts a gate around ``keeper``'s arm lock (whatever lock the keeper arms the backstop under)."""
+    found = Gate(keeper._arm_lock)
+    keeper._arm_lock = found
+    return found
+
+
+def race() -> int:
+    keeper = Keeper("", {}, uuid.uuid4(), 1000, lambda lease: None)
+    held = gate(keeper)
+    lease = Lease(uuid.uuid4(), 1, uuid.uuid4(), 1.0, time.monotonic())
+    keeper.add(lease)
+    held.armed.set()
+    keeper._watchdog.start()
+    if not held.held.wait(5):
+        print("INVALID: the watchdog never took the arm lock", flush=True)
+        return 3
+    lease.start(None)
+    print("user code started while the watchdog's arming, from a tick that began with none running, is held")
+    sys.stdout.flush()
+    held.go.set()
+    if not held.applied.wait(5):
+        print("INVALID: the watchdog's held arming never completed", flush=True)
+        return 3
+    left = lease.expires - time.monotonic()
+    print(f"holding the GIL in one C call for 3 s; the local deadline is in {left:.2f} s", flush=True)
+    ctypes.PyDLL(None).sleep(3)
+    print(f"C CALL RETURNED {time.monotonic() - lease.expires:.2f} s AFTER THE LOCAL DEADLINE", flush=True)
+    return 0
+
+
+async def serve(lease: float) -> None:
+    """A worker whose handler task, when it is created, waits until the watchdog's next arming is
+    held; gil_takeover then lets it go."""
+    ripresa.enable_logging(logging.INFO)
+    worker = tasks.app.worker(queues=["work"], concurrency=1, lease=lease, poll_interval=0.1, shutdown_grace=0.1)
+
+    def factory(loop: asyncio.AbstractEventLoop, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        keeper = worker._keeper
+        if keeper is not None and tasks_work.BACKSTOP_GATE is None:
+            tasks_work.BACKSTOP_GATE = gate(keeper)
+        held = tasks_work.BACKSTOP_GATE
+        if held is not None and not held.armed.is_set() and getattr(coro, "__qualname__", "") == "_enter_async":
+            held.armed.set()  # the handler hasn't started: no user code of the attempt runs
+            if not held.held.wait(5):
+                print("INVALID: the watchdog never took the arm lock", flush=True)
+        return asyncio.Task(coro, loop=loop, **kwargs)
+
+    asyncio.get_running_loop().set_task_factory(factory)
+    await worker.run()
+
+
+def main() -> int:
+    if sys.argv[1] == "race":
+        return race()
+    asyncio.run(serve(float(sys.argv[2])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

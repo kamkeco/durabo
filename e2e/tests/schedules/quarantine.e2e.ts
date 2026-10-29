@@ -33,10 +33,20 @@ test.describe('a schedule that cannot be fired', () => {
     await s.e.query('create trigger refuse_occurrence before insert on ripresa.tasks for each row execute function public.refuse_occurrence()');
     const bad = ['every-second-03', 'every-second-11', 'every-second-17', 'every-second-29'];
 
+    // Each second's work may take more than one tick: the job's share of the budget shrinks as jobs
+    // join tick, so tick until it reports nothing left, as workers do.
     for (let second = 1; second <= 8; second += 1) {
       await s.advance(1000);
-      const { report } = await s.tick();
-      expect(report).toMatchObject({ fired: 26, quarantined: second === 1 ? 4 : 0, errors: 0 });
+      const sum = { fired: 0, quarantined: 0, errors: 0 };
+      for (let calls = 0; ; calls += 1) {
+        expect(calls).toBeLessThan(10);
+        const { report } = await s.tick();
+        sum.fired += report.fired;
+        sum.quarantined += report.quarantined;
+        sum.errors += report.errors;
+        if (report.more !== true) break;
+      }
+      expect(sum).toEqual({ fired: 26, quarantined: second === 1 ? 4 : 0, errors: 0 });
     }
     const schedules = await s.list();
     for (const schedule of schedules) {

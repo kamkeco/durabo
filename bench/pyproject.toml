@@ -1,0 +1,16 @@
+[project]
+name = "ripresa-bench"
+version = "0.0.0"
+description = "Ripresa's benchmark suite and CI regression gate, driven through the SQL API."
+requires-python = ">=3.11"
+dependencies = ["psycopg[binary]>=3.2,<4"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
