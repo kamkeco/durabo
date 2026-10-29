@@ -36,7 +36,7 @@ fi
 
 if [ -z "${RIPRESA_TEST_ADMIN_URL:-}" ] && ! "$root/scripts/dev-postgres.sh"; then
   echo "e2e: no PostgreSQL to run on at 127.0.0.1:${RIPRESA_DEV_PG_PORT:-55440} (scripts/dev-postgres.sh says why above)." >&2
-  echo "     Start one there, or point RIPRESA_TEST_ADMIN_URL at a PostgreSQL 16+ server." >&2
+  echo "     Start one there, or point RIPRESA_TEST_ADMIN_URL at a PostgreSQL 15+ server." >&2
   exit 2
 fi
 
@@ -46,6 +46,17 @@ export E2E_TELEMETRY_DISABLED=1
 cd "$root/e2e"
 if [ ! -d node_modules ] || [ package-lock.json -nt node_modules ]; then
   npm ci --no-audit --no-fund --silent
+fi
+# The TypeScript SDK's dependencies, here, once, before the test workers start: workers installing them
+# at the same time corrupt node_modules. npm writes node_modules/.package-lock.json only once an
+# install completes, so a partial or interrupted one is installed again.
+sdk_ts="$root/sdk/typescript"
+if [ -f "$sdk_ts/package-lock.json" ] && {
+  [ ! -f "$sdk_ts/node_modules/.package-lock.json" ] ||
+    [ ! -f "$sdk_ts/node_modules/pg/package.json" ] ||
+    [ "$sdk_ts/package-lock.json" -nt "$sdk_ts/node_modules/.package-lock.json" ]
+}; then
+  (cd "$sdk_ts" && npm ci --no-audit --no-fund --silent)
 fi
 # One clear line instead of every test failing when PostgreSQL is unreachable; drops stale test
 # databases left by crashed runs and templates of old engine sources.
