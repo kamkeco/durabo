@@ -8,6 +8,7 @@ import type pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
+import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, armShards, countByChannel, Listener, shardOf, wakeChannels } from './helpers.ts';
 
 /** Whether `client` can take the shard's arm right now (and gives it back at once if so). */
@@ -100,36 +101,73 @@ test('a producer holds its shard key from its decision to its end, and a rollbac
   expect(await listener.drain(e.client)).toEqual([]);
 });
 
-test('enqueue_many decides once per shard, and an armed listener hears each shard once', async ({ db }) => {
+test('enqueue_many decides once per shard: one deferred trigger and one key per shard, then one wake-up per armed shard', async ({ db }) => {
   const e = await Engine.open(db);
-  const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
   const queues = Array.from({ length: 40 }, (_, i) => `q${i}`);
   const shards = [...new Set((await wakeChannels(db, queues)).values())].sort();
+  const shardNumbers = shards.map((c) => shardOf(c) ?? -1).sort((x, y) => x - y);
+  const q0 = shardOf((await wakeChannels(db, ['q0'])).get('q0') ?? '');
   await e.query("set track_functions = 'pl'");
-  // The backend's pending call count: it isn't reset per transaction (PostgreSQL 15 and later keep
-  // counting until a flush, which never happens inside a transaction block), hence the difference.
+  // The backend's pending call count isn't reset per transaction (PostgreSQL 15 and later count
+  // until a flush, which never happens inside a transaction block): hence the difference.
   const calls = async () =>
-    (await e.one<{ n: number }>("select coalesce(pg_stat_get_xact_function_calls('ripresa.wake_decide(text)'::regprocedure), 0)::int as n")).n;
-  const decisions = async (items: unknown[]) => {
+    (await e.one<{ n: number }>("select coalesce(pg_stat_get_xact_function_calls('ripresa.notify_ready()'::regprocedure), 0)::int as n")).n;
+  const decide = async (items: unknown[]) => {
     await e.query('begin');
     const before = await calls();
     await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
-    // The deferred decisions run now instead of at the commit, so this transaction counts them.
+    // The deferred decisions run now instead of at the commit, so this transaction sees them.
     await e.query('set constraints all immediate');
-    const after = await calls();
+    const decisions = (await calls()) - before;
+    const keys = await e.query<{ shard: number }>(
+      `select (objid::bigint - 1000)::int as shard from pg_locks
+        where pid = pg_backend_pid() and locktype = 'advisory' and classid = ripresa.lock_space()::oid and mode = 'ShareLock'
+        order by 1`,
+    );
     await e.query('commit');
-    return after - before;
+    return { decisions, keys: keys.map((k) => k.shard) };
   };
-
-  // 1,000 tasks of one queue: one decision, not one per row.
-  expect(await decisions(Array.from({ length: 1000 }, (_, i) => ({ queue: 'q0', task: 'job', payload: { i } })))).toBe(1);
-  expect(await listener.drain(e.client)).toEqual([{ channel: (await wakeChannels(db, ['q0'])).get('q0'), payload: '' }]);
-
-  // 120 tasks over 40 queues: one decision per distinct shard.
+  const one = Array.from({ length: 1000 }, (_, i) => ({ queue: 'q0', task: 'job', payload: { i } }));
   const batch = queues.flatMap((queue) => [0, 1, 2].map((i) => ({ queue, task: 'job', payload: { i } })));
-  expect(await decisions(batch)).toBe(shards.length);
+
+  // No worker armed: 1,000 tasks of one queue queue one decision, not one per row, and it keeps the
+  // shard's key shared; 120 tasks over 40 queues, one per distinct shard.
+  expect(await decide(one)).toEqual({ decisions: 1, keys: [q0] });
+  expect(await decide(batch)).toEqual({ decisions: shards.length, keys: shardNumbers });
+
+  // Every shard armed: each decision notifies instead, and takes no key; one wake-up per shard.
+  const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
+  expect(await decide(batch)).toEqual({ decisions: shards.length, keys: [] });
   const notes = await listener.drain(e.client);
   console.log(`enqueue_many of 120 tasks over 40 queues: ${notes.length} decisions and wake-ups for ${shards.length} shards`);
   expect(Object.values(countByChannel(notes)).every((n) => n === 1)).toBe(true);
   expect(notes.map((n) => n.channel).sort()).toEqual(shards);
+});
+
+test('the decision runs at commit under the role that made the work ready: a producer, a worker, an administrator', async ({ db }) => {
+  const channel = (await wakeChannels(db, ['q'])).get('q') ?? '';
+  const listener = await Listener.open(db, [channel]);
+  await withRoles(db, ['producer', 'worker', 'administrator'], async (roles) => {
+    await db.query('select * from ripresa_v1.configure_grants($1)', [
+      JSON.stringify({ producer: [roles.producer], worker: [roles.worker], administrator: [roles.administrator] }),
+    ]);
+    const s = await db.session();
+    const as = async (role: string) => s.query(`set session authorization ${quoteIdent(roles[role] ?? '')}`);
+    // Each transaction makes work ready, so its decision runs at its commit, outside the
+    // ripresa_v1 function, as the session's role, which can't use the ripresa schema.
+    await as('producer');
+    await s.query("select task_id from ripresa_v1.enqueue('q', 'job', '{}')");
+    await as('worker');
+    const lease = (await s.query<{ task_id: string; epoch: string; lease_token: string }>(
+      "select * from ripresa_v1.claim(gen_random_uuid(), 'q', '[{\"task\": \"job\", \"version\": 1}]', 1, null)",
+    )).rows[0];
+    expect((await s.query('select ripresa_v1.release($1, $2, $3) as status', [lease?.task_id, lease?.epoch, lease?.lease_token])).rows).toEqual([
+      { status: 'ok' },
+    ]);
+    await as('administrator');
+    await s.query(`select * from ripresa_v1.put_queue('q', '{"paused": true}')`);
+    await s.query(`select * from ripresa_v1.put_queue('q', '{"paused": false}')`);
+    await s.query('reset session authorization');
+  });
+  expect(await listener.drain(db.pool)).toEqual([0, 1, 2].map(() => ({ channel, payload: '' })));
 });

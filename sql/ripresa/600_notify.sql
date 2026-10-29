@@ -32,8 +32,10 @@
 -- of each row as it's written. A row of a queue whose wake-ups are off (its switch or the
 -- installation's) queues and marks nothing, so the transaction's later ready rows ask again: a
 -- switch turned on in the middle of a transaction, or another queue of the shard with its own
--- switch on, still gets the shard its decision at commit. The update trigger's WHEN clause
--- leaves updates that ready nothing (claims, completions) costing nothing more.
+-- switch on, still gets the shard its decision at commit. Above the notification queue's limit
+-- the decision still takes the key but won't notify, and the shard's later rows ask again whether
+-- the queue drained. The update trigger's WHEN clause leaves updates that ready nothing (claims,
+-- completions) costing nothing more.
 
 -- The switches, one row per scope: '*' for the installation, or a queue name (never '*'). A
 -- missing row means on. A queue's notifications go out only while both its row and the
@@ -90,11 +92,12 @@ language sql immutable parallel safe
 as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 
 -- The shards whose decision this transaction has queued are marked in one transaction-local
--- setting, ripresa.wake_marks: ',3,,17,' once shards 3 and 17 are. It's reset at every commit or
--- abort and rolled back with a subtransaction, like the queued decision itself (PostgreSQL drops
--- the deferred trigger events of a subtransaction that rolls back). Its name is a literal, as
--- scripts/check-sql.mjs requires of every setting a function reads or changes. A queue's mark is
--- its shard between commas, so no mark is found inside another.
+-- setting, ripresa.wake_marks: ',3,,17!,' once shards 3 and 17 are, 17's notify suppressed by the
+-- queue limit. It's reset at every commit or abort and rolled back with a subtransaction, like the
+-- queued decision itself (PostgreSQL drops the deferred trigger events of a subtransaction that
+-- rolls back). Its name is a literal, as scripts/check-sql.mjs requires of every setting a
+-- function reads or changes. A queue's mark is its shard between commas, so no mark is found
+-- inside another.
 create function ripresa.wake_mark(p_queue text) returns text
 language sql immutable parallel safe
 as $$
@@ -103,9 +106,10 @@ as $$
     || ','
 $$;
 
--- True until this transaction has queued the decision of the queue's shard. The wake triggers'
--- WHEN clauses call it first, and PostgreSQL inlines it there, so a decided shard's later rows
--- cost no function call.
+-- True until this transaction has queued the decision of the queue's shard, and while that
+-- decision's notify is suppressed (its mark is ',<shard>!,' then, which doesn't hold
+-- ',<shard>,'). The wake triggers' WHEN clauses call it first, and PostgreSQL inlines it there, so
+-- a decided shard's later rows cost no function call.
 create function ripresa.wake_undecided(p_queue text) returns boolean
 language sql stable parallel safe
 as $$ select strpos(coalesce(current_setting('ripresa.wake_marks', true), ''), ripresa.wake_mark(p_queue)) = 0 $$;
@@ -125,55 +129,71 @@ begin
   return v_on;
 end $$;
 
--- Queues the decision of the queue's shard: the wake triggers' WHEN clauses call it after
--- wake_undecided, so for the shard's first ready row in the transaction. While the queue's
--- wake-ups are on (its switch and the installation's), it marks the shard and returns true, and
--- the deferred trigger is queued for this row. While they're off, it marks nothing and returns
--- false: no decision, no key, and the shard's later ready rows ask again.
+-- Queues the decision of the queue's shard, from the wake triggers' WHEN clauses after
+-- wake_undecided: for the shard's first ready row in the transaction, and for its later ones while
+-- the decision's notify is suppressed. Returns whether to queue the deferred trigger for this row.
+--   Undecided, and the queue's wake-ups on (its switch and the installation's): marks the shard,
+--   ',<shard>,', or ',<shard>!,' when the notification queue is above notify_queue_limit(), which
+--   suppresses the notify but not the key; and queues the decision.
+--   Undecided, and wake-ups off: marks and queues nothing, so the shard's later rows ask again.
+--   Queued and suppressed: lifts the suppression once the queue is below the limit again; queues
+--   nothing more.
+-- So a switch turned on, or a notification queue that drained, between two ready rows of one
+-- transaction still gets the shard its wake-up at commit.
 create function ripresa.wake_queue(p_queue text) returns boolean
 language plpgsql
 as $$
+declare
+  v_marks text := coalesce(current_setting('ripresa.wake_marks', true), '');
+  v_quiet text := ',' || ripresa.wake_shard(p_queue)::text || '!,';
+  v_below boolean;
 begin
+  if strpos(v_marks, v_quiet) > 0 then
+    if pg_notification_queue_usage() < ripresa.notify_queue_limit() then
+      perform set_config('ripresa.wake_marks', replace(v_marks, v_quiet, ripresa.wake_mark(p_queue)), true);
+    end if;
+    return false;
+  end if;
   if not ripresa.notify_enabled(p_queue, 'wake') then
     return false;
   end if;
+  v_below := pg_notification_queue_usage() < ripresa.notify_queue_limit();
   perform set_config('ripresa.wake_marks',
-                     coalesce(current_setting('ripresa.wake_marks', true), '') || ripresa.wake_mark(p_queue), true);
+                     v_marks || case when v_below then ripresa.wake_mark(p_queue) else v_quiet end, true);
   return true;
 end $$;
 
--- The producer's decision for the queue's shard (docs/design/wake-arming.md, section 3), taken by
--- the deferred wake triggers just before commit, once per marked shard: the shard's arm key, tried
--- shared. The try fails only while a worker holds the arm, asleep or about to sleep: notify. It
+-- The producer's decision (docs/design/wake-arming.md, section 3), the deferred wake trigger of a
+-- task that became ready (inserted ready, promoted, released, retried at once, resumed, woken from
+-- a wait, or given a slot), queued once per shard and transaction by the WHEN clauses. It runs
+-- just before commit: the shard's arm key, tried shared. The try fails only while a worker holds
+-- the arm, asleep or about to sleep: notify, unless the mark says the notify is suppressed. It
 -- succeeds otherwise, and the transaction keeps the key until it ends, so no worker can arm before
--- this transaction's rows are visible (or gone, on a rollback), and one that arms afterwards finds
--- them when it claims again. The key is taken whatever the notification queue's usage: above
--- notify_queue_limit() only the notify is skipped. A lock call that raises (out of shared lock
--- memory) is caught, and the producer notifies: it can't tell whether a worker is armed.
-create function ripresa.wake_decide(p_queue text) returns void
+-- its rows are visible (or gone, on a rollback), and one that arms afterwards finds them when it
+-- claims again. A lock call that raises (out of shared lock memory) is caught, and the producer
+-- notifies: it can't tell whether a worker is armed.
+--   A deferred trigger runs at commit as the session's role, outside the ripresa_v1 function that
+-- wrote the row, and no client role may use the ripresa schema. So it calls only pg_catalog, with
+-- the protocol's constants written out: lock_space() (1380536402), wake_arm_key (1000 + shard)
+-- and wake_shard (the hash modulo wake_shards(), 64); e2e/tests/notify checks they agree. Its
+-- search_path is pinned, so a session's own functions can't stand in for pg_catalog's.
+create function ripresa.notify_ready() returns trigger
 language plpgsql
+set search_path = pg_catalog, pg_temp
 as $$
 declare
+  v_shard int := ((hashtextextended(new.queue, 0) & 9223372036854775807) % 64)::int;
   v_quiet boolean;
 begin
   begin
-    v_quiet := pg_try_advisory_xact_lock_shared(ripresa.lock_space(), ripresa.wake_arm_key(ripresa.wake_shard(p_queue)));
+    v_quiet := pg_try_advisory_xact_lock_shared(1380536402, 1000 + v_shard);
   exception when others then
     v_quiet := false;
   end;
-  if not v_quiet and pg_notification_queue_usage() < ripresa.notify_queue_limit() then
-    perform pg_notify(ripresa.wake_channel(p_queue), '');
+  if not v_quiet
+     and strpos(coalesce(current_setting('ripresa.wake_marks', true), ''), ',' || v_shard::text || '!,') = 0 then
+    perform pg_notify('ripresa_wake_' || v_shard::text, '');
   end if;
-end $$;
-
--- The deferred wake trigger of a task that became ready: inserted ready, promoted, released,
--- retried at once, resumed, woken from a wait, or given a slot. The WHEN clauses pick the rows, so
--- other updates, and the later ready rows of a marked shard, never queue it.
-create function ripresa.notify_ready() returns trigger
-language plpgsql
-as $$
-begin
-  perform ripresa.wake_decide(new.queue);
   return null;
 end $$;
 
@@ -198,12 +218,25 @@ begin
   return null;
 end $$;
 
--- A queue's ready tasks become claimable again when it's unpaused: the same decision.
+-- A queue's ready tasks become claimable again when it's unpaused: the same decision, written out
+-- again for a queues row, for the same reason.
 create function ripresa.notify_unpaused() returns trigger
 language plpgsql
+set search_path = pg_catalog, pg_temp
 as $$
+declare
+  v_shard int := ((hashtextextended(new.name, 0) & 9223372036854775807) % 64)::int;
+  v_quiet boolean;
 begin
-  perform ripresa.wake_decide(new.name);
+  begin
+    v_quiet := pg_try_advisory_xact_lock_shared(1380536402, 1000 + v_shard);
+  exception when others then
+    v_quiet := false;
+  end;
+  if not v_quiet
+     and strpos(coalesce(current_setting('ripresa.wake_marks', true), ''), ',' || v_shard::text || '!,') = 0 then
+    perform pg_notify('ripresa_wake_' || v_shard::text, '');
+  end if;
   return null;
 end $$;
 
