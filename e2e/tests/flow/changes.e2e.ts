@@ -177,6 +177,20 @@ test.describe('limit changes', () => {
     expect(ids).toHaveLength(6);
   });
 
+  test('a slot kept under keep_slots stays kept, and owned, after the setting is turned off (review F8, e.sh)', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running_per_key: 1, keep_slots_per_key: true });
+    const [id, next] = await enqueueKeyed(e, 2, 'k');
+    const c = await e.claimOne('q');
+    expect((await e.sleep(lease(c), 0, 'nap', { delayMs: 600_000 })).status).toBe('suspended');
+    await e.putQueue('q', { keep_slots_per_key: false });
+    expect(await i7Violations(e.client)).toEqual({});
+    // The sleeper still holds the key's slot: the other task parks.
+    expect(await e.claim('q', { limit: 10 })).toEqual([]);
+    expect(await states(e, [id as string, next as string])).toEqual(['scheduled', 'held']);
+    expect(await keyUse(e, 'k')).toEqual({ inUse: 1, held: 1, owed: 0, max: 1 });
+  });
+
   for (const change of [{ max_running: null }, { max_running: 2 }]) {
     test(`a ${change.max_running === null ? 'removal' : 'raise'} of a limit that still owes leaves the debt to frees, so a claim meanwhile parks instead of passing the limit in force (FlowSlots!NoGrantAtLimit)`, async ({ db }) => {
       const e = await Engine.open(db);

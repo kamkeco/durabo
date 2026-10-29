@@ -384,7 +384,7 @@ Liveness is model-checked under exactly these conditions, written as fairness an
 **Statement.** For each flow-control limit (a queue's own or a key's, a row of `ripresa.flow_keys`) with `max_running` *n*, whose slots are rows, each either a free token (`ripresa.flow_free`) or a holder (`ripresa.flow_slots`):
 
 1. at every commit, tokens + holders − owed = *n*, and no slot is both a token and a holder (`ripresa.flow_owed`: the slots a lowered limit still owes, which freed slots pay instead of becoming tokens). So at most *n* slots are held, plus what a lowered limit owes, and at most that many tasks run under it; a claim takes a slot only by locking a token (`SKIP LOCKED`) and deleting it. And no slot is granted while the slots in use reach the limit in force, the committed one: a claim that locks a token beside an owed row it can lock pays that debt with both, and `put_queue` never takes an owed row, so a free always sees the debts committed before it (a lowering's own owed rows are invisible until it commits, so a free that overlaps it returns a token beside them, which the next claim pays with; a raise's new tokens pay what the limit still owes the same way);
-2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without a token, or the task ends. And a lost lease leaves it held until the attempt is reaped. A running task holds a slot of every limit it is under (limits set after its claim excepted);
+2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without a token, or the task ends; a slot kept stays kept when the setting is turned off afterwards. And a lost lease leaves it held until the attempt is reaped. A running task holds a slot of every limit it is under (limits set after its claim excepted);
 3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released. Holder rows are locked only by their own task's transactions, which hold its row first, and by the flow job's sweep of a removed limit, which takes the task's row first (`SKIP LOCKED`). `put_queue` never locks a holder row, an owed row or a task (a removed limit's holders are left to their tasks and the sweep), so no worker's transaction waits for it and nothing else delays the release.
 
 **Kind.** State (1, 2); history (3, per pass); liveness (3, eventually).
@@ -402,13 +402,17 @@ WHERE f.n + s.n - o.n <> k.max_running
               WHERE x.key_id = k.id);
 
 -- A slot not owned by its task's latest attempt, or owned by an attempt that is neither
--- running nor, on a limit that keeps slots, suspended, woken or held.
+-- running nor ended suspended or waiting with the task suspended, woken or held (a kept slot,
+-- whatever keep_slots says now).
 SELECT s.key_id, s.task_id, s.epoch FROM ripresa.flow_slots s
 JOIN ripresa.flow_keys k ON k.id = s.key_id
 LEFT JOIN ripresa.tasks t ON t.id = s.task_id AND t.epoch = s.epoch
 WHERE t.id IS NULL
    OR NOT (t.state = 'running'
-           OR (k.keep_slots AND t.state IN ('scheduled', 'ready', 'waiting', 'held')));
+           OR (t.state IN ('scheduled', 'ready', 'waiting', 'held')
+               AND (t.state = 'waiting'
+                    OR EXISTS (SELECT 1 FROM ripresa.attempts a WHERE a.task_id = t.id
+                               AND a.epoch = t.epoch AND a.outcome IN ('suspended', 'waiting')))));
 
 -- A running task without a slot of a limit it is under (valid while no limit was set after
 -- the claims of the tasks running).

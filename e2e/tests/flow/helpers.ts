@@ -9,8 +9,9 @@ import { Engine, type Lease } from '../engine/helpers.ts';
  * I7's catalog queries (docs/spec/invariants.md), each returning the rows that break it:
  * - conservation: for each limit, tokens + holders - owed = max_running, no slot both a token and a
  *   holder, and so never more holders than max_running plus what a lowered limit still owes;
- * - ownership: a holder belongs to its task's current attempt, which is running, or on a limit that
- *   keeps slots suspended, woken or held;
+ * - ownership: a holder belongs to its task's current attempt, which is running, or ended suspended
+ *   or waiting and the task is suspended, woken or held: the slot was kept under keep_slots, and
+ *   stays kept whatever the setting says now (review F8);
  * - running: a running task holds a slot of every limit it is under (valid while no limit was set
  *   after its claim, as in these tests);
  * - token_beside_debt: a limit with both a token and an owed row. A free that overlapped a lowering
@@ -38,7 +39,12 @@ export const I7_QUERIES = {
     join ripresa.flow_keys as k on k.id = s.key_id
     left join ripresa.tasks as t on t.id = s.task_id and t.epoch = s.epoch
     where t.id is null
-       or not (t.state = 'running' or (k.keep_slots and t.state in ('scheduled', 'ready', 'waiting', 'held')))`,
+       or not (t.state = 'running'
+               or (t.state in ('scheduled', 'ready', 'waiting', 'held')
+                   and (t.state = 'waiting'
+                        or exists (select 1 from ripresa.attempts as a
+                                   where a.task_id = t.id and a.epoch = t.epoch
+                                     and a.outcome in ('suspended', 'waiting')))))`,
   running: `
     select t.id, k.id as key_id
     from ripresa.tasks as t
