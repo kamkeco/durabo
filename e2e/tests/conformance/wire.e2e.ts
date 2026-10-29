@@ -159,6 +159,9 @@ test('conformance wire: a clock step waits for a statement the server is still r
   try {
     await recording.setClock(at(1));
     const slow = client.query('select pg_sleep(0.5)');
+    // A step that returns too early fails the check below, and the client then closes with the
+    // statement still running: that rejection mustn't hide the check's message.
+    slow.catch(() => {});
     while (((await backend()) as { state?: string } | undefined)?.state !== 'active') await new Promise((r) => setTimeout(r, 5));
     await recording.setClock(at(2));
     expect(await backend()).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
