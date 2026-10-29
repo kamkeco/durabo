@@ -147,6 +147,13 @@ checks=(
   "WakeArmingNoCoverRecheck WakeArming  NoLostWakeup"
   "WakeArmingOwnHandover   WakeArming   temporal"
   "WakeArmingPidOnly       WakeArming   temporal"
+  "WakeArmingShards        WakeArmingShards pass"
+  "WakeArmingShards        WakeArmingShards reach:NeverCrossKeys"
+  "WakeArmingShards        WakeArmingShards reach:NeverReleaseHandover"
+  "WakeArmingShards        WakeArmingShards reach:NeverHandoverWhileArmedElsewhere"
+  "WakeArmingShardsReleaseAll WakeArmingShards temporal"
+  "WakeArmingShardsAnyArmFilter WakeArmingShards NoLostWakeup"
+  "WakeArmingShardsKeepOnTask WakeArmingShards ArmedMeansIdle"
 )
 
 die() { echo "check-tla: $*" >&2; exit 2; }
