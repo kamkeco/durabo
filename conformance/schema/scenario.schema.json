@@ -113,6 +113,17 @@
       "required": ["type", "message"],
       "properties": { "type": { "type": "string" }, "message": { "type": "string" } }
     },
+    "raises": {
+      "description": "The error a step's body raises, on the attempts listed (all when absent).",
+      "type": "object",
+      "required": ["error"],
+      "additionalProperties": false,
+      "properties": {
+        "error": { "$ref": "#/$defs/error" },
+        "retryable": { "type": "boolean" },
+        "on_attempts": { "$ref": "#/$defs/attempts" }
+      }
+    },
     "attempts": {
       "description": "The attempts (claim numbers, that is epochs) on which the instruction applies. Absent: every attempt.",
       "type": "array",
@@ -148,7 +159,7 @@
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": { "enum": ["step", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "transaction", "patch"] }
+        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "transaction", "patch"] }
       },
       "allOf": [
         {
@@ -160,18 +171,35 @@
               "op": true,
               "name": { "type": "string", "minLength": 1 },
               "returns": { "$ref": "#/$defs/value" },
-              "raises": {
-                "type": "object",
-                "required": ["error"],
-                "additionalProperties": false,
-                "properties": {
-                  "error": { "$ref": "#/$defs/error" },
-                  "retryable": { "type": "boolean" },
-                  "on_attempts": { "$ref": "#/$defs/attempts" }
-                }
-              },
+              "raises": { "$ref": "#/$defs/raises" },
               "caught": { "type": "boolean" },
               "on_attempts": { "$ref": "#/$defs/attempts" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "op": { "const": "group" } } },
+          "then": {
+            "required": ["steps"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true,
+              "steps": {
+                "description": "Steps run at once; each takes its sequence number at the call, in list order.",
+                "type": "array",
+                "minItems": 2,
+                "items": {
+                  "type": "object",
+                  "required": ["op", "name"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "op": { "const": "step" },
+                    "name": { "type": "string", "minLength": 1 },
+                    "returns": { "$ref": "#/$defs/value" },
+                    "raises": { "$ref": "#/$defs/raises" }
+                  }
+                }
+              }
             }
           }
         },
@@ -253,6 +281,7 @@
         "point": { "$ref": "#/$defs/matcher/properties/point" },
         "call": { "description": "await_call, lose_reply and hold_call: a ripresa_v1 function name.", "type": "string", "pattern": "^[a-z_]+$" },
         "op": { "type": "integer", "minimum": 0 },
+        "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },
         "state": { "type": "string" },
         "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "aborted"] },

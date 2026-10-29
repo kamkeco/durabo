@@ -126,6 +126,19 @@ const defects: Record<string, new () => SqlRunner> = {
       process.exit = ((code?: number) => exit(code === 0 ? 7 : code)) as typeof process.exit;
     }
   },
+  /**
+   * Numbers steps in the order their checkpoints are written, not the order they were called: the
+   * review's completion-ordered-seq (F12). Sequential steps can't tell; steps that run at once can.
+   */
+  'completion-ordered-seq': class extends SqlRunner {
+    readonly #next = new Map<string, number>();
+    override putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal, op?: number) {
+      const key = `${lease.taskId}@${lease.epoch}`;
+      const s = this.#next.get(key) ?? seq;
+      this.#next.set(key, s + 1);
+      return super.putStep(lease, s, name, value, signal, op);
+    }
+  },
   /** Runs one handler at a time whatever its concurrency (review F12). */
   'serial-worker': class extends SqlRunner {
     override async start(...args: Parameters<SqlRunner['start']>): Promise<void> {

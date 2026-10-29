@@ -76,7 +76,7 @@ A runner reports each kill point it passes and **blocks that handler until the s
 | Point | Where | `op`, `name` |
 |---|---|---|
 | `after_claim` | the claim returned the task; nothing loaded yet | none |
-| `before_step` | a step's body is about to run (not on replay) | the step |
+| `before_step` | a step's body is about to run (not on replay) | the step (in a `group`: the group's `op` and the step's `name`) |
 | `after_effect` | the body ran and its `effect` was reported; no checkpoint yet | the step |
 | `after_checkpoint` | the step's checkpoint is stored (or a caught failure's, before the next operation) | the step |
 | `before_sleep`, `after_sleep` | around the `sleep` call | the sleep |

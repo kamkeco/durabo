@@ -1,0 +1,50 @@
+{
+  "scenario": "replay/parallel-steps",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": {"order":42},
+      "result": {"charge":4200,"notify":"sent","reserve":{"seat":"12A"}},
+      "error": {"message":"try again later","type":"mail_down"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again later","type":"mail_down"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"12A"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"charge","value":{"ok":4200},"attempt":1},
+        {"seq":2,"kind":"step","name":"notify","value":{"ok":"sent"},"attempt":2}
+      ],
+      "effects": [
+        {"step":"charge","op":0,"attempt":1},
+        {"step":"reserve","op":0,"attempt":1},
+        {"step":"notify","op":1,"attempt":1},
+        {"step":"notify","op":1,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again later","type":"mail_down"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"notify","seq":2,"value":{"ok":"sent"}},"result":"stored"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"charge":4200,"notify":"sent","reserve":{"seat":"12A"}}},"result":"ok"}
+      ]
+    }
+  }
+}

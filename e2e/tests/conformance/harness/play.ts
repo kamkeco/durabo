@@ -116,6 +116,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (slot.event !== undefined || (a.runner !== undefined && a.runner !== runner.label) || a.point !== event.point) continue;
       if (num(a.op) !== undefined && num(a.op) !== event.op) continue;
       if (num(a.attempt) !== undefined && num(a.attempt) !== event.attempt) continue;
+      if (typeof a.name === 'string' && a.name !== event.name) continue; // a member of a group (one op)
       if (typeof a.task === 'string') {
         const alias = aliases.get(event.task_id ?? '');
         if (alias === undefined) return 'undecided';
@@ -303,7 +304,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const effects: Effect[] = [...runners.values()]
     .flatMap(({ runner }) => runner.events.filter((e) => e.event === 'effect'))
     .map((e) => ({ alias: aliases.get(e.task_id ?? '') ?? '?', attempt: e.attempt ?? 0, op: e.op ?? 0, name: e.name ?? '' }))
-    .sort((x, y) => x.attempt - y.attempt || x.op - y.op);
+    .sort((x, y) => x.attempt - y.attempt || x.op - y.op || (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
   const knownErrors = new Set([...scenario.errorTypes, ...ENGINE_ERROR_TYPES]);
   const traces = buildTraces(recording.calls, { signatures, aliases, knownErrors });
   const tasks: Array<[string, Json]> = [];

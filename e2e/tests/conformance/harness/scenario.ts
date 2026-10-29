@@ -142,9 +142,15 @@ export function loadScenario(file: string): Scenario {
   const errorTypes = (raw.error_types ?? []) as string[];
   for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
     for (const [k, ins] of (list as JsonObject[]).entries()) {
-      const error = (isObject(ins.raises ?? null) ? (ins.raises as JsonObject).error : ins.error) as JsonObject | undefined;
-      if (isObject(error ?? null) && !errorTypes.includes(String(error!.type))) {
-        problems.push(`$.handlers.${task}[${k}]: error type ${String(error!.type)} is not in $.error_types`);
+      const members = Array.isArray(ins.steps) ? (ins.steps as JsonObject[]) : [ins];
+      for (const m of members) {
+        const error = (isObject(m.raises ?? null) ? (m.raises as JsonObject).error : m.error) as JsonObject | undefined;
+        if (isObject(error ?? null) && !errorTypes.includes(String(error!.type))) {
+          problems.push(`$.handlers.${task}[${k}]: error type ${String(error!.type)} is not in $.error_types`);
+        }
+      }
+      if (members.length > 1 && new Set(members.map((m) => m.name)).size !== members.length) {
+        problems.push(`$.handlers.${task}[${k}]: a group's steps need names of their own`);
       }
     }
   }

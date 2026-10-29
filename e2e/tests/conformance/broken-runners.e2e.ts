@@ -36,6 +36,7 @@ const cases = [
     reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\)/,
   },
   { defect: 'no-local-deadline', what: 'lets a hanging renewal keep its handler running', scenario: 'fencing/renewal-hangs', reads: /no handler of t1 ending lease_lost/ },
+  { defect: 'completion-ordered-seq', what: 'numbers concurrent steps in the order they finish', scenario: 'replay/parallel-steps', reads: /t1: checkpoints is/ },
   { defect: 'serial-worker', what: 'runs one handler at a time whatever its concurrency', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/ },
   { defect: 'ignore-cancel', what: 'ignores a cancellation a renewal reports', scenario: 'cancel/running-acknowledged', reads: /task t1 is running, not cancelled/ },
   {

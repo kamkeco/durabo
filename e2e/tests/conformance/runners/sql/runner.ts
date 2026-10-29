@@ -15,7 +15,7 @@ import {
   Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
-const SUPPORTS = ['step', 'sleep', 'complete', 'fail', 'block'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);
@@ -84,6 +84,45 @@ class UserError extends Error {
  */
 function profileError(cause: unknown, op?: number): UserError {
   return new UserError({ type: 'value_profile', message: (cause as Error).message }, false, op);
+}
+
+/** A step's outcome: its value as stored JSON text, or the error it raised; `live` when it ran in this attempt. */
+type StepOutcome = ({ ok: string } | { error: { type: string; message: string }; retryable: boolean }) & { live: boolean };
+
+/** A replay met another operation than the one the history has at `seq`: nondeterminism (step 6). */
+class Diverged extends Error {
+  readonly seq: number;
+  readonly kind: string;
+  readonly name: string;
+  readonly stored: StoredCheckpoint;
+  constructor(seq: number, kind: string, name: string, stored: StoredCheckpoint) {
+    super(`operation ${seq} diverged`);
+    this.seq = seq;
+    this.kind = kind;
+    this.name = name;
+    this.stored = stored;
+  }
+}
+
+/** A stored checkpoint the runner can't decode (step 6). */
+class Undecodable extends Error {
+  readonly seq: number;
+  readonly stored: StoredCheckpoint;
+  constructor(seq: number, stored: StoredCheckpoint) {
+    super(`operation ${seq} can't be decoded`);
+    this.seq = seq;
+    this.stored = stored;
+  }
+}
+
+/** A step's name, checked before the step takes its number (conformance/runner-protocol.md). */
+function checkName(ins: Instruction, op: number): string {
+  try {
+    return operationName(ins.name, 'name');
+  } catch (error) {
+    if (error instanceof ValueProfileError) throw profileError(error, op);
+    throw error;
+  }
 }
 
 /**
@@ -368,57 +407,73 @@ export class SqlRunner {
       };
       // Returning while recorded operations remain unreplayed is nondeterminism too (STATUS).
       const unreplayed = (): boolean => [...stored.keys()].some((k) => k >= seq);
+      // One step at seq `s`: replayed from its checkpoint, or run, encoded and checkpointed. Its
+      // value is the stored one, also when put_checkpoint found the seq taken (the first write wins).
+      const runStep = async (ins: Instruction, s: number, op: number): Promise<StepOutcome> => {
+        const name = ins.name as string;
+        const replay = stored.get(s);
+        if (replay !== undefined) {
+          if (replay.kind !== 'step' || replay.name !== name) throw new Diverged(s, 'step', name, replay);
+          const value = stepEnvelope(replay.value);
+          if (value === undefined) throw new Undecodable(s, replay);
+          return value.error !== undefined ? { error: value.error, retryable: true, live: false } : { ok: replay.ok ?? 'null', live: false };
+        }
+        await at('before_step', op, name);
+        const ran = await this.runStepBody(ins, attempt, lease, op, abort.signal); // reports its own effect
+        await at('after_effect', op, name);
+        if (!('value' in ran)) return { ...ran, live: true };
+        // The codec, apart from the body: a value the profile refuses fails the task (OI-12).
+        let text: string;
+        try {
+          text = encodeTagged(ran.value, 'returns') ?? 'null';
+        } catch (error) {
+          if (error instanceof ValueProfileError) throw profileError(error, op);
+          throw error;
+        }
+        const r = await this.putStep(lease, s, name, `{"ok":${text}}`, abort.signal, op);
+        await at('after_checkpoint', op, name);
+        return { ok: r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : text, live: true };
+      };
       for (const [op, ins] of instructions.entries()) {
         const name = typeof ins.name === 'string' ? ins.name : undefined;
         switch (ins.op) {
           case 'step': {
             const only = ins.on_attempts as number[] | undefined;
             if (only !== undefined && !only.includes(attempt)) break; // a nondeterministic handler
-            // Arguments are checked before the operation takes its number (conformance/runner-protocol.md).
-            try {
-              operationName(ins.name, 'name');
-            } catch (error) {
-              if (error instanceof ValueProfileError) throw profileError(error, op);
-              throw error;
-            }
+            checkName(ins, op);
             const s = seq++;
             await flush();
-            let outcome: { ok: string } | { error: { type: string; message: string }; retryable: boolean };
-            const replay = stored.get(s);
-            if (replay !== undefined) {
-              if (replay.kind !== 'step' || replay.name !== name) return this.diverged(lease, s, 'step', name!, replay);
-              const value = stepEnvelope(replay.value);
-              if (value === undefined) return this.undecodable(lease, s, replay);
-              outcome = value.error !== undefined ? { error: value.error, retryable: true } : { ok: replay.value };
-              if (value.error === undefined) values.push([name!, replay.ok ?? 'null']);
-            } else {
-              await at('before_step', op, name);
-              const ran = this.runStepBody(ins, attempt, lease, op); // reports its own effect
-              await at('after_effect', op, name);
-              if ('value' in ran) {
-                // The codec, apart from the body: a value the profile refuses fails the task (OI-12).
-                let text: string;
-                try {
-                  text = encodeTagged(ran.value, 'returns') ?? 'null';
-                } catch (error) {
-                  if (error instanceof ValueProfileError) throw profileError(error, op);
-                  throw error;
-                }
-                outcome = { ok: `{"ok":${text}}` };
-                const r = await this.putStep(lease, s, name!, outcome.ok, abort.signal, op);
-                if (r.status === 'exists') outcome = { ok: r.value }; // the first write wins
-                values.push([name!, r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : text]);
-                await at('after_checkpoint', op, name);
-              } else {
-                outcome = ran;
-              }
-            }
+            const outcome = await runStep(ins, s, op);
             if ('error' in outcome) {
               if (ins.caught === true) {
-                if (replay === undefined) pending = { seq: s, op, name: name!, error: outcome.error };
+                if (outcome.live) pending = { seq: s, op, name: name!, error: outcome.error };
                 continue;
               }
               throw new UserError(outcome.error, outcome.retryable, op);
+            }
+            values.push([name!, outcome.ok]);
+            break;
+          }
+          case 'group': {
+            // Steps run at once, as Promise.all or asyncio.gather runs them (review F12). Each takes
+            // its seq when the group calls it, in list order, before any of them runs (contract
+            // section 6, item 11), so the order they finish in changes nothing a replay meets.
+            const members = ins.steps as Instruction[];
+            for (const m of members) checkName(m, op);
+            const seqs = members.map(() => seq++);
+            await flush();
+            const settled = await Promise.allSettled(members.map((m, k) => runStep(m, seqs[k]!, op).catch((error: unknown) => {
+              if (error instanceof Stop && !abort.signal.aborted) abort.abort(error); // the other members stop too
+              throw error;
+            })));
+            // Nothing ends the attempt while a member still runs (item 9). Then a stop wins, then the
+            // first failure in list order.
+            const failed = settled.flatMap((r) => (r.status === 'rejected' ? [r.reason as unknown] : []));
+            if (failed.length > 0) throw failed.find((e) => e instanceof Stop) ?? failed[0];
+            for (const [k, r] of settled.entries()) {
+              const outcome = (r as PromiseFulfilledResult<StepOutcome>).value;
+              if ('error' in outcome) throw new UserError(outcome.error, outcome.retryable, op);
+              values.push([members[k]!.name as string, outcome.ok]);
             }
             break;
           }
@@ -489,6 +544,8 @@ export class SqlRunner {
       if (error instanceof Conflict) {
         return this.diverged(lease, error.seq, error.kind, error.name, (await this.loadCheckpoints(lease.taskId)).get(error.seq));
       }
+      if (error instanceof Diverged) return this.diverged(lease, error.seq, error.kind, error.name, error.stored);
+      if (error instanceof Undecodable) return this.undecodable(lease, error.seq, error.stored);
       throw error;
     }
   }
@@ -538,7 +595,7 @@ export class SqlRunner {
    * every invocation is counted (review F11). Returns the value it produced, still in the tagged
    * encoding (the codec runs apart from it), or the error it raised.
    */
-  runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number): { value: unknown } | { error: { type: string; message: string }; retryable: boolean } {
+  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, _signal?: AbortSignal): Promise<{ value: unknown } | { error: { type: string; message: string }; retryable: boolean }> {
     this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
     const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[] } | undefined;
     if (raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt))) {

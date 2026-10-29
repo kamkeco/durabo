@@ -71,6 +71,7 @@ A handler is a list of instructions run in order; a runner maps each onto the SD
 | `op` | Fields | What the handler does |
 |---|---|---|
 | `step` | `name`, `returns`, `raises`, `caught`, `on_attempts` | a durable step: its body reports an `effect`, then returns `returns`, or raises `raises.error` (`retryable`, default true) on the attempts in `raises.on_attempts` (all when absent). With `caught`, the handler catches the error and goes on. With `on_attempts`, the step exists only on those attempts: a nondeterministic handler, for replay scenarios |
+| `group` | `steps`: two or more `step` instructions (`name`, `returns`, `raises`) | run the steps at once, as `Promise.all` or `asyncio.gather` over durable steps. Each takes its sequence number when the group calls it, in list order, before any of them runs (contract section 6, item 11); the bodies may finish in any order, and a script holds them at kill points to choose one. The group waits for every step; then, if any raised, the handler raises the first failing step's error in list order. Kill points and effects of a member carry the group's `op` and the member's `name` |
 | `sleep` | `name`, `delay_ms` or `until`, `rejected` | a durable sleep. With `"rejected": "value_profile"` the SDK must refuse the duration or time; the handler catches that and goes on, and the refused operation takes no sequence number |
 | `complete` | `result`, or `echo`: `"payload"` or `"steps"` | return `result`; or the payload as the handler received it; or an object of every step's value by name, as returned live or replayed |
 | `fail` | `error`, `retryable`, `on_attempts` | raise `error` outside any step, on those attempts (all when absent; otherwise go on) |
@@ -95,7 +96,7 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `expect` | enqueue a task. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
 | `cancel` | `task`, `via`, `expect` (the status) | cancel a task |
 | `resume_task` | `task` | an administrator's `resume` |
-| `await_kill_point` | `runner`, `point`, `task`, `op`, `attempt`, `timeout_ms` | wait until the runner reports that kill point, and hold it there |
+| `await_kill_point` | `runner`, `point`, `task`, `op`, `name`, `attempt`, `timeout_ms` | wait until the runner reports that kill point, and hold it there (`name` tells a group's steps apart) |
 | `continue` | `runner` | let the held kill points go on |
 | `await_state` | `task`, `state`, `timeout_ms` | poll until the task is in that state |
 | `await_handler` | `runner`, `task`, `attempt`, `outcome`, `timeout_ms` | wait for a `handler_done` event |
