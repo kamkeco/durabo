@@ -288,7 +288,7 @@ How a job works:
 1. **Lock first:** `if not ripresa.tick_lock(<n>) then return ripresa.tick_skipped(ripresa.<job>_next_due(...)); end if;`, `n` from the table below.
 2. **Its deferred rows due again** (`ripresa.tick_deferred_due`), then **due work by index probe**, in due order, after the previous batch's key, past its deferred rows, locked `FOR NO KEY UPDATE SKIP LOCKED`. Never a scan that grows with the backlog or the history, and no recursion: a cascade moves one level per batch.
 3. **One set-based statement per slice,** driven by `ripresa.tick_batch`, `tick_next`, `tick_ok` and `tick_failed` on a `ripresa.tick_run`: a function like `ripresa.<job>_rows(p_ids uuid[], p_now timestamptz)`, in which a row's outcome never depends on the other rows of the batch. When it raises a row's own error, the runner retries the two halves, down to the single row, which it quarantines (`ripresa.quarantine_row`, T13) or reports and defers. A clean batch costs one scope; one bad row in 500 about twenty.
-4. **Report** with `ripresa.tick_report(...)`: the keys below, plus the job's own counters (`promoted`, `reaped`, …), named after what happened to the rows.
+4. **Report** with `ripresa.tick_report(...)`: the keys below, plus the job's own counters (`promoted`, `reaped`, …), named after what happened to the rows. Its `next_due_at` folds every row it deferred (`ripresa.tick_deferred_next(<n>)`). A job may skip that probe only while it had no deferred rows at its start and `deferred` and `locked` are still 0, which holds only if every deferral goes through `tick_next` and `tick_failed`. A job that calls `ripresa.tick_defer` itself, as `retention` does for history left and kept tasks, always folds it.
 
 ### Report
 

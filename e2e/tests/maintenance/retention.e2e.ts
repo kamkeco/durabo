@@ -2,7 +2,8 @@
 // rule is asked per candidate after its row is taken, and a kept task neither stops the ones after
 // it nor costs a recheck every tick; F9, a long history is deleted in chunks counted against the
 // batch bound; F13, the sweep visits only queues with finished tasks and honours the budget on
-// queues with nothing due.
+// queues with nothing due; R1, history a batch leaves is in next_due_at even when no counter
+// records it and the budget is too large for `more` to say so.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, lit } from '../claims/helpers.ts';
@@ -70,6 +71,57 @@ test.describe('retention', () => {
     expect(ticks).toBeGreaterThan(1);
     expect(await e.query('select 1 from ripresa.checkpoints where task_id = $1', [id])).toEqual([]);
     expect(await e.query('select 1 from ripresa.attempts where task_id = $1', [id])).toEqual([]);
+  });
+
+  test('history a clean batch leaves is due at once, and history another transaction holds in a second, with a budget too large for more to say so', async ({ db }) => {
+    const e = await Engine.open(db);
+    const history = async (queue: string, n: number) => {
+      await e.putQueue(queue, { retention_ms: 0 });
+      const id = await e.enqueue(queue, 'job', {});
+      const lease = await e.claimOne(queue);
+      await e.query(
+        `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+         select $1, g, 'step', 's', '{"ok": 1}', 1, ripresa.now() from generate_series(0, $2::int - 1) as g`,
+        [id, n],
+      );
+      await e.complete(lease);
+      return id;
+    };
+    const left = async (id: string) => (await e.query('select 1 from ripresa.tasks where id = $1', [id])).length > 0;
+    const tick = async () => {
+      const t = await e.tick(60_000);
+      const r = t.report.retention as { more: boolean; deleted: number; history: number; next_due_at: string | null };
+      return { r, due: t.next_due_at?.getTime(), dueIn: (t.report as Record<string, unknown>).due_in_ms };
+    };
+
+    // The review's reproduction: 2,000 checkpoints, a minute's budget. Every tick deletes a batch's
+    // worth, never stops on the budget, and reports what's left due now, the first tick included.
+    const long = await history('q', 2000);
+    let ticks = 0;
+    while ((await left(long)) && ticks < 10) {
+      ticks++;
+      const { r, due, dueIn } = await tick();
+      expect(r).toMatchObject({ more: false });
+      expect(r.history).toBeGreaterThan(0);
+      if (await left(long)) expect({ ticks, due, dueIn }).toEqual({ ticks, due: e.now.getTime(), dueIn: 0 });
+    }
+    expect(await left(long)).toBe(false);
+    expect(ticks).toBeGreaterThan(1);
+
+    // A checkpoint another transaction holds: the rest goes, and the task is due again in a second,
+    // not at the cursor's recheck a minute later.
+    const held = await history('held', 10);
+    const s = await db.session();
+    await s.query('begin');
+    await s.query('select 1 from ripresa.checkpoints where task_id = $1 and seq = 0 for update', [held]);
+    const first = await tick();
+    await s.query('rollback');
+    expect(first.r).toMatchObject({ more: false, deleted: 0 });
+    expect(await left(held)).toBe(true);
+    expect({ due: first.due, dueIn: first.dueIn }).toEqual({ due: e.now.getTime() + 1000, dueIn: 1000 });
+    await e.advance(1000);
+    expect((await tick()).r).toMatchObject({ more: false, deleted: 1 });
+    expect(await left(held)).toBe(false);
   });
 
   test('queues without finished tasks cost nothing, and a sweep over many queues with nothing due keeps to its budget', async ({ db }) => {

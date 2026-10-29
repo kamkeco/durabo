@@ -353,8 +353,10 @@ begin
     v_run.more := true;
   end if;
 
+  -- The deferred rows are always folded: retention defers rows no counter records (history left,
+  -- kept tasks), so the counters can't tell whether there are any (R1).
   return ripresa.tick_report(v_run,
-    least(v_next, case when not v_clear or v_run.deferred + v_run.locked > 0 then ripresa.tick_deferred_next(4) end,
+    least(v_next, ripresa.tick_deferred_next(4),
       (select k.expires_at from ripresa.idempotency_keys as k
        where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1)),
     jsonb_build_object('keys_expired', v_keys,
