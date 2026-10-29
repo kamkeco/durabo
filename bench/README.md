@@ -49,15 +49,18 @@ On the shared dev machine:
 
 ## The benchmarks
 
-| file | measures | default size | about |
+| file | measures | default size | took on the dev machine |
 |---|---|---|---|
 | `claims.py` | claim latency and buffers by backlog shape: fresh, behind 1 to 100 locked heads, drained (before and after VACUUM) | 10k, 100k and 1M pending | 4 min |
-| `drain.py` | drain throughput and per-call latency, by checkpoints per task (0, 3), workers (1, 8, 32) and claim batch (1, 10, 100) | 5,000 tasks per shape | 1 min |
+| `drain.py` | drain throughput, per-call latency, WAL and row versions per task, by checkpoints per task (0, 3), workers (1, 8, 32) and claim batch (1, 10, 100) | 5,000 tasks per shape | 2 min |
 | `enqueue.py` | `enqueue` (with and without an idempotency key) and `enqueue_many` (batches of 10, 100, 1,000) on 1 and 8 connections | 2,000 calls | 1 min |
-| `tick.py` | an idle tick (empty, and over 100k ready, 100k scheduled, 20k finished), and ticks over promote, reap and retention backlogs | 100k | 1.5 min |
-| `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 45 s |
+| `tick.py` | an idle tick (empty, and over 100k ready, 20k scheduled for tomorrow, 20k finished), and ticks over promote, reap and retention backlogs until each queue is clear | 100k | 2 to 5 min |
+| `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 40 s |
 | `wake.py` | wake-up latency: a stub until the notification branch (E07) merges; its docstring is the plan | | |
-| `gate.py` | the CI regression gate (below) | 2k and 100k pending | 35 s |
+| `gate.py` | the CI regression gate (below) | 2k and 100k pending | 20 to 40 s |
+
+The times grow with the machine's load: a run that's cut short (Ctrl-C or SIGTERM) still drops
+its database and releases the lock.
 
 Method, common to all:
 
@@ -71,9 +74,9 @@ Method, common to all:
   touches 2,211 buffers on a session's first call, 112 to 185 on the next five, and 73 from then on).
 - Shapes that need a given state of `ripresa.tasks` vacuum it explicitly and turn its autovacuum
   off for the run; throughput runs leave autovacuum on, as in production.
-- Backlogs are built through `enqueue_many`, 1,000 tasks a call on 4 connections. Only VACUUM,
-  `ALTER TABLE ... autovacuum_enabled`, relation sizes and reading task ids (to cancel them) touch
-  anything but the API.
+- Backlogs are built through `enqueue_many`, 1,000 tasks a call on 4 connections. Apart from
+  VACUUM, `ALTER TABLE ... autovacuum_enabled` and reads (statistics, relation sizes, WAL
+  positions, task counts, and task ids to cancel), everything goes through the API.
 
 ## Result files
 
