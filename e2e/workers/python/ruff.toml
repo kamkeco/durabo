@@ -1,0 +1,2 @@
+# The worker scripts follow the SDK's Ruff settings.
+extend = "../../../sdk/python/pyproject.toml"
