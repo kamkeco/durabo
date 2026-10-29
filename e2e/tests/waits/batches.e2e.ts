@@ -89,6 +89,43 @@ test.describe("a held prefix never starves tick's E06 jobs", () => {
       const [rest] = await ticker.query<{ report: Report }>(TICK_SQL);
       expect(rest!.report.cascade).toMatchObject({ cancelled: 33, dequeued: 33 });
     });
+
+    test(`${level}: queueing abandoned children never waits on a continue_as_new that hasn't committed`, async ({ db, sessions }) => {
+      const e = await Engine.open(db);
+      await e.enqueue('q', 'parent', {});
+      const p = await e.claimOne('q', { caps: [CAPS[0]] });
+      const kid = (await spawn(e, p, 0, 'spawn', 'child', {})).child_id as string;
+      // A timeout of 0 resolves at once and hands the open child to the cascade as an abandoned row.
+      expect((await waitTasks(e, p, 1, 'kids', [kid], 'all', 0)).status).toBe('resolved');
+      // Another session continues the parent as new, which queues the same child, and doesn't commit.
+      const continuer = await sessionAt(sessions, 'continuer', level);
+      await continuer.begin();
+      expect((await continueAsNew(continuer, p, {})).status).toBe('continued');
+      // The cascade passes over the abandoned row, whose owner the continuer holds, instead of waiting
+      // for the continuer's uncommitted entry: it returns while the continuer is still open (a lock
+      // wait would fail it with 55P03).
+      const ticker = await sessionAt(sessions, 'ticker', level);
+      await ticker.query("select set_config('lock_timeout', '5s', false)");
+      const cascade = (budget: string) =>
+        ticker.query<{ r: Record<string, unknown>; now: Date }>(
+          `select ripresa.tick_cascade(ripresa.now(), clock_timestamp() + interval '${budget}', 30) as r, ripresa.now() as now`,
+        );
+      const [held] = await cascade('10 milliseconds');
+      expect(held!.r).toMatchObject({ queued: 0, cancelled: 0, dequeued: 0, errors: 0, quarantined: 0 });
+      // The abandoned row is left whole, its cursor where it was, and the job is due again at once.
+      expect(await e.query('select next_idx from ripresa.abandoned')).toEqual([{ next_idx: 0 }]);
+      expect(Date.parse(held!.r.next_due_at as string)).toBe(held!.now.getTime());
+      expect(await stateOf(e, kid)).toBe('ready');
+      await continuer.commit();
+      // Once the continuer commits, the child is cancelled once, whichever producer queued it.
+      const [after] = await cascade('10 seconds');
+      expect(after!.r).toMatchObject({ cancelled: 1, dequeued: 1, errors: 0, quarantined: 0 });
+      expect(await stateOf(e, kid)).toBe('cancelled');
+      expect(await e.one('select (select count(*)::int from ripresa.abandoned) as abandoned, (select count(*)::int from ripresa.cancel_queue) as queued')).toEqual({
+        abandoned: 0,
+        queued: 0,
+      });
+    });
   }
 });
 

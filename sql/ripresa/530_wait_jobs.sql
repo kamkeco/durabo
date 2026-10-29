@@ -8,7 +8,11 @@
 -- lock: every row a batch writes, including the parent a cancelled child's final transition
 -- writes, is locked SKIP LOCKED first, and a row another transaction holds is skipped before the
 -- batch's limit counts it, so held work never starves the work after it; it's left for the next
--- call. The whole fast path of
+-- call. Nor does an insert wait on another transaction's uncommitted insert or delete of the same
+-- key: every unique key they write is a fresh uuidv7 (abandoned, maintenance_errors) or belongs to
+-- a task whose row the batch holds, and every other writer of that key holds that row until it
+-- commits (a checkpoint or a wait's records: the waiting task's row; a cancel_queue entry: the
+-- queued task's parent, the owner of the abandoned row it comes from). The whole fast path of
 -- one call runs in a single subtransaction; if it raises, its work is rolled back and one batch is
 -- redone one unit at a time, each in its own subtransaction (at most p_subxacts in all, counting
 -- the fast path's and every handler's),
@@ -351,8 +355,15 @@ begin
 end $$;
 
 -- Queues in cancel_queue the unfinished children that timed-out waits abandoned (ripresa.abandoned),
--- oldest first, a bounded chunk at a time, each abandoned row locked SKIP LOCKED: at most p_budget
--- rows written, each queued child and each abandoned row's update (its cursor) or delete counted.
+-- oldest first, a bounded chunk at a time: at most p_budget rows written, each queued child and
+-- each abandoned row's update (its cursor) or delete counted. Each abandoned row is locked SKIP
+-- LOCKED, then its owner's row, SKIP LOCKED too (the queue's order: the job's own row, then the
+-- task's). The children are the owner's, and every other transaction that inserts or deletes
+-- their entries holds the owner's row until it commits (continue_as_new, through its lease; the
+-- cascade's dequeue, which locks each queued task's parent), so once it's held here the insert
+-- can't wait on an uncommitted entry for the same task. An abandoned row whose owner another
+-- transaction holds is passed over whole, its cursor unchanged, for a later call (the job stays
+-- due); an owner that's gone leaves nobody else to queue its children.
 create function ripresa.expand_abandoned(p_budget int, out o_queued int, out o_rows int)
 language plpgsql
 as $$
@@ -367,6 +378,8 @@ begin
            order by a.queued_at, a.id
            for update skip locked loop
     exit when o_rows + 2 > p_budget;
+    perform 1 from ripresa.tasks as t where t.id = r.owner_id for no key update skip locked;
+    continue when not found and exists (select 1 from ripresa.tasks as t where t.id = r.owner_id);
     v_take := least(cardinality(r.children) - r.next_idx, p_budget - o_rows - 1);
     insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
     select t.id, 'abandoned', r.owner_id, ripresa.fence_now()
