@@ -3,6 +3,7 @@
 // cancellation and retries.
 
 import { expect, test } from '../../fixtures/index.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { dbNow, enqueue, fxSummary, seconds, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 test.describe('python sdk: worker', () => {
@@ -92,7 +93,9 @@ test.describe('python sdk: worker', () => {
     expect(await fxSummary(fx, fatal)).toEqual({ 'fails/done@1': 1 });
     expect((await taskRow(db, retried)).error).toMatchObject({ type: 'RuntimeError', message: 'boom' });
     expect((await taskRow(db, fatal)).error).toMatchObject({ type: 'NonRetryable' });
-    expect(worker.output()).toMatch(/WARNING ripresa\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/);
-    expect(worker.output()).toMatch(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2/);
+    // The worker logs a failure after recording it, so the log can trail the task's state.
+    await worker.waitForLine(/ERROR ripresa\.worker: task \S+ failed for good on attempt 2/);
+    const retry = /WARNING ripresa\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/;
+    await waitUntil(() => (retry.test(worker.output()) ? true : undefined), 'the first failure and its traceback in the log', { timeoutMs: 10_000 });
   });
 });
