@@ -104,7 +104,7 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `await_handler` | `runner`, `task`, `attempt`, `outcome`, `timeout_ms` | wait for a `handler_done` event |
 | `await_call` | `runner`, `call`, `blocked`, `timeout_ms` | wait for the runner's next such call on the wire to be answered; with `blocked`, until it waits on a lock |
 | `advance_clock`, `set_clock` | `ms`, `at` | move the database clock for the suite and every runner connection; returns once every idle runner connection has confirmed the new time (a busy one takes it as soon as it is idle) |
-| `tick` | | call `tick` on the suite's session |
+| `tick` | | call `tick` on the suite's session, again until no job reports `more` |
 
 Kill points a script waits for are armed from the start, so a runner that gets there before the script does is held anyway. Every wait has a deadline (30 s by default) and a failed step ends the script; the history is still read, so the failure shows what happened.
 

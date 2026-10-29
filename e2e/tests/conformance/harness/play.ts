@@ -337,7 +337,13 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       locker = undefined;
     },
     tick: async () => {
-      await session.query('select * from ripresa_v1.tick()');
+      // A job's share of one tick is bounded, so tick until no job reports more (STATUS, tick jobs).
+      for (let k = 0; k < 50; k++) {
+        const { rows } = await session.query<{ report: Record<string, unknown> | null }>('select report from ripresa_v1.tick()');
+        const more = Object.values(rows[0]?.report ?? {}).some((job) => job !== null && typeof job === 'object' && (job as { more?: unknown }).more === true);
+        if (!more) return;
+      }
+      throw new Error('tick: a job still reports more after 50 ticks');
     },
   };
 
