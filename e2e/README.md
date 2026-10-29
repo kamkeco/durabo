@@ -343,6 +343,21 @@ failed scenario whose session still holds a lock tears down at once, although th
 that session only after the invariants fixture, and `watch.stop()` returns within about 9 s even
 with every connection in a blackhole.
 
+### `python`: Python SDK workers and scripts
+
+```ts
+test('a step runs once', async ({ db, fx, python }) => {
+  const worker = await python.worker(['--queues', 'fencing', '--lease', '2']); // ready once claiming
+  const run = await python.run('producer.py', ['tx']);                          // to completion
+  worker.pause();                                                               // a procs process
+});
+```
+
+It runs the scripts in `e2e/workers/python` with the SDK's own virtualenv (`sdk/python/.venv`, made
+with `uv sync` on first use) through `procs`, with `RIPRESA_DSN` set to `db.url` and `FX_URL` to
+`fx.url`. `tasks.py` records effects as `<task_id>/<step>`, with the epoch as the attempt. Pass
+`{ python: '3.10' }` to run a script on another Python, in its own virtualenv under `e2e/.e2e`.
+
 ### Randomised scenarios
 
 ```ts

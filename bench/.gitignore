@@ -1,0 +1,3 @@
+# Ad-hoc runs. Results that documents cite are copied under docs/performance/results/.
+results/
+.venv/

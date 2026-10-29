@@ -1,0 +1,203 @@
+# Performance envelope: first draft
+
+> **Draft, and not certified.** These numbers come from a laptop shared by several builders, with
+> a 1-minute load average of 13 to 33 on 8 cores while they ran. They show the shape of the costs
+> and where the limits are, not what to promise. The envelope that gets published comes from E16's
+> reference environment (see the last section).
+
+## Where the numbers come from
+
+- **Engine:** `main` at 4ae6d86 (engine SQL hash `4fbc499eb62c4d05`), driven through its SQL API
+  (`ripresa_v1.*`) by the benchmark suite in [`bench/`](../../bench/README.md). No SDK was involved.
+- **Machine:** Apple M2 (8 cores), 16 GiB, macOS (Darwin 25.6).
+- **Server:** PostgreSQL 17.11 on 127.0.0.1:55442, the durable server: `fsync`,
+  `synchronous_commit` and `full_page_writes` on, `shared_buffers` 512MB, `max_connections` 200,
+  `wal_sync_method` `open_datasync`, which on macOS doesn't flush the drive's cache, so commits cost
+  less here than with a real flush on Linux.
+- **Runs:** one at a time under the bench lock, each in a database of its own, dropped afterwards.
+  The files are in [`results/2026-10-29/`](results/2026-10-29/README.md), rendered there as
+  tables with each run's load average; every number below names its file.
+- **Reading them:** buffer counts don't depend on the machine's load and repeat to within 2
+  buffers between runs; medians wobble; p99s and throughput follow the load (two drain runs five
+  minutes apart differed by up to 2.7×).
+
+## Against the exit criteria
+
+HANDOFF's exit criteria for the SQL core, and the targets the epics add:
+
+| criterion | target | today, on the dev machine | verdict |
+|---|---|---|---|
+| Claim p50 at 1M pending (HANDOFF, E04) | under 2 ms | **1.22 ms** (fresh backlog, limit 1, 300 calls, load 33); 54 buffers, against 46 at 10k [claims] | met here; to certify |
+| Claim p50 at 0, 10k and 1M pending (E04) | under 2 ms | 1.85 ms at 10k, 1.35 ms at 100k, 1.22 ms at 1M [claims]; 0 not measured separately (the gate's 2k backlog: 42 buffers [gate]) | met here; to certify |
+| Claim p99 at the same sizes (E04) | under 10 ms | 55 ms at 10k, 21 ms at 100k, 16 ms at 1M [claims] | not met here: the p99s follow the load (the buffers don't move), so only the reference environment can tell |
+| Recovery after a killed worker (HANDOFF) | within the lease plus 1 s | 1 s lease: p50 1,015 ms, worst 1,031 ms; 3 s lease: p50 3,023 ms, worst 3,035 ms; 16 of 16 trials within [recovery] | **met**, with a ticker that follows `next_due_at` and a 100 ms claim poll |
+| Wake-up p99 (HANDOFF, E07) | under 20 ms | not measurable: `main` has no notifications | open: [`bench/wake.py`](../../bench/wake.py) is a stub with the method |
+| Stale checkpoint commits under fault injection (HANDOFF) | none | a correctness property: the e2e fencing tests check it, not the benchmarks | outside this suite |
+| Idle `tick` with 1M pending and 1M finished (E05) | under 1 ms | p50 1.79 ms empty and 2.22 ms over 100k ready, 100k scheduled and 20k finished (load 15); 73 and 79 buffers [tick A] | not met here, and not yet at E05's sizes; the buffer count stays flat |
+| Every drain shape against Absurd and pgtask (E16) | at least as fast as the faster of the two, same hardware | Ripresa's numbers are below; the research numbers come from a 2-vCPU VM, not this machine | can't be judged yet |
+| A gated number regressing more than 10% fails CI (E16) | | the `bench-gate` job ([`bench/README.md`](../../bench/README.md#the-ci-regression-gate)) | in place; not yet run on GitHub |
+
+[claims] `20261029T145421-claims.json`; [gate] `20261029T153248-gate.json`;
+[recovery] `20261029T145934-recovery.json`; [tick A] `20261029T150924-tick.json`.
+
+## The numbers
+
+### Claims
+
+`20261029T145421-claims.json` (load 15 to 33). Every claim ran in a transaction that was rolled
+back, so it measures the same backlog each time; buffers are per call, nested statements included.
+
+| shape | 10k pending | 100k pending | 1M pending |
+|---|---|---|---|
+| fresh, limit 1 | 1.85 ms p50, 55 ms p99, 46 buffers | 1.35 ms, 21 ms, 56 buffers | 1.22 ms, 16 ms, 54 buffers |
+| fresh, limit 10 | 4.80 ms, 447 buffers | 6.40 ms, 549 buffers | 3.72 ms, 525 buffers |
+| behind 1 locked head | 0.98 ms, 55 buffers | 1.25 ms, 67 buffers | 1.51 ms, 65 buffers |
+| behind 10 locked heads | 1.41 ms, 136 buffers | 1.38 ms, 167 buffers | 2.07 ms, 164 buffers |
+| behind 50 locked heads | 3.34 ms, 494 buffers | 2.61 ms, 602 buffers | 4.14 ms, 603 buffers |
+| behind 100 locked heads (gives up, no rows) | 3.03 ms, 897 buffers | 3.59 ms, 1,090 buffers | 6.38 ms, 1,096 buffers |
+| after a drain of 1k / 10k / 20k, before VACUUM | 1.24 ms, 65 buffers | 2.16 ms, 178 buffers | 1.42 ms, 313 buffers (first call 6.6 ms) |
+| the same after VACUUM | 1.32 ms, 50 buffers | 0.83 ms, 54 buffers | 0.95 ms, 54 buffers |
+
+- **The cost is constant in the backlog.** From 10k to 1M pending a claim touches 46 to 56 buffers;
+  each extra level of the ready index adds about one buffer per probe. The gate measures the same
+  growth from 2k to 100k: 48 over 42 buffers, 1.14, and a p50 ratio of 1.03.
+- **A claim pays for what it takes and what it steps over:** a batch of 10 costs about ten times
+  one, and each locked head costs about 10 buffers, up to the cap of 100 heads (1,096 buffers,
+  6.4 ms at 1M).
+- **Dead entries cost until vacuum.** After 20k tasks were drained from the head of a 1M backlog,
+  the first claim took 6.6 ms and the next ones touched 313 buffers (6× fresh); VACUUM, 247 ms on
+  the 450 MiB table, brought it back to 54.
+- **A claim that gives up returns no rows**, so the `more = true` meant to make the caller retry at
+  once reaches nobody: with 100 locked heads the caller sees an empty queue (see "For the
+  coordinator" in the report).
+
+### Drain throughput
+
+`20261029T150144-drain.json` (load 14 to 26), 5,000 tasks per shape, every call committing on its
+own: claim, `checkpoints()` and `put_checkpoint` per step when there are steps, then `complete`.
+The earlier run of the same matrix, `20261029T145532-drain.json`, is in brackets.
+
+| checkpoints | workers | batch | tasks/s | claim p50 / p99 | WAL per task |
+|---|---|---|---|---|---|
+| 0 | 1 | 1 | 99 (256) | 1.9 / 77 ms | 2.2 KB |
+| 0 | 8 | 1 | 1,547 (1,597) | 1.3 / 38 ms | 2.2 KB |
+| 0 | 32 | 1 | 815 (2,222) | 8.4 / 208 ms | 2.3 KB |
+| 0 | 1 | 10 | 641 (436) | 3.4 / 11 ms | 2.1 KB |
+| 0 | 8 | 10 | 2,720 (1,645) | 5.0 / 77 ms | 2.4 KB |
+| 0 | 32 | 10 | 1,131 (3,851) | 38 / 448 ms | 2.6 KB |
+| 0 | 8 | 100 | 2,170 (4,637) | 29 / 166 ms | 2.5 KB |
+| 3 | 8 | 1 | 1,429 (1,931) | 0.7 / 10 ms | 3.4 KB |
+| 3 | 32 | 1 | 1,409 (1,572) | 1.2 / 116 ms | 3.4 KB |
+| 3 | 8 | 10 | 1,293 (1,573) | 4.4 / 87 ms | 3.5 KB |
+
+- **What a task writes:** three versions of its task row (the claim, then `complete`'s update of
+  the result and its move out of running; one of the three is HOT when the page has room), a lease
+  row inserted and deleted, and an attempt inserted and updated (HOT); each checkpoint adds a row
+  and about 380 bytes of WAL. `complete` writing the row twice is worth folding into one
+  update: a row version, its index entries and its WAL per task.
+- **Scaling:** 8 workers drain 6 to 16 times as fast as one, and batches of 10 help; 32 workers
+  on 8 busy cores do no better than 8, sometimes worse.
+- **Against the research numbers** (a 2-vCPU VM, so not comparable): pgtask drained 181, 379, 309,
+  1,095, 219 and 230 tasks/s on `p2_throughput.py`'s six shapes, and Absurd with its index fix
+  219, 376, 417, 2,685, 413 and 434. E16's comparison needs all three on the reference
+  environment.
+
+### Enqueue
+
+`20261029T145628-enqueue.json` (load 17 to 21).
+
+| call | connections | per call p50 / p99 | tasks/s |
+|---|---|---|---|
+| `enqueue` | 1 | 0.71 / 8.4 ms | 846 |
+| `enqueue` | 8 | 0.49 / 15 ms | 6,177 |
+| `enqueue` with an idempotency key | 1 | 1.23 / 24 ms | 422 |
+| `enqueue_many`, 10 a call | 1 | 2.96 / 12 ms | 2,810 |
+| `enqueue_many`, 100 a call | 1 | 14.0 / 34 ms | 6,586 |
+| `enqueue_many`, 1,000 a call | 1 | 174 / 351 ms | 5,586 |
+| `enqueue_many`, 100 a call | 8 | 31 / 368 ms | 13,546 |
+| `enqueue_many`, 1,000 a call | 8 | 705 / 1,578 ms | 10,499 |
+
+On one connection `enqueue_many` spends 140 to 175 µs per task, validating each item and inserting
+it in PL/pgSQL (11.2 buffers per task [gate]), so batching saves round trips and commits but not
+that; an idempotency key adds its reservation row and about 0.5 ms. Wake arming will add its
+trigger to this path, and STATUS asks E16 to measure its per-row cost on `enqueue_many(1000)`.
+
+### tick
+
+Two runs: [tick A] `20261029T150924-tick.json` at a load average of about 15, and [tick B]
+`20261029T152920-tick.json` at about 30. Every tick is `tick(null, 100)`, a 100 ms budget.
+
+| shape | tick A | tick B |
+|---|---|---|
+| idle, empty database | 1.79 ms p50, 6.0 ms p99, 73 buffers | 3.30 ms, 128 ms, 73 buffers |
+| idle, 100k ready, 100k (B: 20k) scheduled for later, 20k finished | 2.22 ms, 6.2 ms, 79 buffers | 3.83 ms, 126 ms, 77 buffers |
+| promote 100k due tasks | 55,900 rows/s; 16 ticks of 112 ms p50 | 13,100 rows/s; 43 ticks of 130 ms |
+| reap 20k expired leases | 19,900 rows/s; 8 ticks of 120 ms | 842 rows/s; 50 ticks of 496 ms |
+| delete 20k finished tasks | 29,800 rows/s (19,900 of them, see the results' notes) | 5,800 rows/s; 21 ticks |
+
+- **Idle cost is flat in the backlog** (73 to 79 buffers; the gate's idle tick over 100k ready
+  tasks alone is 51). `tick` doesn't force generic plans as the claim does, so each session's
+  first six ticks plan afresh: 2,211 buffers on the first call, 112 to 185 on the next five, then
+  73 (an empty database on the test server; buffer counts don't depend on the server). Workers
+  keep their sessions, so it's paid once per connection.
+- **The budget holds to about one batch when the machine is calm** (tick A's longest job, 154 ms),
+  not under load: in tick B a reap tick ran for 1,167 ms and a promote tick for 486 ms. Promotion
+  costs about 14 buffers per task [gate].
+- **A batch the budget cuts short defers what's left by a second**, labelled `history` in
+  retention even when the tasks have none, so a tick can report nothing processed and a
+  `next_due_at` a second away while rows are due. It only delays maintenance.
+
+### Recovery
+
+`20261029T145934-recovery.json` (load 13 to 14). A victim claims a task and is killed with SIGKILL
+as soon as its claim returns; a survivor ticks when `next_due_at` says (at least every second,
+from a random phase) and claims every 100 ms, and at once after a tick that reaped.
+
+| lease | recovery p50 / worst | past the lease, p50 / worst | within the lease plus 1 s |
+|---|---|---|---|
+| 1 s | 1,015 / 1,031 ms | 15 / 31 ms | 8 of 8 |
+| 3 s | 3,023 / 3,035 ms | 23 / 35 ms | 8 of 8 |
+
+The overshoot is the survivor's timer firing late, one tick and one claim. It depends on the SDK's
+ticker following `next_due_at`: a ticker on a fixed period adds up to that period. The gate's
+worst of three trials was 98 ms at a load of 30 [gate].
+
+## What runs out first
+
+In the order this machine hit them:
+
+1. **CPU.** Every call is PL/pgSQL, and the drain stopped scaling at 8 workers on 8 cores already
+   busy with other work; 32 workers did worse. `enqueue_many` is bound by its 140 to 175 µs per
+   task. On a dedicated machine this moves, but the per-call CPU cost stays the first limit for
+   throughput.
+2. **Commits.** A task costs at least two commits (claim and `complete`) and one more per
+   checkpoint, so one worker's rate is bounded by round trips and commit latency (about 2 ms per
+   call here under load). macOS doesn't flush the drive's cache on commit; on Linux with real
+   flushes commit latency matters more, and claiming in batches and group commit are the levers.
+3. **Vacuum.** Each task leaves five dead row versions: three of its task row (two of them
+   non-HOT, so with entries in every index of `ripresa.tasks`), a lease row and an attempt version.
+   At 2,000 tasks/s that's 10,000 dead tuples a second, and a claim stays constant only while
+   vacuum keeps the ready index clean (20k dead entries: 6× the buffers until VACUUM). The
+   aggressive per-table autovacuum settings run on a 1M-row table after about 11,000 dead rows,
+   about every second at that rate.
+4. **WAL volume.** 2.1 to 3.5 KB per task: 4 to 7 MB/s at 2,000 tasks/s, which didn't limit
+   anything here.
+5. **Connections.** Not reached: 32 workers and a ticker on `max_connections` 200. Each worker holds
+   one connection, and the `tick` and claim paths need no more.
+6. **Locked heads.** Each locked head a claim steps over costs about 10 buffers, bounded by the
+   100-head cap; under heavy claim contention that's the claim's worst case (6.4 ms at 1M here).
+
+## What's left for the reference environment
+
+- Fixed instance types for published numbers (E16), on Linux with real commit flushes, and a quiet
+  machine, so p99s mean something: E04's claim p99, the 32-way claim p99 STATUS asks for, and the
+  idle tick.
+- Claims at 10M pending, and the idle tick at E05's sizes (1M pending, 1M finished).
+- Absurd and pgtask on the same hardware with `p2_throughput.py`'s shapes (the research scripts
+  are in `research/`), for E16's comparison.
+- Wake-up latency once E07 merges (`bench/wake.py`), with wake arming's cost on
+  `enqueue_many(1000)` and on one shard under contention.
+- The rest of E16's list, not built yet: retention cost at scale, payload sizes, many queues, hot
+  keys, and bloat under long-running snapshots.
+- The CI gate's first run on GitHub's PostgreSQL 17 service: if its buffer counts differ from the
+  dev machine's, the baseline is rewritten from that run's artifact.
