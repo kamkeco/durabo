@@ -40,6 +40,9 @@
 (*                  claiming again (NoLostWakeup)                          *)
 (*   "earlyarm"     the worker's LISTEN commits at any later point, after  *)
 (*                  its arm and recheck if so (NoLostWakeup)               *)
+(*   "nolock"       the producer looks at the arm and keeps nothing, so a  *)
+(*                  worker can arm between its decision and its commit     *)
+(*                  (NoLostWakeup)                                         *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -53,7 +56,7 @@ CONSTANTS
 
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
-ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm"}
+ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -244,6 +247,10 @@ Decide(p) ==
               /\ pnotify' = [pnotify EXCEPT ![p] =
                                IF Iso = "rc" THEN armHolder # NoOne ELSE psnap[p]]
               /\ shared' = shared \cup {p}
+         [] Variant = "nolock" ->
+              \* a momentary look at the arm: nothing kept to the commit
+              /\ pnotify' = [pnotify EXCEPT ![p] = armHolder # NoOne]
+              /\ shared' = shared
          [] OTHER ->
               IF armHolder # NoOne
               THEN pnotify' = [pnotify EXCEPT ![p] = TRUE] /\ shared' = shared
