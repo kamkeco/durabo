@@ -50,6 +50,8 @@
 (*                  (NoCrossWait)                                          *)
 (*   "workerwaits"  workers wait for the arm (pg_advisory_lock) while      *)
 (*                  producers hold it shared (NoCrossWait)                 *)
+(*   "keeparmed"    a woken sentinel keeps the arm while it claims and     *)
+(*                  works, and unlocks after its task (ArmedMeansIdle)     *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -64,7 +66,8 @@ CONSTANTS
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
-                    "producerexclusive", "producerwaits", "workerwaits"}
+                    "producerexclusive", "producerwaits", "workerwaits",
+                    "keeparmed"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -139,18 +142,21 @@ ListenCommit(w) ==
     /\ UNCHANGED <<wpc, inbox, armHolder, covered, work>> /\ UNCHANGED pvars
 
 \* One claim statement (FOR UPDATE SKIP LOCKED): one item committed before
-\* its snapshot, or nothing.
+\* its snapshot, or nothing. (Only "keeparmed" claims while holding the arm,
+\* and sleeps again on it when the claim finds nothing.)
 Claim(w) ==
     /\ wpc[w] = "claim"
     /\ IF Ready # {}
        THEN \E i \in Ready : work' = [work EXCEPT ![i] = "claimed"] /\ SetPC(w, "busy")
-       ELSE work' = work /\ SetPC(w, "arm")
+       ELSE work' = work /\ SetPC(w, IF armHolder = w THEN "sleep" ELSE "arm")
     /\ UNCHANGED <<listening, inbox, armHolder, covered>> /\ UNCHANGED pvars
 
+\* (Only "keeparmed" holds the arm here, and unlocks it now.)
 Finish(w) ==
     /\ wpc[w] = "busy"
     /\ SetPC(w, "claim")
-    /\ UNCHANGED <<listening, inbox, armHolder, covered, work>> /\ UNCHANGED pvars
+    /\ armHolder' = IF armHolder = w THEN NoOne ELSE armHolder
+    /\ UNCHANGED <<listening, inbox, covered, work>> /\ UNCHANGED pvars
 
 \* pg_try_advisory_lock on the arm key: exclusive, never waits. It fails
 \* while producers hold the key shared or another worker holds the arm.
@@ -212,9 +218,12 @@ HandOver(w, from, to) ==
 Wake(w) ==
     /\ wpc[w] = "sleep" /\ inbox[w]
     /\ inbox' = [inbox EXCEPT ![w] = FALSE]
-    /\ IF armHolder = w
-       THEN armHolder' = NoOne /\ covered' = covered /\ SetPC(w, "disarm")
-       ELSE armHolder' = armHolder /\ covered' = covered \ {w} /\ SetPC(w, "claim")
+    /\ CASE armHolder = w /\ Variant = "keeparmed" ->
+              armHolder' = armHolder /\ covered' = covered /\ SetPC(w, "claim")
+         [] armHolder = w ->
+              armHolder' = NoOne /\ covered' = covered /\ SetPC(w, "disarm")
+         [] OTHER ->
+              armHolder' = armHolder /\ covered' = covered \ {w} /\ SetPC(w, "claim")
     /\ UNCHANGED <<listening, work>> /\ UNCHANGED pvars
 
 Worker(w) ==
