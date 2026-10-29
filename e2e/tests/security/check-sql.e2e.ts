@@ -460,6 +460,8 @@ test('check-sql allows only listed functions and operators, in every clause, and
     // ... and, as positive controls, the same clauses with what the list allows, and set_privilege
     // as the install writes it.
     [fn('rv_safe', 'p text', 'text', "select pg_catalog.lower(p) where pg_catalog.length(p) > 0 and p ~ '^[a-z]' order by 1 limit 1"), []],
+    // array_fill, as waits' cascade calls it (530_wait_jobs.sql): one value repeated.
+    [fn('rv_safe_fill', 'p text[]', 'text[]', "select array_fill('abandoned'::text, array[cardinality(p)]) || p"), []],
     ["create index rv_safe_index on ripresa.rv_table (pg_catalog.lower(a)) where b <> '';", []],
     [privilege('v_role text; v_target text;', "execute format('revoke %s on %s from %s cascade', p_privilege, v_target, v_role)"), []],
   ];

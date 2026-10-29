@@ -88,6 +88,7 @@ function to_char              formats a number or timestamp as text
 function uuid_send            a uuid's binary representation
 
 # Arrays and sets.
+function array_fill           an array of one value repeated, to the dimensions given (waits' cascade)
 function array_ndims          an array's number of dimensions
 function array_position       where a value first appears in an array
 function array_remove         an array without a value
