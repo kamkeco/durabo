@@ -9,10 +9,10 @@
 # reads nothing a value names beyond its own arguments. An entry allows every pg_catalog overload of
 # its name, so a name with an overload that runs SQL or reads what a value names can't be listed.
 # The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules,
-# ws/notify-security and ws/python-r5 (E08); add an entry only with the code that needs it, never an evaluator (NEVER in
-# check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath, the cursor and dblink
-# families, large objects and file readers). set_config is checked further: a literal setting name,
-# never search_path.
+# ws/notify-security and ws/python-r5 (E08); add an entry only with the code that needs it, never
+# an evaluator (NEVER in check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath,
+# the cursor and dblink families, large objects and file readers). set_config is checked further: a
+# literal setting name, never search_path.
 
 # Comparisons, arithmetic and the text, array and jsonb operators: each overload a built-in
 # function of its operand types, which only computes a value.
