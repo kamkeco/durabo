@@ -155,6 +155,16 @@ async def cancelled_with_work(ctx: Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+@app.task("gil_holder", queue="work")
+async def gil_holder(ctx: Context, p: dict[str, Any]) -> int:
+    """At its first attempt, one C call that never releases the GIL, for hours: neither the renewer
+    nor the watchdog can run, so faulthandler's thread ends the process."""
+    fx(ctx, "gil", "start", fenced=False)
+    if ctx.epoch == 1:
+        sum(range(10**14))
+    return ctx.epoch
+
+
 @app.task("pause", queue="work")
 async def pause(ctx: Context, p: dict[str, Any]) -> int:
     """Holds its lease for ``secs``."""

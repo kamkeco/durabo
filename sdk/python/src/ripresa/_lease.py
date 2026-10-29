@@ -17,6 +17,13 @@ hangs on the network can stop a lease from being renewed or a handler from being
   the renewal socket when a call has been in flight longer than its timeout, which unblocks the
   renewer whatever the kernel's TCP timeouts are.
 
+C code that holds the GIL (a long computation in an extension) stops both threads. As a backstop,
+the watchdog arms ``faulthandler.dump_traceback_later(..., exit=True)`` for half the margin after
+the earliest moment it would end the process itself: if it can't run by then, faulthandler's own
+thread, which needs no GIL, dumps every thread's traceback (files, lines and functions, no values)
+to stderr and ends the process with status 1. That takes over the process's one faulthandler
+timer while user code runs.
+
 A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
 a cancellation, a shutdown past its grace) or ending (it suspends, its handler has settled, it is
 quarantined: the worker aborts the attempt's other work then), or a step body was given up by its
@@ -26,10 +33,12 @@ process exits at once with ``EXIT_KEEPER_FAILED``: nothing would renew or fence 
 
 from __future__ import annotations
 
+import faulthandler
 import json
 import os
 import queue
 import socket
+import sys
 import threading
 import time
 import uuid
@@ -241,6 +250,8 @@ class Keeper:
         self._in_flight_since: float | None = None
         self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
         self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
+        self._backstop_at: float | None = None  # when faulthandler ends the process, if armed
+        self._no_backstop = False  # arming it failed once: not tried again
         self._logs: queue.SimpleQueue[tuple[int, str, tuple[Any, ...]]] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
@@ -373,8 +384,10 @@ class Keeper:
             now = time.monotonic()
             leases = self.snapshot()
             if self._stop.is_set() and not any(lease.running > 0 for lease in leases):
+                self._arm(None)
                 return
             wake = now + _TICK_S
+            exit_by: float | None = None  # the earliest moment the process must end, if any
             for lease in leases:
                 if not lease.held and lease.running <= 0:
                     with self._lock:
@@ -402,6 +415,9 @@ class Keeper:
                         for limit in (lease.expires, grace, given_up):
                             if limit is not None:
                                 wake = min(wake, limit)
+                                backstop = limit + deadline_margin(lease.lease_s) / 2
+                                exit_by = backstop if exit_by is None else min(exit_by, backstop)
+            self._arm(exit_by if self._stuck_handler == "exit" else None)
             since = self._in_flight_since
             if since is not None and since != cut_for and time.monotonic() - since > self._call_timeout:
                 cut_for = since
@@ -430,6 +446,30 @@ class Keeper:
                 50, "%s; stuck_handler='warn': it keeps running unguarded, and another worker may take the task over",
                 what,
             )  # fmt: skip
+
+    def _arm(self, at: float | None) -> None:
+        """Arms (or moves, or with None cancels) the faulthandler backstop: the process ends at
+        ``at`` if this thread can't end it by then."""
+        armed = self._backstop_at
+        if at is None:
+            if armed is not None:
+                self._backstop_at = None
+                faulthandler.cancel_dump_traceback_later()
+            return
+        if self._no_backstop or (armed is not None and abs(armed - at) < _TICK_S):
+            return
+        stderr = sys.__stderr__
+        try:
+            out: Any = stderr if stderr is not None and stderr.fileno() >= 0 else 2
+        except (AttributeError, OSError, ValueError):
+            out = 2
+        try:
+            faulthandler.dump_traceback_later(max(0.001, at - time.monotonic()), exit=True, file=out)
+        except Exception as exc:  # noqa: BLE001 - the watchdog itself still works
+            self._no_backstop = True
+            self._log(30, "can't arm the faulthandler backstop for C code holding the GIL: %s", describe(exc))
+            return
+        self._backstop_at = at
 
     def _log(self, level: int, message: str, *args: Any) -> None:
         """Logs from the watchdog without blocking it: the logging thread emits the record."""
@@ -465,8 +505,9 @@ def exit_now(message: str, status: int = EXIT_STUCK_HANDLER) -> NoReturn:
     """Logs ``message`` at CRITICAL and ends the process at once with ``status``: no cleanup, no
     ``finally`` blocks, no atexit handlers. Logging takes locks a stuck thread may hold (a full
     stderr pipe, say) and log handlers can raise, so a backstop thread exits 20 ms later whatever
-    happens."""
+    happens. The faulthandler backstop is cancelled first: this exit and its status win."""
     try:
+        faulthandler.cancel_dump_traceback_later()
         threading.Thread(target=_exit_after, args=(0.02, status), name="ripresa-exit", daemon=True).start()
         wlog.critical("%s", message)
     finally:

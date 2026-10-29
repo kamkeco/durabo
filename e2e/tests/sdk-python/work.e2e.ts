@@ -115,6 +115,22 @@ test.describe('python sdk: the lease keeper', () => {
     expect(a.output()).toMatch(/the lease keeper's ripresa-renewer thread failed \(RuntimeError: hostile log handler: lease renewal connected\); ending the process \(exit status 71\)/);
   });
 
+  test('C code holding the GIL past the local deadline: faulthandler ends the process with status 1 and a traceback', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    // STATUS, SDK round 3: the watchdog can't run while C code holds the GIL; its backstop can.
+    const a = await python.worker(WORKER, { name: 'worker-a' });
+    const id = await enqueue(db, 'work', 'gil_holder', {});
+    await waitForEffect(fx, id, 'gil', { phase: 'start', attempt: 1 });
+    const status = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(status.code).toBe(1);
+    expect(a.output()).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+    expect(a.output()).toMatch(/File ".*tasks_work\.py", line \d+ in gil_holder/);
+    expect(a.output()).not.toContain('CRITICAL');
+    // No outcome was written: the lease expires, and another worker runs the task.
+    await python.worker(WORKER, { name: 'worker-b' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
+  });
+
   test('a log handler that raises on the watchdog\'s messages can\'t stop it from ending the process', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const a = await python.worker(['--queues', 'stuck', '--lease', '2', '--concurrency', '1', '--poll', '0.1', '--hostile-log', 'lease not renewed'], { name: 'worker-a' });
     const id = await enqueue(db, 'stuck', 'stuck_swallow', { secs: 30 });
