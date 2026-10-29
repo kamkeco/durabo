@@ -23,8 +23,8 @@ import { fileURLToPath } from 'node:url';
 import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
-import { backendPidOf, closeConnection, signalBackend } from '../support/backends.ts';
-import { settlesWithin, sleep } from '../support/wait.ts';
+import { backendPidOf, closeConnection, destroySocket, signalBackend } from '../support/backends.ts';
+import { settlesWithin, sleep, within } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
@@ -44,6 +44,8 @@ const TEARDOWN_GRACE_MS = 2_000;
 const CANCEL_TIMEOUT_MS = 2_000;
 /** How long an aborted statement gets to end after its cancel, before its connection is dropped. */
 const CANCEL_GRACE_MS = 500;
+/** How long stopping an aborted statement's backend from the admin database may take, all told. */
+const STOP_TIMEOUT_MS = 5_000;
 /** How often a process marks the template it uses as used (in its database comment). */
 const TOUCH_EVERY_MS = 60 * 60 * 1000;
 
@@ -218,7 +220,9 @@ export async function installEngine(url: string, sql: EngineSql = engineSql()): 
 // or is another one by now, loses its lease for good: every later use of its handle fails, loudly,
 // its teardown included, and this run never drops that name. Each test database also names its
 // owner in its comment (pid and host), and the cleanup leaves one alone whose owner is a live
-// process on its own host, lease or not.
+// process on its own host, lease or not. Teardown checks the database and drops it on the lease
+// connection itself (dropLeased), so no cleanup can take the lease between the check and the drop,
+// and a lease connection lost in between can't send the drop.
 
 const LEASE_NAMESPACE = 15016;
 /** How long taking a lease back waits for a cleanup that holds it, before the lease counts as lost. */
@@ -234,10 +238,14 @@ interface Lease {
   recovering?: Promise<void> | undefined;
   /** Why the lease is lost for good: whatever uses the database must fail with this. */
   lost?: Error;
+  /** Called once, when the lease is lost for good: what fences the handles that can't await ensureLeased. */
+  readonly onLost: Set<(lost: Error) => void>;
 }
 
 const leases = new Map<string, Lease>();
 let leaseClient: Promise<pg.Client> | undefined;
+/** Settles once a lease connection has ended, after its 'end' handler started any recovery. */
+const leaseConnectionEnded = new WeakMap<pg.Client, Promise<void>>();
 
 function leaseConnection(): Promise<pg.Client> {
   if (leaseClient !== undefined) return leaseClient;
@@ -247,6 +255,7 @@ function leaseConnection(): Promise<pg.Client> {
       leaseClient = undefined;
       if (leases.size > 0) recoverLeases();
     });
+    leaseConnectionEnded.set(client, new Promise((resolve) => client.once('end', () => resolve())));
     return client;
   });
   leaseClient = connecting;
@@ -312,6 +321,13 @@ function loseLease(lease: Lease, why: string): void {
   );
   if (leases.get(lease.name) === lease) leases.delete(lease.name);
   console.error(lease.lost.message);
+  for (const fence of lease.onLost) {
+    try {
+      fence(lease.lost);
+    } catch {
+      // A fence that fails leaves the others to run.
+    }
+  }
 }
 
 /** The oid of database `name`, or undefined when there is none. */
@@ -344,7 +360,7 @@ async function takeLease(name: string): Promise<Lease> {
     const taken = leaseConnection().then(async (client) => {
       await client.query('select pg_advisory_lock_shared($1::int, hashtext($2))', [LEASE_NAMESPACE, name]);
     });
-    lease = { name, count: 0, taken };
+    lease = { name, count: 0, taken, onLost: new Set() };
     leases.set(name, lease);
   }
   lease.count += 1;
@@ -382,6 +398,68 @@ function giveBackLease(lease: Lease): Promise<void> {
 async function ensureLeased(lease: Lease): Promise<void> {
   if (lease.recovering !== undefined) await lease.recovering;
   if (lease.lost !== undefined) throw lease.lost;
+}
+
+/** True when `error` says the connection is gone or unusable, rather than that its statement failed. */
+function connectionGone(error: unknown): boolean {
+  const code = (error as { code?: unknown } | undefined)?.code;
+  return typeof code !== 'string' || code.startsWith('08') || code.startsWith('57P');
+}
+
+/** The oid of database $2, and whether this backend holds lease ($1, hashtext($2)) right now. */
+const LEASE_CHECK_SQL = `select (select oid::int8 from pg_database where datname = $2) as oid,
+         exists (select 1 from pg_locks
+                  where locktype = 'advisory' and pid = pg_backend_pid() and granted and objsubid = 2
+                    and classid = $1::int::oid and objid = hashtext($2)::oid
+                    and database = (select oid from pg_database where datname = current_database())) as held`;
+
+/**
+ * Drops the test database `lease` is on, from the lease connection that holds the lease: there it
+ * checks that this very backend holds the lease and that the database is still the one leased (its
+ * oid), and sends the DROP. No cleanup can take the lease between the two, and a connection lost in
+ * between can't send the DROP at all: no other connection ever sends it. A database dropped or
+ * replaced meanwhile loses its lease, and this throws. A connection lost before the DROP is sent is
+ * waited out (its leases are taken back) and the check made again; one lost after it throws, since
+ * whether the DROP is still on its way is unknown, and the database is left to the stale cleanup.
+ */
+async function dropLeased(lease: Lease): Promise<void> {
+  for (let attempt = 1; ; attempt += 1) {
+    await ensureLeased(lease);
+    const client = await leaseClient?.catch(() => undefined);
+    let sent = false;
+    try {
+      if (client === undefined) throw new Error('no lease connection');
+      const { rows } = await client.query<{ oid: string | null; held: boolean }>(LEASE_CHECK_SQL, [LEASE_NAMESPACE, lease.name]);
+      const row = rows[0];
+      if (row?.held === true) {
+        if (row.oid === null || Number(row.oid) !== lease.oid) {
+          loseLease(lease, 'the database was dropped, or replaced, meanwhile');
+          throw lease.lost;
+        }
+        sent = true;
+        await client.query(`drop database if exists ${quoteIdent(lease.name)} with (force)`);
+        return;
+      }
+      // Not held on this connection: a new one, still taking the leases back.
+    } catch (error) {
+      if (lease.lost !== undefined) throw lease.lost;
+      if (client !== undefined && !connectionGone(error)) throw error;
+      // The connection went, and the lease with it: once it's taken back (or lost), we know whose
+      // database this is.
+      if (client !== undefined) {
+        destroySocket(client);
+        await settlesWithin(leaseConnectionEnded.get(client) ?? Promise.resolve(), TEARDOWN_GRACE_MS);
+      }
+      await ensureLeased(lease);
+      if (sent) {
+        throw new Error(
+          `e2e: the lease connection was lost while dropping test database ${lease.name} (${reasonOf(error)}); its lease was taken back, ` +
+            'but whether that DROP is still on its way is unknown, so it is not sent again: the stale cleanup will drop the database',
+        );
+      }
+    }
+    if (attempt >= 3) throw new Error(`e2e: could not drop test database ${lease.name}: its lease connection kept changing`);
+  }
 }
 
 /** What a test database's comment says about who owns it. */
@@ -599,11 +677,83 @@ export async function ensureTemplate(): Promise<string> {
 
 export interface QueryOptions {
   /**
-   * Abandons the statement when aborted: it's cancelled on the server (pg_cancel_backend, from a
-   * separate connection), its connection is dropped from the pool, and the call rejects. waitUntil
-   * hands each probe one.
+   * Abandons the statement when aborted, best-effort: it's cancelled on the server
+   * (pg_cancel_backend from a separate connection; when that can't get through, from the admin
+   * database, terminating its backend if it must, until it's seen gone), and its connection is
+   * dropped from the pool. What came back by then is the outcome: a result (the call can succeed),
+   * or an error, such as the cancel's 57014. Nothing back, and the call rejects with an
+   * OutcomeUnknownError: the statement may have run, or committed, anyway. An abort is never
+   * evidence of rollback. Aborted while it waits for a pool connection, nothing was sent, and the
+   * call rejects at once with the signal's reason. waitUntil hands each probe one.
    */
   readonly signal?: AbortSignal | undefined;
+}
+
+/**
+ * How a statement abandoned when its signal aborted fails: its outcome never came back, so whether
+ * it ran, or committed, is unknown; check its effects independently. `cause` is the signal's reason.
+ */
+export class OutcomeUnknownError extends Error {
+  readonly outcomeUnknown = true;
+
+  constructor(message: string, reason: unknown) {
+    super(message, { cause: reason });
+    this.name = 'OutcomeUnknownError';
+  }
+}
+
+/**
+ * Stops the backend of an aborted statement whose cancel didn't get through, from the admin
+ * database, which takes connections when the test database doesn't (allow_connections false, its
+ * connection limit). The backend is named by pid, database and start time, read while the caller's
+ * connection to it is still open, so a backend that reused the pid is never signalled. Cancels its
+ * statement, terminates it when `done` hasn't settled CANCEL_GRACE_MS later, cuts the caller's
+ * connection (`cut`), and watches until the backend is gone, terminating it then if it must.
+ * Returns undefined once it's gone, or why it may still be running.
+ */
+async function stopFromAdmin(database: string, pid: number, done: Promise<unknown>, cut: () => void): Promise<string | undefined> {
+  const deadline = Date.now() + STOP_TIMEOUT_MS;
+  const left = (): number => Math.max(1, deadline - Date.now());
+  const connecting = connectAdmin('ripresa-e2e:stop');
+  let admin: pg.Client | undefined;
+  try {
+    admin = await within(connecting, Math.min(CANCEL_TIMEOUT_MS, left()), 'connecting to the admin database');
+    const connection = admin;
+    const ask = async (sql: string, params: unknown[]): Promise<Record<string, unknown>[]> =>
+      (await within(connection.query(sql, params), left(), 'a statement on the admin database')).rows;
+    const [row] = await ask('select backend_start::text as started from pg_stat_activity where pid = $1 and datname = $2', [pid, database]);
+    if (row === undefined) return undefined; // gone already
+    const backend = [pid, database, row.started];
+    const ours = 'pid = $1 and datname = $2 and backend_start::text = $3';
+    const send = (fn: 'pg_cancel_backend' | 'pg_terminate_backend'): Promise<unknown> => ask(`select ${fn}(pid) from pg_stat_activity where ${ours}`, backend);
+    const gone = async (): Promise<boolean> => (await ask(`select 1 from pg_stat_activity where ${ours}`, backend)).length === 0;
+    await send('pg_cancel_backend');
+    let terminated = !(await settlesWithin(done, CANCEL_GRACE_MS));
+    if (terminated) await send('pg_terminate_backend');
+    // Cancelled, the backend ends as soon as it reads that its connection closed.
+    cut();
+    const cutAt = Date.now();
+    while (!(await gone())) {
+      if (Date.now() >= deadline) return `its backend (pid ${pid}) was still there ${STOP_TIMEOUT_MS} ms later, ${terminated ? 'terminated' : 'cancelled'}`;
+      if (!terminated && Date.now() - cutAt >= CANCEL_GRACE_MS) {
+        await send('pg_terminate_backend');
+        terminated = true;
+      }
+      await sleep(10);
+    }
+    return undefined;
+  } catch (error) {
+    if (admin === undefined) {
+      void connecting.then(
+        (late) => closeConnection(late),
+        () => {},
+      );
+    }
+    return reasonOf(error);
+  } finally {
+    cut();
+    if (admin !== undefined) await closeConnection(admin);
+  }
 }
 
 /**
@@ -641,7 +791,12 @@ export interface TestDb {
   readonly url: string;
   /** A direct connection URL for this database, never through the pooler: what the test's own connections use. */
   readonly directUrl: string;
-  /** A small pool for ordinary queries. */
+  /**
+   * A small pool for ordinary queries, fenced like db.query: acquiring a connection (pool.query and
+   * pool.connect) waits while a lost lease connection is being replaced, and fails once the lease is
+   * lost for good; then the pool is ended, its checked-out connections are cut, and acquisitions
+   * still waiting fail at once. Clients built from `url` or `directUrl` can't be fenced (below).
+   */
   readonly pool: pg.Pool;
   /** Runs one statement on the pool and returns its rows. */
   query<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[], options?: QueryOptions): Promise<R[]>;
@@ -667,17 +822,19 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   try {
     await withAdmin(async (admin) => {
       await admin.query(`create database ${quoteIdent(name)} template ${quoteIdent(template.name)}`);
+      // Which database it is: what a lease taken back later, and the drop, check.
+      lease.oid = await oidOf(admin, name);
       try {
+        if (lease.oid === undefined) throw new Error(`test database ${name} vanished as soon as it was created`);
         // The test role is named ripresa, so the default search path ("$user", public) would resolve
         // unqualified names to the engine's schema. A database's settings aren't copied from its
         // template, so each test database gets this one here, before anyone connects to it.
         await admin.query(`alter database ${quoteIdent(name)} set search_path = public`);
-        // Who owns it, for the cleanup, and which database it is, for a lease taken back later.
+        // Who owns it, for the cleanup.
         await admin.query(`comment on database ${quoteIdent(name)} is '${ownerNote()}'`);
-        lease.oid = await oidOf(admin, name);
-        if (lease.oid === undefined) throw new Error(`test database ${name} vanished as soon as it was created`);
       } catch (error) {
-        await admin.query(`drop database if exists ${quoteIdent(name)} with (force)`).catch(() => {});
+        // Dropped as at teardown: from the lease connection, once checked to be the one created.
+        if (lease.oid !== undefined) await dropLeased(lease).catch(() => {});
         throw error;
       }
     });
@@ -701,17 +858,61 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   pool.on('acquire', (client) => checkedOut.add(client));
   pool.on('release', (_error, client) => checkedOut.delete(client));
   pool.on('remove', (client) => checkedOut.delete(client as pg.PoolClient));
+  // An aborted statement that may still be running on the server makes the database untrustworthy:
+  // every later use fails with why, teardown included (after the drop, which ends that backend).
+  let poisoned: Error | undefined;
+  const usable = async (): Promise<void> => {
+    await ensureLeased(lease);
+    if (poisoned !== undefined) throw poisoned;
+  };
+  // The pool is fenced like the other handles. pg-pool's query() acquires through this.connect, so
+  // fencing connect fences both: an acquisition waits while the lease is taken back and fails once
+  // it's lost, and the lease lost while it waits for a connection fails it at once (a connection
+  // that comes later is closed). A lost lease also ends the pool and cuts what is checked out.
+  const acquire = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
+  const waitingForPool = new Set<(lost: Error) => void>();
+  const fencedConnect = async (): Promise<pg.PoolClient> => {
+    await usable();
+    const connecting = acquire();
+    return new Promise<pg.PoolClient>((resolve, reject) => {
+      const fail = (lost: Error): void => {
+        reject(lost);
+        connecting.then(
+          (late) => late.release(true),
+          () => {},
+        );
+      };
+      waitingForPool.add(fail);
+      void connecting.then(resolve, reject).finally(() => waitingForPool.delete(fail));
+    });
+  };
+  type Done = (release?: unknown) => void;
+  pool.connect = ((callback?: (error: Error | undefined, client: pg.PoolClient | undefined, done: Done) => void) => {
+    const connected = fencedConnect();
+    if (callback === undefined) return connected;
+    connected.then(
+      (client) => callback(undefined, client, (release?: unknown) => client.release(release as boolean | Error | undefined)),
+      (error: Error) => callback(error, undefined, () => {}),
+    );
+    return undefined;
+  }) as unknown as typeof pool.connect;
+  lease.onLost.add(() => {
+    for (const client of checkedOut) destroySocket(client);
+    for (const fail of [...waitingForPool]) fail(lease.lost as Error);
+    if (!(pool as unknown as { ending?: boolean }).ending) pool.end().catch(() => {});
+  });
   const sessions = new Set<pg.Client>();
 
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
-    await ensureLeased(lease);
+    await usable();
     const { signal } = options;
     if (signal === undefined) return (await pool.query<R>(text, params)).rows;
     signal.throwIfAborted();
     // Aborted while waiting for a connection: rejects at once, and a connection that comes later
     // goes straight back.
     const client = await unlessAborted(pool.connect(), signal, (late) => late.release());
-    let outcome: { readonly rows: R[] } | { readonly error: unknown } | undefined;
+    type Outcome = { readonly rows: R[] } | { readonly error: unknown };
+    let outcome: Outcome | undefined;
     const done = client.query<R>(text, params).then(
       (result) => void (outcome = { rows: result.rows }),
       (error: unknown) => void (outcome = { error }),
@@ -729,14 +930,40 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       // Aborted mid-statement: cancel it on the server, from a connection with a deadline of its
       // own, and give it a moment to end. Then the connection goes, whatever happened: never back
       // into the pool, where a cancel still on its way would hit the next statement, and never
-      // kept waiting for a statement whose cancel failed.
+      // kept waiting for a statement whose cancel failed. What came back by then is the outcome.
+      let final = undefined as Outcome | undefined;
+      let cutOff = false;
+      const cut = (): void => {
+        if (cutOff) return;
+        cutOff = true;
+        final = outcome;
+        client.release(true);
+      };
       const pid = backendPidOf(client);
+      let unresolved: string | undefined;
       if (pid !== undefined) {
         await Promise.race([signalBackend(directUrl, pid, 'cancel', { timeoutMs: CANCEL_TIMEOUT_MS }).catch(() => false), done]);
-        await settlesWithin(done, CANCEL_GRACE_MS);
+        // A cancel that didn't get through (the database refuses connections, say), or didn't stop
+        // the statement: a backend waiting on a lock doesn't notice its connection closing, so it's
+        // stopped from the admin database, and must be seen gone.
+        if (!(await settlesWithin(done, CANCEL_GRACE_MS))) unresolved = await stopFromAdmin(name, pid, done, cut);
       }
-      client.release(true);
-      if (outcome === undefined) throw signal.reason;
+      cut();
+      if (unresolved !== undefined) {
+        poisoned ??= new Error(
+          `e2e: an aborted statement on test database ${name} may still be running: its cancel didn't get through, and stopping ` +
+            `its backend (pid ${pid}) from the admin database failed: ${unresolved}. Every later use of the database fails, its teardown included`,
+        );
+        throw new OutcomeUnknownError(poisoned.message, signal.reason);
+      }
+      if (final === undefined) {
+        throw new OutcomeUnknownError(
+          `${reasonOf(signal.reason)} (the statement was abandoned before its outcome came back: whether it ran, or committed, is unknown)`,
+          signal.reason,
+        );
+      }
+      if ('error' in final) throw final.error;
+      return final.rows;
     } else {
       client.release();
     }
@@ -756,7 +983,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       return rows[0] as R;
     },
     async session(): Promise<pg.Client> {
-      await ensureLeased(lease);
+      await usable();
       const client = new pg.Client({ connectionString: directUrl, connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
       client.on('error', () => {});
       await client.connect();
@@ -782,15 +1009,9 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
         if (KEEP) {
           console.log(`kept test database ${name} (RIPRESA_E2E_KEEP_DB=1): ${redactUrl(directUrl)}`);
         } else {
-          await withAdmin(async (admin) => {
-            // The same check as a lease taken back makes, for a lost lease connection not noticed yet.
-            if ((await oidOf(admin, name)) !== lease.oid) {
-              loseLease(lease, 'the database was dropped, or replaced, meanwhile');
-              throw lease.lost;
-            }
-            await admin.query(`drop database if exists ${quoteIdent(name)} with (force)`);
-          });
+          await dropLeased(lease);
         }
+        if (poisoned !== undefined) throw poisoned;
       } finally {
         // A kept database is given up too: the cleanup drops it once it's stale.
         await releaseDb();

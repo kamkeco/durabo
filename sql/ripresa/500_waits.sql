@@ -348,9 +348,11 @@ create index tasks_children on ripresa.tasks (parent_id) where parent_id is not 
 -- LOCKED, held to commit: resume, registration and a child's final transition all write the
 -- parent, so none of them can change what this decided before the delete commits, and a parent
 -- another transaction holds keeps the task (never a wait). Under REPEATABLE READ or SERIALIZABLE
--- a parent written after the snapshot raises 40001 instead.
-create function ripresa.retention_keeps(p_task_id uuid) returns boolean
-language plpgsql
+-- a parent written after the snapshot raises 40001 instead, which tick never catches (the caller
+-- reruns it). Nothing else raises: the other reads take no lock. It replaces the hot path's stub
+-- (430_tick_retention.sql), same signature, VOLATILE.
+create or replace function ripresa.retention_keeps(p_task_id uuid) returns boolean
+language plpgsql volatile
 as $$
 declare
   v_task ripresa.tasks;

@@ -1,23 +1,221 @@
--- tick: maintenance off the claim path (design rules 3 and 4). Each job takes its own
--- transaction-scoped advisory lock, so concurrent callers never run the same job at once, and
--- works in batches of 100 rows locked with SKIP LOCKED. Every row is processed in its own
--- subtransaction: a row that raises is quarantined with the error recorded, and the rest proceed.
--- E05 hardens this.
+-- tick: maintenance off the claim path (contract section 8; design rules 3 and 4). Each job is a
+-- function ripresa.tick_<job>(p_now, p_budget_end, p_subxacts) returning its report, called once
+-- per tick by ripresa_v1.tick (490_tick_api.sql). This file is the runner every job uses; the rules
+-- it enforces are every job's rules (contract section 8, "Adding a job"):
+-- (a) one budget of exception scopes for the whole tick, below 64: a job is told how many are left
+--     for it and charges every scope it may open, a single row's quarantine included, before it
+--     opens it;
+-- (b) 40001 and 40P01 are never caught: they abort the tick, and the caller reruns it. Only a row's
+--     own deterministic errors (tick_error_kind 'data') isolate and quarantine it;
+-- (c) a job never waits on a lock: it takes every row it will touch, related rows included, with
+--     SKIP LOCKED before changing anything, and skips and reschedules what it can't take;
+-- (d) locked or failing rows never starve the others: they are skipped or deferred, and the job goes
+--     on past them;
+-- (e) a job reports when its next item falls due even when it is skipped;
+-- (f) a batch is bounded by the rows it touches, not only the rows it selects.
+-- 405_tick_promote.sql is the template for new jobs.
 
 -- Finished tasks keep their history this long per queue: index for the retention job.
-create index tasks_finished on ripresa.tasks (queue, finished_at)
+create index tasks_finished on ripresa.tasks (queue, finished_at, id)
   where state in ('succeeded', 'failed', 'cancelled');
+-- Reservations whose task is gone, for the retention job.
+create index idempotency_keys_expiry on ripresa.idempotency_keys (expires_at, queue, key)
+  where expires_at is not null;
 
--- Advisory lock keys: (ripresa.lock_space(), job number).
+-- One row of a batch: its due time, id, and for retention its idempotency key. Batches are read
+-- with ARRAY(SELECT ... ORDER BY ... FOR NO KEY UPDATE SKIP LOCKED), which keeps the index order.
+create type ripresa.tick_item as (due timestamptz, id uuid, key text);
+
+-- p_ts plus p_ms, clamped to the value profile's range like add_ms, but never raising, even for a
+-- corrupt stored timestamp: selectors and next-due computations use it, so one bad row can't fail
+-- a whole job (design rule 3; contract section 8).
+create function ripresa.add_ms_saturating(p_ts timestamptz, p_ms bigint) returns timestamptz
+language sql immutable parallel safe
+as $$
+  select case
+    when p_ts is null or p_ms is null then null
+    when extract(epoch from p_ts) + p_ms / 1000.0 >= extract(epoch from ripresa.max_ts()) then ripresa.max_ts()
+    when extract(epoch from p_ts) + p_ms / 1000.0 <= extract(epoch from ripresa.min_ts()) then ripresa.min_ts()
+    else p_ts + p_ms * interval '1 millisecond'
+  end
+$$;
+
+-- Advisory lock keys: (ripresa.lock_space(), job number), numbers in contract section 8.
 create function ripresa.lock_space() returns int
 language sql immutable parallel safe
 as $$ select 1380536402 $$; -- 'RIPR'
 
--- Quarantines a row that made a maintenance job fail. If even that fails, records the error in
--- ripresa.maintenance_errors and warns. Returns whether the row was quarantined.
+-- Takes job p_job's lock for the rest of the transaction, or returns false at once.
+create function ripresa.tick_lock(p_job int) returns boolean
+language sql volatile
+as $$ select pg_try_advisory_xact_lock(ripresa.lock_space(), p_job) $$;
+
+-- The report of a job skipped because another caller holds its lock. It still carries when the
+-- job's next item falls due, from the job's own probe (or now when it can't tell), so tick's
+-- next_due_at folds skipped work too (rule e).
+create function ripresa.tick_skipped(p_next_due timestamptz) returns jsonb
+language sql stable
+as $$ select jsonb_build_object('skipped', true, 'next_due_at', ripresa.iso(p_next_due)) $$;
+
+-- Rows one batch may touch, related rows (leases, attempts, parents, history) included (rule f).
+create function ripresa.tick_batch_size() returns int
+language sql immutable
+as $$ select 500 $$;
+
+-- Exception scopes (subtransactions) all of one tick's jobs may open together: PostgreSQL caches
+-- 64 per backend, and a transaction with more slows every snapshot in the cluster until it ends.
+create function ripresa.tick_max_subxacts() returns int
+language sql immutable
+as $$ select 48 $$;
+
+-- Adds the counters of p_add to p_counts.
+create function ripresa.tick_add_counts(p_counts jsonb, p_add jsonb) returns jsonb
+language sql immutable
+as $$
+  select coalesce(jsonb_object_agg(k.key,
+    coalesce((p_counts ->> k.key)::int, 0) + coalesce((p_add ->> k.key)::int, 0)), '{}')
+  from jsonb_object_keys(p_counts || p_add) as k(key)
+$$;
+
+-- What a job does with an error its statement raised (rule b). 'data': the row's own error, the
+-- same every time (a check, a trigger's raise, bad data): isolate it, then quarantine or report
+-- it. 'locked' (55P03): a row it needs is held; skip it and try again soon. 'fatal': anything
+-- else, 40001 and 40P01 included (a serialization failure or deadlock is the transaction's, not
+-- the row's), and resource, connection or configuration errors: re-raised, so the tick aborts.
+create function ripresa.tick_error_kind(p_sqlstate text) returns text
+language sql immutable
+as $$
+  select case
+    when p_sqlstate = '55P03' then 'locked'
+    when left(p_sqlstate, 2) in ('09', '20', '21', '22', '23', '27', '2F', '38', '39', '44', '54', 'P0')
+      or p_sqlstate in ('XX001', 'XX002') then 'data'
+    else 'fatal'
+  end
+$$;
+
+-- Rows a job set aside (rule d), by reason: 'failed', rows it could neither process nor quarantine
+-- (also logged in maintenance_errors), backing off; 'locked', rows a row they need was held for;
+-- 'suspect', what's left of a batch that raised when the budget ran out; 'kept' and 'history',
+-- retention's. A job's selector passes over its deferred rows, and its first batch of a tick
+-- takes those due again, so a poisoned or locked prefix never stops the rows behind it.
+create table ripresa.tick_deferrals (
+  job smallint not null,
+  task_id uuid not null,
+  reason text not null,
+  until timestamptz not null,
+  -- How many times in a row the row was deferred for this reason.
+  streak int not null default 1,
+  sqlstate text,
+  message text,
+  primary key (job, task_id)
+);
+create index tick_deferrals_due on ripresa.tick_deferrals (job, until, task_id);
+
+-- Defers p_ids for job p_job until p_now + p_ms, or with p_grow, p_ms doubled for each time in a
+-- row the row was deferred for p_reason, up to 1 h. Returns the rows deferred.
+create function ripresa.tick_defer(
+  p_job int, p_ids uuid[], p_now timestamptz, p_ms bigint, p_grow boolean, p_reason text,
+  p_sqlstate text, p_message text)
+returns int
+language plpgsql
+as $$
+declare
+  v_n int;
+begin
+  insert into ripresa.tick_deferrals as d (job, task_id, reason, until, sqlstate, message)
+  select p_job, i, p_reason, ripresa.add_ms_saturating(p_now, p_ms), p_sqlstate, left(p_message, 4000)
+  from unnest(p_ids) as i
+  on conflict (job, task_id) do update set
+    reason = excluded.reason,
+    until = case when p_grow and d.reason = excluded.reason
+      then ripresa.add_ms_saturating(p_now, least(3600000, p_ms * power(2, least(d.streak, 20))::bigint))
+      else excluded.until end,
+    streak = case when d.reason = excluded.reason then d.streak + 1 else 1 end,
+    sqlstate = excluded.sqlstate, message = excluded.message;
+  get diagnostics v_n = row_count;
+  return v_n;
+end $$;
+
+-- A job's deferred rows due again, at most p_limit, after dropping the deferrals of tasks gone.
+create function ripresa.tick_deferred_due(p_job int, p_now timestamptz, p_limit int) returns uuid[]
+language plpgsql
+as $$
+begin
+  delete from ripresa.tick_deferrals as d
+  where d.job = p_job and d.until <= p_now
+    and not exists (select 1 from ripresa.tasks as t where t.id = d.task_id);
+  return array(select d.task_id from ripresa.tick_deferrals as d
+               where d.job = p_job and d.until <= p_now order by d.until, d.task_id limit p_limit);
+end $$;
+
+-- When a job's earliest deferred row is due again.
+create function ripresa.tick_deferred_next(p_job int) returns timestamptz
+language plpgsql stable
+as $$
+begin
+  return (select d.until from ripresa.tick_deferrals as d where d.job = p_job order by d.until, d.task_id limit 1);
+end $$;
+
+-- Records a row a job could neither process nor quarantine (design rule 6), and warns. A plain
+-- insert into a table without constraints its input can break, with no exception scope: nothing
+-- is swallowed, and a failure of the table itself aborts the tick.
+create function ripresa.maintenance_error(
+  p_job text, p_task_id uuid, p_sqlstate text, p_message text, p_now timestamptz)
+returns void
+language plpgsql
+as $$
+begin
+  insert into ripresa.maintenance_errors (id, at, job, task_id, sqlstate, message)
+  values (ripresa.uuidv7(), p_now, p_job, p_task_id, p_sqlstate, left(p_message, 4000));
+  raise warning 'ripresa: tick job % could not process task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
+end $$;
+
+-- Takes, without waiting, the rows a transition of p_ids touches besides the task rows the caller
+-- holds (rule c): for running tasks their lease and current attempt, and with p_parents the parent
+-- a trigger (E06) writes when a child finishes, child before parent. Returns the ids whose rows are
+-- all held now, or don't exist; the others are left for a later pass.
+create function ripresa.tick_lock_related(p_ids uuid[], p_running boolean, p_parents boolean)
+returns uuid[]
+language plpgsql
+as $$
+declare
+  v_ids uuid[] := p_ids;
+  v_held uuid[];
+begin
+  if p_running then
+    v_held := array(select l.task_id from ripresa.leases as l where l.task_id = any (v_ids)
+                    order by l.task_id for update skip locked);
+    v_ids := array(select i.id from unnest(v_ids) as i(id) left join unnest(v_held) as h(id) on h.id = i.id
+                   where h.id is not null or not exists (select 1 from ripresa.leases as l where l.task_id = i.id));
+    v_held := array(select a.task_id from ripresa.attempts as a
+                    join ripresa.tasks as t on t.id = a.task_id and t.epoch = a.epoch
+                    where t.id = any (v_ids) order by a.task_id for no key update of a skip locked);
+    v_ids := array(select i.id from unnest(v_ids) as i(id) left join unnest(v_held) as h(id) on h.id = i.id
+                   where h.id is not null or not exists (
+                     select 1 from ripresa.attempts as a join ripresa.tasks as t on t.id = a.task_id and t.epoch = a.epoch
+                     where t.id = i.id));
+  end if;
+  if p_parents then
+    v_held := array(select p.id from ripresa.tasks as p
+                    where p.id = any (array(select t.parent_id from ripresa.tasks as t
+                                            where t.id = any (v_ids) and t.parent_id is not null))
+                    order by p.id for no key update skip locked);
+    v_ids := array(select t.id from ripresa.tasks as t left join unnest(v_held) as h(id) on h.id = t.parent_id
+                   where t.id = any (v_ids)
+                     and (t.parent_id is null or h.id is not null
+                          or not exists (select 1 from ripresa.tasks as p where p.id = t.parent_id)));
+  end if;
+  return v_ids;
+end $$;
+
+-- Quarantines a row that made a maintenance job fail (T13), from whatever state it's in. The caller
+-- holds the task row and has reserved one exception scope for this. Returns 'held' when a row the
+-- quarantine touches is held before it starts: it opened no scope. Otherwise it opened its scope,
+-- which the caller charges whatever the outcome: 'quarantined'; 'locked' when a row it touched was
+-- held after all (55P03 inside the scope); or 'failed' when the quarantine raised a data error.
 create function ripresa.quarantine_row(
   p_task_id uuid, p_job text, p_sqlstate text, p_message text, p_now timestamptz)
-returns boolean
+returns text
 language plpgsql
 as $$
 declare
@@ -26,8 +224,11 @@ declare
     'job', p_job, 'sqlstate', p_sqlstate);
   v_task ripresa.tasks;
 begin
+  if cardinality(ripresa.tick_lock_related(array[p_task_id], true, true)) = 0 then
+    return 'held';
+  end if;
   begin
-    select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
+    select * into v_task from ripresa.tasks as t where t.id = p_task_id;
     if v_task.state = 'running' then
       perform ripresa.end_attempt(p_task_id, v_task.epoch, 'quarantined', v_error, p_now);
     end if;
@@ -36,242 +237,12 @@ begin
       state = 'quarantined', error = v_error, worker_id = null, lease_token = null,
       attempt_deadline_at = null
     where t.id = p_task_id;
-    raise warning 'ripresa: tick job % quarantined task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
-    return true;
-  exception when others then
-    begin
-      insert into ripresa.maintenance_errors (id, at, job, task_id, sqlstate, message)
-      values (ripresa.uuidv7(), p_now, p_job, p_task_id, p_sqlstate, p_message);
-    exception when others then
-      null;
-    end;
-    raise warning 'ripresa: tick job % could not process or quarantine task %: % (%)',
-      p_job, p_task_id, p_message, p_sqlstate;
-    return false;
+  exception
+    when serialization_failure or deadlock_detected then raise;
+    when others then
+      if ripresa.tick_error_kind(sqlstate) = 'fatal' then raise; end if;
+      return case ripresa.tick_error_kind(sqlstate) when 'locked' then 'locked' else 'failed' end;
   end;
-end $$;
-
--- Promotes due scheduled tasks to ready.
-create function ripresa.tick_promote(p_now timestamptz, p_budget_end timestamptz) returns jsonb
-language plpgsql
-as $$
-declare
-  v_done int := 0;
-  v_quarantined int := 0;
-  v_errors int := 0;
-  v_more boolean := false;
-  v_batch int;
-  v_last_run_at timestamptz := '-infinity';
-  v_last_id uuid := '00000000-0000-0000-0000-000000000000';
-  r record;
-begin
-  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 1) then
-    return jsonb_build_object('skipped', true);
-  end if;
-  loop
-    v_batch := 0;
-    for r in
-      select t.id, t.run_at from ripresa.tasks as t
-      where t.state = 'scheduled' and t.run_at <= p_now
-        and (t.run_at, t.id) > (v_last_run_at, v_last_id)
-      order by t.run_at, t.id
-      limit 100
-      for no key update skip locked
-    loop
-      v_batch := v_batch + 1;
-      v_last_run_at := r.run_at;
-      v_last_id := r.id;
-      begin
-        update ripresa.tasks as t set state = 'ready' where t.id = r.id and t.state = 'scheduled';
-        v_done := v_done + 1;
-      exception when others then
-        if ripresa.quarantine_row(r.id, 'promote', sqlstate, sqlerrm, p_now) then
-          v_quarantined := v_quarantined + 1;
-        else
-          v_errors := v_errors + 1;
-        end if;
-      end;
-    end loop;
-    exit when v_batch < 100;
-    -- The budget is real elapsed time, the one other use of the wall clock: it bounds tick's own
-    -- work and no task logic depends on it.
-    if clock_timestamp() >= p_budget_end then
-      v_more := true;
-      exit;
-    end if;
-  end loop;
-  return jsonb_build_object('promoted', v_done, 'quarantined', v_quarantined, 'errors', v_errors,
-    'more', v_more);
-end $$;
-
--- One running task, locked by the caller: reaps an expired lease or enforces a deadline.
--- Returns what it did, or NULL when the task needs nothing.
-create function ripresa.tick_running_row(p_task_id uuid, p_now timestamptz) returns text
-language plpgsql
-as $$
-declare
-  v_error jsonb;
-  v_result record;
-  v_task ripresa.tasks;
-  v_expires timestamptz;
-begin
-  select * into v_task from ripresa.tasks as t where t.id = p_task_id for no key update;
-  if v_task.state is distinct from 'running' then
-    return null;
-  end if;
-  select l.expires_at into v_expires from ripresa.leases as l where l.task_id = p_task_id;
-  return ripresa.tick_running_task(v_task, v_expires, p_now);
-end $$;
-
-create function ripresa.tick_running_task(
-  p_task ripresa.tasks, p_lease_expires_at timestamptz, p_now timestamptz)
-returns text
-language plpgsql
-as $$
-declare
-  v_error jsonb;
-  v_result record;
-begin
-  if p_task.total_deadline_at <= p_now then
-    v_error := jsonb_build_object('type', 'deadline_exceeded', 'deadline', 'total',
-      'message', 'the task passed its total deadline');
-    perform ripresa.end_attempt(p_task.id, p_task.epoch, 'failed', v_error, p_now);
-    update ripresa.tasks as t set failures = t.failures + 1, error = v_error where t.id = p_task.id;
-    perform ripresa.leave_running(p_task.id,
-      case when p_task.cancel_requested then 'cancelled' else 'failed' end, null, p_now);
-    return 'deadline_total';
-  elsif p_lease_expires_at is null or p_lease_expires_at <= p_now then
-    v_result := ripresa.fail_attempt(p_task, 'lost', jsonb_build_object('type', 'lease_expired',
-      'message', 'the lease expired before the attempt finished'), true, p_now);
-    return 'reaped';
-  elsif p_task.attempt_deadline_at <= p_now then
-    v_result := ripresa.fail_attempt(p_task, 'failed', jsonb_build_object('type', 'deadline_exceeded',
-      'deadline', 'run', 'message', 'the attempt passed its run deadline'), true, p_now);
-    return 'deadline_run';
-  elsif p_task.progress_ms is not null and ripresa.add_ms(p_task.progress_at, p_task.progress_ms) <= p_now then
-    v_result := ripresa.fail_attempt(p_task, 'failed', jsonb_build_object('type', 'deadline_exceeded',
-      'deadline', 'progress', 'message', 'the attempt made no durable progress within its progress deadline'),
-      true, p_now);
-    return 'deadline_progress';
-  end if;
-  return null;
-end $$;
-
--- Reaps expired leases and enforces run, progress and total deadlines on the running set,
--- which worker concurrency bounds.
-create function ripresa.tick_running(p_now timestamptz, p_budget_end timestamptz) returns jsonb
-language plpgsql
-as $$
-declare
-  v_counts jsonb := '{}';
-  v_quarantined int := 0;
-  v_errors int := 0;
-  v_more boolean := false;
-  v_batch int;
-  v_last_id uuid := '00000000-0000-0000-0000-000000000000';
-  v_what text;
-  r record;
-begin
-  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 2) then
-    return jsonb_build_object('skipped', true);
-  end if;
-  loop
-    v_batch := 0;
-    -- Running tasks without a lease row are found too, and reaped as lost.
-    for r in
-      select t.id from ripresa.tasks as t
-      left join ripresa.leases as l on l.task_id = t.id
-      where t.state = 'running' and t.id > v_last_id
-        and (l.expires_at is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
-             or t.total_deadline_at <= p_now
-             or (t.progress_ms is not null and ripresa.add_ms(t.progress_at, t.progress_ms) <= p_now))
-      order by t.id
-      limit 100
-      for no key update of t skip locked
-    loop
-      v_batch := v_batch + 1;
-      v_last_id := r.id;
-      begin
-        v_what := ripresa.tick_running_row(r.id, p_now);
-        if v_what is not null then
-          v_counts := jsonb_set(v_counts, array[v_what],
-            to_jsonb(coalesce((v_counts ->> v_what)::int, 0) + 1));
-        end if;
-      exception when others then
-        if ripresa.quarantine_row(r.id, 'running', sqlstate, sqlerrm, p_now) then
-          v_quarantined := v_quarantined + 1;
-        else
-          v_errors := v_errors + 1;
-        end if;
-      end;
-    end loop;
-    exit when v_batch < 100;
-    if clock_timestamp() >= p_budget_end then
-      v_more := true;
-      exit;
-    end if;
-  end loop;
-  return v_counts || jsonb_build_object('quarantined', v_quarantined, 'errors', v_errors,
-    'more', v_more);
-end $$;
-
--- Fails tasks that aren't running and passed their start or total deadline.
-create function ripresa.tick_deadlines(p_now timestamptz, p_budget_end timestamptz) returns jsonb
-language plpgsql
-as $$
-declare
-  v_done int := 0;
-  v_quarantined int := 0;
-  v_errors int := 0;
-  v_more boolean := false;
-  v_batch int;
-  v_last_at timestamptz := '-infinity';
-  v_last_id uuid := '00000000-0000-0000-0000-000000000000';
-  v_which text;
-  r record;
-begin
-  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 3) then
-    return jsonb_build_object('skipped', true);
-  end if;
-  loop
-    v_batch := 0;
-    for r in
-      select t.id, least(t.start_deadline_at, t.total_deadline_at) as due,
-             t.start_deadline_at, t.total_deadline_at
-      from ripresa.tasks as t
-      where t.state in ('scheduled', 'ready', 'held', 'waiting')
-        and (t.start_deadline_at is not null or t.total_deadline_at is not null)
-        and least(t.start_deadline_at, t.total_deadline_at) <= p_now
-        and (least(t.start_deadline_at, t.total_deadline_at), t.id) > (v_last_at, v_last_id)
-      order by least(t.start_deadline_at, t.total_deadline_at), t.id
-      limit 100
-      for no key update skip locked
-    loop
-      v_batch := v_batch + 1;
-      v_last_at := r.due;
-      v_last_id := r.id;
-      begin
-        v_which := case when r.total_deadline_at <= p_now then 'total' else 'start' end;
-        update ripresa.tasks as t set
-          state = 'failed', finished_at = p_now,
-          error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
-            'message', format('the task passed its %s deadline', v_which))
-        where t.id = r.id and t.state in ('scheduled', 'ready', 'held', 'waiting');
-        v_done := v_done + 1;
-      exception when others then
-        if ripresa.quarantine_row(r.id, 'deadlines', sqlstate, sqlerrm, p_now) then
-          v_quarantined := v_quarantined + 1;
-        else
-          v_errors := v_errors + 1;
-        end if;
-      end;
-    end loop;
-    exit when v_batch < 100;
-    if clock_timestamp() >= p_budget_end then
-      v_more := true;
-      exit;
-    end if;
-  end loop;
-  return jsonb_build_object('failed', v_done, 'quarantined', v_quarantined, 'errors', v_errors,
-    'more', v_more);
+  raise warning 'ripresa: tick job % quarantined task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
+  return 'quarantined';
 end $$;
