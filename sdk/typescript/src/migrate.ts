@@ -14,8 +14,8 @@ import { fileURLToPath } from 'node:url';
 
 import type pg from 'pg';
 
-import { isTransient } from './dberrors.ts';
-import { ProtocolMismatchError, RipresaError } from './errors.ts';
+import { isTransient, mapDbError } from './dberrors.ts';
+import { ProtocolMismatchError, RipresaError, ValueProfileError } from './errors.ts';
 import { PROTOCOL } from './profile.ts';
 import { PROTOCOL_RANGE } from './sql.ts';
 
@@ -119,6 +119,9 @@ export async function migrate(client: pg.ClientBase, options: MigrateOptions = {
       } catch (err) {
         // 40001 and 40P01 stay themselves, so the caller reruns the whole install (re-review R2).
         if (isTransient(err)) throw err;
+        // Input PostgreSQL rejected stays a ValueProfileError with its SQLSTATE (re-review R3-5).
+          const mapped = mapDbError(err);
+        if (mapped instanceof ValueProfileError) throw inFile(name, mapped, err);
         throw new RipresaError(`sql/ripresa/${name}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
       }
     }
@@ -133,4 +136,11 @@ export async function migrate(client: pg.ClientBase, options: MigrateOptions = {
     await client.query('rollback').catch(() => undefined);
     throw err;
   }
+}
+
+/** `mapped`, its field prefixed with the engine file that failed, and the driver's error as its cause. */
+function inFile(name: string, mapped: ValueProfileError, cause: unknown): ValueProfileError {
+  const err = new ValueProfileError(`sql/ripresa/${name}: ${mapped.field}`, mapped.problem, mapped.sqlstate);
+  Object.defineProperty(err, 'cause', { value: cause, enumerable: false, writable: true, configurable: true });
+  return err;
 }

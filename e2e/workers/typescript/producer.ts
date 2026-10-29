@@ -194,7 +194,8 @@ async function migrate(): Promise<void> {
   try {
     out({ installed: await app.migrate() });
   } catch (err) {
-    out({ error: failure(err), ripresa: err instanceof RipresaError });
+    const sqlstate = err instanceof ValueProfileError ? err.sqlstate : undefined;
+    out({ error: failure(err), ripresa: err instanceof RipresaError, ...(sqlstate === undefined ? {} : { sqlstate }) });
   }
 }
 

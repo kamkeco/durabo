@@ -144,6 +144,30 @@ test.describe('typescript sdk: producers', () => {
     }
   });
 
+  // Re-review R3-5: input an engine file's SQL rejects was a RipresaError with its SQLSTATE only on
+  // `cause`. It stays a ValueProfileError with the SQLSTATE, named after the file.
+  for (const code of ['22023', '22P02']) {
+    test(`input an engine file rejects is a ValueProfileError with its SQLSTATE (${code})`, { timeout: 90_000 }, async ({ db, typescript }) => {
+      const dir = mkdtempSync(join(tmpdir(), 'ripresa-sql-'));
+      try {
+        cpSync(join(REPO_ROOT, 'sql', 'ripresa'), dir, { recursive: true });
+        writeFileSync(join(dir, '0000_rejects.sql'), `do $$ begin raise exception 'injected rejected input' using errcode = '${code}'; end $$;\n`);
+        await db.query('drop schema ripresa_v1 cascade');
+        await db.query('drop schema ripresa cascade');
+        const run = await typescript.run('producer.ts', ['migrate'], { env: { RIPRESA_SQL_DIR: dir } });
+        expect(lastJson(run.stdout)).toEqual({
+          error: { name: 'ValueProfileError', message: `sql/ripresa/0000_rejects.sql: input: injected rejected input (SQLSTATE ${code})` },
+          ripresa: true,
+          sqlstate: code,
+        });
+        // Rolled back whole: nothing installed.
+        expect(await db.one("select count(*)::int as n from pg_namespace where nspname in ('ripresa', 'ripresa_v1')")).toEqual({ n: 0 });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
   test('migrate installs the engine when absent, keeps a compatible one, and refuses others', { timeout: 90_000 }, async ({ db, typescript }) => {
     const migrate = async (): Promise<unknown> => lastJson((await typescript.run('producer.ts', ['migrate'])).stdout);
     expect(await migrate()).toEqual({ installed: false });
