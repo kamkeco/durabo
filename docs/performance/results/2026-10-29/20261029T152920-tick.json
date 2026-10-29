@@ -1,0 +1,251 @@
+{
+  "schema": 1,
+  "benchmark": "tick",
+  "params": {
+    "backlog": 100000,
+    "reps": 300,
+    "max_ms": 100
+  },
+  "environment": "dev",
+  "certified": false,
+  "note": "Indicative only unless environment is 'reference'; never certified.",
+  "started_at": "2026-10-29T08:24:28+00:00",
+  "machine": {
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "logical_cpus": 8,
+    "python": "3.13.14",
+    "psycopg": "3.3.6",
+    "libpq": 180006,
+    "cpu": "Apple M2",
+    "memory_gib": 16.0
+  },
+  "git": {
+    "commit": "2a9d9b8450a07457591ae600f7e54f39212b2047",
+    "branch": "ws/perf",
+    "dirty": false,
+    "engine_sql_hash": "4fbc499eb62c4d05"
+  },
+  "load_avg": {
+    "start": [
+      30.61,
+      27.2,
+      23.48
+    ],
+    "end": [
+      29.67,
+      28.41,
+      25.1
+    ]
+  },
+  "results": [
+    {
+      "name": "tick",
+      "labels": {
+        "shape": "idle-empty"
+      },
+      "latency_ms": {
+        "n": 300,
+        "unit": "ms",
+        "mean": 10.4461,
+        "min": 0.8305,
+        "p50": 3.3027,
+        "p90": 17.0887,
+        "p95": 36.7509,
+        "p99": 128.2818,
+        "max": 314.3241
+      },
+      "buffers": 73,
+      "load_avg_1m": 33.2
+    },
+    {
+      "name": "tick",
+      "labels": {
+        "shape": "idle-backlog",
+        "ready": 100000,
+        "scheduled": 20000,
+        "finished": 20000
+      },
+      "latency_ms": {
+        "n": 300,
+        "unit": "ms",
+        "mean": 12.7305,
+        "min": 1.0318,
+        "p50": 3.8275,
+        "p90": 38.65,
+        "p95": 57.7708,
+        "p99": 126.2117,
+        "max": 190.5159
+      },
+      "buffers": 77,
+      "load_avg_1m": 26.12
+    },
+    {
+      "name": "tick",
+      "labels": {
+        "shape": "promote",
+        "rows": 100000
+      },
+      "latency_ms": {
+        "n": 43,
+        "unit": "ms",
+        "mean": 175.2625,
+        "min": 25.1548,
+        "p50": 129.8371,
+        "p90": 318.4582,
+        "p95": 335.4855,
+        "p99": 434.232,
+        "max": 498.634
+      },
+      "value": 13085.1168,
+      "unit": "rows/s",
+      "ticks": 43,
+      "ticks_without_work": 0,
+      "rows": 100000,
+      "expected": 100000,
+      "rows_per_tick_max": 6000,
+      "job_duration_ms_max": 486.469,
+      "elapsed_s": 7.642,
+      "left": {
+        "ready": 100000
+      },
+      "last_report": {
+        "more": false,
+        "split": 0,
+        "errors": 0,
+        "lag_ms": null,
+        "locked": 0,
+        "batches": 0,
+        "deferred": 0,
+        "promoted": 0,
+        "subxacts": 0,
+        "processed": 0,
+        "duration_ms": 1.905,
+        "next_due_at": "2026-10-30T08:25:20.416529Z",
+        "quarantined": 0
+      },
+      "load_avg_1m": 29.15
+    },
+    {
+      "name": "tick",
+      "labels": {
+        "shape": "reap",
+        "rows": 20000
+      },
+      "latency_ms": {
+        "n": 50,
+        "unit": "ms",
+        "mean": 472.3506,
+        "min": 124.4281,
+        "p50": 495.6438,
+        "p90": 691.8499,
+        "p95": 837.7476,
+        "p99": 1085.1112,
+        "max": 1182.867
+      },
+      "value": 841.7849,
+      "unit": "rows/s",
+      "ticks": 50,
+      "ticks_without_work": 0,
+      "rows": 20000,
+      "expected": 20000,
+      "rows_per_tick_max": 1000,
+      "job_duration_ms_max": 1166.563,
+      "elapsed_s": 23.759,
+      "left": {
+        "ready": 20000
+      },
+      "last_report": {
+        "more": false,
+        "split": 0,
+        "errors": 0,
+        "lag_ms": null,
+        "locked": 0,
+        "batches": 0,
+        "deferred": 0,
+        "subxacts": 0,
+        "processed": 0,
+        "duration_ms": 6.486,
+        "next_due_at": null,
+        "quarantined": 0
+      },
+      "load_avg_1m": 29.67
+    },
+    {
+      "name": "tick",
+      "labels": {
+        "shape": "retention",
+        "rows": 20000
+      },
+      "latency_ms": {
+        "n": 21,
+        "unit": "ms",
+        "mean": 163.1122,
+        "min": 25.5556,
+        "p50": 125.6176,
+        "p90": 276.0295,
+        "p95": 280.1244,
+        "p99": 365.8958,
+        "max": 387.3387
+      },
+      "value": 5788.2262,
+      "unit": "rows/s",
+      "ticks": 21,
+      "ticks_without_work": 0,
+      "rows": 20000,
+      "expected": 20000,
+      "rows_per_tick_max": 2600,
+      "job_duration_ms_max": 265.539,
+      "elapsed_s": 3.455,
+      "left": {},
+      "last_report": {
+        "more": false,
+        "split": 0,
+        "errors": 0,
+        "lag_ms": null,
+        "locked": 0,
+        "batches": 0,
+        "deleted": 0,
+        "history": 0,
+        "deferred": 0,
+        "subxacts": 0,
+        "processed": 0,
+        "duration_ms": 9.28,
+        "next_due_at": null,
+        "quarantined": 0,
+        "keys_expired": 0,
+        "reservation_locked": 0
+      },
+      "load_avg_1m": 29.67
+    }
+  ],
+  "postgres": {
+    "server": "127.0.0.1:55442",
+    "version": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+    "version_num": 170011,
+    "settings": {
+      "autovacuum": "on",
+      "autovacuum_naptime": "1min",
+      "checkpoint_timeout": "15min",
+      "commit_delay": "0",
+      "effective_cache_size": "4GB",
+      "effective_io_concurrency": "0",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "huge_pages": "try",
+      "jit": "on",
+      "maintenance_work_mem": "64MB",
+      "max_connections": "200",
+      "max_wal_size": "4GB",
+      "max_worker_processes": "8",
+      "random_page_cost": "4",
+      "shared_buffers": "512MB",
+      "synchronous_commit": "on",
+      "wal_buffers": "16MB",
+      "wal_level": "replica",
+      "wal_sync_method": "open_datasync",
+      "work_mem": "4MB"
+    }
+  },
+  "duration_s": 292.1
+}

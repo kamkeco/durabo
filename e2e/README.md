@@ -343,6 +343,41 @@ failed scenario whose session still holds a lock tears down at once, although th
 that session only after the invariants fixture, and `watch.stop()` returns within about 9 s even
 with every connection in a blackhole.
 
+### `python`: Python SDK workers and scripts
+
+```ts
+test('a step runs once', async ({ db, fx, python }) => {
+  const worker = await python.worker(['--queues', 'fencing', '--lease', '2']); // ready once claiming
+  const run = await python.run('producer.py', ['tx']);                          // to completion
+  worker.pause();                                                               // a procs process
+});
+```
+
+It runs the scripts in `e2e/workers/python` with the SDK's own virtualenv (`sdk/python/.venv`, made
+with `uv sync` on first use) through `procs`, with `RIPRESA_DSN` set to `db.url` and `FX_URL` to
+`fx.url`. `tasks.py` records effects as `<task_id>/<step>`, with the epoch as the attempt. Pass
+`{ python: '3.10' }` to run a script on another Python, in its own virtualenv under `e2e/.e2e`.
+
+### `typescript`: TypeScript SDK workers and scripts
+
+```ts
+test('a step runs once', async ({ db, fx, typescript }) => {
+  const worker = await typescript.worker(['--queues', 'basic', '--lease', '2000']); // ready once claiming
+  const id = await enqueue(db, 'basic', 'add', { a: 1, b: 2 });
+  const run = await typescript.run('producer.ts', ['results']);                    // to completion
+  await typescript.worker([...], { env: { NODE_OPTIONS: '--import=<preload>' } });   // extra env
+});
+```
+
+Runs the scripts in `workers/typescript` (`worker.ts`, `producer.ts`, the tasks in `tasks.ts`)
+with this Node, which strips the SDK's TypeScript types itself, as `procs` processes: logs,
+signals, partitions through `network` and cleanup are the `procs` fixture's. Each gets
+`RIPRESA_DSN` (the test database, or a proxy URL passed in `env`) and `FX_URL`; `tasks.ts` records
+its effects as `<task id>/<step>` with the epoch as the attempt (`tests/sdk-typescript/support.ts`
+reads them back). The first use runs `npm ci` in `sdk/typescript` when its modules are missing or
+older than its lock file. `workers/typescript/crash-keeper.ts`, preloaded with `NODE_OPTIONS`, makes
+the SDK's lease thread fail on purpose.
+
 ### Randomised scenarios
 
 ```ts

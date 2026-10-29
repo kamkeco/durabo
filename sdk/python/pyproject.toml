@@ -1,0 +1,56 @@
+[project]
+name = "ripresa"
+version = "0.0.1"
+description = "Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = [
+    "psycopg>=3.2",
+    "psycopg-pool>=3.2",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+# psycopg's prebuilt wheels, which bundle libpq.
+binary = ["psycopg[binary]>=3.2"]
+
+[dependency-groups]
+dev = [
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.7",
+    "mypy>=1.13",
+    "pyright>=1.1.390",
+    "ruff==0.17.3",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<0.12"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+# Type checkers, not tests: `uv run mypy` and `uv run pyright` must both be clean on the package and
+# on the examples, which use the API the way an application would.
+[tool.mypy]
+strict = true
+python_version = "3.10"
+files = ["src", "examples"]
+warn_unused_ignores = true
+
+[tool.pyright]
+include = ["src", "examples"]
+pythonVersion = "3.10"
+typeCheckingMode = "strict"
+reportUnnecessaryTypeIgnoreComment = "error"
+# Each checker honours only its own suppressions, so each must catch the examples' errors itself.
+enableTypeIgnoreComments = false

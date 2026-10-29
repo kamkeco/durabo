@@ -1,0 +1,575 @@
+{
+  "schema": 1,
+  "benchmark": "recovery",
+  "params": {
+    "leases": [
+      1000,
+      3000
+    ],
+    "trials": 8,
+    "poll_ms": 100,
+    "tick_cap_ms": 1000
+  },
+  "environment": "dev",
+  "certified": false,
+  "note": "Indicative only unless environment is 'reference'; never certified.",
+  "started_at": "2026-10-29T07:58:56+00:00",
+  "machine": {
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "logical_cpus": 8,
+    "python": "3.13.14",
+    "psycopg": "3.3.6",
+    "libpq": 180006,
+    "cpu": "Apple M2",
+    "memory_gib": 16.0
+  },
+  "git": {
+    "commit": "6589ba2339b47922744f617dd0cb3aa19cf4dca9",
+    "branch": "ws/perf",
+    "dirty": false,
+    "engine_sql_hash": "4fbc499eb62c4d05"
+  },
+  "load_avg": {
+    "start": [
+      13.52,
+      18.35,
+      18.58
+    ],
+    "end": [
+      13.87,
+      17.83,
+      18.37
+    ]
+  },
+  "results": [
+    {
+      "name": "recovery",
+      "labels": {
+        "lease_ms": 1000,
+        "poll_ms": 100,
+        "tick_cap_ms": 1000
+      },
+      "latency_ms": {
+        "n": 8,
+        "unit": "ms",
+        "mean": 1016.925,
+        "min": 1009.92,
+        "p50": 1015.22,
+        "p90": 1024.544,
+        "p95": 1027.967,
+        "p99": 1030.7054,
+        "max": 1031.39
+      },
+      "within_lease_plus_1s": "8/8",
+      "kill_delay_ms_max": 0.9,
+      "load_avg_1m": 12.58
+    },
+    {
+      "name": "recovery_overshoot",
+      "labels": {
+        "lease_ms": 1000,
+        "poll_ms": 100,
+        "tick_cap_ms": 1000
+      },
+      "latency_ms": {
+        "n": 8,
+        "unit": "ms",
+        "mean": 16.925,
+        "min": 9.92,
+        "p50": 15.22,
+        "p90": 24.544,
+        "p95": 27.967,
+        "p99": 30.7054,
+        "max": 31.39
+      },
+      "trials": [
+        {
+          "recovery_ms": 1018.53,
+          "overshoot_ms": 18.53,
+          "claimed_at": "07:58:57.159",
+          "expires_at": "07:58:58.159",
+          "reaped_at": "07:58:58.173",
+          "reclaimed_at": "07:58:58.178",
+          "kill_delay_ms": 0.28,
+          "ticks": [
+            [
+              "07:58:57.331",
+              828,
+              0
+            ],
+            [
+              "07:58:58.173",
+              null,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1011.62,
+          "overshoot_ms": 11.62,
+          "claimed_at": "07:58:58.297",
+          "expires_at": "07:58:59.297",
+          "reaped_at": "07:58:59.300",
+          "reclaimed_at": "07:58:59.308",
+          "kill_delay_ms": 0.11,
+          "ticks": [
+            [
+              "07:58:58.857",
+              439,
+              0
+            ],
+            [
+              "07:58:59.300",
+              604798878,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1015.48,
+          "overshoot_ms": 15.48,
+          "claimed_at": "07:58:59.536",
+          "expires_at": "07:59:00.536",
+          "reaped_at": "07:59:00.545",
+          "reclaimed_at": "07:59:00.551",
+          "kill_delay_ms": 0.51,
+          "ticks": [
+            [
+              "07:58:59.579",
+              957,
+              0
+            ],
+            [
+              "07:59:00.545",
+              604797634,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1014.96,
+          "overshoot_ms": 14.96,
+          "claimed_at": "07:59:00.775",
+          "expires_at": "07:59:01.775",
+          "reaped_at": "07:59:01.781",
+          "reclaimed_at": "07:59:01.790",
+          "kill_delay_ms": 0.22,
+          "ticks": [
+            [
+              "07:59:01.683",
+              91,
+              0
+            ],
+            [
+              "07:59:01.781",
+              604796397,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1021.61,
+          "overshoot_ms": 21.61,
+          "claimed_at": "07:59:02.063",
+          "expires_at": "07:59:03.063",
+          "reaped_at": "07:59:03.068",
+          "reclaimed_at": "07:59:03.084",
+          "kill_delay_ms": 0.16,
+          "ticks": [
+            [
+              "07:59:02.584",
+              478,
+              0
+            ],
+            [
+              "07:59:03.068",
+              604795110,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1011.89,
+          "overshoot_ms": 11.89,
+          "claimed_at": "07:59:03.528",
+          "expires_at": "07:59:04.528",
+          "reaped_at": "07:59:04.534",
+          "reclaimed_at": "07:59:04.540",
+          "kill_delay_ms": 0.17,
+          "ticks": [
+            [
+              "07:59:04.503",
+              25,
+              0
+            ],
+            [
+              "07:59:04.534",
+              604793644,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1009.92,
+          "overshoot_ms": 9.92,
+          "claimed_at": "07:59:04.736",
+          "expires_at": "07:59:05.736",
+          "reaped_at": "07:59:05.739",
+          "reclaimed_at": "07:59:05.746",
+          "kill_delay_ms": 0.91,
+          "ticks": [
+            [
+              "07:59:04.838",
+              897,
+              0
+            ],
+            [
+              "07:59:05.739",
+              604792439,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 1031.39,
+          "overshoot_ms": 31.39,
+          "claimed_at": "07:59:06.041",
+          "expires_at": "07:59:07.041",
+          "reaped_at": "07:59:07.054",
+          "reclaimed_at": "07:59:07.072",
+          "kill_delay_ms": 0.3,
+          "ticks": [
+            [
+              "07:59:06.959",
+              81,
+              0
+            ],
+            [
+              "07:59:07.054",
+              604791124,
+              1
+            ]
+          ]
+        }
+      ],
+      "load_avg_1m": 12.58
+    },
+    {
+      "name": "recovery",
+      "labels": {
+        "lease_ms": 3000,
+        "poll_ms": 100,
+        "tick_cap_ms": 1000
+      },
+      "latency_ms": {
+        "n": 8,
+        "unit": "ms",
+        "mean": 3021.7663,
+        "min": 3009.75,
+        "p50": 3022.68,
+        "p90": 3030.595,
+        "p95": 3032.8875,
+        "p99": 3034.7215,
+        "max": 3035.18
+      },
+      "within_lease_plus_1s": "8/8",
+      "kill_delay_ms_max": 1.0,
+      "load_avg_1m": 13.87
+    },
+    {
+      "name": "recovery_overshoot",
+      "labels": {
+        "lease_ms": 3000,
+        "poll_ms": 100,
+        "tick_cap_ms": 1000
+      },
+      "latency_ms": {
+        "n": 8,
+        "unit": "ms",
+        "mean": 21.7662,
+        "min": 9.75,
+        "p50": 22.68,
+        "p90": 30.595,
+        "p95": 32.8875,
+        "p99": 34.7215,
+        "max": 35.18
+      },
+      "trials": [
+        {
+          "recovery_ms": 3017.99,
+          "overshoot_ms": 17.99,
+          "claimed_at": "07:59:07.994",
+          "expires_at": "07:59:10.994",
+          "reaped_at": "07:59:11.004",
+          "reclaimed_at": "07:59:11.012",
+          "kill_delay_ms": 0.46,
+          "ticks": [
+            [
+              "07:59:08.766",
+              2228,
+              0
+            ],
+            [
+              "07:59:09.779",
+              1215,
+              0
+            ],
+            [
+              "07:59:10.784",
+              210,
+              0
+            ],
+            [
+              "07:59:11.004",
+              604787175,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3009.75,
+          "overshoot_ms": 9.75,
+          "claimed_at": "07:59:11.268",
+          "expires_at": "07:59:14.268",
+          "reaped_at": "07:59:14.271",
+          "reclaimed_at": "07:59:14.278",
+          "kill_delay_ms": 0.26,
+          "ticks": [
+            [
+              "07:59:11.952",
+              2315,
+              0
+            ],
+            [
+              "07:59:12.965",
+              1302,
+              0
+            ],
+            [
+              "07:59:13.971",
+              297,
+              0
+            ],
+            [
+              "07:59:14.271",
+              604783907,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3012.44,
+          "overshoot_ms": 12.44,
+          "claimed_at": "07:59:14.424",
+          "expires_at": "07:59:17.424",
+          "reaped_at": "07:59:17.429",
+          "reclaimed_at": "07:59:17.437",
+          "kill_delay_ms": 0.26,
+          "ticks": [
+            [
+              "07:59:15.084",
+              2339,
+              0
+            ],
+            [
+              "07:59:16.090",
+              1334,
+              0
+            ],
+            [
+              "07:59:17.098",
+              326,
+              0
+            ],
+            [
+              "07:59:17.429",
+              604780750,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3028.63,
+          "overshoot_ms": 28.63,
+          "claimed_at": "07:59:17.674",
+          "expires_at": "07:59:20.674",
+          "reaped_at": "07:59:20.678",
+          "reclaimed_at": "07:59:20.703",
+          "kill_delay_ms": 0.22,
+          "ticks": [
+            [
+              "07:59:18.349",
+              2324,
+              0
+            ],
+            [
+              "07:59:19.359",
+              1314,
+              0
+            ],
+            [
+              "07:59:20.368",
+              305,
+              0
+            ],
+            [
+              "07:59:20.678",
+              604777500,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3022.09,
+          "overshoot_ms": 22.09,
+          "claimed_at": "07:59:20.980",
+          "expires_at": "07:59:23.980",
+          "reaped_at": "07:59:23.984",
+          "reclaimed_at": "07:59:24.002",
+          "kill_delay_ms": 0.27,
+          "ticks": [
+            [
+              "07:59:21.348",
+              2632,
+              0
+            ],
+            [
+              "07:59:22.357",
+              1622,
+              0
+            ],
+            [
+              "07:59:23.368",
+              611,
+              0
+            ],
+            [
+              "07:59:23.984",
+              604774195,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3023.27,
+          "overshoot_ms": 23.27,
+          "claimed_at": "07:59:24.321",
+          "expires_at": "07:59:27.321",
+          "reaped_at": "07:59:27.333",
+          "reclaimed_at": "07:59:27.344",
+          "kill_delay_ms": 1.0,
+          "ticks": [
+            [
+              "07:59:24.566",
+              2754,
+              0
+            ],
+            [
+              "07:59:25.576",
+              1744,
+              0
+            ],
+            [
+              "07:59:26.591",
+              729,
+              0
+            ],
+            [
+              "07:59:27.333",
+              604770845,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3024.78,
+          "overshoot_ms": 24.78,
+          "claimed_at": "07:59:27.695",
+          "expires_at": "07:59:30.695",
+          "reaped_at": "07:59:30.711",
+          "reclaimed_at": "07:59:30.720",
+          "kill_delay_ms": 0.17,
+          "ticks": [
+            [
+              "07:59:28.675",
+              2020,
+              0
+            ],
+            [
+              "07:59:29.683",
+              1012,
+              0
+            ],
+            [
+              "07:59:30.694",
+              1,
+              0
+            ],
+            [
+              "07:59:30.711",
+              604767468,
+              1
+            ]
+          ]
+        },
+        {
+          "recovery_ms": 3035.18,
+          "overshoot_ms": 35.18,
+          "claimed_at": "07:59:31.263",
+          "expires_at": "07:59:34.263",
+          "reaped_at": "07:59:34.276",
+          "reclaimed_at": "07:59:34.298",
+          "kill_delay_ms": 0.29,
+          "ticks": [
+            [
+              "07:59:32.268",
+              1995,
+              0
+            ],
+            [
+              "07:59:33.283",
+              980,
+              0
+            ],
+            [
+              "07:59:34.276",
+              604763902,
+              1
+            ]
+          ]
+        }
+      ],
+      "load_avg_1m": 13.87
+    }
+  ],
+  "postgres": {
+    "server": "127.0.0.1:55442",
+    "version": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+    "version_num": 170011,
+    "settings": {
+      "autovacuum": "on",
+      "autovacuum_naptime": "1min",
+      "checkpoint_timeout": "15min",
+      "commit_delay": "0",
+      "effective_cache_size": "4GB",
+      "effective_io_concurrency": "0",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "huge_pages": "try",
+      "jit": "on",
+      "maintenance_work_mem": "64MB",
+      "max_connections": "200",
+      "max_wal_size": "4GB",
+      "max_worker_processes": "8",
+      "random_page_cost": "4",
+      "shared_buffers": "512MB",
+      "synchronous_commit": "on",
+      "wal_buffers": "16MB",
+      "wal_level": "replica",
+      "wal_sync_method": "open_datasync",
+      "work_mem": "4MB"
+    }
+  },
+  "duration_s": 37.6
+}

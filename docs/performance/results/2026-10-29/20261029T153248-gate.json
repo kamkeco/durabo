@@ -1,0 +1,187 @@
+{
+  "schema": 1,
+  "benchmark": "gate",
+  "params": {
+    "small": 2000,
+    "large": 100000,
+    "tolerance": 0.1
+  },
+  "environment": "dev",
+  "certified": false,
+  "note": "Indicative only unless environment is 'reference'; never certified.",
+  "started_at": "2026-10-29T08:32:08+00:00",
+  "machine": {
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "logical_cpus": 8,
+    "python": "3.13.14",
+    "psycopg": "3.3.6",
+    "libpq": 180006,
+    "cpu": "Apple M2",
+    "memory_gib": 16.0
+  },
+  "git": {
+    "commit": "30709ea4dd3374b94b2ca5a7b97c83aef0a5282f",
+    "branch": "ws/perf",
+    "dirty": false,
+    "engine_sql_hash": "4fbc499eb62c4d05"
+  },
+  "load_avg": {
+    "start": [
+      30.58,
+      29.23,
+      26.02
+    ],
+    "end": [
+      31.2,
+      29.49,
+      26.25
+    ]
+  },
+  "results": [
+    {
+      "name": "gate",
+      "labels": {
+        "number": "claim_buffers"
+      },
+      "value": 48,
+      "unit": "pass",
+      "baseline": 48,
+      "limit": 52.8,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "claim_buffers_growth"
+      },
+      "value": 1.1429,
+      "unit": "pass",
+      "baseline": 1.1429,
+      "limit": 1.2572,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "claim_locked10_buffers"
+      },
+      "value": 159,
+      "unit": "pass",
+      "baseline": 160,
+      "limit": 176.0,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "claim_p50_ratio"
+      },
+      "value": 1.0267,
+      "unit": "pass",
+      "baseline": null,
+      "limit": 1.5,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "enqueue_buffers"
+      },
+      "value": 18,
+      "unit": "pass",
+      "baseline": 18,
+      "limit": 19.8,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "enqueue_many_buffers_per_task"
+      },
+      "value": 11.16,
+      "unit": "pass",
+      "baseline": 11.16,
+      "limit": 12.276,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "tick_idle_buffers"
+      },
+      "value": 51,
+      "unit": "pass",
+      "baseline": 51,
+      "limit": 56.1,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "tick_idle_buffers_growth"
+      },
+      "value": 0.8361,
+      "unit": "pass",
+      "baseline": 0.8361,
+      "limit": 0.9197,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "tick_promote_buffers_per_task"
+      },
+      "value": 13.6872,
+      "unit": "pass",
+      "baseline": 13.565,
+      "limit": 14.9215,
+      "load_avg_1m": 31.2
+    },
+    {
+      "name": "gate",
+      "labels": {
+        "number": "recovery_overshoot_ms"
+      },
+      "value": 97.53,
+      "unit": "pass",
+      "baseline": null,
+      "limit": 1000,
+      "load_avg_1m": 31.2
+    }
+  ],
+  "postgres": {
+    "server": "127.0.0.1:55442",
+    "version": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+    "version_num": 170011,
+    "settings": {
+      "autovacuum": "on",
+      "autovacuum_naptime": "1min",
+      "checkpoint_timeout": "15min",
+      "commit_delay": "0",
+      "effective_cache_size": "4GB",
+      "effective_io_concurrency": "0",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "huge_pages": "try",
+      "jit": "on",
+      "maintenance_work_mem": "64MB",
+      "max_connections": "200",
+      "max_wal_size": "4GB",
+      "max_worker_processes": "8",
+      "random_page_cost": "4",
+      "shared_buffers": "512MB",
+      "synchronous_commit": "on",
+      "wal_buffers": "16MB",
+      "wal_level": "replica",
+      "wal_sync_method": "open_datasync",
+      "work_mem": "4MB"
+    }
+  },
+  "extra": {
+    "promoted": 5000,
+    "claim_buffers_small": 42,
+    "tick_idle_buffers_empty": 73
+  },
+  "duration_s": 39.5
+}

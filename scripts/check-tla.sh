@@ -30,6 +30,11 @@
 #   scripts/check-tla.sh LeaseFencing ... # only the named configs; a correct
 #                                         # config brings its witnesses; an
 #                                         # unknown name is an error (exit 2)
+#   scripts/check-tla.sh --module WakeArming
+#                                         # every check of one model (repeatable,
+#                                         # and combinable with config names)
+#   scripts/check-tla.sh --list-modules   # the models, one per line: CI runs one
+#                                         # job per model, in parallel
 #
 # Environment:
 #   RIPRESA_TLC_LOCAL    1: local Java only; 0: Docker only; unset: local if one works
@@ -237,20 +242,48 @@ witness_cfg() { # config invariant
   echo ".out/witness/$config-$inv.cfg"
 }
 
+# Whether the first argument is one of the others.
+member() { # word list...
+  local w=$1 x
+  shift
+  for x in "$@"; do [[ "$x" == "$w" ]] && return 0; done
+  return 1
+}
+
 main() {
-  local known=() unknown=() entry config module expected s c found
+  local known=() models=() names=() wanted=() unknown=() entry config module expected s
   for entry in "${checks[@]}"; do
     read -r config module expected <<<"$entry"
     known+=("$config")
+    models+=("$module")
   done
-  for s in "$@"; do
-    found=0
-    for c in "${known[@]}"; do [[ "$c" == "$s" ]] && { found=1; break; }; done
-    [[ $found -eq 1 ]] || unknown+=("$s")
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --list-modules)
+        printf '%s\n' "${models[@]}" | awk '!seen[$0]++'
+        return 0 ;;
+      --module)
+        [[ $# -ge 2 ]] || die "--module needs a model's name"
+        wanted+=("$2")
+        shift 2 ;;
+      --module=*)
+        wanted+=("${1#--module=}")
+        shift ;;
+      -*) die "unknown option: $1" ;;
+      *)
+        names+=("$1")
+        shift ;;
+    esac
+  done
+  for s in ${names[@]+"${names[@]}"}; do
+    member "$s" "${known[@]}" || unknown+=("$s")
   done
   if [[ ${#unknown[@]} -gt 0 ]]; then
     die "unknown config: ${unknown[*]} (known: $(printf '%s\n' "${known[@]}" | sort -u | tr '\n' ' '))"
   fi
+  for s in ${wanted[@]+"${wanted[@]}"}; do
+    member "$s" "${models[@]}" || die "unknown model: $s (known: $(printf '%s\n' "${models[@]}" | awk '!seen[$0]++' | tr '\n' ' '))"
+  done
 
   choose_runner
   ensure_jar
@@ -261,10 +294,8 @@ main() {
   printf '%-24s %-36s %-7s %10s %6s\n' config expected result states secs
   for entry in "${checks[@]}"; do
     read -r config module expected <<<"$entry"
-    if [[ $# -gt 0 ]]; then
-      found=0
-      for s in "$@"; do [[ "$s" == "$config" ]] && { found=1; break; }; done
-      [[ $found -eq 1 ]] || continue
+    if [[ ${#names[@]} -gt 0 || ${#wanted[@]} -gt 0 ]]; then
+      member "$config" ${names[@]+"${names[@]}"} || member "$module" ${wanted[@]+"${wanted[@]}"} || continue
     fi
     ran=$((ran + 1))
     if [[ $expected == reach:* ]]; then

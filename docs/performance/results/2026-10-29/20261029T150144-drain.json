@@ -1,0 +1,984 @@
+{
+  "schema": 1,
+  "benchmark": "drain",
+  "params": {
+    "tasks": 5000,
+    "shapes": [
+      [
+        0,
+        1,
+        1
+      ],
+      [
+        0,
+        8,
+        1
+      ],
+      [
+        0,
+        32,
+        1
+      ],
+      [
+        0,
+        1,
+        10
+      ],
+      [
+        0,
+        8,
+        10
+      ],
+      [
+        0,
+        32,
+        10
+      ],
+      [
+        0,
+        8,
+        100
+      ],
+      [
+        3,
+        8,
+        1
+      ],
+      [
+        3,
+        32,
+        1
+      ],
+      [
+        3,
+        8,
+        10
+      ]
+    ],
+    "lease_ms": 60000
+  },
+  "environment": "dev",
+  "certified": false,
+  "note": "Indicative only unless environment is 'reference'; never certified.",
+  "started_at": "2026-10-29T07:59:34+00:00",
+  "machine": {
+    "os": "Darwin 25.6.0",
+    "arch": "arm64",
+    "logical_cpus": 8,
+    "python": "3.13.14",
+    "psycopg": "3.3.6",
+    "libpq": 180006,
+    "cpu": "Apple M2",
+    "memory_gib": 16.0
+  },
+  "git": {
+    "commit": "6589ba2339b47922744f617dd0cb3aa19cf4dca9",
+    "branch": "ws/perf",
+    "dirty": false,
+    "engine_sql_hash": "4fbc499eb62c4d05"
+  },
+  "load_avg": {
+    "start": [
+      13.87,
+      17.83,
+      18.37
+    ],
+    "end": [
+      26.42,
+      21.3,
+      19.67
+    ]
+  },
+  "results": [
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 1,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "value": 98.9198,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 50.546,
+      "wal_bytes_per_task": 2161,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 1.0,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 1.0,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 20.76
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 1,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 5.0029,
+        "min": 0.3833,
+        "p50": 1.8867,
+        "p90": 7.8141,
+        "p95": 14.2175,
+        "p99": 76.918,
+        "max": 291.3375
+      },
+      "load_avg_1m": 20.76
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 1,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 5.0773,
+        "min": 0.4646,
+        "p50": 2.0111,
+        "p90": 7.3254,
+        "p95": 12.9638,
+        "p99": 79.7326,
+        "max": 275.3018
+      },
+      "load_avg_1m": 20.76
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "value": 1547.182,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 3.232,
+      "wal_bytes_per_task": 2229,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.91,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.97,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 21.41
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 2.7633,
+        "min": 0.3781,
+        "p50": 1.2943,
+        "p90": 4.2048,
+        "p95": 6.7779,
+        "p99": 38.2044,
+        "max": 127.8206
+      },
+      "load_avg_1m": 21.41
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 2.421,
+        "min": 0.3692,
+        "p50": 1.1513,
+        "p90": 3.5459,
+        "p95": 6.0296,
+        "p99": 31.6954,
+        "max": 129.5102
+      },
+      "load_avg_1m": 21.41
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "value": 815.3746,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 6.132,
+      "wal_bytes_per_task": 2285,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.89,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.94,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 26.28
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 24.1042,
+        "min": 0.4775,
+        "p50": 8.3963,
+        "p90": 66.9536,
+        "p95": 114.9049,
+        "p99": 207.8016,
+        "max": 472.3853
+      },
+      "load_avg_1m": 26.28
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 15.9683,
+        "min": 0.3748,
+        "p50": 6.156,
+        "p90": 41.7796,
+        "p95": 73.869,
+        "p99": 159.5745,
+        "max": 284.1616
+      },
+      "load_avg_1m": 26.28
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 1,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "value": 641.293,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 7.797,
+      "wal_bytes_per_task": 2114,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 1.0,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.87,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 23.25
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 1,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 500,
+        "unit": "ms",
+        "mean": 3.8567,
+        "min": 1.8352,
+        "p50": 3.4188,
+        "p90": 5.8108,
+        "p95": 7.2351,
+        "p99": 10.6849,
+        "max": 18.6352
+      },
+      "load_avg_1m": 23.25
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 1,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 1.1698,
+        "min": 0.3451,
+        "p50": 0.8454,
+        "p90": 2.0061,
+        "p95": 2.8516,
+        "p99": 6.498,
+        "max": 32.7157
+      },
+      "load_avg_1m": 23.25
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "value": 2720.3989,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 1.838,
+      "wal_bytes_per_task": 2406,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.61,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.83,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 23.15
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 500,
+        "unit": "ms",
+        "mean": 9.1253,
+        "min": 1.963,
+        "p50": 4.9974,
+        "p90": 13.1195,
+        "p95": 25.5438,
+        "p99": 76.9616,
+        "max": 267.0171
+      },
+      "load_avg_1m": 23.15
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 2.0228,
+        "min": 0.3629,
+        "p50": 1.0496,
+        "p90": 3.14,
+        "p95": 5.1191,
+        "p99": 17.9719,
+        "max": 171.3627
+      },
+      "load_avg_1m": 23.15
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 32,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "value": 1131.0096,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 4.421,
+      "wal_bytes_per_task": 2585,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.42,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.75,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 27.98
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 32,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 559,
+        "unit": "ms",
+        "mean": 82.1533,
+        "min": 3.3055,
+        "p50": 38.1164,
+        "p90": 221.443,
+        "p95": 275.1236,
+        "p99": 448.0056,
+        "max": 585.3639
+      },
+      "load_avg_1m": 27.98
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 32,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 17.1787,
+        "min": 0.4002,
+        "p50": 6.4176,
+        "p90": 44.9935,
+        "p95": 82.2078,
+        "p99": 150.6186,
+        "max": 436.804
+      },
+      "load_avg_1m": 27.98
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 100,
+        "tasks": 5000
+      },
+      "value": 2169.9939,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 2.304,
+      "wal_bytes_per_task": 2541,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.58,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.27,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 27.26
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 100,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 70,
+        "unit": "ms",
+        "mean": 41.0794,
+        "min": 4.6132,
+        "p50": 29.0763,
+        "p90": 73.0449,
+        "p95": 90.7954,
+        "p99": 166.0266,
+        "max": 216.4321
+      },
+      "load_avg_1m": 27.26
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 0,
+        "workers": 8,
+        "batch": 100,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 1.4033,
+        "min": 0.3204,
+        "p50": 0.8799,
+        "p90": 2.5085,
+        "p95": 3.6411,
+        "p99": 9.1638,
+        "max": 97.9476
+      },
+      "load_avg_1m": 27.26
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "value": 1429.21,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 3.498,
+      "wal_bytes_per_task": 3395,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.9,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.96,
+          "del": 0.0
+        },
+        "checkpoints": {
+          "ins": 3.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 26.52
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 1.4004,
+        "min": 0.3465,
+        "p50": 0.7241,
+        "p90": 1.5053,
+        "p95": 2.1547,
+        "p99": 10.2492,
+        "max": 195.8397
+      },
+      "load_avg_1m": 26.52
+    },
+    {
+      "name": "drain_put_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 15000,
+        "unit": "ms",
+        "mean": 0.7407,
+        "min": 0.1167,
+        "p50": 0.3139,
+        "p90": 0.8226,
+        "p95": 1.2473,
+        "p99": 5.9701,
+        "max": 173.1584
+      },
+      "load_avg_1m": 26.52
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 1.1508,
+        "min": 0.3453,
+        "p50": 0.6379,
+        "p90": 1.3542,
+        "p95": 1.8463,
+        "p99": 7.9547,
+        "max": 125.8937
+      },
+      "load_avg_1m": 26.52
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "value": 1408.8428,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 3.549,
+      "wal_bytes_per_task": 3418,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.92,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.94,
+          "del": 0.0
+        },
+        "checkpoints": {
+          "ins": 3.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 26.97
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 5.5873,
+        "min": 0.41,
+        "p50": 1.2387,
+        "p90": 4.5137,
+        "p95": 13.3643,
+        "p99": 115.7889,
+        "max": 457.0107
+      },
+      "load_avg_1m": 26.97
+    },
+    {
+      "name": "drain_put_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 15000,
+        "unit": "ms",
+        "mean": 2.8698,
+        "min": 0.1207,
+        "p50": 0.4209,
+        "p90": 2.3103,
+        "p95": 6.1832,
+        "p99": 65.8923,
+        "max": 424.949
+      },
+      "load_avg_1m": 26.97
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 32,
+        "batch": 1,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 4.5072,
+        "min": 0.3558,
+        "p50": 0.853,
+        "p90": 3.1149,
+        "p95": 8.2504,
+        "p99": 108.0935,
+        "max": 500.7585
+      },
+      "load_avg_1m": 26.97
+    },
+    {
+      "name": "drain",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "value": 1293.474,
+      "unit": "tasks/s",
+      "done": 5000,
+      "errors": 0,
+      "elapsed_s": 3.866,
+      "wal_bytes_per_task": 3468,
+      "row_versions_per_task": {
+        "tasks": {
+          "ins": 0.0,
+          "upd": 3.0,
+          "hot": 0.78,
+          "del": 0.0
+        },
+        "leases": {
+          "ins": 1.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 1.0
+        },
+        "attempts": {
+          "ins": 1.0,
+          "upd": 1.0,
+          "hot": 0.77,
+          "del": 0.0
+        },
+        "checkpoints": {
+          "ins": 3.0,
+          "upd": 0.0,
+          "hot": 0.0,
+          "del": 0.0
+        }
+      },
+      "load_avg_1m": 26.42
+    },
+    {
+      "name": "drain_claim_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 502,
+        "unit": "ms",
+        "mean": 7.9711,
+        "min": 2.2144,
+        "p50": 4.4202,
+        "p90": 10.9249,
+        "p95": 24.0249,
+        "p99": 87.3028,
+        "max": 130.9346
+      },
+      "load_avg_1m": 26.42
+    },
+    {
+      "name": "drain_put_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 15000,
+        "unit": "ms",
+        "mean": 1.0422,
+        "min": 0.1185,
+        "p50": 0.3802,
+        "p90": 1.5439,
+        "p95": 3.036,
+        "p99": 13.4167,
+        "max": 146.4798
+      },
+      "load_avg_1m": 26.42
+    },
+    {
+      "name": "drain_complete_latency",
+      "labels": {
+        "checkpoints": 3,
+        "workers": 8,
+        "batch": 10,
+        "tasks": 5000
+      },
+      "latency_ms": {
+        "n": 5000,
+        "unit": "ms",
+        "mean": 1.6157,
+        "min": 0.3397,
+        "p50": 0.7976,
+        "p90": 2.3941,
+        "p95": 4.3785,
+        "p99": 15.4289,
+        "max": 151.0051
+      },
+      "load_avg_1m": 26.42
+    }
+  ],
+  "postgres": {
+    "server": "127.0.0.1:55442",
+    "version": "PostgreSQL 17.11 (Homebrew) on aarch64-apple-darwin25.6.0, compiled by Apple clang version 21.0.0 (clang-2100.3.34.2), 64-bit",
+    "version_num": 170011,
+    "settings": {
+      "autovacuum": "on",
+      "autovacuum_naptime": "1min",
+      "checkpoint_timeout": "15min",
+      "commit_delay": "0",
+      "effective_cache_size": "4GB",
+      "effective_io_concurrency": "0",
+      "fsync": "on",
+      "full_page_writes": "on",
+      "huge_pages": "try",
+      "jit": "on",
+      "maintenance_work_mem": "64MB",
+      "max_connections": "200",
+      "max_wal_size": "4GB",
+      "max_worker_processes": "8",
+      "random_page_cost": "4",
+      "shared_buffers": "512MB",
+      "synchronous_commit": "on",
+      "wal_buffers": "16MB",
+      "wal_level": "replica",
+      "wal_sync_method": "open_datasync",
+      "work_mem": "4MB"
+    }
+  },
+  "duration_s": 129.1
+}

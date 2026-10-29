@@ -1,0 +1,240 @@
+"""The CI regression gate: a small, fast run of the steadiest numbers, checked against
+bench/gate-baseline.json. bench/README.md explains the choice of numbers and thresholds.
+
+  uv run --project bench python bench/gate.py                    measure and check
+  uv run --project bench python bench/gate.py --write-baseline   measure and rewrite the baseline
+
+Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index of its own size.
+
+  claim_buffers                  buffers of a claim (limit 1) on L
+  claim_buffers_growth           that over the same on S: 1.0 is constant cost
+  claim_locked10_buffers         buffers of a claim on L past 10 heads another transaction holds
+  claim_p50_ratio                claim p50 on L over p50 on S, measured interleaved
+  enqueue_buffers                buffers of one enqueue
+  enqueue_many_buffers_per_task  buffers of enqueue_many(100), per task
+  tick_idle_buffers              buffers of an idle tick on L
+  tick_idle_buffers_growth       that over an idle tick on S
+  tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
+  recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
+
+A number gated against the baseline fails more than 10% above it; a ceiling is a design limit
+that holds whatever the baseline. Timing checks are re-measured once
+before they fail. Baseline checks need the baseline's PostgreSQL major version; on another one
+they are reported and skipped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import claims
+import recovery
+from common import (
+    Run,
+    bench_database,
+    bench_lock,
+    call_buffers,
+    connect,
+    enqueue_backlog,
+    exit_on_sigterm,
+    log,
+    pct,
+)
+
+BASELINE = Path(__file__).resolve().parent / "gate-baseline.json"
+SMALL, LARGE = 2_000, 100_000
+TOLERANCE = 0.10
+# name: (checked against the baseline, ceiling)
+GATES = {
+    "claim_buffers": (True, None),
+    "claim_buffers_growth": (True, 1.5),
+    "claim_locked10_buffers": (True, None),
+    "claim_p50_ratio": (False, 1.5),
+    "enqueue_buffers": (True, None),
+    "enqueue_many_buffers_per_task": (True, None),
+    "tick_idle_buffers": (True, None),
+    "tick_idle_buffers_growth": (True, 1.5),
+    "tick_promote_buffers_per_task": (True, None),
+    "recovery_overshoot_ms": (False, 1000),
+}
+TIMED = {"claim_p50_ratio", "recovery_overshoot_ms"}
+
+
+def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
+    """p50 on L over p50 on S, alternating calls so that both see the same moments of load."""
+    times: dict[str, list[float]] = {"s": [], "l": []}
+    for i in range(reps + 20):
+        for key, conn in (("s", conn_s), ("l", conn_l)):
+            with conn.transaction(force_rollback=True):
+                t = time.perf_counter()
+                conn.execute(claims.CLAIM, claims.claim_params(1)).fetchall()
+                if i >= 20:
+                    times[key].append(time.perf_counter() - t)
+    return pct(times["l"], 50) / pct(times["s"], 50)
+
+
+def tick_buffers(conn) -> float:
+    return call_buffers(conn, "select * from ripresa_v1.tick(null, 100)", None, rollback=False)
+
+
+def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
+    numbers: dict = {}
+    s, l_ = connect(url_s), connect(url_l)
+    empty_tick = tick_buffers(s)
+    for url, conn, n in ((url_s, s, SMALL), (url_l, l_, LARGE)):
+        conn.execute("select ripresa_v1.put_queue(%s, '{}')", (claims.QUEUE,))
+        enqueue_backlog(url, claims.QUEUE, n)
+        conn.execute("vacuum (analyze) ripresa.tasks")
+        conn.execute("alter table ripresa.tasks set (autovacuum_enabled = off)")
+    claim_s = call_buffers(s, claims.CLAIM, claims.claim_params(1))
+    numbers["claim_buffers"] = call_buffers(l_, claims.CLAIM, claims.claim_params(1))
+    numbers["claim_buffers_growth"] = numbers["claim_buffers"] / claim_s
+    with connect(url_l) as blocker, blocker.transaction(force_rollback=True):
+        blocker.execute(claims.CLAIM, claims.claim_params(10, str(uuid.uuid4()))).fetchall()
+        numbers["claim_locked10_buffers"] = call_buffers(l_, claims.CLAIM, claims.claim_params(1))
+    numbers["claim_p50_ratio"] = claim_p50_ratio(s, l_)
+
+    numbers["enqueue_buffers"] = call_buffers(s, "select * from ripresa_v1.enqueue('other', 'job', '{}')", None)
+    items = json.dumps([{"queue": "other", "task": "job", "payload": {"i": i}} for i in range(100)])
+    numbers["enqueue_many_buffers_per_task"] = (
+        call_buffers(s, "select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (items,)) / 100
+    )
+    numbers["tick_idle_buffers"] = tick_buffers(l_)
+    numbers["tick_idle_buffers_growth"] = numbers["tick_idle_buffers"] / tick_buffers(s)
+
+    due_at = s.execute("select clock_timestamp() + interval '3 seconds'").fetchone()[0]
+    enqueue_backlog(url_s, "sched", 5000, options={"run_at": due_at.isoformat()})
+    s.execute("vacuum (analyze) ripresa.tasks")
+    time.sleep(max(0.0, float(s.execute("select extract(epoch from %s - clock_timestamp())", (due_at,)).fetchone()[0])))
+    with s.transaction(force_rollback=True):
+        promoted = s.execute("select report from ripresa_v1.tick(null, 60000)").fetchone()[0]["promote"]["promoted"]
+    numbers["tick_promote_buffers_per_task"] = (
+        call_buffers(s, "select * from ripresa_v1.tick(null, 60000)", None, reps=3, warmup=1) / promoted
+    )
+    extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
+
+    numbers["recovery_overshoot_ms"] = recovery_overshoot(s, url_s)
+    s.close()
+    l_.close()
+    return numbers, extra
+
+
+def recovery_overshoot(conn, url: str, trials: int = 3) -> float:
+    conn.execute(
+        "select ripresa_v1.put_queue(%s, %s::jsonb)",
+        (recovery.QUEUE, json.dumps({"default_lease_ms": 1000, "default_retry": {"kind": "fixed", "delay_ms": 0}})),
+    )
+    return max(recovery.trial(None, conn, url, 1000, 100, 1000)["overshoot_ms"] for _ in range(trials))
+
+
+def check(numbers: dict, baseline: dict | None) -> list[dict]:
+    verdicts = []
+    for name, (against_baseline, ceiling) in GATES.items():
+        value = numbers[name]
+        base = (baseline or {}).get("numbers", {}).get(name)
+        limits = []
+        if against_baseline and base is not None:
+            limits.append(("baseline", base * (1 + TOLERANCE)))
+        if ceiling is not None:
+            limits.append(("ceiling", ceiling))
+        failed = [kind for kind, limit in limits if value > limit]
+        verdicts.append(
+            {
+                "name": name,
+                "value": round(value, 4),
+                "baseline": base,
+                "limit": round(min((lim for _, lim in limits), default=float("nan")), 4),
+                "status": "fail" if failed else "pass",
+                "improved": base is not None and value < base * (1 - TOLERANCE),
+            }
+        )
+    return verdicts
+
+
+def measured_on(data: dict) -> str:
+    return f"{data['machine'].get('cpu')}, {data['postgres']['version'].split(' on ')[0]}"
+
+
+def summary(verdicts: list[dict], note: str) -> str:
+    lines = ["| number | value | baseline | limit | status |", "|---|---|---|---|---|"]
+    for v in verdicts:
+        status = v["status"] + (" (improved: update the baseline)" if v["improved"] else "")
+        lines.append(f"| {v['name']} | {v['value']} | {v['baseline']} | {v['limit']} | {status} |")
+    return "\n".join([f"Ripresa bench gate: {note}", "", *lines, ""])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--write-baseline", action="store_true")
+    args = parser.parse_args()
+    baseline = json.loads(BASELINE.read_text()) if BASELINE.exists() else None
+    exit_on_sigterm()
+    with bench_lock():
+        run = Run("gate", {"small": SMALL, "large": LARGE, "tolerance": TOLERANCE})
+        with bench_database("gate_s") as url_s, bench_database("gate_l") as url_l:
+            with connect(url_s) as conn:
+                run.server(conn)
+            major = run.data["postgres"]["version_num"] // 10000
+            if baseline and baseline.get("postgres_major") != major:
+                log(
+                    f"the baseline is for PostgreSQL {baseline.get('postgres_major')}, not {major}: "
+                    "checking ceilings only"
+                )
+                baseline = None if not args.write_baseline else baseline
+            numbers, extra = measure(url_s, url_l)
+            verdicts = check(numbers, baseline)
+            if any(v["status"] == "fail" for v in verdicts if v["name"] in TIMED):
+                log("a timing check failed: measuring it again")
+                with contextlib.ExitStack() as stack:
+                    s = stack.enter_context(connect(url_s))
+                    l_ = stack.enter_context(connect(url_l))
+                    numbers["claim_p50_ratio"] = min(numbers["claim_p50_ratio"], claim_p50_ratio(s, l_))
+                    numbers["recovery_overshoot_ms"] = min(
+                        numbers["recovery_overshoot_ms"], recovery_overshoot(s, url_s)
+                    )
+                verdicts = check(numbers, baseline)
+        for v in verdicts:
+            run.record(
+                "gate",
+                {"number": v["name"]},
+                value=v["value"],
+                unit=v["status"],
+                baseline=v["baseline"],
+                limit=v["limit"],
+            )
+        run.data["extra"] = extra
+        run.finish()
+    failed = [v["name"] for v in verdicts if v["status"] == "fail"]
+    note = "failed: " + ", ".join(failed) if failed else "passed"
+    text = summary(verdicts, note)
+    print(text)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+            f.write(text + "\n")
+    if args.write_baseline:
+        BASELINE.write_text(
+            json.dumps(
+                {
+                    "postgres_major": major,
+                    "engine_sql_hash": run.data["git"]["engine_sql_hash"],
+                    "measured_on": measured_on(run.data),
+                    "numbers": {k: round(v, 4) for k, v in numbers.items() if GATES[k][0]},
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        log(f"wrote {BASELINE}")
+        return 0
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
