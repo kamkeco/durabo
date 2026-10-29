@@ -240,9 +240,10 @@ test.describe('a schedule that cannot be fired', () => {
       await s.e.query(`set lock_timeout = '${lockTimeout}'`);
       await s.e.query("set statement_timeout = '10s'"); // a wait would fail the call, not hang the test
       for (const call of [1, 2, 3]) {
-        // The 99 others fire at the first call, two occurrences each; s001 stays due.
+        // The 99 others fire at the first call, two occurrences each, in two batches (6 rows each:
+        // 83 schedules fit in 500); s001 stays due.
         expect([call, await job()]).toMatchObject([call, {
-          fired: call === 1 ? 198 : 0, locked: 1, parked: 0, errors: 0, subxacts: call === 1 ? 1 : 0,
+          fired: call === 1 ? 198 : 0, locked: 1, parked: 0, errors: 0, subxacts: call === 1 ? 2 : 0,
           next_due_at: '2030-01-01T00:00:01.000000Z',
         }]);
       }

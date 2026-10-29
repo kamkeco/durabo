@@ -56,14 +56,23 @@ begin
   end loop;
 end $$;
 
--- Plans one schedule's pass at p_now: which due occurrences to create (at most 10 a pass, so a
--- batch of 100 schedules enqueues at most 1,000 tasks), and the schedule's next state. p_prev_done tells whether its latest occurrence has finished (or is
--- gone). Pure: it writes nothing.
+-- The occurrences one pass creates for a schedule at most: 10, or fewer if the rows they touch
+-- with the schedule's own (its row and parking record, then a task and a key per occurrence) could
+-- exceed one batch's bound (E05's rule f, tick_batch_size), so every schedule fits in a batch on its
+-- own and none is ever stuck.
+create function ripresa.schedule_pass_cap() returns int
+language sql immutable
+as $$ select least(10, (ripresa.tick_batch_size() - 2) / 2) $$;
+
+-- Plans one schedule's pass at p_now: which due occurrences to create (at most
+-- ripresa.schedule_pass_cap() a pass), and the schedule's next state. p_prev_done tells whether its
+-- latest occurrence has finished (or is gone). Pure: it writes nothing.
 create function ripresa.plan_schedule(p_s ripresa.schedules, p_prev_done boolean, p_now timestamptz)
 returns ripresa.schedule_plan
 language plpgsql stable
 as $$
 declare
+  v_cap int := ripresa.schedule_pass_cap();
   v_plan ripresa.schedule_plan;
   v_on_time timestamptz := ripresa.add_ms(p_now, -p_s.grace_ms);
   v_f timestamptz := p_s.next_fire_at;
@@ -97,14 +106,14 @@ begin
       v_f := v_first;
     end if;
     -- On time: every occurrence up to now.
-    while v_f is not null and v_f <= p_now and cardinality(v_due) < 10 loop
+    while v_f is not null and v_f <= p_now and cardinality(v_due) < v_cap loop
       v_due := v_due || v_f;
       v_f := ripresa.fire_after(p_s.cron, p_s.every_ms, p_s.anchor, p_s.time_zone, v_f);
     end loop;
-    -- At most 10 a pass: the rest stay due for the next one.
-    if cardinality(v_due) > 10 then
-      v_f := v_due[11];
-      v_due := v_due[1:10];
+    -- At most the cap a pass: the rest stay due for the next one.
+    if cardinality(v_due) > v_cap then
+      v_f := v_due[v_cap + 1];
+      v_due := v_due[1:v_cap];
     end if;
     v_plan.next_fire_at := v_f;
     if cardinality(v_due) > 0 then
@@ -241,30 +250,52 @@ as $$
   from (select jsonb_object_keys(p_a) union select jsonb_object_keys(p_b)) as k (key)
 $$;
 
--- Fires a batch of schedules the caller has locked: one statement reads and plans them, each
--- occurrence is created, oldest first within its schedule, and one statement advances them all.
+-- Fires a batch of schedules the caller has locked, p_names in the job's due order: one statement
+-- reads and plans them; they are admitted in that order while the rows their plans touch fit in one
+-- batch's bound (E05's rule f, tick_batch_size): a schedule's own row and parking record, and a task
+-- and a key for each occurrence it creates. The first always fits (schedule_pass_cap); from the
+-- first that doesn't, they stay due, untouched, for the caller's next batch. Each occurrence is
+-- created, oldest first within its schedule, and one statement advances the admitted schedules.
 -- Every statement reaches the schedules table through the batch's names, so the cost follows the
--- batch, however many schedules are defined (design rule 4). Returns the counts.
+-- batch, however many schedules are defined (design rule 4). Returns the counts, with admitted, how
+-- many of p_names from the first it handled, and rows, the rows the admitted plans touch.
 create function ripresa.fire_schedules(p_names text[], p_now timestamptz) returns jsonb
 language plpgsql
 as $$
 declare
   v_rows ripresa.schedules[];
   v_plans ripresa.schedule_plan[];
+  v_places int[];
   v_plan ripresa.schedule_plan;
   v_fire timestamptz;
   v_occ record;
+  v_n int := 0;
+  v_cost int;
+  v_used int := 0;
 begin
-  -- Two aggregates of one input: the rows and their plans pair up by position.
-  select coalesce(array_agg(s), '{}'),
+  -- Ordered aggregates of one input, in p_names's order, each sorting its own input (no Sort node
+  -- reads a table): the rows, their plans and their places in p_names pair up by position.
+  select coalesce(array_agg(s order by n.i), '{}'),
          coalesce(array_agg(ripresa.plan_schedule(s,
-           t.id is null or t.state in ('succeeded', 'failed', 'cancelled'), p_now)), '{}')
-  into v_rows, v_plans
-  from ripresa.schedules as s
+           t.id is null or t.state in ('succeeded', 'failed', 'cancelled'), p_now) order by n.i), '{}'),
+         coalesce(array_agg(n.i order by n.i), '{}')
+  into v_rows, v_plans, v_places
+  from unnest(p_names) with ordinality as n (name, i)
+  join ripresa.schedules as s on s.name = n.name
   left join ripresa.tasks as t on t.id = s.last_task_id
-  where s.name = any (p_names) and s.state = 'active';
+  where s.state = 'active';
 
+  -- Admitted while their rows fit.
   for i in 1 .. cardinality(v_plans) loop
+    v_cost := 2 + 2 * cardinality(v_plans[i].fires);
+    exit when i > 1 and v_used + v_cost > ripresa.tick_batch_size();
+    v_used := v_used + v_cost;
+    v_n := i;
+  end loop;
+  v_rows := v_rows[1:v_n];
+  v_plans := v_plans[1:v_n];
+
+  for i in 1 .. v_n loop
     v_plan := v_plans[i];
     v_plan.created := 0;
     v_plan.existed := 0;
@@ -302,7 +333,8 @@ begin
   -- Fired: no longer parked. The job took the batch's parking records before firing it; one
   -- written since and held by another transaction is left, not waited for (E05's rule c).
   delete from ripresa.schedule_parked as k
-  where k.name in (select p.name from ripresa.schedule_parked as p where p.name = any (p_names)
+  where k.name in (select p.name from ripresa.schedule_parked as p
+                   where p.name = any (array(select x.name from unnest(v_plans) as x))
                    order by p.name for update skip locked);
 
   return (
@@ -312,7 +344,9 @@ begin
       'existed', coalesce(sum(p.existed), 0),
       'dropped', coalesce(sum(p.dropped), 0),
       'overlapped', coalesce(sum(p.overlapped), 0),
-      'missed', count(*) filter (where p.missed_through is not null))
+      'missed', count(*) filter (where p.missed_through is not null),
+      'admitted', case when v_n = cardinality(v_places) then cardinality(p_names) else v_places[v_n] end,
+      'rows', v_used)
     from unnest(v_plans) as p);
 end $$;
 
@@ -407,7 +441,10 @@ end $$;
 -- FOR UPDATE SKIP LOCKED, before anything is written. A schedule whose parking record another
 -- transaction holds is passed over at no scope, counted in locked, and stays due, so it never
 -- holds back the others (E05's rules c and d). One set-based statement fires the batch in one
--- subtransaction, and only when it raises are the batch's halves retried, down to the bad
+-- subtransaction, as many of its schedules, in due order, as the rows they touch allow (E05's rule
+-- f: at most tick_batch_size, a schedule's row and parking record and a task and a key for each
+-- occurrence; fire_schedules); the rest stay due and are the next batch, after a check of the time
+-- budget. Only when a batch's statement raises are its halves retried, down to the bad
 -- schedule, which is quarantined, so every other schedule keeps firing (design rule 3); one that
 -- can't even be quarantined is parked, so the next calls serve the schedules after it. A part is
 -- smaller than half when the scopes left couldn't take a half down to a single schedule and its
@@ -450,6 +487,12 @@ declare
   v_skip text[];
   v_m int;
   v_locked int := 0;
+  v_result jsonb;
+  v_admitted int;
+  -- The ranges run as batches of their own, lo * 1000 + hi, rather than as halves of one.
+  v_tops int[];
+  -- The most rows one batch touched (E05's rule f).
+  v_batch_rows int := 0;
 begin
   if not ripresa.tick_lock(50) then
     return ripresa.tick_skipped(ripresa.schedules_next_due(p_now));
@@ -492,6 +535,7 @@ begin
 
     -- One statement for the whole batch; halves, down to single schedules, only when it raises.
     v_todo := case when v_m > 0 then array[1, v_m] else '{}' end;
+    v_tops := array[1000 + v_m];
     while cardinality(v_todo) > 0 loop
       v_lo := v_todo[cardinality(v_todo) - 1];
       v_hi := v_todo[cardinality(v_todo)];
@@ -505,7 +549,20 @@ begin
       v_subxacts := v_subxacts + 1;
       v_batches := v_batches + 1;
       begin
-        v_counts := ripresa.add_counts(v_counts, ripresa.fire_schedules(v_names[v_lo:v_hi], p_now));
+        v_result := ripresa.fire_schedules(v_names[v_lo:v_hi], p_now);
+        v_counts := ripresa.add_counts(v_counts, v_result - 'admitted' - 'rows');
+        v_batch_rows := greatest(v_batch_rows, (v_result ->> 'rows')::int);
+        v_admitted := (v_result ->> 'admitted')::int;
+        if v_lo + v_admitted <= v_hi then
+          -- The rest of the range didn't fit the batch's bound: it stays due and is the next batch,
+          -- unless the time budget is spent.
+          v_todo := v_todo || array[v_lo + v_admitted, v_hi];
+          v_tops := v_tops || ((v_lo + v_admitted) * 1000 + v_hi);
+          if clock_timestamp() >= p_budget_end then
+            v_more := true;
+            exit;
+          end if;
+        end if;
       exception
         -- Never caught by a job: the caller runs tick again.
         when serialization_failure or deadlock_detected then
@@ -523,7 +580,7 @@ begin
             else v_errors := v_errors + 1;
           end case;
         else
-          if v_lo = 1 and v_hi = v_m then
+          if v_lo * 1000 + v_hi = any (v_tops) then
             v_split := v_split + 1;
           end if;
           -- The left part is processed first: half the range, or at most 2^(scopes left - 3)
@@ -552,7 +609,7 @@ begin
       'deferred', v_parked,
       'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
       'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
-      'subxacts', v_subxacts,
+      'subxacts', v_subxacts, 'batch_rows', v_batch_rows,
       -- The job's own wall-clock time, for the report only.
       'duration_ms', round(extract(epoch from (clock_timestamp() - v_started)) * 1000, 3))
     || (v_counts - 'processed');
