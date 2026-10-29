@@ -114,6 +114,8 @@ checks=(
   "WakeArming              WakeArming   reach:NeverWoken"
   "WakeArming              WakeArming   reach:NeverBusySilent"
   "WakeArming              WakeArming   reach:NeverArmRefused"
+  "WakeArming              WakeArming   reach:NeverSleepAfterLockCommit"
+  "WakeArming              WakeArming   reach:NeverClaimAfterRollback"
   "WakeArmingRR            WakeArming   pass"
   "WakeArmingRR            WakeArming   reach:NeverNotifiedPastSnapshot"
   "WakeArmingRR            WakeArming   reach:NeverCovered"
@@ -131,6 +133,7 @@ checks=(
   "WakeArmingProducerWaits WakeArming   NoCrossWait"
   "WakeArmingWorkerWaits   WakeArming   NoCrossWait"
   "WakeArmingKeepArmed     WakeArming   ArmedMeansIdle"
+  "WakeArmingSkipLocked    WakeArming   NoLostWakeup"
 )
 
 die() { echo "check-tla: $*" >&2; exit 2; }
