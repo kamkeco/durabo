@@ -182,28 +182,45 @@ jobs:
         if: always()
         run: cat "$RUNNER_TEMP/pgbouncer/pgbouncer.log" || true
 
-  tla:
-    name: TLA+ models
+  # One job per TLA+ model, in parallel: the largest (WakeArming's liveness configurations and
+  # FlowSlots') take about half an hour each with TLC's two workers.
+  tla-models:
+    name: TLA+ models (list)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 5
+    outputs:
+      modules: ${{ steps.list.outputs.modules }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: No models yet
-        if: hashFiles('scripts/check-tla.sh') == ''
-        run: echo "::notice title=TLA+::scripts/check-tla.sh doesn't exist yet, so there are no TLA+ models to check."
+      - name: List the models
+        id: list
+        run: echo "modules=$(scripts/check-tla.sh --list-modules | jq -R . | jq -cs .)" >>"$GITHUB_OUTPUT"
+
+  tla:
+    name: TLA+ ${{ matrix.module }}
+    needs: tla-models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ${{ fromJSON(needs.tla-models.outputs.modules) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        if: hashFiles('scripts/check-tla.sh') != ''
         with:
           distribution: temurin
           java-version: '21'
-      - name: Check the TLA+ models
-        if: hashFiles('scripts/check-tla.sh') != ''
+      - name: Check the model
         env:
           # Use the Java set up above rather than pulling a JRE image.
           RIPRESA_TLC_LOCAL: '1'
-        run: scripts/check-tla.sh
+          MODULE: ${{ matrix.module }}
+        run: scripts/check-tla.sh --module "$MODULE"
 
   # The benchmark regression gate (bench/README.md, "The CI regression gate"): buffers per call,
   # buffer growth with the backlog, latency ratios measured side by side, and recovery after a
@@ -257,7 +274,7 @@ jobs:
     if: always()
     # bench-gate isn't required until it has run green on GitHub once: its baseline was measured on
     # the dev machine's PostgreSQL 17 build (epics/STATUS.md, decisions).
-    needs: [lint, dco, e2e, tla]
+    needs: [lint, dco, e2e, tla-models, tla]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

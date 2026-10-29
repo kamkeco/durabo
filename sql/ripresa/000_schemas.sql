@@ -27,10 +27,14 @@ revoke all on schema ripresa_v1 from public;
 comment on schema ripresa is 'Ripresa internals: tables, types and helpers. Clients never use this schema.';
 comment on schema ripresa_v1 is 'Ripresa public API, protocol 1.';
 
+-- One row, written by 990_finish.sql from settings the installing session passes (contract
+-- section 1): the source hash, and whether this is a test install, the only kind where
+-- ripresa.fake_now moves the clock.
 create table ripresa.installation (
   protocol int not null,
   source_hash text,
-  installed_at timestamptz not null
+  installed_at timestamptz not null,
+  test_install boolean not null default false
 );
 
 -- The value profile's timestamp range (contract section 4). The upper bound is midnight UTC on
@@ -44,10 +48,12 @@ create function ripresa.max_ts() returns timestamptz
 language sql immutable parallel safe
 as $$ select timestamptz '9999-12-31 00:00:00+00' $$;
 
--- The database clock: the only clock engine logic reads (design rule 5). It is the start of the
--- current client statement, unless the session sets ripresa.fake_now to a timestamp, which test
--- databases use for virtual time.
-create function ripresa.now() returns timestamptz
+-- The virtual clock: on a test install a session may set ripresa.fake_now to a timestamp for
+-- virtual time (E15). Returns it, validated, or NULL when the setting is unset or empty or the
+-- install isn't a test install, where the setting is ignored, so no client can move the engine's
+-- clock (E20). The installation row is read only when the setting is present. Both clocks take a
+-- fake time from here, so one that equals the real time is still the fake clock.
+create function ripresa.fake_now() returns timestamptz
 language plpgsql stable parallel safe
 as $$
 declare
@@ -55,7 +61,10 @@ declare
   v_ts timestamptz;
 begin
   if v_fake is null or v_fake = '' then
-    return statement_timestamp();
+    return null;
+  end if;
+  if not exists (select 1 from ripresa.installation as i where i.test_install) then
+    return null;
   end if;
   begin
     v_ts := v_fake::timestamptz;
@@ -68,6 +77,19 @@ begin
       message = 'ripresa.fake_now: must be a finite timestamp from 1970-01-01 to 9999-12-31';
   end if;
   return v_ts;
+end $$;
+
+-- The database clock: the only clock engine logic reads (design rule 5). It is the start of the
+-- current client statement, or the virtual clock where one is in effect.
+create function ripresa.now() returns timestamptz
+language plpgsql stable parallel safe
+as $$
+begin
+  -- Without the setting there's no virtual clock, and nothing else to read.
+  if coalesce(current_setting('ripresa.fake_now', true), '') = '' then
+    return statement_timestamp();
+  end if;
+  return coalesce(ripresa.fake_now(), statement_timestamp());
 end $$;
 
 -- Adds a duration to a timestamp, clamped to the value profile so that no computed time
