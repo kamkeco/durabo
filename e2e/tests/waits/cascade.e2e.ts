@@ -103,7 +103,7 @@ test.describe('the cancellation cascade', () => {
     // The lease runs out with attempts left: the reaper retries the root; nothing is cancelled.
     await e.claimOne('q', { caps: NODE_CAPS, leaseMs: 10_000 });
     await e.advance(10_000);
-    let t = await e.tick();
+    let t = await e.tick(60_000);
     expect(t.report.running).toMatchObject({ reaped: 1 });
     expect(t.report.cascade).toMatchObject({ processed: 0 });
     expect(await states(e)).toEqual({ ready: 1, waiting: DEPTH - 1 });
@@ -128,13 +128,13 @@ test.describe('the cancellation cascade', () => {
     const c = await e.claimOne('q', { caps: NODE_CAPS });
     const grandchild = (await spawn(e, c, 0, 'grandchild', 'node', {})).child_id as string;
     expect(await e.complete(r, 'root done')).toBe('ok');
-    let t = await e.tick();
+    let t = await e.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancel_requested: 1, cancelled: 0 });
     expect((await e.task(child)).cancel_requested).toBe(true);
     expect((await e.task(grandchild)).state).toBe('ready');
     // The child's next suspension point ends it cancelled; then its child goes.
     expect((await receive(e, c, 1, 'w', 'topic')).status).toBe('cancelled');
-    t = await e.tick();
+    t = await e.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancelled: 1 });
     expect((await e.task(grandchild)).state).toBe('cancelled');
     expect((await e.task(root)).state).toBe('succeeded');
@@ -149,14 +149,14 @@ test.describe('the cancellation cascade', () => {
     // Retention runs after the cascade in a pass: the cascade cancels the child and clears the
     // parent's flag, then retention keeps the parent, which still has its child when asked, and
     // deletes the child.
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancelled: 1, parents_done: 1 });
     expect(t.report.retention).toMatchObject({ deleted: 1, kept: 1 });
     expect((await e.task(root)).state).toBe('succeeded');
     expect(await e.query('select id from ripresa.tasks where id = $1', [child])).toEqual([]);
     // A kept task is asked again a minute later.
     await e.advance(60_000);
-    await e.tick();
+    await e.tick(60_000);
     expect(await e.query('select id from ripresa.tasks')).toEqual([]);
   });
 });

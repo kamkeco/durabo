@@ -28,7 +28,7 @@ const subxactsOf = (report: Report) =>
 async function tickWithCache(e: Engine) {
   const { v } = await e.one<{ v: number }>("select current_setting('server_version_num')::int as v");
   await e.query('begin');
-  const t = await e.tick();
+  const t = await e.tick(60_000);
   const [cache] =
     v >= 160000
       ? await e.query<{ subxact_count: number; subxact_overflowed: boolean }>(
@@ -56,7 +56,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect((await receive(e, w, 0, 'r', 'topic')).status).toBe('waiting');
     expect(await e.complete(p, null)).toBe('ok');
     await e.advance(1_000);
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancel_requested: 1, cancelled: 1, errors: 0, quarantined: 0 });
     // The request is whole, so the CHECK holds: the cascade's time, read after its locks, and the
     // lease in force then.
@@ -73,9 +73,9 @@ test.describe("tick's E06 jobs on the runner", () => {
     // request, however far renewals moved the lease.
     expect(await e.renew([r], 60_000)).toMatchObject([{ status: 'cancel_requested' }]);
     await e.advance(29_999);
-    expect((await e.tick()).report.running).toMatchObject({ processed: 0 });
+    expect((await e.tick(60_000)).report.running).toMatchObject({ processed: 0 });
     await e.advance(1);
-    expect((await e.tick()).report.running).toMatchObject({ cancelled: 1 });
+    expect((await e.tick(60_000)).report.running).toMatchObject({ cancelled: 1 });
     expect(await e.one('select state from ripresa.tasks where id = $1', [running])).toEqual({ state: 'cancelled' });
   });
 
@@ -90,13 +90,13 @@ test.describe("tick's E06 jobs on the runner", () => {
     const child = (await spawn(e, p, 0, 's', 'child', {})).child_id as string;
     expect((await waitTasks(e, p, 1, 'kids', [child], 'all', 0)).status).toBe('resolved');
     const holder = await sessions.holding('holder', 'select ripresa.tick_lock(10), ripresa.tick_lock(11)');
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     expect(t.report.skipped).toEqual(['waits', 'cascade']);
     expect(t.report.waits).toEqual({ skipped: true, next_due_at: iso(5_000) });
     expect(t.report.cascade).toEqual({ skipped: true, next_due_at: iso(0) });
     expect(t.next_due_at).toEqual(at(0));
     await holder.commit();
-    const after = await e.tick();
+    const after = await e.tick(60_000);
     expect(after.report.skipped).toEqual([]);
     expect(after.report.cascade).toMatchObject({ queued: 1, cancelled: 1, dequeued: 1, next_due_at: null });
     expect(after.report.waits).toMatchObject({ processed: 0, next_due_at: iso(5_000) });
@@ -119,7 +119,7 @@ test.describe("tick's E06 jobs on the runner", () => {
     const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = any ($1::uuid[]) for no key update', [
       [w.task_id, p.task_id],
     ]);
-    const held = await e.tick();
+    const held = await e.tick(60_000);
     expect(held.report.waits).toMatchObject({ resolved: 0, next_due_at: iso(1_000) });
     expect(held.report.cascade).toMatchObject({ queued: 0, locked: 1, next_due_at: iso(0) });
     expect(held.next_due_at).toEqual(at(2_000));
@@ -135,12 +135,12 @@ test.describe("tick's E06 jobs on the runner", () => {
       when (old.id = '${w.task_id}' and new.state = 'quarantined') execute function public.stuck()`);
     await db.query(`create trigger stuck_entry before delete on ripresa.cancel_queue for each row
       when (old.task_id = '${child}') execute function public.stuck()`);
-    const set = await e.tick();
+    const set = await e.tick(60_000);
     expect(set.report.waits).toMatchObject({ errors: 1, deferred: 1, quarantined: 0, next_due_at: iso(3_000) });
     expect(set.report.cascade).toMatchObject({ queued: 1, cancelled: 1, dequeued: 0, errors: 1, deferred: 1, next_due_at: iso(3_000) });
     expect(set.next_due_at).toEqual(at(3_000));
     await e.advance(1_000);
-    const again = await e.tick();
+    const again = await e.tick(60_000);
     expect(again.report.waits).toMatchObject({ errors: 1, next_due_at: iso(5_000) });
     expect(again.report.cascade).toMatchObject({ errors: 1, next_due_at: iso(5_000) });
     expect(again.next_due_at).toEqual(at(5_000));

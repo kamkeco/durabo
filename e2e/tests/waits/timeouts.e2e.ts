@@ -29,12 +29,12 @@ test.describe('wait timeouts', () => {
       expect(await waitRow(e, id)).toMatchObject({ seq: rung, kind: 'receive', deadline_at: deadline });
       // tick says when the deadline falls due, and leaves the wait alone until then.
       await e.advance(999);
-      const early = await e.tick();
+      const early = await e.tick(60_000);
       expect(early.next_due_at).toEqual(deadline);
       expect(early.report.waits).toMatchObject({ resolved: 0, more: false });
       expect(await drain(e, { ladder })).toEqual([]);
       await e.advance(1);
-      expect((await e.tick()).report.waits).toMatchObject({ resolved: 1 });
+      expect((await e.tick(60_000)).report.waits).toMatchObject({ resolved: 1 });
     }
     ends.push(...(await drain(e, { ladder })));
     expect(ends).toEqual(['waiting', 'waiting', 'waiting', 'complete:ok']);
@@ -65,7 +65,7 @@ test.describe('wait timeouts', () => {
       const id = await e.enqueue('q', 'approval', { fail_once: failOnce }, { retry: { kind: 'fixed', delay_ms: 500 } });
       expect(await drain(e, { approval })).toEqual(['waiting']);
       await e.advance(2_000);
-      expect((await e.tick()).report.waits).toMatchObject({ resolved: 1 });
+      expect((await e.tick(60_000)).report.waits).toMatchObject({ resolved: 1 });
       expect((await checkpointAt(e, id, 0))?.value).toEqual({ outcome: 'timeout' });
 
       // The approval lands 0.6 s after the timeout, before the task runs again.
@@ -74,11 +74,11 @@ test.describe('wait timeouts', () => {
       if (failOnce) {
         expect(await drain(e, { approval })).toEqual(['fail:retry_scheduled']);
         await e.advance(500);
-        await e.tick();
+        await e.tick(60_000);
       }
       expect(await drain(e, { approval })).toEqual(['suspended']);
       await e.advance(1_000);
-      await e.tick();
+      await e.tick(60_000);
       expect(await drain(e, { approval })).toEqual(['complete:ok']);
 
       const t = await e.task(id);

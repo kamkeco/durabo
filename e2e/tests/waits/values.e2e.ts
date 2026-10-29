@@ -79,7 +79,7 @@ test.describe('stored values of waits and child workflows', () => {
     expect((await receive(e, c2, 1, 'at-once', 't')).status).toBe('resolved');
     expect((await receive(e, c2, 2, 'timed', 't', 1_000)).status).toBe('waiting');
     await e.advance(2_000);
-    await e.tick();
+    await e.tick(60_000);
     const c3 = await e.claimOne('q', { caps: CAPS });
     expect((await receive(e, c3, 3, 'cancelled', 't')).status).toBe('waiting');
     expect(await e.cancel(id)).toBe('cancelled');

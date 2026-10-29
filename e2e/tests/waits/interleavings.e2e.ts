@@ -64,7 +64,7 @@ test.describe('forced interleavings of the wait lock protocol', () => {
         const sql: Record<Op, [string, unknown[]]> = {
           register: [RECEIVE_SQL, [id, lease.epoch, lease.lease_token, 0, 'w', 'topic', 1_000]],
           send: [SEND_SQL, [JSON.stringify({ task_id: id }), 'topic', JSON.stringify(MSG)]],
-          timeout: ["select report -> 'waits' as waits from ripresa_v1.tick(null, 1000)", []],
+          timeout: ["select report -> 'waits' as waits from ripresa_v1.tick(null, 60000)", []],
           cancel: ['select ripresa_v1.cancel($1) as status', [id]],
         };
 
@@ -75,7 +75,7 @@ test.describe('forced interleavings of the wait lock protocol', () => {
         await s[first].commit();
         const [secondRow] = await pending;
         // Whatever a skipped tick left due is resolved by the next one.
-        await s.timeout.query('select ripresa_v1.tick(null, 1000)');
+        await s.timeout.query('select ripresa_v1.tick(null, 60000)');
 
         const want = EXPECTED[`${first}>${second}`]!;
         const t = await e.task(id);

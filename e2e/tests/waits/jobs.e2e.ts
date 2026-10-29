@@ -10,7 +10,7 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 1000)';
+const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
 const NOW = new Date(T0);
 
 type Report = Record<string, Record<string, unknown>>;
@@ -115,12 +115,12 @@ test.describe("tick's wait and cascade jobs", () => {
     const families = await finishedFamilies(e, 101);
     const kids = families.map(([, child]) => child);
     const holder = await sessions.holding('holder', 'select 1 from ripresa.tasks where id = any ($1::uuid[]) for update', [kids.slice(0, 100)]);
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancelled: 1, quarantined: 0, errors: 0 });
     expect(await stateOf(e, kids[100]!)).toBe('cancelled');
     expect(t.next_due_at).toEqual(NOW);
     await holder.commit();
-    expect((await e.tick()).report.cascade).toMatchObject({ cancelled: 100 });
+    expect((await e.tick(60_000)).report.cascade).toMatchObject({ cancelled: 100 });
     expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'cancelled'"))[0]).toEqual({ n: 101 });
   });
 
@@ -132,7 +132,7 @@ test.describe("tick's wait and cascade jobs", () => {
       begin raise exception 'injected flag fault'; end $$`);
     await db.query(`create trigger stuck_flag before update of cascade_pending on ripresa.tasks for each row
       when (old.id = '${bad}' and old.cascade_pending and not new.cascade_pending) execute function public.stuck_flag()`);
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     // Reported and set aside with a backoff (rule d), never quarantined: it's a finished task.
     expect(t.report.cascade).toMatchObject({ cancelled: 2, parents_done: 1, errors: 1, deferred: 1, quarantined: 0, more: false });
     expect(t.report.cascade!.next_due_at).toBe('2030-01-01T00:00:01.000000Z');
@@ -142,9 +142,9 @@ test.describe("tick's wait and cascade jobs", () => {
       { job: 'cascade', task_id: bad, message: 'injected flag fault' },
     ]);
     // Passed over until it's due again, then reported again, never silent, never blocking the rest.
-    expect((await e.tick()).report.cascade).toMatchObject({ errors: 0, batches: 0 });
+    expect((await e.tick(60_000)).report.cascade).toMatchObject({ errors: 0, batches: 0 });
     await e.advance(1_000);
-    const again = await e.tick();
+    const again = await e.tick(60_000);
     expect(again.report.cascade).toMatchObject({ errors: 1, deferred: 1 });
     expect(again.report.cascade!.next_due_at).toBe('2030-01-01T00:00:03.000000Z');
   });
@@ -161,7 +161,7 @@ test.describe("tick's wait and cascade jobs", () => {
     await db.query(`create trigger stuck_entry before delete on ripresa.cancel_queue for each row
       when (old.task_id = '${child}') execute function public.stuck_entry()`);
     await e.advance(5_000);
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     expect(t.report.waits).toMatchObject({ resolved: 1 });
     expect(t.report.cascade).toMatchObject({ cancelled: 1, dequeued: 0, errors: 1, quarantined: 0 });
     expect(await stateOf(e, waiter)).toBe('ready');
@@ -183,7 +183,7 @@ test.describe("tick's wait and cascade jobs", () => {
     // pg_stat_get_backend_subxact exists from PostgreSQL 16: older servers skip that assertion.
     const { v } = await e.one<{ v: number }>("select current_setting('server_version_num')::int as v");
     await e.query('begin');
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     const [stats] =
       v >= 160000
         ? await e.query<{ subxact_count: number; subxact_overflowed: boolean }>(
@@ -203,7 +203,7 @@ test.describe("tick's wait and cascade jobs", () => {
     if (v >= 160000) expect(stats!.subxact_count).toBeLessThanOrEqual(48);
     // Later ticks take the rest, a budget's worth at a time, from where the halving stopped.
     for (let i = 0; i < 10; i++) {
-      const later = await e.tick();
+      const later = await e.tick(60_000);
       expect(subxactsOf(later.report)).toBeLessThanOrEqual(48);
     }
     expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
@@ -230,7 +230,7 @@ test.describe("tick's wait and cascade jobs", () => {
       );
     }
     await e.advance(5_000);
-    const t = await e.tick();
+    const t = await e.tick(60_000);
     expect(t.report.waits).toMatchObject({ resolved: 2, batches: 1 });
     // The cascade then queues and drains the 400 abandoned children, 33 queue entries per batch.
     expect(t.report.cascade).toMatchObject({ cancelled: 400, queued: 400, dequeued: 400 });

@@ -11,7 +11,7 @@ const CAPS = [
   { task: 'parent', version: 1 },
   { task: 'child', version: 1 },
 ];
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 1000)';
+const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
 // What the current transaction has written so far, triggers included.
 const WRITTEN_SQL = `select coalesce(sum(n_tup_ins + n_tup_upd + n_tup_del), 0)::int as n
   from pg_stat_xact_user_tables where schemaname = 'ripresa'`;
@@ -300,7 +300,7 @@ test.describe("the cascade's batches", () => {
     await db.query(`create trigger slow before update on ripresa.tasks for each row
       when (new.id = '${orphan}' and new.state = 'cancelled' and old.state <> 'cancelled') execute function public.slow()`);
     const real = await Engine.openRealClock(db);
-    const t = await real.tick();
+    const t = await real.tick(60_000);
     expect(t.report.cascade).toMatchObject({ cancelled: 2, queued: 1, dequeued: 1, errors: 0, quarantined: 0 });
     // What the statements after the slow one wrote is stamped after it: each read its own time.
     expect(

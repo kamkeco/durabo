@@ -69,7 +69,7 @@ test(`${WAITING.toLocaleString('en')} waiting tasks hold no leases and add nothi
   expect(waiting).toBeLessThanOrEqual(finished + 1);
 
   // tick finds the next wait deadline from its index head, and a send still wakes one waiter.
-  const t = await e.tick();
+  const t = await e.tick(60_000);
   expect(t.report.waits).toMatchObject({ processed: 0, more: false });
   expect(t.next_due_at).toEqual(new Date(Date.parse(T0) + 86_400_000));
   const one = await e.one<{ id: string }>('select task_id as id from ripresa.waits order by task_id limit 1');

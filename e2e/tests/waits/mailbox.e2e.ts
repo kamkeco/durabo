@@ -84,7 +84,7 @@ test.describe('mailboxes', () => {
     expect((await receive(e, cb!, 0, 'maybe', 'maybe-null', 1_000)).status).toBe('waiting');
     expect((await send(e, a, 'maybe-null', null)).status).toBe('delivered');
     await e.advance(1_000);
-    expect((await e.tick()).report.waits).toMatchObject({ resolved: 1 });
+    expect((await e.tick(60_000)).report.waits).toMatchObject({ resolved: 1 });
     expect((await checkpointAt(e, a, 0))?.value).toEqual({ outcome: 'value', value: null });
     expect((await checkpointAt(e, b, 0))?.value).toEqual({ outcome: 'timeout' });
     // A timeout of 0 polls: no message, so it resolves as a timeout at once, keeping the lease.

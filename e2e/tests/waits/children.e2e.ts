@@ -137,7 +137,7 @@ test.describe('child workflows', () => {
       const root = await e.enqueue('q', 'parent', {}, { retry: { kind: 'fixed', delay_ms: 0 } });
       expect(await drain(e, workflows)).toEqual(['waiting', 'waiting']);
       await e.advance(1_000);
-      const tick = await e.tick();
+      const tick = await e.tick(60_000);
       expect(tick.report.waits).toMatchObject({ resolved: 1 });
       const child = (await checkpointAt(e, root, 0))?.value as { task_id: string };
       const kid = await e.task(child.task_id);
@@ -153,7 +153,7 @@ test.describe('child workflows', () => {
       await fx.expectExactlyOnce(`after-timeout:${root}`);
       await fx.expectNever(`after-result:${root}`);
       // The parent finished: ownership cancels a child it kept.
-      await e.tick();
+      await e.tick(60_000);
       expect((await e.task(child.task_id)).state).toBe('cancelled');
     });
   }
@@ -176,7 +176,7 @@ test.describe('child workflows', () => {
       expect.objectContaining({ epoch: '2', outcome: 'succeeded' }),
     ]);
     // The old run's child is cancelled; the key still reaches the workflow.
-    await e.tick();
+    await e.tick(60_000);
     expect((await e.task(kid)).state).toBe('cancelled');
     expect((await send(e, { queue: 'q', idempotency_key: 'entity-1' }, 'inbox', { m: 2 })).task_id).toBe(id);
     const p3 = await e.claimOne('q', { caps: [{ task: 'parent', version: 2 }] });

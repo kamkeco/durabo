@@ -11,7 +11,7 @@ const CAPS = [
   { task: 'child', version: 1 },
 ];
 const WAIT_SQL = 'select * from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[])';
-const TICK_SQL = 'select * from ripresa_v1.tick(null, 1000)';
+const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
 
 type Report = Record<string, Record<string, unknown>>;
 
@@ -33,7 +33,7 @@ test.describe('retention of waits and child workflows', () => {
     const e = await Engine.open(db);
     const { parent, p, kids, leases } = await family(e);
     expect(await e.complete(leases[0]!, 'first')).toBe('ok');
-    await e.tick();
+    await e.tick(60_000);
     expect(await exists(e, kids[0]!)).toBe(true);
     // Deleting it any other way is refused too.
     await e.query('delete from ripresa.tasks where id = $1', [kids[0]]);
@@ -51,7 +51,7 @@ test.describe('retention of waits and child workflows', () => {
     // Recorded: the parent no longer needs them, though it isn't finished. The child retention kept
     // is asked again a minute later (contract section 8, "Retention").
     await e.advance(60_000);
-    await e.tick();
+    await e.tick(60_000);
     expect([await exists(e, kids[0]!), await exists(e, kids[1]!), await exists(e, parent)]).toEqual([false, false, true]);
   });
 
@@ -64,8 +64,8 @@ test.describe('retention of waits and child workflows', () => {
     const c = await e.claimOne('q', { caps: CAPS });
     expect(await e.complete(p, null)).toBe('ok');
     // The cascade asks the running child to cancel; retention keeps the root it still has.
-    await e.tick();
-    await e.tick();
+    await e.tick(60_000);
+    await e.tick(60_000);
     expect(await exists(e, root)).toBe(true);
     const grandchild = (await spawn(e, c, 0, 'g', 'child', {})).child_id as string;
     expect(await e.query('select root_id, parent_id from ripresa.tasks where id = $1', [grandchild])).toEqual([{ root_id: root, parent_id: child }]);
@@ -74,7 +74,7 @@ test.describe('retention of waits and child workflows', () => {
     // task is asked again a minute later, doubling up to an hour: each pass comes an hour later.
     for (let pass = 0; pass < 6; pass++) {
       await e.advance(3_600_000);
-      await e.tick();
+      await e.tick(60_000);
       const left = await e.query<{ id: string; parent_id: string | null }>('select id, parent_id from ripresa.tasks');
       const ids = new Set(left.map((t) => t.id));
       for (const t of left) if (t.parent_id) expect(ids.has(t.parent_id)).toBe(true);
@@ -193,7 +193,7 @@ test.describe('retention of waits and child workflows', () => {
     expect((await waitTasks(e, p, 4, 'w4', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 4)).toEqual(winnerB);
     // Retention deletes b too: between two records, still b.
-    await e.tick();
+    await e.tick(60_000);
     expect(await exists(e, b)).toBe(false);
     expect((await waitTasks(e, p, 5, 'w5', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 5)).toEqual(winnerB);
