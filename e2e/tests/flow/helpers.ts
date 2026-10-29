@@ -17,7 +17,9 @@ import { Engine, type Lease } from '../engine/helpers.ts';
  *   leaves one, until the limit's next claim pays the debt with the token; these tests check where
  *   no such free is in flight, or after that claim;
  * - running_over_limit: more tasks running under a limit than its max_running plus what it owes
- *   (valid while no limit was set after the claims of the tasks running).
+ *   (valid while no limit was set after the claims of the tasks running);
+ * - orphans: a token or an owed row of a limit that no longer exists. A free that overlapped a
+ *   removal leaves a token, until the flow job's next sweep; these tests check after it.
  */
 export const I7_QUERIES = {
   conservation: `
@@ -55,6 +57,12 @@ export const I7_QUERIES = {
                         where t.queue = k.queue and t.state = 'running' and (k.key is null or t.flow_key = k.key)) as r
     cross join lateral (select count(*)::int as n from ripresa.flow_owed as x where x.key_id = k.id) as o
     where r.n > k.max_running + o.n`,
+  orphans: `
+    select 'free' as kind, f.key_id, f.slot from ripresa.flow_free as f
+    where not exists (select 1 from ripresa.flow_keys as k where k.id = f.key_id)
+    union all
+    select 'owed', o.key_id, o.slot from ripresa.flow_owed as o
+    where not exists (select 1 from ripresa.flow_keys as k where k.id = o.key_id)`,
 } as const;
 
 /** Every I7 violation, by query; empty when the invariant holds. */

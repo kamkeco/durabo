@@ -431,6 +431,15 @@ CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.tasks t WHERE t.queue = k.
                     AND t.state = 'running' AND (k.key IS NULL OR t.flow_key = k.key)) r
 CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
 WHERE r.n > k.max_running + o.n;
+
+-- Orphans: a token or an owed row of a limit that no longer exists. A free that overlapped the
+-- limit's removal returns its slot as a token after the removal deleted the tokens; the flow
+-- job's sweep deletes it. Empty after a sweep that nothing held those rows during.
+SELECT f.key_id, f.slot FROM ripresa.flow_free f
+WHERE NOT EXISTS (SELECT 1 FROM ripresa.flow_keys k WHERE k.id = f.key_id)
+UNION ALL
+SELECT o.key_id, o.slot FROM ripresa.flow_owed o
+WHERE NOT EXISTS (SELECT 1 FROM ripresa.flow_keys k WHERE k.id = o.key_id);
 ```
 
 All must return nothing at any commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. The promise of (3) is checked per pass: `e2e/tests/flow/crashes.e2e.ts` snapshots the expired holders before a `tick`, when no other transaction holds their rows, and finds none of their slots afterwards, after every step of a random run with workers killed mid-claim.

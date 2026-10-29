@@ -3,7 +3,7 @@
 // or tasks, so no worker call waits for it; what a removal leaves, tick's flow job sweeps.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine } from '../engine/helpers.ts';
+import { Engine, pause } from '../engine/helpers.ts';
 import { enqueueKeyed, i7Violations, keyUse, lease, states } from './helpers.ts';
 
 import type { TestDb } from '../../fixtures/index.ts';
@@ -120,6 +120,32 @@ test.describe('limit changes', () => {
     expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0 });
     expect(await removed(e, k)).toBe(false);
     expect(await i7Violations(e.client)).toEqual({});
+  });
+
+  test('a removal overlapping a free leaves an orphan token, which the flow job sweeps', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running_per_key: 2 });
+    await enqueueKeyed(e, 2, 'k');
+    const [first, second] = await e.claim('q', { limit: 2 });
+    const k = await keyId(e, 'k');
+    // The free runs first and stays uncommitted: it saw the limit, so its slot is a new token.
+    const freer = await Engine.open(db);
+    await freer.client.query('begin');
+    expect(await freer.complete(lease(first as never))).toBe('ok');
+    // The removal can't see that token to delete it. (It waits for nothing the free holds, but the
+    // free commits after a while either way.)
+    const admin = await Engine.open(db);
+    const removal = admin.putQueue('q', { max_running_per_key: null });
+    await Promise.race([removal, pause(300)]);
+    await freer.client.query('commit');
+    await removal;
+    expect(await i7Violations(e.client)).toEqual({ orphans: [{ kind: 'free', key_id: String(k), slot: expect.any(String) }] });
+    expect((await e.tick()).report.flow).toMatchObject({ swept: 1 });
+    expect(await i7Violations(e.client)).toEqual({});
+    expect(await e.complete(lease(second as never))).toBe('ok');
+    await e.tick();
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0 });
+    expect(await removed(e, k)).toBe(false);
   });
 
   test('a free during a lowering leaves a token beside the debt, and the next claim pays the debt with it and parks instead of passing the new limit', async ({ db }) => {
