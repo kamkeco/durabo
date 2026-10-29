@@ -114,9 +114,11 @@ begin
   end if;
 end $$;
 
--- Enqueue's admission (contract: flow control): counts one more outstanding task in p_queue, or raises
--- RP001 when it already has p_max. The count is of committed tasks and the caller's own, so
--- concurrent enqueues that commit together can pass it by their own tasks.
+-- Enqueue's admission (contract: "Flow control (E09)"): counts one more outstanding task in p_queue,
+-- or raises RP001 when it already has p_max. The count is of the tasks committed when the producer's
+-- snapshot was taken (each statement's at READ COMMITTED) and the caller's own, so concurrent
+-- enqueues that commit together can pass it by their own tasks, and one at REPEATABLE READ also by
+-- tasks committed since its snapshot.
 create function ripresa.flow_count_admit(p_queue text, p_max bigint) returns void
 language plpgsql
 as $$
