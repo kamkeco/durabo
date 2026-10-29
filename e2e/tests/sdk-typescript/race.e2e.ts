@@ -87,4 +87,29 @@ test.describe('typescript sdk: ctx.race', () => {
       [2, 'step', 'after', { ok: 'after' }],
     ]);
   });
+
+  // Re-review R3-6. A sleep suspends the run instead of settling in it: raced, two sleeps made the
+  // race's winner wait for both, across attempts, and a sleep beside a step re-ran the code after
+  // the race once the losing sleep suspended. The race is refused at the call instead.
+  for (const mode of ['sleeps', 'step'] as const) {
+    test(`a race over a sleep is refused at the call, before it takes a seq (${mode})`, { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+      await typescript.worker(WORKER);
+      const id = await enqueue(db, 'flow', 'race_suspending', { mode });
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+
+      const refusal = /^ValueProfileError: ctx\.race calls\[0\]: is a sleep, which suspends the run instead of settling in it: .*timeoutMs/;
+      expect((await taskRow(db, id)).result).toMatch(refusal);
+      // Every attempt was refused alike; none decided a winner.
+      const raced = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/raced')).map((e) => e.detail);
+      expect(raced.length).toBeGreaterThan(0);
+      for (const detail of raced) expect(detail).toMatch(refusal);
+      // The refused race took no seq: `after` follows the race's two calls.
+      expect(await history(db, id)).toEqual([
+        [0, 'sleep', 'nap', { wake_at: expect.stringMatching(/Z$/) }],
+        mode === 'sleeps' ? [1, 'sleep', 'longer', { wake_at: expect.stringMatching(/Z$/) }] : [1, 'step', 'other', { ok: 'step' }],
+        [2, 'step', 'after', { ok: expect.stringMatching(refusal) }],
+      ]);
+      if (mode === 'step') expect(await fxSummary(fx, id)).toMatchObject({ 'other/done@1': 1 });
+    });
+  }
 });

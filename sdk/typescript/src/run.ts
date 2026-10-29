@@ -67,8 +67,8 @@ export class Run {
   #sleeps = 0;
   /** ctx.race calls in flight: not steps, so a sleep among their calls doesn't wait for them. */
   #races = 0;
-  /** The promises durable calls returned: what ctx.race accepts. */
-  readonly #calls = new WeakSet<object>();
+  /** The promises durable calls returned, with their kind: ctx.race takes those that settle in the attempt. */
+  readonly #calls = new WeakMap<object, CallKind>();
   readonly #waiters: Array<{ readonly ready: () => boolean; readonly resolve: () => void }> = [];
   /** Set when the worker makes the run's final call: no durable call may start after that. */
   #closed = false;
@@ -167,7 +167,7 @@ export class Run {
    * the handler left behind when a sleep suspended the run) can't end the process; a caller who
    * awaits it still gets the rejection.
    */
-  durable<T>(kind: 'step' | 'sleep' | 'race', op: () => Promise<T>): Promise<T> {
+  durable<T>(kind: CallKind, op: () => Promise<T>): Promise<T> {
     let result: Promise<T>;
     let done = (): void => undefined;
     if (this.#closed) {
@@ -185,19 +185,19 @@ export class Run {
       }
     }
     result.then(done, done);
-    this.#calls.add(result);
+    this.#calls.set(result, kind);
     return result;
   }
 
-  #count(kind: 'step' | 'sleep' | 'race', by: number): void {
+  #count(kind: CallKind, by: number): void {
     if (kind === 'step') this.#steps += by;
     else if (kind === 'sleep') this.#sleeps += by;
     else this.#races += by;
   }
 
-  /** True for a promise a durable call of this run returned. */
-  isCall(value: unknown): boolean {
-    return (typeof value === 'object' || typeof value === 'function') && value !== null && this.#calls.has(value);
+  /** The kind of durable call of this run that returned the promise `value`; undefined for anything else. */
+  callKind(value: unknown): CallKind | undefined {
+    return (typeof value === 'object' || typeof value === 'function') && value !== null ? this.#calls.get(value) : undefined;
   }
 
   /** User code of this run still running (the handler and step functions). */
@@ -523,6 +523,9 @@ export class Run {
     throw this.ended(flow);
   }
 }
+
+/** What a durable call is: a step, a sleep (which suspends the run instead of settling in it), a race. */
+export type CallKind = 'step' | 'sleep' | 'race';
 
 /** Control flow whose acknowledgement already happened (sleep returned `cancelled`). */
 export const acknowledged = new WeakSet<ControlFlow>();

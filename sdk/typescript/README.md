@@ -87,11 +87,14 @@ console.log(await ref.result(120_000));
 - Durable calls belong to the handler: `ctx.step`, `ctx.sleep` and `ctx.race` inside a step's function
   throw (a replay returns the step's checkpoint without running its function).
 - Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
-- `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step`,
-  `ctx.sleep` or `ctx.race` promises of the same context, each once), and records the winner's index as a
-  step checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after
-  its calls' numbers. A replay waits for the recorded winner, whatever settles first then. The
-  losers run on and checkpoint as usual; a sleep among the calls suspends the run like any sleep.
+- `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step` or
+  `ctx.race` promises of the same context, each once), and records the winner's index as a step
+  checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
+  calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
+  run on and checkpoint as usual. Only calls that settle within the attempt can race: a sleep
+  (`ctx.sleep`, `ctx.sleepUntil`, and the waits to come) suspends the run instead, so the race
+  refuses it at the call (a `ValueProfileError`, before the race takes a number). To bound a step's
+  time, give it `timeoutMs`.
 - `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
   fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still

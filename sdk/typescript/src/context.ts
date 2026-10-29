@@ -238,9 +238,10 @@ export class Context {
    * step named `ripresa:race`), and a replay waits for that same call, whichever settles first
    * then. Promise.race and Promise.any over durable calls may pick another winner on a replay, so
    * use this instead (Promise.all and Promise.allSettled don't depend on order and are fine).
-   * `calls` are promises from this context's durable calls (step, sleep, race), made before this
-   * call; the losers run on and are checkpointed as usual. A sleep among them suspends the run as
-   * any sleep does.
+   * `calls` are promises from this context's durable calls that settle within the attempt (step,
+   * race), made before this call; the losers run on and are checkpointed as usual. A sleep
+   * (sleep, sleepUntil) suspends the run instead of settling in it, so it can't race: it is
+   * refused at the call, before the race takes a seq. To bound a step's time, give it `timeoutMs`.
    */
   race<T extends readonly unknown[] | []>(calls: T): Promise<Awaited<T[number]>> {
     return this.#run.durable('race', () => this.#race(calls) as Promise<Awaited<T[number]>>);
@@ -251,7 +252,13 @@ export class Context {
     const run = this.#run;
     if (!Array.isArray(calls) || calls.length === 0) throw new ValueProfileError('ctx.race', 'takes a non-empty array of durable calls');
     calls.forEach((call, i) => {
-      if (!run.isCall(call)) throw new ValueProfileError(`ctx.race calls[${i}]`, 'must be the promise of a durable call of this context (ctx.step, ctx.sleep, ctx.race)');
+      const kind = run.callKind(call);
+      if (kind === undefined) throw new ValueProfileError(`ctx.race calls[${i}]`, 'must be the promise of a durable call of this context (ctx.step, ctx.race)');
+      if (kind !== 'step' && kind !== 'race') {
+        // Only calls that settle within the attempt can race (re-review R3-6): a sleep waits for
+        // the steps in flight and then suspends the run, so it would hold or repeat the race.
+        throw new ValueProfileError(`ctx.race calls[${i}]`, `is a ${kind}, which suspends the run instead of settling in it: race steps (or races), and bound a step with its timeoutMs option`);
+      }
       if (calls.indexOf(call) !== i) throw new ValueProfileError(`ctx.race calls[${i}]`, `is calls[${calls.indexOf(call)}] again: pass each durable call once`);
     });
     const list = calls as ReadonlyArray<Promise<unknown>>;

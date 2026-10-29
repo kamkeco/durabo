@@ -1,6 +1,8 @@
 // More tasks for the TypeScript SDK's e2e tests (round 3), on the app and ledger of tasks.ts.
 // worker.ts imports this file, so its workers run these too.
 
+import { setTimeout as delay } from 'node:timers/promises';
+
 import { app, fx } from './tasks.ts';
 
 import { rethrowControlFlow } from '../../../sdk/typescript/src/index.ts';
@@ -21,4 +23,31 @@ export const surviveThenBadResult = app.task<Record<string, never>, unknown>('su
     seen = (err as Error).message;
   }
   return ctx.epoch === 1 ? 1n : seen;
+});
+
+/**
+ * ctx.race over a sleep (re-review R3-6): `sleeps` races two sleeps, `step` a sleep and a 300 ms
+ * step. A sleep suspends the run instead of settling in it, so the race must be refused at the
+ * call, before it takes a seq. The handler records what the race did, then waits for each call
+ * itself and runs a step whose seq shows whether the race took one.
+ */
+export const raceSuspending = app.task<{ mode: 'sleeps' | 'step' }, string>('race_suspending', { queue: 'flow' }, async (ctx, p) => {
+  const nap = ctx.sleep(100, { name: 'nap' });
+  const other: Promise<unknown> = p.mode === 'sleeps'
+    ? ctx.sleep(200, { name: 'longer' })
+    : ctx.step('other', async () => {
+      await delay(300);
+      await fx(ctx, 'other', 'done', { fenced: false });
+      return 'step';
+    });
+  let raced: string;
+  try {
+    raced = `accepted: ${JSON.stringify(await ctx.race([nap, other]))}`;
+  } catch (err) {
+    rethrowControlFlow(err);
+    raced = `${(err as Error).name}: ${(err as Error).message}`;
+  }
+  await fx(ctx, 'raced', 'done', { fenced: false, detail: raced });
+  await Promise.all([nap, other]);
+  return ctx.step('after', () => raced);
 });
