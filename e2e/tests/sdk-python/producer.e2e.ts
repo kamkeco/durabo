@@ -72,10 +72,11 @@ test.describe('python sdk: producers', () => {
     expect(run.code).toBe(0);
     const out = parse(run.stdout);
     const field = (name: string) => ({ error: 'ValueProfileError', field: name });
+    // An object's keys are data (review 3, R3-1): a field names a member by its position.
     expect(out).toEqual({
       nan: field('payload'),
       big_int: field('payload'),
-      set: field('payload.a'),
+      set: field('payload.<key 0>'),
       deep: field('payload'),
       huge: field('payload'),
       queue: field('queue'),
@@ -88,8 +89,8 @@ test.describe('python sdk: producers', () => {
       nul: field('payload'),
       nul_key: field('payload'),
       surrogate: field('payload'),
-      header_nul: field('headers.x'),
-      header_surrogate: field('headers.\udc00'),
+      header_nul: field('headers.<key 0>'),
+      header_surrogate: field('headers.<key 0>'),
       big_float: field('payload'),
       expanded_floats: field('payload'),
       idempotency_key_surrogate: field('idempotency_key'),
