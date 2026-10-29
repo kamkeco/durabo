@@ -51,6 +51,9 @@ test.describe('admission limits', () => {
     const e = await Engine.open(db);
     for (let i = 0; i < 4; i++) await e.enqueue('q', 'job', i);
     await e.putQueue('q', { max_outstanding: 4 });
+    // put_queue only records the limit; tick's flow job counts what the queue has.
+    expect(await outstanding(e)).toBe(0);
+    expect((await e.tick()).report.flow).toMatchObject({ counted: 4, established: 1 });
     expect(await outstanding(e)).toBe(4);
     expect((await sqlError(e.enqueue('q', 'job', 4)))?.code).toBe('RP001');
     const [c] = await e.claim('q', { limit: 1 });

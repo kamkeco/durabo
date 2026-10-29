@@ -7,8 +7,9 @@
 -- locked and then rolled back. So the job visits the limits that hold tasks, from where it stopped,
 -- and admits as many as each has free tokens beyond the tasks it admitted that no claim has taken
 -- yet; the tasks of a limit that no longer exists are all admitted. A visit costs two index probes
--- for a limit without room. Then it sweeps the rows of removed limits (flow_sweep_removed) and
--- folds each queue's outstanding-count rows into one.
+-- for a limit without room. Then it sweeps the rows of removed limits (flow_sweep_removed), takes a
+-- step of each establishing pass of an admission count (765_flow_count.sql), and folds each queue's
+-- outstanding-count rows into one.
 
 -- Where the visit of the limits stopped: the last limit id done, -1 to start over.
 create table ripresa.flow_sweep (
@@ -128,6 +129,8 @@ declare
   v_clear boolean := ripresa.tick_deferred_next(40) is null;
   v_pass int := 0;
   v_done boolean := false;
+  v_swept int;
+  v_count record;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
@@ -201,6 +204,11 @@ begin
     exit when v_run.more;
   end loop;
   update ripresa.flow_sweep as s set after_key = v_after where s.one;
+  v_swept := ripresa.flow_sweep_removed(500);
+  select * into v_count from ripresa.flow_establish_run();
+  -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks.
+  v_run.more := v_run.more or v_count.o_more;
   return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
-    jsonb_build_object('swept', ripresa.flow_sweep_removed(500), 'counts_folded', ripresa.flow_fold_counts()));
+    jsonb_build_object('swept', v_swept, 'counted', v_count.o_counted, 'established', v_count.o_established,
+                       'counts_folded', ripresa.flow_fold_counts()));
 end $$;

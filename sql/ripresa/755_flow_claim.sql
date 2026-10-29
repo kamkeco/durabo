@@ -187,16 +187,16 @@ begin
   end if;
 end $$;
 
--- put_queue's flow settings, applied to the queue's limits (contract: flow control): its own limit, every
--- key limit it has made, and the admission count when max_outstanding is set on a queue that had
--- none (its outstanding tasks are counted from then on). Waits for claims creating key limits.
+-- put_queue's flow settings, applied to the queue's limits (contract: "Flow control (E09)"): its own
+-- limit and every key limit it has made. max_outstanding set on a queue that had none is only
+-- recorded: tick's flow job counts the queue's outstanding tasks (765_flow_count.sql), so this marks
+-- no task and no worker call waits for it. Waits for claims creating key limits.
 create function ripresa.flow_configure(p_old ripresa.queues, p_new ripresa.queues, p_now timestamptz)
 returns void
 language plpgsql
 as $$
 declare
   v_key text;
-  v_n bigint;
 begin
   perform pg_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_new.name));
   if (p_old.max_running, p_old.keep_slots) is distinct from (p_new.max_running, p_new.keep_slots) then
@@ -210,13 +210,11 @@ begin
     end loop;
   end if;
   if p_old.max_outstanding is null and p_new.max_outstanding is not null then
-    with m as (
-      update ripresa.tasks as t set counted = true
-      where t.queue = p_new.name and not t.counted and not ripresa.final_state(t.state)
-      returning 1)
-    select count(*) into v_n from m;
-    if v_n > 0 then
-      perform ripresa.flow_count_add(p_new.name, v_n);
-    end if;
+    insert into ripresa.flow_establish (queue, region, started_at) values (p_new.name, 'ready', p_now)
+    on conflict (queue) do update set
+      region = 'ready', c_task = null, c_version = null, c_rank = null, c_run_at = null, c_id = null,
+      c_limit = null, c_own_done = false, started_at = p_now;
+  elsif p_new.max_outstanding is null then
+    delete from ripresa.flow_establish as f where f.queue = p_new.name;
   end if;
 end $$;

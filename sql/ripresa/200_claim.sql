@@ -129,6 +129,7 @@ declare
   v_epoch bigint;
   v_flow_key text;
   v_flow_held boolean;
+  v_counted boolean;
   -- Whether the task is under a concurrency limit, and the limit that holds it, if one does.
   v_flow boolean;
   v_park bigint;
@@ -203,8 +204,8 @@ begin
     end loop;
 
     -- Rows another transaction holds are skipped, and so are rows no longer ready.
-    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id, t.epoch, t.flow_key, t.flow_held
-    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id, v_epoch, v_flow_key, v_flow_held
+    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id, t.epoch, t.flow_key, t.flow_held, t.counted
+    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id, v_epoch, v_flow_key, v_flow_held, v_counted
     from ripresa.tasks as t
     where t.id = v_h_id[v_j] and t.state = 'ready'
     for no key update skip locked;
@@ -269,9 +270,15 @@ begin
           cancel_requested_at = null,
           cancel_lease_ms = null,
           flow_held = v_flow,
-          held_by = null
+          held_by = null,
+          counted = t.counted or v_queue.max_outstanding is not null
         where t.ctid = v_ctid
         returning t.* into v_task;
+        -- A task the admission count missed (running when max_outstanding was set, moved while
+        -- the flow job's pass walked, or enqueued while put_queue ran) counts from its claim.
+        if not v_counted and v_queue.max_outstanding is not null then
+          perform ripresa.flow_count_add(p_queue, 1);
+        end if;
         v_expires := ripresa.add_ms(v_at, v_lease_ms);
         -- An upsert, so a leftover lease row can never make a claim fail.
         insert into ripresa.leases (task_id, expires_at, lease_ms) values (v_task.id, v_expires, v_lease_ms)
