@@ -236,7 +236,10 @@ holder reserves its key for the gate's whole life. `open()` and `close()` are sa
 call at the same time (they apply one at a time, in call order), and each gives up after
 `{ timeoutMs }` (default 10 s) counted from the call: one still waiting for an earlier call then
 never runs. `close()` waits for participants still inside a transaction past the gate
-(`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays open. A
+(`gate.inside()` lists them); at its deadline it throws, naming them (asked of the holder itself,
+so a busy pool can't hold the call up), and the gate stays open. `sessions.gate(label, { timeoutMs })`
+has one deadline for all of its work, connecting, reserving a key and naming the holder: a step
+that misses it cuts the holder off and terminates its backend, since what it took is unknown. A
 holder that doesn't answer at all (its connection is in a blackhole) fails the call half a second
 past its deadline, since whether it happened is unknown, and is replaced before the next call: its
 backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says. A

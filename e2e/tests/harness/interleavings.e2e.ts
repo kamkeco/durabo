@@ -346,3 +346,68 @@ test('a gate call gives up at its deadline even while it waits for an earlier on
   await gate.close({ timeoutMs: 5_000 });
   expect(gate.isOpen).toBe(false);
 });
+
+test('a close() that runs out of time names who is inside at its deadline, even with every pool connection busy', async ({ db, sessions }) => {
+  const gate = await sessions.gate('crowded');
+  await gate.open();
+  const inside = await sessions.open('inside');
+  await inside.begin();
+  await inside.query(gate.sql);
+  // Every pool connection waits on a lock that a session holds.
+  const blocker = await sessions.holding('blocker', 'select pg_advisory_xact_lock(4242)');
+  const hogs = Array.from({ length: 8 }, () => db.query('select pg_advisory_xact_lock(4242) /* hog */'));
+  const watcher = await sessions.open('watcher');
+  await waitUntil(async () => {
+    const row = await watcher.one<{ n: number }>(
+      `select count(*)::int as n from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock' and query like '%/* hog */%' and pid <> pg_backend_pid()`,
+    );
+    return row.n === 8 ? true : undefined;
+  }, 'all eight pool connections should wait on the lock');
+  const error = await within(rejection(gate.close({ timeoutMs: 20 })), 5_000, 'closing the gate with every pool connection busy');
+  expect(error.message).toBe(`gate crowded did not close within 20 ms: participants still inside a transaction past it: pid ${inside.pid}`);
+  expect(gate.isOpen).toBe(true);
+  await blocker.rollback();
+  await Promise.all(hogs);
+  await inside.rollback();
+  await gate.close({ timeoutMs: 5_000 });
+});
+
+test('making a gate gives up at its deadline though its holder goes silent at the last step, and cuts that holder off', async ({ db, network }) => {
+  const proxy = await network.proxy({ name: 'holder', url: db.directUrl });
+  const opened: pg.Client[] = [];
+  const proxied: TestDb = {
+    ...db,
+    async session() {
+      const client = new pg.Client({ connectionString: proxy.url, connectionTimeoutMillis: 5_000 });
+      client.on('error', () => {});
+      opened.push(client);
+      await client.connect();
+      // The partition starts just before the holder is named: the last step of making a gate.
+      const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+      (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+        if (typeof args[0] === 'string' && args[0].includes("set_config('application_name'")) proxy.blackhole();
+        return query(...args);
+      };
+      return client;
+    },
+  };
+  try {
+    const error = await within(rejection(new Sessions(proxied).gate('mute', { timeoutMs: 200 })), 5_000, 'making a gate whose holder goes silent');
+    expect(error.message).toBe('making gate mute did not finish within 200 ms (naming its holder)');
+    // The holder took the gate's locks before it went silent: they don't outlive the call.
+    await waitUntil(async (signal) => {
+      const rows = await db.query<{ n: number }>(
+        `select count(*)::int as n from pg_locks
+          where locktype = 'advisory' and classid in (15015, 15017) and objsubid = 2
+            and database = (select oid from pg_database where datname = current_database())`,
+        [],
+        { signal },
+      );
+      return rows[0]?.n === 0 ? true : undefined;
+    }, 'the abandoned holder should give its locks up');
+  } finally {
+    proxy.pass();
+    await Promise.all(opened.map((client) => closeConnection(client)));
+  }
+});
