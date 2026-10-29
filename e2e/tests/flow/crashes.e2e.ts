@@ -57,7 +57,7 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
     let what: string;
     if (roll < 0.3) {
       what = 'claim';
-      for (const c of await worker.claim('q', { limit: rng.int(1, 3), leaseMs: 5_000 })) leases.push(lease(c));
+      for (const c of await worker.claim('q', { limit: rng.int(1, 3), leaseMs: 5_000 })) if (c.task_id !== null) leases.push(lease(c));
     } else if (roll < 0.62 && leases.length > 0) {
       const l = leases.splice(rng.int(0, leases.length - 1), 1)[0] as Lease;
       const how = rng.pick(['complete', 'complete', 'fail', 'sleep', 'release'] as const);
@@ -99,7 +99,7 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
     if (open[0]?.n === 0) break;
     await advance(6_000);
     await tickFreesExpired(`drain ${round}`);
-    for (const c of await monitor.claim('q', { limit: 10, leaseMs: 5_000 })) await monitor.complete(lease(c));
+    for (const c of await monitor.claim('q', { limit: 10, leaseMs: 5_000 })) if (c.task_id !== null) await monitor.complete(lease(c));
     await check(`drain round ${round}`);
   }
   expect(await monitor.query("select count(*)::int as n from ripresa.tasks where state not in ('succeeded', 'failed', 'cancelled')"), `seed ${seed}`).toEqual([{ n: 0 }]);

@@ -128,7 +128,8 @@ test.describe('flow-control costs', () => {
           const t0 = performance.now();
           const [c] = await w.claim(queue, { limit: 1 });
           claimMs.push(performance.now() - t0);
-          if (c === undefined) {
+          // Nothing claimed, or the give-up row (a burst of parks): claim again later.
+          if (c === undefined || c.task_id === null) {
             empty++;
             idle++;
             // Held tasks come back when a slot frees; a stranded one, at tick.

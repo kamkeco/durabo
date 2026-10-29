@@ -195,7 +195,8 @@ test.describe('concurrency limits', () => {
       let idle = 0;
       while (done < TASKS && idle < 500) {
         const [c] = await rerun(() => w.claim('q', { limit: 1 }));
-        if (c === undefined) {
+        // Nothing claimed, or the give-up row (a burst of parks): claim again later.
+        if (c === undefined || c.task_id === null) {
           idle++;
           if (idle % 20 === 0) await rerun(() => w.tick());
           continue;
