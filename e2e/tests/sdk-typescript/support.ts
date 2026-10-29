@@ -7,6 +7,30 @@ import type { ExitStatus } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
 
 /**
+ * Replaces ripresa_v1.claim with a wrapper around the original (renamed claim_unwrapped): `now`, an
+ * SQL expression, replaces the claimed rows' `now` (the engine's claim reports it since the hot
+ * path), and `log`, a table this creates, gets a row per call with the number of rows it returned.
+ */
+export async function wrapClaim(db: TestDb, options: { now?: string; log?: string }): Promise<void> {
+  const sig = await db.one<{ args: string; result: string }>(
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+  );
+  const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
+  const columns = (/^TABLE\((.*)\)$/s.exec(sig.result)?.[1] ?? '').split(',').map((c) => c.trim().split(' ')[0] as string);
+  if (options.now !== undefined && !columns.includes('now')) throw new Error(`claim reports no now: ${sig.result}`);
+  const select = columns.map((c) => (c === 'now' && options.now !== undefined ? options.now : `c.${c}`)).join(', ');
+  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
+  const settings = 'security definer set search_path = pg_catalog, ripresa, pg_temp';
+  let body = `language sql ${settings} as $$ select ${select} from ripresa_v1.claim_unwrapped(${names}) c $$`;
+  if (options.log !== undefined) {
+    await db.query(`create table ${options.log} (at timestamptz not null default clock_timestamp(), n int not null)`);
+    body = `language plpgsql ${settings} as $$ declare k int; begin return query select ${select} from ripresa_v1.claim_unwrapped(${names}) c; ` +
+      `get diagnostics k = row_count; insert into ${options.log} (n) values (k); end $$`;
+  }
+  await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result} ${body}`);
+}
+
+/**
  * Waits for an exit the lease thread makes (status 70 for a stuck handler, 71 when it failed) and
  * checks what's guaranteed, the line `why` first: that status, or SIGKILL as the fallback the lease
  * thread logs when the process didn't exit in the time left before its deadline (a loaded machine

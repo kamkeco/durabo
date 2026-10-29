@@ -3,17 +3,19 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { fakeNowEnv, setFakeNow } from '../../support/clock.ts';
-import { attempts, enqueue, fxSummary, taskRow, taskState, waitForEffect } from './support.ts';
+import { attempts, enqueue, fxSummary, taskRow, taskState, waitForEffect, wrapClaim } from './support.ts';
 
 test.describe('typescript sdk: workers', () => {
   test('free slots are filled with one batch claim, and a freed slot is refilled at once', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     const long = await enqueue(db, 'slots', 'hold', { ms: 20_000, name: 'long' }, { priority: 2 });
     const short = await enqueue(db, 'slots', 'hold', { ms: 1_500, name: 'short' }, { priority: 1 });
+    // Each claimed row has its own fence time since the hot path: count the rows of each claim call.
+    await wrapClaim(db, { log: 'public.claim_calls' });
     await typescript.worker(['--queues', 'slots', '--concurrency', '2', '--poll', '5000', '--lease', '5000']);
     await waitForEffect(fx, long, 'long', { phase: 'start' });
     await waitForEffect(fx, short, 'short', { phase: 'start' });
-    const started = await db.query<{ started_at: Date }>('select started_at from ripresa.attempts where task_id in ($1, $2)', [long, short]);
-    expect(new Set(started.map((r) => r.started_at.getTime())).size).toBe(1); // one claim statement
+    const calls = await db.query<{ n: number }>('select n from public.claim_calls where n > 0 order by at');
+    expect(calls[0]?.n).toBe(2); // one claim statement took both
 
     const third = await enqueue(db, 'slots', 'hold', { ms: 100, name: 'third' }); // no free slot yet
     const freed = await waitForEffect(fx, short, 'short', { phase: 'end' });

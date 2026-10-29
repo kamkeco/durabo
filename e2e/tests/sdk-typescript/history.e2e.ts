@@ -2,7 +2,7 @@
 // put_checkpoint that reports `stored` without the stored value.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect, wrapClaim } from './support.ts';
 
 const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
 
@@ -31,16 +31,9 @@ test.describe('typescript sdk: unexpected histories', () => {
   });
 
   test("a claimed row's `now`, when the engine reports one, is the claim's database time a replayed sleep is compared with", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
-    // Without `now` (this engine), lease_expires_at minus the lease is used: flow.e2e.ts covers it.
-    // Wrap claim to add `now`, an hour late: a replayed sleep then counts as over at once.
-    const sig = await db.one<{ args: string; result: string }>(
-      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
-    );
-    const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
-    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
-    await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result.replace(/\)$/, ', now timestamptz)')}
-      language sql security definer set search_path = pg_catalog, ripresa, pg_temp
-      as $$ select c.*, clock_timestamp() + interval '1 hour' from ripresa_v1.claim_unwrapped(${names}) c $$`);
+    // The engine reports `now` since the hot path (before it, lease_expires_at minus the lease was
+    // used). Wrap claim to make it an hour late: a replayed sleep then counts as over at once.
+    await wrapClaim(db, { now: "clock_timestamp() + interval '1 hour'" });
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'repeat', { ms: 60_000 }); // x, x, sleep 60 s, x
     await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
@@ -58,18 +51,11 @@ test.describe('typescript sdk: unexpected histories', () => {
   test('a replayed sleep the engine answers elapsed is over: the handler goes on', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     // The claim's `now` an hour early: the SDK thinks the stored wake time is ahead and calls sleep
     // again, and the engine, whose clock says it's past, answers elapsed.
-    const sig = await db.one<{ args: string; result: string }>(
-      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
-    );
-    const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
     const id = await enqueue(db, 'flow', 'repeat', { ms: 1000 }); // x, x, sleep 1 s, x
     const first = await typescript.worker(WORKER, { name: 'ts-first' });
     await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
     await first.terminate({ timeoutMs: 15_000 });
-    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
-    await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result.replace(/\)$/, ', now timestamptz)')}
-      language sql security definer set search_path = pg_catalog, ripresa, pg_temp
-      as $$ select c.*, clock_timestamp() - interval '1 hour' from ripresa_v1.claim_unwrapped(${names}) c $$`);
+    await wrapClaim(db, { now: "clock_timestamp() - interval '1 hour'" });
     const second = await typescript.worker(WORKER, { name: 'ts-second' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@2': 1 });
