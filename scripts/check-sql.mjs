@@ -7,18 +7,25 @@
 // and SQL-standard bodies read exactly as the server reads them. A body or statement the checker
 // can't read completely is a violation, never a pass.
 //
-//   dynamic-sql  Nothing runs SQL text built at run time. Every dynamic command (EXECUTE,
-//                FOR ... IN EXECUTE, RETURN QUERY EXECUTE, OPEN ... FOR EXECUTE) is one string
-//                literal, values passed with USING, and the SQL inside the literal is checked
-//                like any other. Nothing calls a function that runs SQL given to it, or reads a
-//                relation, cursor, schema or database named by a value (EVALUATORS), or any
-//                function outside pg_catalog and Ripresa's schemas; nothing prepares or executes
-//                a prepared statement, or changes the search_path at run time. The functions in
-//                ALLOW are the exceptions: each with its reason, and only for the exact command
-//                templates listed, filled with variables.
+//   dynamic-sql  Nothing runs SQL text built at run time, or calls what could: an allow-list,
+//                not a deny-list. Every function, procedure and operator, in any statement,
+//                clause, default, check, view, index or trigger and at any depth, is Ripresa's
+//                own (written with its schema, ripresa or ripresa_v1) or a pg_catalog function or
+//                operator on the list in scripts/check-sql.allow, each with its reason. Anything
+//                else fails, and the list can't hold an evaluator (NEVER: query_to_xml and its
+//                kin, ts_stat, xpath, the cursor and dblink families). set_config and
+//                current_setting take only a literal setting name, set_config never search_path;
+//                a type or relation named with its schema is pg_catalog's or Ripresa's. Every dynamic command (EXECUTE, FOR ... IN
+//                EXECUTE, RETURN QUERY EXECUTE, OPEN ... FOR EXECUTE) is one bare string literal,
+//                with no FROM, WHERE or other clause around it, values passed with USING, and the
+//                SQL inside the literal is checked like any other. The functions in ALLOW are the
+//                exceptions: each with its reason, and only for the exact format() templates
+//                listed, filled with exactly the variables listed, of the types listed. Nothing
+//                prepares or executes a prepared statement, or changes the search_path at run time.
 //   uninspected  A function in another language than SQL and PL/pgSQL, a body or expression the
-//                parser rejects, a PL/pgSQL statement kind this checker doesn't know, or a SQL
-//                statement of a kind it doesn't read where it stands (EXECUTABLE, TOP_LEVEL):
+//                parser rejects, any node of a parse tree this checker doesn't know (KNOWN,
+//                PL_NODES: it fails closed), or a SQL statement of a kind it doesn't read where it
+//                stands (EXECUTABLE, TOP_LEVEL):
 //                above all a function or procedure created inside executable code, whose body
 //                nothing would read. Functions are created only at the top level of an install
 //                file, in ripresa or ripresa_v1, where the checker reads each body as written (so
@@ -31,8 +38,8 @@
 //                change them unless asked to, so they aren't checked.)
 //
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
-//   --url      check that database's engine; without it, install sql/ripresa into a scratch
-//              database, check it and drop it
+//   --url      check that database's engine; without it, install the --sql-dir files into a
+//              scratch database, check it and drop it
 //   --sql-dir  the install files whose statements are checked (default sql/ripresa)
 // Exit status: 0 clean, 1 violations (one line each), 2 the check couldn't run.
 
@@ -50,12 +57,20 @@ const parser = requireE2e('libpg-query');
 
 const SCHEMAS = ['ripresa', 'ripresa_v1'];
 const SEARCH_PATH = 'search_path=pg_catalog, ripresa, pg_temp';
-/** Schemas whose functions engine code may call. */
+/** Schemas whose types and relations engine code may name. */
 const TRUSTED = new Set(['pg_catalog', 'ripresa', 'ripresa_v1']);
 
 /**
+ * The pg_catalog functions and operators engine code may use, each with its reason, read from
+ * scripts/check-sql.allow by main(): one "function <name> <why>" or "operator <name> <why>" a line.
+ */
+const ALLOW_FILE = join(root, 'scripts', 'check-sql.allow');
+const LIST = { functions: new Map(), operators: new Map() };
+
+/**
  * Functions allowed to run dynamic SQL, by signature: why it's safe, and the only commands they
- * may run, as format() templates whose arguments must all be variables.
+ * may run: format() templates, each with the variables that fill it, in order, and the type each
+ * is declared with.
  */
 const ALLOW = {
   'ripresa.set_privilege(text,text,oid,text,oid)': {
@@ -65,24 +80,21 @@ const ALLOW = {
       'is checked against the fixed list of its object kind, the role is an existing role name quoted ' +
       "with %I or PUBLIC, and its one caller, apply_grants, passes what it read from the catalogs " +
       '(sql/ripresa/960_roles.sql). Only these templates pass: grant, revoke and revoke grant option.',
-    templates: [/^grant %s on %s to %s$/, /^revoke %s on %s from %s cascade$/, /^revoke grant option for %s on %s from %s cascade$/],
+    templates: [
+      ['grant %s on %s to %s', 'p_privilege text', 'v_target text', 'v_role text'],
+      ['revoke %s on %s from %s cascade', 'p_privilege text', 'v_target text', 'v_role text'],
+      ['revoke grant option for %s on %s from %s cascade', 'p_privilege text', 'v_target text', 'v_role text'],
+    ],
   },
 };
 
 /**
- * pg_catalog functions that run SQL given as text (query_to_xml and its kin, ts_stat, ts_rewrite)
- * or read whatever relation, cursor, schema or database a value names (table_to_xml and the rest),
- * so a definer calling them with a client's value runs the client's query as the owner. dblink's
- * functions (any name starting dblink) count too.
+ * Functions that run SQL given as text (query_to_xml and its kin, ts_stat, ts_rewrite), or read
+ * whatever relation, cursor, schema, database, document, file or large object a value names, so a
+ * definer calling them with a client's value runs the client's query as the owner; and dblink's.
+ * Never on the allow-list: main() refuses a list that holds one.
  */
-const EVALUATORS = new Set([
-  'query_to_xml', 'query_to_xmlschema', 'query_to_xml_and_xmlschema',
-  'table_to_xml', 'table_to_xmlschema', 'table_to_xml_and_xmlschema',
-  'cursor_to_xml', 'cursor_to_xmlschema',
-  'schema_to_xml', 'schema_to_xmlschema', 'schema_to_xml_and_xmlschema',
-  'database_to_xml', 'database_to_xmlschema', 'database_to_xml_and_xmlschema',
-  'ts_stat', 'ts_rewrite',
-]);
+const NEVER = /^(query_to_xml\w*|(table|cursor|schema|database)_to_xml\w*|ts_stat|ts_rewrite|xpath\w*|xmlexists|dblink\w*|lo_\w+|pg_read_\w+|pg_ls_\w+|pg_stat_file)$/;
 
 /** The PL/pgSQL statements this checker reads; any other is uninspected. */
 const STATEMENTS = new Set([
@@ -94,19 +106,27 @@ const STATEMENTS = new Set([
   'PLpgSQL_stmt_perform', 'PLpgSQL_stmt_call', 'PLpgSQL_stmt_commit', 'PLpgSQL_stmt_rollback',
 ]);
 
+/** Every PL/pgSQL node it knows: those statements, declarations, and the parts of statements. */
+const PL_NODES = new Set([
+  ...STATEMENTS, 'PLpgSQL_function', 'PLpgSQL_var', 'PLpgSQL_row', 'PLpgSQL_rec', 'PLpgSQL_recfield', 'PLpgSQL_type',
+  'PLpgSQL_expr', 'PLpgSQL_if_elsif', 'PLpgSQL_case_when', 'PLpgSQL_exception_block', 'PLpgSQL_exception',
+  'PLpgSQL_condition', 'PLpgSQL_diag_item', 'PLpgSQL_raise_option',
+]);
+
 /** Each PL/pgSQL statement's dynamic command, which must be one string literal. */
 const DYNAMIC = { PLpgSQL_stmt_dynexecute: 'query', PLpgSQL_stmt_dynfors: 'query', PLpgSQL_stmt_return_query: 'dynquery', PLpgSQL_stmt_open: 'dynquery' };
 
 /**
  * The SQL statement kinds the checker reads inside executable code (function bodies, DO blocks and
- * the SQL in EXECUTE literals): DML, whose every expression it walks, DO blocks, which it reads in
- * turn, and LOCK, GRANT, REVOKE and ALTER DEFAULT PRIVILEGES, which run nothing. Any other kind is
+ * the SQL in EXECUTE literals): DML, whose every expression it walks, CALL, whose procedure is
+ * checked like any function, DO blocks, which it reads in turn, and LOCK, GRANT, REVOKE and ALTER
+ * DEFAULT PRIVILEGES, which run nothing. Any other kind is
  * uninspected: CREATE FUNCTION and PROCEDURE above all (a DO block could create an evaluator, call
  * it and drop it, leaving nothing in pg_proc), and whatever binds a function to syntax or events
  * (operators, casts, aggregates, triggers, rules) or replaces, drops, renames or moves one.
  */
 const EXECUTABLE = new Set([
-  'SelectStmt', 'InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'DoStmt', 'LockStmt', 'GrantStmt',
+  'SelectStmt', 'InsertStmt', 'UpdateStmt', 'DeleteStmt', 'MergeStmt', 'CallStmt', 'DoStmt', 'LockStmt', 'GrantStmt',
   'AlterDefaultPrivilegesStmt',
 ]);
 
@@ -120,7 +140,76 @@ const TOP_LEVEL = new Set([
   'CreateSeqStmt', 'IndexStmt', 'AlterTableStmt', 'ViewStmt', 'CommentStmt', 'CreateFunctionStmt', 'CreateTrigStmt',
 ]);
 
+/**
+ * Every node of a SQL parse tree the checker knows: those statements, and the parts below. Each
+ * runs nothing but through the nodes under it, which are walked too, and what is checked where it
+ * stands: a call (FuncCall), an operator (A_Expr, SubLink, SortBy, an exclusion Constraint), a type
+ * or relation named with its schema (TypeName, RangeVar), a DO block's body, a trigger's function.
+ * Any other node (XMLTABLE, JSON_TABLE, SELECT INTO, LIKE another table, a CREATE FUNCTION below
+ * the top level of an install file) is uninspected.
+ */
+const KNOWN = new Set([
+  ...[...TOP_LEVEL].filter((kind) => kind !== 'CreateFunctionStmt'),
+  // Values and references.
+  'String', 'Integer', 'Float', 'Boolean', 'BitString', 'List', 'A_Const', 'ColumnRef', 'ParamRef', 'A_Star',
+  // Expressions: SQL syntax with a fixed, built-in meaning, but for the calls and operators checked.
+  'FuncCall', 'NamedArgExpr', 'A_Expr', 'BoolExpr', 'NullTest', 'BooleanTest', 'CaseExpr', 'CaseWhen', 'CoalesceExpr',
+  'MinMaxExpr', 'SQLValueFunction', 'TypeCast', 'CollateClause', 'A_Indirection', 'A_Indices', 'A_ArrayExpr',
+  'RowExpr', 'SubLink', 'SetToDefault', 'MultiAssignRef',
+  // Clauses.
+  'ResTarget', 'RangeVar', 'RangeSubselect', 'RangeFunction', 'JoinExpr', 'Alias', 'SortBy', 'WindowDef',
+  'WithClause', 'CommonTableExpr', 'OnConflictClause', 'InferClause', 'LockingClause', 'MergeWhenClause', 'ReturningClause',
+  // The parts of DDL.
+  'ColumnDef', 'Constraint', 'TypeName', 'DefElem', 'IndexElem', 'AlterTableCmd', 'ObjectWithArgs', 'RoleSpec',
+  'AccessPriv', 'FunctionParameter', 'ReturnStmt',
+]);
+
+/** The operator expressions, each naming its operator; BETWEEN names itself, for its comparisons. */
+const OPERATIONS = new Set([
+  'AEXPR_OP', 'AEXPR_OP_ANY', 'AEXPR_OP_ALL', 'AEXPR_DISTINCT', 'AEXPR_NOT_DISTINCT', 'AEXPR_NULLIF', 'AEXPR_IN',
+  'AEXPR_LIKE', 'AEXPR_ILIKE', 'AEXPR_SIMILAR',
+]);
+const BETWEEN = new Map([['AEXPR_BETWEEN', ['>=', '<=']], ['AEXPR_BETWEEN_SYM', ['>=', '<=']], ['AEXPR_NOT_BETWEEN', ['<', '>']], ['AEXPR_NOT_BETWEEN_SYM', ['<', '>']]]);
+
+/**
+ * The parts of a node that hold a node of a fixed type, which the parser writes without its kind:
+ * each part's name and its type, for the types the checker knows (from @pgsql/types, libpg-query's
+ * node definitions). Any other part written so, an INTO clause say, is uninspected.
+ */
+const TYPED = new Map([
+  ['sval', 'String'], ['ival', 'Integer'], ['fval', 'Float'], ['boolval', 'Boolean'], ['bsval', 'BitString'],
+  ['typeName', 'TypeName'], ['argType', 'TypeName'], ['ofTypename', 'TypeName'], ['returnType', 'TypeName'],
+  ['relation', 'RangeVar'], ['view', 'RangeVar'], ['sequence', 'RangeVar'], ['typevar', 'RangeVar'], ['constrrel', 'RangeVar'],
+  ['pktable', 'RangeVar'], ['identitySequence', 'RangeVar'], ['alias', 'Alias'], ['join_using_alias', 'Alias'],
+  ['collClause', 'CollateClause'], ['funccall', 'FuncCall'], ['over', 'WindowDef'], ['withClause', 'WithClause'],
+  ['onConflictClause', 'OnConflictClause'], ['infer', 'InferClause'], ['returningClause', 'ReturningClause'],
+  ['larg', 'SelectStmt'], ['rarg', 'SelectStmt'], ['action', 'GrantStmt'], ['grantor', 'RoleSpec'], ['newowner', 'RoleSpec'],
+  ['authrole', 'RoleSpec'],
+]);
+
 const sval = (node) => node?.String?.sval;
+/** Whether a value is an object with no keys but these. */
+const only = (node, keys) => node !== null && typeof node === 'object' && !Array.isArray(node) && Object.keys(node).every((k) => keys.includes(k));
+/** A string literal's text, if the node is one and nothing more (no cast, no collation). */
+const literal = (node) => (only(node, ['A_Const']) && only(node.A_Const, ['sval', 'location']) ? node.A_Const.sval?.sval : undefined);
+/** Whether a value is a node as the parser writes it: an object with one key, its kind. */
+const isNode = (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 && /^[A-Z]/.test(Object.keys(value)[0]);
+/** A setting's name, if it's written as a literal: as is, or cast to text as pg_get_functiondef writes a default. */
+function settingName(node) {
+  const cast = only(node, ['TypeCast']) ? node.TypeCast : undefined;
+  const text = cast !== undefined && only(cast, ['arg', 'typeName', 'location']) && only(cast.typeName, ['names', 'typemod', 'location']) &&
+    ['text', 'pg_catalog.text'].includes((cast.typeName.names ?? []).map(sval).join('.'));
+  return text ? literal(cast.arg) : literal(node);
+}
+
+/** The value of a parsed "SELECT <value>", if the tree is exactly that: one target, no clause. */
+function bare(tree) {
+  const stmt = tree?.stmts?.length === 1 ? tree.stmts[0].stmt : undefined;
+  const select = only(stmt, ['SelectStmt']) ? stmt.SelectStmt : undefined;
+  if (!only(select, ['targetList', 'limitOption', 'op']) || select.op !== 'SETOP_NONE' || (select.limitOption ?? 'LIMIT_OPTION_DEFAULT') !== 'LIMIT_OPTION_DEFAULT') return undefined;
+  const target = select.targetList?.length === 1 && only(select.targetList[0], ['ResTarget']) ? select.targetList[0].ResTarget : undefined;
+  return only(target, ['val', 'location']) ? target.val : undefined;
+}
 
 /** Reads one piece of SQL or PL/pgSQL and reports what breaks the rules, as "<rule> <where>: <what>". */
 class Inspector {
@@ -180,37 +269,117 @@ class Inspector {
     this.sql(node, context);
   }
 
-  /** Walks a parse tree: function calls, DO blocks, triggers, prepared statements, SET search_path. */
-  sql(node, context) {
-    if (Array.isArray(node)) {
-      for (const n of node) this.sql(n, context);
+  /** Walks what the parser returns, parse results and lists, down to its nodes, each read by node(). */
+  sql(value, context) {
+    if (Array.isArray(value)) {
+      for (const v of value) this.sql(v, context);
       return;
     }
-    if (node === null || typeof node !== 'object') return;
-    for (const [key, value] of Object.entries(node)) {
-      if (key === 'FuncCall') this.call(value, context);
-      else if (key === 'DoStmt') this.doBlock(value, context);
-      else if (key === 'CreateTrigStmt') this.trigger(value, context);
-      else if (key === 'PrepareStmt' || key === 'ExecuteStmt') this.report('dynamic-sql', `${context}: a prepared statement (${key})`);
-      else if (key === 'VariableSetStmt' && value?.name === 'search_path') this.report('dynamic-sql', `${context}: SET search_path at run time`);
-      this.sql(value, context);
+    if (value === null || typeof value !== 'object') return;
+    for (const [key, v] of Object.entries(value)) {
+      // A node is an object keyed by its kind, the only keys that start with a capital.
+      if (/^[A-Z]/.test(key)) this.node(key, v, context);
+      else this.sql(v, context);
     }
   }
 
+  /**
+   * Reads one node, failing closed: its kind is one the checker knows (KNOWN), the call, operator,
+   * type or relation it names is checked, and so is each of its parts. A part is a scalar (a name,
+   * a number, a flag, an enum), a node, a list of nodes, or a node of a fixed type, which the parser
+   * writes without its kind (TYPED); any other part is uninspected.
+   */
+  node(kind, body, context) {
+    if (!KNOWN.has(kind)) {
+      const what = kind === 'CreateFunctionStmt' ? 'a function created where its body is never read' : `${kind}, which the checker doesn't know`;
+      this.report('uninspected', `${context}: ${what}`);
+      return;
+    }
+    if (kind === 'FuncCall') this.call(body, context);
+    else if (kind === 'A_Expr') this.operation(body, context);
+    else if (kind === 'SubLink' && body?.operName !== undefined) this.operator(body.operName, context);
+    else if (kind === 'SortBy' && body?.useOp !== undefined) this.operator(body.useOp, context);
+    else if (kind === 'Constraint') for (const e of body?.exclusions ?? []) this.operator(e?.List?.items?.[1]?.List?.items, context);
+    else if (kind === 'TypeName') this.type(body, context);
+    else if (kind === 'RangeVar') this.relation(body, context);
+    else if (kind === 'DoStmt') this.doBlock(body, context);
+    else if (kind === 'CreateTrigStmt') this.trigger(body, context);
+    for (const [part, value] of Object.entries(body ?? {})) {
+      if (value === null || typeof value !== 'object') continue;
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (isNode(item)) this.sql(item, context);
+          else if (!only(item, [])) this.report('uninspected', `${context}: a list in ${kind}.${part} the checker can't read`);
+        }
+      } else if (isNode(value)) {
+        this.sql(value, context);
+      } else if (TYPED.has(part)) {
+        this.node(TYPED.get(part), value, context);
+      } else {
+        this.report('uninspected', `${context}: ${kind}.${part}, which the checker doesn't know`);
+      }
+    }
+  }
+
+  /** A call of a function or procedure: Ripresa's own, written with its schema, or on the allow-list. */
   call(fc, context) {
     const names = (fc.funcname ?? []).map(sval);
-    if (names.length === 0 || names.some((n) => typeof n !== 'string')) {
+    if (names.length === 0 || names.length > 2 || names.some((n) => typeof n !== 'string')) {
       this.report('uninspected', `${context}: a function call without a plain name`);
       return;
     }
-    const name = names.at(-1);
-    const schema = names.length > 1 ? names.at(-2) : undefined;
-    if (schema !== undefined && !TRUSTED.has(schema)) {
+    const [schema, name] = names.length === 2 ? names : [undefined, names[0]];
+    if (SCHEMAS.includes(schema)) return; // its body is read where it's created
+    if (schema !== undefined && schema !== 'pg_catalog') {
       this.report('dynamic-sql', `${context}: calls ${names.join('.')}, outside pg_catalog and Ripresa's schemas`);
-    } else if ((schema === undefined || schema === 'pg_catalog') && (EVALUATORS.has(name) || name.startsWith('dblink'))) {
-      this.report('dynamic-sql', `${context}: calls ${name}, which runs SQL or reads data a value names`);
-    } else if (name === 'set_config' && /^\s*search_path\s*$/i.test(fc.args?.[0]?.A_Const?.sval?.sval ?? '')) {
-      this.report('dynamic-sql', `${context}: sets search_path at run time`);
+    } else if (NEVER.test(name)) {
+      this.report('dynamic-sql', `${context}: calls ${name}, which runs SQL or reads what a value names`);
+    } else if (!LIST.functions.has(name)) {
+      this.report('dynamic-sql', `${context}: calls ${name}, which isn't on the allow-list (scripts/check-sql.allow)`);
+    } else if (name === 'set_config' || name === 'current_setting') {
+      // A setting named at run time could be one a client mustn't read or change.
+      const setting = settingName(fc.args?.[0]);
+      if (typeof setting !== 'string') this.report('dynamic-sql', `${context}: ${name} of a setting named at run time`);
+      else if (name === 'set_config' && /^\s*search_path\s*$/i.test(setting)) this.report('dynamic-sql', `${context}: sets search_path at run time`);
+    }
+  }
+
+  /** An operator expression: its operator, or the comparisons BETWEEN stands for. */
+  operation(expr, context) {
+    const between = BETWEEN.get(expr?.kind);
+    if (between !== undefined) for (const op of between) this.operator([{ String: { sval: op } }], context);
+    else if (OPERATIONS.has(expr?.kind)) this.operator(expr.name, context);
+    else this.report('uninspected', `${context}: an operator expression of kind ${expr?.kind}`);
+  }
+
+  /** An operator: pg_catalog's, on the allow-list. */
+  operator(name, context) {
+    const names = (Array.isArray(name) ? name : []).map(sval);
+    if (names.length === 0 || names.length > 2 || names.some((n) => typeof n !== 'string')) {
+      this.report('uninspected', `${context}: an operator without a plain name`);
+    } else if (names.length === 2 && names[0] !== 'pg_catalog') {
+      this.report('dynamic-sql', `${context}: operator ${names.join('.')}, outside pg_catalog`);
+    } else if (!LIST.operators.has(names.at(-1))) {
+      this.report('dynamic-sql', `${context}: operator ${names.at(-1)}, which isn't on the allow-list (scripts/check-sql.allow)`);
+    }
+  }
+
+  /** A type named with its schema is pg_catalog's or Ripresa's (%TYPE names a column, not a type). */
+  type(t, context) {
+    const names = (t?.names ?? []).map(sval);
+    if (t?.pct_type) return;
+    if (names.length === 0 || names.length > 2 || names.some((n) => typeof n !== 'string')) {
+      this.report('uninspected', `${context}: a type without a plain name`);
+    } else if (names.length === 2 && !TRUSTED.has(names[0])) {
+      this.report('dynamic-sql', `${context}: type ${names.join('.')}, outside pg_catalog and Ripresa's schemas`);
+    }
+  }
+
+  /** A relation named with its schema is pg_catalog's or Ripresa's: a view or policy elsewhere could call anything. */
+  relation(r, context) {
+    if (r?.catalogname !== undefined || (r?.schemaname !== undefined && !TRUSTED.has(r.schemaname))) {
+      const name = [r.catalogname, r.schemaname, r.relname].filter((n) => n !== undefined).join('.');
+      this.report('dynamic-sql', `${context}: relation ${name}, outside pg_catalog and Ripresa's schemas`);
     }
   }
 
@@ -249,10 +418,14 @@ class Inspector {
       this.report('uninspected', `${context}: expected one PL/pgSQL function, found ${funcs.length}`);
       return;
     }
+    // Its variables, for the templates in ALLOW; a nested DO block has its own.
+    const outer = this.vars;
+    this.vars = variables(funcs[0]);
     this.pl(funcs[0], context);
+    this.vars = outer;
   }
 
-  /** Walks a PL/pgSQL tree: every statement kind known, every expression parsed, dynamic commands checked. */
+  /** Walks a PL/pgSQL tree, failing closed: every node known (PL_NODES), every expression parsed, dynamic commands checked. */
   pl(node, context) {
     if (Array.isArray(node)) {
       for (const n of node) this.pl(n, context);
@@ -260,8 +433,8 @@ class Inspector {
     }
     if (node === null || typeof node !== 'object') return;
     for (const [key, value] of Object.entries(node)) {
-      if (key.startsWith('PLpgSQL_stmt_') && !STATEMENTS.has(key)) {
-        this.report('uninspected', `${context}: PL/pgSQL statement ${key} at line ${value?.lineno ?? '?'}`);
+      if (/^[A-Z]/.test(key) && !PL_NODES.has(key)) {
+        this.report('uninspected', `${context}: PL/pgSQL ${key.startsWith('PLpgSQL_stmt_') ? 'statement' : 'node'} ${key} at line ${value?.lineno ?? '?'}`);
         continue;
       }
       if (key === 'PLpgSQL_expr') {
@@ -342,32 +515,44 @@ class Inspector {
     this.statements(this.parse(`SELECT ${bytes.subarray(op.end).toString('utf8')}`, `${context}: the expression`), context);
   }
 
-  /** A dynamic command: one string literal (whose SQL is checked), or an allowed template. */
+  /**
+   * A dynamic command, which PL/pgSQL computes as "SELECT <command>": exactly one string literal,
+   * with no clause around it (a FROM or WHERE runs before the command does), whose SQL is checked;
+   * or a template ALLOW lists for this function.
+   */
   dynamic(node, context) {
     const query = node?.PLpgSQL_expr?.query;
-    const tree = typeof query === 'string' ? this.parse(`SELECT ${query}`, `${context}: the dynamic command`) : undefined;
-    if (tree === undefined) {
-      if (typeof query !== 'string') this.report('uninspected', `${context}: a dynamic command without text`);
+    if (typeof query !== 'string') {
+      this.report('uninspected', `${context}: a dynamic command without text`);
       return;
     }
-    const targets = tree.stmts?.[0]?.stmt?.SelectStmt?.targetList;
-    const value = tree.stmts?.length === 1 && targets?.length === 1 ? targets[0]?.ResTarget?.val : undefined;
-    const literal = value?.A_Const?.sval?.sval;
-    if (typeof literal === 'string') {
-      this.statements(this.parse(literal, `${context}: the SQL in the EXECUTE literal`), `${context}, inside the EXECUTE literal`);
+    const tree = this.parse(`SELECT ${query}`, `${context}: the dynamic command`);
+    if (tree === undefined) return;
+    const value = bare(tree);
+    const sql = literal(value);
+    if (typeof sql === 'string') {
+      this.statements(this.parse(sql, `${context}: the SQL in the EXECUTE literal`), `${context}, inside the EXECUTE literal`);
       return;
     }
-    const fc = value?.FuncCall;
-    const names = (fc?.funcname ?? []).map(sval);
-    const template = fc?.args?.[0]?.A_Const?.sval?.sval;
-    const allowed =
-      this.allow !== undefined &&
-      names.at(-1) === 'format' &&
-      (names.length === 1 || (names.length === 2 && names[0] === 'pg_catalog')) &&
-      typeof template === 'string' &&
-      this.allow.templates.some((t) => t.test(template)) &&
-      fc.args.slice(1).every((a) => a?.ColumnRef !== undefined);
-    if (!allowed) this.report('dynamic-sql', `${context}: EXECUTE of ${query.replace(/\s+/g, ' ').trim()}`);
+    if (!this.template(value?.FuncCall)) this.report('dynamic-sql', `${context}: EXECUTE of ${query.replace(/\s+/g, ' ').trim()}`);
+  }
+
+  /** Whether a call is format() with one of ALLOW's templates, filled with exactly its variables, declared with its types. */
+  template(fc) {
+    if (this.allow === undefined || !only(fc, ['funcname', 'args', 'funcformat', 'location']) || fc.funcformat !== 'COERCE_EXPLICIT_CALL') return false;
+    const names = (fc.funcname ?? []).map(sval);
+    if (!(names.join('.') === 'format' || names.join('.') === 'pg_catalog.format')) return false;
+    const args = fc.args ?? [];
+    return this.allow.templates.some(([format, ...fill]) =>
+      args.length === fill.length + 1 &&
+      literal(args[0]) === format &&
+      fill.every((variable, i) => {
+        const [name, type] = variable.split(' ');
+        const ref = args[i + 1]?.ColumnRef;
+        const declared = this.vars?.get(name);
+        return only(args[i + 1], ['ColumnRef']) && only(ref, ['fields', 'location']) && ref.fields?.length === 1 &&
+          sval(ref.fields[0]) === name && declared?.size === 1 && declared.has(type);
+      }));
   }
 }
 
@@ -376,6 +561,36 @@ function dollarQuote(body) {
   let tag = 'ripresa_body';
   while (body.includes(`$${tag}$`)) tag += '_';
   return `$${tag}$${body}$${tag}$`;
+}
+
+/** A PL/pgSQL function's variables, parameters included: each name with the types it's declared with, in any block. */
+function variables(fn) {
+  const vars = new Map();
+  for (const datum of fn?.PLpgSQL_function?.datums ?? []) {
+    const d = Object.values(datum ?? {})[0];
+    if (typeof d?.refname !== 'string') continue;
+    if (!vars.has(d.refname)) vars.set(d.refname, new Set());
+    vars.get(d.refname).add(d.datatype?.PLpgSQL_type?.typname);
+  }
+  return vars;
+}
+
+/**
+ * Reads the allow-list into LIST, or throws: a line that isn't "function <name> <why>" or
+ * "operator <name> <why>" (or blank, or a # comment), a name listed twice, or an evaluator.
+ */
+function readAllowList(file) {
+  readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
+    if (/^\s*(#.*)?$/.test(line)) return;
+    const where = `${file} line ${i + 1}`;
+    const m = /^(function|operator)\s+(\S+)\s+(\S.*)$/.exec(line);
+    if (m === null) throw new Error(`${where}: expected "function <name> <why>" or "operator <name> <why>"`);
+    const [, kind, name, why] = m;
+    const list = kind === 'function' ? LIST.functions : LIST.operators;
+    if (list.has(name)) throw new Error(`${where}: ${kind} ${name} is listed twice`);
+    if (kind === 'function' && NEVER.test(name)) throw new Error(`${where}: ${name} runs SQL or reads what a value names, so it can't be allowed`);
+    list.set(name, why);
+  });
 }
 
 /**
@@ -594,8 +809,7 @@ async function check(client, sqlDir) {
   return { checked: fns.length, violations };
 }
 
-function engineFiles() {
-  const dir = join(root, 'sql', 'ripresa');
+function engineFiles(dir) {
   return readdirSync(dir).filter((f) => f.endsWith('.sql')).sort().map((f) => ({ name: f, text: readFileSync(join(dir, f), 'utf8') }));
 }
 
@@ -623,6 +837,7 @@ async function main() {
     return 2;
   }
   const sqlDir = resolve(opts['sql-dir'] ?? join(root, 'sql', 'ripresa'));
+  readAllowList(ALLOW_FILE);
   await parser.loadModule();
   let url = opts.url;
   let scratch;
@@ -638,9 +853,9 @@ async function main() {
     const installer = await connect(url);
     try {
       await installer.query('begin');
-      for (const file of engineFiles()) {
+      for (const file of engineFiles(sqlDir)) {
         await installer.query(file.text).catch((e) => {
-          throw new Error(`sql/ripresa/${file.name}: ${e.message}`);
+          throw new Error(`${join(sqlDir, file.name)}: ${e.message}`);
         });
       }
       await installer.query('commit');
@@ -651,7 +866,7 @@ async function main() {
   try {
     const client = await connect(url);
     const { checked, violations } = await check(client, sqlDir).finally(() => client.end());
-    const where = scratch === undefined ? new URL(url).pathname.slice(1) : 'a scratch install of sql/ripresa';
+    const where = scratch === undefined ? new URL(url).pathname.slice(1) : `a scratch install of ${opts['sql-dir'] ?? 'sql/ripresa'}`;
     for (const v of violations) console.log(`check-sql: ${v}`);
     console.log(`check-sql: ${checked} functions in ${where}: ${violations.length === 0 ? 'ok' : `${violations.length} violations`}`);
     for (const [fn, { why }] of Object.entries(ALLOW)) console.log(`check-sql: allowed dynamic SQL in ${fn}: ${why}`);

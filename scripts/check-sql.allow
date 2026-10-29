@@ -1,0 +1,141 @@
+# The pg_catalog functions and operators Ripresa's SQL may use. scripts/check-sql.mjs fails on any
+# other, wherever it stands: an install file's statements (defaults, checks, views, indexes,
+# triggers), function bodies, parameter defaults, DO blocks and EXECUTE literals, at any depth
+# (docs/security/threat-model.md, T1). Ripresa's own functions, written with their schema, need no
+# entry. SQL syntax that the parser writes as a pg_catalog call (extract, position, AT TIME ZONE,
+# overlay, trim) needs one like any call.
+#
+# Each line is "function <name> <why>" or "operator <name> <why>": why the entry runs no SQL and
+# reads nothing a value names beyond its own arguments. An entry allows every pg_catalog overload of
+# its name, so a name with an overload that runs SQL or reads what a value names can't be listed.
+# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules and
+# ws/notify-security; add an entry only with the code that needs it, never an evaluator (NEVER in
+# check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath, the cursor and dblink
+# families, large objects and file readers). set_config is checked further: a literal setting name,
+# never search_path.
+
+# Comparisons, arithmetic and the text, array and jsonb operators: each overload a built-in
+# function of its operand types, which only computes a value.
+operator =    equality, by the operand type's built-in comparison
+operator <>   inequality, likewise
+operator <    ordering, likewise
+operator <=   ordering, likewise
+operator >    ordering, likewise
+operator >=   ordering, likewise
+operator +    addition of numbers, or of a timestamp and an interval
+operator -    subtraction or negation of numbers, timestamps and intervals, or a key removed from a jsonb object
+operator *    multiplication of numbers or an interval
+operator /    division of numbers or an interval
+operator %    remainder of an integer division
+operator &    bitwise and of integers
+operator <<   bitwise left shift of an integer
+operator ||   concatenation of text, arrays, bytea or jsonb
+operator ->   a jsonb field or array element, as jsonb
+operator ->>  a jsonb field or array element, as text
+operator #>   the jsonb value at a path, as jsonb
+operator #>>  the jsonb value at a path, as text
+operator ?    whether a jsonb object has a key
+operator ~    whether text matches a regular expression
+operator !~   whether text doesn't match a regular expression
+operator ~~   LIKE: whether text matches a pattern
+
+# Aggregates over the rows a query already reads.
+function array_agg            collects its input into an array
+function bool_and             whether every input is true
+function bool_or              whether any input is true
+function count                counts its input rows
+function jsonb_agg            collects its input into a jsonb array
+function jsonb_object_agg     collects key and value pairs into a jsonb object
+function max                  the greatest input
+function min                  the least input
+function string_agg           concatenates its input with a separator
+function sum                  adds its input
+
+# Numbers.
+function exp                  e to a power
+function floor                rounds down
+function ln                   natural logarithm
+function power                a number to a power
+function random               a pseudo-random number
+function round                rounds to a precision
+function trim_scale           drops trailing zeros of a numeric
+function trunc                truncates to a precision
+
+# Text and bytes.
+function btrim                strips characters from both ends (TRIM)
+function convert_to           text to bytes in an encoding
+function encode               bytes to text (hex, base64, escape)
+function format               builds text from a template and its arguments; EXECUTE of the result is checked on its own
+function int8send             a bigint's binary representation
+function left                 a text's first characters
+function length               a text's length in characters
+function lower                lower-cases text
+function octet_length         a value's length in bytes
+function overlay              replaces part of a text or bytea (OVERLAY)
+function quote_literal        quotes a value as a SQL literal, for messages; it runs nothing
+function regexp_match         the first match of a regular expression
+function regexp_replace       replaces matches of a regular expression
+function regexp_split_to_array splits text on a regular expression
+function repeat               repeats text
+function replace              replaces a substring
+function set_bit              sets one bit of a bytea
+function sha256               SHA-256 digest of bytes
+function starts_with          whether text starts with a prefix
+function string_to_array      splits text on a delimiter
+function strpos               position of a substring
+function substring            part of a text (SUBSTRING)
+function to_char              formats a number or timestamp as text
+function uuid_send            a uuid's binary representation
+
+# Arrays and sets.
+function array_ndims          an array's number of dimensions
+function array_position       where a value first appears in an array
+function array_remove         an array without a value
+function array_to_string      joins an array's elements into text
+function cardinality          an array's number of elements
+function generate_series      a series of numbers or timestamps
+function unnest               an array's elements as rows
+
+# jsonb.
+function jsonb_array_elements      a jsonb array's elements as rows
+function jsonb_array_elements_text a jsonb array's elements as text rows
+function jsonb_array_length        a jsonb array's length
+function jsonb_build_array         a jsonb array of its arguments
+function jsonb_build_object        a jsonb object of its arguments
+function jsonb_each                a jsonb object's pairs as rows
+function jsonb_each_text           a jsonb object's pairs as text rows
+function jsonb_object_keys         a jsonb object's keys as rows
+function jsonb_path_exists         whether a jsonpath matches a jsonb value; jsonpath reads only that value
+function jsonb_set                 a jsonb value with one path replaced
+function jsonb_typeof              a jsonb value's type
+function to_jsonb                  a value as jsonb, through its type's output function
+
+# Time.
+function clock_timestamp      the current time
+function date_trunc           truncates a timestamp to a unit
+function extract              a field of a timestamp or interval (EXTRACT)
+function isfinite             whether a timestamp or interval is finite
+function make_interval        an interval from its fields
+function make_timestamp       a timestamp from its fields
+function statement_timestamp  the time the current statement started
+function timezone             a timestamp in a time zone (AT TIME ZONE)
+
+# Settings, identifiers, locks and notifications.
+function current_setting      reads a setting; check-sql takes only a literal setting name
+function gen_random_uuid      a random uuid
+function hashtextextended     a 64-bit hash of text, for advisory lock keys
+function pg_notification_queue_usage how full the notification queue is
+function pg_notify            sends a notification; LISTEN carries its payload, nothing runs it
+function pg_try_advisory_xact_lock takes an advisory lock for the transaction, if free
+function set_config           changes a setting; check-sql takes only a literal setting name, never search_path
+
+# Privileges, read from the catalogs by OID or by a name the catalogs resolve (960_roles.sql,
+# 990_finish.sql); none reads a relation's rows.
+function acldefault           an object kind's default privileges
+function aclexplode           the entries of a privilege list
+function format_type          a type's name from its OID
+function has_function_privilege whether a role may call a function
+function has_schema_privilege whether a role holds a privilege on a schema
+function has_sequence_privilege whether a role holds a privilege on a sequence
+function has_table_privilege  whether a role holds a privilege on a table
+function has_type_privilege   whether a role may use a type

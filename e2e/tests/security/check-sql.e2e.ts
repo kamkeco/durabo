@@ -1,8 +1,9 @@
 // scripts/check-sql.sh (E20): passes on the engine, and catches dynamic SQL built from inputs, a
-// public function that doesn't run as the owner with a fixed search_path, and grants to PUBLIC.
-// It reads bodies with PostgreSQL's own parser and fails closed on what it can't read (review
-// finding 5). The bad functions are planted in the test's own database, and the bad DO blocks in
-// a temporary directory, never in the repository.
+// call of anything off its allow-list (scripts/check-sql.allow), a public function that doesn't
+// run as the owner with a fixed search_path, and grants to PUBLIC. It reads bodies with
+// PostgreSQL's own parser and fails closed on what it can't read (review finding 5). The bad
+// functions are planted in the test's own database, and the bad DO blocks and install statements
+// in a temporary directory, never in the repository.
 
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -218,7 +219,7 @@ test('check-sql refuses functions created inside executable code, and install st
         "create function ripresa.rv_plpgsql(p ripresa.capability[], q text) returns ripresa.capability[] language plpgsql as $$ begin perform pg_catalog.query_to_xml(q, true, true, ''); return p; end $$;",
         // Safe: what the install itself does.
         'create table ripresa.rv_safe (id uuid primary key default ripresa.uuidv7(), n int check (n > 0));',
-        'create index rv_safe_n on ripresa.rv_safe (abs(n));',
+        'create index rv_safe_n on ripresa.rv_safe (floor(n));',
         `create function ripresa.rv_safe_table(p ripresa.capability[], q int default 0) returns table (task text, version int)
            language plpgsql as $$ begin return query select c.task, c.version from unnest(p) as c; end $$;`,
         'create function ripresa.rv_safe_trigger() returns trigger language plpgsql as $$ begin return new; end $$;',
@@ -314,4 +315,163 @@ test('check-sql parses assignment targets: an evaluator in a subscript is caught
   }
   // The positive control is real code the server runs: 1 + 2 + 4 + 5 + 6 + 8.
   expect(await db.one('select ripresa.safe_targets() as n')).toEqual({ n: 26 });
+});
+
+// Review R10: PL/pgSQL computes a dynamic command as "SELECT <command>", so a FROM or WHERE after
+// the literal runs before the command does, and the checker read only the literal. Each planted
+// form runs the caller's SQL; a command must now be one bare literal.
+test('check-sql refuses any clause around an EXECUTE command, in all four forms, each of which runs the caller\'s SQL', { timeout: 120_000 }, async ({ db }) => {
+  const evil: Record<string, string> = {
+    // The review's three: a FROM, a WHERE and a set-returning FROM.
+    evil_from: `returns void language plpgsql as $b$
+      begin execute 'select 1' from pg_catalog.query_to_xml(p, true, true, ''); end $b$`,
+    evil_where: `returns void language plpgsql as $b$
+      begin execute 'select 1' where pg_catalog.query_to_xml(p, true, true, '') is not null; end $b$`,
+    evil_ts_stat: `returns void language plpgsql as $b$
+      begin execute 'select 1' from pg_catalog.ts_stat(p); end $b$`,
+    // The other three forms.
+    evil_for: `returns int language plpgsql as $b$
+      declare r record; n int := 0;
+      begin for r in execute 'select 1 as x' from pg_catalog.query_to_xml(p, true, true, '') loop n := n + r.x; end loop; return n; end $b$`,
+    evil_return_query: `returns setof int language plpgsql as $b$
+      begin return query execute 'select 1' where pg_catalog.query_to_xml(p, true, true, '') is not null; end $b$`,
+    evil_open: `returns int language plpgsql as $b$
+      declare c refcursor; n int;
+      begin open c for execute 'select 1' from pg_catalog.query_to_xml(p, true, true, ''); fetch c into n; close c; return n; end $b$`,
+  };
+  for (const [name, rest] of Object.entries(evil)) await db.query(`create function ripresa.${name}(p text) ${rest}`);
+  // Positive control: each form with one bare literal.
+  await db.query(`create function ripresa.safe_forms() returns setof int language plpgsql as $b$
+    declare r record; n int; c refcursor;
+    begin
+      execute 'select 1' into n;
+      return next n;
+      for r in execute 'select 2 as x' loop return next r.x; end loop;
+      open c for execute 'select 3';
+      fetch c into n;
+      close c;
+      return next n;
+      return query execute 'select 4';
+    end $b$`);
+  await db.query('revoke execute on all functions in schema ripresa, ripresa_v1 from public');
+
+  // Each runs the SQL it's given, as the review showed: the caller's query sets a session setting.
+  const s = await db.session();
+  for (const name of Object.keys(evil)) {
+    const set = `pg_catalog.set_config('rv.${name}', 'ran', false)`;
+    // ts_stat runs a query returning one tsvector column.
+    const sql = name === 'evil_ts_stat' ? `select pg_catalog.to_tsvector('simple', ${set})` : `select ${set}`;
+    await s.query(`select * from ripresa.${name}($1)`, [sql]);
+    expect((await s.query(`select current_setting('rv.${name}', true) as proof`)).rows[0]).toEqual({ proof: 'ran' });
+  }
+  expect((await s.query('select array_agg(n) as n from ripresa.safe_forms() as n')).rows[0]).toEqual({ n: [1, 2, 3, 4] });
+
+  const dir = await mkdtemp(join(tmpdir(), 'ripresa-check-sql-'));
+  try {
+    const result = await checkSql(['--url', db.directUrl, '--sql-dir', dir]);
+    expect(violations(result.out).sort()).toEqual(Object.keys(evil).map((name) => `dynamic-sql ripresa.${name}(text)`).sort());
+    expect(result.out).toMatch(/: 6 violations/);
+    expect(result.code).toBe(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+// The coordinator's decision after R10: an allow-list instead of a deny-list. Every function,
+// procedure and operator in any clause, default, check, view, index or trigger, at any depth, is
+// Ripresa's own or on scripts/check-sql.allow; anything the checker doesn't know fails closed; and
+// set_privilege runs only its templates, bare, filled with its own variables of their types. The
+// evaluators here are ones the deny-list missed. Each statement is one line of an install file,
+// read as written and never run.
+test('check-sql allows only listed functions and operators, in every clause, and fails closed on what it doesn\'t know', { timeout: 120_000 }, async ({ db }) => {
+  const fn = (name: string, params: string, returns: string, body: string) =>
+    `create function ripresa.${name}(${params}) returns ${returns} language sql as $$ ${body} $$;`;
+  const privilege = (declare: string, command: string) =>
+    'create or replace function ripresa.set_privilege(p_action text, p_kind text, p_object oid, p_privilege text, p_grantee oid) ' +
+    `returns void language plpgsql as $$ declare ${declare} begin ${command}; end $$;`;
+  const D = 'dynamic-sql';
+  const U = 'uninspected';
+  const cases: [string, string[]][] = [
+    // An evaluator in each clause of a query ...
+    [fn('rv_target', 'p text', 'text', 'select pg_catalog.pg_read_file(p)'), [D]],
+    [fn('rv_from', 'p text', 'setof text', 'select * from pg_catalog.pg_ls_dir(p)'), [D]],
+    [fn('rv_join', 'p text', 'bigint', 'select count(*) from ripresa.tasks as t join ripresa.tasks as u on pg_catalog.xpath(p, t.id::text::xml) is not null'), [D]],
+    [fn('rv_where', 'p text', 'bigint', 'select count(*) from ripresa.tasks where pg_catalog.lo_import(p) > 0'), [D]],
+    [fn('rv_group', 'p text', 'bigint', 'select count(*) from ripresa.tasks group by pg_catalog.pg_stat_file(p)'), [D]],
+    [fn('rv_having', 'p text', 'bigint', "select count(*) from ripresa.tasks having pg_catalog.xpath_exists(p, '<a/>')"), [D]],
+    [fn('rv_order', 'p text', 'setof uuid', 'select id from ripresa.tasks order by pg_catalog.pg_read_binary_file(p)'), [D]],
+    [fn('rv_limit', 'p text', 'setof uuid', 'select id from ripresa.tasks limit pg_catalog.length(pg_catalog.pg_read_file(p))'), [D]],
+    [fn('rv_window', 'p text', 'setof bigint', 'select count(*) over (partition by pg_catalog.pg_read_file(p)) from ripresa.tasks'), [D]],
+    [fn('rv_cte', 'p text', 'setof text', 'with x as (select pg_catalog.pg_read_file(p) as f) select f from x'), [D]],
+    [fn('rv_exists', 'p text', 'boolean', 'select exists (select 1 where pg_catalog.lo_export(1, p) = 1)'), [D]],
+    [fn('rv_filter', 'p text', 'bigint', "select count(*) filter (where pg_catalog.pg_read_file(p) <> '') from ripresa.tasks"), [D]],
+    [fn('rv_case', 'p text', 'text', "select case when p = '' then pg_catalog.pg_read_file(p) end"), [D]],
+    // ... and of each write ...
+    [fn('rv_values', 'p text', 'void', 'insert into ripresa.notify_settings values (pg_catalog.pg_read_file(p), true, true, pg_catalog.statement_timestamp())'), [D]],
+    [fn('rv_set', 'p text', 'void', 'update ripresa.notify_settings set scope = pg_catalog.pg_read_file(p)'), [D]],
+    [fn('rv_returning', 'p text', 'setof text', 'delete from ripresa.notify_settings where scope = p returning pg_catalog.pg_read_file(scope)'), [D]],
+    [fn('rv_conflict', 'p text', 'void', "insert into ripresa.notify_settings (scope, updated_at) values (p, pg_catalog.statement_timestamp()) on conflict (scope) do update set wake = pg_catalog.pg_read_file(p) <> ''"), [D]],
+    // ... in each place of PL/pgSQL an expression stands (a default, a cursor, IF, RAISE, ASSERT,
+    // PERFORM, an EXECUTE literal, RETURN), and a procedure outside Ripresa's schemas ...
+    [
+      'create function ripresa.rv_plpgsql(p text) returns text language plpgsql as $$ declare v text := pg_catalog.pg_read_file(p); ' +
+        'c cursor for select pg_catalog.pg_ls_dir(p); begin if pg_catalog.pg_stat_file(p) is null then raise notice \'%\', pg_catalog.lo_import(p); end if; ' +
+        "assert pg_catalog.xpath_exists(p, '<a/>'); perform pg_catalog.lo_export(1, p); execute 'select pg_catalog.pg_read_binary_file($1)' using p; " +
+        'return pg_catalog.pg_read_file(p); end $$;',
+      [D, D, D, D, D, D, D, D],
+    ],
+    ['create function ripresa.rv_call(p text) returns void language plpgsql as $$ begin call public.rv_proc(p); end $$;', [D]],
+    // ... in every expression of DDL ...
+    [
+      "create table ripresa.rv_table (a text default pg_catalog.pg_read_file('x'), b text check (pg_catalog.pg_stat_file(b) is not null), " +
+        'c text generated always as (pg_catalog.pg_read_file(a)) stored);',
+      [D, D, D],
+    ],
+    ['create index rv_index on ripresa.rv_table (pg_catalog.pg_read_file(a)) where pg_catalog.pg_stat_file(b) is not null;', [D, D]],
+    ["create view ripresa.rv_view as select pg_catalog.pg_ls_dir('.') as f;", [D]],
+    ['create domain ripresa.rv_domain as text check (pg_catalog.pg_stat_file(value) is not null);', [D]],
+    ["create trigger rv_trigger after insert on ripresa.rv_table for each row when (pg_catalog.pg_read_file(new.a) <> '') execute function ripresa.rv_trigger();", [D]],
+    ["create function ripresa.rv_default(p text default pg_catalog.pg_read_file('x')) returns text language sql as $$ select p $$;", [D]],
+    // ... settings named at run time, a harmless function the engine doesn't call, operators off the
+    // list or outside pg_catalog (in an expression, a subquery comparison and ORDER BY ... USING),
+    // and a type and a relation outside Ripresa's schemas and pg_catalog ...
+    [fn('rv_set_config', 'p text', 'text', "select pg_catalog.set_config(p, 'x', true)"), [D]],
+    [fn('rv_current_setting', 'p text', 'text', 'select pg_catalog.current_setting(p)'), [D]],
+    [fn('rv_unlisted', 'p int', 'int', 'select abs(p)'), [D]],
+    [fn('rv_operator', 'p text', 'boolean', 'select p::tsvector @@ p::tsquery'), [D]],
+    [fn('rv_qualified_operator', 'p int', 'boolean', 'select p operator(public.=) 1'), [D]],
+    [fn('rv_sublink_operator', 'p text', 'boolean', 'select p::tsvector @@ any (select p::tsquery)'), [D]],
+    [fn('rv_sort_operator', '', 'setof text', 'select scope from ripresa.notify_settings order by scope using operator(public.<)'), [D]],
+    [fn('rv_type', 'p text', 'text', 'select p::public.rv_type::text'), [D]],
+    [fn('rv_relation', '', 'bigint', 'select count(*) from information_schema.tables'), [D]],
+    // ... syntax the checker doesn't know: XMLTABLE, XMLPARSE, a JSON constructor, SELECT INTO,
+    // and LIKE another table ...
+    [fn('rv_xmltable', 'p xml', 'setof text', "select x.a from xmltable('/a' passing p columns a text) as x"), [U]],
+    [fn('rv_xmlparse', 'p text', 'xml', 'select xmlparse(document p)'), [U]],
+    [fn('rv_json', 'p text', 'json', "select json_object('a' value p)"), [U]],
+    [fn('rv_into', '', 'void', 'select 1 as a into ripresa.rv_copy'), [U]],
+    ['create table ripresa.rv_like (like ripresa.tasks including defaults);', [U]],
+    // ... set_privilege's command with a FROM, a variable or a template it doesn't list, or a
+    // variable of another type ...
+    [privilege('v_role text; v_target text;', "execute format('grant %s on %s to %s', p_privilege, v_target, v_role) from pg_catalog.query_to_xml(p_action, true, true, '')"), [D]],
+    [privilege('v_role text; v_target text;', "execute format('grant %s on %s to %s', p_action, v_target, v_role)"), [D]],
+    [privilege('v_role text; v_target text;', "execute format('grant %s on %s to %s cascade', p_privilege, v_target, v_role)"), [D]],
+    [privilege('v_role int; v_target text;', "execute format('grant %s on %s to %s', p_privilege, v_target, v_role)"), [D]],
+    // ... and, as positive controls, the same clauses with what the list allows, and set_privilege
+    // as the install writes it.
+    [fn('rv_safe', 'p text', 'text', "select pg_catalog.lower(p) where pg_catalog.length(p) > 0 and p ~ '^[a-z]' order by 1 limit 1"), []],
+    ["create index rv_safe_index on ripresa.rv_table (pg_catalog.lower(a)) where b <> '';", []],
+    [privilege('v_role text; v_target text;', "execute format('revoke %s on %s from %s cascade', p_privilege, v_target, v_role)"), []],
+  ];
+  const dir = await mkdtemp(join(tmpdir(), 'ripresa-check-sql-'));
+  try {
+    await writeFile(join(dir, '999_planted.sql'), `${cases.map(([sql]) => sql).join('\n')}\n`);
+    const expected = cases.flatMap(([, rules], i) => rules.map((rule) => `${rule} 999_planted.sql line ${i + 1}`));
+    const result = await checkSql(['--url', db.directUrl, '--sql-dir', dir]);
+    expect(violations(result.out).sort()).toEqual(expected.sort());
+    expect(result.out).toMatch(new RegExp(`: ${expected.length} violations`));
+    expect(result.code).toBe(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
