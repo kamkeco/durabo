@@ -17,7 +17,7 @@ begin
 end $$;
 
 -- When promote's next item falls due: the head of tasks_scheduled past the rows it deferred, or
--- the earliest of those.
+-- the earliest of those. Each row passed over is a probe of tick_deferrals by its key (rule g).
 create function ripresa.promote_next_due(p_now timestamptz, p_clear boolean default false) returns timestamptz
 language plpgsql stable
 as $$
@@ -25,7 +25,7 @@ begin
   return least(
     (select t.run_at from ripresa.tasks as t
      where t.state = 'scheduled'
-       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 1 and d.task_id = t.id))
+       and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 1 and d.task_id = t.id) is null)
      order by t.run_at, t.id limit 1),
     case when not p_clear then ripresa.tick_deferred_next(1) end);
 end $$;
@@ -60,13 +60,13 @@ begin
         exit;
       end if;
       -- The next batch: an index probe on tasks_scheduled after the previous batch's key, past
-      -- the deferred rows, without waiting for a row another transaction holds.
+      -- the deferred rows (a probe of each), without waiting for a row another transaction holds.
       v_items := array(
         select row(t.run_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
         where t.state = 'scheduled' and t.run_at <= p_now
           and (t.run_at, t.id) > (v_after_due, v_after_id)
-          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
-                                      where d.job = 1 and d.task_id = t.id))
+          and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
+                           where d.job = 1 and d.task_id = t.id) is null)
         order by t.run_at, t.id
         limit 500
         for no key update skip locked);

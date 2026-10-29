@@ -22,7 +22,7 @@ begin
 end $$;
 
 -- When deadlines' next item falls due: the head of tasks_pending_deadline past the rows it
--- deferred, or the earliest of those.
+-- deferred (a probe of each, rule g), or the earliest of those.
 create function ripresa.deadlines_next_due(p_now timestamptz, p_clear boolean default false) returns timestamptz
 language plpgsql stable
 as $$
@@ -32,7 +32,7 @@ begin
      from ripresa.tasks as t
      where t.state in ('scheduled', 'ready', 'held', 'waiting')
        and (t.start_deadline_at is not null or t.total_deadline_at is not null)
-       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 3 and d.task_id = t.id))
+       and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 3 and d.task_id = t.id) is null)
      order by least(t.start_deadline_at, t.total_deadline_at), t.id
      limit 1),
     case when not p_clear then ripresa.tick_deferred_next(3) end);
@@ -74,8 +74,8 @@ begin
           and (t.start_deadline_at is not null or t.total_deadline_at is not null)
           and least(t.start_deadline_at, t.total_deadline_at) <= p_now
           and (least(t.start_deadline_at, t.total_deadline_at), t.id) > (v_after_due, v_after_id)
-          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
-                                      where d.job = 3 and d.task_id = t.id))
+          and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
+                           where d.job = 3 and d.task_id = t.id) is null)
         order by least(t.start_deadline_at, t.total_deadline_at), t.id
         limit 250
         for no key update skip locked);

@@ -45,7 +45,8 @@ insert into ripresa.retention_sweep (one) values (true);
 -- retention's set-based statement for one slice of finished tasks the caller holds, reservations
 -- included: deletes at most p_room rows of their history, without waiting, then the tasks whose
 -- history is all gone, keeping their key reserved. A row another transaction holds keeps its task
--- for a later pass. Counts what a guard trigger lets it delete, never more.
+-- for a later pass. Counts what a guard trigger lets it delete, never more. Whether a task has
+-- history left is a probe by its id (rule g).
 create function ripresa.retention_rows(p_ids uuid[], p_now timestamptz, p_room int) returns jsonb
 language plpgsql
 as $$
@@ -66,9 +67,9 @@ begin
   with gone as (
     select t.id, t.queue, t.idempotency_key from ripresa.tasks as t
     where t.id = any (p_ids) and t.state in ('succeeded', 'failed', 'cancelled')
-      and not exists (select 1 from ripresa.checkpoints as c where c.task_id = t.id)
-      and not exists (select 1 from ripresa.attempts as a where a.task_id = t.id)
-      and not exists (select 1 from ripresa.leases as l where l.task_id = t.id)
+      and (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.attempts as a where a.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.leases as l where l.task_id = t.id) is null
   ), reserved as (
     update ripresa.idempotency_keys as k set expires_at = ripresa.add_ms(p_now, q.retention_ms)
     from gone join ripresa.queues as q on q.name = gone.queue
@@ -106,14 +107,17 @@ begin
     p_run.extra := ripresa.tick_add_counts(p_run.extra, jsonb_build_object('kept', cardinality(v_kept)));
   end if;
   v_ids := array(select i.id from unnest(p_ids) as i(id) where i.id <> all (v_kept));
+  -- Each task's own reservation, found by task id and checked against the task by a probe of its
+  -- row (rule g), in task order: SKIP LOCKED never waits, so the order needn't be the producers'.
   v_held := array(select k.task_id from ripresa.idempotency_keys as k
-                  join ripresa.tasks as t on k.queue = t.queue and k.key = t.idempotency_key and k.task_id = t.id
-                  where t.id = any (v_ids) order by k.queue, k.key for update of k skip locked);
+                  where k.task_id = any (v_ids)
+                    and (k.queue, k.key) = (select t.queue, t.idempotency_key from ripresa.tasks as t where t.id = k.task_id)
+                  order by k.task_id for update skip locked);
   v_held := array(select t.id from ripresa.tasks as t left join unnest(v_held) as h(id) on h.id = t.id
                   where t.id = any (v_ids)
                     and (t.idempotency_key is null or h.id is not null
-                         or not exists (select 1 from ripresa.idempotency_keys as k
-                                        where k.queue = t.queue and k.key = t.idempotency_key and k.task_id = t.id)));
+                         or (select k.task_id from ripresa.idempotency_keys as k
+                             where k.queue = t.queue and k.key = t.idempotency_key and k.task_id = t.id) is null));
   if cardinality(v_held) < cardinality(v_ids) then
     -- A producer enqueueing the same key holds the reservation.
     perform ripresa.tick_defer(4, array(select i.id from unnest(v_ids) as i(id) where i.id <> all (v_held)),
@@ -142,7 +146,7 @@ begin
   -- Candidates still there and not deferred have history left.
   perform ripresa.tick_defer(4, array(
       select t.id from ripresa.tasks as t where t.id = any (v_held)
-        and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id)),
+        and (select d.task_id from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id) is null),
     p_run.now, case when v_room = 0 then 0 else 1000 end, false, 'history', null, null);
   return p_run;
 end $$;
@@ -160,7 +164,7 @@ begin
     (select ripresa.add_ms_saturating(t.finished_at, p_retention_ms) from ripresa.tasks as t
      where t.queue = p_queue and t.state in ('succeeded', 'failed', 'cancelled')
        and (t.finished_at, t.id) > (p_after_at, p_after_id)
-       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id))
+       and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id) is null)
      order by t.finished_at, t.id limit 1),
     (select c.recheck_at from ripresa.retention_cursors as c where c.queue = p_queue));
 end $$;
@@ -232,8 +236,8 @@ begin
                      where t.id = any (v_ids) and t.state in ('succeeded', 'failed', 'cancelled')
                      order by t.id for update skip locked);
     delete from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = any (v_ids)
-      and not exists (select 1 from ripresa.tasks as t
-                      where t.id = d.task_id and t.state in ('succeeded', 'failed', 'cancelled'));
+      and (select t.id from ripresa.tasks as t
+           where t.id = d.task_id and t.state in ('succeeded', 'failed', 'cancelled')) is null;
     update ripresa.tick_deferrals as d set until = ripresa.add_ms_saturating(p_now, 1000)
     where d.job = 4 and d.task_id = any (v_ids) and d.until <= p_now
       and d.task_id <> all (array(select i.id from unnest(v_items) as i));
@@ -289,8 +293,8 @@ begin
         where t.queue = v_queue and t.state in ('succeeded', 'failed', 'cancelled')
           and t.finished_at <= v_cutoff
           and (t.finished_at, t.id) > (v_after_at, v_after_id)
-          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
-                                      where d.job = 4 and d.task_id = t.id))
+          and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
+                           where d.job = 4 and d.task_id = t.id) is null)
         order by t.finished_at, t.id
         limit 100);
       exit when cardinality(v_items) = 0;
@@ -344,7 +348,7 @@ begin
   where k.ctid = any (array(
     select k2.ctid from ripresa.idempotency_keys as k2
     where k2.expires_at <= p_now
-      and not exists (select 1 from ripresa.tasks as t where t.id = k2.task_id)
+      and (select t.id from ripresa.tasks as t where t.id = k2.task_id) is null
     order by k2.expires_at, k2.queue, k2.key
     limit 500
     for update skip locked));

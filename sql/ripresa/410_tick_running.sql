@@ -139,19 +139,20 @@ begin
 end $$;
 
 -- When running's next item falls due: the running set is bounded, so a scan of it, past the rows
--- it deferred, or the earliest of those.
+-- it deferred, or the earliest of those. Each task's lease and deferral are probes by its id
+-- (rule g).
 create function ripresa.running_next_due(p_now timestamptz, p_clear boolean default false) returns timestamptz
 language plpgsql stable
 as $$
 begin
   return least(
-    (select min(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
+    (select min(least(coalesce((select l.expires_at from ripresa.leases as l where l.task_id = t.id), p_now),
+              t.attempt_deadline_at, t.total_deadline_at,
               case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
               ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms)))
      from ripresa.tasks as t
-     left join ripresa.leases as l on l.task_id = t.id
      where t.state = 'running'
-       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 2 and d.task_id = t.id))),
+       and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 2 and d.task_id = t.id) is null)),
     case when not p_clear then ripresa.tick_deferred_next(2) end);
 end $$;
 
@@ -183,20 +184,23 @@ begin
         exit;
       end if;
       -- The next batch of due running tasks. Running tasks without a lease row are due too.
+      -- Each one's lease is a probe by its id (the limit keeps the planner from turning it into
+      -- a join), and so is its deferral.
       v_items := array(
         select row(least(coalesce(l.expires_at, p_now), t.attempt_deadline_at, t.total_deadline_at,
                 case when t.progress_ms is not null then ripresa.add_ms_saturating(t.progress_at, t.progress_ms) end,
                 ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms)
               ), t.id, null)::ripresa.tick_item
         from ripresa.tasks as t
-        left join ripresa.leases as l on l.task_id = t.id
+        left join lateral (select l.task_id, l.expires_at from ripresa.leases as l
+                           where l.task_id = t.id limit 1) as l on true
         where t.state = 'running' and t.id > v_after_id
           and (l.task_id is null or l.expires_at <= p_now or t.attempt_deadline_at <= p_now
                or t.total_deadline_at <= p_now
                or (t.progress_ms is not null and ripresa.add_ms_saturating(t.progress_at, t.progress_ms) <= p_now)
                or ripresa.cancel_due_at(t.cancel_requested, t.cancel_requested_at, t.cancel_lease_ms) <= p_now)
-          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
-                                      where d.job = 2 and d.task_id = t.id))
+          and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
+                           where d.job = 2 and d.task_id = t.id) is null)
         order by t.id
         limit 125
         for no key update of t skip locked);
