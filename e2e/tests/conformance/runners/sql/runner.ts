@@ -83,7 +83,23 @@ class UserError extends Error {
  * task as non-retryable (OI-12). Its message is the SDK's own wording; goldens compare its type.
  */
 function profileError(cause: unknown, op?: number): UserError {
-  return new UserError({ type: 'value_profile', message: (cause as Error).message }, false, op);
+  return new UserError({ type: 'value_profile', message: diagnostic(cause) }, false, op);
+}
+
+/**
+ * Input-decoding SQLSTATEs, whose PostgreSQL message quotes the offending value: an SDK reports
+ * the SQLSTATE and a fixed description of its own instead (contract section 6, item 18).
+ */
+const INPUT_DECODING: Record<string, string> = {
+  '22P02': 'invalid input syntax', '22P05': 'untranslatable character', '22021': 'character not in repertoire',
+  '22003': 'numeric value out of range', '22007': 'invalid datetime format', '22008': 'datetime field overflow',
+};
+
+/** An error's message for a diagnostic: never a value an input-decoding message would quote. */
+function diagnostic(cause: unknown): string {
+  const code = sqlstate(cause);
+  if (code !== undefined && INPUT_DECODING[code] !== undefined) return `SQLSTATE ${code}: ${INPUT_DECODING[code]}`;
+  return (cause as Error).message;
 }
 
 /** A step's outcome: its value as stored JSON text, or the error it raised; `live` when it ran in this attempt. */
@@ -305,7 +321,7 @@ export class SqlRunner {
     } catch (error) {
       // Input the value profile excludes: refused here (no JSON form) or by the engine (class 22).
       if (!(error instanceof ValueProfileError) && !sqlstate(error)?.startsWith('22')) throw error;
-      this.protocol.emit({ event: 'rejected', id: command.id, error: 'value_profile', message: (error as Error).message });
+      this.protocol.emit({ event: 'rejected', id: command.id, error: 'value_profile', message: diagnostic(error) });
     }
   }
 
@@ -442,6 +458,8 @@ export class SqlRunner {
       // Step 6: a payload the SDK can't decode exactly quarantines this task, never its batch.
       const payload = this.decodeStored(row.payload);
       if (payload === undefined) return await this.undecodablePayload(lease);
+      // A claimed task this worker has no handler for is quarantined (contract section 6, item 17).
+      if (!(row.task in this.handlers)) return await this.unknownTask(lease, row.task);
       const instructions = this.instructionsFor(row.task);
       let seq = 0;
       const values: Array<[string, string]> = []; // each step's value, live or replayed, for "echo": "steps"
@@ -472,7 +490,16 @@ export class SqlRunner {
         await at('before_step', op, name);
         const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
         const ran = await this.timed(timeout, name, abort.signal, (signal) => this.runStepBody(ins, attempt, lease, op, signal)); // reports its own effect
-        await at('after_effect', op, name);
+        // A step whose function returned keeps its checkpoint at an abort while the lease is held
+        // (contract section 6, item 9): a cancellation or shutdown that came meanwhile stops the
+        // attempt after the write; a lost lease stops it before.
+        let stopAfter: Stop | undefined;
+        try {
+          await at('after_effect', op, name);
+        } catch (error) {
+          if (!(error instanceof Stop) || error.outcome === 'lease_lost' || !('value' in ran)) throw error;
+          stopAfter = error;
+        }
         if (!('value' in ran)) return { ...ran, live: true };
         // The codec, apart from the body: a value the profile refuses fails the task (OI-12).
         let text: string;
@@ -482,7 +509,8 @@ export class SqlRunner {
           if (error instanceof ValueProfileError) throw profileError(error, op);
           throw error;
         }
-        const r = await this.putStep(lease, s, name, `{"ok":${text}}`, abort.signal, op);
+        const r = await this.putStep(lease, s, name, `{"ok":${text}}`, stopAfter === undefined ? abort.signal : new AbortController().signal, op);
+        if (stopAfter !== undefined) throw stopAfter;
         // The first write wins: on exists, the step's value is the stored one, decoded like a replay's.
         const ok = r.status === 'exists' ? this.decodeStored(r.ok ?? 'null') : text;
         if (ok === undefined) throw new Undecodable(s, { kind: 'step', name, value: r.value, ok: r.ok });
@@ -753,6 +781,13 @@ export class SqlRunner {
    */
   decodeStored(text: string): string | undefined {
     return numbersInProfile(text) ? text : undefined;
+  }
+
+  /** A claimed task with no handler here: quarantined as unknown_task. */
+  async unknownTask(lease: Lease, task: string): Promise<HandlerOutcome> {
+    const reason = { type: 'unknown_task', message: `this worker has no handler for task ${JSON.stringify(task)}` };
+    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
 
   /** Step 6: a payload the runner can't decode quarantines the task, naming no value. */

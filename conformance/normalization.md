@@ -27,9 +27,10 @@ A task whose row doesn't exist is `{"state": "absent"}`; one the script never en
    | Type | When |
    |---|---|
    | `nondeterminism` | the replay diverged: another kind or name at a sequence number (or `conflict` from a durable call), history left unread when the handler returned, or a recorded failure the current code can no longer rebuild. Quarantines the task |
-   | `undecodable_checkpoint` | a stored checkpoint the SDK can't decode. Quarantines the task |
+   | `undecodable_checkpoint` | a stored checkpoint or payload the SDK can't decode exactly, such as a number beyond ±(2^53 − 1) (`codec/malformed-stored-values`). Quarantines that task, never the rest of its claimed batch |
    | `value_profile` | a result, step value or error the value profile refuses. Fails the task as non-retryable |
-   | `step_timeout` | a step ran past its own timeout |
+   | `step_timeout` | a step ran past its own local timeout (`timeouts/step-timeout`). Retryable like any failure |
+   | `unknown_task` | the worker claimed a task it has no handler for. Quarantines the task |
 
    The same applies to errors inside step checkpoints (`{"error": {...}}`), to `fail`'s and `quarantine`'s arguments and to attempts.
 4. **Strings are exact.** Goldens escape what a reviewer couldn't see or tell apart (controls, format characters such as a BOM, U+2028 and U+2029, combining marks, unassigned code points), so `"cafe\u0301"` and `"café"` read differently.
@@ -67,7 +68,7 @@ Equality hides timing, so a separate audit reads the raw wire record of every ru
 - It sends no SQL but `ripresa_v1` calls and session statements (`SET`, `SHOW`, transaction control, `LISTEN`, `DISCARD`, `select 1`).
 - Once it has been told an attempt ended, it sends nothing more for that attempt: told by a lease-owned call answered `lease_lost` or a terminal status (`complete` `ok`, `fail`, `release`, `acknowledge_cancel`, `quarantine`, a suspending `sleep`), or by a renewal answering `lost` for that lease. A call already in flight when the answer came, and the repeat of a call whose reply was lost, are allowed; a rolled-back answer ends nothing.
 - An error's own `retryable`, when it has one, agrees with the fail call's `p_retryable`.
-- The SDK's own diagnostics (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`) carry operation metadata only (`type`, `message`, `retryable`, `seq`, `kind`, `name`), never a value the task's checkpoints hold.
+- The SDK's own diagnostics (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`) carry operation metadata only (`type`, `message`, `retryable`, `seq`, `kind`, `name`), never a value the task's checkpoints hold.
 
 Renewals themselves are left out of traces (rule 3), because how many a runner sends is timing. Their effect is tested where it is deterministic: the recording proxy can hold a runner's next call (`hold_call`, scenario-format.md), so `fencing/stale-renewal` sends a renewal only once its lease has been reaped, and `fencing/renewal-hangs` never answers one.
 

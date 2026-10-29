@@ -45,6 +45,7 @@ const cases = [
   { defect: 'decode-unsafe-payload', what: 'decodes claimed payloads through doubles', scenario: 'codec/malformed-stored-values', reads: /t-frac: state is "succeeded", expected "quarantined"/ },
   { defect: 'own-connection-enqueue', what: "enqueues outside its caller's transaction", scenario: 'enqueue/caller-transaction-rolled-back', reads: /enqueue t2: created is false, expected true/ },
   { defect: 'ignore-exists', what: 'keeps its own step value when another write won', scenario: 'fencing/first-write-wins', reads: /t1: result is/ },
+  { defect: 'drop-returned-on-failure', what: "drops a returned step's checkpoint when a sibling's failure ends the attempt", scenario: 'replay/completed-step-kept', reads: /t1: step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'no-step-timeout', what: 'ignores step timeouts', scenario: 'timeouts/step-timeout', reads: /task t-caught is running, not succeeded/ },
   { defect: 'serial-worker', what: 'runs one handler at a time whatever its concurrency', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/ },
   { defect: 'ignore-cancel', what: 'ignores a cancellation a renewal reports', scenario: 'cancel/running-acknowledged', reads: /task t1 is running, not cancelled/ },

@@ -192,6 +192,19 @@ const defects: Record<string, new () => SqlRunner> = {
       return r.status === 'exists' ? { ...r, status: 'stored' } : r;
     }
   },
+  /** Drops the checkpoint of a step whose function returned once a sibling's failure ends the attempt (contract section 6, item 9). */
+  'drop-returned-on-failure': class extends SqlRunner {
+    readonly #failing = new Set<string>();
+    override async runStepBody(...args: Parameters<SqlRunner['runStepBody']>): ReturnType<SqlRunner['runStepBody']> {
+      const out = await super.runStepBody(...args);
+      if ('error' in out) this.#failing.add(`${args[2].taskId}@${args[2].epoch}`);
+      return out;
+    }
+    override async putStep(...args: Parameters<SqlRunner['putStep']>) {
+      if (this.#failing.has(`${args[0].taskId}@${args[0].epoch}`)) return { status: 'stored', value: args[3], ok: null };
+      return super.putStep(...args);
+    }
+  },
   /** Ignores step timeouts: a body that never returns holds its step until the attempt stops (review F12). */
   'no-step-timeout': class extends SqlRunner {
     override timed<R>(_timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>) {

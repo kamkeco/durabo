@@ -227,7 +227,7 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
 }
 
 /** Error types every SDK makes itself (normalization.md, rule 3): their diagnostics are audited, then reduced to their type. */
-export const SDK_ERROR_TYPES = ['nondeterminism', 'undecodable_checkpoint', 'value_profile', 'step_timeout'];
+export const SDK_ERROR_TYPES = ['nondeterminism', 'undecodable_checkpoint', 'value_profile', 'step_timeout', 'unknown_task'];
 const TERMINAL: Record<string, string[]> = {
   complete: ['ok'], fail: ['retry_scheduled', 'failed', 'cancelled'], release: ['ok', 'cancelled'],
   acknowledge_cancel: ['cancelled'], quarantine: ['quarantined'], sleep: ['suspended', 'cancelled', 'quarantined'],

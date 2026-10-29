@@ -24,9 +24,9 @@
       "uniqueItems": true
     },
     "error_types": {
-      "description": "Every error type the handlers raise. A runner maps each to a native error class whose serialized type is this name. The SDK vocabulary (nondeterminism, undecodable_checkpoint, value_profile, step_timeout) and the engine's own error types are reserved.",
+      "description": "Every error type the handlers raise. A runner maps each to a native error class whose serialized type is this name. The SDK vocabulary (nondeterminism, undecodable_checkpoint, value_profile, step_timeout, unknown_task) and the engine's own error types are reserved.",
       "type": "array",
-      "items": { "type": "string", "pattern": "^(?!(nondeterminism|undecodable_checkpoint|value_profile|step_timeout|lease_expired|deadline_exceeded|maintenance_error|recovery_budget_exhausted|corrupt_checkpoint|cancel_enforced)$)[A-Za-z][A-Za-z0-9_]{0,63}$" },
+      "items": { "type": "string", "pattern": "^(?!(nondeterminism|undecodable_checkpoint|value_profile|step_timeout|unknown_task|lease_expired|deadline_exceeded|maintenance_error|recovery_budget_exhausted|corrupt_checkpoint|cancel_enforced)$)[A-Za-z][A-Za-z0-9_]{0,63}$" },
       "uniqueItems": true
     },
     "pending": {
