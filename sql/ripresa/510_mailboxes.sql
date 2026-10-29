@@ -114,10 +114,12 @@ end $$;
 -- checkpoint and doesn't send twice. The checkpoint's value is {"task_id", "delivery"}, delivery
 -- being the producer send's status. Status: stored, exists (this seq already sent; nothing is sent
 -- again), conflict (the seq holds another operation) or lease_lost. Locks the sender's row and the
--- target's in one statement, in the order every other path takes them: a child before its parent
--- (a child's final transition locks the child, then its parent), otherwise the later id first
--- (ids are UUIDv7, so a descendant's id is later than its ancestors'). Locking the sender first
--- would deadlock with a child of the sender finishing at that moment.
+-- target's in one statement: a direct child before its parent, the order a child's final
+-- transition takes them (child, then parent), so a send to a child of the sender that is finishing
+-- at that moment doesn't deadlock with it; otherwise the higher id first. That doesn't make send
+-- deadlock-free: ids made in the same millisecond sort at random, renew locks a batch in id order,
+-- and a caller's transaction can hold rows in any order. A deadlock aborts one transaction with
+-- 40P01, retried as a whole transaction like 40001 (contract section 9).
 create function ripresa_v1.send(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text,
   p_target jsonb, p_topic text, p_payload jsonb)

@@ -5,7 +5,9 @@
 -- The lock protocol. Every transaction that can affect a wait (register it; feed it with a
 -- message or a finished child; resolve it by timeout; end it by cancel, deadline or quarantine)
 -- first locks the waiting task's row FOR NO KEY UPDATE, explicitly, and writes that row, whatever
--- it then finds, before it reads the state the wait depends on:
+-- it then finds, before it reads the state the wait depends on (a registration that resolves at
+-- once writes only the mailbox or the checkpoint: a send committing after it from an older
+-- snapshot queues its message, as a send that finds no wait does):
 -- - registration (receive, wait_tasks) locks it through ripresa.lock_lease, then looks at the
 --   mailbox or the children, and either resolves at once or registers the wait and sets the task
 --   waiting;
