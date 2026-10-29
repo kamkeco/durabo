@@ -1,14 +1,58 @@
 // Helpers for the TypeScript SDK tests: reading the e2e ledger the way e2e/workers/typescript/tasks.ts
 // records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through ripresa_v1
-// the way any producer would, SQL included.
+// the way any producer would, SQL included. The SDK's tests take `test` from here.
 
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { expect, type FxEntry, type Ledger, type TestDb } from '../../fixtures/index.ts';
+import type { TestAPI, TestCase, TestFn, TestOptions } from 'e2e';
+
+import { test as base, expect, type FxEntry, type Ledger, type Processes, type TestDb } from '../../fixtures/index.ts';
 import { LOG_DIR } from '../../support/paths.ts';
 import type { ExitStatus } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
+
+type Fixtures = typeof base extends TestAPI<infer F> ? F : never;
+
+const TIMED_OUT = /Connection terminated due to connection timeout|timeout expired|Query read timeout|canceling statement due to statement timeout|SQLSTATE 57014|lease renewal hung/;
+const LOST = /lost the lease of task|lease not renewed for \S+ s \(2\/3 of the lease\)|found the lease lost|the lease was lost before the outcome was recorded|abandoned after losing its lease|(its|the) lease will (expire|run out)/;
+
+/**
+ * The workers whose log shows a lost lease after a connection or statement timeout ('' if none): on
+ * the shared machine, load takes leases that way (STATUS, lease lengths in tests), which a test that
+ * doesn't cut the network itself doesn't check.
+ */
+export function leaseTimeouts(procs: Processes): string {
+  const notes: string[] = [];
+  for (const proc of procs.list()) {
+    const out = proc.output();
+    const lost = LOST.exec(out);
+    const timedOut = lost === null ? null : TIMED_OUT.exec(out.slice(0, lost.index));
+    if (lost !== null && timedOut !== null) notes.push(`${proc.name} lost a lease ("${lost[0]}") after a connection or statement timeout ("${timedOut[0]}")`);
+  }
+  return notes.length === 0 ? '' : `${notes.join('; ')}: unless this test cuts the network itself, that's the load on the machine, not what it checks`;
+}
+
+/** The fixtures' `test`, whose failures also name the workers that lost a lease to a timeout (leaseTimeouts). */
+export const test = Object.assign(
+  (title: string, options: TestOptions, fn: TestFn<Fixtures>): TestCase =>
+    base(title, options, async (fixtures) => {
+      try {
+        await fn(fixtures);
+      } catch (error) {
+        const note = leaseTimeouts(fixtures.procs);
+        if (note !== '' && typeof error === 'object' && error !== null && typeof (error as Error).message === 'string') {
+          try {
+            (error as Error).message += `\n\n${note}`;
+          } catch {
+            // a frozen error keeps its message
+          }
+        }
+        throw error;
+      }
+    }),
+  { describe: base.describe },
+);
 
 /**
  * Replaces ripresa_v1.claim with a wrapper around the original (renamed claim_unwrapped): `now`, an

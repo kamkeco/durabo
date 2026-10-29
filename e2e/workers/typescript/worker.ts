@@ -30,7 +30,9 @@ const spinLog = process.env.E2E_SPIN_LOG;
 const { values } = parseArgs({
   options: {
     queues: { type: 'string' },
-    lease: { type: 'string', default: '2000' },
+    // Leases of 2 s are lost to connection and statement timeouts on a loaded machine: tests about
+    // lease timing pass their own (STATUS, lease lengths in tests).
+    lease: { type: 'string', default: '10000' },
     concurrency: { type: 'string', default: '1' },
     poll: { type: 'string', default: '200' },
     grace: { type: 'string', default: '30000' },

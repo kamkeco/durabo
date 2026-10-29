@@ -2,10 +2,10 @@
 // default, never the payload, the result, or a database error's DETAIL, HINT, CONTEXT or statement
 // unless debugValues is on. The task's stored error keeps the message.
 
-import { expect, test } from '../../fixtures/index.ts';
-import { enqueue, taskRow, taskState } from './support.ts';
+import { expect } from '../../fixtures/index.ts';
+import { enqueue, taskRow, taskState, test } from './support.ts';
 
-const WORKER = ['--queues', 'basic', '--lease', '2000', '--poll', '100'];
+const WORKER = ['--queues', 'basic', '--lease', '10000', '--poll', '100'];
 const ONCE = { max_attempts: 1 };
 
 test.describe('typescript sdk: logging', () => {
