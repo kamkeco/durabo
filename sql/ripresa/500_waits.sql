@@ -443,12 +443,19 @@ begin
   end if;
 end $$;
 
--- Whether a checkpoint value has the schema the engine writes for its own kind (spawn, send,
--- receive, wait); other kinds aren't the engine's to check. Validated on every write, and on every
--- replay, so corrupt stored data quarantines the task instead of being returned or failing on a
--- cast. A child wait's value outcome must match its rows in wait_results.
-create function ripresa.valid_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
-returns boolean
+-- The schema of a checkpoint of E06's kinds, checked on the whole stored value: in the value
+-- profile (size, depth and numbers of the envelope with what it wraps), with exactly the keys,
+-- types and bounds the engine writes:
+-- - spawn: {"task_id": <uuid>, "created": <boolean>};
+-- - send: {"task_id": <uuid or null>, "delivery": "delivered", "queued", "finished" or "not_found"};
+-- - receive, wait: {"outcome": "timeout"}, {"outcome": "cancelled"} or {"outcome": "value",
+--   "value": <v>}: a receive's v is the message's payload; a child wait's is {"mode": "all",
+--   "count": 1 to 1000} or {"mode": "first", "count": 1, "index": 0 to 999}, JSON integers.
+-- Raises 22023 naming p_field when the value doesn't fit; other kinds aren't E06's to check. The
+-- rows of a child wait are checked against its value by ripresa.wait_rows_match. No exception
+-- block, so a set-based write that checks each row opens no subtransaction.
+create function ripresa.check_wait_checkpoint(p_field text, p_kind text, p_value jsonb)
+returns void
 language plpgsql stable
 as $$
 declare
@@ -457,54 +464,103 @@ declare
   v jsonb;
 begin
   if p_kind not in ('spawn', 'send', 'receive', 'wait') then
-    return true;
+    return;
   end if;
+  perform ripresa.check_json(p_field, p_value);
   if jsonb_typeof(p_value) is distinct from 'object' then
-    return false;
+    perform ripresa.invalid(p_field, format('must be a %s checkpoint''s JSON object', p_kind));
   end if;
   v_keys := array(select k from jsonb_object_keys(p_value) as k order by k);
   case p_kind
   when 'spawn' then
-    return v_keys = array['created', 'task_id'] and jsonb_typeof(p_value -> 'created') = 'boolean'
-      and coalesce(p_value ->> 'task_id' ~ v_uuid, false);
+    if not (v_keys = array['created', 'task_id'] and jsonb_typeof(p_value -> 'created') = 'boolean'
+            and jsonb_typeof(p_value -> 'task_id') = 'string' and p_value ->> 'task_id' ~ v_uuid) then
+      perform ripresa.invalid(p_field, 'must be {"task_id": <uuid>, "created": <boolean>}');
+    end if;
   when 'send' then
-    return v_keys = array['delivery', 'task_id']
-      and coalesce(p_value ->> 'delivery' in ('delivered', 'queued', 'finished', 'not_found'), false)
-      and (jsonb_typeof(p_value -> 'task_id') = 'null' or coalesce(p_value ->> 'task_id' ~ v_uuid, false));
+    if not (v_keys = array['delivery', 'task_id'] and jsonb_typeof(p_value -> 'delivery') = 'string'
+            and p_value ->> 'delivery' in ('delivered', 'queued', 'finished', 'not_found')
+            and (jsonb_typeof(p_value -> 'task_id') = 'null'
+                 or jsonb_typeof(p_value -> 'task_id') = 'string' and p_value ->> 'task_id' ~ v_uuid)) then
+      perform ripresa.invalid(p_field,
+        'must be {"task_id": <uuid or null>, "delivery": "delivered", "queued", "finished" or "not_found"}');
+    end if;
   else
-    if p_value ->> 'outcome' in ('timeout', 'cancelled') then
-      return v_keys = array['outcome'];
+    if v_keys = array['outcome'] and p_value -> 'outcome' in ('"timeout"', '"cancelled"') then
+      return;
     end if;
-    if p_value ->> 'outcome' is distinct from 'value' or v_keys <> array['outcome', 'value'] then
-      return false;
+    if not (v_keys = array['outcome', 'value'] and p_value -> 'outcome' = '"value"') then
+      perform ripresa.invalid(p_field,
+        'must be {"outcome": "value", "value": <v>}, {"outcome": "timeout"} or {"outcome": "cancelled"}');
     end if;
-    if p_kind = 'receive' then
-      return true;
+    if p_kind = 'wait' then
+      v := p_value -> 'value';
+      if jsonb_typeof(v) = 'object' and v - 'count' = '{"mode": "all"}' then
+        perform ripresa.json_int(p_field || '.value.count', v -> 'count', 1, 1000);
+      elsif jsonb_typeof(v) = 'object' and v - 'index' = '{"mode": "first", "count": 1}' then
+        perform ripresa.json_int(p_field || '.value.index', v -> 'index', 0, 999);
+      else
+        perform ripresa.invalid(p_field || '.value',
+          'must be {"mode": "all", "count"} or {"mode": "first", "count": 1, "index"}');
+      end if;
     end if;
-    v := p_value -> 'value';
-    if jsonb_typeof(v) is distinct from 'object' or not coalesce(v ->> 'count' ~ '^[0-9]{1,4}$', false) then
-      return false;
-    end if;
-    v_keys := array(select k from jsonb_object_keys(v) as k order by k);
-    if not (v_keys = array['count', 'mode'] and v ->> 'mode' = 'all'
-            or v_keys = array['count', 'index', 'mode'] and v ->> 'mode' = 'first' and v ->> 'count' = '1'
-               and coalesce(v ->> 'index' ~ '^[0-9]{1,3}$', false)) then
-      return false;
-    end if;
-    return (select count(*) from ripresa.wait_results as r
-            where r.task_id = p_task_id and r.seq = p_seq
-              and (v ->> 'mode' = 'all' or r.idx = (v ->> 'index')::int)) = (v ->> 'count')::int;
   end case;
 end $$;
 
--- The engine never writes a checkpoint of its own kinds that its schema refuses.
+-- Whether a child wait's value outcome, already checked by check_wait_checkpoint, matches its
+-- rows in wait_results: exactly count rows, at positions 0 to count - 1, for mode all; exactly one,
+-- at the winner's index, for mode first. Every other checkpoint matches.
+create function ripresa.wait_rows_match(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
+returns boolean
+language plpgsql stable
+as $$
+declare
+  v_rows bigint;
+  v_min int;
+  v_max int;
+begin
+  if p_kind is distinct from 'wait' or p_value ->> 'outcome' is distinct from 'value' then
+    return true;
+  end if;
+  select count(*), min(r.idx), max(r.idx) into v_rows, v_min, v_max
+  from ripresa.wait_results as r
+  where r.task_id = p_task_id and r.seq = p_seq;
+  if p_value #>> '{value,mode}' = 'all' then
+    return coalesce(v_rows = (p_value #> '{value,count}')::numeric and v_min = 0 and v_max = v_rows - 1, false);
+  end if;
+  return coalesce(v_rows = 1 and v_min = (p_value #> '{value,index}')::numeric, false);
+end $$;
+
+-- Whether a stored checkpoint has the schema the engine writes for its kind, rows included (see
+-- check_wait_checkpoint and wait_rows_match). Every replay checks what it reads, so a corrupt or
+-- legacy value quarantines the task (corrupt_checkpoint) instead of being returned, acted on or
+-- failing on a cast. One subtransaction per call.
+create function ripresa.valid_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
+returns boolean
+language plpgsql stable
+as $$
+begin
+  if p_kind not in ('spawn', 'send', 'receive', 'wait') then
+    return true;
+  end if;
+  begin
+    perform ripresa.check_wait_checkpoint('value', p_kind, p_value);
+  exception when data_exception then
+    return false;
+  end;
+  return ripresa.wait_rows_match(p_task_id, p_seq, p_kind, p_value);
+end $$;
+
+-- The engine never writes a checkpoint of its own kinds that its schema refuses: the same checks
+-- as a replay's, raising, without a subtransaction.
 create function ripresa.assert_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
 returns void
 language plpgsql
 as $$
 begin
-  if not ripresa.valid_checkpoint(p_task_id, p_seq, p_kind, p_value) then
-    raise exception 'ripresa: internal error: invalid % checkpoint at seq %: %', p_kind, p_seq, left(p_value::text, 200);
+  perform ripresa.check_wait_checkpoint(format('checkpoints[%s].value', p_seq), p_kind, p_value);
+  if not ripresa.wait_rows_match(p_task_id, p_seq, p_kind, p_value) then
+    raise exception 'ripresa: internal error: the % checkpoint at seq % doesn''t match its rows', p_kind, p_seq;
   end if;
 end $$;
 

@@ -137,4 +137,62 @@ test.describe('stored values of waits and child workflows', () => {
       });
     }
   });
+
+  test('a replay checks the whole stored envelope, typed counts and the recorded rows, and quarantines what fails', async ({ db }) => {
+    const e = await Engine.open(db);
+    const kid = '00000000-0000-4000-8000-000000000000';
+    const receiveSql = "select * from ripresa_v1.receive($1, $2, $3, 0, $4, 't')";
+    const waitSql = `select * from ripresa_v1.wait_tasks($1, $2, $3, 0, $4, array['${kid}']::uuid[])`;
+    // [what is wrong, kind, the stored value, the positions of its rows in wait_results, the replay]
+    const corrupt: Array<[string, string, unknown, number[], string]> = [
+      ['a number beyond 2^53 - 1', 'receive', { outcome: 'value', value: 9007199254740992 }, [], receiveSql],
+      // {"value": "x…x", "outcome": "value"} is 33 bytes more than the string's characters.
+      ['an envelope one byte over 1 MiB', 'receive', { outcome: 'value', value: 'x'.repeat(MIB - 32) }, [], receiveSql],
+      ['an envelope 65 levels deep', 'receive', { outcome: 'value', value: nested(64) }, [], receiveSql],
+      ['a count as text', 'wait', { outcome: 'value', value: { mode: 'all', count: '0' } }, [], waitSql],
+      ['a count of 0', 'wait', { outcome: 'value', value: { mode: 'all', count: 0 } }, [], waitSql],
+      ['a fractional index', 'wait', { outcome: 'value', value: { mode: 'first', count: 1, index: 0.5 } }, [0], waitSql],
+      ['fewer rows than the count', 'wait', { outcome: 'value', value: { mode: 'all', count: 2 } }, [0], waitSql],
+      ['rows at other positions', 'wait', { outcome: 'value', value: { mode: 'all', count: 2 } }, [0, 5], waitSql],
+      ['a winner beside other rows', 'wait', { outcome: 'value', value: { mode: 'first', count: 1, index: 0 } }, [0, 1], waitSql],
+    ];
+    for (const [what, kind, value, rows, sql] of corrupt) {
+      const id = await e.enqueue('q', 'job', { what });
+      const c = await e.claimOne('q', { caps: CAPS });
+      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
+        id,
+        kind,
+        JSON.stringify(value),
+      ]);
+      for (const idx of rows) {
+        await e.query("insert into ripresa.wait_results (task_id, seq, idx, child_id, state) values ($1, 0, $2, $3, 'succeeded')", [id, idx, kid]);
+      }
+      const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, 'n']);
+      expect({ what, status: row?.status }).toEqual({ what, status: 'quarantined' });
+      expect({ what, ...(await e.one('select state, error ->> $2 as type from ripresa.tasks where id = $1', [id, 'type'])) }).toEqual({
+        what,
+        state: 'quarantined',
+        type: 'corrupt_checkpoint',
+      });
+    }
+    // The largest envelope the profile accepts, and a wait whose rows match, still replay.
+    const valid: Array<[string, unknown, number[], string]> = [
+      ['receive', { outcome: 'value', value: 'x'.repeat(MIB - 33) }, [], receiveSql],
+      ['wait', { outcome: 'value', value: { mode: 'all', count: 1 } }, [0], waitSql],
+    ];
+    for (const [kind, value, rows, sql] of valid) {
+      const id = await e.enqueue('q', 'job', { kind });
+      const c = await e.claimOne('q', { caps: CAPS });
+      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
+        id,
+        kind,
+        JSON.stringify(value),
+      ]);
+      for (const idx of rows) {
+        await e.query("insert into ripresa.wait_results (task_id, seq, idx, child_id, state) values ($1, 0, $2, $3, 'succeeded')", [id, idx, kid]);
+      }
+      const [row] = await e.query<{ status: string }>(sql, [id, c.epoch, c.lease_token, 'n']);
+      expect({ kind, status: row?.status }).toEqual({ kind, status: 'exists' });
+    }
+  });
 });
