@@ -48,11 +48,12 @@ create function ripresa.max_ts() returns timestamptz
 language sql immutable parallel safe
 as $$ select timestamptz '9999-12-31 00:00:00+00' $$;
 
--- The database clock: the only clock engine logic reads (design rule 5). It is the start of the
--- current client statement. On a test install a session may set ripresa.fake_now to a timestamp
--- for virtual time; everywhere else the setting is ignored, so no client can move the engine's
--- clock (E20). The installation row is read only when the setting is present.
-create function ripresa.now() returns timestamptz
+-- The virtual clock: on a test install a session may set ripresa.fake_now to a timestamp for
+-- virtual time (E15). Returns it, validated, or NULL when the setting is unset or empty or the
+-- install isn't a test install, where the setting is ignored, so no client can move the engine's
+-- clock (E20). The installation row is read only when the setting is present. Both clocks take a
+-- fake time from here, so one that equals the real time is still the fake clock.
+create function ripresa.fake_now() returns timestamptz
 language plpgsql stable parallel safe
 as $$
 declare
@@ -60,10 +61,10 @@ declare
   v_ts timestamptz;
 begin
   if v_fake is null or v_fake = '' then
-    return statement_timestamp();
+    return null;
   end if;
   if not exists (select 1 from ripresa.installation as i where i.test_install) then
-    return statement_timestamp();
+    return null;
   end if;
   begin
     v_ts := v_fake::timestamptz;
@@ -76,6 +77,19 @@ begin
       message = 'ripresa.fake_now: must be a finite timestamp from 1970-01-01 to 9999-12-31';
   end if;
   return v_ts;
+end $$;
+
+-- The database clock: the only clock engine logic reads (design rule 5). It is the start of the
+-- current client statement, or the virtual clock where one is in effect.
+create function ripresa.now() returns timestamptz
+language plpgsql stable parallel safe
+as $$
+begin
+  -- Without the setting there's no virtual clock, and nothing else to read.
+  if coalesce(current_setting('ripresa.fake_now', true), '') = '' then
+    return statement_timestamp();
+  end if;
+  return coalesce(ripresa.fake_now(), statement_timestamp());
 end $$;
 
 -- Adds a duration to a timestamp, clamped to the value profile so that no computed time

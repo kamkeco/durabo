@@ -4,6 +4,7 @@
 
 import { engineSql } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { Engine, waitUntilBlocked } from '../engine/helpers.ts';
 import { sqlError, withScratch } from './helpers.ts';
 
 const FUTURE = '2030-01-01T00:00:00.000Z';
@@ -24,6 +25,77 @@ test('fake_now moves the clock on a test install, as the harness builds it', asy
   // A malformed value is still an error there.
   await s.query("select set_config('ripresa.fake_now', 'soon', false)");
   expect((await sqlError(s.query('select ripresa.now()')))?.code).toBe('22023');
+});
+
+// Review R7: fence_now() inferred a fake clock from ripresa.now() differing from the statement's
+// start, so a fake time equal to it read the real clock instead. Both clocks now take the fake
+// clock from one helper, ripresa.fake_now(): a validated timestamp, or NULL.
+test('both clocks read fake_now(): a fake time equal to the real one holds, malformed ones fail, a disabled install ignores it, and the fence clock is read after the lock', async ({ db }) => {
+  const s = await db.session();
+  // A fake clock set to the statement's own start, read after the real clock has moved on.
+  const equal = await sqlError(
+    s.query(`do $$ begin
+      perform set_config('ripresa.fake_now', statement_timestamp()::text, true);
+      while clock_timestamp() <= statement_timestamp() loop end loop;
+      if ripresa.now() is distinct from statement_timestamp() or ripresa.fence_now() is distinct from statement_timestamp() then
+        raise exception 'now %, fence_now %, fake clock %', ripresa.now(), ripresa.fence_now(), statement_timestamp();
+      end if;
+    end $$`),
+  );
+  expect(equal?.message ?? null).toBeNull();
+  await s.query("select set_config('ripresa.fake_now', $1, false)", [FUTURE]);
+  expect((await s.query<{ fake: Date }>('select ripresa.fake_now() as fake')).rows[0]?.fake.toISOString()).toBe(FUTURE);
+
+  // Malformed or outside the value profile: every clock refuses it.
+  for (const value of ['not a timestamp', 'infinity', '1969-12-31T23:59:59Z', '10000-01-01T00:00:00Z']) {
+    await s.query("select set_config('ripresa.fake_now', $1, false)", [value]);
+    for (const clock of ['fake_now', 'now', 'fence_now']) {
+      const code = (await sqlError(s.query(`select ripresa.${clock}()`)))?.code;
+      expect({ value, clock, code }).toEqual({ value, clock, code: '22023' });
+    }
+  }
+
+  // Unset, the clocks are the real ones, and neither reads the installation row (the fast path).
+  await s.query("select set_config('ripresa.fake_now', '', false)");
+  // (This backend's scans not yet reported, which only grow inside a transaction block.)
+  const scans = async () => Number((await s.query<{ n: string }>("select pg_stat_get_xact_numscans('ripresa.installation'::regclass) as n")).rows[0]?.n);
+  await s.query('begin');
+  const before = await scans();
+  const real = await s.query('select ripresa.fake_now() as fake, ripresa.now() = statement_timestamp() as now_real, ripresa.fence_now() >= statement_timestamp() as fence_real');
+  const unset = (await scans()) - before;
+  await s.query("select set_config('ripresa.fake_now', $1, true)", [FUTURE]);
+  await s.query('select ripresa.now(), ripresa.fence_now()');
+  const set = (await scans()) - before - unset;
+  const counted = (await s.query<{ on: boolean }>("select current_setting('track_counts')::boolean as on")).rows[0]?.on;
+  await s.query('rollback');
+  expect(real.rows[0]).toEqual({ fake: null, now_real: true, fence_real: true });
+  if (counted) expect({ unset, set: set > 0 }).toEqual({ unset: 0, set: true });
+
+  // On the real clock, the fence clock is read once the call holds the row: a renew that waited
+  // for the task row takes its new expiry from a time after the holder let go.
+  const e = await Engine.openRealClock(db);
+  const holder = await db.session();
+  await e.enqueue('q', 'job', {});
+  const lease = await e.claimOne('q', { leaseMs: 60_000 });
+  const pid = await e.pid();
+  await holder.query('begin');
+  await holder.query('select 1 from ripresa.tasks where id = $1 for update', [lease.task_id]);
+  const renewing = e.renew([lease], 60_000);
+  await waitUntilBlocked(db, pid);
+  const released = (await holder.query<{ at: Date }>('select clock_timestamp() as at')).rows[0]?.at;
+  await holder.query('commit');
+  const [renewed] = await renewing;
+  expect(renewed?.status).toBe('ok');
+  expect((renewed?.lease_expires_at?.getTime() ?? 0) - 60_000).toBeGreaterThanOrEqual(released?.getTime() ?? Number.POSITIVE_INFINITY);
+
+  // A disabled installation ignores the setting, well-formed or not.
+  await db.query('update ripresa.installation set test_install = false');
+  const off = await db.session();
+  for (const value of ['1999-12-31T23:59:59Z', 'not a timestamp']) {
+    await off.query("select set_config('ripresa.fake_now', $1, false)", [value]);
+    const { rows } = await off.query('select ripresa.fake_now() as fake, ripresa.now() = statement_timestamp() as now_real, ripresa.fence_now() >= statement_timestamp() as fence_real');
+    expect({ value, ...rows[0] }).toEqual({ value, fake: null, now_real: true, fence_real: true });
+  }
 });
 
 test('fake_now is ignored outside test installs, which a non-superuser owner can install', { timeout: 120_000 }, async () => {
