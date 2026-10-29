@@ -34,6 +34,29 @@ async function wrapClaim(db: TestDb, nowShift = '0'): Promise<void> {
     $$`);
 }
 
+/**
+ * The claim gives up with nothing taken on its first `times` calls: one row without a task, with
+ * `more` and `now` (STATUS, a claim reports work it couldn't take: its bound of 100 heads not taken,
+ * locked or parked), then claims as the engine does. Every call is logged.
+ */
+async function wrapClaimGivingUp(db: TestDb, times: number): Promise<void> {
+  await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), rows int not null, more boolean)');
+  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
+  await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+    returns table (${COLUMNS}) language plpgsql as $$
+    begin
+      if (select count(*) from public.claim_calls) < ${times} then
+        insert into public.claim_calls (rows, more) values (1, true);
+        return query select null::uuid, null::bigint, null::uuid, null::timestamptz, null::text, null::text, null::int,
+          null::jsonb, null::jsonb, null::int, null::int, null::timestamptz, null::uuid, null::uuid, null::timestamptz,
+          clock_timestamp(), true;
+      else
+        insert into public.claim_calls (rows, more) values (-1, null);
+        return query select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
+      end if;
+    end $$`);
+}
+
 function calls(db: TestDb): Promise<ClaimCall[]> {
   return db.query<ClaimCall>('select n, at, rows, more from public.claim_calls order by n');
 }
@@ -74,5 +97,25 @@ test.describe('python sdk: the claim', () => {
     await waitUntil(async () => ((await dbNow(db)).getTime() - second.at.getTime() >= 2_500 ? true : undefined), '2.5 s after the second claim', { timeoutMs: 10_000, intervalMs: 100 });
     expect(await calls(db)).toHaveLength(2);
     await holder.query('rollback');
+  });
+
+  test('a claim that gave up with nothing taken (one row without a task) is skipped and made again after a backoff that doubles while it repeats', { timeout: 60_000 }, async ({ db, python }) => {
+    await wrapClaimGivingUp(db, 7);
+    const id = await enqueue(db, 'work', 'pause', { secs: 0.1 });
+    const worker = await python.worker(['--queues', 'work', '--lease', '10', '--concurrency', '2', '--poll', '10']);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '1', result: 1 });
+    const all = await calls(db);
+    expect(all.slice(0, 8).map((c) => c.rows)).toEqual([1, 1, 1, 1, 1, 1, 1, -1]);
+    // Each repeat waited at least 10 ms, then 20, 40, ... (database clock, lower bounds only: a
+    // loaded machine only makes them longer), and the eighth call came long before the poll
+    // interval (10 s) would have brought it.
+    for (let i = 1; i < 8; i++) {
+      const gap = (all[i]?.at.getTime() ?? 0) - (all[i - 1]?.at.getTime() ?? 0);
+      expect(gap).toBeGreaterThanOrEqual(Math.min(10 * 2 ** (i - 1), 1_000) - 2);
+    }
+    expect((all[7]?.at.getTime() ?? 0) - (all[0]?.at.getTime() ?? 0)).toBeLessThan(8_000);
+    // The row without a task started nothing: no slot, no quarantine, no failed claim.
+    expect(worker.output()).not.toMatch(/quarantined|claim failed|Traceback/);
   });
 });

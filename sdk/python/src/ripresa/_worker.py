@@ -277,7 +277,7 @@ class Worker:
 
     async def _claim_loop(self) -> None:
         assert self._wake is not None
-        start, backoff = 0, 0.0
+        start, backoff, again = 0, 0.0, 0.0
         while not self._stopping:
             free = self.concurrency - len(self._running)
             if free <= 0:
@@ -285,7 +285,7 @@ class Worker:
                 continue
             self._wake.clear()
             try:
-                claimed, more = await self._claim(free, start)
+                claimed, more, gave_up = await self._claim(free, start)
                 backoff = 0.0
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                 backoff = min(max(0.1, backoff * 2), 5.0)
@@ -294,20 +294,33 @@ class Worker:
                 continue
             start = (start + 1) % len(self.queues)
             if claimed >= free or more:
+                again = 0.0
                 continue  # every slot taken, or a claim that stopped early: more may be waiting
+            if gave_up:
+                # A claim stopped at its bound of heads it couldn't take (locked, or parked by flow
+                # control) with nothing taken: work may be waiting behind them. Claim again soon,
+                # 10 ms doubling to 1 s while that repeats, or once a slot frees.
+                again = min(max(0.01, again * 2), 1.0)
+                await self._wait(again)
+                continue
+            again = 0.0
             # Every queue gave fewer than asked, so none has more ready now: tick, then wait for a
             # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
 
-    async def _claim(self, free: int, start: int) -> tuple[int, bool]:
-        """Claims up to ``free`` tasks, queue by queue; returns how many, and whether a claim said
-        it stopped early (``more``), so the next one comes at once."""
+    async def _claim(self, free: int, start: int) -> tuple[int, bool, bool]:
+        """Claims up to ``free`` tasks, queue by queue; returns how many, whether a claim said it
+        stopped early (``more``), so the next one comes at once, and whether one gave up with
+        nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take)."""
         assert self._keeper is not None
-        count, more = 0, False
+        count, more, gave_up = 0, False, False
         for i in range(len(self.queues)):
             queue = self.queues[(start + i) % len(self.queues)]
             params = (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms)
             rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+            if any(row.get("task_id") is None for row in rows):
+                gave_up = True
+                rows = [row for row in rows if row.get("task_id") is not None]
             for row in rows:
                 claimed = ClaimedTask.from_row(row)
                 more = more or claimed.more is True
@@ -319,7 +332,7 @@ class Worker:
             count += len(rows)
             if count >= free or self._stopping:
                 break
-        return count, more
+        return count, more, gave_up
 
     async def _wait(self, timeout: float | None) -> None:
         assert self._wake is not None
