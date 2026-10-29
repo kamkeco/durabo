@@ -85,7 +85,8 @@ their safety poll.
 
 1. **Write.** The wake triggers fire on the rows that become ready, as today. The first such row
    of shard `s` in the transaction queues the decision; later rows of `s` skip it (the
-   transaction-local mark `ripresa.wake_<s>`, rolled back with a subtransaction).
+   transaction-local `ripresa.wake_marks`, as on `ws/notify-security`, rolled back with a
+   subtransaction).
 2. **Decide, as late as possible:** in a deferred constraint trigger, which runs just before
    commit, `pg_try_advisory_xact_lock_shared(ripresa.lock_space(), 1000 + s)`; false: `pg_notify`.
    The switches and the queue-usage limit still apply, as today. Deciding in the immediate trigger
@@ -134,3 +135,124 @@ fails while a conflicting waiter is queued); a producer that can't decide may no
 the fallback when the lock call itself errors). Refuted: the contract's "a producer that sees the
 flag notifies and clears it". A producer can't release a worker's lock, and a non-transactional
 clear survives a rollback that drops the notification: a lost wake-up.
+
+## 6. SQL surface (for `sql/ripresa/6xx`)
+
+- **The wake trigger.** `notify_ready`'s body becomes: for an undecided shard, queue the decision
+  (3). The decision is `if not pg_try_advisory_xact_lock_shared(ripresa.lock_space(), 1000 + s)
+  then pg_notify(...)`, inside today's switch and queue-usage checks, then mark the shard decided
+  either way. `notify_unpaused` and every other wake path take the same decision. A lock call
+  that raises (out of shared lock memory) is caught, and the producer notifies.
+- **`ripresa_v1.wake_arm(p_channels text[])`** returns `setof (channel text, state text)`, in
+  request order, for the worker role, on the listener session, outside a transaction block. Per
+  channel (`^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$`, else `22023`): `armed` (the arm key taken,
+  session level), `covered` (the cover key kept, another worker armed) or `retry` (producers hold
+  the arm key, or a sentinel is checking the cover key: nothing kept). Steps 3 of (2), in that
+  order.
+- **`ripresa_v1.wake_release(p_armed text[], p_covered text[])`** returns `setof text`, the
+  channels it handed over. For each armed channel: unlock the arm, then try the cover key
+  exclusively; if that fails, `pg_notify` the channel (the handover, subject to the installation
+  switch and the queue-usage limit), else unlock it. For each covered channel: unlock the cover.
+  The SDK passes what `wake_arm` gave it, since `pg_advisory_unlock` warns about a lock it
+  doesn't hold and reading `pg_locks` would touch every lock partition. In autocommit the
+  handover is delivered when the call returns, after the unlock.
+- **check-sql.** `scripts/check-sql.allow` (on `ws/notify-security`) needs
+  `pg_try_advisory_xact_lock_shared`, `pg_try_advisory_lock`, `pg_try_advisory_lock_shared`,
+  `pg_advisory_unlock` and `pg_advisory_unlock_shared`, each with its reason.
+- **The contract** reserves objids 1000–1063 (arm) and 1100–1163 (cover) of `lock_space()`.
+
+## 7. The SDK listener
+
+One listener session per worker process (a direct or session-pooled connection, autocommit),
+serving every shard of the worker's queues (`queue_channels`). It keeps a per-shard state
+(`idle`, `armed`, `covered`, `retry`) and one *pending* flag, set by any notification on its
+channels, whenever it arrives. Claims run on the worker's pool.
+
+1. Connect, `LISTEN` every channel (autocommit), clear *pending*, then claim.
+2. While a claim returns work and a slot is free, keep claiming. Before running a task, if any
+   shard is armed or covered: `wake_release` them all (the handover happens inside).
+3. When a claim returns nothing and a slot is free: `wake_arm` on the shards that are `idle` or
+   `retry`. Then claim once more (the recheck), sent only after `wake_arm` has returned; if it
+   returns work, go to 2 (which releases).
+4. Wait until *pending*, the safety poll, or, if a shard is `retry`, a back-off of 5–20 ms with
+   jitter, doubling to the poll interval while it keeps failing.
+5. On *pending*: clear it, `wake_release` every armed and covered shard (unlock first, before
+   any claim), go to 2. On the back-off: go to 2 (the claim doubles as the recheck of the shards
+   already armed). On the safety poll: claim while still armed or covered; work: go to 2;
+   nothing: go to 4.
+6. On a lost listener connection: the server dropped its LISTENs and locks. Reconnect and start
+   at 1; claims go on meanwhile on the poll.
+
+A notification that arrives while the SDK is claiming or running a task just sets *pending*:
+the next wait returns at once. Both SDKs' listeners (E12, E13) implement the same steps, and
+their conformance tests drive a sentinel, a covered sleeper and a handover.
+
+## 8. The model
+
+`specs/WakeArming.tla`, one shard, checked by `scripts/check-tla.sh` (22 checks, about 2½ minutes
+with 2 workers). Every correct config checks `TypeOK`, `NoLostWakeup` (R1: while work is ready, a
+worker asleep with nothing to read is allowed only while another is about to claim; a busy one
+doesn't count), `BusyMeansSilent` (R2), `NoCrossWait` (R3), `ArmedMeansIdle` (R4) and
+`SleeperHoldsKey`, with deadlock detection on.
+
+| Config | Producers' isolation | Workers | Producers × transactions | Distinct states | Also |
+|---|---|---|---|---|---|
+| `WakeArming` | READ COMMITTED | 1 | 1 × 3 | 921 | `ReadyIsClaimed` (R1 as liveness); witnesses: an armed sleep, a wake-up, a silent busy period, an arm refused |
+| `WakeArmingRR` | REPEATABLE READ, long transactions | 2 | 1 × 3 | 27,602 | `ReadyIsClaimed`; witnesses: a notification past a snapshot older than the arm, a covered sleeper, a handover |
+| `WakeArmingSER` | SERIALIZABLE (commit may fail) | 1 | 2 × 2 | 29,193 | `ReadyIsClaimed`; witness: a notification past an older snapshot |
+| `WakeArmingPair` | REPEATABLE READ | 2 | 2 × 2 | 527,844 | invariants only (liveness here takes minutes) |
+
+Broken variants, each caught: `SnapshotRead` (the arm in a row read through a REPEATABLE READ
+snapshot), `NoRecheck`, `EarlyArm` (LISTEN committing after the arm), `NoLock` (a look at the arm,
+nothing kept to the commit), `RecheckHandover` (no handover after a notification), `CoverLate`
+(probing the arm before taking the cover key): `NoLostWakeup`. `ProducerExclusive`:
+`BusyMeansSilent`. `ProducerWaits`, `WorkerWaits` (blocking lock calls): `NoCrossWait`.
+`KeepArmed` (a woken sentinel keeps the arm through its task): `ArmedMeansIdle`.
+
+What it abstracts: a claim is one step (its READ COMMITTED snapshot is taken at its start, and it
+touches no arm state); COMMIT makes rows visible, delivers and releases in one step (PostgreSQL
+does them in that order); notifications to a session coalesce into one *pending* flag; the
+momentary holds (a worker's shared probe, a sentinel's exclusive cover check) are folded into one
+step each, since they can only make another try fail, and every failed try backs off; one item
+per producer transaction; no safety poll, crash or reconnect.
+
+## 9. Measurement plan (E16)
+
+On the durable server (127.0.0.1:55442), under the bench lock, with the harness behind the
+contract's "Cost" figures: single-task enqueue transactions, 8 producers, at least 5 paired runs
+per point, medians and p99.
+
+1. **Busy system.** Workers saturated (no claim returns nothing), wake-ups (a) switched off,
+   (b) as today, (c) idle arming. Target: (c) within noise of (a), and far under E07's 10%.
+   Also sample `pg_stat_activity` wait events (`LWLock:LockManager`, `Lock:advisory`), since all
+   producers of a shard take one advisory lock, which has no fast path.
+2. **Idle system.** Armed workers, enqueues at 1, 10 and 100 per second: wake-up latency from the
+   enqueue's commit to the claim, p50 and p99, against E07's 20 ms p99, today vs idle arming.
+3. **Bursts.** Idle workers (1, 4, 16), bursts of 1, 10 and 100 enqueues: notifications per burst
+   (counted by a separate listener), latency of the first and the last task claimed. Checks R4's
+   bound and the cost of the covered sleepers' handover.
+4. **Mixed load.** Worker utilisation 50%, 80% and 95%: throughput, notifications per second,
+   back-off claims per second.
+5. **Long transactions.** A producer holding a transaction open 1 s after its enqueue, deferred
+   and immediate decision: back-off claims per second and wake latency on that shard.
+
+## 10. Open questions
+
+1. **Lock-manager traffic.** Advisory locks never take the fast path, so every producer
+   transaction takes its key's lock partition twice (acquire, release), and all producers of a
+   shard share one key. Far cheaper than NOTIFY's cluster-wide lock and queue write, but item 1
+   of (9) must show it.
+2. **Deferred or immediate decision.** Constraint triggers are FOR EACH ROW, so the deferred
+   decision queues one after-trigger event per ready row of an undecided shard (1,000 for an
+   `enqueue_many` of 1,000, all but one returning at once). The immediate decision is equally
+   safe but holds the key from the first ready row. The SQL builder picks with (9) item 5.
+3. **Two-phase commit.** PREPARE refuses a transaction that NOTIFYed (already so today), and a
+   prepared transaction keeps its shared key until COMMIT PREPARED, so that shard's workers back
+   off meanwhile. Should a producer that will PREPARE skip the decision and rely on the poll?
+4. **A crashed sentinel** can't hand over: its covered sleepers wait for their safety poll. They
+   could re-probe the arm at a moderate interval instead.
+5. **Anyone can take the keys.** Advisory locks have no privileges: a session holding the arm key
+   makes producers notify (cost), one holding a key shared makes workers back off (latency).
+   Never a lost wake-up. Accept and document, or not.
+6. **README.** `specs/README.md`'s table needs a WakeArming row; the brief limits this branch to
+   new files and `check-tla.sh`, and the spec fixer edits README on `ws/spec`.
