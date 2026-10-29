@@ -17,8 +17,10 @@ import contextlib
 import datetime as dt
 import hashlib
 import json
+import multiprocessing
 import os
 import platform
+import queue
 import signal
 import statistics
 import subprocess
@@ -316,6 +318,36 @@ def call_buffers(conn: psycopg.Connection, query: str, params, reps: int = 5) ->
         node = plan[0]["Plan"]
         counts.append(node.get("Shared Hit Blocks", 0) + node.get("Shared Read Blocks", 0))
     return statistics.median(counts)
+
+
+def parallel(target, arglists: list[tuple], timeout_s: float = 600.0) -> tuple[float, list]:
+    """Runs target(*args, barrier, out) in one process per arglist. Each process connects and gets
+    ready, waits on the barrier, works, and puts its result on out. Returns the wall-clock time
+    (time.time()) the barrier released them all at, and their results."""
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(len(arglists) + 1)
+    out = ctx.Queue()
+    procs = [ctx.Process(target=target, args=(*args, barrier, out), daemon=True) for args in arglists]
+    for p in procs:
+        p.start()
+    try:
+        barrier.wait(timeout=120)
+        t0 = time.time()
+        results: list = []
+        deadline = time.monotonic() + timeout_s
+        while len(results) < len(procs):
+            try:
+                results.append(out.get(timeout=1))
+            except queue.Empty:
+                dead = [p.exitcode for p in procs if p.exitcode not in (None, 0)]
+                if dead or time.monotonic() > deadline:
+                    raise RuntimeError(f"a worker process failed (exit codes {dead}) or timed out") from None
+        return t0, results
+    finally:
+        for p in procs:
+            p.join(timeout=10)
+            if p.is_alive():
+                p.kill()
 
 
 class Run:
