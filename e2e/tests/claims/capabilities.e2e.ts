@@ -2,6 +2,8 @@
 // pays about what a worker with one does when one routing key has work, and a worker whose 50
 // routing keys all have work still takes them in one claim order.
 
+import type pg from 'pg';
+
 import { expect, test } from '../../fixtures/index.ts';
 import {
   type Backlog,
@@ -17,6 +19,8 @@ import {
   rolledBack,
   statementPlans,
   T0,
+  vacuumTasks,
+  warmClaim,
 } from './helpers.ts';
 
 const ONE = [{ task: 'job', version: 2 }];
@@ -28,6 +32,17 @@ const FIFTY = [
   { task: 'job', version: 2 },
 ];
 
+/**
+ * What a measured claim reads stops depending on timing: autovacuum stays out, and commits flush at
+ * once, so a vacuum can mark the backlog's pages all-visible right after it is written (with
+ * synchronous_commit off, as on the test servers, it can't until the WAL writer has flushed the
+ * commits, and a probe visits the heap page of each head whose page isn't all-visible).
+ */
+async function settle(s: pg.Client): Promise<void> {
+  await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+  await s.query('set synchronous_commit = on');
+}
+
 test.describe('capabilities', () => {
   test('a worker with 50 capabilities claims at about the buffer cost of a worker with 1', { timeout: 300_000 }, async ({
     db,
@@ -35,6 +50,8 @@ test.describe('capabilities', () => {
     const s = await db.session();
     await s.query(`set ripresa.fake_now = ${lit(T0)}`);
     await s.query("select ripresa_v1.put_queue('cp', '{}')");
+    await settle(s);
+    const warm = await warmClaim(s, 950);
     const at = `${lit(T0)}::timestamptz - interval '1 hour' + g * interval '1 ms'`;
     const served: Backlog = { queue: 'cp', series: 1, state: 'ready', version: 2, runAt: at };
     // Routing keys nobody serves sit between the served ones in the index.
@@ -59,8 +76,10 @@ test.describe('capabilities', () => {
       const got = await rolledBack<{ task_id: string }>(s, v.sql);
       expect({ v: v.name, ids: got.map((r) => r.task_id) }).toEqual({ v: v.name, ids: expected.slice(0, v.limit) });
       expect({ v: v.name, problems: planProblems(await statementPlans(s, v.sql)) }).toEqual({ v: v.name, problems: [] });
-      // Rolled-back claims leave dead row versions behind: clear them so each variant starts alike.
-      await s.query('vacuum ripresa.tasks');
+      // Rolled-back claims leave dead row versions behind: clear them so each variant starts alike,
+      // then let a claim on another queue replan what the vacuum invalidated.
+      await vacuumTasks(s);
+      await warm();
       cost[`${v.name}, claim of ${v.limit}`] = { buffers: await callBuffers(s, v.sql) };
     }
     for (const v of variants) {
@@ -80,6 +99,8 @@ test.describe('capabilities', () => {
     const s = await db.session();
     await s.query(`set ripresa.fake_now = ${lit(T0)}`);
     await s.query("select ripresa_v1.put_queue('cp', '{}')");
+    await settle(s);
+    const warm = await warmClaim(s, 950);
     const caps = Array.from({ length: 50 }, (_, i) => ({ task: `t${String(i).padStart(2, '0')}`, version: 1 }));
     // Interleaved ready times and priorities across the 50 routing keys.
     for (const [i, cap] of caps.entries()) {
@@ -100,16 +121,25 @@ test.describe('capabilities', () => {
     }
     await s.query('vacuum analyze ripresa.tasks');
     const order = await s.query<{ id: string }>(`
-      select id from ripresa.tasks where state = 'ready' order by claim_rank, run_at, id limit 25`);
+      select id from ripresa.tasks where state = 'ready' and queue = 'cp' order by claim_rank, run_at, id limit 25`);
     const sql = claimSql('cp', caps, 25);
     await rolledBack(s, sql);
     const got = await rolledBack<{ task_id: string }>(s, sql);
     expect(got.map((r) => r.task_id)).toEqual(order.rows.map((r) => r.id));
     expect(planProblems(await statementPlans(s, sql))).toEqual([]);
+    // The rolled-back claims leave dead versions behind, and pages that aren't all-visible: the
+    // costs are measured on a vacuumed structure, each after a claim that replanned.
+    await vacuumTasks(s);
+    await warm();
     const fiftyBusy = await callBuffers(s, claimSql('cp', caps, 1));
+    await warm();
     const oneBusy = await callBuffers(s, claimSql('cp', caps.slice(0, 1), 1));
     record({ test: 'capabilities', backlog: '50 busy routing keys x 200', claim1: { fiftyBusy, oneBusy } });
-    // Every busy routing key costs one probe: the cost grows with capabilities, not with the backlog.
-    expect(fiftyBusy - oneBusy).toBeLessThanOrEqual(50 * 4);
+    // Every busy routing key costs one probe, so the cost grows with capabilities, not with the
+    // backlog: 49 probes more than the one-key claim, each an index-only probe of tasks_ready that
+    // reads at most 4 buffers: its descent, the root and one leaf (10,000 entries are about 86
+    // leaves under one root), the visibility-map page, and the head's heap page when that page
+    // isn't all-visible. Measured: 149 on 15, 17 and 18 alike, with the same plan on each.
+    expect(fiftyBusy - oneBusy).toBeLessThanOrEqual((caps.length - 1) * 4);
   });
 });

@@ -5,13 +5,13 @@
 //
 // A vacuum or analyze that changes ripresa.tasks's pg_class row makes each session's next claim
 // rebuild the relcache entries and replan its statements once: about 70 buffers, whatever the
-// backlog. So every claim measured here comes right after a claim on another queue, which pays
-// that and never reaches q's entries, and every vacuum round invalidates the entry outright.
+// backlog. So every claim measured here comes right after a claim on another queue (warmClaim),
+// which pays that and never reaches q's entries, and every vacuum round invalidates the entry.
 // Measured cold, the claim after vacuum read 105 buffers whenever the vacuum had changed pg_class:
 // on a truncated table, which vacuum scans in part and re-estimates, every vacuum did.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { callBuffers, claimSql, growBacklog, HEAVY, lit, record, T0 } from './helpers.ts';
+import { callBuffers, claimSql, growBacklog, HEAVY, lit, record, T0, vacuumTasks, warmClaim } from './helpers.ts';
 
 const CAPS = [{ task: 'job', version: 1 }];
 // 1M deleted rows with RIPRESA_E2E_HEAVY=1 (the review's shape); 10k by default.
@@ -45,22 +45,15 @@ test.describe('the vacuum envelope', () => {
     const s = await db.session();
     await s.query(`set ripresa.fake_now = ${lit(T0)}`);
     await s.query("select ripresa_v1.put_queue('q', '{}')");
-    await s.query("select ripresa_v1.put_queue('warm', '{}')");
     // Autovacuum stays out of the measurement.
     await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
     const claim = claimSql('q', CAPS, 1);
-    // One ready task in queue warm, whose claim plans every statement of the claim's path.
-    await growBacklog(s, { ...READY, queue: 'warm', series: 950 }, 0, 1);
-    const warm = claimSql('warm', CAPS, 1);
+    const warm = await warmClaim(s, 950);
     const measure = async () => {
-      await callBuffers(s, warm);
+      await warm();
       return callBuffers(s, claim);
     };
-    // A vacuum round, ending with what a vacuum that changes pg_class does to every session.
-    const vacuum = async () => {
-      await s.query('vacuum ripresa.tasks');
-      await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
-    };
+    const vacuum = () => vacuumTasks(s);
     const build = async (series: number) => {
       await growBacklog(s, { ...READY, series }, 0, ROWS);
       await s.query('vacuum analyze ripresa.tasks');

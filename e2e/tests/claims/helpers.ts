@@ -228,6 +228,34 @@ async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: nu
                                ${b.runAt} as run_at) as x`);
 }
 
+/**
+ * A ready task in a queue of its own ('warm'), and a function that claims it in a rolled-back
+ * transaction. A vacuum or analyze that changes ripresa.tasks's pg_class row (autovacuum's
+ * included) makes each session's next claim rebuild the relcache entries and replan its statements
+ * once, about 70 buffers whatever the backlog (contract section 7). Called right before a measured
+ * claim, this claim pays that instead, and its probe stays in its own queue, so it never touches
+ * the measured queue's entries: the measurement is of a claim that has planned, like any other.
+ */
+export async function warmClaim(client: pg.Client, series: number): Promise<() => Promise<void>> {
+  await client.query("select ripresa_v1.put_queue('warm', '{}')");
+  const runAt = `${lit(T0)}::timestamptz - interval '1 hour'`;
+  await growBacklog(client, { queue: 'warm', series, state: 'ready', version: 1, runAt }, 0, 1);
+  const sql = claimSql('warm', [{ task: 'job', version: 1 }], 1);
+  return async () => {
+    await rolledBack(client, sql);
+  };
+}
+
+/**
+ * VACUUM ripresa.tasks, then what a vacuum that changes the table's pg_class row does to every
+ * session, every time: it invalidates the table's relcache entry, so the session's next claim
+ * replans. Rewriting a reloption the cost tests set anyway does that; warmClaim pays for it.
+ */
+export async function vacuumTasks(client: pg.Client): Promise<void> {
+  await client.query('vacuum ripresa.tasks');
+  await client.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+}
+
 /** Appends a measurement to e2e/.e2e/hot-path.jsonl and prints it. */
 export function record(measurement: Record<string, unknown>): void {
   const file = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '.e2e', 'hot-path.jsonl');
