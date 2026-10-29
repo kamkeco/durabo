@@ -52,6 +52,8 @@
 (*                  producers hold it shared (NoCrossWait)                 *)
 (*   "keeparmed"    a woken sentinel keeps the arm while it claims and     *)
 (*                  works, and unlocks after its task (ArmedMeansIdle)     *)
+(*   "recheckhandover" the sentinel hands over only when its recheck      *)
+(*                  found work, not after a notification (NoLostWakeup)    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -67,7 +69,7 @@ ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
                     "producerexclusive", "producerwaits", "workerwaits",
-                    "keeparmed"}
+                    "keeparmed", "recheckhandover"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -208,8 +210,9 @@ Recheck(w) ==
 \* sentinel goes on to its task; after a notification, to its claim.
 HandOver(w, from, to) ==
     /\ wpc[w] = from
-    /\ inbox' = IF covered # {} THEN [v \in Workers |-> inbox[v] \/ listening[v]]
-                                ELSE inbox
+    /\ inbox' = IF covered # {} /\ ~(Variant = "recheckhandover" /\ from = "disarm")
+                THEN [v \in Workers |-> inbox[v] \/ listening[v]]
+                ELSE inbox
     /\ SetPC(w, to)
     /\ UNCHANGED <<listening, armHolder, covered, work>> /\ UNCHANGED pvars
 
