@@ -10,22 +10,27 @@
 -- A transaction checkpoint's value: the step envelope, exactly one of {"ok": <value>} (what the
 -- step's function returned, committed with its SQL) and {"error": <error object>} (what it raised
 -- when the handler survived the failure: written alone, after the step's transaction rolled back).
--- The engine's kinds are checked as before; this wraps whichever validator ran before this file
--- (310_checkpoints.sql's, or one a later epic's file installed before it) and adds the kind, so
--- every write and every replay of a transaction checkpoint, put_checkpoint's exists and conflict
--- included, holds it to the envelope.
-alter function ripresa.check_checkpoint_value(text, text, jsonb) rename to check_checkpoint_value_before_e08;
-
-create function ripresa.check_checkpoint_value(p_field text, p_kind text, p_value jsonb)
-returns void
+-- Every lease-owned call checks a stored checkpoint with corrupt_checkpoint before it returns it or
+-- acts on it (put_checkpoint's exists and conflict, transaction_checkpoint's exists, E06's calls),
+-- so this replaces 310_checkpoints.sql's to hold the transaction kind to the envelope there. Every
+-- other kind is left to check_checkpoint_value, the per-kind validator that the epics adding kinds
+-- replace (E06's 500_waits.sql does), so this file and theirs compose in either merge order. It
+-- doesn't rename that validator to wrap it: scripts/check-sql.mjs reads no statement that renames a
+-- function, so an install file may hold none.
+create or replace function ripresa.corrupt_checkpoint(p_stored ripresa.checkpoints) returns jsonb
 language plpgsql stable
 as $$
 begin
-  if p_kind = 'transaction' then
-    perform ripresa.check_step_value(p_field, p_value);
+  if p_stored.kind = 'transaction' then
+    perform ripresa.check_step_value(format('checkpoints[%s].value', p_stored.seq), p_stored.value);
   else
-    perform ripresa.check_checkpoint_value_before_e08(p_field, p_kind, p_value);
+    perform ripresa.check_checkpoint_value(
+      format('checkpoints[%s].value', p_stored.seq), p_stored.kind, p_stored.value);
   end if;
+  return null;
+exception when data_exception then
+  return jsonb_build_object('type', 'corrupt_checkpoint', 'message', sqlerrm,
+    'seq', p_stored.seq, 'kind', p_stored.kind, 'name', p_stored.name);
 end $$;
 
 -- Writes the checkpoint of transactional step p_seq, named p_name, in the caller's transaction:
