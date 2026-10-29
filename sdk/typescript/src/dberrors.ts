@@ -11,7 +11,7 @@
 //   mapped and raised at once: the caller's transaction is aborted and the caller owns the retry.
 
 import { ValueProfileError } from './errors.ts';
-import { prop, textProp } from './safe.ts';
+import { DECODING, prop, textProp } from './safe.ts';
 
 const INVALID_INPUT = new Set(['22023', '22P02', '22P05', '22021', '22003', '22007', '22008']);
 const TRANSIENT = new Set(['40001', '40P01']);
@@ -35,14 +35,19 @@ export function transientDelay(n: number): number {
   return Math.round(full - full * 0.25 * Math.random());
 }
 
-/** A ValueProfileError for input the engine or PostgreSQL rejected; any other error unchanged. */
-export function mapDbError(err: unknown): unknown {
+/**
+ * A ValueProfileError for input the engine or PostgreSQL rejected; any other error unchanged. A
+ * decoding error's message quotes the value, so it says the SQLSTATE's fixed description instead,
+ * unless `debugValues` (DECODING).
+ */
+export function mapDbError(err: unknown, debugValues = false): unknown {
   const code = sqlstate(err);
   if (code === undefined || !INVALID_INPUT.has(code)) return err;
   const message = textProp(err, 'message') ?? '';
   const at = code === '22023' ? message.indexOf(': ') : -1; // the engine's `<field>: <problem>`
   if (at > 0) return new ValueProfileError(message.slice(0, at), message.slice(at + 2), code);
-  return new ValueProfileError('input', `${message || 'rejected by PostgreSQL'} (SQLSTATE ${code})`, code);
+  const text = code === '22023' || debugValues ? message || 'rejected by PostgreSQL' : (DECODING.get(code) ?? 'rejected by PostgreSQL');
+  return new ValueProfileError('input', `${text} (SQLSTATE ${code})`, code);
 }
 
 /** Runs an SDK-owned transaction: reruns it after 40001 or 40P01 (TRANSIENT_RETRIES), maps errors. */

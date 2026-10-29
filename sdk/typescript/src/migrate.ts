@@ -121,7 +121,7 @@ export async function migrate(client: pg.ClientBase, options: MigrateOptions = {
         if (isTransient(err)) throw err;
         // Input PostgreSQL rejected stays a ValueProfileError with its SQLSTATE (re-review R3-5).
           const mapped = mapDbError(err);
-        if (mapped instanceof ValueProfileError) throw inFile(name, mapped, err);
+        if (mapped instanceof ValueProfileError) throw new ValueProfileError(`sql/ripresa/${name}: ${mapped.field}`, mapped.problem, mapped.sqlstate);
         throw new RipresaError(`sql/ripresa/${name}: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
       }
     }
@@ -138,9 +138,3 @@ export async function migrate(client: pg.ClientBase, options: MigrateOptions = {
   }
 }
 
-/** `mapped`, its field prefixed with the engine file that failed, and the driver's error as its cause. */
-function inFile(name: string, mapped: ValueProfileError, cause: unknown): ValueProfileError {
-  const err = new ValueProfileError(`sql/ripresa/${name}: ${mapped.field}`, mapped.problem, mapped.sqlstate);
-  Object.defineProperty(err, 'cause', { value: cause, enumerable: false, writable: true, configurable: true });
-  return err;
-}

@@ -88,10 +88,28 @@ export function messageOf(value: unknown, maxBytes = 8000): string {
 }
 
 /** `type: message` of anything thrown, for log lines. Never throws. */
-export function describeThrown(value: unknown, maxBytes = 1000): string {
+export function describeThrown(value: unknown, maxBytes = 1000, debugValues = false): string {
+  // PostgreSQL's decoding errors quote the value they couldn't decode: its SQLSTATE instead.
+  const code = debugValues ? undefined : textProp(value, 'code');
+  const fixed = code === undefined ? undefined : DECODING.get(code);
+  if (fixed !== undefined) return `${typeOf(value)}: ${fixed} (SQLSTATE ${code})`;
   const message = messageOf(value, maxBytes);
   return message === '' ? typeOf(value) : `${typeOf(value)}: ${message}`;
 }
+
+/**
+ * PostgreSQL's input-decoding SQLSTATEs, whose messages quote the value that failed: the SDK's logs
+ * and errors carry the SQLSTATE and this fixed description instead of the message, unless
+ * debugValues is on (coordinator decision). Other engine errors keep their message.
+ */
+export const DECODING: ReadonlyMap<string, string> = new Map([
+  ['22P02', 'invalid text representation'],
+  ['22P05', 'a character the database encoding can\'t represent'],
+  ['22021', 'a byte sequence invalid in the database encoding'],
+  ['22003', 'a number out of range'],
+  ['22007', 'an invalid date or time format'],
+  ['22008', 'a date or time field out of range'],
+]);
 
 /** How much of a thrown value's message, and of its stack's frames, a log record carries. */
 export const LOG_MESSAGE_BYTES = 2000;
@@ -103,7 +121,7 @@ const LOG_STACK_BYTES = 4000;
  * CONTEXT and query only with `debugValues`: they may quote the values. Never throws.
  */
 export function forLog(value: unknown, debugValues: boolean): { text: string; stack?: string } {
-  let text = describeThrown(value, LOG_MESSAGE_BYTES);
+  let text = describeThrown(value, LOG_MESSAGE_BYTES, debugValues);
   if (debugValues) {
     for (const key of ['detail', 'hint', 'where', 'internalQuery']) {
       const extra = textProp(value, key);

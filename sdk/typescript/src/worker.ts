@@ -145,7 +145,7 @@ export class Worker implements Runtime {
     this.#started = true;
     const limits = workerLimits(this.leaseMs);
     const pool = new pg.Pool({ ...clientConfig(this.app.url, limits, 'ripresa-worker'), ...this.app.pgConfig, max: this.poolSize });
-    pool.on('error', (err) => this.logger.warn(`an idle worker connection failed; it will be replaced: ${describe(err)}`));
+    pool.on('error', (err) => this.logger.warn(`an idle worker connection failed; it will be replaced: ${describe(err, this.debugValues)}`));
     this.#pool = pool;
     const onSignal = (): void => this.stop();
     let ticker: Promise<void> | undefined;
@@ -205,9 +205,9 @@ export class Worker implements Runtime {
           continue;
         }
         const retryable = isConnectionError(err) || sqlstate(err) === '57014';
-        if (!retryable || attempt >= retries) throw mapDbError(err);
+        if (!retryable || attempt >= retries) throw mapDbError(err, this.debugValues);
         attempt += 1;
-        this.logger.warn(`database call failed (${describe(err)}); reconnecting, retry ${attempt} of ${retries}`);
+        this.logger.warn(`database call failed (${describe(err, this.debugValues)}); reconnecting, retry ${attempt} of ${retries}`);
         await sleep(200 * attempt);
       }
     }
@@ -231,7 +231,7 @@ export class Worker implements Runtime {
         backoff = 0;
       } catch (err) {
         backoff = Math.min(Math.max(100, backoff * 2), 5000);
-        this.logger.warn(`claim failed: ${describe(err)}; retrying in ${(backoff / 1000).toFixed(1)} s`);
+        this.logger.warn(`claim failed: ${describe(err, this.debugValues)}; retrying in ${(backoff / 1000).toFixed(1)} s`);
         await this.#wake.wait(backoff);
         continue;
       }
@@ -283,7 +283,7 @@ export class Worker implements Runtime {
       this.logger.debug(`idle: next item due in ${dueIn === null ? 'never' : `${Math.round(dueIn)} ms`} (database clock); waiting ${Math.round(wait)} ms`);
       return wait;
     } catch (err) {
-      this.logger.warn(`tick failed: ${describe(err)}`);
+      this.logger.warn(`tick failed: ${describe(err, this.debugValues)}`);
       return this.pollIntervalMs;
     }
   }
@@ -302,7 +302,7 @@ export class Worker implements Runtime {
         }
       } catch (err) {
         this.#lastTick = Date.now();
-        this.logger.warn(`tick or heartbeat failed: ${describe(err)}`);
+        this.logger.warn(`tick or heartbeat failed: ${describe(err, this.debugValues)}`);
       }
     }
   }
@@ -425,7 +425,7 @@ export class Worker implements Runtime {
         this.logger.warn(`task ${run.taskId}: the lease went before its step failures were checkpointed (${err.message})`, { taskId: run.taskId });
         return false;
       }
-      this.logger.error(`task ${run.taskId}: checkpointing its step failures failed (${describe(err)}); not handing it back without them: its lease will run out`, { taskId: run.taskId });
+      this.logger.error(`task ${run.taskId}: checkpointing its step failures failed (${describe(err, this.debugValues)}); not handing it back without them: its lease will run out`, { taskId: run.taskId });
       return false;
     }
   }
@@ -497,7 +497,7 @@ export class Worker implements Runtime {
       } catch (err) {
         // An error report must never fail: if the engine rejects it, report the bare minimum.
         if (!(err instanceof ValueProfileError) && prop(err, 'code') !== '22023') throw err;
-        this.logger.warn(`task ${id}: the error report was rejected (${describe(err)}); reporting a minimal one`);
+        this.logger.warn(`task ${id}: the error report was rejected (${describe(err, this.debugValues)}); reporting a minimal one`);
         row = (await report(read.minimal))[0];
       }
     } catch (dbErr) {
@@ -527,7 +527,7 @@ export class Worker implements Runtime {
       status = (await run.final(() => this.fetch<{ status: string }>(sql, [...fence(run.claimed), ...extra])))[0]?.status;
     } catch (err) {
       if (refusals && err instanceof ValueProfileError) throw err;
-      this.logger.error(`task ${run.taskId}: could not report its outcome: ${describe(err)}; the lease will expire`);
+      this.logger.error(`task ${run.taskId}: could not report its outcome: ${describe(err, this.debugValues)}; the lease will expire`);
       return null;
     }
     if (status === 'lease_lost') {
@@ -567,7 +567,7 @@ export class Worker implements Runtime {
     try {
       await this.fetch(HEARTBEAT_WORKER, [this.workerId, true], 0);
     } catch (err) {
-      this.logger.debug(`final heartbeat failed: ${describe(err)}`);
+      this.logger.debug(`final heartbeat failed: ${describe(err, this.debugValues)}`);
     }
     await this.#leases?.stop();
     await this.#pool?.end().catch(() => undefined);

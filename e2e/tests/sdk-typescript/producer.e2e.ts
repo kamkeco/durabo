@@ -78,6 +78,17 @@ test.describe('typescript sdk: producers', () => {
     }
   });
 
+  test("a value PostgreSQL's decoding quotes, through a caller's connection, is in neither the error nor the logs", { timeout: 60_000 }, async ({ typescript }) => {
+    // Coordinator decision: for 22P02 and the other decoding SQLSTATEs the SDK says the SQLSTATE
+    // and a fixed description, never PostgreSQL's message, which quotes the value.
+    const secret = 'malformed-7f3a-SECRET';
+    const run = await typescript.run('producer.ts', ['quoted', secret]);
+    const got = lastJson(run.stdout) as Record<string, unknown>;
+    expect(got).toMatchObject({ name: 'ValueProfileError', message: 'input: invalid text representation (SQLSTATE 22P02)', sqlstate: '22P02', profile: true, cause: null });
+    expect(JSON.stringify(got)).not.toContain(secret);
+    expect(run.process.output('err')).not.toContain(secret);
+  });
+
   test('array holes are stored as null and an own __proto__ key stays a key, in payloads and headers', { timeout: 60_000 }, async ({ typescript }) => {
     const out = lastJson((await typescript.run('producer.ts', ['shapes'])).stdout) as Array<{ case: string; payload?: unknown; headers?: unknown; name?: string }>;
     const by = Object.fromEntries(out.map((r) => [r.case, r]));
@@ -155,8 +166,10 @@ test.describe('typescript sdk: producers', () => {
         await db.query('drop schema ripresa_v1 cascade');
         await db.query('drop schema ripresa cascade');
         const run = await typescript.run('producer.ts', ['migrate'], { env: { RIPRESA_SQL_DIR: dir } });
+        // 22P02's message is PostgreSQL's, which may quote a value: its fixed description instead.
+        const problem = code === '22023' ? 'injected rejected input' : 'invalid text representation';
         expect(lastJson(run.stdout)).toEqual({
-          error: { name: 'ValueProfileError', message: `sql/ripresa/0000_rejects.sql: input: injected rejected input (SQLSTATE ${code})` },
+          error: { name: 'ValueProfileError', message: `sql/ripresa/0000_rejects.sql: input: ${problem} (SQLSTATE ${code})` },
           ripresa: true,
           sqlstate: code,
         });

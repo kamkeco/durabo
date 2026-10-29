@@ -97,7 +97,10 @@ export function childLogger(logger: Logger, name: string): Logger {
   return logger instanceof ConsoleLogger ? logger.child(name) : logger;
 }
 
-/** `type: message` of anything thrown, for log lines; never throws (see safe.ts). */
-export function describe(err: unknown): string {
-  return describeThrown(err);
+/**
+ * `type: message` of anything thrown, for log lines; never throws (see safe.ts). A PostgreSQL
+ * decoding error says its SQLSTATE instead of its message, unless `debugValues` (safe.ts DECODING).
+ */
+export function describe(err: unknown, debugValues = false): string {
+  return describeThrown(err, 1000, debugValues);
 }

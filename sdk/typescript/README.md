@@ -54,7 +54,9 @@ console.log(await ref.result(120_000));
   A task's `codec: { encode, decode }` can map or validate payloads (a throwing `decode` quarantines
   the task).
 - Engine errors: input the engine or PostgreSQL rejects (SQLSTATE 22023, 22P02, 22P05, 22021, 22003,
-  22007, 22008) is a `ValueProfileError` with its `sqlstate`. A serialization failure or deadlock
+  22007, 22008) is a `ValueProfileError` with its `sqlstate`. PostgreSQL's decoding errors (all but
+  22023) quote the value they refused, so their error and log lines carry the SQLSTATE and a fixed
+  description instead of PostgreSQL's message (a worker's `debugValues` keeps the message). A serialization failure or deadlock
   (40001, 40P01) reruns the SDK's own call (its own transaction) up to 5 times, 50 ms to 800 ms
   apart, in the producer API, the worker, the lease thread and `migrate`; with `client`, it's raised
   at once: your transaction is aborted, and rerunning all of it is yours to do.
@@ -189,8 +191,9 @@ A handler's or step's error is logged with its type, the first 2,000 bytes of it
 stack's frames (the `stack` field; `ConsoleLogger` prints it on the lines after the record); the
 task's stored error keeps the message too. Otherwise diagnostics carry no values by default: logs,
 nondeterminism errors and quarantine reasons name the task, seq, kind and step name, never
-checkpoint values, payloads or results, nor a database error's DETAIL, HINT, CONTEXT or statement.
-The worker option `debugValues: true` adds those database fields to logs, decoder messages to
+checkpoint values, payloads or results, nor a database error's DETAIL, HINT, CONTEXT or statement,
+nor the message of a PostgreSQL decoding error (22P02, 22P05, 22021, 22003, 22007, 22008).
+The worker option `debugValues: true` adds those database fields and messages to logs, decoder messages to
 quarantine reasons, and a preview of the checkpoint a diverging replay met. An error message can
 quote whatever your code put in it.
 

@@ -199,7 +199,35 @@ async function migrate(): Promise<void> {
   }
 }
 
+/**
+ * A value PostgreSQL's input decoding refuses, and quotes in its message, through a caller's
+ * connection: a trigger casts the payload's `a` to uuid. Prints what the caller got.
+ */
+async function quoted(): Promise<void> {
+  const admin = new pg.Client(app.url);
+  await admin.connect();
+  await admin.query("create function public.rp_decode() returns trigger language plpgsql as $$ begin perform (new.payload->>'a')::uuid; return new; end $$");
+  await admin.query('create trigger rp_decode before insert on ripresa.tasks for each row execute function public.rp_decode()');
+  const client = new pg.Client(app.url);
+  await client.connect();
+  try {
+    await client.query('begin');
+    await add.enqueue({ a: process.argv[3] ?? 'malformed' } as unknown as { a: number; b: number }, { client });
+    out({ ok: true });
+  } catch (err) {
+    const e = err as Error & { sqlstate?: string; cause?: unknown };
+    out({ ...failure(err), sqlstate: e.sqlstate, profile: err instanceof ValueProfileError, stack: e.stack, cause: e.cause === undefined ? null : String(e.cause) });
+  } finally {
+    await client.query('rollback');
+    await client.end();
+    await admin.query('drop trigger rp_decode on ripresa.tasks');
+    await admin.query('drop function public.rp_decode()');
+    await admin.end();
+  }
+}
+
 const commands: Record<string, () => Promise<void>> = {
+  quoted,
   rollback: () => inTransaction('rollback'),
   commit: () => inTransaction('commit'),
   profile,
