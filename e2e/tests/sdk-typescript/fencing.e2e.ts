@@ -96,7 +96,7 @@ test.describe('typescript sdk: leases', () => {
     expect(cancelled.at.getTime()).toBeLessThan(lease.expires_at.getTime());
     await a.waitForLine(/lease not renewed for \S+ s \(2\/3 of the lease\); aborting its handler/);
     await a.waitForLine(/lease renewal hung|lease renewal failed/);
-    expect(a.output()).toMatch(/attempt 1 abandoned after losing its lease/);
+    await a.waitForLine(/attempt 1 abandoned after losing its lease/); // logged just after the abort
 
     // ...and a healthy worker takes over from s1's checkpoint once the lease has expired.
     const b = await typescript.worker(WORKER, { name: 'ts-healthy' });
