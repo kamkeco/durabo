@@ -46,7 +46,11 @@ class _Slow(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if not self.done and self.pattern.search(record.getMessage()):
             self.done = True
-            print(f"slow log handler: blocking {self.secs:g} s on a record of {record.funcName}", file=sys.stderr, flush=True)
+            print(
+                f"slow log handler: blocking {self.secs:g} s on a record of {record.funcName}",
+                file=sys.stderr,
+                flush=True,
+            )
             time.sleep(self.secs)
             print("slow log handler: returned", file=sys.stderr, flush=True)
 
