@@ -64,7 +64,7 @@ end $$;
 -- 5), so the caller claims again after a short backoff, not after its poll. A claim that found
 -- nothing to look at returns no rows.
 --
--- Flow control (contract: flow control): a task under a concurrency limit runs only with a slot of
+-- Flow control (contract: "Flow control (E09)"): a task under a concurrency limit runs only with a slot of
 -- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
 -- the task is held (T20): out of the ready structure until a slot frees, so a full key with any
 -- number of tasks behind it costs claims nothing.

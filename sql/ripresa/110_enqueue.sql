@@ -114,7 +114,7 @@ end $$;
 
 -- Enqueues a task that ripresa.check_enqueue validated: creates its queue on first use, reserves
 -- its idempotency key and inserts it. A queue with max_outstanding counts it, or refuses it with
--- RP001 (contract: flow control); a ready task a concurrency limit can't take now is held (T01).
+-- RP001 (contract: "Flow control (E09)"); a ready task a concurrency limit can't take now is held (T01).
 create function ripresa.enqueue_checked(
   r ripresa.enqueue_request, p_now timestamptz, out o_task_id uuid, out o_created boolean)
 language plpgsql

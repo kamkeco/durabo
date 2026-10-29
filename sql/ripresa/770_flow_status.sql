@@ -1,4 +1,4 @@
--- Visibility (contract: flow control): what each limit of a queue is doing.
+-- Visibility (contract: "Flow control (E09)"): what each limit of a queue is doing.
 
 -- One row per limit of queue p_queue (only key p_key's with p_key), in key order, the queue's own
 -- first (key NULL): kind 'queue' or 'key' for a concurrency limit, with max_running, keep_slots,

@@ -1,4 +1,4 @@
-// Concurrency limits per queue and per key (E09, contract: flow control; invariant I7): slots taken in
+// Concurrency limits per queue and per key (E09, contract: "Flow control (E09)"; invariant I7): slots taken in
 // the claim, freed whenever an attempt ends, kept through a suspension only when the limit says so.
 
 import { expect, test } from '../../fixtures/index.ts';

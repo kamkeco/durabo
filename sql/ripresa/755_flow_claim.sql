@@ -1,4 +1,4 @@
--- Flow control in claim, enqueue and put_queue (contract: flow control; 750_flow.sql).
+-- Flow control in claim, enqueue and put_queue (contract: "Flow control (E09)"; 750_flow.sql).
 
 -- A key's limit, created by the first claim of one of its tasks, with the queue's per-key settings:
 -- its id; 0 when the queue no longer limits keys; NULL when another transaction is creating it or

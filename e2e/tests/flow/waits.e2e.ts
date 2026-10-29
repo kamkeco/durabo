@@ -73,7 +73,7 @@ for (const k of KINDS) {
     const p = await e.claimOne('p');
     const child = await spawn(e, lease(p), 0, 'c', 'job', 'child', { queue: 'q', ...opts });
     const c = await e.claimOne('q');
-    expect(c.task_id).toBe(child.child_id);
+    expect(c.task_id).toBe(child.child_id as string);
     const next = await e.enqueue('q', 'job', 'next', opts);
     expect(await states(e, [next])).toEqual(['held']);
     // The parent fails for good: the cascade asks its running child to cancel, and the child's

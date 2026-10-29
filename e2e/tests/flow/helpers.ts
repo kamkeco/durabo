@@ -1,4 +1,4 @@
-// Helpers for the flow-control tests (E09, contract: flow control): invariant I7's catalog queries and
+// Helpers for the flow-control tests (E09, contract: "Flow control (E09)"): invariant I7's catalog queries and
 // shortcuts for limits and slots.
 
 import type pg from 'pg';

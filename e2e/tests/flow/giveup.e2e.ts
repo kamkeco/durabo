@@ -36,7 +36,7 @@ test.describe("the claim's give-up row", () => {
     expectGiveUp(await e.claim('q', { limit: 5 }));
     await holder.query('rollback');
     const claimed = await e.claim('q', { limit: 5 });
-    expect(claimed.map((c) => c.more)).toEqual([false, false, false, false, false]);
+    expect(claimed.map((c) => (c as { more?: boolean }).more)).toEqual([false, false, false, false, false]);
     // A claim that took a task is unchanged; one that found nothing to look at returns no rows.
     expect(await e.claim('q', { limit: 1000 })).toHaveLength(96);
     expect(await e.claim('q', { limit: 1 })).toEqual([]);
@@ -48,7 +48,7 @@ test.describe("the claim's give-up row", () => {
     // Ready at enqueue: the key's limit is made by its first claim.
     await enqueueMany(e, 102, { concurrency_key: 'k' });
     const [first] = await e.claim('q', { limit: 1 });
-    expect(first?.more).toBe(false);
+    expect((first as { more?: boolean } | undefined)?.more).toBe(false);
     expectGiveUp(await e.claim('q', { limit: 1 }));
     expect((await flowStatus(e)).find((r) => r.key === 'k')).toMatchObject({ in_use: '1', held: '100' });
     // The last task is still ready: the next claim parks it and has nothing left to look at.

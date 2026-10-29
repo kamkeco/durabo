@@ -1,6 +1,6 @@
 -- Queues and retry policies.
 
--- Flow-control settings (E09, contract: flow control; 750_flow.sql applies them). NULL: no limit.
+-- Flow-control settings (E09, contract: "Flow control (E09)"; 750_flow.sql applies them). NULL: no limit.
 alter table ripresa.queues
   -- At most this many of the queue's tasks run at once.
   add column max_running int check (max_running between 1 and 100000),
@@ -156,7 +156,7 @@ begin
 end $$;
 
 -- Creates or configures a queue. Options that aren't given keep their current value, or the
--- default for a new queue. The flow-control options (contract: flow control) take JSON null to remove
+-- default for a new queue. The flow-control options (contract: "Flow control (E09)") take JSON null to remove
 -- a limit; their changes apply at once, to every key limit the queue has made.
 create function ripresa_v1.put_queue(p_name text, p_options jsonb default '{}')
 returns table (

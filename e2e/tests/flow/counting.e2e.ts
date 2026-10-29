@@ -106,7 +106,7 @@ test.describe('the admission count', () => {
     await e.query("set lock_timeout = '500ms'");
     const claimed = await e.claim('q', { limit: 10 });
     expect(claimed).toHaveLength(10);
-    expect(claimed.every((c) => c.task_id !== null && c.more === false)).toBe(true);
+    expect(claimed.every((c) => c.task_id !== null && (c as { more?: boolean }).more === false)).toBe(true);
     expect((await e.renew([lease(running as never)]))[0]?.status).toBe('ok');
     expect(await e.complete(lease(running as never))).toBe('ok');
     await ticker.client.query('commit');
