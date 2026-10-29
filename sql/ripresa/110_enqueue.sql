@@ -64,10 +64,17 @@ begin
   v := ripresa.opt(v_opts, 'idempotency_key');
   if v is not null then
     r.idempotency_key := ripresa.json_text(p_field || 'options.idempotency_key', v, 512);
+    -- Reserved for the engine's own tasks (schedule occurrences), which never come through here.
+    if starts_with(r.idempotency_key, 'ripresa:') then
+      perform ripresa.invalid(p_field || 'options.idempotency_key', 'keys starting with ripresa: are reserved');
+    end if;
   end if;
   v := ripresa.opt(v_opts, 'headers');
   if v is not null then
     r.headers := ripresa.check_headers(p_field || 'options.headers', v);
+    if exists (select 1 from jsonb_object_keys(r.headers) as h (name) where starts_with(h.name, 'ripresa-')) then
+      perform ripresa.invalid(p_field || 'options.headers', 'names starting with ripresa- are reserved');
+    end if;
   end if;
   -- The key of the queue's per-key concurrency limit (contract section 9).
   v := ripresa.opt(v_opts, 'concurrency_key');

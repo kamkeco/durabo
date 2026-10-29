@@ -14,7 +14,7 @@ $$;
 -- before it leave it its share.
 create function ripresa.tick_jobs() returns text[]
 language sql immutable
-as $$ select array['running', 'promote', 'deadlines', 'flow', 'retention'] $$;
+as $$ select array['running', 'promote', 'schedules', 'deadlines', 'flow', 'retention'] $$;
 
 -- Exception scopes every job is sure of in each tick, whatever the jobs before it used.
 create function ripresa.tick_min_share() returns int
@@ -66,6 +66,8 @@ begin
     ripresa.tick_running(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'promote',
     ripresa.tick_promote(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
+  v_report := ripresa.tick_add(v_report, 'schedules',
+    ripresa.tick_schedules(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'deadlines',
     ripresa.tick_deadlines(v_now, v_end, ripresa.tick_subxacts_left(v_report)));
   v_report := ripresa.tick_add(v_report, 'flow',
