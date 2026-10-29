@@ -126,6 +126,13 @@ const defects: Record<string, new () => SqlRunner> = {
       process.exit = ((code?: number) => exit(code === 0 ? 7 : code)) as typeof process.exit;
     }
   },
+  /** Runs one handler at a time whatever its concurrency (review F12). */
+  'serial-worker': class extends SqlRunner {
+    override async start(...args: Parameters<SqlRunner['start']>): Promise<void> {
+      args[0].worker.concurrency = 1;
+      return super.start(...args);
+    }
+  },
   /** Takes a renewal's lost for ok: the handler runs on without its lease (review F6). */
   'ignore-renew-lost': class extends SqlRunner {
     override renewed(r: Running, status: string, sentAt: number): void {
