@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import ctypes
 import os
+import struct
+import sys
 import time
 from typing import Any
 
@@ -162,6 +165,35 @@ async def gil_holder(ctx: Context, p: dict[str, Any]) -> int:
     fx(ctx, "gil", "start", fenced=False)
     if ctx.epoch == 1:
         sum(range(10**14))
+    return ctx.epoch
+
+
+BACKSTOP_GATE: Any = None
+"""Set by backstop.py's worker: the gate holding the watchdog's arming while gil_takeover starts."""
+_late_connections: list[Any] = []
+
+
+@app.task("gil_takeover", queue="work")
+async def gil_takeover(ctx: Context, p: dict[str, Any]) -> int:
+    """Review 4, R4-1. At its first attempt under backstop.py's worker, as the watchdog applies an
+    arming held since before the handler started: one C call that holds the GIL for ``hold``
+    seconds, then an unfenced effect sent without giving the GIL up (one write of a query on a
+    connection opened before), as a C library holding the GIL would act."""
+    fx(ctx, "gil", "start", fenced=False)
+    gate = BACKSTOP_GATE
+    if gate is None or ctx.epoch > 1:
+        return ctx.epoch
+    late = psycopg.connect(FX_URL, autocommit=True, sslmode="disable", gssencmode="disable")
+    _late_connections.append(late)
+    sql = f"select e2e.fx_record('{ctx.task_id}/late', 'done', '{ctx.task_id}', {ctx.epoch}, {os.getpid()}, null)"
+    query = b"Q" + struct.pack("!I", len(sql) + 5) + sql.encode() + b"\0"  # the protocol's simple query
+    libc = ctypes.PyDLL(None)  # its calls keep the GIL
+    sys.setswitchinterval(100)  # no other thread is handed the GIL until this one gives it up
+    gate.go.set()
+    gate.applied.wait(5)
+    libc.sleep(int(p["hold"]))
+    libc.write(late.pgconn.socket, query, len(query))
+    sys.setswitchinterval(0.005)
     return ctx.epoch
 
 

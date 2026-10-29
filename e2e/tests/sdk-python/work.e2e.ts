@@ -5,7 +5,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+import { enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
 const EXIT_STUCK_HANDLER = 70;
@@ -129,6 +129,56 @@ test.describe('python sdk: the lease keeper', () => {
     await python.worker(WORKER, { name: 'worker-b' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
+  });
+
+  // Review 4, R4-1: the watchdog computed when the backstop must end the process before taking the
+  // lock that arms it, so a tick that began with no user code running cancelled the timer armed for
+  // user code that started meanwhile. backstop.py forces that interleaving; it only orders threads.
+  test("an arming the watchdog computed before user code started can't cancel the backstop: C code holding the GIL is still ended (a bare keeper)", { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('backstop.py', ['race'], { timeoutMs: 30_000 });
+    const out = run.process.output();
+    expect(out).toMatch(/user code started while the watchdog's arming, from a tick that began with none running, is held/);
+    expect(out).toMatch(/holding the GIL in one C call for 3 s/);
+    expect(out).not.toMatch(/C CALL RETURNED/);
+    expect(run.code).toBe(1);
+    expect(out).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+  });
+
+  test("an arming the watchdog computed before the handler started can't cancel the backstop: the process ends before the lease expires, and nothing of it acts after another worker's takeover", { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const a = await python.spawn('backstop.py', ['worker', '4'], { name: 'worker-a', ready: /ripresa\.worker: worker \S+ started/ });
+    const exit = a.exited.then((status) => ({ status, at: Date.now() }));
+    const id = await enqueue(db, 'work', 'gil_takeover', { hold: 7 });
+    await waitForEffect(fx, id, 'gil', { phase: 'start', attempt: 1 });
+    // A genuine takeover: another worker claims the task once epoch 1's lease has expired.
+    await python.worker(WORKER, { name: 'worker-b' });
+    // Epoch 1's lease as the engine last granted it, until worker-a ends (or, had it not, until
+    // well after its C call and late effect would be over).
+    let expiresAt = 0;
+    const until = Date.now() + 12_000;
+    while (a.running && Date.now() < until) {
+      const rows = await db.query<{ expires_at: Date; epoch: string }>(
+        'select l.expires_at, t.epoch from ripresa.leases l join ripresa.tasks t on t.id = l.task_id where l.task_id = $1',
+        [id],
+      );
+      const row = rows[0];
+      if (row !== undefined && Number(row.epoch) === 1) expiresAt = Math.max(expiresAt, row.expires_at.getTime());
+      await sleep(20);
+    }
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
+    const takeover = await waitForEffect(fx, id, 'gil', { phase: 'start', attempt: 2 });
+    // Epoch 1's code never acted after the takeover (its late effect, sent while it held the GIL,
+    // never came), and its process ended before its lease expired.
+    expect((await taskEffects(fx, id)).filter((e) => e.attempt === 1 && e.at.getTime() >= takeover.at.getTime())).toEqual([]);
+    expect(await fxSummary(fx, id)).toEqual({ 'gil/start@1': 1, 'gil/start@2': 1 });
+    expect(a.running).toBe(false);
+    const { status, at: exitedAt } = await exit;
+    expect(expiresAt).toBeGreaterThan(0);
+    expect(exitedAt).toBeLessThan(expiresAt);
+    expect(status.code).toBe(1);
+    expect(a.output()).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+    expect(a.output()).toMatch(/File ".*tasks_work\.py", line \d+ in gil_takeover/);
+    expect(a.output()).not.toContain('CRITICAL');
   });
 
   test('a log handler that raises on the watchdog\'s messages can\'t stop it from ending the process', { timeout: 90_000 }, async ({ db, fx, python }) => {

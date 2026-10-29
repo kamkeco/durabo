@@ -18,11 +18,17 @@ hangs on the network can stop a lease from being renewed or a handler from being
   renewer whatever the kernel's TCP timeouts are.
 
 C code that holds the GIL (a long computation in an extension) stops both threads. As a backstop,
-the watchdog arms ``faulthandler.dump_traceback_later(..., exit=True)`` for half the margin after
-the earliest moment it would end the process itself: if it can't run by then, faulthandler's own
-thread, which needs no GIL, dumps every thread's traceback (files, lines and functions, no values)
-to stderr and ends the process with status 1. That takes over the process's one faulthandler
-timer while user code runs.
+the keeper keeps ``faulthandler.dump_traceback_later(..., exit=True)`` armed for half the margin
+after the earliest moment the watchdog would end the process itself: if it can't run by then,
+faulthandler's own thread, which needs no GIL, dumps every thread's traceback (files, lines and
+functions, no values) to stderr and ends the process with status 1. Computing that moment and
+setting the timer is one step under one lock, taken again after every change that can move it,
+before the code making the change goes on (user code of an attempt starting when none ran, the
+last piece of it ending, a suspension, a step timeout giving a piece up, a finish), on every
+renewal and on every watchdog tick: no computation is applied after a newer one, so an idle
+tick's "nothing runs" can't cancel the timer armed for user code that started meanwhile. That
+takes over the process's one faulthandler timer while user code runs; every keeper of the process
+shares it, armed for the earliest moment any of them wants, and ``exit_now`` cancels it for good.
 
 A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
 a cancellation, a shutdown past its grace) or ending (it suspends, its handler has settled, it is
@@ -76,6 +82,68 @@ def deadline_margin(lease_s: float) -> float:
     return min(1.0, max(0.1, lease_s / 20))
 
 
+class _Backstop:
+    """The process's one faulthandler timer, which every keeper in the process shares: armed for
+    the earliest moment any of them wants the process ended (``Keeper._rearm``).
+
+    All of it happens under ``lock``, which is re-entrant: a finalizer or a signal handler that
+    starts user code while a keeper re-arms re-arms in the same thread. ``generation`` numbers the
+    computations of that moment: one that finds a newer one ran meanwhile applies nothing and
+    computes again, so a decision taken for an older generation never cancels or moves a newer
+    timer."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.generation = 0
+        self.at: float | None = None  # when faulthandler ends the process, if armed
+        self._wanted: dict[object, float] = {}  # by keeper: when it wants the process ended
+        self._broken = False  # arming failed once: not tried again
+        self._ending = False  # exit_now runs: its exit and its status win
+
+    def want(self, keeper: object, at: float | None) -> str | None:
+        """Under ``lock``: ``keeper`` wants the process ended at ``at`` (None: not at all). Sets the
+        timer for the earliest moment any keeper wants; returns why it couldn't arm it, once."""
+        if at is None:
+            self._wanted.pop(keeper, None)
+        else:
+            self._wanted[keeper] = at
+        target = min(self._wanted.values(), default=None)
+        if self._ending or target == self.at:
+            return None
+        if target is None:
+            self.at = None
+            faulthandler.cancel_dump_traceback_later()
+            return None
+        if self._broken:
+            return None
+        stderr = sys.__stderr__
+        try:
+            out: Any = stderr if stderr is not None and stderr.fileno() >= 0 else 2
+        except (AttributeError, OSError, ValueError):
+            out = 2
+        try:
+            faulthandler.dump_traceback_later(max(0.001, target - time.monotonic()), exit=True, file=out)
+        except Exception as exc:  # noqa: BLE001 - the watchdog itself still works
+            self._broken = True
+            return describe(exc)
+        self.at = target
+        return None
+
+    def end(self) -> None:
+        """The process ends now (``exit_now``): the timer is cancelled and never armed again."""
+        self._ending = True
+        locked = self.lock.acquire(timeout=0.05)  # a keeper re-arming finishes first
+        try:
+            faulthandler.cancel_dump_traceback_later()
+            self.at = None
+        finally:
+            if locked:
+                self.lock.release()
+
+
+_backstop = _Backstop()
+
+
 class Work:
     """A piece of an attempt's user code the worker tracks: the handler, or what its code started (a
     task, an executor job, a step body run on its own). ``parent`` is the piece that started it."""
@@ -92,6 +160,7 @@ class Work:
         """A step's timeout gave up on it: renewals the handler keeps making don't extend it, so it
         has until the local deadline the lease has now."""
         self.deadline = self.lease.expires
+        self.lease.changed()
 
     def line(self) -> frozenset[Work]:
         """This piece and the pieces that started it, up to the handler: those wait for it."""
@@ -123,7 +192,7 @@ class Lease:
         self._redeliver_at = 0.0
         self._lock = threading.Lock()
         self._work: set[Work] = set()  # the attempt's user code running now
-        self.on_start: Callable[[], None] | None = None  # called when user code starts running
+        self.on_change: Callable[[Lease], None] | None = None  # the keeper's: re-arms its backstop
 
     @property
     def deadline(self) -> float:
@@ -184,20 +253,26 @@ class Lease:
         return len(self._work)
 
     def start(self, parent: Work | None) -> Work:
-        """A piece of the attempt's user code starts; ``end`` it when it has. The first one arms
-        the keeper's backstop before any user code runs (``on_start``)."""
+        """A piece of the attempt's user code starts; ``end`` it when it has. The first one re-arms
+        the keeper's backstop before any of it runs (``changed``)."""
         work = Work(self, parent)
         with self._lock:
             first = not self._work
             self._work.add(work)
-        hook = self.on_start
-        if first and hook is not None:
-            hook()
+        if first:
+            self.changed()
         return work
 
     def end(self, work: Work) -> None:
+        """A piece has ended. The backstop is re-armed when that can move it: the last piece ended,
+        or one a step timeout gave up on (the others change neither input of ``Keeper._exit_by``)."""
         with self._lock:
+            if work not in self._work:
+                return
             self._work.discard(work)
+            moves = not self._work or work.deadline is not None
+        if moves:
+            self.changed()
 
     def others(self, line: frozenset[Work]) -> int:
         """How many pieces are running, those of ``line`` aside."""
@@ -211,9 +286,19 @@ class Lease:
 
     def let_go(self) -> None:
         """The engine has let go of the attempt (it suspended, was cancelled or quarantined): no
-        more renewals, and its code must end within ``SUSPEND_GRACE_S``."""
+        more renewals, and its code must end within ``SUSPEND_GRACE_S``, which the backstop then
+        enforces too, before the handler hears of it."""
         self.held = False
         self.suspended_at = time.monotonic()
+        self.changed()
+
+    def changed(self) -> None:
+        """The attempt's running user code or one of its deadlines changed in a way that can move
+        the moment the keeper's backstop must end the process: the keeper re-arms it before the
+        caller goes on (before the code that starts runs, before a suspension is raised)."""
+        hook = self.on_change
+        if hook is not None:
+            hook(self)
 
     def given_up_until(self) -> float | None:
         """The earliest deadline of a step body given up by its timeout and still running."""
@@ -256,9 +341,7 @@ class Keeper:
         self._in_flight_since: float | None = None
         self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
         self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
-        self._backstop_at: float | None = None  # when faulthandler ends the process, if armed
-        self._no_backstop = False  # arming it failed once: not tried again
-        self._arm_lock = threading.Lock()
+        self._arm_lock: Any = _backstop.lock  # the backstop is computed and set under it (_rearm)
         self._logs: queue.SimpleQueue[tuple[int, str, tuple[Any, ...]]] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
@@ -279,7 +362,7 @@ class Keeper:
             conn.close()
 
     def add(self, lease: Lease) -> None:
-        lease.on_start = self._backstop
+        lease.on_change = self._changed
         with self._lock:
             self._leases[(lease.task_id, lease.epoch)] = lease
 
@@ -291,6 +374,7 @@ class Keeper:
             lease.final = lease.final or final
             if lease.final or lease.running <= 0:
                 self._forget(lease)
+        self._rearm()
 
     def lingering(self) -> list[Lease]:
         """The leases whose attempt may run again elsewhere while user code of it still runs."""
@@ -326,6 +410,7 @@ class Keeper:
                 wlog.warning("lease renewal recovered after %d failed attempts", failures)
                 failures = 0
             self._apply(leases, rows, sent)
+            self._rearm(wait=False)  # the backstop moves on with the deadlines
             next_at = sent + self._interval
 
     def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
@@ -391,14 +476,14 @@ class Keeper:
         while True:
             now = time.monotonic()
             leases = self.snapshot()
-            if self._stop.is_set() and not any(lease.running > 0 for lease in leases):
-                self._arm(None)
+            if self._stop.is_set() and not any(lease.running > 0 for lease in leases) and self._quit():
                 return
             wake = now + _TICK_S
             for lease in leases:
                 if not lease.held and lease.running <= 0:
                     with self._lock:
-                        self._forget(lease)
+                        if not lease.held and lease.running <= 0:  # again, under the lock: see _changed
+                            self._forget(lease)
                     continue
                 if lease.state() == "deadline" and lease.take_abort():
                     self._on_abort(lease)  # first: logging comes after, and can't hold this thread
@@ -422,7 +507,7 @@ class Keeper:
                         for limit in (lease.expires, grace, given_up):
                             if limit is not None:
                                 wake = min(wake, limit)
-            self._arm(self._exit_by(leases))
+            self._rearm(wait=False)
             since = self._in_flight_since
             if since is not None and since != cut_for and time.monotonic() - since > self._call_timeout:
                 cut_for = since
@@ -469,35 +554,47 @@ class Keeper:
                     out = backstop if out is None else min(out, backstop)
         return out
 
-    def _backstop(self) -> None:
-        """User code of an attempt starts: the backstop is armed before it runs, so code that takes
-        the GIL at once can't keep the watchdog from arming it."""
-        self._arm(self._exit_by(self.snapshot()))
+    def _changed(self, lease: Lease) -> None:
+        """``lease.changed()``: what can move the backstop changed. A lease no longer watched is
+        watched again when user code of its attempt starts anew (a callback of an attempt that has
+        ended, say), unless its task is over; then the backstop is re-armed."""
+        if lease.running > 0 and not lease.final:
+            with self._lock:
+                self._leases.setdefault((lease.task_id, lease.epoch), lease)
+        self._rearm()
 
-    def _arm(self, at: float | None) -> None:
-        """Arms (or moves, or with None cancels) the faulthandler backstop: the process ends at
-        ``at`` if the watchdog can't end it by then. Thread-safe."""
+    def _rearm(self, *, wait: bool = True) -> None:
+        """Sets the backstop from the leases as they are now: computing when it must end the
+        process and arming, moving or cancelling the timer accordingly is one step under the arm
+        lock, so no computation is applied after a newer one (``_Backstop``). The changes that can
+        move that moment wait for the lock; renewals and the watchdog's ticks don't, as whoever
+        holds it sets the timer from the leases as they are then."""
+        lock = self._arm_lock
+        if not lock.acquire(timeout=-1 if wait else _TICK_S):
+            return
+        try:
+            while True:
+                _backstop.generation += 1
+                generation = _backstop.generation
+                at = self._exit_by(self.snapshot())
+                if _backstop.generation != generation:
+                    continue  # a newer computation ran meanwhile, re-entered: this one is stale
+                failed = _backstop.want(self, at)
+                if failed is not None:
+                    self._log(30, "can't arm the faulthandler backstop for C code holding the GIL: %s", failed)
+                if _backstop.generation == generation:
+                    return
+        finally:
+            lock.release()
+
+    def _quit(self) -> bool:
+        """Renewal has stopped and no user code seemed to run: True if, checked again under the arm
+        lock, none does; this keeper's backstop is then withdrawn and the watchdog ends."""
         with self._arm_lock:
-            armed = self._backstop_at
-            if at is None:
-                if armed is not None:
-                    self._backstop_at = None
-                    faulthandler.cancel_dump_traceback_later()
-                return
-            if self._no_backstop or (armed is not None and abs(armed - at) < _TICK_S):
-                return
-            stderr = sys.__stderr__
-            try:
-                out: Any = stderr if stderr is not None and stderr.fileno() >= 0 else 2
-            except (AttributeError, OSError, ValueError):
-                out = 2
-            try:
-                faulthandler.dump_traceback_later(max(0.001, at - time.monotonic()), exit=True, file=out)
-            except Exception as exc:  # noqa: BLE001 - the watchdog itself still works
-                self._no_backstop = True
-                self._log(30, "can't arm the faulthandler backstop for C code holding the GIL: %s", describe(exc))
-                return
-            self._backstop_at = at
+            if any(lease.running > 0 for lease in self.snapshot()):
+                return False
+            _backstop.want(self, None)
+            return True
 
     def _log(self, level: int, message: str, *args: Any) -> None:
         """Logs from the watchdog without blocking it: the logging thread emits the record."""
@@ -533,9 +630,9 @@ def exit_now(message: str, status: int = EXIT_STUCK_HANDLER) -> NoReturn:
     """Logs ``message`` at CRITICAL and ends the process at once with ``status``: no cleanup, no
     ``finally`` blocks, no atexit handlers. Logging takes locks a stuck thread may hold (a full
     stderr pipe, say) and log handlers can raise, so a backstop thread exits 20 ms later whatever
-    happens. The faulthandler backstop is cancelled first: this exit and its status win."""
+    happens. The faulthandler backstop is cancelled first, for good: this exit and its status win."""
     try:
-        faulthandler.cancel_dump_traceback_later()
+        _backstop.end()
         threading.Thread(target=_exit_after, args=(0.02, status), name="ripresa-exit", daemon=True).start()
         wlog.critical("%s", message)
     finally:
