@@ -24,6 +24,19 @@ const iso = (ms: number) => at(ms).toISOString().replace('Z', '000Z');
 const subxactsOf = (report: Report) =>
   Object.values(report).reduce((n, job) => n + (typeof job === 'object' && job !== null ? Number(job.subxacts ?? 0) : 0), 0);
 
+/**
+ * 1,500 deferrals for each of E06's jobs, due in an hour, of the tasks `ids` selects, which neither
+ * job has work for (the hot path's plan guards grow as many per job): a statement that asks whether
+ * a row is set aside probes for it, and never reads all of a job's deferrals.
+ */
+async function growDeferrals(e: Engine, ids: string): Promise<void> {
+  await e.query(
+    `insert into ripresa.tick_deferrals (job, task_id, reason, until)
+     select j.job, x.id, 'failed', $1::timestamptz + interval '1 hour' from (${ids}) as x(id), (values (10), (11)) as j(job)`,
+    [T0],
+  );
+}
+
 /** A tick in its own transaction, with this backend's subtransaction cache before it commits (16+). */
 async function tickWithCache(e: Engine) {
   const { v } = await e.one<{ v: number }>("select current_setting('server_version_num')::int as v");
@@ -274,7 +287,8 @@ test.describe("tick's E06 jobs on the runner", () => {
       [T0],
     );
     await e.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at) values (${last}, 'abandoned', ${waiter}, $1::timestamptz)`, [T0]);
-    await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.abandoned, ripresa.cancel_queue');
+    await growDeferrals(e, `select ${id(11, 'g')} from generate_series(1, 1500) as g`);
+    await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.abandoned, ripresa.cancel_queue, ripresa.tick_deferrals');
     const s = await db.session();
     await s.query(`set ripresa.fake_now = '${T0}'`);
     const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
@@ -307,7 +321,8 @@ test.describe("tick's E06 jobs on the runner", () => {
        select t.id, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from t where t.state = 'waiting'`,
       [T0],
     );
-    await e.query('vacuum analyze ripresa.tasks, ripresa.waits');
+    await growDeferrals(e, `select ${id('g')} from generate_series(5001, 6500) as g`);
+    await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.tick_deferrals');
     const s = await db.session();
     await s.query(`set ripresa.fake_now = '${T0}'`);
     const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
@@ -335,7 +350,8 @@ test.describe("tick's E06 jobs on the runner", () => {
       [T0],
     );
     await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1 where id = ${id(22, '1')}`, [T0]);
-    await e.query('vacuum analyze ripresa.tasks');
+    await growDeferrals(e, `select ${id(21, 'g')} from generate_series(1, 1500) as g`);
+    await e.query('vacuum analyze ripresa.tasks, ripresa.tick_deferrals');
     const s = await db.session();
     await s.query(`set ripresa.fake_now = '${T0}'`);
     const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');

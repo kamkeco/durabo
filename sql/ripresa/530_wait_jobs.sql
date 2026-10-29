@@ -29,12 +29,13 @@
 --     statistics say: it reads them in key order (ORDER BY the key, an order no other index gives
 --     without the sort tick disables), or it probes each key from unnest() through a lateral
 --     subquery the planner can't flatten (OFFSET 0, or LIMIT 1 to ask whether a row exists), with
---     every other filter outside the probe. Left to the planner, = any (array), a join or an EXISTS
---     can read a whole small partial index (tasks_cascade), a range of another (waits_deadline), or
---     a whole table through a merge join: 15 and 16 cost a btree scan with = any (array) per
---     element, 17 and 18 match the array against a later column of an index, and 18 hashes an
---     EXISTS it can't turn into a join over a sequential scan, since a disabled scan no longer costs
---     more there.
+--     every other filter outside the probe; whether a row is set aside is a scalar subquery on
+--     tick_deferrals' key, which the planner never hashes. Left to the planner, = any (array), a
+--     join or an EXISTS can read a whole small partial index (tasks_cascade), a range of another
+--     (waits_deadline), all of a job's deferrals, or a whole table through a merge join: 15 and 16
+--     cost a btree scan with = any (array) per element, 17 and 18 match the array against a later
+--     column of an index, and 18 hashes an EXISTS it can't turn into a join over a sequential scan,
+--     since a disabled scan no longer costs more there.
 
 -- Times out the due waits of tasks the caller holds, set-based: {"outcome": "timeout"} as the
 -- checkpoint, the task woken (T11), and a child wait's unfinished children handed to the cascade
@@ -90,7 +91,7 @@ begin
   return least(
     (select w.deadline_at from ripresa.waits as w
      where w.deadline_at is not null
-       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 10 and d.task_id = w.task_id))
+       and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 10 and d.task_id = w.task_id) is null)
      order by w.deadline_at, w.task_id limit 1),
     case when not p_clear then ripresa.tick_deferred_next(10) end);
 end $$;
@@ -150,8 +151,8 @@ begin
         from ripresa.waits as w join ripresa.tasks as t on t.id = w.task_id
         where w.deadline_at <= p_now
           and (w.deadline_at, w.task_id) > (v_after_due, v_after_id)
-          and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
-                                      where d.job = 10 and d.task_id = w.task_id))
+          and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
+                           where d.job = 10 and d.task_id = w.task_id) is null)
         order by w.deadline_at, w.task_id
         limit 100
         for no key update of t skip locked);
@@ -331,7 +332,7 @@ begin
   o_end := p_ids is null and o_examined < 33;
   v_ids := array(select k.id from unnest(v_keys) as k(id)
                  where p_ids is not null or p_clear
-                    or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = k.id));
+                    or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = k.id) is null);
   o_locked := cardinality(v_ids);
   o_items := '{}';
   o_rows := 0;
@@ -412,7 +413,7 @@ begin
       cross join lateral (select c.id from ripresa.tasks as c
                           where c.parent_id = k.id
                             and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
-                            and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
+                            and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id) is null)
                           offset 0 for no key update skip locked) as c
       limit 50);
   end if;
@@ -423,7 +424,7 @@ begin
     cross join lateral (select c.id from ripresa.tasks as c
                         where c.parent_id = p.id
                           and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
-                          and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
+                          and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id) is null)
                         offset 0 for no key update skip locked) as c
     where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
     order by p.finished_at, p.id
@@ -460,7 +461,7 @@ begin
                          and not (c.state = 'running' and c.cancel_requested)
                        limit 1) as c on true
     where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled') and c.open is null
-      and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id))
+      and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id) is null)
     order by p.finished_at, p.id
     limit 50
     for no key update of p skip locked);
@@ -649,16 +650,16 @@ as $$
 begin
   return least(
     (select q.queued_at from ripresa.cancel_queue as q
-     where not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = q.task_id)
+     where (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = q.task_id) is null
      order by q.queued_at limit 1),
     (select a.queued_at from ripresa.abandoned as a
-     where not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = a.owner_id)
+     where (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = a.owner_id) is null
      order by a.queued_at, a.id limit 1),
     (select p.finished_at from ripresa.tasks as p
      cross join lateral (select 1 from ripresa.tasks as c
                          where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
                            and not (c.state = 'running' and c.cancel_requested)
-                           and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id)
+                           and (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id) is null
                          limit 1) as c
      where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
      order by p.finished_at, p.id limit 1),
@@ -668,7 +669,7 @@ begin
                           and not (c.state = 'running' and c.cancel_requested)
                         limit 1) as c on true
      where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled') and c.open is null
-       and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id)
+       and (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id) is null
      order by p.finished_at, p.id limit 1),
     ripresa.tick_deferred_next(11));
 end $$;
@@ -803,7 +804,7 @@ begin
             select t.id from unnest(v_kids) as k(id)
             cross join lateral (select t.id, t.state, t.error from ripresa.tasks as t where t.id = k.id offset 0) as t
             where t.state = 'quarantined' and t.error ->> 'job' = 'cascade'
-              and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = t.id)),
+              and (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = t.id) is null),
           p_now, 60000, false, 'quarantined', null, null);
       end if;
     end if;
@@ -813,8 +814,8 @@ begin
                       else ripresa.cascade_done(case when v_deferred then v_due else v_frontier end,
                                                 v_clear and v_run.deferred + v_run.locked = 0) end;
     v_ids := array(select i.id from unnest(v_queue.o_items) as i
-                   where not exists (select 1 from ripresa.tick_deferrals as d
-                                     where d.job = 11 and d.task_id = i.id and d.until > p_now)
+                   where (select d.task_id from ripresa.tick_deferrals as d
+                          where d.job = 11 and d.task_id = i.id and d.until > p_now) is null
                    union
                    select p.id from unnest(v_parents) as p);
     if cardinality(v_ids) > 0 then
@@ -898,8 +899,13 @@ begin
                                where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')), '{}');
     if v_deferred then
       -- Deferred rows due again that no part took (gone from its work, or held) are done with: the
-      -- selectors find them again while they still have work.
-      delete from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = any (v_due) and d.until <= p_now;
+      -- selectors find them again while they still have work. Each is probed by its key (rule g):
+      -- tick_deferrals_due's range would read every due deferral.
+      delete from ripresa.tick_deferrals as d
+      where d.job = 11 and d.task_id = any (array(
+        select k.id from unnest(v_due) as k(id)
+        cross join lateral (select d.until from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = k.id offset 0) as d
+        where d.until <= p_now));
     end if;
     exit when not v_deferred and v_frontier is null and v_queue.o_examined = 0
       and cardinality(v_victims) = 0 and cardinality(v_parents) = 0 and v_ab_examined = 0;
