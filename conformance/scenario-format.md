@@ -91,7 +91,7 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `kill`, `pause`, `resume` | `runner` | SIGKILL, SIGSTOP, SIGCONT to the runner's process group |
 | `network` | `runner`, `mode`: `pass`, `blackhole`, `reset` | switch the runner's fault proxy |
 | `lose_reply` | `runner`, `call` | the next such call from the runner runs and commits, but its reply never arrives: the connection dies instead |
-| `hold_call` | `runner`, `call`, `timeout_ms` | the recording proxy holds the runner's next such call, unsent, with everything after it on that connection; waits until the call arrives. A deterministic gate on calls a runner makes on its own schedule, such as `renew` |
+| `hold_call` | `runner`, `call`, `wait`, `timeout_ms` | the recording proxy holds the runner's next such call, unsent, with everything after it on that connection; waits until the call arrives, unless `wait` is false. A deterministic gate on calls a runner makes on its own schedule, such as `renew` |
 | `release_call` | `runner` | send the held calls on |
 | `lock_task`, `unlock_task` | `task`, `checkpoint` | take the task's row lock in a transaction of the suite's own and write the checkpoint (raw JSON value), as another writer of that seq; `unlock_task` commits. For first-write-wins races |
 | `corrupt` | `task`, `payload` or `checkpoint` (`seq`, `kind`, `name`, `value`) | write a value the engine would refuse straight into the task's stored row (raw JSON text), dropping any CHECK constraint that would stop it, in the test's own database only: a malformed stored row for a runner to meet |

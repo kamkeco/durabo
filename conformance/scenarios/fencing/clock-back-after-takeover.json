@@ -1,0 +1,54 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/clock-back-after-takeover",
+  "title": "after a takeover the clock goes back before the old lease's expiry: the old holder's write is still refused, and the new holder finishes",
+  "description": "The old lease is reaped and another worker claims the task; then the database clock moves back, to a time at which the old lease would look live again (review F12). Fencing is by epoch and token, never by the clock alone, so the old holder's checkpoint write is answered lease_lost and revoked authority isn't revived. The old holder's renewals are held from the start, so it learns of the loss only from that refused write.",
+  "guarantees": ["T1", "T3"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "12A" } },
+      { "op": "step", "name": "charge", "returns": 4200 },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "hold_call", "runner": "A", "call": "renew", "wait": false },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_effect", "op": 0, "attempt": 1 },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "advance_clock", "ms": 600000 },
+    { "do": "tick" },
+    { "do": "start", "runner": "B" },
+    { "do": "await_kill_point", "runner": "B", "task": "t1", "point": "after_claim", "attempt": 2 },
+    { "do": "set_clock", "at": "2030-01-01T00:00:00.000Z" },
+    { "do": "tick" },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "lease_lost" },
+    { "do": "continue", "runner": "B" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "result": { "reserve": { "seat": "12A" }, "charge": 4200 },
+      "attempts": ["lost", "succeeded"],
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "seat": "12A" } }, "attempt": 2 },
+        { "seq": 1, "kind": "step", "name": "charge", "value": { "ok": 4200 }, "attempt": 2 }
+      ],
+      "effects": { "reserve": 2, "charge": 1 }
+    }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

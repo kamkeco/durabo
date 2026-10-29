@@ -278,6 +278,7 @@
         "task": { "$ref": "#/$defs/alias" },
         "via": { "description": "Which runner's producer API makes the call, or suite for a direct SQL call.", "type": "string" },
         "rollback": { "description": "enqueue via suite: inside a transaction that is rolled back.", "type": "boolean" },
+        "wait": { "description": "hold_call: false arms the hold without waiting for the call to arrive.", "type": "boolean" },
         "blocked": { "description": "await_call: wait until the call waits on a lock, not until it is answered.", "type": "boolean" },
         "transaction": { "description": "enqueue via a runner: inside a transaction the caller owns, then committed or rolled back.", "enum": ["commit", "rollback"] },
         "payload": { "description": "corrupt: the task's stored payload, as raw JSON text.", "type": "string" },

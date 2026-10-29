@@ -264,6 +264,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     hold_call: async (a) => {
       const app = `conformance-${String(a.runner ?? 'A')}`;
       recording.holdCall(app, String(a.call));
+      if (a.wait === false) return; // armed for whenever the call comes
       const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
       while (!recording.holding(app)) {
         if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call to hold within ${num(a.timeout_ms) ?? awaitMs} ms`);
