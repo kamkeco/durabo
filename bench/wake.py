@@ -20,6 +20,8 @@ time.time() on one machine, so producer and worker samples compare.
               always-notify (a session holds the arm, so every decision notifies, as today plus
               the try). Rates over each phase's actual elapsed time; medians and paired per-round
               costs against off. E07: wake-ups cost at most 10%.
+  single      one producer, one task per transaction, the three modes in alternating blocks of
+              100 calls: what the decision adds to a commit without contention.
   contention  arming with 8 producers on one queue (one shard, one advisory key) against 8 queues
               on 8 shards, sampling pg_stat_activity's wait events of the producers every 20 ms
               (LWLock:LockManager, Lock:advisory).
@@ -123,9 +125,15 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
     claims: list[tuple[str, float]] = []
     delay = 0.0
     after_work = False
+    stats = {"retry": 0, "locked": 0, "slowest_claim_s": 0.0, "slowest_iteration_s": 0.0}
     barrier.wait()
+    last = time.time()
     while time.time() < stop_at:
+        now = time.time()
+        stats["slowest_iteration_s"] = max(stats["slowest_iteration_s"], round(now - last, 3))
+        last = now
         row = pool.execute(CLAIM, (wid, queue, caps)).fetchone()
+        stats["slowest_claim_s"] = max(stats["slowest_claim_s"], round(time.time() - now, 3))
         if row and row[0] is not None:
             claims.append((str(row[0]), time.time()))
             release()
@@ -152,6 +160,7 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
             delay = 0.0
             wait(min(1.0, stop_at - time.time()))  # the safety poll: 1 s
         else:  # locked, retry: back off, ended early by a notification
+            stats[state] += 1
             base = 0.010 if state == "locked" else random.uniform(0.005, 0.020)
             delay = min(1.0, delay * 2 if delay else base)
             wait(min(delay, stop_at - time.time()))
@@ -160,14 +169,14 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
             after_work = False
             release()
     release()
-    out.put({"claims": claims, "notes": flags["notes"], "handovers": flags["handovers"]})
+    out.put({"claims": claims, "notes": flags["notes"], "handovers": flags["handovers"], "stats": stats})
 
 
 def producer(url: str, queue: str, n: int, max_gap: float, barrier, out) -> None:
     """Enqueues n tasks one at a time, 0 to max_gap s apart; records each commit's time."""
     conn = connect(url, application_name="ripresa-bench-producer")
     barrier.wait()
-    time.sleep(0.5)  # the listeners arm first
+    time.sleep(3)  # the listeners connect, claim and arm first: no sample pays for their start
     commits: list[tuple[str, float]] = []
     for _ in range(n):
         time.sleep(random.uniform(0, max_gap))
@@ -177,7 +186,7 @@ def producer(url: str, queue: str, n: int, max_gap: float, barrier, out) -> None
 
 
 def wake_latency(url: str, queue: str, workers: int, mode: str, n: int, max_gap: float = 0.5) -> dict:
-    stop_at = time.time() + 30 + n * max_gap / 2 * 1.5
+    stop_at = time.time() + 33 + n * max_gap / 2 * 1.5
     procs = [(url, queue, mode, stop_at)] * workers
     _, results = parallel(_dispatch, [("listener", p) for p in procs] + [("producer", (url, queue, n, max_gap))])
     commits = dict(next(r["commits"] for r in results if "commits" in r))
@@ -320,7 +329,7 @@ def mixed(run, url: str, same: bool, n: int) -> None:
     """A busy queue and an idle one, on one shard or two: the idle worker's notifications and latency."""
     with connect(url) as conn:
         busy, idle = queues_on_shards(conn, 2, same) if same else queues_on_shards(conn, 2, False)
-    stop_at = time.time() + 30 + n * 0.25 * 1.5
+    stop_at = time.time() + 33 + n * 0.25 * 1.5
     seconds = stop_at - time.time() - 20
     args = [("enqueuer", (url, busy, 1, seconds))] * 8
     args += [("listener", (url, idle, "arm", stop_at)), ("producer", (url, idle, n, 0.5))]
@@ -329,10 +338,14 @@ def mixed(run, url: str, same: bool, n: int) -> None:
     worker = next(r for r in results if "claims" in r)
     claimed = dict(worker["claims"])
     samples = [(claimed[t] - c) * 1000 for t, c in commits.items() if t in claimed]
+    first = min(commits.values())
+    slowest = sorted(((claimed[t] - c) * 1000, c - first) for t, c in commits.items() if t in claimed)[-5:]
     busy_rate = sum(r["tasks"] for r in results if "tasks" in r) / seconds
     run.record(
         "mixed",
         {"shards": "one" if same else "two"},
+        slowest_ms_at_s=[[round(ms), round(at, 1)] for ms, at in slowest],
+        worker=worker["stats"],
         samples_ms=samples,
         missed=len(commits) - len(samples),
         idle_worker_notifications_per_s=round(worker["notes"] / (n * 0.25 + 30), 1),
@@ -435,6 +448,24 @@ def body(run, url: str, scale: float, only: set[str]) -> None:
     if "throughput" in only:
         modes_compared(run, url, "enq", enq_shard, 1, rounds, 3.0)
         modes_compared(run, url, "enq", enq_shard, 1000, rounds, 4.0)
+    if "single" in only:
+        # One producer, one task per transaction: what the decision adds to each commit, without
+        # 8 producers' contention, in blocks of 100 calls alternating the three modes.
+        per1: dict[str, list[float]] = {"off": [], "arming": [], "always": []}
+        with connect(url) as conn:
+            for _ in range(max(10, int(20 * scale))):
+                for mode in ("off", "arming", "always"):
+                    set_wake(url, mode != "off")
+                    holder = hold_arms(url, [enq_shard]) if mode == "always" else None
+                    for _ in range(100):
+                        t = time.perf_counter()
+                        conn.execute(ENQUEUE, ("enq",)).fetchall()
+                        per1[mode].append((time.perf_counter() - t) * 1000)
+                    if holder is not None:
+                        holder.close()
+        set_wake(url, True)
+        for mode, samples in per1.items():
+            run.record("enqueue_one_producer", {"mode": mode}, samples_ms=samples)
     if "contention" in only:
         for label, queues in (("one shard", one), ("eight shards", eight)):
             rate, waits = phase(url, queues, 1, 5.0, sampler_url=url)
@@ -470,7 +501,7 @@ def body(run, url: str, scale: float, only: set[str]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scale", type=float, default=1.0, help="multiplies samples and rounds")
-    parser.add_argument("--only", default="latency,throughput,contention,pertask,mixed,locked")
+    parser.add_argument("--only", default="latency,throughput,single,contention,pertask,mixed,locked")
     args = parser.parse_args()
     only = set(args.only.split(","))
     params = {"scale": args.scale, "parts": sorted(only)}
