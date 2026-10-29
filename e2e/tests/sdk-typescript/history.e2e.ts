@@ -2,7 +2,7 @@
 // put_checkpoint that reports `stored` without the stored value.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState } from './support.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
 
@@ -47,6 +47,43 @@ test.describe('typescript sdk: unexpected histories', () => {
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@2': 1 });
     expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['suspended', 'succeeded']);
+  });
+
+  // Engine answers (the engine core): a replayed sleep answered `elapsed` is over, and a
+  // put_checkpoint answered `quarantined` stops the attempt.
+  test('a replayed sleep the engine answers elapsed is over: the handler goes on', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    // The claim's `now` an hour early: the SDK thinks the stored wake time is ahead and calls sleep
+    // again, and the engine, whose clock says it's past, answers elapsed.
+    const sig = await db.one<{ args: string; result: string }>(
+      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    );
+    const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
+    const id = await enqueue(db, 'flow', 'repeat', { ms: 1000 }); // x, x, sleep 1 s, x
+    const first = await typescript.worker(WORKER, { name: 'ts-first' });
+    await expect.poll(async () => (await attempts(db, id))[0]?.outcome, { timeout: 10_000 }).toBe('suspended');
+    await first.terminate({ timeoutMs: 15_000 });
+    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
+    await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result.replace(/\)$/, ', now timestamptz)')}
+      language sql security definer set search_path = pg_catalog, ripresa, pg_temp
+      as $$ select c.*, clock_timestamp() - interval '1 hour' from ripresa_v1.claim_unwrapped(${names}) c $$`);
+    const second = await typescript.worker(WORKER, { name: 'ts-second' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'x/done@1': 2, 'x/done@2': 1 });
+    expect((await attempts(db, id)).map((a) => a.outcome)).toEqual(['suspended', 'succeeded']);
+    expect(second.output()).toMatch(/sleep "sleep" at seq 2 is over \(the engine says it woke at /);
+  });
+
+  test("a put_checkpoint the engine answers quarantined (a corrupt stored checkpoint) stops the attempt", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const worker = await typescript.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'slow_first_step', { ms: 1500 });
+    await waitForEffect(fx, id, 's', { phase: 'start' });
+    // Written behind the run's back while its step runs: the step's write meets it (`exists`).
+    await db.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 's', '{\"bad\": 1}', 1, now())", [id]);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ type: 'corrupt_checkpoint', seq: 0, kind: 'step', name: 's' });
+    await worker.waitForLine(/quarantined by the engine: the checkpoint at seq 0 is corrupt/);
+    expect(worker.output()).not.toMatch(/put_checkpoint returned quarantined|failed on attempt/);
+    expect(await fxSummary(fx, id)).toEqual({ 's/start@1': 1 });
   });
 
   test('a sleep checkpoint without a valid wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {

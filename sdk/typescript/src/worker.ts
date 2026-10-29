@@ -225,7 +225,7 @@ export class Worker implements Runtime {
         continue;
       }
       this.#wake.reset();
-      let claimed: number;
+      let claimed: { count: number; more: boolean };
       try {
         claimed = await this.#claim(free, start);
         backoff = 0;
@@ -236,22 +236,26 @@ export class Worker implements Runtime {
         continue;
       }
       start = (start + 1) % this.queues.length;
-      if (claimed >= free) continue; // every slot taken: more may be waiting
+      // Every slot taken, or the engine says more is ready (a claimed row's `more`, from the hot path;
+      // absent before it): claim again at once.
+      if (claimed.count >= free || claimed.more) continue;
       // Every queue gave fewer than asked, so none has more ready now: tick, then wait for a freed
       // slot, the next due time (on the database clock) or the poll interval.
       await this.#wake.wait(await this.#idleTick());
     }
   }
 
-  async #claim(free: number, start: number): Promise<number> {
+  async #claim(free: number, start: number): Promise<{ count: number; more: boolean }> {
     const leases = this.#leases;
-    if (leases === undefined) return 0;
+    if (leases === undefined) return { count: 0, more: false };
     let count = 0;
+    let more = false;
     for (let i = 0; i < this.queues.length && count < free && !this.#stopping; i += 1) {
       const queue = this.queues[(start + i) % this.queues.length] as string;
       const sentUs = monoUs();
       const rows = await this.fetch<Record<string, unknown>>(CLAIM, [this.workerId, queue, JSON.stringify(this.#caps), free - count, this.leaseMs], 0);
       for (const row of rows) {
+        if (row.more === true) more = true;
         const claimed = claimedTask(row);
         const lease = leases.acquire(claimed.taskId, claimed.epoch, claimed.leaseToken, sentUs);
         const expires = row.lease_expires_at instanceof Date ? row.lease_expires_at.getTime() : Number.NaN;
@@ -266,7 +270,7 @@ export class Worker implements Runtime {
       }
       count += rows.length;
     }
-    return count;
+    return { count, more };
   }
 
   async #tick(): Promise<number | null> {
@@ -404,7 +408,7 @@ export class Worker implements Runtime {
    */
   async #endOthers(run: Run, why: string): Promise<boolean> {
     const quiet = run.endOthers(why);
-    if ((await settle(quiet, run.controller.signal, this.abandonAfterMs)).abandoned) {
+    if ((await settle(quiet, run.workSignal, this.abandonAfterMs)).abandoned) {
       this.logger.error(
         `task ${run.taskId}: a step's function ignored its AbortSignal for ${this.abandonAfterMs} ms after ${why}; nothing is written while it runs, and ` +
           (this.stuckHandler === 'exit' ? 'the process will exit (status 70) if it still runs at its lease deadline' : 'it runs on, fenced, with stuckHandler: warn'),

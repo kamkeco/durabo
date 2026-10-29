@@ -82,6 +82,11 @@ export class Run {
    * and the lease isn't renewed for it any more.
    */
   #ending: Abandoned | null = null;
+  /**
+   * Aborted with #ending: the signal of the work other than the handler (step attempts and their
+   * retry delays, with the handler's own signal). Replaced when a sleep turns out over (elapsed).
+   */
+  #work = new AbortController();
   /** A call that ends the attempt (sleep, quarantine, complete...) is being made: only one at a time. */
   #final = false;
 
@@ -146,7 +151,22 @@ export class Run {
   #abandon(why: string): void {
     if (this.#ending !== null) return;
     this.#ending = new Abandoned(this.taskId, `task ${this.taskId}: ${why}; the work it started is aborted`);
-    if (!this.controller.signal.aborted) this.controller.abort(this.#ending);
+    this.#work.abort(this.#ending); // the handler's own signal is spared: it waits for the ending
+    this.#publish();
+  }
+
+  /** The signal step attempts see besides the handler's: aborted when the attempt ends (#abandon). */
+  get workSignal(): AbortSignal {
+    return this.#work.signal;
+  }
+
+  /**
+   * The engine says a replayed sleep is over (`elapsed`): the attempt goes on under its lease, renewed
+   * again, with new durable calls allowed; the work aborted for the sleep stays aborted.
+   */
+  #resume(): void {
+    this.#ending = null;
+    this.#work = new AbortController();
     this.#publish();
   }
 
@@ -472,6 +492,11 @@ export class Run {
         return row.value ?? null;
       case 'conflict':
         return this.diverged(seq, kind, name, null, row.value);
+      case 'quarantined':
+        // The checkpoint stored at seq fails its kind's schema: the engine quarantined the task and
+        // released the lease. Stop like any quarantine; the other work is aborted (stop).
+        this.rt.logger.error(`task ${this.taskId} quarantined by the engine: the checkpoint at seq ${seq} is corrupt`, { taskId: this.taskId, epoch: this.claimed.epoch });
+        throw this.ended(new Quarantined(this.taskId, `task ${this.taskId}: the checkpoint at seq ${seq} is corrupt`));
       case 'lease_lost':
         return this.lose('put_checkpoint');
       default:
@@ -489,8 +514,11 @@ export class Run {
     return row.value;
   }
 
-  /** Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease. */
-  async suspend(seq: number, name: string, wakeAt: string | null, delayMs: number | null): Promise<never> {
+  /**
+   * Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease. Returns
+   * only when the engine answers `elapsed`: a replayed sleep whose wake time has come is over.
+   */
+  async suspend(seq: number, name: string, wakeAt: string | null, delayMs: number | null): Promise<void> {
     this.checkLease();
     this.#takeFinal();
     const previous = this.lease.finishing();
@@ -507,6 +535,12 @@ export class Run {
     switch (row?.status) {
       case 'suspended':
         throw this.ended(new Suspended(id, `task ${id} sleeps until ${row.wake_at?.toISOString() ?? '?'}`));
+      case 'elapsed':
+        this.lease.restore(previous);
+        this.#final = false;
+        this.#resume();
+        this.rt.logger.info(`task ${id}: sleep ${JSON.stringify(name)} at seq ${seq} is over (the engine says it woke at ${row.wake_at?.toISOString() ?? '?'})`, { taskId: id });
+        return;
       case 'cancelled': {
         const flow = new Cancelled(id, `task ${id}: cancelled instead of sleeping (a cancellation was pending)`);
         acknowledged.add(flow);

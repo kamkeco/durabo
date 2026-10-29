@@ -165,7 +165,7 @@ export class Context {
           `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${failure.text}; retrying in ${delay} ms`,
           { taskId: this.taskId, step: name, stack: failure.stack },
         );
-        await abortable(delay, this.signal);
+        await abortable(delay, AbortSignal.any([this.signal, run.workSignal]));
         attempt += 1;
       }
     }
@@ -200,7 +200,9 @@ export class Context {
 
   async #attempt<T>(fn: (call: StepCall) => T | PromiseLike<T>, o: { attempt: number; key: string; timeoutMs: number | undefined }): Promise<T> {
     const local = new AbortController();
-    const signal = AbortSignal.any([this.signal, local.signal]);
+    // The handler's signal, and the attempt's ending (a sleep, the handler settling: Run.workSignal).
+    const stop = AbortSignal.any([this.signal, this.#run.workSignal]);
+    const signal = AbortSignal.any([stop, local.signal]);
     const races: Array<Promise<never>> = [];
     let timer: NodeJS.Timeout | undefined;
     if (o.timeoutMs !== undefined) {
@@ -217,9 +219,9 @@ export class Context {
     // fn is still counted as running until it settles (Run.invoke).
     let onAbort: (() => void) | undefined;
     races.push(new Promise<never>((_, reject) => {
-      onAbort = () => reject(this.signal.reason as unknown);
-      if (this.signal.aborted) onAbort();
-      else this.signal.addEventListener('abort', onAbort, { once: true });
+      onAbort = () => reject(stop.reason as unknown);
+      if (stop.aborted) onAbort();
+      else stop.addEventListener('abort', onAbort, { once: true });
     }));
     let work: Promise<T> | undefined;
     let settled = false;
@@ -229,7 +231,7 @@ export class Context {
       return await Promise.race([work, ...races]);
     } finally {
       clearTimeout(timer);
-      if (onAbort !== undefined) this.signal.removeEventListener('abort', onAbort);
+      if (onAbort !== undefined) stop.removeEventListener('abort', onAbort);
       local.abort(new Error('the step attempt is over'));
       // Given up on while the run goes on (a timeout): it no longer keeps the lease alive (R4).
       if (work !== undefined && !settled && this.#run.halt === null) this.#run.givenUp(work);

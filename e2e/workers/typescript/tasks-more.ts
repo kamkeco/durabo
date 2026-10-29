@@ -114,6 +114,17 @@ export const raceStuck = app.task<Record<string, never>, string>('race_stuck', {
   }
 });
 
+/** A step that takes `ms` (an e2e test writes its checkpoint meanwhile), then a step after it. */
+export const slowFirstStep = app.task<{ ms: number }, string>('slow_first_step', { queue: 'flow' }, async (ctx, p) => {
+  await ctx.step('s', async () => {
+    await fx(ctx, 's', 'start', { fenced: false });
+    await delay(p.ms);
+    return 1;
+  });
+  await ctx.step('after', () => fx(ctx, 'after', 'done', { fenced: false }));
+  return 'done';
+});
+
 /**
  * Returns, on epoch 1, an object whose toJSON (user code the SDK runs to encode the result) writes
  * `marker`, spins the CPU for `ms` without yielding, then writes `<marker>.late` (re-review R3-4).
