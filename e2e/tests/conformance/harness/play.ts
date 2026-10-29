@@ -281,6 +281,28 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         await new Promise((r) => setTimeout(r, 25));
       }
     },
+    // A stored row the engine would never write (review F10, F12), straight into this test's own
+    // database: any CHECK constraint on the column that would refuse it is dropped there first.
+    corrupt: async (a) => {
+      const id = taskId(a.task);
+      const unchecked = async (table: string, column: string): Promise<void> => {
+        const { rows } = await session.query<{ name: string }>(
+          "select conname as name from pg_constraint where conrelid = $1::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ $2",
+          [table, `\\m${column}\\M`]);
+        for (const { name } of rows) await session.query(`alter table ${table} drop constraint "${name.replace(/"/g, '""')}"`);
+      };
+      if (typeof a.payload === 'string') {
+        await unchecked('ripresa.tasks', 'payload');
+        await session.query('update ripresa.tasks set payload = $2::jsonb where id = $1', [id, a.payload]);
+      }
+      if (isObject(a.checkpoint ?? null)) {
+        const c = a.checkpoint as JsonObject;
+        await unchecked('ripresa.checkpoints', 'value');
+        await session.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+          select t.id, $2, $3, $4, $5::jsonb, t.epoch, ripresa.now() from ripresa.tasks as t where t.id = $1
+          on conflict (task_id, seq) do update set value = excluded.value`, [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
+      }
+    },
     tick: async () => {
       await session.query('select * from ripresa_v1.tick()');
     },

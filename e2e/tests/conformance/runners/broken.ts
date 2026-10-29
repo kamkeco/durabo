@@ -139,6 +139,21 @@ const defects: Record<string, new () => SqlRunner> = {
       return super.putStep(lease, s, name, value, signal, op);
     }
   },
+  /**
+   * Decodes stored JSON to doubles and back and refuses nothing, so a number beyond ±(2^53 − 1)
+   * silently changes: the review's decode-unsafe-number (F12), at the runner's decoder.
+   */
+  'decode-unsafe-number': class extends SqlRunner {
+    override decodeStored(text: string): string {
+      return JSON.stringify(JSON.parse(text));
+    }
+  },
+  /** The review's decode-unsafe-number exactly as it wrote it: each claimed payload goes through JSON.parse and JSON.stringify. */
+  'decode-unsafe-payload': class extends SqlRunner {
+    override launch(row: Parameters<SqlRunner['launch']>[0], giveBack?: boolean): void {
+      super.launch({ ...row, payload: JSON.stringify(JSON.parse(row.payload)) }, giveBack);
+    }
+  },
   /** Ignores step timeouts: a body that never returns holds its step until the attempt stops (review F12). */
   'no-step-timeout': class extends SqlRunner {
     override timed<R>(_timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>) {

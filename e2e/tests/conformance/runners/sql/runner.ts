@@ -174,6 +174,32 @@ export function micros(text: string): bigint | undefined {
   return (BigInt(day.getTime()) - BigInt(offset) * 1000n) * 1000n + BigInt((m[7] ?? '').padEnd(6, '0'));
 }
 
+const SAFE = 9_007_199_254_740_991n;
+const NUMBER = /-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?/y;
+
+/**
+ * Whether every number in the JSON text is within ±(2^53 − 1), compared exactly: what every SDK
+ * decodes without changing it (STATUS, numbers). A stored value outside that can't be decoded.
+ */
+export function numbersInProfile(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!;
+    if (c === '"') {
+      for (i++; i < text.length && text[i] !== '"'; i++) if (text[i] === '\\') i++;
+      continue;
+    }
+    if (c !== '-' && (c < '0' || c > '9')) continue;
+    NUMBER.lastIndex = i;
+    const m = NUMBER.exec(text);
+    if (m === null) continue;
+    i += m[0].length - 1;
+    const mantissa = BigInt(m[1]! + (m[2] ?? ''));
+    const exponent = BigInt(m[3] ?? '0') - BigInt((m[2] ?? '').length);
+    if (mantissa !== 0n && (exponent >= 0n ? mantissa * 10n ** exponent > SAFE : mantissa > SAFE * 10n ** -exponent)) return false;
+  }
+  return true;
+}
+
 /** A step checkpoint's envelope, exactly one of {"ok"} and {"error": {type, message}}; undefined if it isn't one. */
 function stepEnvelope(text: string): { ok?: unknown; error?: { type: string; message: string } } | undefined {
   const value = JSON.parse(text) as unknown;
@@ -393,6 +419,9 @@ export class SqlRunner {
       const claimedAt = this.claimTime(row);
       await at('after_claim');
       const stored = await this.loadCheckpoints(lease.taskId);
+      // Step 6: a payload the SDK can't decode exactly quarantines this task, never its batch.
+      const payload = this.decodeStored(row.payload);
+      if (payload === undefined) return await this.undecodablePayload(lease);
       const instructions = this.instructionsFor(row.task);
       let seq = 0;
       const values: Array<[string, string]> = []; // each step's value, live or replayed, for "echo": "steps"
@@ -415,9 +444,10 @@ export class SqlRunner {
         const replay = stored.get(s);
         if (replay !== undefined) {
           if (replay.kind !== 'step' || replay.name !== name) throw new Diverged(s, 'step', name, replay);
-          const value = stepEnvelope(replay.value);
+          const text = this.decodeStored(replay.value);
+          const value = text === undefined ? undefined : stepEnvelope(text);
           if (value === undefined) throw new Undecodable(s, replay);
-          return value.error !== undefined ? { error: value.error, retryable: true, live: false } : { ok: replay.ok ?? 'null', live: false };
+          return value.error !== undefined ? { error: value.error, retryable: true, live: false } : { ok: this.decodeStored(replay.ok ?? 'null')!, live: false };
         }
         await at('before_step', op, name);
         const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
@@ -433,8 +463,11 @@ export class SqlRunner {
           throw error;
         }
         const r = await this.putStep(lease, s, name, `{"ok":${text}}`, abort.signal, op);
+        // The first write wins: on exists, the step's value is the stored one, decoded like a replay's.
+        const ok = r.status === 'exists' ? this.decodeStored(r.ok ?? 'null') : text;
+        if (ok === undefined) throw new Undecodable(s, { kind: 'step', name, value: r.value, ok: r.ok });
         await at('after_checkpoint', op, name);
-        return { ok: r.status === 'exists' ? JSON.stringify((JSON.parse(r.value) as { ok?: unknown }).ok ?? null) : text, live: true };
+        return { ok, live: true };
       };
       for (const [op, ins] of instructions.entries()) {
         const name = typeof ins.name === 'string' ? ins.name : undefined;
@@ -511,7 +544,7 @@ export class SqlRunner {
             if (unreplayed()) return this.unreplayed(lease, seq, stored);
             let result: string;
             try {
-              result = ins.echo === 'payload' ? row.payload
+              result = ins.echo === 'payload' ? payload
                 : ins.echo === 'steps' ? `{${values.map(([n, v]) => `${JSON.stringify(n)}:${v}`).join(',')}}`
                 : (encodeTagged(ins.result, 'result') ?? 'null');
             } catch (error) {
@@ -644,13 +677,13 @@ export class SqlRunner {
    * put_checkpoint for a step, live or a caught failure's. The first write wins: on `exists` the
    * stored value is the step's value. `conflict` throws Conflict, `lease_lost` stops the handler.
    */
-  async putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal, op?: number): Promise<{ status: string; value: string }> {
+  async putStep(lease: Lease, seq: number, name: string, value: string, signal: AbortSignal, op?: number): Promise<{ status: string; value: string; ok: string | null }> {
     if (signal.aborted) throw signal.reason as Error;
     const [taskId, epoch, token] = this.leaseArgs(lease);
-    let row: { status: string; value: string } | undefined;
+    let row: { status: string; value: string; ok: string | null } | undefined;
     try {
-      [row] = await this.call<{ status: string; value: string }>(
-        'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)', [taskId, epoch, token, seq, 'step', name, value]);
+      [row] = await this.call<{ status: string; value: string; ok: string | null }>(
+        "select status, value, value -> 'ok' as ok from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)", [taskId, epoch, token, seq, 'step', name, value]);
     } catch (error) {
       if (sqlstate(error)?.startsWith('22')) throw profileError(error, op); // a step value or error the profile refuses
       throw error;
@@ -690,6 +723,21 @@ export class SqlRunner {
   /** Step 6: a checkpoint the runner can't decode quarantines the task, naming the operation, never the value. */
   async undecodable(lease: Lease, seq: number, stored: StoredCheckpoint): Promise<HandlerOutcome> {
     const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): its stored value can't be decoded` };
+    const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+    return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+  }
+
+  /**
+   * A stored payload or checkpoint value as the handler gets it: JSON text, decoded exactly, or
+   * undefined when the SDK can't decode it without changing it (a number beyond ±(2^53 − 1)).
+   */
+  decodeStored(text: string): string | undefined {
+    return numbersInProfile(text) ? text : undefined;
+  }
+
+  /** Step 6: a payload the runner can't decode quarantines the task, naming no value. */
+  async undecodablePayload(lease: Lease): Promise<HandlerOutcome> {
+    const reason = { type: 'undecodable_checkpoint', message: "the task's payload can't be decoded" };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }

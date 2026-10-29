@@ -268,7 +268,7 @@
       "properties": {
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
-                   "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call",
+                   "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt",
                    "advance_clock", "set_clock", "tick"]
         },
         "runner": { "$ref": "#/$defs/runner" },
@@ -278,6 +278,14 @@
         "task": { "$ref": "#/$defs/alias" },
         "via": { "description": "Which runner's producer API makes the call, or suite for a direct SQL call.", "type": "string" },
         "rollback": { "description": "enqueue via suite: inside a transaction that is rolled back.", "type": "boolean" },
+        "payload": { "description": "corrupt: the task's stored payload, as raw JSON text.", "type": "string" },
+        "checkpoint": {
+          "description": "corrupt: a stored checkpoint, its value as raw JSON text.",
+          "type": "object",
+          "required": ["seq", "kind", "name", "value"],
+          "additionalProperties": false,
+          "properties": { "seq": { "type": "integer", "minimum": 0 }, "kind": { "type": "string" }, "name": { "type": "string" }, "value": { "type": "string" } }
+        },
         "expect": {
           "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status.",
           "anyOf": [{ "type": "object" }, { "type": "string" }]
