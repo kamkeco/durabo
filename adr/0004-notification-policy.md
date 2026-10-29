@@ -15,6 +15,10 @@ Push wake-ups (E07) are hints:
 - no guarantee depends on a notification arriving, arriving once, or arriving at all;
 - a notification that can't be queued fails the transaction that sent it, visibly: the change it announced rolls back with it, and the caller retries as after any failed transaction. E07 stops notifying while the queue is more than half full (`pg_notification_queue_usage()`), which makes this rare but can't rule it out, since the queue can fill between that check and the commit, all the more behind a long caller transaction. If measurements show that isn't enough, E07 decouples notifications from the API transaction (a separate notifier that reads committed changes) rather than let a hint fail real work.
 
+**Result notifications are opt-in per task** (decided after the review's measurements, built on `ws/notify-security`): `NOTIFY` serializes every notifying commit in the cluster, so a completion notifies only a task that asked, through the enqueue option `notify_result` or later through `watch_result(task_id)`. The order that makes it race-free: the client commits its `LISTEN`, then calls `watch_result`, which marks the task under the row lock its completion takes, then reads the task with a fresh snapshot. A completion that committed before the mark is visible to that read; one after it notifies. The result is always read from the database. Wake-up notifications stay as they are until the durable-server measurement says otherwise.
+
+**Accepted for round 3, not built:** wake-ups by idle arming. Producers notify a shard only while one of its workers is armed (idle and listening), so a busy system sends no wake-ups and an idle one is woken at once. It needs no lost wake-up at any isolation level, producers that never block on workers and workers that never wait on producers, a TLA+ model with a broken variant per requirement before its SQL, and a durable-server measurement. Until it lands, wake-ups ship as above, with the per-queue switch.
+
 ## Consequences
 
 - Wake-up latency is low when notifications work, and bounded by the poll interval when they don't.
