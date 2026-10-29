@@ -1,14 +1,16 @@
-"""Transactional steps, idempotency keys and started markers (E08), on queue tx.
+"""Transactional steps, idempotency keys and started markers (E08), on queue tx; the fault test's
+workload, tx_crash, on queue txcrash.
 
 The tests create ``public.tx_ledger (task_id uuid, epoch bigint, n int)`` in the engine's database
-before a worker starts; a transactional step's rows go there, so they count its executions.
+before a worker starts; a transactional step's rows go there, so they count its executions. The
+fault test also creates ``public.tx_trace``, where tx_crash records how far each attempt got.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
-import time
+import random
 from typing import Any
 
 import psycopg
@@ -37,7 +39,9 @@ async def tx_basic(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         if _tried(ctx, "debit") == 1 and p.get("conflict"):
             await conn.execute("do $$ begin raise exception using errcode = '40001', message = 'simulated'; end $$")
         await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
-        row = await (await conn.execute("select count(*) from public.tx_ledger where task_id = %s", (ctx.task_id,))).fetchone()
+        row = await (
+            await conn.execute("select count(*) from public.tx_ledger where task_id = %s", (ctx.task_id,))
+        ).fetchone()
         return {"rows": int(row[0]) if row else -1, "key": ctx.idempotency_key("debit")}
 
     first = await ctx.transaction("debit", debit)
@@ -207,19 +211,36 @@ def reconciled_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
     return {"result": ctx.step("charge", charge, reconcile=reconcile), "epoch": ctx.epoch}
 
 
-@app.task("tx_crash", queue="tx")
+TRACE = "insert into public.tx_trace (task_id, epoch, step, phase, pid) values (%s, %s, %s, %s, %s)"
+_trace_conn: psycopg.AsyncConnection[Any] | None = None
+
+
+async def _trace(ctx: Context, step: int, phase: str) -> None:
+    """Where an attempt of tx_crash is, on a connection of its own (autocommit), so the record
+    stays whatever becomes of the step's transaction: the fault test classifies each kill by it."""
+    global _trace_conn
+    if _trace_conn is None or _trace_conn.closed:
+        _trace_conn = await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True)
+    await _trace_conn.execute(TRACE, (ctx.task_id, ctx.epoch, step, phase, os.getpid()))
+
+
+@app.task("tx_crash", queue="txcrash")
 async def tx_crash(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
-    """The fault test's workload: ``steps`` transactional steps, each writing one row (its index) and
-    returning it; between them nothing else is durable. The harness kills the worker at a random
-    moment, often inside a step's transaction or its commit (``hold`` seconds before returning)."""
+    """The fault test's workload: ``steps`` transactional steps, each writing one row (its index)
+    and returning it, with random pauses inside each transaction and between them (the engine's
+    database adds one at each commit), so that a kill lands before, at or after a commit."""
+    hold = float(p.get("hold", 0.06))
     out: list[int] = []
     for i in range(int(p["steps"])):
 
         async def write(conn: psycopg.AsyncConnection[Any], i: int = i) -> int:
+            await _trace(ctx, i, "start")
             await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, i))
-            if p.get("hold"):
-                time.sleep(float(p["hold"]))  # blocks the loop: a kill lands inside the transaction
+            await asyncio.sleep(random.uniform(0, hold))
+            await _trace(ctx, i, "end")
             return i
 
         out.append(await ctx.transaction(f"write {i}", write))
-    return {"steps": out, "epoch": ctx.epoch}
+        await _trace(ctx, i, "after")
+        await asyncio.sleep(random.uniform(0, hold))
+    return {"steps": out}
