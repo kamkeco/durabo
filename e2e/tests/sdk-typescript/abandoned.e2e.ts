@@ -2,7 +2,7 @@
 // renewed, and code still running at the lease deadline, or 1 s after a suspension, ends the
 // process with status 70 (stuckHandler 'exit').
 
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -134,6 +134,63 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
     await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
     expect(await fxSummary(fx, id)).toEqual({ 'handler/done@1': 1, 'handler/done@2': 1 });
+  });
+
+  // STATUS, user callbacks are user code: an abort listener the SDK fires, and the application's
+  // logger, each count as running while they run. Both cases below run while nothing else of the
+  // attempt does (its handler has settled), so before, the lease thread saw no user code: it kept
+  // renewing the lease, and the callback ran to its late write. A 4 s lease, the callback 12 s.
+  test("an abort listener on a step's signal is user code too: fired as the attempt ends after its handler returned, spinning past the lease ends the process", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(4000), { name: 'ts-listener' });
+    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-listener-')), 'started');
+    const id = await enqueue(db, 'stuck', 'listener_late', { ms: 12_000, marker });
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+
+    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    await typescript.worker(stuck(4000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/start@1': 1, 'handler/start@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
+  test("an abort listener on the handler's signal is user code too: fired when the lease goes after the handler returned, spinning past the lease ends the process", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(4000), { name: 'ts-signal', env: { RIPRESA_DSN: proxy.url } });
+    const dir = mkdtempSync(join(tmpdir(), 'ripresa-signal-'));
+    const [marker, go] = [join(dir, 'started'), join(dir, 'go')];
+    const id = await enqueue(db, 'stuck', 'signal_listener', { ms: 12_000, marker, go });
+    await waitForEffect(fx, id, 'handler', { phase: 'start', attempt: 1 });
+    // The handler returns once renewals hang; the checkpoint of the step failure it survived hangs
+    // too, until the lease is no longer renewed in time and the SDK aborts the handler's signal.
+    proxy.blackhole();
+    writeFileSync(go, 'go');
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+
+    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    proxy.pass();
+    await typescript.worker(stuck(4000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/start@1': 1, 'handler/start@2': 1 });
+  });
+
+  test('a logger is user code too: one spinning past the lease on the record of a quarantine ends the process before a takeover', { timeout: 120_000 }, async ({ db, typescript }) => {
+    const flow = ['--queues', 'flow', '--lease', '4000', '--concurrency', '1', '--poll', '100'];
+    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-logger-')), 'started');
+    const spin = JSON.stringify({ match: 'quarantined: replay diverged', ms: 12_000, marker });
+    const a = await typescript.worker(flow, { name: 'ts-logger', env: { E2E_SPIN_LOG: spin } });
+    // Epoch 1 runs two steps and sleeps; epoch 2 replays one and returns: nondeterminism, logged
+    // once the handler has settled, before the quarantine is written.
+    const id = await enqueue(db, 'flow', 'skip', { steps: 2, replay: 1 });
+    await expect.poll(() => existsSync(marker), { timeout: 20_000, interval: 20 }).toBe(true);
+
+    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    await typescript.worker(flow, { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('quarantined');
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'lost' }, { epoch: 3, outcome: 'quarantined' }]);
+    expect(existsSync(`${marker}.late`)).toBe(false);
   });
 
   test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
