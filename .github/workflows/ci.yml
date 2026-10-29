@@ -255,7 +255,9 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [lint, dco, e2e, tla, bench-gate]
+    # bench-gate isn't required until it has run green on GitHub once: its baseline was measured on
+    # the dev machine's PostgreSQL 17 build (epics/STATUS.md, decisions).
+    needs: [lint, dco, e2e, tla]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
