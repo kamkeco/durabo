@@ -219,6 +219,73 @@ test.describe("tick's E06 jobs on the runner", () => {
     ).toEqual({ promoted: 980, bad: 20, timeouts: 20 });
   });
 
+  test("a tick that times out waits and runs the cascade over 10,000 other tasks plans every statement as index probes, with no sort", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    const task = (series: number, state: string, parent: string | null, n: number) =>
+      `select ${id(series, 'g')}, 'q', 'job', '${state}', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, ${state === 'waiting' ? 1 : 0},
+              $1::timestamptz, ${parent ?? 'null::uuid'}, coalesce(${parent ?? 'null::uuid'}, ${id(series, 'g')}) from generate_series(1, ${n}) as g`;
+    await e.query(
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id)
+       ${task(11, 'ready', null, 10_000)}
+       union all ${task(12, 'waiting', null, 100)}
+       union all ${task(13, 'ready', null, 51)}
+       union all ${task(14, 'ready', id(13, '((g - 1) % 51) + 1'), 300)}`,
+      [T0],
+    );
+    // 100 due waits; a finished parent (the first of series 13) whose 50 children of series 14 the
+    // cascade cancels; 50 abandoned rows, two children each; 100 queue entries.
+    await e.query(
+      `insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+       select ${id(12, 'g')}, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from generate_series(1, 100) as g`,
+      [T0],
+    );
+    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $2, cascade_pending = true where id = ${id(13, '$1::int')}`, [1, T0]);
+    await e.query(
+      `insert into ripresa.abandoned (id, owner_id, children, queued_at)
+       select ${id(15, 'g')}, ${id(13, 'g + 1')}, array[${id(14, 'g + 1 + 51')}, ${id(14, 'g + 1 + 102')}], $1::timestamptz from generate_series(1, 50) as g`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
+       select ${id(14, 'g + 153')}, 'abandoned', ${id(13, '((g + 152) % 51) + 1')}, $1::timestamptz from generate_series(1, 100) as g`,
+      [T0],
+    );
+    // And a parent waiting for all of two children, one finished and one queued: its cancellation
+    // resolves the wait, recording both, in the trigger of the cascade's statement.
+    const [waiter, done, last] = [id(16, '1'), id(16, '2'), id(16, '3')];
+    await e.query(
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, result)
+       values (${waiter}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, null, ${waiter}, null, null),
+              (${done}, 'q', 'job', 'succeeded', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${waiter}, ${waiter}, $1::timestamptz, '1'),
+              (${last}, 'q', 'job', 'ready', $1::timestamptz, '{}', 5, '{"kind": "none"}', 0, $1::timestamptz, ${waiter}, ${waiter}, null, null)`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.waits (task_id, seq, kind, name, epoch, children, mode, created_at)
+       values (${waiter}, 0, 'wait', 'w', 1, array[${done}, ${last}], 'all', $1::timestamptz)`,
+      [T0],
+    );
+    await e.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at) values (${last}, 'abandoned', ${waiter}, $1::timestamptz)`, [T0]);
+    await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.abandoned, ripresa.cancel_queue');
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = '${T0}'`);
+    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
+    // The jobs' statements ran: timeouts, cancellations, expansions, dequeues.
+    const texts = plans.map((p) => p.query.replace(/\s+/g, ' '));
+    for (const what of [
+      'delete from ripresa.waits as w',
+      "state = 'cancelled', finished_at = p_now",
+      'insert into ripresa.cancel_queue',
+      'delete from ripresa.cancel_queue',
+      'insert into ripresa.wait_results',
+    ]) {
+      expect({ what, ran: texts.some((q) => q.includes(what)) }).toEqual({ what, ran: true });
+    }
+    expect(planProblems(plans)).toEqual([]);
+  });
+
   test('held queue entries and abandoned rows whose owners are held starve nothing, and no statement reads more than its bound', { timeout: 180_000 }, async ({
     db,
     sessions,

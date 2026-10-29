@@ -185,13 +185,13 @@ begin
   from ripresa.tasks as t
   where t.id = any (p_ids) and t.state = 'running' and not t.cancel_requested;
   get diagnostics v_requested = row_count;
+  -- Probes by id, whatever the planner thinks of a join with the arrays.
   update ripresa.tasks as t set
     state = 'cancelled', finished_at = p_now,
-    error = jsonb_build_object('type', 'cancelled', 'reason', r.reason, 'message',
-      case r.reason when 'parent_finished' then 'the task''s parent finished first'
-                    else 'the task that started it stopped waiting for it' end)
-  from unnest(p_ids, p_reasons) as r(id, reason)
-  where t.id = r.id and t.state not in ('running', 'succeeded', 'failed', 'cancelled');
+    error = jsonb_build_object('type', 'cancelled', 'reason', p_reasons[array_position(p_ids, t.id)], 'message',
+      case p_reasons[array_position(p_ids, t.id)] when 'parent_finished' then 'the task''s parent finished first'
+                                                  else 'the task that started it stopped waiting for it' end)
+  where t.id = any (p_ids) and t.state not in ('running', 'succeeded', 'failed', 'cancelled');
   get diagnostics v_cancelled = row_count;
   return jsonb_build_object('cancelled', v_cancelled, 'cancel_requested', v_requested);
 end $$;
@@ -240,9 +240,8 @@ begin
           if v_at is null then
             v_parents := v_parents || v_task.parent_id;
             v_left := v_left || case when v_wait.mode = 'first' then 1 else
-              (select count(*)::int from unnest(v_wait.children) as c(id)
-               join ripresa.tasks as ct on ct.id = c.id
-               where ct.state not in ('succeeded', 'failed', 'cancelled')) end;
+              (select count(*)::int from ripresa.tasks as ct
+               where ct.id = any (v_wait.children) and ct.state not in ('succeeded', 'failed', 'cancelled')) end;
             v_at := cardinality(v_parents);
           end if;
           v_left[v_at] := v_left[v_at] - 1;
@@ -278,6 +277,7 @@ declare
   v_keys uuid[];
   v_ids uuid[];
   v_gone uuid[];
+  v_held uuid[];
   v_prefix record;
   v_key uuid;
 begin
@@ -307,10 +307,15 @@ begin
   v_gone := array(select k.id from unnest(v_ids) as k(id)
                   where not exists (select 1 from ripresa.tasks as t where t.id = k.id));
   v_ids := array(select t.id from ripresa.tasks as t where t.id = any (v_ids) order by t.id for no key update skip locked);
-  if cardinality(v_ids) > 0 then
-    v_ids := ripresa.tick_lock_related(v_ids, false, true);
-  end if;
-  v_ids := v_ids || v_gone;
+  -- The parents, as tick_lock_related takes them; a left join rather than its NOT EXISTS under an
+  -- OR, which the planner may hash over all of ripresa.tasks.
+  v_held := array(select p.id from ripresa.tasks as p
+                  where p.id = any (array(select t.parent_id from ripresa.tasks as t
+                                          where t.id = any (v_ids) and t.parent_id is not null))
+                  order by p.id for no key update skip locked);
+  v_ids := array(select t.id from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
+                 where t.id = any (v_ids) and (p.id is null or p.id = any (v_held)))
+           || v_gone;
   o_locked := o_locked - cardinality(v_ids);
   v_ids := array(select k.id from unnest(v_keys) with ordinality as k(id, n) where k.id = any (v_ids) order by k.n);
   v_prefix := ripresa.cancel_prefix(v_ids, p_budget, 1, true);
@@ -527,27 +532,26 @@ as $$
 declare
   v_queued int;
 begin
+  -- Probes by id (lateral), whatever the planner thinks of a join with the arrays.
   with plan as (
     select a.id, a.owner_id, a.children, a.next_idx, k.take
     from unnest(p_rows, p_takes) as k(id, take)
-    join ripresa.abandoned as a on a.id = k.id
+    cross join lateral (select a.* from ripresa.abandoned as a where a.id = k.id) as a
   ), queued as (
     insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
     select t.id, 'abandoned', plan.owner_id, p_now
     from plan
-    cross join lateral unnest(plan.children[plan.next_idx + 1 : plan.next_idx + plan.take]) as c(id)
-    join ripresa.tasks as t on t.id = c.id
-    where t.state not in ('succeeded', 'failed', 'cancelled')
+    cross join lateral (select t.id from ripresa.tasks as t
+                        where t.id = any (plan.children[plan.next_idx + 1 : plan.next_idx + plan.take])
+                          and t.state not in ('succeeded', 'failed', 'cancelled')) as t
     on conflict (task_id) do nothing
     returning 1
   ), moved as (
-    update ripresa.abandoned as a set next_idx = plan.next_idx + plan.take
-    from plan
-    where a.id = plan.id and plan.next_idx + plan.take < cardinality(plan.children)
+    update ripresa.abandoned as a set next_idx = a.next_idx + p_takes[array_position(p_rows, a.id)]
+    where a.id = any (p_rows) and a.next_idx + p_takes[array_position(p_rows, a.id)] < cardinality(a.children)
   ), gone as (
     delete from ripresa.abandoned as a
-    using plan
-    where a.id = plan.id and plan.next_idx + plan.take >= cardinality(plan.children)
+    where a.id = any (p_rows) and a.next_idx + p_takes[array_position(p_rows, a.id)] >= cardinality(a.children)
   )
   select count(*)::int into v_queued from queued;
   return jsonb_build_object('queued', v_queued);
@@ -629,6 +633,7 @@ declare
   v_ab record;
   v_ab_examined int;
   v_queued int;
+  v_quarantined int;
   v_rows uuid[];
   v_takes int[];
   v_res jsonb;
@@ -682,6 +687,7 @@ begin
     v_reasons := array_fill('abandoned'::text, array[cardinality(v_queue.o_items)])
                  || array_fill('parent_finished'::text, array[cardinality(v_kids)]);
     if cardinality(v_ids) > 0 then
+      v_quarantined := v_run.quarantined;
       -- Never a deferred batch to the runner: a queue entry is done with only once (B) dequeues
       -- it, and a child's deferral, due, goes at the end of the pass.
       v_run := ripresa.tick_batch(v_run, v_ids,
@@ -705,11 +711,14 @@ begin
         v_q_after := v_q_before;
         exit;
       end if;
-      v_run.deferred := v_run.deferred + ripresa.tick_defer(11, array(
-          select t.id from ripresa.tasks as t
-          where t.id = any (v_kids) and t.state = 'quarantined' and t.error ->> 'job' = 'cascade'
-            and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = t.id)),
-        p_now, 60000, false, 'quarantined', null, null);
+      if v_run.quarantined > v_quarantined then
+        v_run.deferred := v_run.deferred + ripresa.tick_defer(11, array(
+            select t.id from unnest(v_kids) as k(id)
+            cross join lateral (select t.id, t.state, t.error from ripresa.tasks as t where t.id = k.id) as t
+            where t.state = 'quarantined' and t.error ->> 'job' = 'cascade'
+              and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = t.id)),
+          p_now, 60000, false, 'quarantined', null, null);
+      end if;
     end if;
 
     -- (B) Bookkeeping: the entries (A) handled, unless it set them aside, and the parents done.
