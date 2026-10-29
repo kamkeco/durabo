@@ -115,9 +115,10 @@ class Undecodable extends Error {
   }
 }
 
-/** A step's name, checked before the step takes its number (conformance/runner-protocol.md). */
+/** A step's name and timeout, checked before the step takes its number (conformance/runner-protocol.md). */
 function checkName(ins: Instruction, op: number): string {
   try {
+    if (ins.timeout_ms !== undefined) durationMs(ins.timeout_ms, 'timeout_ms');
     return operationName(ins.name, 'name');
   } catch (error) {
     if (error instanceof ValueProfileError) throw profileError(error, op);
@@ -419,7 +420,8 @@ export class SqlRunner {
           return value.error !== undefined ? { error: value.error, retryable: true, live: false } : { ok: replay.ok ?? 'null', live: false };
         }
         await at('before_step', op, name);
-        const ran = await this.runStepBody(ins, attempt, lease, op, abort.signal); // reports its own effect
+        const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
+        const ran = await this.timed(timeout, name, abort.signal, (signal) => this.runStepBody(ins, attempt, lease, op, signal)); // reports its own effect
         await at('after_effect', op, name);
         if (!('value' in ran)) return { ...ran, live: true };
         // The codec, apart from the body: a value the profile refuses fails the task (OI-12).
@@ -595,13 +597,47 @@ export class SqlRunner {
    * every invocation is counted (review F11). Returns the value it produced, still in the tagged
    * encoding (the codec runs apart from it), or the error it raised.
    */
-  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, _signal?: AbortSignal): Promise<{ value: unknown } | { error: { type: string; message: string }; retryable: boolean }> {
+  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal): Promise<{ value: unknown } | { error: { type: string; message: string }; retryable: boolean }> {
     this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
+    if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) {
+      // A body that never returns by itself: it ends when the step is aborted (its timeout, or the attempt stopping).
+      await new Promise<void>((resolve) => {
+        if (signal === undefined || signal.aborted) resolve();
+        else signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      throw (signal?.reason as Error | undefined) ?? new Error('aborted');
+    }
     const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[] } | undefined;
     if (raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt))) {
       return { error: raises.error, retryable: raises.retryable !== false };
     }
     return { value: ins.returns ?? null };
+  }
+
+  /**
+   * Runs a step's body under its local timeout (review F12), measured on the worker's own clock: a
+   * body still running at `timeoutMs` is aborted, and the step fails with the SDK's `step_timeout`,
+   * retryable like any failure. Without a timeout the body runs until it returns or the attempt stops.
+   */
+  async timed<R>(timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>): Promise<R | { error: { type: string; message: string }; retryable: boolean }> {
+    const step = new AbortController();
+    const stop = (): void => step.abort(attempt.reason);
+    attempt.addEventListener('abort', stop, { once: true });
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const running = body(step.signal);
+      running.catch(() => {}); // settles after a timeout too: nobody waits for it then
+      const timedOut = new Promise<'timeout'>((resolve) => {
+        if (timeoutMs !== undefined) timer = setTimeout(() => resolve('timeout'), timeoutMs);
+      });
+      const first = await Promise.race([running, timedOut]);
+      if (first !== 'timeout') return first;
+      step.abort(new Error('step timeout'));
+      return { error: { type: 'step_timeout', message: `step ${name} ran longer than ${timeoutMs} ms` }, retryable: true };
+    } finally {
+      clearTimeout(timer);
+      attempt.removeEventListener('abort', stop);
+    }
   }
 
   /**

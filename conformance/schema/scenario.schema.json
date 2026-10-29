@@ -172,6 +172,8 @@
               "name": { "type": "string", "minLength": 1 },
               "returns": { "$ref": "#/$defs/value" },
               "raises": { "$ref": "#/$defs/raises" },
+              "timeout_ms": { "description": "The step's local timeout, on the worker's own clock: past it the body is aborted and the step fails with step_timeout.", "$ref": "#/$defs/duration" },
+              "hangs": { "description": "The body never returns by itself (on these attempts, or all when true): it ends when the step is aborted.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
               "caught": { "type": "boolean" },
               "on_attempts": { "$ref": "#/$defs/attempts" }
             }
@@ -196,7 +198,9 @@
                     "op": { "const": "step" },
                     "name": { "type": "string", "minLength": 1 },
                     "returns": { "$ref": "#/$defs/value" },
-                    "raises": { "$ref": "#/$defs/raises" }
+                    "raises": { "$ref": "#/$defs/raises" },
+                    "timeout_ms": { "$ref": "#/$defs/duration" },
+                    "hangs": { "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] }
                   }
                 }
               }

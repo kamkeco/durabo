@@ -139,6 +139,12 @@ const defects: Record<string, new () => SqlRunner> = {
       return super.putStep(lease, s, name, value, signal, op);
     }
   },
+  /** Ignores step timeouts: a body that never returns holds its step until the attempt stops (review F12). */
+  'no-step-timeout': class extends SqlRunner {
+    override timed<R>(_timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>) {
+      return super.timed(undefined, name, attempt, body);
+    }
+  },
   /** Runs one handler at a time whatever its concurrency (review F12). */
   'serial-worker': class extends SqlRunner {
     override async start(...args: Parameters<SqlRunner['start']>): Promise<void> {
