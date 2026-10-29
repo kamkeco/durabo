@@ -1,8 +1,8 @@
 // Occurrence keys (ripresa:schedule:...) and headers (ripresa-schedule, ripresa-fire-at) belong to
 // the engine: producers can't use keys starting `ripresa:` or header names starting `ripresa-`, at
-// any ingress. The schedule's own route checks who holds an occurrence's key, and never waits for
-// a lock on it: a key held by a task that isn't the occurrence drops the occurrence (recorded),
-// and a key another transaction has locked leaves the occurrence due.
+// any ingress. The schedule's own route checks who holds an occurrence's key, and waits at most
+// 10 ms for a lock on it: a key held by a task that isn't the occurrence drops the occurrence
+// (recorded), and a key another transaction has locked or is inserting leaves the occurrence due.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Scheduler, sqlError } from './helpers.ts';
@@ -82,7 +82,7 @@ test.describe('reserved keys and headers', () => {
     expect(await s.fired('held')).toEqual([at(1000), at(2000), at(3000)]);
   });
 
-  test("nor for a writer inserting an occurrence's key by hand: the occurrence stays due until that transaction ends", async ({ db, sessions }) => {
+  test("and at most 10 ms for a writer inserting an occurrence's key by hand: the occurrence stays due until that transaction ends", async ({ db, sessions }) => {
     const s = await Scheduler.open(db, T0);
     await s.put('held', every);
     await s.put('free', every);

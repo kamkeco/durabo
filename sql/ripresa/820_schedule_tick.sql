@@ -156,14 +156,15 @@ end $$;
 -- ripresa-fire-at. Producers can't use that key or those headers (check_enqueue refuses the
 -- prefixes): this route validates the stored definition with check_enqueue as any enqueue is
 -- validated, then adds them, so a definition damaged by hand is refused (and the schedule
--- quarantined) rather than enqueued. It never waits. The key's reservation is locked NOWAIT: one another transaction holds
--- (retention, a task's resume) raises 55P03, and the caller leaves the occurrence due. A missing
--- reservation is made here: only this route makes such keys, and the job's lock runs it one
--- transaction at a time, but a writer inserting the key by hand would make that insert wait on the
--- key's unique index, and other locks may be held by hand too. So the function runs under a 10 ms
--- lock_timeout, whose 55P03 also leaves the occurrence due: long enough for a writer that is
--- committing, short enough that halving a batch down to the held schedule (about eight waits)
--- stays within tick's default budget of 100 ms. Status:
+-- quarantined) rather than enqueued. The key's reservation is locked NOWAIT: one another
+-- transaction holds (retention, a task's resume) raises 55P03, and the caller leaves the
+-- occurrence due. A missing reservation is made here: only this route makes such keys, and the
+-- job's lock runs it one transaction at a time, but a writer inserting the key by hand would make
+-- that insert wait on the key's unique index, and other locks may be held by hand too. So the
+-- function runs under a 10 ms lock_timeout, long enough for a writer that is committing, whose
+-- 55P03 also leaves the occurrence due. It bounds each wait, not the call: a batch halved down to
+-- a held schedule waits about eight times, and the job checks its time budget only between
+-- batches, so such a call runs past that budget by its waits. Status:
 --   created;
 --   existed: the key belongs to this occurrence (its task's headers name this schedule and fire
 --     time), or its reservation outlives a task retention deleted;
