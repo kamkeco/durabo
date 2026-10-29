@@ -7,10 +7,11 @@ stands
 ## Context
 
 ADR 0006 keeps every task in `ripresa.tasks` and deletes a finished task and its history row by
-row once its queue's retention has passed. Measured at 2M finished tasks (docs/design/
-upgrades-and-history.md, B), removing one expired day of 250,000 tasks that way took 376 s and
+row once its queue's retention has passed. Measured on a model of that layout at 2M finished tasks
+(docs/design/upgrades-and-history.md, B), removing one expired day of 250,000 tasks took 376 s and
 1.8 GiB of WAL, its vacuum 42 s and 1.6 GiB more, and the next pass with nothing to delete read
-3,114 buffers (12 ms at the median) until that vacuum ran. E17 asks for the active set kept apart,
+3,114 buffers (12 ms at the median) until that vacuum ran; the real retention job reads 187 buffers
+with nothing due on 10 queues, more with each queue. E17 asks for the active set kept apart,
 finished tasks partitioned by completion time and retained by dropping partitions, and history
 that goes with its task.
 

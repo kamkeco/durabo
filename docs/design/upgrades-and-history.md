@@ -6,9 +6,11 @@ E17 is the last large change to the engine's storage before 1.0. This note settl
 measures it: one section per question of the design round (A to F), the concurrency protocols to
 model in TLA+ before the build, and the decisions needed. Every number comes from a prototype in
 [`research/e17/`](../../research/e17/README.md), named beside it with its result file. They were
-taken on the shared dev machine (8 cores, load average 15 to 20 throughout, PostgreSQL 17.11):
+taken on the shared dev machine (8 cores, load average 16 to 45 during the runs, PostgreSQL 17.11):
 timings on the durable server under the bench lock, behaviour on the test server. They are
-indicative, and ratios between layouts measured back to back mean more than absolute values.
+indicative: buffers, locks and WAL compare well, latencies less so. Nothing here needs more than
+PostgreSQL 15 offers: `DETACH ... CONCURRENTLY` and `client_connection_check_interval` arrived in
+14, and the one setting from 17 (`transaction_timeout`) is advice to operators.
 
 ## Summary
 
