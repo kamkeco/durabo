@@ -58,7 +58,7 @@ Payloads, results, step values and options use a **tagged encoding**, so a scena
 | plain JSON | itself. Plain numbers must be exact as doubles, so every language reads them alike |
 | `{"$int": "9007199254740993"}` | an integer with exactly these digits (the SDK's big integer type) |
 | `{"$float": "NaN"}`, `"Infinity"`, `"-Infinity"`, `"1e400"`, `"9007199254740991.5"` | a floating-point value, written in decimal or as a special value |
-| `{"$timestamp": "2030-01-01T02:00:00+02:00"}` | the SDK's timezone-aware timestamp type, written with Z or an offset and at most millisecond precision, so every language's type holds it exactly. Codecs write it as `ripresa.iso()` does: UTC, six fractional digits, Z (`"2030-01-01T00:00:00.000000Z"`); it reads back as that string |
+| `{"$timestamp": "2030-01-01T02:00:00.123456+02:00"}` | the SDK's timezone-aware timestamp type for values, written with Z or an offset and up to six fractional digits: timestamps inside JSON values carry microseconds (coordinator's decision), so the SDK's value type must hold them exactly. Codecs write it as `ripresa.iso()` does: UTC, six fractional digits, Z (`"2030-01-01T00:00:00.123456Z"`); it reads back as that string |
 | `{"$absent": true}` | as an object member: no such member (JavaScript `undefined`, a missing dict key) |
 | `{"$object": {...}}` | an object taken literally, for keys that start with `$` |
 
@@ -81,6 +81,8 @@ A handler is a list of instructions run in order; a runner maps each onto the SD
 Attempts are claim numbers, that is epochs. The SDK assigns durable sequence numbers itself; scenarios never name them. An operation refused for its arguments takes no number (runner-protocol.md, "Sequence numbers and refused operations").
 
 Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, mapped onto the SDK's millisecond API: integers from 0 to 100 years. NaN, the infinities, negatives and fractions are refused, and an absent option means no deadline.
+
+Typed API arguments are milliseconds too (coordinator's decision): an instant a scenario hands to an SDK's typed API, a sleep's `until` or the enqueue option `run_at`, has at most three fractional digits, so the SDK's own timestamp type (a JavaScript `Date`, a Python `datetime`) holds it exactly; the loader refuses a valid instant with more. Only timestamps inside JSON values carry microseconds.
 
 ## Script
 

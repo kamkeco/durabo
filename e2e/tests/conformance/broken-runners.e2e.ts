@@ -32,6 +32,7 @@ const cases = [
   { defect: 'wrong-rejection-type', what: 'refuses values under the wrong error type', scenario: 'codec/integers-out-of-range', reads: /expected a value_profile rejection, got .*authentication_failed/ },
   { defect: 'accept-invalid-sleep', what: 'accepts an operation it must refuse', scenario: 'timeouts/sleep-durations', reads: /accepted op 0 of t1 attempt 1, which the scenario says must be refused/ },
   { defect: 'nonzero-stop', what: 'exits with a failure code after a graceful stop', scenario: 'shutdown/idle-worker', reads: /not code 0/ },
+  { defect: 'millisecond-timestamps', what: 'drops the microseconds of timestamps inside values', scenario: 'codec/timestamp-values', reads: /t1: payload is .*00\.123000Z","2030-01-01T00:00:00\.000000Z"/ },
   { defect: 'elapsed-ends-attempt', what: "ends the attempt when a repeated sleep is answered elapsed", scenario: 'sleep/wake-time-passes-during-replay', reads: /task t1 is running, not succeeded/ },
   { defect: 'ignore-renew-lost', what: 'runs on after a renewal said its lease was lost', scenario: 'fencing/stale-renewal', reads: /no handler of t1 ending lease_lost/ },
   {

@@ -5,8 +5,8 @@
       "state": "succeeded",
       "epoch": 1,
       "failures": 0,
-      "payload": {"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z"]},
-      "result": {"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z"]},
+      "payload": {"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z","2030-01-01T00:00:00.123456Z","2030-01-01T00:00:00.000001Z"]},
+      "result": {"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z","2030-01-01T00:00:00.123456Z","2030-01-01T00:00:00.000001Z"]},
       "error": null,
       "transitions": [
         "enqueued ready",
@@ -19,12 +19,12 @@
       "checkpoints": [],
       "effects": [],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{},"payload":{"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z"]},"queue":"q","task":"echo"},"result":"created"}
+        {"call":"enqueue","args":{"options":{},"payload":{"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z","2030-01-01T00:00:00.123456Z","2030-01-01T00:00:00.000001Z"]},"queue":"q","task":"echo"},"result":"created"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
         {"call":"checkpoints"},
-        {"call":"complete","lease":"t1@1","args":{"result":{"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z"]}},"result":"ok"}
+        {"call":"complete","lease":"t1@1","args":{"result":{"at":"2030-01-01T00:00:00.000000Z","times":["2030-01-01T00:00:00.123000Z","2030-01-01T00:00:00.001000Z","2030-01-01T00:00:00.123456Z","2030-01-01T00:00:00.000001Z"]}},"result":"ok"}
       ]
     },
     "t2": {
@@ -32,7 +32,7 @@
       "epoch": 2,
       "failures": 1,
       "payload": null,
-      "result": {"stamp":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z"}},
+      "result": {"stamp":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z","micro":"2030-06-15T12:34:56.789012Z"}},
       "error": {"message":"once","type":"flaky"},
       "transitions": [
         "enqueued ready",
@@ -47,7 +47,7 @@
         {"attempt":2,"outcome":"succeeded"}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"stamp","value":{"ok":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z"}},"attempt":1}
+        {"seq":0,"kind":"step","name":"stamp","value":{"ok":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z","micro":"2030-06-15T12:34:56.789012Z"}},"attempt":1}
       ],
       "effects": [
         {"step":"stamp","op":0,"attempt":1}
@@ -58,11 +58,11 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
         {"call":"checkpoints"},
-        {"call":"put_checkpoint","lease":"t2@1","args":{"kind":"step","name":"stamp","seq":0,"value":{"ok":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t2@1","args":{"kind":"step","name":"stamp","seq":0,"value":{"ok":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z","micro":"2030-06-15T12:34:56.789012Z"}}},"result":"stored"},
         {"call":"fail","lease":"t2@1","args":{"error":{"message":"once","type":"flaky"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t2@2"},
         {"call":"checkpoints"},
-        {"call":"complete","lease":"t2@2","args":{"result":{"stamp":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z"}}},"result":"ok"}
+        {"call":"complete","lease":"t2@2","args":{"result":{"stamp":{"at":"2030-06-15T12:34:56.789000Z","epoch":"1970-01-01T00:00:00.000000Z","micro":"2030-06-15T12:34:56.789012Z"}}},"result":"ok"}
       ]
     }
   }

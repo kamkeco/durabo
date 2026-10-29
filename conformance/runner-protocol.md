@@ -69,7 +69,7 @@ The SDK numbers durable operations itself, in program order, and **validates an 
 
 An engine refusal (SQLSTATE class 22, or `22P02` and the other input codes of contract section 1) of an operation that already took its number leaves a gap no replay can reproduce. That is a bug in the SDK's validation, not a value-profile error to recover from: the SQL runner aborts the handler (`aborted`). A value the operation produces rather than takes, such as a step's result, can't be checked before numbering; the profile refusing it fails the task as non-retryable with `value_profile` (normalization.md, rule 3).
 
-Durations are integer milliseconds on the wire. NaN, the infinities, negatives and fractions are refused; an absent option, or JSON `null`, means no deadline. A scenario's `*_ms` goes to the SDK's millisecond API, which must refuse a fraction; an SDK API in other units rounds up to whole milliseconds instead.
+Instants handed to an SDK's typed API (a sleep's `until`, the enqueue option `run_at`) have at most millisecond precision; timestamps inside JSON values (`$timestamp`) carry microseconds, and the SDK's value type must keep all six digits. Durations are integer milliseconds on the wire. NaN, the infinities, negatives and fractions are refused; an absent option, or JSON `null`, means no deadline. A scenario's `*_ms` goes to the SDK's millisecond API, which must refuse a fraction; an SDK API in other units rounds up to whole milliseconds instead.
 
 ## Kill points
 

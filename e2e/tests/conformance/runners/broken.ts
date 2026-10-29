@@ -211,6 +211,19 @@ const defects: Record<string, new () => SqlRunner> = {
       return (await super.sleep(...args)) ?? 'suspended';
     }
   },
+  /** Holds timestamps inside values in a millisecond type, as a JavaScript Date does: their microseconds are lost (review F9). */
+  'millisecond-timestamps': class extends SqlRunner {
+    override enqueue(command: Parameters<SqlRunner['enqueue']>[0]): Promise<void> {
+      const truncate = (v: unknown): unknown => {
+        if (Array.isArray(v)) return v.map(truncate);
+        if (v === null || typeof v !== 'object') return v;
+        const o = v as Record<string, unknown>;
+        if (typeof o.$timestamp === 'string') return { $timestamp: new Date(o.$timestamp).toISOString() };
+        return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, truncate(x)]));
+      };
+      return super.enqueue({ ...command, payload: truncate(command.payload) });
+    }
+  },
   /** Takes a renewal's lost for ok: the handler runs on without its lease (review F6). */
   'ignore-renew-lost': class extends SqlRunner {
     override renewed(r: Running, status: string, sentAt: number): void {

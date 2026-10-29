@@ -154,6 +154,17 @@ export function loadScenario(file: string): Scenario {
       }
     }
   }
+  // Typed API arguments are milliseconds; only timestamps inside values carry microseconds (scenario-format.md).
+  const subMillisecond = (v: Json | undefined): boolean => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{4,}(Z|[+-]\d{2}:\d{2})$/.test(v);
+  for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
+    for (const [k, ins] of (list as JsonObject[]).entries()) {
+      if (subMillisecond(ins.until)) problems.push(`$.handlers.${task}[${k}].until: a typed API argument has at most millisecond precision`);
+    }
+  }
+  for (const [alias, t] of Object.entries(raw.tasks as JsonObject)) {
+    const options = (t as JsonObject).options;
+    if (isObject(options ?? null) && subMillisecond((options as JsonObject).run_at)) problems.push(`$.tasks.${alias}.options.run_at: a typed API argument has at most millisecond precision`);
+  }
   if (problems.length > 0) throw new Error(`${id}:\n  ${problems.join('\n  ')}`);
   const pending = isObject(raw.pending ?? null) ? (raw.pending as JsonObject) : undefined;
   return {
