@@ -284,7 +284,7 @@ class Worker:
                 continue
             self._wake.clear()
             try:
-                claimed = await self._claim(free, start)
+                claimed, more = await self._claim(free, start)
                 backoff = 0.0
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                 backoff = min(max(0.1, backoff * 2), 5.0)
@@ -292,21 +292,24 @@ class Worker:
                 await self._wait(backoff)
                 continue
             start = (start + 1) % len(self.queues)
-            if claimed >= free:
-                continue  # every slot taken: more may be waiting
+            if claimed >= free or more:
+                continue  # every slot taken, or a claim that stopped early: more may be waiting
             # Every queue gave fewer than asked, so none has more ready now: tick, then wait for a
             # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
 
-    async def _claim(self, free: int, start: int) -> int:
+    async def _claim(self, free: int, start: int) -> tuple[int, bool]:
+        """Claims up to ``free`` tasks, queue by queue; returns how many, and whether a claim said
+        it stopped early (``more``), so the next one comes at once."""
         assert self._keeper is not None
-        count = 0
+        count, more = 0, False
         for i in range(len(self.queues)):
             queue = self.queues[(start + i) % len(self.queues)]
             params = (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms)
             rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
             for row in rows:
                 claimed = ClaimedTask.from_row(row)
+                more = more or claimed.more is True
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
@@ -315,7 +318,7 @@ class Worker:
             count += len(rows)
             if count >= free or self._stopping:
                 break
-        return count
+        return count, more
 
     async def _wait(self, timeout: float | None) -> None:
         assert self._wake is not None

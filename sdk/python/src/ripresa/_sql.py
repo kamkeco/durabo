@@ -136,6 +136,9 @@ class ClaimedTask:
     root_id: uuid.UUID | None
     deadline_at: datetime | None
     now: datetime | None  # the database's time at the claim, once the engine returns it
+    # True when the claim stopped early (it skipped its share of locked heads): claim again at once.
+    # Absent (None) until the hot path's claim returns it.
+    more: bool | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ClaimedTask:

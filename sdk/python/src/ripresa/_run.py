@@ -295,10 +295,7 @@ class Run:
                 raise LeaseLost(f"task {self.task_id}: work its handler started still runs at the lease deadline")
             if now >= abort_at:
                 abort_at = now + 0.1
-                for work in lease.pieces():
-                    task = work.task
-                    if work not in keep and task is not None and not task.done():
-                        task.cancel()
+                self._abort(keep)
             if not waited:
                 waited = True
                 wlog.info("task %s: aborting work of the attempt before it ends (%s)", self.task_id, why)
@@ -307,6 +304,32 @@ class Run:
             raise LeaseLost(f"task {self.task_id}: the lease ran out while work its handler started still ran")
         if flush:
             await self.flush(propagated)
+
+    def _abort(self, keep: frozenset[Work]) -> None:
+        """Cancels the tasks of the attempt's pieces outside ``keep``."""
+        for work in self.lease.pieces():
+            task = work.task
+            if work not in keep and task is not None and not task.done():
+                task.cancel()
+
+    def _quarantined_by_engine(self, what: str) -> NoReturn:
+        """The engine found a stored checkpoint corrupt and has already ended the attempt
+        quarantined: the attempt's other work is aborted, and this one stops like any quarantine,
+        with nothing left to report."""
+        message = f"task {self.task_id}: quarantined by the engine: {what} is corrupt"
+        wlog.error("%s", message)
+        here = current()
+        keep: frozenset[Work] = here.line() if here is not None else frozenset()
+        self.ending = (
+            keep,
+            Abandoned(f"task {self.task_id}: the attempt ended (quarantined): this code of it is aborted"),
+        )
+        self.lease.ending = "it is quarantined"
+        self._abort(keep)
+        self.lease.let_go()
+        exc = Quarantined(message)
+        self.halt = exc
+        raise exc
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins), in
@@ -322,21 +345,31 @@ class Run:
             return row["value"]
         if status == "conflict":
             await self.diverged(seq, kind, name, {"note": "another operation holds this seq"})
+        if status == "quarantined":
+            self._quarantined_by_engine(f"the checkpoint at seq {seq}")
         if status == "lease_lost":
             self.lose("put_checkpoint")
         raise RipresaError(f"put_checkpoint returned {status!r}")
 
     async def suspend(
         self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None, line: frozenset[Work]
-    ) -> NoReturn:
+    ) -> None:
         """Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease.
         Other work of the attempt (a step not awaited, a task the handler started) is aborted and
-        ends first, so none of it runs once another worker can resume the task."""
+        ends first, so none of it runs once another worker can resume the task. Returns only when
+        the engine answers ``elapsed``: a replayed sleep whose wake time has come by its clock is
+        over, and the attempt goes on under its lease (the work aborted for it stays aborted)."""
         await self.quiesce("it suspends", line)
         self.check()
         rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms))
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
+        if status == "elapsed":
+            wlog.info("task %s: sleep %r at seq %d is over (the engine says it woke at %s)",
+                      self.task_id, name, seq, row.get("wake_at"))  # fmt: skip
+            self.ending = None
+            self.lease.ending = None  # renewed again
+            return
         if status == "suspended":
             self.lease.let_go()  # the handler has a second to end
             exc: ControlFlow = Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}")
@@ -349,14 +382,7 @@ class Run:
             self.halt = exc
             raise exc
         if status == "quarantined":
-            # The engine found this sleep's stored checkpoint corrupt and has already ended the
-            # attempt quarantined: stop like any quarantine, with nothing left to report.
-            message = f"task {self.task_id}: quarantined by the engine: the checkpoint of sleep {name!r} at seq {seq} is corrupt"
-            wlog.error("%s", message)
-            self.lease.let_go()
-            exc = Quarantined(message)
-            self.halt = exc
-            raise exc
+            self._quarantined_by_engine(f"the checkpoint of sleep {name!r} at seq {seq}")
         if status == "conflict":
             await self.diverged(seq, "sleep", name, {"note": "another operation holds this seq"})
         if status == "lease_lost":

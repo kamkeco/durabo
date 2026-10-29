@@ -175,6 +175,37 @@ test.describe('python sdk: engine answers', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'started/done@1': 1 });
     expect(worker.output()).not.toMatch(/unexpected control flow|sleep returned/);
   });
+
+  test("a step whose checkpoint the engine answers 'quarantined' stops the handler like any quarantine", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'checkpoint_corrupt', { hold: 1.5 });
+    await waitForEffect(fx, id, 'started');
+    // The step's seq (0) now holds a step whose stored value is no step envelope.
+    await db.query(
+      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+       values ($1, 0, 'step', 'slow', '{"not": "an envelope"}', 1, now())`,
+      [id],
+    );
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ type: 'corrupt_checkpoint', seq: 0, kind: 'step' });
+    await worker.waitForLine(/quarantined by the engine: the checkpoint at seq 0 is corrupt/);
+    // The handler caught nothing: the effect after the step never ran.
+    expect(await fxSummary(fx, id)).toEqual({ 'started/done@1': 1 });
+    expect(worker.output()).not.toMatch(/put_checkpoint returned/);
+  });
+
+  test("a replayed sleep the engine answers 'elapsed' is over: the attempt goes on", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'sleep_elapsed', { secs: 5, hold: 6 });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('scheduled');
+    // Due at once, before its wake time, as after an early resume: epoch 2 replays the sleep after
+    // that time, by when the engine's clock says it is over.
+    await db.query('update ripresa.tasks set run_at = now() where id = $1', [id]);
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2', failures: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'started/done@1': 1, 'started/done@2': 1 });
+    await worker.waitForLine(/sleep 'sleep' at seq 0 is over \(the engine says it woke at /);
+  });
 });
 
 test.describe('python sdk: StepError retryability', () => {

@@ -304,6 +304,35 @@ async def sleep_corrupt(ctx: Context, p: dict[str, Any]) -> str:
     return "slept"
 
 
+@app.task("checkpoint_corrupt", queue="flow")
+async def checkpoint_corrupt(ctx: Context, p: dict[str, Any]) -> str:
+    """Its step's function holds until the test has written a corrupt checkpoint at the step's seq:
+    the engine quarantines the task and answers put_checkpoint 'quarantined'. Catching Exception
+    around the step can't run the effect after it."""
+
+    async def slow() -> str:
+        fx(ctx, "started", "done")
+        await asyncio.sleep(float(p.get("hold", 1.5)))
+        return "value"
+
+    try:
+        return await ctx.step("slow", slow)
+    except Exception as exc:  # noqa: BLE001 - what the test checks can't happen
+        fx(ctx, "after", "done", fenced=False)
+        return f"caught {type(exc).__name__}"
+
+
+@app.task("sleep_elapsed", queue="flow")
+async def sleep_elapsed(ctx: Context, p: dict[str, Any]) -> int:
+    """Sleeps. Claimed again before its wake time (the test makes it due early), it holds past that
+    time before replaying the sleep: the engine answers elapsed, and the attempt goes on."""
+    fx(ctx, "started", "done", fenced=False)
+    if ctx.epoch > 1:
+        await asyncio.sleep(float(p["hold"]))
+    await ctx.sleep(float(p["secs"]))
+    return ctx.epoch
+
+
 @app.task("local_nonretryable", queue="flow")
 async def local_nonretryable(ctx: Context, p: dict[str, Any]) -> str:
     """A step raises a NonRetryable whose class is defined in the handler, so it becomes a
