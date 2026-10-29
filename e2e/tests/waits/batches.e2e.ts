@@ -215,6 +215,129 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     }
   });
 
+  test("a batch of the waits job's deferred rows counts each deferral's delete: 75 timeouts and their deferrals, then the rest", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (g: string) => `('00000000-0000-7000-0001-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    // 100 tasks waiting on a message, all due, which the job set aside earlier and are due again.
+    await e.query(
+      `with t as (
+         insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
+         select ${id('g')}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${id('g')}
+         from generate_series(1, 100) as g
+         returning id)
+       insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+       select t.id, 0, 'receive', 'w', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from t`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.tick_deferrals (job, task_id, reason, until)
+       select 10, ${id('g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(1, 100) as g`,
+      [T0],
+    );
+    // Each call, its budget spent, runs one batch: three rows a timeout and the delete of its
+    // deferral, so 75 of them make 300 rows; then the last 25.
+    const timeouts = 'select ripresa.tick_waits(ripresa.now(), clock_timestamp(), 40) as r';
+    for (const [resolved, rows] of [
+      [75, 300],
+      [25, 100],
+    ] as const) {
+      const call = await measured<Job>(e, timeouts);
+      expect(call.rows[0]!.r).toMatchObject({ resolved, batches: 1, errors: 0, quarantined: 0 });
+      expect(call.written).toBe(rows);
+    }
+    expect(await e.query('select 1 from ripresa.tick_deferrals')).toEqual([]);
+  });
+
+  test("a full batch of the cascade keeps its cursor's row within 300: 200 rows of cancellations, 50 parents' flags, 49 rows of abandoned children", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    const task = (series: number, state: string, epoch: number, parent: string | null, pending: boolean, n: number) =>
+      `select ${id(series, 'g')}, 'q', 'job', '${state}', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, ${epoch}, $1::timestamptz,
+              ${parent ?? 'null::uuid'}, ${parent ?? id(series, 'g')}, ${state === 'succeeded' ? '$1::timestamptz' : 'null::timestamptz'}, ${pending}
+       from generate_series(1, ${n}) as g`;
+    // A finished parent (series 1) with 50 children waiting on a message (series 2), four rows each
+    // to cancel (the child, its wait, its checkpoint, its parent's row): (A)'s 200. 49 more finished
+    // parents with nothing to cancel (series 3): with the first, (B)'s 50 flags. Two abandoned rows
+    // (series 5) of two owners (series 4), the older naming 49 open children (series 6), the other
+    // one (series 7): (C) queues as many of them as fit beside the cursor's row.
+    await e.query(
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, cascade_pending)
+       ${task(1, 'succeeded', 0, null, true, 1)}
+       union all ${task(2, 'waiting', 1, id(1, '1'), false, 50)}
+       union all ${task(3, 'succeeded', 0, null, true, 49)}
+       union all ${task(4, 'ready', 0, null, false, 2)}
+       union all ${task(6, 'ready', 0, null, false, 49)}
+       union all ${task(7, 'ready', 0, null, false, 1)}`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, created_at)
+       select ${id(2, 'g')}, 0, 'receive', 'r', 1, 't', $1::timestamptz from generate_series(1, 50) as g`,
+      [T0],
+    );
+    await e.query(
+      `insert into ripresa.abandoned (id, owner_id, children, queued_at)
+       select ${id(5, '1')}, ${id(4, '1')}, array_agg(${id(6, 'g')} order by g), $1::timestamptz from generate_series(1, 49) as g
+       union all
+       select ${id(5, '2')}, ${id(4, '2')}, array[${id(7, '1')}], $1::timestamptz + interval '1 millisecond'`,
+      [T0],
+    );
+    // One batch, its budget spent: 200 + 50 + 48 entries and the older row's update.
+    const call = await measured<Job>(e, SPENT_SQL);
+    expect(call.rows[0]!.r).toMatchObject({ cancelled: 50, parents_done: 50, queued: 48, errors: 0, quarantined: 0, more: true });
+    expect(call.written).toBe(200 + 50 + 48 + 1);
+  });
+
+  test("a failing row's handling runs alone and writes at most 4 rows: a running child whose request can't be written", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.enqueue('q', 'parent', {});
+    const p = await e.claimOne('q', { caps: [CAPS[0]] });
+    const kid = (await spawn(e, p, 0, 's', 'child', {})).child_id as string;
+    expect((await e.claimOne('q', { caps: [CAPS[1]] })).task_id).toBe(kid);
+    expect(await e.complete(p, null)).toBe('ok');
+    // Fault injection in this test's database: the cascade's request to cancel the child raises.
+    await db.query(`create function public.no_request() returns trigger language plpgsql as $$
+      begin raise exception 'injected request fault'; end $$`);
+    await db.query(`create trigger no_request before update on ripresa.tasks for each row
+      when (old.id = '${kid}' and new.cancel_requested and not old.cancel_requested) execute function public.no_request()`);
+    const call = await measured<Job>(e, SPENT_SQL);
+    expect(call.rows[0]!.r).toMatchObject({ cancel_requested: 0, quarantined: 1, deferred: 1, errors: 0 });
+    // The attempt that raised wrote nothing (the trigger refused the row first); the handling wrote
+    // the child's attempt, lease and row (its quarantine) and its deferral, and nothing else ran.
+    expect(call.written).toBe(4);
+    expect(await stateOf(e, kid)).toBe('quarantined');
+  });
+
+  test("a batch with a failing row writes the others' rows once and the failing row's handling on top", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    // A finished parent with 50 open children; cancelling the first, whose id sorts first, raises.
+    await e.query(
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, cascade_pending)
+       select ${id(1, '1')}, 'q', 'job', 'succeeded', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(1, '1')}, $1::timestamptz, true
+       union all
+       select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, '1')}, ${id(1, '1')}, null, false
+       from generate_series(1, 50) as g`,
+      [T0],
+    );
+    const bad = (await e.one<{ id: string }>(`select ${id(2, '1')} as id`)).id;
+    await db.query(`create function public.no_cancel() returns trigger language plpgsql as $$
+      begin raise exception 'injected cancel fault'; end $$`);
+    await db.query(`create trigger no_cancel before update on ripresa.tasks for each row
+      when (old.id = '${bad}' and new.state = 'cancelled') execute function public.no_cancel()`);
+    const call = await measured<Job>(e, SPENT_SQL);
+    expect(call.rows[0]!.r).toMatchObject({ cancelled: 49, quarantined: 1, deferred: 1, errors: 0 });
+    // The batch is halved down to the failing child. Every attempt that raised did so at it, the
+    // first row its statement reached, before writing anything; the 49 others wrote their rows (the
+    // child and its parent's) once, and the failing child's handling its row and its deferral: at
+    // most 4 rows on top of the rolled-back attempts, which pg_stat_xact counts too.
+    expect(call.written - 49 * 2).toBe(2);
+    expect(await stateOf(e, bad)).toBe('quarantined');
+  });
+
   test('a timeout on 1,000 children, and the cancellations it leads to, stay within the bound', async ({ db }) => {
     const e = await Engine.open(db);
     const parent = await e.enqueue('q', 'parent', {});

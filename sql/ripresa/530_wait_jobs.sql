@@ -15,11 +15,15 @@
 --     and owners never starve the rest;
 -- (e) each reports when its next item falls due, deferred, held and skipped work included;
 -- (f) a batch writes at most 300 rows, counting what the triggers write (a cancelled child's
---     parent, its wait and checkpoint, a parent wait the cancellation resolves).
+--     parent, its wait and checkpoint, a parent wait the cancellation resolves) and the job's
+--     bookkeeping: the deferrals it deletes and the cascade's cursor.
 -- The one exception to (f) is a cancellation that resolves its parent's child wait: the child's
 -- final transition and the resolution its trigger performs are one unit, which records up to 1,000
 -- rows (a wait covers at most 1,000 tasks) and writes at most 1,008 in all; it runs alone in its
--- batch, which writes nothing else, the job's cursor included (contract section 9). Nor does an
+-- batch, which writes nothing else, the job's cursor and its deferral included (contract section
+-- 9). A row that fails is no exception: the runner halves its batch down to the row, whose handling
+-- runs alone and writes at most 4 rows (a running task's quarantine: its attempt, lease and row,
+-- then a child's deferral; or an error row and a deferral), never inside a batch's 300. Nor does an
 -- insert wait on another transaction's uncommitted insert or delete of the same key: every unique
 -- key they write is a fresh uuidv7 (abandoned, maintenance_errors) or belongs to a task whose row
 -- the batch holds, and every other writer of that key holds that row until it commits (a
@@ -99,9 +103,10 @@ end $$;
 -- Job 10, waits (405_tick_promote.sql is the template). Due waits come from waits_deadline in
 -- deadline order, locked through their task rows (the lock protocol of 500_waits.sql), at most 100
 -- a batch, admitted by the rows they'll write, 300 at most: three a timeout (the wait, its task,
--- its checkpoint) and a fourth for a child wait's abandoned row, which the cascade expands later
--- however many children it names. Waking a task never finishes it, so no parent is written:
--- nothing related to take.
+-- its checkpoint), a fourth for a child wait's abandoned row, which the cascade expands later
+-- however many children it names, and in the batch of rows it deferred one more each, its
+-- deferral's delete (rule f). Waking a task never finishes it, so no parent is written: nothing
+-- related to take.
 create function ripresa.tick_waits(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -158,14 +163,14 @@ begin
         for no key update of t skip locked);
       exit when cardinality(v_items) = 0;
     end if;
-    -- The prefix within 300 rows, by what each timeout writes (its key); the rest, which this
-    -- transaction holds now, starts the next batch.
+    -- The prefix within 300 rows, by what each timeout writes (its key) and, for a row it deferred,
+    -- its deferral's delete; the rest, which this transaction holds now, starts the next batch.
     v_sel := cardinality(v_items);
     v_rows := 0;
     v_n := 0;
     foreach v_item in array v_items loop
-      exit when v_rows + v_item.key::int > 300;
-      v_rows := v_rows + v_item.key::int;
+      exit when v_rows + v_item.key::int + case when v_pass = 0 then 1 else 0 end > 300;
+      v_rows := v_rows + v_item.key::int + case when v_pass = 0 then 1 else 0 end;
       v_n := v_n + 1;
     end loop;
     v_items := v_items[1:v_n];
@@ -476,12 +481,12 @@ end $$;
 -- parent), so once it's held here the insert can't wait on an uncommitted entry for the same task.
 -- A row whose owner another transaction holds is passed over whole, its next_idx unchanged, and
 -- stays due, as is one whose owner the job set aside; an owner that's gone leaves nobody else to
--- queue its children. At most one row per owner and 50 rows written a batch: each child queued and
--- each row's update or delete. Returns the plan, by owner (the runner's ids, which a failure defers):
+-- queue its children. At most one row per owner and p_room rows written a batch: each child queued
+-- and each row's update or delete. Returns the plan, by owner (the runner's ids, which a failure defers):
 -- the row and how many of its children each takes, the cursor (o_last_at, o_last_id) and whether
 -- the sweep reached the end.
 create function ripresa.cascade_abandoned(
-  p_after_at timestamptz, p_after_id uuid, p_owners uuid[], p_clear boolean,
+  p_after_at timestamptz, p_after_id uuid, p_owners uuid[], p_clear boolean, p_room int,
   out o_owners uuid[], out o_rows uuid[], out o_takes int[], out o_due timestamptz,
   out o_examined int, out o_locked int, out o_last_at timestamptz, out o_last_id uuid, out o_end boolean)
 language plpgsql
@@ -536,9 +541,9 @@ begin
       -- Its owner is held.
       o_locked := o_locked + 1;
     else
-      -- One row per owner, within the batch's 50 rows; a row stopped at starts the next batch, as
-      -- does one partly queued.
-      exit when v_owner = any (o_owners) or v_planned >= 49;
+      -- One row per owner, within the batch's p_room rows; a row stopped at starts the next batch,
+      -- as does one partly queued.
+      exit when v_owner = any (o_owners) or v_planned >= p_room - 1;
       select a.children, a.next_idx into v_children, v_next from ripresa.abandoned as a where a.id = v_item.id;
       v_todo := greatest(cardinality(v_children) - v_next, 0);
       -- Admitted by the rows it will write (rule f): an entry for each next child still open, none
@@ -549,7 +554,7 @@ begin
       cross join lateral (select 1 from ripresa.tasks as t
                           where t.id = c.id and t.state not in ('succeeded', 'failed', 'cancelled') offset 0) as t
       order by c.n
-      offset 49 - v_planned limit 1;
+      offset p_room - 1 - v_planned limit 1;
       v_take := coalesce(v_take, v_todo);
       select count(*)::int into v_open
       from unnest(v_children[v_next + 1 : v_next + v_take]) as c(id)
@@ -677,16 +682,20 @@ end $$;
 -- Job 11, cascade (ownership; 405_tick_promote.sql is the template). A final task with children
 -- (cascade_pending) has its open children cancelled; they become final parents in turn, so each
 -- batch takes the next level and a tree of any depth is cancelled iteratively, never by recursion.
--- It also expands abandoned children into cancel_queue and drains it. Each batch, within 300 rows:
+-- It also expands abandoned children into cancel_queue and drains it. Each batch, within 300 rows,
+-- its bookkeeping included (rule f):
 -- (A) cancellations, one statement a slice, quarantining a task that can't be cancelled: queue
 --     entries first (at most 33), so that one whose cancellation resolves a wait over the bound
---     starts its batch and runs alone, then children of final parents within what's left of 200;
+--     starts its batch and runs alone, then children of final parents within what's left of 200,
+--     less, in a batch of the rows it deferred, one row per deferral it took: whichever part
+--     handles a row deletes its deferral, and the end of the batch those of the rest;
 -- (B) bookkeeping, reported and deferred when it fails, never quarantined: the entries (A) handled
 --     are dequeued (counted in (A)), and up to 50 parents with nothing left to cancel lose their
 --     flag;
--- (C) up to 50 rows of abandoned children queued, reported and deferred by owner when it fails.
--- A child the job quarantined stays open, so it's set aside for a minute rather than tried in
--- every batch.
+-- (C) up to 49 rows of abandoned children queued, reported and deferred by owner when it fails;
+-- and the cursor's row, which the job writes after its last batch.
+-- A child the job quarantined stays open, so its handling, which runs alone, sets it aside for a
+-- minute rather than letting every batch try it.
 create function ripresa.tick_cascade(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -722,6 +731,7 @@ declare
   v_ab_examined int;
   v_queued int;
   v_quarantined int;
+  v_room int;
   v_rows uuid[];
   v_takes int[];
   v_res jsonb;
@@ -749,19 +759,20 @@ begin
     v_pass := v_pass + 1;
     continue when v_deferred and cardinality(v_due) = 0;
 
-    -- (A) Cancellations.
+    -- (A) Cancellations, within 200 rows less the deferrals a batch of deferred rows deletes.
+    v_room := 200 - case when v_deferred then cardinality(v_due) else 0 end;
     v_q_before := v_q_after;
     if v_deferred then
-      v_queue := ripresa.cascade_queue(null, v_due, true, 200);
+      v_queue := ripresa.cascade_queue(null, v_due, true, v_room);
     elsif not v_q_done then
-      v_queue := ripresa.cascade_queue(v_q_after, null, v_clear and v_run.deferred + v_run.locked = 0, 200);
+      v_queue := ripresa.cascade_queue(v_q_after, null, v_clear and v_run.deferred + v_run.locked = 0, v_room);
       v_q_done := v_queue.o_end;
       v_q_after := case when v_queue.o_end then '00000000-0000-0000-0000-000000000000' else v_queue.o_last end;
     else
-      v_queue := ripresa.cascade_queue(null, '{}', true, 200);
+      v_queue := ripresa.cascade_queue(null, '{}', true, v_room);
     end if;
     v_run.locked := v_run.locked + v_queue.o_locked;
-    v_alone := v_queue.o_rows > 200;
+    v_alone := v_queue.o_rows > v_room;
     v_victims := case when v_alone then '{}'
                       else ripresa.cascade_victims(case when not v_deferred then v_frontier end,
                                                    case when v_deferred then v_due end,
@@ -769,13 +780,12 @@ begin
     -- A task both queued and a child of a final parent is cancelled once, as a queue entry.
     v_victims := array(select i from unnest(v_victims) as i
                        where i.id <> all (array(select q.id from unnest(v_queue.o_items) as q)));
-    v_prefix := ripresa.cancel_prefix(array(select i.id from unnest(v_victims) as i), 200 - v_queue.o_rows, 0, false);
+    v_prefix := ripresa.cancel_prefix(array(select i.id from unnest(v_victims) as i), v_room - v_queue.o_rows, 0, false);
     v_kids := v_prefix.o_ids;
     v_ids := array(select i.id from unnest(v_queue.o_items) as i) || v_kids;
     v_reasons := array_fill('abandoned'::text, array[cardinality(v_queue.o_items)])
                  || array_fill('parent_finished'::text, array[cardinality(v_kids)]);
     if cardinality(v_ids) > 0 then
-      v_quarantined := v_run.quarantined;
       -- Never a deferred batch to the runner: a queue entry is done with only once (B) dequeues
       -- it, and a child's deferral, due, goes at the end of the pass.
       v_run := ripresa.tick_batch(v_run, v_ids,
@@ -792,20 +802,19 @@ begin
           when serialization_failure or deadlock_detected then raise;
           when others then
             if ripresa.tick_error_kind(sqlstate) = 'fatal' then raise; end if;
+            v_quarantined := v_run.quarantined;
             v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
+            -- A child it quarantined (its row alone, the batch halved down to it) stays open: its
+            -- handling sets it aside for a minute, after its quarantine.
+            if v_run.quarantined > v_quarantined and v_reasons[v_run.lo] = 'parent_finished' then
+              v_run.deferred := v_run.deferred + ripresa.tick_defer(11, array[v_run.ids[v_run.lo]],
+                p_now, 60000, false, 'quarantined', null, null);
+            end if;
         end;
       end loop;
       if v_run.more then
         v_q_after := v_q_before;
         exit;
-      end if;
-      if v_run.quarantined > v_quarantined then
-        v_run.deferred := v_run.deferred + ripresa.tick_defer(11, array(
-            select t.id from unnest(v_kids) as k(id)
-            cross join lateral (select t.id, t.state, t.error from ripresa.tasks as t where t.id = k.id offset 0) as t
-            where t.state = 'quarantined' and t.error ->> 'job' = 'cascade'
-              and (select d.task_id from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = t.id) is null),
-          p_now, 60000, false, 'quarantined', null, null);
       end if;
     end if;
 
@@ -820,7 +829,8 @@ begin
                    select p.id from unnest(v_parents) as p);
     if cardinality(v_ids) > 0 then
       v_run.quarantines := false;
-      v_run := ripresa.tick_batch(v_run, v_ids, (select min(p.due) from unnest(v_parents) as p), v_deferred);
+      -- A unit that ran alone keeps its deferral, which a later batch deletes: it writes nothing else.
+      v_run := ripresa.tick_batch(v_run, v_ids, (select min(p.due) from unnest(v_parents) as p), v_deferred and not v_alone);
       loop
         v_run := ripresa.tick_next(v_run);
         exit when v_run.lo is null;
@@ -847,14 +857,14 @@ begin
     if not v_alone then
       v_a_before := row(v_a_at, v_a_id, null);
       if v_deferred then
-        v_ab := ripresa.cascade_abandoned(null, null, v_due, true);
+        v_ab := ripresa.cascade_abandoned(null, null, v_due, true, 49);
       elsif not v_a_done then
-        v_ab := ripresa.cascade_abandoned(v_a_at, v_a_id, null, v_clear and v_run.deferred + v_run.locked = 0);
+        v_ab := ripresa.cascade_abandoned(v_a_at, v_a_id, null, v_clear and v_run.deferred + v_run.locked = 0, 49);
         v_a_done := v_ab.o_end;
         v_a_at := case when v_ab.o_end then '-infinity' else v_ab.o_last_at end;
         v_a_id := case when v_ab.o_end then '00000000-0000-0000-0000-000000000000'::uuid else v_ab.o_last_id end;
       else
-        v_ab := ripresa.cascade_abandoned(null, null, '{}', true);
+        v_ab := ripresa.cascade_abandoned(null, null, '{}', true, 49);
       end if;
       v_ab_examined := v_ab.o_examined;
       v_run.locked := v_run.locked + v_ab.o_locked;
@@ -897,10 +907,10 @@ begin
                                cross join lateral (select t.cascade_pending, t.state from ripresa.tasks as t
                                                    where t.id = k.id offset 0) as t
                                where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')), '{}');
-    if v_deferred then
+    if v_deferred and not v_alone then
       -- Deferred rows due again that no part took (gone from its work, or held) are done with: the
-      -- selectors find them again while they still have work. Each is probed by its key (rule g):
-      -- tick_deferrals_due's range would read every due deferral.
+      -- selectors find them again while they still have work. (A) kept a row for each. Each is
+      -- probed by its key (rule g): tick_deferrals_due's range would read every due deferral.
       delete from ripresa.tick_deferrals as d
       where d.job = 11 and d.task_id = any (array(
         select k.id from unnest(v_due) as k(id)
