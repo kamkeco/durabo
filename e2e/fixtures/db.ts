@@ -236,6 +236,8 @@ interface Lease {
   recovering?: Promise<void> | undefined;
   /** Why the lease is lost for good: whatever uses the database must fail with this. */
   lost?: Error;
+  /** Called once, when the lease is lost for good: what fences the handles that can't await ensureLeased. */
+  readonly onLost: Set<(lost: Error) => void>;
 }
 
 const leases = new Map<string, Lease>();
@@ -317,6 +319,13 @@ function loseLease(lease: Lease, why: string): void {
   );
   if (leases.get(lease.name) === lease) leases.delete(lease.name);
   console.error(lease.lost.message);
+  for (const fence of lease.onLost) {
+    try {
+      fence(lease.lost);
+    } catch {
+      // A fence that fails leaves the others to run.
+    }
+  }
 }
 
 /** The oid of database `name`, or undefined when there is none. */
@@ -349,7 +358,7 @@ async function takeLease(name: string): Promise<Lease> {
     const taken = leaseConnection().then(async (client) => {
       await client.query('select pg_advisory_lock_shared($1::int, hashtext($2))', [LEASE_NAMESPACE, name]);
     });
-    lease = { name, count: 0, taken };
+    lease = { name, count: 0, taken, onLost: new Set() };
     leases.set(name, lease);
   }
   lease.count += 1;
@@ -708,7 +717,12 @@ export interface TestDb {
   readonly url: string;
   /** A direct connection URL for this database, never through the pooler: what the test's own connections use. */
   readonly directUrl: string;
-  /** A small pool for ordinary queries. */
+  /**
+   * A small pool for ordinary queries, fenced like db.query: acquiring a connection (pool.query and
+   * pool.connect) waits while a lost lease connection is being replaced, and fails once the lease is
+   * lost for good; then the pool is ended, its checked-out connections are cut, and acquisitions
+   * still waiting fail at once. Clients built from `url` or `directUrl` can't be fenced (below).
+   */
   readonly pool: pg.Pool;
   /** Runs one statement on the pool and returns its rows. */
   query<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[], options?: QueryOptions): Promise<R[]>;
@@ -770,6 +784,42 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   pool.on('acquire', (client) => checkedOut.add(client));
   pool.on('release', (_error, client) => checkedOut.delete(client));
   pool.on('remove', (client) => checkedOut.delete(client as pg.PoolClient));
+  // The pool is fenced like the other handles. pg-pool's query() acquires through this.connect, so
+  // fencing connect fences both: an acquisition waits while the lease is taken back and fails once
+  // it's lost, and the lease lost while it waits for a connection fails it at once (a connection
+  // that comes later is closed). A lost lease also ends the pool and cuts what is checked out.
+  const acquire = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
+  const waitingForPool = new Set<(lost: Error) => void>();
+  const fencedConnect = async (): Promise<pg.PoolClient> => {
+    await ensureLeased(lease);
+    const connecting = acquire();
+    return new Promise<pg.PoolClient>((resolve, reject) => {
+      const fail = (lost: Error): void => {
+        reject(lost);
+        connecting.then(
+          (late) => late.release(true),
+          () => {},
+        );
+      };
+      waitingForPool.add(fail);
+      void connecting.then(resolve, reject).finally(() => waitingForPool.delete(fail));
+    });
+  };
+  type Done = (release?: unknown) => void;
+  pool.connect = ((callback?: (error: Error | undefined, client: pg.PoolClient | undefined, done: Done) => void) => {
+    const connected = fencedConnect();
+    if (callback === undefined) return connected;
+    connected.then(
+      (client) => callback(undefined, client, (release?: unknown) => client.release(release as boolean | Error | undefined)),
+      (error: Error) => callback(error, undefined, () => {}),
+    );
+    return undefined;
+  }) as unknown as typeof pool.connect;
+  lease.onLost.add(() => {
+    for (const client of checkedOut) destroySocket(client);
+    for (const fail of [...waitingForPool]) fail(lease.lost as Error);
+    if (!(pool as unknown as { ending?: boolean }).ending) pool.end().catch(() => {});
+  });
   const sessions = new Set<pg.Client>();
 
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {

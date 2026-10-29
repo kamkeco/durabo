@@ -51,6 +51,11 @@ dropped. Teardown checks the database and drops it on the lease connection itsel
 can take the lease between the check and the drop, and a lease connection lost in between can't
 send the drop at all: the drop is never sent from any other connection. When the connection is
 lost after the drop was sent, whether it ran is unknown: teardown fails, and doesn't send it again.
+`db.pool` is fenced the same way: acquiring a connection (`pool.query`, `pool.connect`) waits while
+the leases are taken back and fails once the lease is lost; a lost lease ends the pool, cuts the
+connections checked out, and fails at once the acquisitions still waiting. A client you build
+yourself from `db.url` or `db.directUrl`, like every process under test, connects by name, and the
+harness can't revoke it: after a lost lease it may reach whatever database has that name by then.
 
 ## Layout
 

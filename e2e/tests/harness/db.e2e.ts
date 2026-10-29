@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import pg from 'pg';
 
-import { ADMIN_URL, cleanupStaleDatabases } from '../../fixtures/db.ts';
+import { ADMIN_URL, cleanupStaleDatabases, urlFor } from '../../fixtures/db.ts';
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { rejection, waitUntil, within } from '../../support/wait.ts';
@@ -233,6 +233,48 @@ test('a run whose database was replaced while its lease connection was cut fails
     expect(await owner.waitForExit()).toEqual({ code: 0, signal: null });
     // The database under that name now isn't the owner's, and the owner left it alone.
     expect(await databaseExists(name)).toBe(true);
+  } finally {
+    if (owner.running) await owner.kill();
+    await asAdmin(`drop database if exists "${name}" with (force)`);
+  }
+});
+
+test('a lost lease ends the pool: an acquisition waiting fails at once, and no later pool use reaches the replacement', async ({ procs }) => {
+  const owner = await procs.node('owner', LEASE_OWNER, [], { ready: 'ready', stdin: true });
+  const name = /^ready (\S+)$/m.exec(owner.output('out'))?.[1] as string;
+  try {
+    // Every pool connection checked out, and a ninth acquisition waiting for one.
+    owner.write('fill\n');
+    const filled = await owner.waitForLine('filled');
+    owner.pause();
+    await cutLeaseConnection(name);
+    await asAdmin(`drop database "${name}" with (force)`);
+    await asAdmin(`create database "${name}"`);
+
+    owner.resume();
+    await owner.waitForLine(`lost the lease on database ${name} when its lease connection was cut, and the database was dropped and another created under its name`);
+    const lost = new RegExp(`error e2e: lost the lease on database ${name} `);
+    // Before its connect timeout (10 s): at once.
+    const ninth = await owner.waitForLine(/^ninth (ok|error .*)$/, { timeoutMs: 5_000, after: filled.seq + 1 });
+    expect(ninth.text).toMatch(lost);
+    let after = ninth.seq + 1;
+    for (const order of ['pool', 'connect']) {
+      owner.write(`${order}\n`);
+      const answer = await owner.waitForLine(/^(ok|error .*)$/, { after });
+      expect(`${order}: ${answer.text}`).toMatch(new RegExp(`^${order}: ${lost.source}`));
+      after = answer.seq + 1;
+    }
+    owner.write('drop\n');
+    expect((await owner.waitForLine(/^(dropped|error .*)$/, { after })).text).toMatch(lost);
+    expect(await owner.waitForExit()).toEqual({ code: 0, signal: null });
+    // Nothing reached the database that has the name now.
+    const replacement = new pg.Client({ connectionString: urlFor(name) });
+    await replacement.connect();
+    try {
+      expect((await replacement.query("select to_regclass('public.foreign_write') as t")).rows).toEqual([{ t: null }]);
+    } finally {
+      await replacement.end();
+    }
   } finally {
     if (owner.running) await owner.kill();
     await asAdmin(`drop database if exists "${name}" with (force)`);
