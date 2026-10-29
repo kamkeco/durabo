@@ -1,0 +1,153 @@
+-- Job 40, flow (contract sections 8 and 9): admission's backstop, and the outstanding counts.
+--
+-- A held task waits for a slot of the limit that holds it. The transaction that frees a slot admits
+-- one (T21), but a claim that parked a task while a slot was freeing commits after the freer looked
+-- (FlowSlots!NeverStranded), and so does a claim that found no token because another claim had it
+-- locked and then rolled back. So the job visits the limits that hold tasks, from where it stopped,
+-- and admits as many as each has free tokens beyond the tasks it admitted that no claim has taken
+-- yet; the tasks of a limit that no longer exists are all admitted. A visit costs two index probes
+-- for a limit without room. Then it folds each queue's outstanding-count rows into one.
+
+-- Where the visit of the limits stopped: the last limit id done, -1 to start over.
+create table ripresa.flow_sweep (
+  one boolean primary key default true check (one),
+  after_key bigint not null default -1
+);
+insert into ripresa.flow_sweep default values;
+
+-- flow's set-based statement for one slice: held tasks ready again (T21), at the fence time; those
+-- of a limit that no longer exists wait for nothing.
+create function ripresa.flow_admit_rows(p_ids uuid[], p_now timestamptz) returns int
+language plpgsql
+as $$
+declare
+  v_n int;
+begin
+  update ripresa.tasks as t set
+    state = 'ready', run_at = p_now,
+    held_by = case when exists (select 1 from ripresa.flow_keys as k where k.id = t.held_by) then t.held_by end
+  where t.id = any (p_ids) and t.state = 'held';
+  get diagnostics v_n = row_count;
+  return v_n;
+end $$;
+
+-- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
+-- at once. Returns the rows removed.
+create function ripresa.flow_fold_counts() returns int
+language plpgsql
+as $$
+declare
+  v_queue text := '';
+  v_rows tid[];
+  v_sum bigint;
+  v_folded int := 0;
+begin
+  loop
+    select c.queue into v_queue from ripresa.flow_counts as c where c.queue > v_queue
+    order by c.queue limit 1;
+    exit when not found;
+    if (select count(*) from (select 1 from ripresa.flow_counts as c where c.queue = v_queue limit 2) as x) > 1 then
+      select array_agg(x.ctid), sum(x.n) into v_rows, v_sum from (
+        select c.ctid, c.n from ripresa.flow_counts as c where c.queue = v_queue
+        order by c.queue, c.id limit 100 for update skip locked) as x;
+      if cardinality(v_rows) > 1 then
+        update ripresa.flow_counts as c set n = v_sum where c.ctid = v_rows[1];
+        delete from ripresa.flow_counts as c where c.ctid = any (v_rows[2:]);
+        v_folded := v_folded + cardinality(v_rows) - 1;
+      end if;
+    end if;
+  end loop;
+  return v_folded;
+end $$;
+
+create function ripresa.tick_flow(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
+returns jsonb
+language plpgsql
+as $$
+declare
+  v_run ripresa.tick_run := ripresa.tick_start(40, 'flow', p_subxacts, true, p_now, '{"admitted": 0}');
+  v_items ripresa.tick_item[];
+  v_ids uuid[];
+  v_after bigint;
+  v_key bigint;
+  v_room int;
+  v_admitted int;
+  v_clear boolean := ripresa.tick_deferred_next(40) is null;
+  v_pass int := 0;
+  v_done boolean := false;
+begin
+  if not ripresa.tick_lock(40) then
+    return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
+  end if;
+  select s.after_key into v_after from ripresa.flow_sweep as s where s.one for update;
+  loop
+    if v_pass = 0 then
+      v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(40, p_now, 500) end;
+      v_items := array(select row(t.run_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
+                       where t.id = any (v_ids) and t.state = 'held' order by t.id for no key update skip locked);
+    else
+      exit when v_done;
+      if v_pass > 1 and clock_timestamp() >= p_budget_end then
+        v_run.more := true;
+        exit;
+      end if;
+      -- The next limits that hold tasks, after the cursor, and up to 500 of their held tasks that
+      -- fit: an index probe on tasks_held per limit, past the deferred rows, without waiting.
+      v_items := '{}';
+      loop
+        select t.held_by into v_key from ripresa.tasks as t
+        where t.state = 'held' and t.held_by > v_after order by t.held_by limit 1;
+        if not found then
+          v_done := true;
+          exit;
+        end if;
+        if exists (select 1 from ripresa.flow_keys as k where k.id = v_key) then
+          select count(*) into v_admitted from (
+            select 1 from ripresa.tasks as t where t.state = 'ready' and t.held_by = v_key limit 1000) as a;
+          select count(*) - v_admitted into v_room from (
+            select 1 from ripresa.flow_free as f where f.key_id = v_key limit v_admitted + 500) as f;
+        else
+          v_room := 500;
+        end if;
+        v_room := least(v_room, 500 - cardinality(v_items));
+        if v_room > 0 then
+          v_items := v_items || array(
+            select row(h.run_at, h.id, null)::ripresa.tick_item from ripresa.tasks as h
+            where h.state = 'held' and h.held_by = v_key
+              and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
+                                          where d.job = 40 and d.task_id = h.id))
+            order by h.claim_rank, h.run_at, h.id
+            limit v_room
+            for no key update skip locked);
+        end if;
+        exit when cardinality(v_items) >= 500;
+        v_after := v_key;
+      end loop;
+      if v_done then
+        v_after := -1;
+      end if;
+    end if;
+    v_pass := v_pass + 1;
+    continue when cardinality(v_items) = 0;
+    -- An admission touches only the task row.
+    v_run := ripresa.tick_batch(v_run, array(select i.id from unnest(v_items) as i),
+      (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    loop
+      v_run := ripresa.tick_next(v_run);
+      exit when v_run.lo is null;
+      begin
+        v_run := ripresa.tick_ok(v_run, jsonb_build_object('admitted',
+          ripresa.flow_admit_rows(v_run.ids[v_run.lo:v_run.hi], v_run.at)));
+      exception
+        when serialization_failure or deadlock_detected then raise;
+        when others then
+          if ripresa.tick_error_kind(sqlstate) = 'fatal' then raise; end if;
+          v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
+      end;
+    end loop;
+    exit when v_run.more;
+  end loop;
+  update ripresa.flow_sweep as s set after_key = v_after where s.one;
+  return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
+    jsonb_build_object('counts_folded', ripresa.flow_fold_counts()));
+end $$;

@@ -1,0 +1,205 @@
+-- Flow control in claim, enqueue and put_queue (contract section 9; 700_flow.sql).
+
+-- A key's limit, created by the first claim of one of its tasks, with the queue's per-key settings:
+-- its id; 0 when the queue no longer limits keys; NULL when another transaction is creating it or
+-- changing the queue's limits, and the claim leaves the task for later. Never waits: both advisory
+-- locks are tried, so only one transaction at a time can be inserting the row, and put_queue, which
+-- takes the queue's lock exclusively, waits for creators to finish.
+create function ripresa.flow_new_key(p_queue text, p_key text, p_now timestamptz) returns bigint
+language plpgsql
+as $$
+declare
+  v_queue ripresa.queues;
+  v_id bigint;
+begin
+  if not pg_try_advisory_xact_lock_shared(ripresa.flow_lock_space(), hashtext(p_queue))
+     or not pg_try_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_queue || chr(10) || p_key)) then
+    return null;
+  end if;
+  -- The queue's settings after the locks: a change committed since the claim read them shows here,
+  -- or under REPEATABLE READ raises 40001.
+  select * into v_queue from ripresa.queues as q where q.name = p_queue for key share;
+  if v_queue.max_running_per_key is null then
+    return 0;
+  end if;
+  select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue and k.key = p_key;
+  if found then
+    return v_id;
+  end if;
+  insert into ripresa.flow_keys (queue, key, max_running, keep_slots, created_at, updated_at)
+  values (p_queue, p_key, v_queue.max_running_per_key, v_queue.keep_slots_per_key, p_now, p_now)
+  on conflict do nothing
+  returning id into v_id;
+  if v_id is not null then
+    perform ripresa.flow_resize(v_id, v_queue.max_running_per_key);
+  end if;
+  return v_id;
+end $$;
+
+-- The claim's slots (T03, T20), for task p_task_id's new epoch p_epoch, under its row lock: one per
+-- limit it is under, the queue's own (p_own) and its key's (p_per_key, p_key). A slot it kept
+-- through a suspension is re-keyed to the new epoch; otherwise a free token is taken without
+-- waiting. Returns 0 when it holds every slot it needs; a limit's id when that limit has no token
+-- it can lock, and the caller parks the task as held by it (the tokens locked so far stay as they
+-- are); -1 when a key's limit is being created or changed, and the caller leaves the task ready.
+-- Every statement is an index probe, with LIMIT only as the constant 1 (200_claim.sql).
+create function ripresa.flow_claim(
+  p_task_id uuid, p_epoch bigint, p_queue text, p_own boolean, p_per_key boolean, p_key text,
+  p_held boolean, p_now timestamptz)
+returns bigint
+language plpgsql
+as $$
+declare
+  v_limits bigint[] := '{}';
+  v_slots bigint[] := '{}';
+  v_id bigint;
+  v_slot bigint;
+begin
+  if p_own then
+    select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue and k.key is null;
+    if found then
+      v_limits := v_limits || v_id;
+    end if;
+  end if;
+  if p_per_key and p_key is not null then
+    select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue and k.key = p_key;
+    if not found then
+      v_id := ripresa.flow_new_key(p_queue, p_key, p_now);
+      if v_id is null then
+        return -1;
+      end if;
+    end if;
+    if v_id <> 0 then
+      v_limits := v_limits || v_id;
+    end if;
+  end if;
+  for i in 1 .. cardinality(v_limits) loop
+    v_slot := null;
+    if p_held then
+      select s.slot into v_slot from ripresa.flow_slots as s
+      where s.key_id = v_limits[i] and s.task_id = p_task_id limit 1;
+    end if;
+    if v_slot is not null then
+      v_slots := v_slots || 0::bigint;
+    else
+      select f.slot into v_slot from ripresa.flow_free as f
+      where f.key_id = v_limits[i] limit 1 for update skip locked;
+      if not found then
+        return v_limits[i];
+      end if;
+      v_slots := v_slots || v_slot;
+    end if;
+  end loop;
+  if p_held then
+    update ripresa.flow_slots as s set epoch = p_epoch where s.task_id = p_task_id;
+  end if;
+  for i in 1 .. cardinality(v_limits) loop
+    if v_slots[i] <> 0 then
+      delete from ripresa.flow_free as f where f.key_id = v_limits[i] and f.slot = v_slots[i];
+      insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
+      values (v_limits[i], v_slots[i], p_task_id, p_epoch, p_now);
+    end if;
+  end loop;
+  return 0;
+end $$;
+
+-- Enqueue's hold (T01): the limit a new ready task waits for, or NULL. A limit holds it while the
+-- limit has held tasks (it doesn't overtake them) or no free token. A key without a limit row yet
+-- (its first claim makes it) holds nothing.
+create function ripresa.flow_enqueue_hold(p_queue ripresa.queues, p_key text) returns bigint
+language plpgsql
+as $$
+declare
+  v_id bigint;
+begin
+  if p_queue.max_running is not null then
+    select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue.name and k.key is null;
+    if found and (exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by = v_id)
+                  or not exists (select 1 from ripresa.flow_free as f where f.key_id = v_id)) then
+      return v_id;
+    end if;
+  end if;
+  if p_queue.max_running_per_key is not null and p_key is not null then
+    select k.id into v_id from ripresa.flow_keys as k where k.queue = p_queue.name and k.key = p_key;
+    if found and (exists (select 1 from ripresa.tasks as t where t.state = 'held' and t.held_by = v_id)
+                  or not exists (select 1 from ripresa.flow_free as f where f.key_id = v_id)) then
+      return v_id;
+    end if;
+  end if;
+  return null;
+end $$;
+
+-- Sets limit (p_queue, p_key)'s size and keep_slots, creating it, or with p_max NULL removes it:
+-- its slot rows go, and the tasks it held are ready again. The caller holds the queue's exclusive
+-- flow lock.
+create function ripresa.flow_set_limit(
+  p_queue text, p_key text, p_max int, p_keep boolean, p_now timestamptz)
+returns void
+language plpgsql
+as $$
+declare
+  v_key ripresa.flow_keys;
+begin
+  select * into v_key from ripresa.flow_keys as k
+  where k.queue = p_queue and k.key is not distinct from p_key
+  for no key update;
+  if p_max is null then
+    if v_key.id is not null then
+      delete from ripresa.flow_free as f where f.key_id = v_key.id;
+      delete from ripresa.flow_owed as o where o.key_id = v_key.id;
+      delete from ripresa.flow_slots as s where s.key_id = v_key.id;
+      delete from ripresa.flow_keys as k where k.id = v_key.id;
+      update ripresa.tasks as t set state = 'ready', run_at = p_now, held_by = null
+      where t.state = 'held' and t.held_by = v_key.id;
+      update ripresa.tasks as t set held_by = null
+      where t.state = 'ready' and t.held_by = v_key.id;
+    end if;
+    return;
+  end if;
+  if v_key.id is null then
+    insert into ripresa.flow_keys (queue, key, max_running, keep_slots, created_at, updated_at)
+    values (p_queue, p_key, p_max, p_keep, p_now, p_now)
+    returning * into v_key;
+    perform ripresa.flow_resize(v_key.id, p_max);
+  else
+    update ripresa.flow_keys as k set max_running = p_max, keep_slots = p_keep, updated_at = p_now
+    where k.id = v_key.id;
+    perform ripresa.flow_resize(v_key.id, p_max - v_key.max_running);
+    -- A raised limit has room for the tasks it holds.
+    perform ripresa.flow_admit(v_key.id, greatest(p_max - v_key.max_running, 0));
+  end if;
+end $$;
+
+-- put_queue's flow settings, applied to the queue's limits (contract section 9): its own limit, every
+-- key limit it has made, and the admission count when max_outstanding is set on a queue that had
+-- none (its outstanding tasks are counted from then on). Waits for claims creating key limits.
+create function ripresa.flow_configure(p_old ripresa.queues, p_new ripresa.queues, p_now timestamptz)
+returns void
+language plpgsql
+as $$
+declare
+  v_key text;
+  v_n bigint;
+begin
+  perform pg_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_new.name));
+  if (p_old.max_running, p_old.keep_slots) is distinct from (p_new.max_running, p_new.keep_slots) then
+    perform ripresa.flow_set_limit(p_new.name, null, p_new.max_running, p_new.keep_slots, p_now);
+  end if;
+  if (p_old.max_running_per_key, p_old.keep_slots_per_key)
+     is distinct from (p_new.max_running_per_key, p_new.keep_slots_per_key) then
+    for v_key in select k.key from ripresa.flow_keys as k where k.queue = p_new.name and k.key is not null
+                 order by k.key loop
+      perform ripresa.flow_set_limit(p_new.name, v_key, p_new.max_running_per_key, p_new.keep_slots_per_key, p_now);
+    end loop;
+  end if;
+  if p_old.max_outstanding is null and p_new.max_outstanding is not null then
+    with m as (
+      update ripresa.tasks as t set counted = true
+      where t.queue = p_new.name and not t.counted and not ripresa.final_state(t.state)
+      returning 1)
+    select count(*) into v_n from m;
+    if v_n > 0 then
+      perform ripresa.flow_count_add(p_new.name, v_n);
+    end if;
+  end if;
+end $$;

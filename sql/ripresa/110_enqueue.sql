@@ -7,7 +7,7 @@
 create type ripresa.enqueue_request as (
   queue text, task text, payload jsonb, run_at timestamptz, priority int, max_attempts int,
   retry jsonb, handler_version int, idempotency_key text, headers jsonb,
-  start_ms bigint, run_ms bigint, total_ms bigint, progress_ms bigint);
+  start_ms bigint, run_ms bigint, total_ms bigint, progress_ms bigint, concurrency_key text);
 
 -- Validates and normalizes one task to enqueue, without locking, reading or writing any table.
 -- p_field prefixes field names in errors ('' or 'items[3].').
@@ -31,7 +31,7 @@ begin
   r.headers := '{}'::jsonb;
   v_opts := ripresa.check_options(p_field || 'options', p_options, array[
     'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines']);
+    'idempotency_key', 'headers', 'deadlines', 'concurrency_key']);
 
   if ripresa.opt(v_opts, 'run_at') is not null and ripresa.opt(v_opts, 'delay_ms') is not null then
     perform ripresa.invalid(p_field || 'options', 'set run_at or delay_ms, not both');
@@ -69,6 +69,11 @@ begin
   if v is not null then
     r.headers := ripresa.check_headers(p_field || 'options.headers', v);
   end if;
+  -- The key of the queue's per-key concurrency limit (contract section 9).
+  v := ripresa.opt(v_opts, 'concurrency_key');
+  if v is not null then
+    r.concurrency_key := ripresa.json_text(p_field || 'options.concurrency_key', v, 255);
+  end if;
   v := ripresa.opt(v_opts, 'deadlines');
   if v is not null then
     v_deadlines := ripresa.check_options(p_field || 'options.deadlines', v,
@@ -94,7 +99,8 @@ begin
 end $$;
 
 -- Enqueues a task that ripresa.check_enqueue validated: creates its queue on first use, reserves
--- its idempotency key and inserts it.
+-- its idempotency key and inserts it. A queue with max_outstanding counts it, or refuses it with
+-- RP001 (contract section 9); a ready task a concurrency limit can't take now is held (T01).
 create function ripresa.enqueue_checked(
   r ripresa.enqueue_request, p_now timestamptz, out o_task_id uuid, out o_created boolean)
 language plpgsql
@@ -105,6 +111,7 @@ declare
   v_existing uuid;
   v_expires timestamptz;
   v_locked_at timestamptz;
+  v_held_by bigint;
 begin
   -- Only valid requests create queues.
   v_queue := ripresa.ensure_queue(r.queue);
@@ -144,18 +151,29 @@ begin
     end loop;
   end if;
 
+  -- Only a task this call creates counts: an idempotent repeat returned above. In enqueue_many
+  -- the batch's earlier tasks are counted already, so a batch that doesn't fit raises here and
+  -- leaves nothing behind.
+  if v_queue.max_outstanding is not null then
+    perform ripresa.flow_count_admit(r.queue, v_queue.max_outstanding);
+  end if;
+  if r.run_at <= p_now then
+    v_held_by := ripresa.flow_enqueue_hold(v_queue, r.concurrency_key);
+  end if;
+
   insert into ripresa.tasks (
     id, queue, task, state, priority, run_at, handler_version, payload, headers,
     idempotency_key, max_attempts, retry, enqueued_at, start_deadline_at, total_deadline_at,
-    run_ms, progress_ms, root_id)
+    run_ms, progress_ms, root_id, flow_key, held_by, counted)
   values (
-    v_id, r.queue, r.task, case when r.run_at <= p_now then 'ready' else 'scheduled' end,
+    v_id, r.queue, r.task,
+    case when r.run_at > p_now then 'scheduled' when v_held_by is not null then 'held' else 'ready' end,
     r.priority, r.run_at, r.handler_version, r.payload, r.headers,
     r.idempotency_key, coalesce(r.max_attempts, v_queue.default_max_attempts),
     coalesce(r.retry, v_queue.default_retry), p_now,
     case when r.start_ms is not null then ripresa.add_ms(r.run_at, r.start_ms) end,
     case when r.total_ms is not null then ripresa.add_ms(p_now, r.total_ms) end,
-    r.run_ms, r.progress_ms, v_id);
+    r.run_ms, r.progress_ms, v_id, r.concurrency_key, v_held_by, v_queue.max_outstanding is not null);
   o_task_id := v_id;
   o_created := true;
 end $$;
@@ -188,7 +206,8 @@ end $$;
 
 -- Enqueues up to 1,000 tasks, all or nothing. Returns one row per item, in request order, with
 -- its 0-based index. Every item is validated before anything is locked or written, so an invalid
--- item never waits behind a lock an earlier item would take.
+-- item never waits behind a lock an earlier item would take. A batch whose new tasks don't all fit
+-- under their queues' max_outstanding raises RP001 and enqueues none of them.
 create function ripresa_v1.enqueue_many(p_items jsonb)
 returns table (idx int, task_id uuid, created boolean)
 language plpgsql security definer
