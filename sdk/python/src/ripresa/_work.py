@@ -89,6 +89,7 @@ def task_factory(previous: Any) -> Any:
         return task
 
     factory.ripresa = True  # type: ignore[attr-defined]  # pyright: ignore[reportFunctionMemberAccess]
+    factory.previous = previous  # type: ignore[attr-defined]  # pyright: ignore[reportFunctionMemberAccess]
     return factory
 
 

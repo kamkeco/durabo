@@ -13,6 +13,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 import inspect
+import logging
 import random
 import time
 import uuid
@@ -145,7 +146,8 @@ class _Base:
 
     def _retrying(self, name: str, attempt: int, max_attempts: int, exc: Exception, policy: RetryPolicy) -> float:
         delay = policy.delay_for(attempt, random.random())
-        wlog.warning(
+        self._run.lease.log(
+            logging.WARNING,
             "task %s: step %r failed (attempt %d of %d): %s; retrying in %.2f s",
             self.task_id, name, attempt, max_attempts, describe(exc), delay,
         )  # fmt: skip

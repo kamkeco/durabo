@@ -299,6 +299,34 @@ class Lease:
         with self._lock:
             return list(self._work)
 
+    def log(self, level: int, message: str, *args: Any) -> None:
+        """Logs an event of this attempt through ``ripresa.worker``. The application's log handlers
+        (their filters and formatters too) are user code: while they run for a record of an attempt
+        the worker still holds, they are a piece of it, which the lease-deadline exit rule covers
+        like a step body and which the attempt's outcome waits for (STATUS: user callbacks are user
+        code). Once the attempt's outcome is reported, the engine has let go of it, its task is over
+        or its local deadline has passed, the record only reports the past and is logged untracked:
+        another worker may run the task already, and no exit could stop that."""
+        if not wlog.isEnabledFor(level):
+            return
+        work = self._track()
+        try:
+            wlog.log(level, message, *args, stacklevel=2)
+        finally:
+            if work is not None:
+                self.end(work)
+
+    def _track(self) -> Work | None:
+        """A piece for an application callback the worker calls about this attempt, started under
+        the keeper's arm lock unless the attempt is no longer the worker's (see ``log``)."""
+        lock = self.arm_lock
+        if lock is None or not self.held or self.final:
+            return None
+        with lock:
+            if _overdue(self, time.monotonic(), *_limits(self)) is not None:
+                return None
+            return self.start(None)
+
     def let_go(self) -> None:
         """The engine has let go of the attempt (it suspended, was cancelled or quarantined): no
         more renewals, and its code must end within ``SUSPEND_GRACE_S``, which the backstop then
@@ -357,7 +385,7 @@ class Keeper:
         self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
         self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
         self._arm_lock: Any = _backstop.lock  # the backstop is computed and set under it (_rearm)
-        self._logs: queue.SimpleQueue[tuple[int, str, tuple[Any, ...]]] = queue.SimpleQueue()
+        self._logs: queue.SimpleQueue[tuple[Lease | None, int, str, tuple[Any, ...]]] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
     def start(self) -> None:
@@ -457,11 +485,11 @@ class Keeper:
             elif status == "cancel_requested":
                 lease.renewed(sent)
                 if lease.mark("cancel_requested") and lease.take_abort():
-                    wlog.info("cancellation requested for task %s; aborting its handler", lease.task_id)
-                    self._on_abort(lease)
+                    self._on_abort(lease)  # first: a log handler can block
+                    lease.log(20, "cancellation requested for task %s; aborting its handler", lease.task_id)
             elif (lease.mark("lost") or lease.reason == "lost") and lease.take_abort():
-                wlog.warning("lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
                 self._on_abort(lease)
+                lease.log(30, "lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
 
     def _connection(self) -> psycopg.Connection[Any]:
         """The renewal connection, opened at the first renewal and after a failure. Each opening
@@ -506,7 +534,7 @@ class Keeper:
                     self._log(
                         40,
                         "task %s: lease not renewed for %.1f s (2/3 of the lease); aborting its handler",
-                        lease.task_id, now - lease.renewed_at,
+                        lease.task_id, now - lease.renewed_at, lease=lease,
                     )  # fmt: skip
                 elif lease.take_redelivery(now):
                     self._on_abort(lease)
@@ -546,7 +574,7 @@ class Keeper:
             lease.stuck_logged = True
             self._log(
                 50, "%s; stuck_handler='warn': it keeps running unguarded, and another worker may take the task over",
-                what,
+                what, lease=lease,
             )  # fmt: skip
 
     def _exit_by(self, leases: list[Lease]) -> float | None:
@@ -613,15 +641,19 @@ class Keeper:
             _backstop.want(self, None)
             return True
 
-    def _log(self, level: int, message: str, *args: Any) -> None:
-        """Logs from the watchdog without blocking it: the logging thread emits the record."""
-        self._logs.put((level, message, args))
+    def _log(self, level: int, message: str, *args: Any, lease: Lease | None = None) -> None:
+        """Logs from the watchdog without blocking it: the logging thread emits the record, as an
+        event of ``lease``'s attempt when it is one (``Lease.log``)."""
+        self._logs.put((lease, level, message, args))
 
     def _log_loop(self) -> None:
         while True:
-            level, message, args = self._logs.get()
+            lease, level, message, args = self._logs.get()
             try:
-                wlog.log(level, message, *args)
+                if lease is not None:
+                    lease.log(level, message, *args)
+                else:
+                    wlog.log(level, message, *args)
             except BaseException:  # noqa: BLE001, S110 - a log handler's failure is not the watchdog's
                 pass
 

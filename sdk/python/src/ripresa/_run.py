@@ -11,6 +11,7 @@ task is quarantined with the difference.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
 import uuid
@@ -177,7 +178,7 @@ class Run:
                 self._loaded_through = max(self._loaded_through, seq)
             if len(rows) < page:
                 self._more = False
-            wlog.debug("task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
+            self.lease.log(logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
 
     def reserve(self) -> int:
         """Takes the next sequence number, synchronously, when a durable call is made: in program
@@ -240,7 +241,8 @@ class Run:
         record, delivered = survived(exc)
         self._failed[seq] = (name, record, delivered)
         if delivered is not exc:
-            wlog.warning(
+            self.lease.log(
+                logging.WARNING,
                 "task %s: step %r failed with %s, which a replay couldn't raise again exactly: the handler gets a"
                 " StepError instead, now and on every replay",
                 self.task_id, name, cast("StepError", delivered).type_name,
@@ -300,7 +302,7 @@ class Run:
                 self._abort(keep)
             if not waited:
                 waited = True
-                wlog.info("task %s: aborting work of the attempt before it ends (%s)", self.task_id, why)
+                lease.log(logging.INFO, "task %s: aborting work of the attempt before it ends (%s)", self.task_id, why)
             await asyncio.sleep(0.01)
         if lease.state() in ("lost", "deadline") or time.monotonic() > lease.deadline:
             raise LeaseLost(f"task {self.task_id}: the lease ran out while work its handler started still ran")
@@ -322,7 +324,7 @@ class Run:
         quarantined: the attempt's other work is aborted, and this one stops like any quarantine,
         with nothing left to report."""
         message = f"task {self.task_id}: quarantined by the engine: {what} is corrupt"
-        wlog.error("%s", message)
+        self.lease.log(logging.ERROR, "%s", message)
         here = current()
         keep: frozenset[Work] = here.line() if here is not None else frozenset()
         self.ending = (
@@ -386,8 +388,8 @@ class Run:
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status == "elapsed":
-            wlog.info("task %s: sleep %r at seq %d is over (the engine says it woke at %s)",
-                      self.task_id, name, seq, row.get("wake_at"))  # fmt: skip
+            self.lease.log(logging.INFO, "task %s: sleep %r at seq %d is over (the engine says it woke at %s)",
+                           self.task_id, name, seq, row.get("wake_at"))  # fmt: skip
             self.ending = None
             self.lease.ending = None  # renewed again
             return
@@ -424,14 +426,17 @@ class Run:
             await self.undecodable(f"checkpoint {seq} (sleep {name!r})", CodecError("no valid wake_at"))
         if self.claimed_at is None or wake <= self.claimed_at:
             return
-        wlog.info(
-            "task %s: sleep %r wakes at %s, after this claim: sleeping again until then", self.task_id, name, wake
-        )
+        self.lease.log(
+            logging.INFO,
+            "task %s: sleep %r wakes at %s, after this claim: sleeping again until then", self.task_id, name, wake,
+        )  # fmt: skip
         await self.suspend(seq, name, wake, None, line)
 
     def lose(self, where: str) -> NoReturn:
         self.lease.mark("lost")
-        wlog.warning("task %s: %s found the lease lost (epoch %d)", self.task_id, where, self.claimed.epoch)
+        self.lease.log(
+            logging.WARNING, "task %s: %s found the lease lost (epoch %d)", self.task_id, where, self.claimed.epoch
+        )
         exc = LeaseLost(f"task {self.task_id}: the lease is lost ({where})")
         self.halt = exc
         raise exc
@@ -476,7 +481,7 @@ class Run:
 
     async def quarantine(self, reason: dict[str, Any], flow: Quarantined) -> NoReturn:
         """Quarantines the task, once the attempt's other work, aborted, has ended."""
-        wlog.error("task %s quarantined: %s", self.task_id, reason["message"])
+        self.lease.log(logging.ERROR, "task %s quarantined: %s", self.task_id, reason["message"])
         reason = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile, always
         await self.quiesce("it is quarantined", flush=False)
         rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))

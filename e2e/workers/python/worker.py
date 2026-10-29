@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import logging
 import re
+import sys
+import time
 
 import ripresa
 
@@ -30,6 +32,24 @@ class _Hostile(logging.Handler):
             raise RuntimeError(f"hostile log handler: {self.pattern.pattern}")
 
 
+class _Slow(logging.Handler):
+    """A log handler that blocks on the first message it is told to, as one writing to a stalled
+    destination would."""
+
+    def __init__(self, pattern: str, secs: float) -> None:
+        super().__init__()
+        self.pattern = re.compile(pattern)
+        self.secs = secs
+        self.done = False
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if not self.done and self.pattern.search(record.getMessage()):
+            self.done = True
+            print(f"slow log handler: blocking {self.secs:g} s on a record of {record.funcName}", file=sys.stderr, flush=True)
+            time.sleep(self.secs)
+            print("slow log handler: returned", file=sys.stderr, flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--queues", default="fencing", help="comma-separated")
@@ -43,10 +63,14 @@ def main() -> None:
     parser.add_argument("--debug-values", action="store_true", help="the worker's debug_values option")
     parser.add_argument("--stuck-handler", default="exit", choices=["exit", "warn"])
     parser.add_argument("--hostile-log", default=None, help="a log handler raises on messages matching this")
+    parser.add_argument("--slow-log", default=None, help="a log handler blocks on the first message matching this")
+    parser.add_argument("--slow-log-secs", type=float, default=30.0)
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
     if args.hostile_log:
         logging.getLogger("ripresa").addHandler(_Hostile(args.hostile_log))
+    if args.slow_log:
+        logging.getLogger("ripresa").addHandler(_Slow(args.slow_log, args.slow_log_secs))
     worker = app.worker(
         queues=args.queues.split(","),
         concurrency=args.concurrency,

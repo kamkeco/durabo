@@ -260,6 +260,30 @@ test.describe('python sdk: the lease keeper', () => {
   });
 });
 
+test.describe('python sdk: user callbacks', () => {
+  // STATUS, user callbacks are user code: the application's log handlers run whenever the worker
+  // logs a task's event, and while one runs for an attempt the worker holds, it counts as running
+  // work for the lease-deadline exit rule. Here a handler blocks on the quarantine record a replay
+  // that returned early logs once its handler has settled: nothing else of the attempt runs, and
+  // its lease isn't renewed any more. Before, the worker sat in the log handler while the lease
+  // expired and another worker could take the task over.
+  test("a log handler that blocks on a task's event after its handler settled ends the process at the local lease deadline (70); the outcome isn't written", { timeout: 90_000 }, async ({ db, python }) => {
+    const args = ['--queues', 'flow', '--lease', '6', '--concurrency', '1', '--poll', '0.1'];
+    const a = await python.worker([...args, '--slow-log', 'quarantined: replay diverged'], { name: 'worker-a' });
+    const id = await enqueue(db, 'flow', 'shrink', { secs: 0.2 });
+    await a.waitForLine(/slow log handler: blocking 30 s on a record of quarantine/, { timeoutMs: 30_000 });
+    const status = await a.waitForExit({ timeoutMs: 20_000 });
+    expect(status.code).toBe(EXIT_STUCK_HANDLER);
+    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 2\\): user code of this attempt is still running at its local lease deadline`));
+    expect(a.output()).not.toMatch(/slow log handler: returned/);
+    // The quarantine wasn't written by worker-a: another worker replays the task and writes it.
+    expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '2' });
+    await python.worker(args, { name: 'worker-b' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('quarantined');
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '3' });
+  });
+});
+
 test.describe('python sdk: payload decoding', () => {
   test("a payload validator that blocks past the lease is the attempt's code: the process ends first", { timeout: 60_000 }, async ({ db, fx, python }) => {
     const a = await python.worker(WORKER, { name: 'worker-a' });

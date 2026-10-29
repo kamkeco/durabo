@@ -11,13 +11,14 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import logging
 import os
 import signal
 import socket
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
@@ -314,7 +315,7 @@ class Worker:
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
-                slot.runner = asyncio.ensure_future(self._execute(slot))
+                slot.runner = _create(lease, self._execute(slot))
             count += len(rows)
             if count >= free or self._stopping:
                 break
@@ -369,15 +370,15 @@ class Worker:
         try:
             try:
                 if task is None:
-                    await self._quarantine_unknown(claimed)
+                    await self._quarantine_unknown(claimed, lease)
                     return
                 await run.load(0)
                 self._watch_hooks(loop)
-                wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
+                lease.log(logging.DEBUG, "task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
                 returned: Returned
                 if task.is_async:
                     entry = _enter_async(run, task, Context(run), claimed.payload)
-                    handler: asyncio.Future[Returned] = asyncio.ensure_future(entry)
+                    handler: asyncio.Future[Returned] = _create(lease, entry)
                     slot.handler = handler
                     returned = await handler
                 else:
@@ -402,10 +403,11 @@ class Worker:
                 if not handler_ended and lease.running > 0:
                     # The runner itself is cancelled (the worker is going away) while user code still
                     # runs: releasing the lease would let another worker in at once. It expires instead.
-                    wlog.error(
+                    lease.log(
+                        logging.ERROR,
                         "task %s: stopped waiting for a handler that is still running; its lease will expire",
                         run.task_id,
-                    )
+                    )  # fmt: skip
                     raise
                 if run.halt is None and lease.reason is None:
                     # The handler raised CancelledError itself: what it started ends first.
@@ -432,15 +434,22 @@ class Worker:
                 return
             except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
                 why = self._describe(exc)
-                wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, why)
-                status = None
-            if status == "lease_lost":
-                wlog.warning(
-                    "task %s: the lease was lost before its result was recorded (epoch %d)", run.task_id, claimed.epoch
+                lease.log(
+                    logging.ERROR, "task %s: could not report its outcome: %s; the lease will expire", run.task_id, why
                 )
+                status = None
             final = status == "ok"
+            if status is not None:
+                self._reported(lease, final)
+            if status == "lease_lost":
+                lease.log(
+                    logging.WARNING,
+                    "task %s: the lease was lost before its result was recorded (epoch %d)", run.task_id, claimed.epoch,
+                )  # fmt: skip
             if status == "ok":
-                wlog.info("task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
+                lease.log(
+                    logging.INFO, "task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch
+                )
         finally:
             assert self._keeper is not None and self._wake is not None
             self._keeper.finish(lease, final)
@@ -458,31 +467,43 @@ class Worker:
 
     async def _after(self, run: Run, flow: ControlFlow) -> bool:
         """Reports what ended the attempt; True when that ended the task."""
-        tid = run.task_id
+        tid, log = run.task_id, run.lease.log
         if isinstance(flow, Suspended):
-            wlog.debug("task %s suspended: %s", tid, flow)
+            log(logging.DEBUG, "task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
             if flow.acknowledged:
-                wlog.info("task %s cancelled", tid)
+                log(logging.INFO, "task %s cancelled", tid)
                 return True
             if await self._quiesced(run) and await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
-                wlog.info("task %s cancelled", tid)
+                log(logging.INFO, "task %s cancelled", tid)
                 return True
         elif isinstance(flow, WorkerStopping):
             if not await self._quiesced(run):
                 return False
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
-                wlog.info("task %s released for another worker (shutdown)", tid)
+                log(logging.INFO, "task %s released for another worker (shutdown)", tid)
             elif status == "cancelled":
-                wlog.info("task %s cancelled while shutting down (a cancellation was pending)", tid)
+                log(logging.INFO, "task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
-            wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
+            log(
+                logging.WARNING,
+                "task %s: attempt %d abandoned after losing its lease: %s",
+                tid,
+                run.claimed.epoch,
+                flow,
+            )
             if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
-                wlog.info("task %s: released, its lease still held: another worker can start it at once", tid)
+                log(logging.INFO, "task %s: released, its lease still held: another worker can start it at once", tid)
         elif not isinstance(flow, Quarantined):
-            wlog.error("task %s: unexpected control flow %r", tid, flow)
+            log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
         return False
+
+    def _reported(self, lease: Lease, final: bool) -> None:
+        """The engine answered the call that ends the attempt: no more renewals, and the attempt's
+        log records only report the past from now on (``Lease.log``)."""
+        assert self._keeper is not None
+        self._keeper.finish(lease, final)
 
     async def _quiesced(self, run: Run, propagated: BaseException | None = None) -> bool:
         """Aborts what the settled handler started and still runs, waits for it to end, and
@@ -492,7 +513,7 @@ class Worker:
         try:
             await run.quiesce(SETTLED, propagated=propagated)
         except ControlFlow as flow:
-            wlog.warning("task %s: its outcome isn't reported: %s", run.task_id, flow)
+            run.lease.log(logging.WARNING, "task %s: its outcome isn't reported: %s", run.task_id, flow)
             return False
         return True
 
@@ -508,31 +529,42 @@ class Worker:
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable))
             except (ValueProfileError, psycopg.DataError) as refused:
                 # Never expected (the error object is cleaned and bounded), never fatal either.
-                wlog.error(
+                run.lease.log(
+                    logging.ERROR,
                     "task %s: the engine refused its error report (%s); reporting a minimal one",
                     run.task_id, self._describe(refused),
                 )  # fmt: skip
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(minimal_error(exc, refused)), retryable))
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
-            wlog.error(
+            run.lease.log(
+                logging.ERROR,
                 "task %s failed and reporting it failed too (%s); the lease will expire:\n%s",
                 run.task_id, self._describe(db_exc), trace,
             )  # fmt: skip
             return False
         row = rows[0] if rows else {}
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
-        tid, attempt = run.task_id, run.claimed.epoch
+        tid, attempt, log = run.task_id, run.claimed.epoch, run.lease.log
+        self._reported(run.lease, status in ("failed", "cancelled"))
         if status == "retry_scheduled":
-            wlog.warning(
-                "task %s failed on attempt %d; retry at %s:\n%s",
-                tid, attempt, retry_at, trace,
-            )  # fmt: skip
+            log(logging.WARNING, "task %s failed on attempt %d; retry at %s:\n%s", tid, attempt, retry_at, trace)
         elif status == "failed":
-            wlog.error("task %s failed for good on attempt %d:\n%s", tid, attempt, trace)
+            log(logging.ERROR, "task %s failed for good on attempt %d:\n%s", tid, attempt, trace)
         elif status == "cancelled":
-            wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
+            log(
+                logging.INFO,
+                "task %s failed on attempt %d and was cancelled (a cancellation was pending)",
+                tid,
+                attempt,
+            )
         else:
-            wlog.warning("task %s failed on attempt %d but the lease was already lost (%s)", tid, attempt, status)
+            log(
+                logging.WARNING,
+                "task %s failed on attempt %d but the lease was already lost (%s)",
+                tid,
+                attempt,
+                status,
+            )
         return status in ("failed", "cancelled")
 
     async def _finish_call(self, run: Run, sql: Any, extra: tuple[Any, ...]) -> Any:
@@ -540,17 +572,21 @@ class Worker:
             status = first((await self.fetch(sql, (*run.claimed.fence, *extra)))[0])
         except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
             why = self._describe(exc)
-            wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, why)
-            return None
-        if status == "lease_lost":
-            wlog.warning(
-                "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch
+            run.lease.log(
+                logging.ERROR, "task %s: could not report its outcome: %s; the lease will expire", run.task_id, why
             )
+            return None
+        self._reported(run.lease, status == "cancelled")
+        if status == "lease_lost":
+            run.lease.log(
+                logging.WARNING,
+                "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch,
+            )  # fmt: skip
         return status
 
-    async def _quarantine_unknown(self, claimed: ClaimedTask) -> None:
+    async def _quarantine_unknown(self, claimed: ClaimedTask, lease: Lease) -> None:
         reason = {"type": UNKNOWN_TASK, "message": f"worker {self.worker_id} has no handler for task {claimed.task!r}"}
-        wlog.error("task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
+        lease.log(logging.ERROR, "task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
         await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)))
 
     # -- aborting and stopping -----------------------------------------------------------------
@@ -577,7 +613,8 @@ class Worker:
                 slot.handler.cancel()  # again and again: a handler may catch CancelledError
         elif lease.running > 0 and not slot.warned and lease.reason in ("lost", "deadline"):
             slot.warned = True
-            wlog.warning(
+            lease.log(
+                logging.WARNING,
                 "task %s: its sync handler can't be interrupted: its next durable call raises, and the process ends"
                 " (exit status %d) if it is still running at the local lease deadline",
                 lease.task_id, EXIT_STUCK_HANDLER,
@@ -624,9 +661,10 @@ class Worker:
             if slot.lease.running > 0 and self._keeper is not None:
                 # Never released while it runs: the lease expires, and the watchdog ends the
                 # process at its local deadline if the handler is still running then.
-                wlog.error(
-                    "task %s: its handler ignores the shutdown; its lease is no longer renewed", slot.lease.task_id
-                )
+                slot.lease.log(
+                    logging.ERROR, "task %s: its handler ignores the shutdown; its lease is no longer renewed",
+                    slot.lease.task_id,
+                )  # fmt: skip
                 self._keeper.finish(slot.lease)
         if ticker is not None:
             ticker.cancel()
@@ -695,6 +733,19 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
         raise
     finally:
         run.lease.end(work)
+
+
+def _create(lease: Lease, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """A task the worker runs for ``lease``'s attempt (its runner, its handler). Creating it runs the
+    application's task factory, if it installed one before the worker's: user code, so a piece of
+    the attempt while it runs."""
+    if getattr(asyncio.get_running_loop().get_task_factory(), "previous", None) is None:
+        return asyncio.ensure_future(coro)
+    work = lease.start(None)
+    try:
+        return asyncio.ensure_future(coro)
+    finally:
+        lease.end(work)
 
 
 def _restore_signal(loop: asyncio.AbstractEventLoop, sig: signal.Signals, previous: Any) -> None:
