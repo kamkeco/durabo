@@ -31,6 +31,7 @@ never retried: in a correctness project a flaky pass is a bug report.
 | `RIPRESA_E2E_LOGS=1` | Echo the output of every process a test starts, live |
 | `RIPRESA_E2E_SEED=<n>` | Replay a randomised scenario with this seed (decimal or `0x` hex) |
 | `RIPRESA_E2E_STEPS=<n>` | Run randomised scenarios for this many steps (soaks) |
+| `RIPRESA_E2E_HEAVY=1` | Also run the heavy variants: tests that build more than about 100k rows or run longer than about 60 s, such as the claim backlogs at 1M rows (`tests/claims`) and the idle `tick` at 2M (`tests/maintenance`). By default each of them checks the same property at a small scale. Run heavy files one at a time and never beside another heavy run: `RIPRESA_E2E_HEAVY=1 scripts/e2e.sh tests/claims/backlogs-due.e2e.ts --workers 1` |
 
 Every test gets a fresh database cloned from a template with `sql/ripresa` installed. A run holds a
 lease on every database it uses: a shared advisory lock keyed by the database's name, on a
@@ -47,7 +48,15 @@ host, lease or not. The run's handles on its databases wait while it takes the l
 connection, and it checks each database is still the one it leased (by oid): one that was dropped,
 or replaced by another of the same name, fails every later use of its handle, and the test with
 it at teardown, with an `e2e: lost the lease on database ...` error; and that name is never
-dropped.
+dropped. Teardown checks the database and drops it on the lease connection itself, so no cleanup
+can take the lease between the check and the drop, and a lease connection lost in between can't
+send the drop at all: the drop is never sent from any other connection. When the connection is
+lost after the drop was sent, whether it ran is unknown: teardown fails, and doesn't send it again.
+`db.pool` is fenced the same way: acquiring a connection (`pool.query`, `pool.connect`) waits while
+the leases are taken back and fails once the lease is lost; a lost lease ends the pool, cuts the
+connections checked out, and fails at once the acquisitions still waiting. A client you build
+yourself from `db.url` or `db.directUrl`, like every process under test, connects by name, and the
+harness can't revoke it: after a lost lease it may reach whatever database has that name by then.
 
 ## Layout
 
@@ -121,8 +130,16 @@ test('enqueue returns a task id', async ({ db }) => {
 `db.url` is the database's URL for worker processes, `db.query` and `db.one` run on a small pool.
 Given `{ signal }` as a third argument, a statement is cancelled on the server when the signal
 aborts (pg_cancel_backend from a separate connection, with a 2 s deadline of its own), and half a
-second later its connection is dropped, never returned to the pool, whether the cancel got through
-or not; the call rejects. Aborted while it waits for a pool connection, the call rejects at once.
+second later its connection is dropped, never returned to the pool. When that cancel can't get
+through (the database refuses connections, say), the statement's backend is stopped from the admin
+database instead: named by pid, database and start time, cancelled, terminated if it must be, and
+watched until it's gone; when even that fails, the database is poisoned and every later use of it
+fails, teardown included. Cancellation is best-effort, and an abort is no evidence of rollback:
+what came back by then is the outcome, a result (the call can succeed) or an error such as the
+cancel's 57014; with nothing back, the call rejects with an `OutcomeUnknownError`
+(`outcomeUnknown: true`, the signal's reason as its `cause`): the statement may have run, or
+committed, anyway, so check its effects independently. Aborted while it waits for a pool
+connection, nothing was sent, and the call rejects at once with the signal's reason.
 Every pool connection has an error listener, checked out or not, and teardown closes the
 connections a test still has checked out before its forced drop, so neither crashes the worker.
 
@@ -233,10 +250,18 @@ holder reserves its key for the gate's whole life. `open()` and `close()` are sa
 call at the same time (they apply one at a time, in call order), and each gives up after
 `{ timeoutMs }` (default 10 s) counted from the call: one still waiting for an earlier call then
 never runs. `close()` waits for participants still inside a transaction past the gate
-(`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays open. A
+(`gate.inside()` lists them); at its deadline it throws, naming them (asked of the holder itself,
+so a busy pool can't hold the call up), and the gate stays open. `sessions.gate(label, { timeoutMs })`
+has one deadline for all of its work, connecting, reserving a key and naming the holder: a step
+that misses it cuts the holder off and terminates its backend, since what it took is unknown. A
 holder that doesn't answer at all (its connection is in a blackhole) fails the call half a second
 past its deadline, since whether it happened is unknown, and is replaced before the next call: its
-backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says.
+backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says. A
+holder whose connection ends or fails by itself (a test terminated its backend, say) took its locks
+with it: the gate is open from then on, `isOpen` says so at once, and the next `open()` or `close()`
+fails saying so, even one with nothing to change, while the holder is replaced the same way. A call
+with nothing to change still asks the holder what it holds, so one that died behind a blackhole
+gives no answer and fails it too.
 
 ### `clock`: virtual time
 
