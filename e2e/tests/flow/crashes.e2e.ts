@@ -63,7 +63,8 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
       for (const c of await worker.claim('q', { limit: rng.int(1, 3), leaseMs: 5_000 })) if (c.task_id !== null) leases.push(lease(c));
     } else if (roll < 0.62 && leases.length > 0) {
       const l = leases.splice(rng.int(0, leases.length - 1), 1)[0] as Lease;
-      const how = rng.pick(['complete', 'complete', 'fail', 'sleep', 'release', 'wait'] as const);
+      // The run's first exit is a child wait, so every seed waits on children at least once.
+      const how = seqs.size === 0 ? 'wait' : rng.pick(['complete', 'complete', 'fail', 'sleep', 'release', 'wait'] as const);
       what = how;
       if (how === 'wait') {
         // A child wait (E06): the child, without a key, runs under the queue's own limit only, so
