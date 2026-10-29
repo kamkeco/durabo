@@ -12,7 +12,12 @@
 -- (d) locked or failing rows never starve the others: they are skipped or deferred, and the job goes
 --     on past them;
 -- (e) a job reports when its next item falls due even when it is skipped;
--- (f) a batch is bounded by the rows it touches, not only the rows it selects.
+-- (f) a batch is bounded by the rows it touches, not only the rows it selects;
+-- (g) every statement reaches the rows of a table that grows with the workload by index condition,
+--     from the batch's ids or an index head, under tick's own planner settings (490_tick_api.sql),
+--     whatever the statistics say: a related row, or whether a row is set aside, is probed per row
+--     with a scalar subquery, which the planner never hashes, never asked with a NOT EXISTS it can
+--     hash over the whole table (one under an OR, or an anti-join).
 -- 405_tick_promote.sql is the template for new jobs.
 
 -- Finished tasks keep their history this long per queue: index for the retention job.
@@ -111,6 +116,16 @@ create table ripresa.tick_deferrals (
 );
 create index tick_deferrals_due on ripresa.tick_deferrals (job, until, task_id);
 
+-- The halving a job's budget cut short (rule d), at most one a job: the rows left of the slice that
+-- raised last, none of which has run since, so they are known to raise together. tick_next
+-- deferred them as 'suspect'; the job's next deferred batch takes them first (tick_deferred_due)
+-- and halves them at once (tick_batch, 401_tick_run.sql), instead of running them whole again with
+-- its other deferred rows: the halving goes on where it stopped, however small the job's share.
+create table ripresa.tick_bisections (
+  job smallint primary key,
+  ids uuid[] not null
+);
+
 -- Defers p_ids for job p_job until p_now + p_ms, or with p_grow, p_ms doubled for each time in a
 -- row the row was deferred for p_reason, up to 1 h. Returns the rows deferred.
 create function ripresa.tick_defer(
@@ -136,16 +151,24 @@ begin
   return v_n;
 end $$;
 
--- A job's deferred rows due again, at most p_limit, after dropping the deferrals of tasks gone.
+-- A job's deferred rows due again, at most p_limit, after dropping the deferrals of tasks gone: the
+-- rows of a halving the budget cut short first (tick_bisections), then the others, oldest first.
 create function ripresa.tick_deferred_due(p_job int, p_now timestamptz, p_limit int) returns uuid[]
 language plpgsql
 as $$
+declare
+  v_ids uuid[];
 begin
   delete from ripresa.tick_deferrals as d
   where d.job = p_job and d.until <= p_now
-    and not exists (select 1 from ripresa.tasks as t where t.id = d.task_id);
-  return array(select d.task_id from ripresa.tick_deferrals as d
-               where d.job = p_job and d.until <= p_now order by d.until, d.task_id limit p_limit);
+    and (select t.id from ripresa.tasks as t where t.id = d.task_id) is null;
+  v_ids := array(select i.id from ripresa.tick_bisections as b cross join lateral unnest(b.ids) as i(id)
+                 where b.job = p_job
+                   and (select d.until from ripresa.tick_deferrals as d where d.job = p_job and d.task_id = i.id) <= p_now
+                 limit p_limit);
+  return v_ids || array(select d.task_id from ripresa.tick_deferrals as d
+                        where d.job = p_job and d.until <= p_now and d.task_id <> all (v_ids)
+                        order by d.until, d.task_id limit p_limit - cardinality(v_ids));
 end $$;
 
 -- When a job's earliest deferred row is due again.
@@ -173,7 +196,8 @@ end $$;
 -- Takes, without waiting, the rows a transition of p_ids touches besides the task rows the caller
 -- holds (rule c): for running tasks their lease and current attempt, and with p_parents the parent
 -- a trigger (E06) writes when a child finishes, child before parent. Returns the ids whose rows are
--- all held now, or don't exist; the others are left for a later pass.
+-- all held now, or don't exist; the others are left for a later pass. Whether a row that isn't held
+-- exists is a probe by its key for each id (rule g).
 create function ripresa.tick_lock_related(p_ids uuid[], p_running boolean, p_parents boolean)
 returns uuid[]
 language plpgsql
@@ -186,24 +210,27 @@ begin
     v_held := array(select l.task_id from ripresa.leases as l where l.task_id = any (v_ids)
                     order by l.task_id for update skip locked);
     v_ids := array(select i.id from unnest(v_ids) as i(id) left join unnest(v_held) as h(id) on h.id = i.id
-                   where h.id is not null or not exists (select 1 from ripresa.leases as l where l.task_id = i.id));
+                   where h.id is not null
+                      or (select l.task_id from ripresa.leases as l where l.task_id = i.id) is null);
     v_held := array(select a.task_id from ripresa.attempts as a
                     join ripresa.tasks as t on t.id = a.task_id and t.epoch = a.epoch
                     where t.id = any (v_ids) order by a.task_id for no key update of a skip locked);
     v_ids := array(select i.id from unnest(v_ids) as i(id) left join unnest(v_held) as h(id) on h.id = i.id
-                   where h.id is not null or not exists (
-                     select 1 from ripresa.attempts as a join ripresa.tasks as t on t.id = a.task_id and t.epoch = a.epoch
-                     where t.id = i.id));
+                   where h.id is not null
+                      or (select a.task_id from ripresa.tasks as t
+                          join ripresa.attempts as a on a.task_id = t.id and a.epoch = t.epoch
+                          where t.id = i.id) is null);
   end if;
   if p_parents then
+    -- A null parent matches nothing: no parent_id filter, which would make the partial index of
+    -- children (E06) a candidate for a full scan.
     v_held := array(select p.id from ripresa.tasks as p
-                    where p.id = any (array(select t.parent_id from ripresa.tasks as t
-                                            where t.id = any (v_ids) and t.parent_id is not null))
+                    where p.id = any (array(select t.parent_id from ripresa.tasks as t where t.id = any (v_ids)))
                     order by p.id for no key update skip locked);
     v_ids := array(select t.id from ripresa.tasks as t left join unnest(v_held) as h(id) on h.id = t.parent_id
                    where t.id = any (v_ids)
                      and (t.parent_id is null or h.id is not null
-                          or not exists (select 1 from ripresa.tasks as p where p.id = t.parent_id)));
+                          or (select p.id from ripresa.tasks as p where p.id = t.parent_id) is null));
   end if;
   return v_ids;
 end $$;

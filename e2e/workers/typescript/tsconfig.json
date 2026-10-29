@@ -1,0 +1,9 @@
+{
+  // Type-checks the TypeScript SDK's e2e worker scripts with the SDK's own strict settings:
+  // npx --prefix ../../../sdk/typescript tsc -p tsconfig.json
+  "extends": "../../../sdk/typescript/tsconfig.json",
+  "compilerOptions": {
+    "typeRoots": ["../../node_modules/@types"]
+  },
+  "include": ["*.ts"]
+}

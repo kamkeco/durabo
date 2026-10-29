@@ -48,3 +48,38 @@ test(`an idle tick and next_due_at touch a small constant number of buffers with
   expect(tick?.next_due_at.getTime()).toBe(retentionAt);
   expect(tick?.report.due_in_ms).toBe(retentionAt - Date.parse(T0));
 });
+
+// Each job of the hot path plans its statements once per session, like claim
+// (plan_cache_mode = force_generic_plan on the job's function). With PostgreSQL's default, custom
+// plans, which beat generic ones that tick's planner settings price high, every call planned them
+// all again, so each idle tick paid for planning: measured after warming up, running 9 buffers,
+// promote 17, deadlines 17 and retention 32, against 5, 5, 5 and 23 planned once, and more once
+// waits joins (12, 26, 26 and 38). So each job costs the same in an idle tick whether the session
+// forces generic plans or not.
+test('each hot-path job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not', { timeout: 120_000 }, async ({
+  db,
+}) => {
+  const s = await db.session();
+  await s.query(`set ripresa.fake_now = ${lit(T0)}`);
+  await s.query("select ripresa_v1.put_queue('q', '{}')");
+  await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` }, 0, 10_000);
+  await growBacklog(s, { queue: 'q', series: 2, state: 'succeeded', version: 1, runAt: `${lit(T0)}::timestamptz - interval '2 hours'` }, 0, 10_000);
+  await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+  await s.query('vacuum analyze ripresa.tasks');
+  // Each job alone, under tick's planner settings, after warming up.
+  for (const setting of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await s.query(`set ${setting}`);
+  const measure = async () => {
+    const out: Record<string, number> = {};
+    for (const job of ['running', 'promote', 'deadlines', 'retention']) {
+      const sql = `select ripresa.tick_${job}(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
+      for (let i = 0; i < 8; i++) await s.query(sql);
+      out[job] = await callBuffers(s, sql);
+    }
+    return out;
+  };
+  const auto = await measure();
+  await s.query('set plan_cache_mode = force_generic_plan');
+  const generic = await measure();
+  record({ test: 'idle jobs, default and generic plans', auto, generic });
+  expect(auto).toEqual(generic);
+});

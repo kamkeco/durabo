@@ -5,6 +5,8 @@ Model-checked specifications of Ripresa's concurrent protocols (epic E02). Every
 ```sh
 scripts/check-tla.sh                # every check (53), one at a time: about 30 minutes with 2 workers (FlowSlots and FlowSlotsRetain take about 10 each)
 scripts/check-tla.sh FlowSlots      # one config, with its witnesses; an unknown name is an error
+scripts/check-tla.sh --module FlowSlots  # every check of one model
+scripts/check-tla.sh --list-modules # the models; CI checks each in a job of its own, in parallel
 ```
 
 The script runs TLC 2.19: the TLA+ Tools jar of release v1.7.4, in `specs/.tools/` (git-ignored). On a machine without it, the script downloads it from that release's own URL, keeps it only if its SHA-256 matches the pinned one, and exits 2 with a message saying what to do when the download fails (offline) or the file doesn't match. It runs on a local Java when one works, and otherwise in Docker on `eclipse-temurin:21-jre` pinned by digest, in a container capped at 1.5 GB and 2 CPUs. Either way the heap is capped (`RIPRESA_TLC_HEAP`, default `1g`) and TLC runs 2 workers (`RIPRESA_TLC_WORKERS`). Each run's output goes to `specs/.out/`.
