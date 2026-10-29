@@ -123,6 +123,8 @@ checks=(
   "WakeArmingSER           WakeArming   pass"
   "WakeArmingSER           WakeArming   reach:NeverNotifiedPastSnapshot"
   "WakeArmingPair          WakeArming   pass"
+  "WakeArmingTrio          WakeArming   pass"
+  "WakeArmingTrio          WakeArming   reach:NeverHandOverToArmed"
   "WakeArmingSnapshotRead  WakeArming   NoLostWakeup"
   "WakeArmingNoRecheck     WakeArming   NoLostWakeup"
   "WakeArmingEarlyArm      WakeArming   NoLostWakeup"
@@ -134,6 +136,8 @@ checks=(
   "WakeArmingWorkerWaits   WakeArming   NoCrossWait"
   "WakeArmingKeepArmed     WakeArming   ArmedMeansIdle"
   "WakeArmingSkipLocked    WakeArming   NoLostWakeup"
+  "WakeArmingOwnHandover   WakeArming   temporal"
+  "WakeArmingPidOnly       WakeArming   temporal"
 )
 
 die() { echo "check-tla: $*" >&2; exit 2; }

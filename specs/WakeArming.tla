@@ -16,11 +16,14 @@
 (*            back off, still armed, and recheck. Not armed: take the      *)
 (*            cover key shared, then probe the arm shared; it fails while  *)
 (*            another worker is armed: sleep covered; otherwise drop the   *)
-(*            cover, back off and claim again. On a notification: a        *)
-(*            sentinel unlocks first and hands over, a covered sleeper     *)
-(*            drops its cover; then claim. Handing over: try the cover key *)
-(*            exclusively; it fails while covered sleepers hold it, and    *)
-(*            then NOTIFY wakes them.                                      *)
+(*            cover, back off and claim again. On a producer's             *)
+(*            notification: a sentinel unlocks first and hands over, a     *)
+(*            covered sleeper drops its cover; then claim. Handing over:   *)
+(*            try the cover key exclusively; it fails while covered        *)
+(*            sleepers hold it, and then a NOTIFY with payload 'handover'  *)
+(*            wakes them. The SDK drops a notification its own session     *)
+(*            sent (the sender's PID), and a handover while it holds the   *)
+(*            arm; a covered sleeper wakes on either kind.                 *)
 (*   producer BEGIN (a REPEATABLE READ or SERIALIZABLE snapshot is taken   *)
 (*            here, and may predate the arm); write the ready row; decide  *)
 (*            anywhere before COMMIT; COMMIT or ROLLBACK.                  *)
@@ -38,7 +41,7 @@
 (*    step, and a recheck is a step after the arm;                         *)
 (*  - a plain read sees the committed version of every row, locked or not; *)
 (*  - NOTIFY is delivered at the notifier's commit, and only to sessions   *)
-(*    whose LISTEN committed earlier;                                      *)
+(*    whose LISTEN committed earlier, the sender's own included;           *)
 (*  - COMMIT makes the rows visible before it releases the locks: one      *)
 (*    step;                                                                *)
 (*  - the safety poll is left out, so no lost wake-up hides behind it.     *)
@@ -71,6 +74,14 @@
 (*                  its SKIP LOCKED recheck returns nothing, so the        *)
 (*                  rollback of a lock it skipped leaves work behind it    *)
 (*                  (NoLostWakeup, on the reviewer's schedule)             *)
+(*   "ownhandover"  the protocol before the filters: a session acts on its *)
+(*                  own handover as on a producer's notification, so two   *)
+(*                  workers hand over forever with nothing to do           *)
+(*                  (Quiescence)                                           *)
+(*   "pidonly"      the PID filter alone: a handover still wakes a         *)
+(*                  sentinel, so with three workers the one that armed     *)
+(*                  while another handed over hands over in its turn,      *)
+(*                  forever (Quiescence)                                   *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -88,14 +99,17 @@ ASSUME MaxTx \in Nat \ {0} /\ MaxAborts \in Nat /\ NoOne \notin Workers \cup Loc
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
                     "producerexclusive", "producerwaits", "workerwaits",
-                    "keeparmed", "recheckhandover", "coverlate", "skiplocked"}
+                    "keeparmed", "recheckhandover", "coverlate", "skiplocked",
+                    "ownhandover", "pidonly"}
 
 Items == Producers \X (1..MaxTx)
 
 VARIABLES
     wpc,        \* worker w's next step
     listening,  \* w's LISTEN has committed
-    inbox,      \* a notification was delivered to w and not yet consumed
+    wmail,      \* a producer's notification was delivered to w, not yet read
+    hmail,      \* another worker's handover was delivered to w while w did
+                \* not hold the arm, not yet read
     armHolder,  \* the worker holding the arm exclusively, or NoOne
     covered,    \* workers holding the cover key shared
     held,       \* the item w's open claim transaction has locked, or NoOne
@@ -113,9 +127,10 @@ VARIABLES
     psnap,      \* the arm state p's REPEATABLE READ snapshot shows
     loudBusy    \* history: a producer notified while no worker was armed
 
-vars == <<wpc, listening, inbox, armHolder, covered, held, aborts, waited, lpc,
-          ltarget, shared, work, ppc, ptx, pnotify, psnap, loudBusy>>
-wvars == <<wpc, listening, inbox, armHolder, covered, held, aborts, waited>>
+vars == <<wpc, listening, wmail, hmail, armHolder, covered, held, aborts, waited,
+          lpc, ltarget, shared, work, ppc, ptx, pnotify, psnap, loudBusy>>
+wvars == <<wpc, listening, wmail, hmail, armHolder, covered, held, aborts, waited>>
+mail == <<wmail, hmail>>
 lvars == <<lpc, ltarget>>
 pvars == <<shared, ppc, ptx, pnotify, psnap, loudBusy>>
 
@@ -125,7 +140,8 @@ TypeOK ==
                             "disarm", "sleep", "blocked"}]
     /\ covered \subseteq Workers
     /\ listening \in [Workers -> BOOLEAN]
-    /\ inbox \in [Workers -> BOOLEAN]
+    /\ wmail \in [Workers -> BOOLEAN]
+    /\ hmail \in [Workers -> BOOLEAN]
     /\ armHolder \in Workers \cup {NoOne}
     /\ held \in [Workers -> Items \cup {NoOne}]
     /\ aborts \in 0..MaxAborts
@@ -145,7 +161,8 @@ TypeOK ==
 Init ==
     /\ wpc = [w \in Workers |-> "init"]
     /\ listening = [w \in Workers |-> FALSE]
-    /\ inbox = [w \in Workers |-> FALSE]
+    /\ wmail = [w \in Workers |-> FALSE]
+    /\ hmail = [w \in Workers |-> FALSE]
     /\ armHolder = NoOne
     /\ covered = {}
     /\ held = [w \in Workers |-> NoOne]
@@ -170,6 +187,8 @@ Locked(i) == \/ \E w \in Workers : held[w] = i
 \* What a claim can take.
 Claimable == {i \in Ready : ~Locked(i)}
 SetPC(w, s) == wpc' = [wpc EXCEPT ![w] = s]
+\* w has a notification to act on.
+HasMail(w) == wmail[w] \/ hmail[w]
 
 (* ---------------- worker w ---------------- *)
 
@@ -179,14 +198,14 @@ Listen(w) ==
     /\ wpc[w] = "init"
     /\ listening' = [listening EXCEPT ![w] = Variant # "earlyarm"]
     /\ SetPC(w, "claim")
-    /\ UNCHANGED <<inbox, armHolder, covered, held, aborts, waited, work>>
+    /\ UNCHANGED <<mail, armHolder, covered, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 ListenCommit(w) ==
     /\ Variant = "earlyarm"
     /\ wpc[w] # "init" /\ ~listening[w]
     /\ listening' = [listening EXCEPT ![w] = TRUE]
-    /\ UNCHANGED <<wpc, inbox, armHolder, covered, held, aborts, waited, work>>
+    /\ UNCHANGED <<wpc, mail, armHolder, covered, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* One claim statement, FOR NO KEY UPDATE SKIP LOCKED: it locks one item
@@ -202,7 +221,7 @@ Claim(w) ==
             /\ SetPC(w, CASE wpc[w] = "claim" -> "arm"
                           [] Variant = "skiplocked" -> "sleep"
                           [] OTHER -> "check")
-    /\ UNCHANGED <<listening, inbox, armHolder, covered, aborts, waited, work>>
+    /\ UNCHANGED <<listening, mail, armHolder, covered, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* The claim's transaction commits: the item is the worker's. After a
@@ -216,7 +235,7 @@ CommitClaim(w) ==
     /\ IF armHolder = w /\ Variant # "keeparmed"
        THEN armHolder' = NoOne /\ SetPC(w, "handover")
        ELSE armHolder' = armHolder /\ SetPC(w, "busy")
-    /\ UNCHANGED <<listening, inbox, covered, aborts>>
+    /\ UNCHANGED <<listening, mail, covered, aborts>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* Or it rolls back (an error, a lost connection): the item is as it was,
@@ -227,7 +246,7 @@ AbortClaim(w) ==
     /\ held' = [held EXCEPT ![w] = NoOne]
     /\ aborts' = aborts + 1
     /\ SetPC(w, IF armHolder = w THEN "recheck" ELSE "claim")
-    /\ UNCHANGED <<listening, inbox, armHolder, covered, waited, work>>
+    /\ UNCHANGED <<listening, mail, armHolder, covered, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* (Only "keeparmed" holds the arm here, and unlocks it now.)
@@ -235,7 +254,7 @@ Finish(w) ==
     /\ wpc[w] = "busy"
     /\ SetPC(w, "claim")
     /\ armHolder' = IF armHolder = w THEN NoOne ELSE armHolder
-    /\ UNCHANGED <<listening, inbox, covered, held, aborts, waited, work>>
+    /\ UNCHANGED <<listening, mail, covered, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* pg_try_advisory_lock on the arm key: exclusive, never waits. It fails
@@ -243,10 +262,13 @@ Finish(w) ==
 Arm(w) ==
     /\ wpc[w] \in {"arm", "blocked"}
     /\ IF armHolder = NoOne /\ shared = {}
-       THEN armHolder' = w /\ SetPC(w, IF Variant = "norecheck" THEN "sleep" ELSE "recheck")
-       ELSE armHolder' = armHolder
+       THEN /\ armHolder' = w
+            /\ SetPC(w, IF Variant = "norecheck" THEN "sleep" ELSE "recheck")
+            \* the SDK forgets the shard's handovers: the arm is its own now
+            /\ hmail' = [hmail EXCEPT ![w] = FALSE]
+       ELSE /\ armHolder' = armHolder /\ hmail' = hmail
             /\ SetPC(w, IF Variant = "workerwaits" THEN "blocked" ELSE "cover")
-    /\ UNCHANGED <<listening, inbox, covered, held, aborts, waited, work>>
+    /\ UNCHANGED <<listening, wmail, covered, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* After a failed arm, first pg_try_advisory_lock_shared on the cover key,
@@ -258,7 +280,7 @@ Cover(w) ==
     /\ IF Variant = "coverlate"
        THEN covered' = covered /\ SetPC(w, IF armHolder # NoOne THEN "probe" ELSE "claim")
        ELSE covered' = covered \cup {w} /\ SetPC(w, "probe")
-    /\ UNCHANGED <<listening, inbox, armHolder, held, aborts, waited, work>>
+    /\ UNCHANGED <<listening, mail, armHolder, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* Then pg_try_advisory_lock_shared on the arm key, unlocked at once when it
@@ -271,7 +293,7 @@ Probe(w) ==
     /\ CASE Variant = "coverlate" -> covered' = covered \cup {w} /\ SetPC(w, "sleep")
          [] armHolder # NoOne -> covered' = covered /\ SetPC(w, "sleep")
          [] OTHER -> covered' = covered \ {w} /\ SetPC(w, "claim")
-    /\ UNCHANGED <<listening, inbox, armHolder, held, aborts, waited, work>>
+    /\ UNCHANGED <<listening, mail, armHolder, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* The check, after a recheck that returned nothing: a plain read of
@@ -283,27 +305,43 @@ Check(w) ==
     /\ IF Ready # {}
        THEN SetPC(w, "backoff") /\ waited' = waited \cup {w}
        ELSE SetPC(w, "sleep") /\ waited' = waited
-    /\ UNCHANGED <<listening, inbox, armHolder, covered, held, aborts, work>>
+    /\ UNCHANGED <<listening, mail, armHolder, covered, held, aborts, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* The back-off's timer (10 ms, doubling up to 1 s) fires: recheck, still
 \* armed. A notification ends the back-off first (Wake).
 Retry(w) ==
-    /\ wpc[w] = "backoff" /\ ~inbox[w]
+    /\ wpc[w] = "backoff" /\ ~HasMail(w)
     /\ SetPC(w, "recheck")
-    /\ UNCHANGED <<listening, inbox, armHolder, covered, held, aborts, waited, work>>
+    /\ UNCHANGED <<listening, mail, armHolder, covered, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
 \* The sentinel has unlocked the arm key. It tries the cover key exclusively
 \* (unlocking it at once); that fails while covered sleepers hold it, and
-\* then one NOTIFY reaches every listening session (itself included), so
-\* they wake and one of them arms. After a recheck that found work the
+\* then it sends NOTIFY with payload 'handover', so they wake and one of them
+\* arms. PostgreSQL delivers it to every listening session, the sender's own
+\* included. The SDK drops one its own session sent (the notification's
+\* sender PID: libpq be_pid, node-postgres processId, psycopg Notify.pid),
+\* and a handover while it holds the arm, since the arm is taken again,
+\* which is all a handover asks for. After a recheck that found work the
 \* sentinel goes on to its task; after a notification, to its claim.
+\* ("ownhandover" has neither filter and takes a handover for work;
+\* "pidonly" filters the PID only.)
+Sending(from) == covered # {} /\ ~(Variant = "recheckhandover" /\ from = "disarm")
+
 HandOver(w, from, to) ==
     /\ wpc[w] = from
-    /\ inbox' = IF covered # {} /\ ~(Variant = "recheckhandover" /\ from = "disarm")
-                THEN [v \in Workers |-> inbox[v] \/ listening[v]]
-                ELSE inbox
+    /\ LET gets == {v \in Workers : Sending(from) /\ listening[v]}
+       IN CASE Variant = "ownhandover" ->
+                 /\ wmail' = [v \in Workers |-> wmail[v] \/ v \in gets]
+                 /\ hmail' = hmail
+            [] Variant = "pidonly" ->
+                 /\ wmail' = [v \in Workers |-> wmail[v] \/ (v \in gets /\ v # w)]
+                 /\ hmail' = hmail
+            [] OTHER ->
+                 /\ wmail' = wmail
+                 /\ hmail' = [v \in Workers |->
+                                hmail[v] \/ (v \in gets /\ v # w /\ armHolder # v)]
     /\ SetPC(w, to)
     /\ UNCHANGED <<listening, armHolder, covered, held, aborts, waited, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
@@ -312,8 +350,9 @@ HandOver(w, from, to) ==
 \* then hands over; a covered sleeper drops its cover; then claim.
 \* ("keeparmed" keeps the arm, so its next claim is a recheck.)
 Wake(w) ==
-    /\ wpc[w] \in {"sleep", "backoff"} /\ inbox[w]
-    /\ inbox' = [inbox EXCEPT ![w] = FALSE]
+    /\ wpc[w] \in {"sleep", "backoff"} /\ HasMail(w)
+    /\ wmail' = [wmail EXCEPT ![w] = FALSE]
+    /\ hmail' = [hmail EXCEPT ![w] = FALSE]
     /\ waited' = waited \ {w}
     /\ CASE armHolder = w /\ Variant = "keeparmed" ->
               armHolder' = armHolder /\ covered' = covered /\ SetPC(w, "recheck")
@@ -426,13 +465,13 @@ EndTx(p) == ppc' = [ppc EXCEPT ![p] = IF ptx[p] < MaxTx THEN "idle" ELSE "done"]
 Commit(p) ==
     /\ ppc[p] = "decided"
     /\ work' = [work EXCEPT ![<<p, ptx[p]>>] = "ready"]
-    /\ inbox' = IF pnotify[p] THEN [w \in Workers |-> inbox[w] \/ listening[w]]
-                              ELSE inbox
+    /\ wmail' = IF pnotify[p] THEN [w \in Workers |-> wmail[w] \/ listening[w]]
+                              ELSE wmail
     /\ shared' = shared \ {p}
     /\ pnotify' = [pnotify EXCEPT ![p] = FALSE]
     /\ EndTx(p)
-    /\ UNCHANGED <<ptx, psnap, loudBusy, wpc, listening, armHolder, covered, held,
-                   aborts, waited>>
+    /\ UNCHANGED <<ptx, psnap, loudBusy, wpc, listening, hmail, armHolder, covered,
+                   held, aborts, waited>>
     /\ UNCHANGED lvars
 
 \* ROLLBACK, by the application or a SERIALIZABLE failure at COMMIT: no item,
@@ -453,7 +492,7 @@ Producer(p) == Begin(p) \/ Write(p) \/ Decide(p) \/ Block(p) \/ Commit(p) \/ Abo
 Quiet ==
     /\ \A p \in Producers : ppc[p] = "done"
     /\ \A l \in Lockers : lpc[l] # "locked"
-    /\ \A w \in Workers : wpc[w] = "sleep" /\ ~inbox[w]
+    /\ \A w \in Workers : wpc[w] = "sleep" /\ ~HasMail(w)
     /\ UNCHANGED vars
 
 Next ==
@@ -487,7 +526,7 @@ Active == {"init", "claim", "arm", "cover", "probe", "recheck", "check",
 \* (it hands over next, or rechecks), or asleep with a notification to read.
 Claimer(v) == \/ wpc[v] \in Active
               \/ wpc[v] = "tx" /\ armHolder = v
-              \/ wpc[v] = "sleep" /\ inbox[v]
+              \/ wpc[v] = "sleep" /\ HasMail(v)
 
 \* Every sleeper holds a key: the arm, or the cover. A worker backs off only
 \* while armed.
@@ -502,7 +541,7 @@ SleeperHoldsKey ==
 \* counts once the lock is gone: a rollback frees it and notifies nobody.
 NoLostWakeup ==
     Claimable # {} =>
-        \A w \in Workers : wpc[w] = "sleep" /\ ~inbox[w] =>
+        \A w \in Workers : wpc[w] = "sleep" /\ ~HasMail(w) =>
             \E v \in Workers : Claimer(v)
 
 \* R1 as liveness: every committed item is eventually claimed, or changed by
@@ -529,6 +568,27 @@ NoCrossWait ==
 \* NOTIFYs per channel), plus at most one handover.
 ArmedMeansIdle ==
     armHolder # NoOne => wpc[armHolder] \in {"recheck", "tx", "check", "backoff", "sleep"}
+
+\* A handover never reaches a sentinel: it would wake it, and its own
+\* handover would wake the next one ("pidonly").
+HandoverSkipsSentinel == armHolder # NoOne => ~hmail[armHolder]
+
+\* Nothing is left to do: no producer will write again, and no row is ready,
+\* locked or not, so nothing can become claimable again.
+Idle == (\A p \in Producers : ppc[p] = "done") /\ Ready = {}
+
+\* A step that sends a NOTIFY: a producer's commit after pg_notify, or a
+\* handover.
+Sends ==
+    \/ \E p \in Producers : Commit(p) /\ pnotify[p]
+    \/ \E w \in Workers :
+          \/ HandOver(w, "handover", "busy") /\ Sending("handover")
+          \/ HandOver(w, "disarm", "claim") /\ Sending("disarm")
+
+\* Quiescence: once nothing is left to do, notifications eventually stop;
+\* no handover answers another forever. (Idle, once true, stays true, so this
+\* is [](Idle => <>[][~Sends]_vars), in the form TLC checks.)
+Quiescence == <>[][Idle => ~Sends]_vars
 
 (* ---------------- reachability witnesses ---------------- *)
 (* scripts/check-tla.sh checks each alone on a correct config and expects  *)
@@ -567,5 +627,11 @@ NeverSleepAfterLockCommit ==
 \* transaction has rolled back.
 NeverClaimAfterRollback ==
     ~\E w \in waited, l \in Lockers : lpc[l] = "rolledback" /\ held[w] = ltarget[l]
+
+\* A sentinel about to hand over to covered sleepers after another worker
+\* has armed: that one drops the handover, the covered sleepers take it.
+NeverHandOverToArmed ==
+    ~\E w \in Workers : wpc[w] \in {"handover", "disarm"} /\ covered # {}
+                        /\ armHolder # NoOne
 
 =============================================================================
