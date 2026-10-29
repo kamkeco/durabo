@@ -148,13 +148,14 @@ class Work:
     """A piece of an attempt's user code the worker tracks: the handler, or what its code started (a
     task, an executor job, a step body run on its own). ``parent`` is the piece that started it."""
 
-    __slots__ = ("__weakref__", "deadline", "lease", "parent", "task")
+    __slots__ = ("__weakref__", "deadline", "finishing", "lease", "parent", "task")
 
     def __init__(self, lease: Lease, parent: Work | None) -> None:
         self.lease = lease
         self.parent = parent
         self.deadline: float | None = None  # given up by a step timeout: when it must have ended
         self.task: Any = None  # the asyncio task running it, which an abort cancels; None in a thread
+        self.finishing = 0  # checkpoints of steps whose function returned it is writing: not aborted
 
     def give_up(self) -> None:
         """A step's timeout gave up on it: renewals the handler keeps making don't extend it, so it

@@ -127,12 +127,14 @@ class Run:
             return found[1], found[2]
         return error_object(exc), traceback_of(exc, debug=debug_values.get())
 
-    def check(self) -> None:
+    def check(self, *, ending: bool = True) -> None:
         """Raises the run's control flow, if any: after a suspension, a lost lease, a cancellation
-        request or a shutdown, no durable call may run anything. Safe from any thread."""
+        request or a shutdown, no durable call may run anything; nor, once the attempt is ending,
+        one of the code it aborted (not checked without ``ending``). Safe from any thread."""
         if self.halt is not None:
             raise type(self.halt)(*self.halt.args)
-        self._check_ending()
+        if ending:
+            self._check_ending()
         reason = self.lease.state()
         if reason is None:
             return
@@ -306,11 +308,14 @@ class Run:
             await self.flush(propagated)
 
     def _abort(self, keep: frozenset[Work]) -> None:
-        """Cancels the tasks of the attempt's pieces outside ``keep``."""
+        """Cancels the tasks of the attempt's pieces outside ``keep``, but not while they, or the
+        pieces that started them, write the checkpoint of a step whose function has returned
+        (``finish_step``): the next abort, 100 ms on, gets them."""
         for work in self.lease.pieces():
             task = work.task
-            if work not in keep and task is not None and not task.done():
-                task.cancel()
+            if work in keep or task is None or task.done() or any(line.finishing > 0 for line in work.line()):
+                continue
+            task.cancel()
 
     def _quarantined_by_engine(self, what: str) -> NoReturn:
         """The engine found a stored checkpoint corrupt and has already ended the attempt
@@ -331,11 +336,27 @@ class Run:
         self.halt = exc
         raise exc
 
-    async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
+    async def finish_step(self, seq: int, name: str, value: JSON) -> JSON:
+        """Writes the checkpoint of a step whose function has returned, even when the attempt is
+        ending meanwhile (an outcome or a suspension aborting its other work): the step's effect is
+        done, and a replay mustn't run it again. The write is the engine's fenced one, made only
+        while the lease is held, and the piece making it isn't aborted until it is written; its
+        next durable call raises ``Abandoned`` (core contract, section 6, item 9)."""
+        work = current()
+        if work is not None:
+            work.finishing += 1
+        try:
+            return await self.store(seq, "step", name, value, finishing=True)
+        finally:
+            if work is not None:
+                work.finishing -= 1
+
+    async def store(self, seq: int, kind: str, name: str, value: JSON, *, finishing: bool = False) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins), in
         the form the engine stored it: jsonb's key order and number rendering (``-0.0`` is ``0.0``
-        there), so the first run decodes exactly what a replay will."""
-        self.check()
+        there), so the first run decodes exactly what a replay will. ``finishing``: see
+        ``finish_step``."""
+        self.check(ending=not finishing)
         rows = await self.rt.fetch(PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)))
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))

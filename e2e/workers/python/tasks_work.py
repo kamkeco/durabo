@@ -138,6 +138,41 @@ async def linger_after_sleep(ctx: Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+@app.task("step_returns_as_attempt_ends", queue="work")
+async def step_returns_as_attempt_ends(ctx: Context, p: dict[str, Any]) -> int:
+    """A step in a task the handler started returns, and while its checkpoint is written (a trigger
+    the test adds holds that write 1 s) the handler completes, or sleeps (``end``). The checkpoint
+    is still written, so a replay doesn't run the step again; the task's next durable call raises
+    Abandoned (core contract, section 6, item 9)."""
+    returned = asyncio.Event()
+
+    def effect() -> int:
+        fx(ctx, "effect", "done", fenced=False)
+        returned.set()
+        return ctx.epoch
+
+    async def background() -> int:
+        got = await ctx.step("slow_checkpoint", effect)
+        if ctx.epoch == 1:
+            try:
+                await ctx.step("next", lambda: fx(ctx, "next", "done", fenced=False))
+            except ripresa.Abandoned:
+                fx(ctx, "next", "abandoned", fenced=False)
+                raise
+        return got
+
+    task = asyncio.create_task(background())
+    _keep(task)
+    if ctx.epoch == 1:
+        await returned.wait()
+        await asyncio.sleep(0.3)  # the step's checkpoint is being written
+    else:
+        await task
+    if p["end"] == "sleep":
+        await ctx.sleep(0.1)
+    return ctx.epoch
+
+
 @app.task("quarantine_with_work", queue="work")
 async def quarantine_with_work(ctx: Context, p: dict[str, Any]) -> int:
     """Starts a task it never awaits, then gets a step value it can't decode: the quarantine aborts

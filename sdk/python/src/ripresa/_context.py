@@ -247,7 +247,7 @@ class Context(_Base):
             _current_step.reset(token)
         if substitute is not None:
             deliver(substitute)  # with no context or cause, as on replay
-        stored = await run.store(seq, "step", name, {"ok": plain})
+        stored = await run.finish_step(seq, name, {"ok": plain})  # even if the attempt ends meanwhile
         return await self._replay(seq, name, stored, tp)
 
     async def _replay(self, seq: int, name: str, value: JSON, tp: Any) -> Any:
@@ -486,7 +486,7 @@ class SyncContext(_Base):
             _current_step.reset(token)
         if substitute is not None:
             deliver(substitute)  # with no context or cause, as on replay
-        stored = self._call(run.store(seq, "step", name, {"ok": plain}))
+        stored = self._call(run.finish_step(seq, name, {"ok": plain}))  # even if the attempt ends meanwhile
         return self._replay(seq, name, stored, tp)  # type: ignore[no-any-return]
 
     def _replay(self, seq: int, name: str, value: JSON, tp: Any) -> Any:

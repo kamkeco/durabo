@@ -175,7 +175,10 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   the handler's exception (`__str__`). An outcome that ends the attempt (complete, fail, release,
   the cancellation's acknowledgement, a quarantine, a sleep) first aborts all of it but the code
   that ends the attempt and the code waiting for that: its tasks are cancelled (again every 100 ms),
-  its durable calls raise `ripresa.Abandoned`, and the lease is no longer renewed for it. The
+  its durable calls raise `ripresa.Abandoned`, and the lease is no longer renewed for it. Only steps
+  whose function still runs are aborted: one whose function has returned still has its checkpoint
+  written (the engine's fenced write, while the lease is held), so a replay doesn't run its effect
+  again, and the next durable call of that code raises `Abandoned`. The
   outcome is written once that code has ended, after the step failures survived meanwhile are
   checkpointed; a thread ends only when its code returns. Not tracked: callbacks scheduled with
   `loop.call_later` and the like, threads

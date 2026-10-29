@@ -53,6 +53,26 @@ test.describe('python sdk: tracked work', () => {
     expect(rows[0]?.value).toMatchObject({ error: { type: 'ValueError', message: 'background step failed' } });
   });
 
+  // Core contract, section 6, item 9 (parity with the TypeScript SDK): an outcome or a suspension
+  // aborts only steps whose function still runs. One whose function has returned still has its
+  // (fenced) checkpoint written, so its effect isn't run again on replay.
+  for (const end of ['complete', 'sleep'] as const) {
+    test(`a step whose function returned as the handler ${end === 'complete' ? 'completes' : 'sleeps'} keeps its checkpoint; the task's next durable call raises Abandoned`, { timeout: 60_000 }, async ({ db, fx, python }) => {
+      await db.query(
+        "create function public.slow_checkpoint() returns trigger language plpgsql as $$ begin if new.name = 'slow_checkpoint' then perform pg_sleep(1); end if; return new; end $$",
+      );
+      await db.query('create trigger slow_checkpoint before insert on ripresa.checkpoints for each row execute function public.slow_checkpoint()');
+      await python.worker(['--queues', 'work', '--lease', '5', '--concurrency', '2', '--poll', '0.1']);
+      const id = await enqueue(db, 'work', 'step_returns_as_attempt_ends', { end });
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      const rows = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [id]);
+      expect(rows.map((r) => `${r.seq} ${r.name}`)).toEqual(end === 'complete' ? ['0 slow_checkpoint'] : ['0 slow_checkpoint', '1 sleep']);
+      expect(await taskRow(db, id)).toMatchObject({ result: end === 'complete' ? 1 : 2 });
+      // The step's effect ran once, never again on replay; the step after it never ran.
+      expect(await fxSummary(fx, id)).toEqual({ 'effect/done@1': 1, 'next/abandoned@1': 1 });
+    });
+  }
+
   // Review 3, R3-4: a quarantine, and a CancelledError the handler raised itself, ended the attempt
   // at once while a task the handler started went on acting.
   test('a quarantine aborts a task its handler started and is written once it has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
