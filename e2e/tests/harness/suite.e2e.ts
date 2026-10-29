@@ -62,9 +62,18 @@ test('the preflight names the server when it is reachable', async ({ procs }) =>
   expect(preflight.output('out')).toMatch(/^e2e: PostgreSQL \d+\.\d+.* at postgresql:\/\/.+$/);
 });
 
+/**
+ * The staleness threshold of these tests' own cleanups, far below every other cleanup's
+ * (STALE_AFTER_MS). Every worktree's runs share the server, and each cleans up before it starts, as
+ * does a run that builds a template: what these tests make stale only by their own threshold, no
+ * other cleanup takes before theirs does.
+ */
+const OWN_STALE_MS = 10 * 60_000;
+
 test('stale test databases and unused templates are dropped; fresh, busy and current ones stay', async ({ db }) => {
+  expect(2 * OWN_STALE_MS).toBeLessThan(STALE_AFTER_MS);
   const tag = randomBytes(4).toString('hex');
-  const old = Date.now() - STALE_AFTER_MS - 60_000;
+  const old = Date.now() - 2 * OWN_STALE_MS;
   const names = {
     staleDb: `t_${old}_${tag}a1`,
     busyDb: `t_${old}_${tag}a2`,
@@ -86,7 +95,9 @@ test('stale test databases and unused templates are dropped; fresh, busy and cur
     });
     await busy.connect();
 
-    const dropped = await cleanupStaleDatabases({ only: (name) => name.includes(tag), wait: true });
+    // Another run's cleanup takes none of them.
+    expect(await cleanupStaleDatabases({ only: (name) => name.includes(tag) && name !== names.unmarkedTemplate, wait: true })).toEqual([]);
+    const dropped = await cleanupStaleDatabases({ olderThanMs: OWN_STALE_MS, only: (name) => name.includes(tag), wait: true });
     expect(dropped.sort()).toEqual([names.staleTemplate, names.staleDb].sort());
     expect((await existing(all)).sort()).toEqual([names.freshTemplate, names.unmarkedTemplate, names.busyDb, names.freshDb].sort());
     // A template no run marked starts its clock now, so it goes only after a full stale period.
@@ -140,8 +151,9 @@ test("the stale cleanup keeps an idle database whose run is alive, and drops a c
 });
 
 test('a template a live run holds a lease on stays, however old its last-used mark', async () => {
+  expect(2 * OWN_STALE_MS).toBeLessThan(STALE_AFTER_MS);
   const tag = randomBytes(4).toString('hex');
-  const old = new Date(Date.now() - STALE_AFTER_MS - 60_000).toISOString();
+  const old = new Date(Date.now() - 2 * OWN_STALE_MS).toISOString();
   const [leased, abandoned] = [`ripresa_tpl_${tag}e1`, `ripresa_tpl_${tag}e2`];
   const only = (name: string): boolean => name.includes(tag);
   let release: (() => Promise<void>) | undefined;
@@ -153,14 +165,16 @@ test('a template a live run holds a lease on stays, however old its last-used ma
         await admin.query(`comment on database ${quote(name)} is 'ripresa e2e template; last used ${old}'`);
       }
     });
+    // Another run's cleanup takes neither, even unleased.
+    expect(await cleanupStaleDatabases({ only, wait: true })).toEqual([]);
     // What createTestDb holds on its template from ensureTemplate's check until its clone is dropped.
     release = await leaseDatabase(leased);
-    expect(await cleanupStaleDatabases({ only, wait: true })).toEqual([abandoned]);
+    expect(await cleanupStaleDatabases({ olderThanMs: OWN_STALE_MS, only, wait: true })).toEqual([abandoned]);
     expect(await existing([leased, abandoned])).toEqual([leased]);
 
     await release();
     release = undefined;
-    expect(await cleanupStaleDatabases({ only, wait: true })).toEqual([leased]);
+    expect(await cleanupStaleDatabases({ olderThanMs: OWN_STALE_MS, only, wait: true })).toEqual([leased]);
   } finally {
     await release?.();
     await withAdmin(async (admin) => {
