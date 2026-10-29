@@ -22,13 +22,22 @@ let depsReady = false;
 
 /** Installs sdk/typescript's dependencies once per run, when they're missing or stale. */
 function ensureDeps(): void {
-  if (depsReady) return;
-  const modules = join(SDK_DIR, 'node_modules');
-  const lock = join(SDK_DIR, 'package-lock.json');
-  if (!existsSync(modules) || statSync(lock).mtimeMs > statSync(modules).mtimeMs) {
-    execFileSync('npm', ['ci', '--no-audit', '--no-fund', '--silent'], { cwd: SDK_DIR, stdio: 'pipe' });
-  }
-  depsReady = true;
+      if (depsReady) return;
+      // npm writes node_modules/.package-lock.json only after a complete install: a node_modules made by
+      // something else (a partial or interrupted install, or one package added by hand) has no such
+      // file, or lacks `pg`, and gets a clean `npm ci` instead of failing every test with a missing
+      // package.
+      const modules = join(SDK_DIR, 'node_modules');
+      const installed = join(modules, '.package-lock.json');
+      const lock = join(SDK_DIR, 'package-lock.json');
+      if (
+        !existsSync(installed) ||
+        !existsSync(join(modules, 'pg', 'package.json')) ||
+        statSync(lock).mtimeMs > statSync(installed).mtimeMs
+      ) {
+        execFileSync('npm', ['ci', '--no-audit', '--no-fund', '--silent'], { cwd: SDK_DIR, stdio: 'pipe' });
+      }
+      depsReady = true;
 }
 
 export interface TypeScriptOptions {
