@@ -279,7 +279,7 @@ export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zo
       await fx(ctx, 'hangs', 'start', { fenced: false });
       if (ctx.epoch === 1) await new Promise(() => undefined);
       return 0;
-    }, { timeoutMs: 50 });
+    }, { timeoutMs: ctx.epoch === 1 ? 50 : 30_000 }); // later epochs return at once, however loaded the machine
   } catch (err) {
     rethrowControlFlow(err);
     await fx(ctx, 'caught', 'done', { fenced: false, detail: (err as Error).name });

@@ -38,14 +38,14 @@ test.describe('typescript sdk: logging', () => {
     const plain = await typescript.worker(WORKER, { name: 'ts-plain' });
     const quiet = await enqueue(db, 'basic', 'loud', { secret: 'RV_DB_SECRET_3', db: true }, ONCE);
     await expect.poll(() => taskState(db, quiet), { timeout: 20_000 }).toBe('failed');
-    expect(plain.output()).toMatch(new RegExp(`task ${quiet} failed for good on attempt 1: error: loud database failure [^\\n]*\\n +at `));
+    // The worker logs once the failure is reported: the state can be read first.
+    await expect.poll(() => plain.output(), { timeout: 10_000 }).toMatch(new RegExp(`task ${quiet} failed for good on attempt 1: error: loud database failure [^\\n]*\\n +at `));
     expect(plain.output()).not.toContain('RV_DB_SECRET_3');
     await plain.terminate();
 
     const debug = await typescript.worker([...WORKER, '--debug-values'], { name: 'ts-debug' });
     const loudId = await enqueue(db, 'basic', 'loud', { secret: 'RV_DB_SECRET_4', db: true }, ONCE);
     await expect.poll(() => taskState(db, loudId), { timeout: 20_000 }).toBe('failed');
-    const out = debug.output();
-    expect(out).toContain(`task ${loudId} failed for good on attempt 1: error: loud database failure; detail: detail RV_DB_SECRET_4; hint: hint RV_DB_SECRET_4; where: PL/pgSQL`);
+    await expect.poll(() => debug.output(), { timeout: 10_000 }).toContain(`task ${loudId} failed for good on attempt 1: error: loud database failure; detail: detail RV_DB_SECRET_4; hint: hint RV_DB_SECRET_4; where: PL/pgSQL`);
   });
 });
