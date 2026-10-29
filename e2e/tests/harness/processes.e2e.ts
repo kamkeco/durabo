@@ -124,13 +124,24 @@ test('a process that dies before it is ready fails spawn with its output', async
   expect(error.message).toContain('err| boom');
 });
 
-test('a readiness line that never comes times out, with the output, and the process is killed', async ({ procs }) => {
+test('a readiness line that never comes times out and the process is killed, whatever it printed', async ({ procs }) => {
+  // It starts late, as on a loaded host: nothing printed by the deadline, which changes nothing.
   const error = await rejection(
-    procs.node('silent', TICKER, ['--no-ready', '--interval', '30'], { ready: 'ready', readyTimeoutMs: 400 }),
+    procs.node('silent', TICKER, ['--no-ready', '--start-after', '700'], { ready: 'ready', readyTimeoutMs: 400 }),
   );
   expect(error.message).toContain('printed no line matching "ready" within 400 ms');
-  expect(error.message).toMatch(/out\| tick \d+ /);
   expect(procs.get('silent').gone).toBe(true);
+});
+
+test('a line that never comes times out with the output kept so far', async ({ procs }) => {
+  // No readiness line asked for: however late it starts, the tick awaited first is in the output.
+  const quiet = await procs.node('quiet', TICKER, ['--no-ready', '--interval', '30', '--start-after', '700']);
+  const tick = await quiet.waitForLine(/^tick \d+ /);
+  const error = await rejection(quiet.waitForLine('ready', { timeoutMs: 400, after: tick.seq }));
+  expect(error.message).toContain('printed no line matching "ready" within 400 ms; it is running');
+  expect(error.message).toMatch(/out\| tick \d+ /);
+  await quiet.kill();
+  expect(quiet.gone).toBe(true);
 });
 
 test('a command that cannot start fails clearly', async ({ procs }) => {

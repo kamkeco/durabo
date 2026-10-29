@@ -1,7 +1,7 @@
 // Cancellation, idempotency keys, durable sleep, quarantine and administrative resume.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine, WORKER_A, WORKER_B, waitUntilBlocked } from './helpers.ts';
+import { Engine, WORKER_A, WORKER_B, snapshot, waitUntilBlocked } from './helpers.ts';
 
 test.describe('cancellation', () => {
   test('pending tasks cancel at once; a running one at its next renewal', async ({ db }) => {
@@ -162,6 +162,51 @@ test.describe('idempotency keys', () => {
     expect(await pending).toEqual({ task_id: theirs.task_id, created: false });
     expect(await keyed()).toEqual([{ task_id: theirs.task_id, live: true }]);
   });
+
+  test('an enqueue that waited for a reservation while it ran out decides with the time it got the lock', async ({ db }) => {
+    // On a virtual clock: retention deletes the task and keeps its key reserved until 2030.
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 1000 });
+    const enqueue = () =>
+      e.one<{ task_id: string; created: boolean }>(
+        "select * from ripresa_v1.enqueue('q', 'job', '{}', '{\"idempotency_key\": \"k\"}')",
+      );
+    const first = await enqueue();
+    expect(await e.complete(await e.claimOne(), 'done')).toBe('ok');
+    await e.advance(1000);
+    expect((await e.tick()).report.retention).toMatchObject({ deleted: 1 });
+
+    // Then on the database's real clock, the reservation is still live, and a holder locks it.
+    await e.client.query("select set_config('ripresa.fake_now', '', false)");
+    const holder = await Engine.openRealClock(db);
+    await holder.query('begin');
+    await holder.query("select 1 from ripresa.idempotency_keys where queue = 'q' and key = 'k' for update");
+    const pid = await e.pid();
+    const pending = enqueue();
+    await waitUntilBlocked(db, pid);
+    // The reservation now runs out 200 ms after the enqueue started waiting, so the enqueue's
+    // statement began while it was live however slowly this runs; the holder commits once it's past.
+    await holder.query(
+      "update ripresa.idempotency_keys set expires_at = clock_timestamp() + interval '200 milliseconds' where queue = 'q' and key = 'k'",
+    );
+    for (let past = false; !past; ) {
+      past = (
+        await holder.one<{ past: boolean }>(
+          "select clock_timestamp() > expires_at as past from ripresa.idempotency_keys where queue = 'q' and key = 'k'",
+        )
+      ).past;
+    }
+    await holder.query('commit');
+
+    // The enqueue found the reservation run out when it got its lock: it took the key over for a
+    // new task, rather than answering with the deleted one.
+    const second = await pending;
+    expect(second.created).toBe(true);
+    expect(second.task_id).not.toBe(first.task_id);
+    expect(await e.task(second.task_id)).toMatchObject({ state: 'ready' });
+    const keyed = await e.query<{ task_id: string }>("select task_id from ripresa.idempotency_keys where queue = 'q' and key = 'k'");
+    expect(keyed).toEqual([{ task_id: second.task_id }]);
+  });
 });
 
 test.describe('durable sleep', () => {
@@ -185,17 +230,62 @@ test.describe('durable sleep', () => {
     await e.tick();
     const second = await e.claimOne();
     expect(second.epoch).toBe('2');
-    // The replay reaches the same sleep: the stored wake time, already past, wins.
-    expect(await e.sleep(second, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'suspended', wake_at: wake });
-    expect((await e.task(id)).state).toBe('ready');
+    // The replay reaches the same sleep at its stored wake time, which wins: the sleep is over,
+    // so it answers elapsed and the attempt goes on.
+    expect(await e.sleep(second, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'elapsed', wake_at: wake });
+    expect((await e.task(id)).state).toBe('running');
 
-    const third = await e.claimOne();
     const until = '2030-01-02T00:00:00.000Z';
-    expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
+    expect(await e.sleep(second, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
     // Repeated, as after a lost reply, it gets the same response; any other call is a lost lease.
-    expect(await e.sleep(third, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
-    expect(await e.sleep(third, 2, 'later', { delayMs: 1 })).toMatchObject({ status: 'lease_lost' });
-    expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended', 'suspended']);
+    expect(await e.sleep(second, 1, 'until', { wakeAt: until })).toEqual({ status: 'suspended', wake_at: new Date(until) });
+    expect(await e.sleep(second, 2, 'later', { delayMs: 1 })).toMatchObject({ status: 'lease_lost' });
+    expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended']);
+  });
+
+  test('a replayed sleep answers elapsed from its stored wake time on, and suspends until it before; cancellation comes first', async ({
+    db,
+  }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const first = await e.claimOne();
+    const wake = new Date(e.now.getTime() + 60_000);
+    expect(await e.sleep(first, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'suspended', wake_at: wake });
+
+    // An operator cancels the sleeping task 1 ms before it wakes, then resumes it. Its replay is
+    // before the stored wake time, so it suspends again until that same time, whatever it asks.
+    await e.advance(59_999);
+    expect(await e.cancel(id)).toBe('cancelled');
+    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [id])).s).toBe('resumed');
+    const resumed = await e.claimOne();
+    expect(await e.sleep(resumed, 0, 'nap', { delayMs: 1 })).toEqual({ status: 'suspended', wake_at: wake });
+    expect(await e.task(id)).toMatchObject({ state: 'scheduled', run_at: wake });
+
+    // At the wake time the task is due; its replay of the sleep answers elapsed, writes nothing,
+    // and the attempt keeps its lease, also when the call is repeated.
+    await e.advance(1);
+    await e.tick();
+    const woken = await e.claimOne();
+    const before = await snapshot(e, id);
+    for (let i = 0; i < 2; i++) {
+      expect(await e.sleep(woken, 0, 'nap', { delayMs: 60_000 })).toEqual({ status: 'elapsed', wake_at: wake });
+    }
+    expect(await snapshot(e, id)).toEqual(before);
+    expect((await e.renew([woken]))[0]?.status).toBe('ok');
+    // Another name at that seq is still a conflict.
+    expect(await e.sleep(woken, 0, 'other', { delayMs: 1 })).toEqual({ status: 'conflict', wake_at: null });
+    expect(await e.complete(woken, 'done')).toBe('ok');
+    expect((await e.attempts(id)).map((a) => a.outcome)).toEqual(['suspended', 'suspended', 'succeeded']);
+
+    // A requested cancellation is checked first: the replay cancels the task.
+    const other = await e.enqueue('q', 'job', {});
+    const sleeper = await e.claimOne();
+    expect(await e.sleep(sleeper, 0, 'nap', { delayMs: 0 })).toEqual({ status: 'suspended', wake_at: e.now });
+    const replaying = await e.claimOne();
+    expect(replaying.task_id).toBe(other);
+    expect(await e.cancel(other)).toBe('cancel_requested');
+    expect(await e.sleep(replaying, 0, 'nap', { delayMs: 0 })).toEqual({ status: 'cancelled', wake_at: null });
+    expect((await e.task(other)).state).toBe('cancelled');
   });
 
   test('a sleep on a seq that holds another operation is a conflict and changes nothing', async ({ db }) => {
