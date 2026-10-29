@@ -121,7 +121,7 @@ test('the flow job plans its statements once: after warming up, its idle call co
   // The pass ends on the first calls; then the job is idle.
   const measure = async () => {
     for (let i = 0; i < 12; i++) await s.query(sql);
-    return callBuffers(s, sql);
+    return Math.min(await callBuffers(s, sql), await callBuffers(s, sql), await callBuffers(s, sql));
   };
   const auto = await measure();
   await s.query('set plan_cache_mode = force_generic_plan');

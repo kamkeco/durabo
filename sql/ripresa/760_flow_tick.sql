@@ -116,7 +116,8 @@ begin
       end if;
     end if;
   end loop;
-  update ripresa.flow_sweep as s set fold_after = v_queue where s.one;
+  -- Written only when it moved, so an idle tick writes nothing here.
+  update ripresa.flow_sweep as s set fold_after = v_queue where s.one and s.fold_after <> v_queue;
   return v_folded;
 end $$;
 
@@ -211,7 +212,7 @@ begin
     end loop;
     exit when v_run.more;
   end loop;
-  update ripresa.flow_sweep as s set after_key = v_after where s.one;
+  update ripresa.flow_sweep as s set after_key = v_after where s.one and s.after_key <> v_after;
   v_swept := ripresa.flow_sweep_removed(500);
   select * into v_count from ripresa.flow_establish_run();
   -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks.
