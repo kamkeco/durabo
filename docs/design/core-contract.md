@@ -454,10 +454,12 @@ Least privilege (E20), in `sql/ripresa/960_roles.sql`. Ripresa defines five role
 | Role | May call |
 |---|---|
 | owner | everything: the installing role, which owns every object and runs migrations. Install as a dedicated role that isn't a superuser (the e2e suite does) |
-| producer | `hello`, `protocol_range`, `enqueue`, `enqueue_many`, `task`, `cancel`, `result_channel`, `watch_result`, `ping_listener`; E06's `send(jsonb, text, jsonb)` and `wait_results` |
-| worker | `hello`, `protocol_range`, `register_worker`, `heartbeat_worker`, `claim`, `renew`, `complete`, `fail`, `release`, `acknowledge_cancel`, `quarantine`, `checkpoints`, `put_checkpoint`, `sleep`, `tick`, `queue_channels`, `ping_listener`; E06's lease-owned durable `send(uuid, bigint, uuid, int, text, jsonb, text, jsonb)`, `receive`, `spawn`, `wait_tasks`, `wait_results`, `continue_as_new` |
-| observer | `hello`, `protocol_range`, `task`, `checkpoints`, E06's `wait_results`, and `SELECT` on every view in `ripresa_v1` (E18) |
-| administrator | `hello`, `protocol_range`, `cancel`, `resume`, `put_queue`, `configure_notifications` |
+| producer | `hello`, `protocol_range`, `enqueue`, `enqueue_many`, `task`, `cancel`, `result_channel`, `watch_result`, `ping_listener`; E06's `send(jsonb, text, jsonb)` and `wait_results`; E10's `put_schedule`, `reconcile_schedules`, `delete_schedule`, `schedule`, `schedules`, `next_fire_times`, `preview_schedule` |
+| worker | `hello`, `protocol_range`, `register_worker`, `heartbeat_worker`, `claim`, `renew`, `complete`, `fail`, `release`, `acknowledge_cancel`, `quarantine`, `checkpoints`, `put_checkpoint`, `sleep`, `tick`, `queue_channels`, `ping_listener`; E06's lease-owned durable `send(uuid, bigint, uuid, int, text, jsonb, text, jsonb)`, `receive`, `spawn`, `wait_tasks`, `wait_results`, `continue_as_new`; E10's `put_schedule`, `reconcile_schedules`, `delete_schedule`, `preview_schedule` |
+| observer | `hello`, `protocol_range`, `task`, `checkpoints`, E06's `wait_results`, E10's `schedule`, `schedules`, `next_fire_times`, `preview_schedule`, and `SELECT` on every view in `ripresa_v1` (E18) |
+| administrator | `hello`, `protocol_range`, `cancel`, `resume`, `put_queue`, `configure_notifications`; E10's nine schedule functions |
+
+Schedules (E10): declaring them is the application's, from whichever process starts it, so producers and workers both may (`reconcile_schedules` changes only its `p_owner`'s set); pausing and resuming one is an operator's. `preview_schedule` stores no schedule and reads no task or schedule, so every role may call it.
 
 A deployment role can hold several Ripresa roles. Clients never touch tables: every `ripresa_v1` function is `SECURITY DEFINER` with `SET search_path = pg_catalog, ripresa, pg_temp`, no internal function is `SECURITY DEFINER`, and no role but the owner has any privilege in the `ripresa` schema.
 

@@ -43,6 +43,19 @@ const MATRIX: Record<string, Role[]> = {
   'put_queue(text,jsonb)': ['administrator'],
   'configure_notifications(text,jsonb)': ['administrator'],
   'configure_grants(jsonb,jsonb)': [],
+  // E10 (schedules). Declaring schedules is the application's, from whichever process starts it;
+  // the owner column scopes reconcile_schedules to the application's own set.
+  'put_schedule(text,jsonb)': ['producer', 'worker', 'administrator'],
+  'reconcile_schedules(text,jsonb)': ['producer', 'worker', 'administrator'],
+  'delete_schedule(text,jsonb)': ['producer', 'worker', 'administrator'],
+  // Pausing and resuming is an operator's job.
+  'pause_schedule(text,jsonb)': ['administrator'],
+  'resume_schedule(text,jsonb)': ['administrator'],
+  'schedule(text)': ['producer', 'observer', 'administrator'],
+  'schedules(text)': ['producer', 'observer', 'administrator'],
+  'next_fire_times(text,integer)': ['producer', 'observer', 'administrator'],
+  // A definition's fire times: stores no schedule and reads no task or schedule, so every role.
+  'preview_schedule(jsonb,integer,timestamp with time zone)': ALL,
   // E06 (ws/waits), placed ahead of its merge. The producer's send and the durable,
   // lease-owned send are different functions with different callers.
   'send(jsonb,text,jsonb)': ['producer'],

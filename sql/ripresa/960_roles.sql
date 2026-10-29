@@ -5,10 +5,10 @@
 -- roles the deployment already has, granting them exactly that role's functions:
 --
 --   owner          the installing role: owns every object, runs migrations, calls configure_grants
---   producer       enqueues, sends messages, reads results
---   worker         claims, the lease-owned transitions, tick
+--   producer       enqueues, sends messages, reads results, declares schedules
+--   worker         claims, the lease-owned transitions, tick, declares schedules
 --   observer       the read-only functions, and every view in ripresa_v1 (E18)
---   administrator  cancels, resumes, configures queues and notifications
+--   administrator  cancels, resumes, configures queues and notifications, pauses schedules
 --
 -- Clients never touch tables: every ripresa_v1 function is SECURITY DEFINER with a fixed
 -- search_path, and no role but the owner has any privilege in the ripresa schema.
@@ -69,7 +69,22 @@ from (values
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
   ('administrator', 'put_queue(text,jsonb)'),
-  ('administrator', 'configure_notifications(text,jsonb)')
+  ('administrator', 'configure_notifications(text,jsonb)'),
+  -- Schedules (E10). Declaring them is the application's, from whichever process starts it, so
+  -- producers and workers both; the owner column scopes reconcile_schedules to the application's
+  -- own set.
+  ('producer,worker,administrator', 'put_schedule(text,jsonb)'),
+  ('producer,worker,administrator', 'reconcile_schedules(text,jsonb)'),
+  ('producer,worker,administrator', 'delete_schedule(text,jsonb)'),
+  -- Pausing and resuming a schedule is an operator's job.
+  ('administrator', 'pause_schedule(text,jsonb)'),
+  ('administrator', 'resume_schedule(text,jsonb)'),
+  ('producer,observer,administrator', 'schedule(text)'),
+  ('producer,observer,administrator', 'schedules(text)'),
+  ('producer,observer,administrator', 'next_fire_times(text,integer)'),
+  -- A definition's fire times: it stores no schedule and reads no task or schedule (only the
+  -- cached time-zone names), so every role that connects.
+  ('producer,worker,observer,administrator', 'preview_schedule(jsonb,integer,timestamp with time zone)')
 ) as f (roles, signature)
 cross join lateral unnest(string_to_array(f.roles, ',')) as r (role);
 
