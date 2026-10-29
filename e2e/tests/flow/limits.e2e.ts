@@ -162,4 +162,51 @@ test.describe('concurrency limits', () => {
     expect(await e.claim('q', { limit: 1 })).toMatchObject([{ task_id: waiting }]);
     expect(await i7Violations(e.client)).toEqual({});
   });
+
+  test('claimers at REPEATABLE READ and SERIALIZABLE get 40001 for a slot taken under them, never a slot too many', { timeout: 120_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running_per_key: 3 });
+    const TASKS = 150;
+    await enqueueKeyed(e, TASKS, 'k');
+    const workers = await Promise.all(Array.from({ length: 6 }, () => Engine.open(db)));
+    for (const [i, w] of workers.entries()) {
+      await w.query(`set default_transaction_isolation = '${i % 2 === 0 ? 'repeatable read' : 'serializable'}'`);
+    }
+    let done = 0;
+    let retries = 0;
+    let maxRunning = 0;
+    // A call the SDK reruns on 40001 and 40P01, as the contract says (section 6).
+    const rerun = async <T>(call: () => Promise<T>): Promise<T> => {
+      for (;;) {
+        try {
+          return await call();
+        } catch (err) {
+          const code = (err as { code?: string }).code;
+          if (code !== '40001' && code !== '40P01') throw err;
+          retries++;
+        }
+      }
+    };
+    await Promise.all(workers.map(async (w) => {
+      let idle = 0;
+      while (done < TASKS && idle < 500) {
+        const [c] = await rerun(() => w.claim('q', { limit: 1 }));
+        if (c === undefined) {
+          idle++;
+          if (idle % 20 === 0) await rerun(() => w.tick());
+          continue;
+        }
+        idle = 0;
+        const [r] = await e.query<{ n: number }>("select count(*)::int as n from ripresa.tasks where state = 'running'");
+        maxRunning = Math.max(maxRunning, r?.n ?? 0);
+        expect(await rerun(() => w.complete(lease(c)))).toBe('ok');
+        done++;
+      }
+    }));
+    expect(done).toBe(TASKS);
+    expect(maxRunning).toBeLessThanOrEqual(3);
+    expect(await i7Violations(e.client)).toEqual({});
+    expect(await keyUse(e, 'k')).toEqual({ inUse: 0, held: 0, owed: 0, max: 3 });
+    console.log(`isolation run: ${retries} reruns on 40001 or 40P01`);
+  });
 });
