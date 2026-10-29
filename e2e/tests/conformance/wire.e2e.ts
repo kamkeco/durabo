@@ -139,6 +139,37 @@ test('conformance wire: a clock step returns once every idle connection confirme
   }
 });
 
+test('conformance wire: a clock step waits for a statement the server is still running, so nothing on the old time sees what comes next', async ({ db }) => {
+  // The 3× reference run lost fencing/stale-renewal once: a claim sent just before a clock step ran
+  // on the old time after the step's tick had promoted the task, so its lease was already expired on
+  // the new time. A statement in flight now finishes, and its connection takes the new time, before
+  // the step returns.
+  const recording = new RecordingProxy({ host: new URL(db.url).hostname, port: Number(new URL(db.url).port || 5432) });
+  await recording.start();
+  const url = new URL(recording.route(db.url));
+  url.searchParams.set('application_name', 'wire-in-flight');
+  const client = new pg.Client({ connectionString: url.toString() });
+  const direct = new pg.Client({ connectionString: db.url });
+  client.on('error', () => {});
+  await client.connect();
+  await direct.connect();
+  const at = (s: number): string => `2030-01-01T00:00:0${s}.000Z`;
+  const backend = async (): Promise<unknown> =>
+    (await direct.query("select query, state from pg_stat_activity where application_name = 'wire-in-flight'")).rows[0];
+  try {
+    await recording.setClock(at(1));
+    const slow = client.query('select pg_sleep(0.5)');
+    while (((await backend()) as { state?: string } | undefined)?.state !== 'active') await new Promise((r) => setTimeout(r, 5));
+    await recording.setClock(at(2));
+    expect(await backend()).toEqual({ query: `set ripresa.fake_now = '${at(2)}'`, state: 'idle' });
+    await slow;
+  } finally {
+    await client.end().catch(() => {});
+    await direct.end().catch(() => {});
+    await recording.close();
+  }
+});
+
 /** A proxy, a client through it with its raw protocol connection, and a direct client for checks. */
 async function through(url: string): Promise<{ recording: RecordingProxy; client: pg.Client; direct: pg.Client; con: RawConnection; close: () => Promise<void> }> {
   const u = new URL(url);

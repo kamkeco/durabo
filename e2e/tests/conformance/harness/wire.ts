@@ -247,6 +247,11 @@ class Connection {
     return this.#acked === target || (!this.#injecting && !this.#idle());
   }
 
+  /** A request the server hasn't answered yet: a statement that runs on the old time and may see what the script does next. */
+  get inFlight(): boolean {
+    return !this.#raw && this.#expect.length > 0;
+  }
+
   #fromClient(chunk: Buffer): void {
     if (this.#raw) {
       this.#server.write(chunk);
@@ -738,14 +743,19 @@ export class RecordingProxy {
    * extended-protocol cycle, a request unanswered) takes it the moment it is idle, before anything
    * it sends next. Rejects when a connection refused the time or didn't confirm it within `timeoutMs`.
    */
-  async setClock(instant: string | null, timeoutMs = 10_000): Promise<void> {
+  async setClock(instant: string | null, timeoutMs = 10_000, inFlightMs = 3_000): Promise<void> {
     this.clock = instant;
     for (const c of this.#connections) c.poke();
-    const deadline = Date.now() + timeoutMs;
+    const start = Date.now();
+    const deadline = start + timeoutMs;
     for (;;) {
       if (this.clockError !== undefined) throw new Error(`the proxy could not set the clock: ${this.clockError}`);
-      // The latest target: a later setClock supersedes this one.
-      const behind = [...this.#connections].filter((c) => !c.caughtUp(this.clock));
+      // The latest target: a later setClock supersedes this one. A statement the server is still
+      // running, sent before the step, runs on the old time and could see what the script does next
+      // (a claim taking a task the next tick promotes, with a lease already expired on the new time):
+      // wait for its answer too, for up to inFlightMs (one blocked on a lock waits no longer).
+      const waitInFlight = Date.now() - start < inFlightMs;
+      const behind = [...this.#connections].filter((c) => !c.caughtUp(this.clock) || (waitInFlight && c.inFlight));
       if (behind.length === 0) return;
       if (Date.now() > deadline) throw new Error(`connection(s) ${behind.map((c) => c.id).join(', ')} didn't confirm the clock within ${timeoutMs} ms`);
       await new Promise((resolve) => setTimeout(resolve, 2));
