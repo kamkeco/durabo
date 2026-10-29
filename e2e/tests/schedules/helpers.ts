@@ -122,9 +122,13 @@ export class Scheduler {
     return this.e.query<FireTime>('select * from ripresa_v1.next_fire_times($1, $2)', [name, count]);
   }
 
-  /** Runs tick and returns its schedules report and next_due_at. */
+  /**
+   * Runs tick and returns its schedules report and next_due_at. Its time budget is a minute, so no
+   * test depends on how fast the machine is: the jobs before schedules share it, and a session's
+   * first call also compiles every job.
+   */
   async tick(): Promise<{ report: ScheduleReport; next_due_at: Date | null }> {
-    const { report, next_due_at } = await this.e.tick();
+    const { report, next_due_at } = await this.e.tick(60_000);
     return { report: report.schedules as ScheduleReport, next_due_at };
   }
 

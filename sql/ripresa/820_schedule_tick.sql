@@ -384,6 +384,23 @@ begin
   end;
 end $$;
 
+-- When the schedules job's next item falls due: the head of schedules_due past the schedules parked
+-- until later, or the earliest end of a parking. The head includes the schedules left due because
+-- they were locked (their row or parking record held), backed off (a key held, a full queue) or
+-- capped. The job reports it, also when another caller holds its lock (E05's rule e).
+create function ripresa.schedules_next_due(p_now timestamptz) returns timestamptz
+language plpgsql stable
+as $$
+begin
+  return least(
+    (select s.due_at from ripresa.schedules as s
+     where s.state = 'active' and s.due_at is not null
+       and not exists (select 1 from ripresa.schedule_parked as k where k.name = s.name and k.until > p_now)
+     order by s.due_at, s.name
+     limit 1),
+    (select k.until from ripresa.schedule_parked as k where k.until > p_now order by k.until limit 1));
+end $$;
+
 -- tick's schedules job, job number 50, in the shape E05 gives every job (contract, "Adding a
 -- job"): under its advisory lock, an index probe finds at most 100 due schedules after the
 -- previous batch's key, locked FOR NO KEY UPDATE SKIP LOCKED, then their run-out parking records,
@@ -398,7 +415,8 @@ end $$;
 -- which quarantines or parks it unless even parking fails. It stops between batches on the
 -- wall-clock budget, and before any exception block that could take it over p_subxacts (E05's
 -- one budget for the whole tick: the caller passes what is left), counting every block it opens,
--- reporting more. Its report has E05's keys and its own counters.
+-- reporting more. Its report has E05's keys (deferred: the schedules it parked) and its own
+-- counters; skipped, it reports when its next item falls due.
 create function ripresa.tick_schedules(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -433,8 +451,8 @@ declare
   v_m int;
   v_locked int := 0;
 begin
-  if not pg_try_advisory_xact_lock(ripresa.lock_space(), 50) then
-    return '{"skipped": true}'::jsonb;
+  if not ripresa.tick_lock(50) then
+    return ripresa.tick_skipped(ripresa.schedules_next_due(p_now));
   end if;
   loop
     -- The next batch: an index probe on schedules_due, after the previous batch's key. The
@@ -527,17 +545,11 @@ begin
     end if;
   end loop;
 
-  -- When a schedule is next due: the index head, past parked schedules, or a parking's end.
-  select s.due_at into v_next from ripresa.schedules as s
-  where s.state = 'active' and s.due_at is not null
-    and not exists (select 1 from ripresa.schedule_parked as k where k.name = s.name and k.until > p_now)
-  order by s.due_at, s.name
-  limit 1;
-  v_next := least(v_next, (select k.until from ripresa.schedule_parked as k where k.until > p_now
-                           order by k.until limit 1));
+  v_next := ripresa.schedules_next_due(p_now);
   return jsonb_build_object(
       'processed', (v_counts ->> 'processed')::int, 'quarantined', v_quarantined, 'errors', v_errors,
       'contended', v_contended, 'backpressure', v_backpressure, 'parked', v_parked, 'locked', v_locked,
+      'deferred', v_parked,
       'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
       'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
       'subxacts', v_subxacts,
