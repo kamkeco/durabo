@@ -209,7 +209,9 @@ test("the role map is keyed by signature: E06's producer send and its durable se
   });
 });
 
-test('a concurrent replacement whose snapshot is older than the other call fails with 40001 under REPEATABLE READ', async ({ db }) => {
+// Serializing replacements is tested above (two concurrent replacements); this one passed before
+// that fix too, and shows a stale REPEATABLE READ snapshot fails rather than overwrites.
+test('positive control: a concurrent replacement whose snapshot is older than the other call fails with 40001 under REPEATABLE READ', async ({ db }) => {
   await withRoles(db, ['old', 'a', 'b'], async (roles) => {
     const [old, a, b] = [roles.old ?? '', roles.a ?? '', roles.b ?? ''];
     await configure(db, { producer: [old] });

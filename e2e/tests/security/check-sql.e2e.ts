@@ -35,7 +35,8 @@ function violations(out: string): string[] {
     .map((m) => `${m[1]} ${m[2]}`);
 }
 
-test('check-sql passes on the engine, as installed and from a scratch install', { timeout: 180_000 }, async ({ db }) => {
+// No false positives on the engine itself; the tests below plant what it must catch.
+test('positive control: check-sql passes on the engine, as installed and from a scratch install', { timeout: 180_000 }, async ({ db }) => {
   const installed = await checkSql(['--url', db.directUrl]);
   expect(installed.out).toMatch(new RegExp(`check-sql: \\d+ functions in ${db.name}: ok`));
   expect(installed.code).toBe(0);

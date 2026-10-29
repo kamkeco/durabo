@@ -18,7 +18,8 @@ async function setLimit(e: Engine, limit: number) {
 }
 
 for (const scope of [null, 'q'] as const) {
-  test(`wake-ups turned on (${scope === null ? 'installation' : 'queue'} switch) in the middle of a transaction wake the shard at its commit`, async ({ db }) => {
+  // The queue switch was never the bug: that case is a positive control, the installation's the regression test.
+  test(`${scope === null ? '' : 'positive control: '}wake-ups turned on (${scope === null ? 'installation' : 'queue'} switch) in the middle of a transaction wake the shard at its commit`, async ({ db }) => {
     const producer = await Engine.open(db);
     const admin = await Engine.open(db);
     const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
