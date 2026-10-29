@@ -381,32 +381,45 @@ Liveness is model-checked under exactly these conditions, written as fairness an
 
 ## I7 · Flow-control slots (E09, provisional)
 
-**Statement.** For each flow-control key with limit *n*:
+**Statement.** For each flow-control limit (a queue's own or a key's, a row of `ripresa.flow_keys`) with `max_running` *n*, whose slots are rows, each either a free token (`ripresa.flow_free`) or a holder (`ripresa.flow_slots`):
 
-1. at most *n* slots are held at any commit, so at most *n* tasks run under it;
-2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without counting, or the task ends. And a lost lease leaves it held until the attempt is reaped;
-3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released.
+1. at every commit, tokens + holders − owed = *n*, and no slot is both a token and a holder (`ripresa.flow_owed`: the slots a lowered limit still owes, which freed slots pay instead of becoming tokens). So at most *n* slots are held, plus what a lowered limit owes, and at most that many tasks run under it; a claim takes a slot only by locking a token (`SKIP LOCKED`) and deleting it;
+2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without a token, or the task ends. And a lost lease leaves it held until the attempt is reaped. A running task holds a slot of every limit it is under (limits set after its claim excepted);
+3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released. Holder rows are locked only by their own task's transactions, which hold its row first, so nothing else delays the release.
 
 **Kind.** State (1, 2); history (3, per pass); liveness (3, eventually).
 
-**SQL check**, with placeholder tables `ripresa.flow_keys (key, max_running, keep_slots)` and `ripresa.flow_slots (key, task_id, epoch)`:
+**SQL check** (`e2e/tests/flow/helpers.ts`, `I7_QUERIES`):
 
 ```sql
--- Over-allocation.
-SELECT s.key FROM ripresa.flow_slots s JOIN ripresa.flow_keys k USING (key)
-GROUP BY s.key, k.max_running HAVING count(*) > k.max_running;
+-- Conservation, and so over-allocation: tokens + holders - owed = max_running, no slot both.
+SELECT k.id FROM ripresa.flow_keys k
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_free x WHERE x.key_id = k.id) f
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+WHERE f.n + s.n - o.n <> k.max_running
+   OR EXISTS (SELECT 1 FROM ripresa.flow_free x JOIN ripresa.flow_slots y USING (key_id, slot)
+              WHERE x.key_id = k.id);
 
 -- A slot not owned by its task's latest attempt, or owned by an attempt that is neither
--- running nor, on a limit that keeps slots, suspended.
-SELECT s.key, s.task_id, s.epoch FROM ripresa.flow_slots s
-JOIN ripresa.flow_keys k USING (key)
+-- running nor, on a limit that keeps slots, suspended, woken or held.
+SELECT s.key_id, s.task_id, s.epoch FROM ripresa.flow_slots s
+JOIN ripresa.flow_keys k ON k.id = s.key_id
 LEFT JOIN ripresa.tasks t ON t.id = s.task_id AND t.epoch = s.epoch
 WHERE t.id IS NULL
    OR NOT (t.state = 'running'
-           OR (k.keep_slots AND t.state IN ('scheduled', 'ready', 'waiting')));
+           OR (k.keep_slots AND t.state IN ('scheduled', 'ready', 'waiting', 'held')));
+
+-- A running task without a slot of a limit it is under (valid while no limit was set after
+-- the claims of the tasks running).
+SELECT t.id, k.id FROM ripresa.tasks t
+JOIN ripresa.flow_keys k ON k.queue = t.queue AND (k.key IS NULL OR k.key = t.flow_key)
+WHERE t.state = 'running'
+  AND NOT EXISTS (SELECT 1 FROM ripresa.flow_slots s
+                  WHERE s.key_id = k.id AND s.task_id = t.id AND s.epoch = t.epoch);
 ```
 
-Both must return nothing at any commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. The promise of (3) is checked per pass: the workbench snapshots the expired holders before a `tick` in a scenario where no other transaction holds their rows, and finds none of their slots afterwards.
+All must return nothing at any commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. The promise of (3) is checked per pass: `e2e/tests/flow/crashes.e2e.ts` snapshots the expired holders before a `tick`, when no other transaction holds their rows, and finds none of their slots afterwards, after every step of a random run with workers killed mid-claim.
 
 ## I8 · Whatever the engine accepts, every SDK can process
 

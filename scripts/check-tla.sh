@@ -105,8 +105,10 @@ checks=(
   "FlowSlots               FlowSlots    reach:NeverReaped"
   "FlowSlots               FlowSlots    reach:NeverLockedHolderSkipped"
   "FlowSlots               FlowSlots    reach:NeverAllDone"
+  "FlowSlots               FlowSlots    reach:NeverStranded"
   "FlowSlotsRetain         FlowSlots    pass"
   "FlowSlotsRetain         FlowSlots    reach:NeverSleptHoldingSlot"
+  "FlowSlotsRetain         FlowSlots    reach:NeverAborted"
   "FlowSlotsNoKeyLock      FlowSlots    SlotsNeverOverAllocated"
   "FlowSlotsReapLeaks      FlowSlots    EligibleSlotFreedInPass"
 )
