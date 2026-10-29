@@ -178,6 +178,19 @@ test.describe('python sdk: the lease keeper', () => {
     expect(out).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
   });
 
+  // Review 5, F2: a piece a callback of a suspended attempt started after the suspension grace armed
+  // the backstop for a moment already past, so faulthandler's status 1 beat the watchdog's 70. The
+  // piece then holds the GIL, so only what its start did counts.
+  test('user code an attempt starts after its suspension grace ends the process at once with status 70, not 1 (a bare keeper)', { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('backstop.py', ['late'], { timeoutMs: 30_000 });
+    const out = run.process.output();
+    expect(out).toMatch(/handler ended; watched: False; backstop armed: False/);
+    expect(out).not.toMatch(/STILL ALIVE/);
+    expect(out).not.toMatch(/Timeout \(/);
+    expect(run.code).toBe(EXIT_STUCK_HANDLER);
+    expect(out).toMatch(/CRITICAL ripresa\.worker: task \S+ \(epoch 1\): user code of this attempt is still running 1 s after the engine let go of its attempt \(it suspended\)/);
+  });
+
   test("an arming the watchdog computed before the handler started can't cancel the backstop: the process ends before the lease expires, and nothing of it acts after another worker's takeover", { timeout: 90_000 }, async ({ db, fx, python }) => {
     const a = await python.spawn('backstop.py', ['worker', '4'], { name: 'worker-a', ready: /ripresa\.worker: worker \S+ started/ });
     const exit = a.exited.then((status) => ({ status, at: Date.now() }));

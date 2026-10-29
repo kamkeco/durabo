@@ -28,9 +28,12 @@ last piece of it ending, a suspension, a step timeout giving a piece up, a finis
 renewal and on every watchdog tick: no computation is applied after a newer one, so an idle
 tick's "nothing runs" can't cancel the timer armed for user code that started meanwhile. Every
 piece of user code starts under that lock too, so no start returns before the timer covers it,
-whichever thread made the first start. That takes over the process's one faulthandler timer while
-user code runs; every keeper of the process shares it, armed for the earliest moment any of them
-wants, and ``exit_now`` cancels it for good.
+whichever thread made the first start. User code that starts past one of its attempt's limits (a
+callback of an attempt that suspended long ago) gets the watchdog's treatment at once, in the
+starting thread: the process ends with ``EXIT_STUCK_HANDLER``, never with faulthandler's status 1
+for a moment already past. That takes over the process's one faulthandler timer while user code
+runs; every keeper of the process shares it, armed for the earliest moment any of them wants, and
+``exit_now`` cancels it for good.
 
 A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
 a cancellation, a shutdown past its grace) or ending (it suspends, its handler has settled, it is
@@ -508,14 +511,10 @@ class Keeper:
                 elif lease.take_redelivery(now):
                     self._on_abort(lease)
                 if lease.running > 0 and not lease.final:
-                    grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
-                    given_up = lease.given_up_until()
-                    if grace is not None and now >= grace:
-                        self._stuck(lease, f"{SUSPEND_GRACE_S:g} s after the engine let go of its attempt")
-                    elif now >= lease.expires:
-                        self._stuck(lease, "at its local lease deadline")
-                    elif given_up is not None and now >= given_up:
-                        self._stuck(lease, "at the local deadline of a step body its timeout gave up on")
+                    grace, given_up = _limits(lease)
+                    late = _overdue(lease, now, grace, given_up)
+                    if late is not None:
+                        self._stuck(lease, late)
                     else:
                         for limit in (lease.expires, grace, given_up):
                             if limit is not None:
@@ -560,8 +559,7 @@ class Keeper:
         for lease in leases:
             if lease.running <= 0 or lease.final:
                 continue
-            grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
-            for limit in (lease.expires, grace, lease.given_up_until()):
+            for limit in (lease.expires, *_limits(lease)):
                 if limit is not None:
                     backstop = limit + deadline_margin(lease.lease_s) / 2
                     out = backstop if out is None else min(out, backstop)
@@ -570,10 +568,16 @@ class Keeper:
     def _changed(self, lease: Lease) -> None:
         """``lease.changed()``: what can move the backstop changed. A lease no longer watched is
         watched again when user code of its attempt starts anew (a callback of an attempt that has
-        ended, say), unless its task is over; then the backstop is re-armed."""
+        ended, say), unless its task is over; then the backstop is re-armed. User code running past
+        one of its attempt's limits gets the watchdog's treatment here, in the thread making the
+        change (review 5, F2): a piece started after the limit would otherwise arm the backstop for
+        a moment already past, and its status 1 would beat the watchdog's 70."""
         if lease.running > 0 and not lease.final:
             with self._lock:
                 self._leases.setdefault((lease.task_id, lease.epoch), lease)
+            late = _overdue(lease, time.monotonic(), *_limits(lease))
+            if late is not None:
+                self._stuck(lease, late)  # ends the process, unless stuck_handler='warn'
         self._rearm()
 
     def _rearm(self, *, wait: bool = True) -> None:
@@ -637,6 +641,25 @@ class Keeper:
             pass
         finally:
             sock.close()
+
+
+def _limits(lease: Lease) -> tuple[float | None, float | None]:
+    """A lease's limits besides its local deadline: the end of the suspension grace, and the
+    earliest deadline of a step body its timeout gave up on, where they apply."""
+    grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
+    return grace, lease.given_up_until()
+
+
+def _overdue(lease: Lease, now: float, grace: float | None, given_up: float | None) -> str | None:
+    """When, if at ``now`` user code of the lease's attempt may no longer run: past the suspension
+    grace, the local lease deadline or a given-up step body's deadline. None while it may."""
+    if grace is not None and now >= grace:
+        return f"{SUSPEND_GRACE_S:g} s after the engine let go of its attempt"
+    if now >= lease.expires:
+        return "at its local lease deadline"
+    if given_up is not None and now >= given_up:
+        return "at the local deadline of a step body its timeout gave up on"
+    return None
 
 
 def exit_now(message: str, status: int = EXIT_STUCK_HANDLER) -> NoReturn:

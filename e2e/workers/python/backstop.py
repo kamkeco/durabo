@@ -9,6 +9,8 @@ backstop.py race           a bare keeper, no database: a 1 s lease, a 3 s C call
 backstop.py worker LEASE   a worker of queue work whose first handler (gil_takeover) starts that way
 backstop.py first-start    review 5, F1: two threads start pieces of one attempt while none runs; the
                            first starter is held at the arm lock until the second start has returned
+backstop.py late           review 5, F2: a callback of an attempt that suspended starts a piece after
+                           the suspension grace
 """
 
 from __future__ import annotations
@@ -164,6 +166,30 @@ def first_start() -> int:
     os._exit(0)
 
 
+def late() -> int:
+    """An attempt suspended (1 s of grace), its handler ended in time and its outcome was reported;
+    1.5 s later a callback of it starts a piece, then holds the GIL in a C call, so that only what
+    the start itself did can end the process with the watchdog's status: before the fix it armed
+    faulthandler for a moment already past (1 ms), which ended it with status 1."""
+    ripresa.enable_logging(logging.INFO)
+    keeper = Keeper("", {}, uuid.uuid4(), 30_000, lambda lease: None)
+    lease = Lease(uuid.uuid4(), 1, uuid.uuid4(), 30.0, time.monotonic())
+    keeper.add(lease)
+    keeper._logger.start()
+    keeper._watchdog.start()
+    handler = lease.start(None)
+    lease.let_go()
+    lease.end(handler)
+    keeper.finish(lease)  # not final: the task resumes later, elsewhere
+    watched = lease in keeper.snapshot()
+    print(f"handler ended; watched: {watched}; backstop armed: {_backstop.at is not None}", flush=True)
+    time.sleep(1.5)
+    lease.start(None)
+    ctypes.PyDLL(None).sleep(1)
+    print("STILL ALIVE after the late start", flush=True)
+    return 0
+
+
 async def serve(lease: float) -> None:
     """A worker whose handler task, when it is created, waits until the watchdog's next arming is
     held; gil_takeover then lets it go."""
@@ -190,6 +216,8 @@ def main() -> int:
         return race()
     if sys.argv[1] == "first-start":
         return first_start()
+    if sys.argv[1] == "late":
+        return late()
     asyncio.run(serve(float(sys.argv[2])))
     return 0
 
