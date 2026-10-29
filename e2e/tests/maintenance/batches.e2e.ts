@@ -23,8 +23,14 @@ async function enqueueDue(e: Engine, n: number): Promise<string[]> {
   return ids;
 }
 
-/** This session's subtransaction cache, as PostgreSQL sees it now (inside an open transaction). */
-async function subxactCache(c: pg.Client): Promise<{ subxact_count: number; subxact_overflowed: boolean }> {
+/**
+ * This session's subtransaction cache, as PostgreSQL sees it now (inside an open transaction), or
+ * null before 16, which has no pg_stat_get_backend_subxact: there the tests keep every other
+ * assertion, the report's own subtransaction count included.
+ */
+async function subxactCache(c: pg.Client): Promise<{ subxact_count: number; subxact_overflowed: boolean } | null> {
+  const version = await c.query<{ v: number }>("select current_setting('server_version_num')::int as v");
+  if ((version.rows[0]?.v ?? 0) < 160000) return null;
   const { rows } = await c.query<{ subxact_count: number; subxact_overflowed: boolean }>(`
     select s.subxact_count, s.subxact_overflowed
     from pg_stat_get_backend_idset() as b(id)
@@ -54,7 +60,7 @@ test.describe('tick batches', () => {
       subxacts: 20,
       more: false,
     });
-    expect(cache).toEqual({ subxact_count: 20, subxact_overflowed: false });
+    if (cache !== null) expect(cache).toEqual({ subxact_count: 20, subxact_overflowed: false });
     const { ready } = await e.one<{ ready: string }>("select count(*) as ready from ripresa.tasks where state = 'ready'");
     expect(ready).toBe('10000');
   });
@@ -83,8 +89,10 @@ test.describe('tick batches', () => {
     // Only the batch holding the bad row was split; halving found it in about ten steps.
     expect(report.promote).toMatchObject({ promoted: 9_999, quarantined: 1, errors: 0, split: 1, more: false });
     expect(report.promote?.subxacts).toBeLessThanOrEqual(48);
-    expect(cache.subxact_overflowed).toBe(false);
-    expect(cache.subxact_count).toBeLessThanOrEqual(48);
+    if (cache !== null) {
+      expect(cache.subxact_overflowed).toBe(false);
+      expect(cache.subxact_count).toBeLessThanOrEqual(48);
+    }
     expect(await e.task(bad)).toMatchObject({
       state: 'quarantined',
       error: { type: 'maintenance_error', job: 'promote', message: 'injected fault', sqlstate: 'P0001' },
