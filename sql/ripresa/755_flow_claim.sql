@@ -1,4 +1,4 @@
--- Flow control in claim, enqueue and put_queue (contract section 9; 700_flow.sql).
+-- Flow control in claim, enqueue and put_queue (contract: flow control; 750_flow.sql).
 
 -- A key's limit, created by the first claim of one of its tasks, with the queue's per-key settings:
 -- its id; 0 when the queue no longer limits keys; NULL when another transaction is creating it or
@@ -170,7 +170,7 @@ begin
   end if;
 end $$;
 
--- put_queue's flow settings, applied to the queue's limits (contract section 9): its own limit, every
+-- put_queue's flow settings, applied to the queue's limits (contract: flow control): its own limit, every
 -- key limit it has made, and the admission count when max_outstanding is set on a queue that had
 -- none (its outstanding tasks are counted from then on). Waits for claims creating key limits.
 create function ripresa.flow_configure(p_old ripresa.queues, p_new ripresa.queues, p_now timestamptz)

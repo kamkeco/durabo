@@ -1,4 +1,4 @@
-// Admission limits (E09, contract section 9): a queue caps its outstanding tasks, and enqueue
+// Admission limits (E09, contract: flow control): a queue caps its outstanding tasks, and enqueue
 // refuses more with RP001, the code schedules (E10) treat as "full, try later".
 
 import { expect, test } from '../../fixtures/index.ts';

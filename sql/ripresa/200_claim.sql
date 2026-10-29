@@ -61,7 +61,7 @@ end $$;
 -- a walk of the backlog; its rows then carry more = true, which tells the caller to claim again at
 -- once.
 --
--- Flow control (contract section 9): a task under a concurrency limit runs only with a slot of
+-- Flow control (contract: flow control): a task under a concurrency limit runs only with a slot of
 -- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
 -- the task is held (T20): out of the ready structure until a slot frees, so a full key with any
 -- number of tasks behind it costs claims nothing.

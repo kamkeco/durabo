@@ -1,5 +1,5 @@
--- Flow control (E09): concurrency limits per queue and per key, and the admission limit. Contract
--- section 9; invariant I7 (docs/spec/invariants.md); the protocol is specs/FlowSlots.tla.
+-- Flow control (E09): concurrency limits per queue and per key, and the admission limit (contract:
+-- flow control); invariant I7 (docs/spec/invariants.md); the protocol is specs/FlowSlots.tla.
 --
 -- A concurrency limit is a row of ripresa.flow_keys: the queue's own (key NULL) or one key's. Its
 -- slots are rows too, each in exactly one of two tables: ripresa.flow_free, a token a claim takes,
@@ -106,7 +106,7 @@ begin
   end if;
 end $$;
 
--- Enqueue's admission (contract section 9): counts one more outstanding task in p_queue, or raises
+-- Enqueue's admission (contract: flow control): counts one more outstanding task in p_queue, or raises
 -- RP001 when it already has p_max. The count is of committed tasks and the caller's own, so
 -- concurrent enqueues that commit together can pass it by their own tasks.
 create function ripresa.flow_count_admit(p_queue text, p_max bigint) returns void

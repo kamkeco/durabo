@@ -76,7 +76,7 @@ begin
       perform ripresa.invalid(p_field || 'options.headers', 'names starting with ripresa- are reserved');
     end if;
   end if;
-  -- The key of the queue's per-key concurrency limit (contract section 9).
+  -- The key of the queue's per-key concurrency limit (contract: flow control).
   v := ripresa.opt(v_opts, 'concurrency_key');
   if v is not null then
     r.concurrency_key := ripresa.json_text(p_field || 'options.concurrency_key', v, 255);
@@ -107,7 +107,7 @@ end $$;
 
 -- Enqueues a task that ripresa.check_enqueue validated: creates its queue on first use, reserves
 -- its idempotency key and inserts it. A queue with max_outstanding counts it, or refuses it with
--- RP001 (contract section 9); a ready task a concurrency limit can't take now is held (T01).
+-- RP001 (contract: flow control); a ready task a concurrency limit can't take now is held (T01).
 create function ripresa.enqueue_checked(
   r ripresa.enqueue_request, p_now timestamptz, out o_task_id uuid, out o_created boolean)
 language plpgsql
