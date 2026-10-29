@@ -181,7 +181,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (call.app !== app || !call.done || call.replyLost === true || call.error !== undefined || call.rolledBack === true || result === undefined) continue;
       if (!/ripresa_v1"?\s*\.\s*"?claim\b/i.test(call.sql)) continue;
       const [id, epoch] = ['task_id', 'epoch'].map((c) => result.columns.indexOf(c)) as [number, number];
-      if (id >= 0 && epoch >= 0) for (const row of result.rows) started.add(`${row[id]}@${row[epoch]}`);
+      // A row with no task_id reports heads the claim couldn't take (STATUS: a claim reports work it couldn't take).
+      if (id >= 0 && epoch >= 0) for (const row of result.rows) if (row[id] !== null) started.add(`${row[id]}@${row[epoch]}`);
     }
     for (const e of runner.events) if (e.task_id !== undefined && e.attempt !== undefined) started.add(`${e.task_id}@${e.attempt}`);
     for (const e of runner.events) if (e.event === 'handler_done') started.delete(`${e.task_id}@${e.attempt}`);
