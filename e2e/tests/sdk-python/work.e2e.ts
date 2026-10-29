@@ -164,6 +164,20 @@ test.describe('python sdk: the lease keeper', () => {
     expect(out).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
   });
 
+  // Review 5, F1: a piece another thread started while the first piece's re-arm was still pending
+  // wasn't the first, so its start returned at once and its code ran with no backstop. backstop.py
+  // holds the first starter at the arm lock until the second start has returned; it only orders
+  // threads.
+  test("a piece started while another thread's first start hasn't armed the backstop yet returns only once it's armed: C code holding the GIL is still ended (a bare keeper)", { timeout: 60_000 }, async ({ python }) => {
+    const run = await python.run('backstop.py', ['first-start'], { timeoutMs: 30_000 });
+    const out = run.process.output();
+    expect(out).toMatch(/the second start returned; backstop armed: True/);
+    expect(out).toMatch(/holding the GIL in one C call for 3 s/);
+    expect(out).not.toMatch(/C CALL RETURNED/);
+    expect(run.code).toBe(1);
+    expect(out).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+  });
+
   test("an arming the watchdog computed before the handler started can't cancel the backstop: the process ends before the lease expires, and nothing of it acts after another worker's takeover", { timeout: 90_000 }, async ({ db, fx, python }) => {
     const a = await python.spawn('backstop.py', ['worker', '4'], { name: 'worker-a', ready: /ripresa\.worker: worker \S+ started/ });
     const exit = a.exited.then((status) => ({ status, at: Date.now() }));

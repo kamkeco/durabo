@@ -26,9 +26,11 @@ setting the timer is one step under one lock, taken again after every change tha
 before the code making the change goes on (user code of an attempt starting when none ran, the
 last piece of it ending, a suspension, a step timeout giving a piece up, a finish), on every
 renewal and on every watchdog tick: no computation is applied after a newer one, so an idle
-tick's "nothing runs" can't cancel the timer armed for user code that started meanwhile. That
-takes over the process's one faulthandler timer while user code runs; every keeper of the process
-shares it, armed for the earliest moment any of them wants, and ``exit_now`` cancels it for good.
+tick's "nothing runs" can't cancel the timer armed for user code that started meanwhile. Every
+piece of user code starts under that lock too, so no start returns before the timer covers it,
+whichever thread made the first start. That takes over the process's one faulthandler timer while
+user code runs; every keeper of the process shares it, armed for the earliest moment any of them
+wants, and ``exit_now`` cancels it for good.
 
 A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
 a cancellation, a shutdown past its grace) or ending (it suspends, its handler has settled, it is
@@ -194,6 +196,7 @@ class Lease:
         self._lock = threading.Lock()
         self._work: set[Work] = set()  # the attempt's user code running now
         self.on_change: Callable[[Lease], None] | None = None  # the keeper's: re-arms its backstop
+        self.arm_lock: Any = None  # the keeper's arm lock, which every start takes (``start``)
 
     @property
     def deadline(self) -> float:
@@ -254,14 +257,22 @@ class Lease:
         return len(self._work)
 
     def start(self, parent: Work | None) -> Work:
-        """A piece of the attempt's user code starts; ``end`` it when it has. The first one re-arms
-        the keeper's backstop before any of it runs (``changed``)."""
+        """A piece of the attempt's user code starts; ``end`` it when it has. It returns only once
+        the keeper's backstop covers it: adding the piece, and the re-arm the first piece makes
+        (``changed``), are one step under the keeper's arm lock, so a piece another thread starts
+        meanwhile waits for that re-arm instead of running before it (review 5, F1)."""
         work = Work(self, parent)
-        with self._lock:
-            first = not self._work
-            self._work.add(work)
-        if first:
-            self.changed()
+        lock = self.arm_lock
+        if lock is None:  # no keeper: nothing to arm
+            with self._lock:
+                self._work.add(work)
+            return work
+        with lock:
+            with self._lock:
+                first = not self._work
+                self._work.add(work)
+            if first:
+                self.changed()
         return work
 
     def end(self, work: Work) -> None:
@@ -364,6 +375,7 @@ class Keeper:
 
     def add(self, lease: Lease) -> None:
         lease.on_change = self._changed
+        lease.arm_lock = self._arm_lock
         with self._lock:
             self._leases[(lease.task_id, lease.epoch)] = lease
 
