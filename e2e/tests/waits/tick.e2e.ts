@@ -288,11 +288,23 @@ test.describe("tick's E06 jobs on the runner", () => {
     );
     await e.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at) values (${last}, 'abandoned', ${waiter}, $1::timestamptz)`, [T0]);
     await growDeferrals(e, `select ${id(11, 'g')} from generate_series(1, 1500) as g`);
+    // And work each job set aside earlier, due again, so each starts with a batch of its deferred
+    // rows: ten of the due waits; for the cascade, five queue entries, a child of the finished
+    // parent, the finished parent itself and an owner of an abandoned row.
+    await e.query(
+      `insert into ripresa.tick_deferrals (job, task_id, reason, until)
+       select 10, ${id(12, 'g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(1, 10) as g
+       union all select 11, ${id(14, 'g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(154, 158) as g
+       union all select 11, ${id(14, '52')}, 'quarantined', $1::timestamptz - interval '1 second'
+       union all select 11, ${id(13, 'g')}, 'failed', $1::timestamptz - interval '1 second' from generate_series(1, 2) as g`,
+      [T0],
+    );
     await e.query('vacuum analyze ripresa.tasks, ripresa.waits, ripresa.abandoned, ripresa.cancel_queue, ripresa.tick_deferrals');
     const s = await db.session();
     await s.query(`set ripresa.fake_now = '${T0}'`);
     const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
-    // The jobs' statements ran: timeouts, cancellations, expansions, dequeues.
+    // The jobs' statements ran: timeouts, cancellations, expansions, dequeues, and each job's batch
+    // of deferred rows.
     const texts = plans.map((p) => p.query.replace(/\s+/g, ' '));
     for (const what of [
       'delete from ripresa.waits as w',
@@ -300,9 +312,11 @@ test.describe("tick's E06 jobs on the runner", () => {
       'insert into ripresa.cancel_queue',
       'delete from ripresa.cancel_queue',
       'insert into ripresa.wait_results',
+      'coalesce(w.deadline_at, p_now)',
     ]) {
       expect({ what, ran: texts.some((q) => q.includes(what)) }).toEqual({ what, ran: true });
     }
+    expect(texts.some((q) => q.includes("'parent_finished'") && q.includes('p_ids'))).toBe(true);
     expect(planProblems(plans)).toEqual([]);
   });
 
