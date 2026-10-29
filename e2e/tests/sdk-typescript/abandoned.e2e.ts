@@ -92,6 +92,25 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'handler/done@2': 1 });
   });
 
+  test("a result's toJSON is user code too: spinning past the lease ends the process with status 70 before its late write", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(2000), { name: 'ts-encoding', env: { RIPRESA_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-encode-')), 'started');
+    const id = await enqueue(db, 'stuck', 'slow_result', { ms: 8_000, marker });
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+    proxy.blackhole(); // renewals hang while toJSON spins
+
+    // Re-review R3-4: the watchdog saw no user code run, and toJSON wrote 2 s after a takeover.
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    proxy.pass();
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/done@1': 1, 'handler/done@2': 1 });
+  });
+
   test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(20_000, '--stuck', 'warn'), { name: 'ts-warned' });
     const id = await enqueue(db, 'stuck', 'sleepless', { ms: 1_800 });

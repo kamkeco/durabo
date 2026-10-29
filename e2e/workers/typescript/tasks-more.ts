@@ -1,6 +1,7 @@
 // More tasks for the TypeScript SDK's e2e tests (round 3), on the app and ledger of tasks.ts.
 // worker.ts imports this file, so its workers run these too.
 
+import { writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { app, fx } from './tasks.ts';
@@ -50,4 +51,24 @@ export const raceSuspending = app.task<{ mode: 'sleeps' | 'step' }, string>('rac
   await fx(ctx, 'raced', 'done', { fenced: false, detail: raced });
   await Promise.all([nap, other]);
   return ctx.step('after', () => raced);
+});
+
+/**
+ * Returns, on epoch 1, an object whose toJSON (user code the SDK runs to encode the result) writes
+ * `marker`, spins the CPU for `ms` without yielding, then writes `<marker>.late` (re-review R3-4).
+ */
+export const slowResult = app.task<{ ms: number; marker: string }, unknown>('slow_result', { queue: 'stuck' }, async (ctx, p) => {
+  await fx(ctx, 'handler', 'done', { fenced: false });
+  if (ctx.epoch > 1) return 'serialized';
+  return {
+    toJSON: () => {
+      writeFileSync(p.marker, 'encoding');
+      const end = performance.now() + p.ms;
+      while (performance.now() < end) {
+        // spin
+      }
+      writeFileSync(`${p.marker}.late`, 'late');
+      return 'late';
+    },
+  };
 });

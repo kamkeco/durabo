@@ -355,7 +355,8 @@ export class Worker implements Runtime {
       } else {
         let result: string;
         try {
-          result = encodeJson('result', outcome.value);
+          // A returned object's toJSON and getters are user code: tracked (re-review R3-4).
+          result = run.track(() => encodeJson('result', outcome.value));
         } catch (err) {
           await this.#fail(run, err);
           return;
@@ -462,11 +463,28 @@ export class Worker implements Runtime {
    * can't be checkpointed nothing is reported: this throws, and the lease runs out.
    */
   async #fail(run: Run, error: unknown, thrown = false): Promise<void> {
+    // Reading the error runs user code (getters, a Proxy's traps): tracked, like the handler, and
+    // done before anything is written (re-review R3-4). The log gets its type, bounded message and
+    // stack (forLog), never values beyond those.
+    const read = run.track(() => {
+      let full: { json: string } | { refused: unknown };
+      try {
+        full = { json: encodeJson('error', errorObject(error), MAX_ERROR_BYTES) };
+      } catch (err) {
+        full = { refused: err };
+      }
+      return {
+        retryable: !guard(
+          () => error instanceof NonRetryableError || error instanceof ValueProfileError || (error instanceof StepError && error.retryable === false),
+          false,
+        ),
+        full,
+        minimal: minimalError(error),
+        e: forLog(error, this.debugValues),
+      };
+    });
     await run.flushFailures(thrown ? { except: error } : {});
-    const retryable = !guard(
-      () => error instanceof NonRetryableError || error instanceof ValueProfileError || (error instanceof StepError && error.retryable === false),
-      false,
-    );
+    const { retryable, e } = read;
     const id = run.taskId;
     const attempt = run.claimed.epoch;
     const report = (json: string): Promise<Array<{ status: string; retry_at: Date | null }>> =>
@@ -474,20 +492,18 @@ export class Worker implements Runtime {
     let row: { status: string; retry_at: Date | null } | undefined;
     try {
       try {
-        row = (await report(encodeJson('error', errorObject(error), MAX_ERROR_BYTES)))[0];
+        if ('refused' in read.full) throw read.full.refused;
+        row = (await report(read.full.json))[0];
       } catch (err) {
         // An error report must never fail: if the engine rejects it, report the bare minimum.
         if (!(err instanceof ValueProfileError) && prop(err, 'code') !== '22023') throw err;
         this.logger.warn(`task ${id}: the error report was rejected (${describe(err)}); reporting a minimal one`);
-        row = (await report(minimalError(error)))[0];
+        row = (await report(read.minimal))[0];
       }
     } catch (dbErr) {
-      const e = forLog(error, this.debugValues);
       this.logger.error(`task ${id} failed (${e.text}) and reporting it failed too: ${forLog(dbErr, this.debugValues).text}; its lease will expire`, { taskId: id, stack: e.stack });
       return;
     }
-    // The handler's error: its type, bounded message and stack (forLog), never values beyond those.
-    const e = forLog(error, this.debugValues);
     const fields = { taskId: id, stack: e.stack };
     const status = row?.status;
     if (status === 'retry_scheduled') {

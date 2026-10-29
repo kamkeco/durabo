@@ -162,6 +162,24 @@ export class Run {
   }
 
   /**
+   * Runs user code the SDK invokes synchronously (a result's toJSON, an error's getters while it's
+   * recorded or reported), counted as running like invoke (re-review R3-4): if it blocks, the lease
+   * thread sees user code run, and ends the process at the lease deadline once it's aborted or
+   * abandoned.
+   */
+  track<T>(fn: () => T): T {
+    this.#live += 1;
+    this.#publish();
+    try {
+      return fn();
+    } finally {
+      this.#live -= 1;
+      this.#publish();
+      this.#notify();
+    }
+  }
+
+  /**
    * Runs a durable call (a step, a sleep), counted from the call until it settles (see
    * stepsSettled and quiet). Its promise is observed at once, so a rejection nobody awaits (a step
    * the handler left behind when a sleep suspended the run) can't end the process; a caller who

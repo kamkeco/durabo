@@ -157,9 +157,10 @@ export class Context {
       } catch (err) {
         if (isControlFlow(err)) throw err;
         run.check(); // the lease went while the attempt ran: stop here, don't retry
-        if (guard(() => err instanceof NonRetryableError, false) || attempt >= retry.maxAttempts) throw this.#failed(seq, name, err);
+        // Reading the error may run user code (a Proxy's traps, getters): tracked (re-review R3-4).
+        if (run.track(() => guard(() => err instanceof NonRetryableError, false)) || attempt >= retry.maxAttempts) throw this.#failed(seq, name, err);
         const delay = retry.delay(attempt);
-        const failure = forLog(err, run.rt.debugValues);
+        const failure = run.track(() => forLog(err, run.rt.debugValues));
         run.rt.logger.warn(
           `task ${this.taskId}: step ${JSON.stringify(name)} failed (attempt ${attempt} of ${retry.maxAttempts}): ${failure.text}; retrying in ${delay} ms`,
           { taskId: this.taskId, step: name, stack: failure.stack },
@@ -169,8 +170,10 @@ export class Context {
       }
     }
     let json: string;
+    run.check();
     try {
-      json = encodeJson(`step ${JSON.stringify(name)} result`, { ok: value === undefined ? null : value });
+      // A returned object's toJSON and getters are user code: tracked (re-review R3-4).
+      json = run.track(() => encodeJson(`step ${JSON.stringify(name)} result`, { ok: value === undefined ? null : value }));
     } catch (err) {
       throw this.#failed(seq, name, err instanceof ValueProfileError ? new NonRetryableError(err.message, { cause: err }) : err);
     }
@@ -183,7 +186,7 @@ export class Context {
    * replay couldn't rebuild it.
    */
   #failed(seq: number, name: string, err: unknown): unknown {
-    const failure = recordFailure(err);
+    const failure = this.#run.track(() => recordFailure(err)); // reads the error: tracked (re-review R3-4)
     if (failure.inexact !== undefined) {
       this.#run.rt.logger.warn(
         `task ${this.taskId}: step ${JSON.stringify(name)} (seq ${seq}) failed with ${failure.inexact.type}, which a replay can't rebuild: ` +
