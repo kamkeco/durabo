@@ -13,7 +13,7 @@ declare
   v_id bigint;
 begin
   if not pg_try_advisory_xact_lock_shared(ripresa.flow_lock_space(), hashtext(p_queue))
-     or not pg_try_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_queue || chr(10) || p_key)) then
+     or not pg_try_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_queue || E'\n' || p_key)) then
     return null;
   end if;
   -- The queue's settings after the locks: a change committed since the claim read them shows here,
