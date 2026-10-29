@@ -101,8 +101,8 @@ async function vacuum(s: pg.Client): Promise<void> {
 }
 
 /**
- * The plans of three ticks on a fresh session, each rolled back: the first plans every statement
- * for its arguments, and by the third the statements tick runs per batch may use generic plans.
+ * The plans of three ticks on a fresh session, each rolled back. The hot-path jobs force generic
+ * plans (plan_cache_mode), so every tick reads those; the jobs that don't may plan per call.
  */
 async function tickPlans(db: TestDb): Promise<StatementPlan[]> {
   const p = await db.session();
