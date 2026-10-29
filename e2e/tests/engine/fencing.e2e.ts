@@ -2,7 +2,7 @@
 // was already waiting when another worker took over.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { Engine, LEASE_OWNED, WORKER_A, WORKER_B, lost, snapshot, waitUntilBlocked } from './helpers.ts';
+import { type Claimed, Engine, LEASE_OWNED, WORKER_A, WORKER_B, lost, snapshot, sqlError, waitUntilBlocked } from './helpers.ts';
 
 /** A task claimed by worker A with a 1 s lease, on a queue that retries at once. */
 async function claimedByA(e: Engine) {
@@ -138,6 +138,38 @@ test.describe('fencing', () => {
     expect((await e.tick()).report.running).toMatchObject({ reaped: 1 });
     expect(await e.task(id)).toMatchObject({ state: 'ready', epoch: '1', failures: 1 });
     expect(await e.attempts(id)).toEqual([{ epoch: '1', outcome: 'lost', worker_id: WORKER_A }]);
+  });
+
+  test('renew locks its batch in descending task_id order, as a transition that locks a child before its parent does', async ({ db }) => {
+    const e = await Engine.open(db);
+    const other = await Engine.open(db);
+    const probe = await Engine.open(db);
+    await e.enqueue('q', 'job', 'first');
+    await e.enqueue('q', 'job', 'second');
+    const claimed = await e.claim('q', { limit: 2, leaseMs: 60_000 });
+    // UUIDv7 ids sort by creation time: the lower stands for a parent, the higher for its child.
+    const [low, high] = [...claimed].sort((x, y) => (x.task_id < y.task_id ? -1 : 1)) as [Claimed, Claimed];
+
+    // Another transaction locks the child first, as E06's final transition of a child does.
+    await other.query('begin');
+    await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [high.task_id]);
+    // A renewal of both, asked in ascending order, waits for the child before touching the parent.
+    const pid = await e.pid();
+    const pending = e.renew([low, high]);
+    await waitUntilBlocked(db, pid);
+    await probe.query('begin');
+    const parentFree = await sqlError(probe.query('select 1 from ripresa.tasks where id = $1 for no key update nowait', [low.task_id]));
+    await probe.query('rollback');
+    expect(parentFree).toBeNull();
+    // So the other transaction goes on to lock the parent without a deadlock, and both finish.
+    await other.query('select 1 from ripresa.tasks where id = $1 for no key update', [low.task_id]);
+    await other.query('commit');
+    const renewed = await pending;
+    // Rows come back in the order they were locked.
+    expect(renewed.map((r) => [r.task_id, r.status])).toEqual([
+      [high.task_id, 'ok'],
+      [low.task_id, 'ok'],
+    ]);
   });
 
   test('a wrong token or epoch is a lost lease even while the lease is valid', async ({ db }) => {
