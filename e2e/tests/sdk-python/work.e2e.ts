@@ -289,6 +289,39 @@ test.describe('python sdk: user callbacks', () => {
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('quarantined');
     expect(await taskRow(db, id)).toMatchObject({ epoch: '3' });
   });
+
+  // Review 6, R6-2: the record of a lease-owned call the worker retries ("database call failed;
+  // reconnecting") is the attempt's event too. Here the completion of a settled handler waits on the
+  // task's row, which the test locks, until its statement timeout, and the worker logs the retry;
+  // the application's handler blocks on that record. Before, it was logged untracked, so the worker
+  // sat in the log handler past the local deadline with no exit.
+  test("a log handler that blocks on the retry record of a settled handler's completion ends the process at the local lease deadline (70); the outcome isn't written", { timeout: 90_000 }, async ({ db, fx, python }) => {
+    await db.query('create table public.work_signal (task_id uuid primary key)');
+    const args = ['--queues', 'work', '--lease', '6', '--concurrency', '1', '--poll', '0.1'];
+    const a = await python.worker([...args, '--slow-log', 'database call failed'], { name: 'worker-a' });
+    const id = await enqueue(db, 'work', 'outcome_held', {});
+    await waitForEffect(fx, id, 'outcome', { phase: 'waiting' });
+    const blocker = await db.session();
+    try {
+      await blocker.query('begin');
+      // Not FOR UPDATE: renewals, which take a key-share lock on the row, go on while the handler runs.
+      await blocker.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+      await db.query('insert into public.work_signal values ($1)', [id]);
+      await a.waitForLine(new RegExp(`slow log handler: blocking 30 s on a record of _fetch_timed`), { timeoutMs: 30_000 });
+      const status = await a.waitForExit({ timeoutMs: 20_000 });
+      expect(status.code).toBe(EXIT_STUCK_HANDLER);
+    } finally {
+      await blocker.query('rollback');
+    }
+    expect(a.output()).toMatch(new RegExp(`task ${id}: database call failed \\(.*\\); reconnecting, retry 1 of 3`));
+    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
+    expect(a.output()).not.toMatch(/slow log handler: returned/);
+    // worker-a wrote no outcome: another worker runs the task again and completes it.
+    expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '1' });
+    await python.worker(args, { name: 'worker-b' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
+  });
 });
 
 test.describe('python sdk: payload decoding', () => {

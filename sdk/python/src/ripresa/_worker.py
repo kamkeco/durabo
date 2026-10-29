@@ -249,13 +249,19 @@ class Worker:
         SQLSTATE only, unless ``debug_values``."""
         return describe(exc, debug=self.debug_values)
 
-    async def fetch(self, sql: Any, params: tuple[Any, ...], retries: int = 3) -> list[dict[str, Any]]:
+    async def fetch(
+        self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
+    ) -> list[dict[str, Any]]:
         """Runs one statement on the pool. Connection failures are logged and retried, which is
         safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
-        ``exists``. Claims pass ``retries=0``."""
-        return (await self._fetch_timed(sql, params, retries))[0]
+        ``exists``. Claims pass ``retries=0``. A lease-owned call passes its attempt's ``lease``:
+        its retries are that attempt's events, logged through ``Lease.log``, so the application's
+        log handlers run for them as the attempt's user code (review 6, R6-2)."""
+        return (await self._fetch_timed(sql, params, retries, lease))[0]
 
-    async def _fetch_timed(self, sql: Any, params: tuple[Any, ...], retries: int) -> tuple[list[dict[str, Any]], float]:
+    async def _fetch_timed(
+        self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
+    ) -> tuple[list[dict[str, Any]], float]:
         """Also returns the monotonic time just before the statement was sent: nothing can run
         between that moment and the send, so a lease measured from it is never overestimated."""
         assert self._pool is not None
@@ -278,9 +284,14 @@ class Worker:
                 if attempt >= retries:
                     raise
                 attempt += 1
-                wlog.warning(
-                    "database call failed (%s); reconnecting, retry %d of %d", self._describe(exc), attempt, retries
-                )
+                why = self._describe(exc)
+                if lease is None:
+                    wlog.warning("database call failed (%s); reconnecting, retry %d of %d", why, attempt, retries)
+                else:
+                    lease.log(
+                        logging.WARNING, "task %s: database call failed (%s); reconnecting, retry %d of %d",
+                        lease.task_id, why, attempt, retries,
+                    )  # fmt: skip
                 await asyncio.sleep(0.2 * attempt)
 
     # -- claiming ------------------------------------------------------------------------------
@@ -490,7 +501,7 @@ class Worker:
                     final = await self._fail(run, exc)
                 return
             try:
-                status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result))))[0])
+                status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result)), lease=lease))[0])
             except (ValueProfileError, psycopg.DataError) as refused:
                 # The engine refused the result: no retry can change that (spec issue OI-12).
                 why = describe(refused)  # never the value, nor a database error's DETAIL
@@ -590,7 +601,7 @@ class Worker:
         report, trace = run.report(exc)  # described in the handler's frame: no user code runs now
         try:
             try:
-                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable))
+                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable), lease=run.lease)
             except (ValueProfileError, psycopg.DataError) as refused:
                 # Never expected (the error object is cleaned and bounded), never fatal either.
                 run.lease.log(
@@ -598,7 +609,8 @@ class Worker:
                     "task %s: the engine refused its error report (%s); reporting a minimal one",
                     run.task_id, self._describe(refused),
                 )  # fmt: skip
-                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(minimal_error(exc, refused)), retryable))
+                minimal = Jsonb(minimal_error(exc, refused))
+                rows = await self.fetch(FAIL, (*run.claimed.fence, minimal, retryable), lease=run.lease)
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
             run.lease.log(
                 logging.ERROR,
@@ -633,7 +645,7 @@ class Worker:
 
     async def _finish_call(self, run: Run, sql: Any, extra: tuple[Any, ...]) -> Any:
         try:
-            status = first((await self.fetch(sql, (*run.claimed.fence, *extra)))[0])
+            status = first((await self.fetch(sql, (*run.claimed.fence, *extra), lease=run.lease))[0])
         except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
             why = self._describe(exc)
             run.lease.log(
@@ -651,7 +663,7 @@ class Worker:
     async def _quarantine_unknown(self, claimed: ClaimedTask, lease: Lease) -> None:
         reason = {"type": UNKNOWN_TASK, "message": f"worker {self.worker_id} has no handler for task {claimed.task!r}"}
         lease.log(logging.ERROR, "task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
-        await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)))
+        await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)), lease=lease)
 
     # -- aborting and stopping -----------------------------------------------------------------
 

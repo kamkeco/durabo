@@ -58,7 +58,9 @@ class Runtime(Protocol):
 
     checkpoint_page: int
 
-    async def fetch(self, sql: Any, params: tuple[Any, ...]) -> list[dict[str, Any]]: ...
+    async def fetch(
+        self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
+    ) -> list[dict[str, Any]]: ...
 
     async def transaction_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]: ...
 
@@ -181,7 +183,7 @@ class Run:
         page = self.rt.checkpoint_page
         while self._more and self._loaded_through < upto:
             after = self._loaded_through
-            rows = await self.rt.fetch(CHECKPOINTS, (self.task_id, after, page))
+            rows = await self.rt.fetch(CHECKPOINTS, (self.task_id, after, page), lease=self.lease)
             for row in rows:
                 seq = int(row["seq"])
                 self._checkpoints[seq] = Checkpoint(seq, row["kind"], row["name"], row["value"])
@@ -372,10 +374,13 @@ class Run:
         self.check(ending=not finishing)
         if kind == "transaction":  # a failure a transactional step's handler survived, written alone
             call = "transaction_checkpoint"
-            rows = await self.rt.fetch(TRANSACTION_CHECKPOINT, (*self.claimed.fence, seq, name, Jsonb(value)))
+            params = (*self.claimed.fence, seq, name, Jsonb(value))
+            rows = await self.rt.fetch(TRANSACTION_CHECKPOINT, params, lease=self.lease)
         else:
             call = "put_checkpoint"
-            rows = await self.rt.fetch(PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)))
+            rows = await self.rt.fetch(
+                PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)), lease=self.lease
+            )
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status in ("stored", "exists"):
@@ -403,7 +408,7 @@ class Run:
         over, and the attempt goes on under its lease (the work aborted for it stays aborted)."""
         await self.quiesce("it suspends", line)
         self.check()
-        rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms))
+        rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms), lease=self.lease)
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status == "elapsed":
@@ -503,7 +508,7 @@ class Run:
         self.lease.log(logging.ERROR, "task %s quarantined: %s", self.task_id, reason["message"])
         reason = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile, always
         await self.quiesce("it is quarantined", flush=False)
-        rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))
+        rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)), lease=self.lease)
         if first(rows[0] if rows else None) == "lease_lost":
             self.lose("quarantine")
         self.lease.let_go()

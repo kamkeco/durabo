@@ -129,7 +129,7 @@ async def refused(run: Run, seq: int, name: str, refusal: _Refused) -> JSON:
 async def committed(run: Run, seq: int, name: str) -> JSON | None:
     """After a COMMIT whose outcome is unknown: the step's checkpoint if it committed. A commit still
     in flight holds the task's row lock, so a try made after this finds it (``exists``)."""
-    rows = await run.rt.fetch(CHECKPOINTS, (run.task_id, seq - 1, 1))
+    rows = await run.rt.fetch(CHECKPOINTS, (run.task_id, seq - 1, 1), lease=run.lease)
     for row in rows:
         if int(row["seq"]) == seq and row["kind"] == "transaction" and row["name"] == name:
             return row["value"]

@@ -11,6 +11,7 @@ import logging
 import re
 import sys
 import time
+from typing import Any
 
 import ripresa
 
@@ -35,7 +36,10 @@ class _Hostile(logging.Handler):
 
 class _Slow(logging.Handler):
     """A log handler that blocks on the first message it is told to, as one writing to a stalled
-    destination would."""
+    destination would. It blocks before it takes its own lock, so only the thread that logged that
+    message waits: the worker's other records, from its logging thread say, still pass through it,
+    so none of them holds the process up in this handler's lock instead (as an attempt's event that
+    the worker tracks would, which would end the process whether the blocked one is tracked or not)."""
 
     def __init__(self, pattern: str, secs: float) -> None:
         super().__init__()
@@ -43,7 +47,7 @@ class _Slow(logging.Handler):
         self.secs = secs
         self.done = False
 
-    def emit(self, record: logging.LogRecord) -> None:
+    def handle(self, record: logging.LogRecord) -> Any:
         if not self.done and self.pattern.search(record.getMessage()):
             self.done = True
             print(
@@ -53,6 +57,10 @@ class _Slow(logging.Handler):
             )
             time.sleep(self.secs)
             print("slow log handler: returned", file=sys.stderr, flush=True)
+        return super().handle(record)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        pass
 
 
 def main() -> None:
