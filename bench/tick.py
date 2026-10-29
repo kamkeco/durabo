@@ -75,19 +75,22 @@ def body(run, url: str, backlog: int, reps: int) -> None:
     labels = {"ready": backlog, "scheduled": backlog, "finished": small}
     idle(run, conn, "idle-empty", reps, {})
 
-    # The scheduled tasks fall due once everything else is built and the idle shape measured.
-    delay_s = 10 + backlog / 4000
-    due_at = conn.execute("select clock_timestamp() + %s * interval '1 second'", (delay_s,)).fetchone()[0]
-    enqueue_backlog(url, "sched", backlog, options={"run_at": due_at.isoformat()})
-    enqueue_backlog(url, "ready", backlog)
+    elapsed = enqueue_backlog(url, "ready", backlog)
     enqueue_backlog(url, "ret", small)
     ids = [r[0] for r in conn.execute("select id from ripresa.tasks where queue = 'ret'").fetchall()]
     for i in range(0, len(ids), 1000):
         conn.execute("select count(ripresa_v1.cancel(x)) from unnest(%s::uuid[]) as x", (ids[i : i + 1000],))
+    # The scheduled tasks fall due once they're all enqueued and the idle shape is measured: half as
+    # long again as the ready tasks took, and 15 s more.
+    delay_s = 1.5 * elapsed + 15
+    due_at = conn.execute("select clock_timestamp() + %s * interval '1 second'", (delay_s,)).fetchone()[0]
+    enqueue_backlog(url, "sched", backlog, options={"run_at": due_at.isoformat()})
     conn.execute("vacuum (analyze) ripresa.tasks")
-    if conn.execute("select clock_timestamp() >= %s", (due_at,)).fetchone()[0]:
+    if conn.execute("select clock_timestamp() + interval '5 seconds' >= %s", (due_at,)).fetchone()[0]:
         raise RuntimeError("the backlog took longer to build than the scheduled tasks' delay")
     idle(run, conn, "idle-backlog", reps, labels)
+    if conn.execute("select clock_timestamp() >= %s", (due_at,)).fetchone()[0]:
+        raise RuntimeError("the scheduled tasks fell due while the idle tick was measured")
 
     wait = conn.execute("select extract(epoch from %s - clock_timestamp())", (due_at,)).fetchone()[0]
     log(f"waiting {float(wait):.1f} s for the scheduled tasks to fall due")

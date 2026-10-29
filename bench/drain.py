@@ -82,17 +82,48 @@ def worker(url: str, queue: str, qty: int, ckpts: int, barrier, out) -> None:
     )
 
 
+TABLES = ("tasks", "leases", "attempts", "checkpoints")
+STATS = """select relname, n_tup_ins, n_tup_upd, n_tup_hot_upd, n_tup_del from pg_stat_user_tables
+           where schemaname = 'ripresa' and relname = any(%s)"""
+
+
+def table_stats(conn) -> dict:
+    conn.execute("select pg_stat_clear_snapshot()")
+    return {r[0]: r[1:] for r in conn.execute(STATS, (list(TABLES),)).fetchall()}
+
+
+def per_task(before: dict, after: dict, done: int) -> dict:
+    """Row versions each task wrote, by table: inserts, updates (HOT ones apart) and deletes."""
+    out = {}
+    for table, now in after.items():
+        ins, upd, hot, dele = (b - a for a, b in zip(before.get(table, (0, 0, 0, 0)), now, strict=True))
+        if ins or upd or dele:
+            out[table] = {
+                "ins": round(ins / done, 2),
+                "upd": round(upd / done, 2),
+                "hot": round(hot / done, 2),
+                "del": round(dele / done, 2),
+            }
+    return out
+
+
 def body(run, url: str, shapes: list[tuple[int, int, int]], tasks: int) -> None:
     conn = connect(url)
     for i, (ckpts, workers, qty) in enumerate(shapes):
         queue = f"drain{i}"
         conn.execute("select ripresa_v1.put_queue(%s, '{}')", (queue,))
         enqueue_backlog(url, queue, tasks)
-        for table in ("tasks", "leases", "attempts", "checkpoints"):
+        for table in TABLES:
             conn.execute(f"vacuum (analyze) ripresa.{table}")
+        time.sleep(0.5)
+        stats0 = table_stats(conn)
+        lsn0 = conn.execute("select pg_current_wal_lsn()").fetchone()[0]
         t0, results = parallel(worker, [(url, queue, qty, ckpts)] * workers)
         done = sum(r["done"] for r in results)
         last = max(r["last"] for r in results if r["last"] is not None)
+        wal = conn.execute("select pg_wal_lsn_diff(pg_current_wal_lsn(), %s)", (lsn0,)).fetchone()[0]
+        # The workers' statistics reach the shared counters as their backends exit.
+        time.sleep(1.0)
         labels = {"checkpoints": ckpts, "workers": workers, "batch": qty, "tasks": tasks}
         run.record(
             "drain",
@@ -102,6 +133,8 @@ def body(run, url: str, shapes: list[tuple[int, int, int]], tasks: int) -> None:
             done=done,
             errors=sum(r["errors"] for r in results),
             elapsed_s=round(last - t0, 3),
+            wal_bytes_per_task=round(float(wal) / max(done, 1)),
+            row_versions_per_task=per_task(stats0, table_stats(conn), max(done, 1)),
         )
         for call in ("claim", "put", "complete"):
             samples = [x for r in results for x in r[f"{call}_ms"]]

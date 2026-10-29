@@ -1,0 +1,147 @@
+# Benchmarks
+
+Ripresa's benchmark suite ([E16](../epics/E16-performance-envelope.md)) and its CI regression gate.
+Every benchmark drives the engine through its SQL API (`ripresa_v1.*`), installed from
+`sql/ripresa` into a database of its own that is dropped when the run ends, so it measures the
+engine on whatever commit is checked out, without an SDK. It grew out of the research scripts in
+[`research/pgtask`](../research/pgtask) and [`research/opus/bench`](../research/opus/bench) and keeps
+their language and their single dependency: Python with psycopg 3.
+
+Numbers from a shared machine are indicative only. The envelope's published numbers come from the
+reference environment (E16), and every result file says which environment it came from.
+
+## Setup
+
+- [uv](https://docs.astral.sh/uv/). `uv sync --project bench` creates `bench/.venv` with the one
+  dependency, psycopg 3, at the version `bench/uv.lock` pins (Python 3.11 or newer).
+- A PostgreSQL 15 to 18 server and a superuser, since each run creates and drops its own database.
+  `RIPRESA_BENCH_ADMIN_URL` names it; the default is the durable dev server,
+  `postgresql://ripresa:ripresa@127.0.0.1:55442/postgres`.
+
+## Running
+
+```sh
+scripts/bench.sh                                   # every benchmark, one at a time, then the tables
+scripts/bench.sh claims tick                       # some of them
+RIPRESA_BENCH_CLAIMS_ARGS='--sizes 10000,100000' scripts/bench.sh claims
+uv run --project bench python bench/drain.py --help
+uv run --project bench python bench/render.py      # the newest result of each benchmark, as markdown
+scripts/bench-gate.sh                              # the regression gate
+```
+
+Each run writes `bench/results/<time>-<benchmark>.json` (`RIPRESA_BENCH_OUT` moves it; the
+directory isn't committed: documents copy the files they cite under `docs/performance/results/`).
+`RIPRESA_BENCH_ENV` (`dev`, the default, `ci` or `reference`) is recorded with it, and
+`RIPRESA_BENCH_SQL_DIR` measures another engine (a directory of `NNN_area.sql` files) for
+before-and-after runs.
+
+On the shared dev machine:
+
+- Timings run only on 127.0.0.1:55442, which has durable settings; 127.0.0.1:55440 runs with
+  `fsync` off for tests and hides the cost of commits.
+- Every run holds the bench lock, `select pg_advisory_lock(20261028, 1)` in a dedicated session to
+  the server's `postgres` database, from before it creates its database until after it drops it
+  (`bench/common.py` does this; a run waits up to 30 minutes for the lock). `scripts/bench.sh`
+  releases it between benchmarks, so other worktrees' runs can go in between.
+- Runs stay short (a few minutes at most), and every result records the load average at its start
+  and end and beside each measurement. Several builders share the machine: never present its
+  numbers as certified.
+
+## The benchmarks
+
+| file | measures | default size | about |
+|---|---|---|---|
+| `claims.py` | claim latency and buffers by backlog shape: fresh, behind 1 to 100 locked heads, drained (before and after VACUUM) | 10k, 100k and 1M pending | 4 min |
+| `drain.py` | drain throughput and per-call latency, by checkpoints per task (0, 3), workers (1, 8, 32) and claim batch (1, 10, 100) | 5,000 tasks per shape | 1 min |
+| `enqueue.py` | `enqueue` (with and without an idempotency key) and `enqueue_many` (batches of 10, 100, 1,000) on 1 and 8 connections | 2,000 calls | 1 min |
+| `tick.py` | an idle tick (empty, and over 100k ready, 100k scheduled, 20k finished), and ticks over promote, reap and retention backlogs | 100k | 1.5 min |
+| `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 45 s |
+| `wake.py` | wake-up latency: a stub until the notification branch (E07) merges; its docstring is the plan | | |
+| `gate.py` | the CI regression gate (below) | 2k and 100k pending | 35 s |
+
+Method, common to all:
+
+- Latency is client-side wall time over TCP from a client on the same machine, after unrecorded
+  warm-up calls; percentiles are interpolated linearly (as in the research scripts). A measured
+  call that would change the backlog (a claim) runs in a transaction that is rolled back, so every
+  repetition sees the same backlog, as `e2e/tests/claims` does.
+- Buffers are the shared buffers (hit + read) a whole call touches, nested statements included,
+  from `EXPLAIN (ANALYZE, BUFFERS)`: the median of 5, after 10 warm-up calls, because PL/pgSQL plans
+  a statement afresh for its first five calls before it settles on a generic plan (an idle tick
+  touches 2,211 buffers on a session's first call, 112 to 185 on the next five, and 73 from then on).
+- Shapes that need a given state of `ripresa.tasks` vacuum it explicitly and turn its autovacuum
+  off for the run; throughput runs leave autovacuum on, as in production.
+- Backlogs are built through `enqueue_many`, 1,000 tasks a call on 4 connections. Only VACUUM,
+  `ALTER TABLE ... autovacuum_enabled`, relation sizes and reading task ids (to cancel them) touch
+  anything but the API.
+
+## Result files
+
+One JSON object per run (`"schema": 1`):
+
+- `benchmark`, `params`, `started_at`, `duration_s`;
+- `environment` and `certified` (always `false`; only the reference environment's runs can be
+  published as the envelope), with a `note` saying so;
+- `machine`: OS, architecture, CPU model, logical CPUs, memory, Python, psycopg and libpq versions;
+- `postgres`: server address, `version()`, `server_version_num`, and the settings timings depend
+  on (`fsync`, `synchronous_commit`, `shared_buffers`, `max_connections`, WAL and autovacuum
+  settings, and more);
+- `git`: commit, branch, whether `sql` or `bench` had uncommitted changes, and the engine's SQL hash
+  (the same key as the e2e template, `e2e/fixtures/db.ts`);
+- `load_avg`: the 1, 5 and 15-minute load averages at the start and end;
+- `results`: one entry per measurement, with `name`, `labels` (shape, sizes, workers...),
+  `latency_ms` (`n`, `mean`, `min`, `p50`, `p90`, `p95`, `p99`, `max`) and/or `value` and `unit`
+  (a rate or a duration), `buffers` where measured, extra counts, and `load_avg_1m` when it was
+  taken.
+
+`render.py` prints each file as a provenance list and a table.
+
+## The CI regression gate
+
+`gate.py` (`scripts/bench-gate.sh`, the `bench-gate` job in `.github/workflows/ci.yml`) is a small,
+fast run, about 35 s on the dev machine, of the numbers that stay put on a shared runner. It builds
+two databases, S with 2,000 ready tasks and L with 100,000, so each has a ready index of its own
+size, and measures:
+
+| number | what | check |
+|---|---|---|
+| `claim_buffers` | buffers of a claim (limit 1) on L | baseline + 10% |
+| `claim_buffers_growth` | that over the same on S; 1.0 is constant cost, and each extra index level adds a buffer per probe | baseline + 10%, ceiling 1.5 |
+| `claim_locked10_buffers` | a claim on L that steps over 10 heads another transaction holds | baseline + 10% |
+| `claim_p50_ratio` | claim p50 on L over p50 on S, 300 calls each, alternating | ceiling 1.5 |
+| `enqueue_buffers` | one `enqueue` | baseline + 10% |
+| `enqueue_many_buffers_per_task` | `enqueue_many` of 100 tasks, per task | baseline + 10% |
+| `tick_idle_buffers` | an idle tick on L | baseline + 10% |
+| `tick_idle_buffers_growth` | that over an idle tick on S | baseline + 10%, ceiling 1.5 |
+| `tick_promote_buffers_per_task` | the tick that promotes 5,000 due tasks, per task | baseline + 10% |
+| `recovery_overshoot_ms` | recovery past a 1 s lease after a killed worker, worst of 3 trials | ceiling 1,000 ms (HANDOFF: within the lease plus 1 s) |
+
+How it stays steady on shared CI runners:
+
+- **Work, not time.** A buffer count depends on the engine and PostgreSQL's major version, not on
+  the runner's speed or its neighbours. The baseline (`bench/gate-baseline.json`) was measured on
+  the dev machine's durable server, and the test server with `fsync` off gives the same numbers
+  (repeated runs differ by at most 2 buffers, on the locked-heads claim), so a 10% margin is
+  regression, not noise.
+- **Ratios, not milliseconds.** The one latency number is a ratio of two medians measured in the
+  same job, alternating call by call between the two databases, so a slow or busy runner slows
+  both sides alike; its ceiling is a design limit with room for noise rather than a baseline.
+- **The same sequence every time.** Each database is vacuumed right before it's measured, with
+  autovacuum off on `ripresa.tasks`, and every buffer count follows the same warm-up.
+- **Margins where time is unavoidable.** Recovery's overshoot is 10 to 100 ms against a 1,000 ms
+  criterion. A failed timing check is measured once more before the gate fails.
+- **One PostgreSQL version.** The job runs on the PostgreSQL 17 service only; on another major
+  version, `gate.py` reports the baseline checks and skips them, and checks the ceilings.
+- **Not gated:** raw latencies and throughput, which only the reference environment can certify.
+  The job keeps its result file as an artifact, so trends stay visible.
+
+A change that moves a gated number on purpose updates the baseline in the same commit:
+`scripts/bench-gate.sh --write-baseline` on PostgreSQL 17 rewrites `bench/gate-baseline.json`, and
+the commit says why. The gate marks a number that fell more than 10% below its baseline as
+improved, so the baseline can be tightened. As a check of the gate itself, an engine whose claim
+also counts the queue's ready tasks fails four numbers (claim buffers 1,300 against a limit of 53,
+growth 18.8, p50 ratio 11.5).
+
+The gate doesn't cover what needs size or a quiet machine: claims at 1M and 10M pending,
+throughput, and the wake-up p99. Those are E16's reference-environment runs (see
+[`docs/performance/envelope-draft.md`](../docs/performance/envelope-draft.md)).
