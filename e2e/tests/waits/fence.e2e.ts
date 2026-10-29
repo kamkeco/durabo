@@ -45,4 +45,15 @@ test.describe('the fence of waits and child workflows', () => {
     expect(await receive(e, c, 0, 'r', 't', 5_000)).toEqual(first);
     expect(await receive(e, c, 0, 'r', 't', 6_000)).toEqual({ status: 'lease_lost', outcome: null, deadline_at: null });
   });
+
+  test("a repeat whose arguments are equal as jsonb, whatever their key order or numbers' scale, gets the original response", async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.enqueue('q', 'job', {});
+    const c = await e.claimOne('q');
+    const sql = 'select status from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)';
+    const call = (payload: string, options: string) => e.one(sql, [c.task_id, c.epoch, c.lease_token, payload, options]);
+    expect(await call('{"n": 1.50, "k": [1.0, 2]}', '{"delay_ms": 1000}')).toEqual({ status: 'continued' });
+    expect(await call('{"k": [1, 2.000], "n": 1.5}', '{"delay_ms": 1000.0}')).toEqual({ status: 'continued' });
+    expect(await call('{"k": [1, 2], "n": 1.51}', '{"delay_ms": 1000}')).toEqual({ status: 'lease_lost' });
+  });
 });

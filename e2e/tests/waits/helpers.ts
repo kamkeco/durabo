@@ -235,6 +235,8 @@ export class Ctx {
     const cp = this.#replayed(seq, 'sleep', name) as { value: { wake_at: string } } | undefined;
     if (cp && Date.parse(cp.value.wake_at) <= this.e.now.getTime()) return;
     const r = await this.e.sleep(this.lease, seq, name, { delayMs });
+    // A replayed sleep whose stored wake time has come is over: the engine answers elapsed.
+    if (r.status === 'elapsed') return;
     throw new Suspended(r.status);
   }
 

@@ -526,74 +526,86 @@ begin
   return coalesce(v_rows = 1 and v_min = (p_value #> '{value,index}')::numeric, false);
 end $$;
 
--- Whether a stored checkpoint has the schema the engine writes for its kind, rows included (see
--- check_wait_checkpoint and wait_rows_match). Every replay checks what it reads, so a corrupt or
--- legacy value quarantines the task (corrupt_checkpoint) instead of being returned, acted on or
--- failing on a cast. One subtransaction per call.
-create function ripresa.valid_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
-returns boolean
+-- The engine's per-kind validator (310_checkpoints.sql), replaced to check E06's kinds against
+-- their schemas (check_wait_checkpoint), so every write and every replay of a checkpoint, the
+-- engine's own included (put_checkpoint's exists and conflict, sleep), holds them to it. The
+-- engine's kinds are checked as there; the kinds later epics add are still held to the profile.
+create or replace function ripresa.check_checkpoint_value(p_field text, p_kind text, p_value jsonb)
+returns void
 language plpgsql stable
 as $$
 begin
-  if p_kind not in ('spawn', 'send', 'receive', 'wait') then
-    return true;
-  end if;
-  begin
-    perform ripresa.check_wait_checkpoint('value', p_kind, p_value);
-  exception when data_exception then
-    return false;
-  end;
-  return ripresa.wait_rows_match(p_task_id, p_seq, p_kind, p_value);
+  case p_kind
+    when 'step' then
+      perform ripresa.check_step_value(p_field, p_value);
+    when 'sleep' then
+      perform ripresa.sleep_wake_at(p_field, p_value);
+    when 'spawn', 'send', 'receive', 'wait' then
+      perform ripresa.check_wait_checkpoint(p_field, p_kind, p_value);
+    else
+      perform ripresa.check_json(p_field, p_value);
+  end case;
 end $$;
 
--- The engine never writes a checkpoint of its own kinds that its schema refuses: the same checks
--- as a replay's, raising, without a subtransaction.
+-- The engine never writes a checkpoint of E06's kinds that its schema refuses: the checks of a
+-- replay (check_checkpoint_value, then the rows), raising, without a subtransaction, so a
+-- set-based write that checks each row opens none.
 create function ripresa.assert_checkpoint(p_task_id uuid, p_seq int, p_kind text, p_value jsonb)
 returns void
 language plpgsql
 as $$
 begin
-  perform ripresa.check_wait_checkpoint(format('checkpoints[%s].value', p_seq), p_kind, p_value);
+  perform ripresa.check_checkpoint_value(format('checkpoints[%s].value', p_seq), p_kind, p_value);
   if not ripresa.wait_rows_match(p_task_id, p_seq, p_kind, p_value) then
     raise exception 'ripresa: internal error: the % checkpoint at seq % doesn''t match its rows', p_kind, p_seq;
   end if;
 end $$;
 
--- The checkpoint already stored for p_seq, if any: status exists when it holds p_kind and p_name,
--- conflict otherwise, corrupt when it holds them but its value doesn't have the kind's schema,
--- NULL when the seq is free.
+-- The checkpoint already stored for p_seq, if any, checked before a call returns it or acts on it:
+-- status exists when it holds p_kind and p_name, conflict when it holds another kind or name, NULL
+-- when the seq is free; corrupt when what's stored fails its kind's schema (the engine's
+-- ripresa.corrupt_checkpoint, through check_checkpoint_value) or is a child wait that doesn't match
+-- its rows, with o_error, the error that quarantines the task: {"type": "corrupt_checkpoint",
+-- "message", "seq", "kind", "name"}, naming the checkpoint but not its value. So a corrupt or
+-- legacy value is never returned, acted on or cast. One subtransaction per call.
 create function ripresa.replayed(p_task_id uuid, p_seq int, p_kind text, p_name text,
-  out o_status text, out o_value jsonb)
+  out o_status text, out o_value jsonb, out o_error jsonb)
 language plpgsql
 as $$
 declare
   v_stored ripresa.checkpoints;
 begin
   select * into v_stored from ripresa.checkpoints as c where c.task_id = p_task_id and c.seq = p_seq;
-  if found then
-    o_status := case when v_stored.kind = p_kind and v_stored.name = p_name then 'exists' else 'conflict' end;
-    o_value := v_stored.value;
-    if o_status = 'exists' and not ripresa.valid_checkpoint(p_task_id, p_seq, p_kind, o_value) then
-      o_status := 'corrupt';
-      o_value := null;
-    end if;
+  if not found then
+    return;
   end if;
+  o_error := ripresa.corrupt_checkpoint(v_stored);
+  if o_error is null
+     and not ripresa.wait_rows_match(v_stored.task_id, v_stored.seq, v_stored.kind, v_stored.value) then
+    o_error := jsonb_build_object('type', 'corrupt_checkpoint',
+      'message', format('checkpoints[%s].value: doesn''t match its rows in wait_results', v_stored.seq),
+      'seq', v_stored.seq, 'kind', v_stored.kind, 'name', v_stored.name);
+  end if;
+  if o_error is not null then
+    o_status := 'corrupt';
+    return;
+  end if;
+  o_status := case when v_stored.kind = p_kind and v_stored.name = p_name then 'exists' else 'conflict' end;
+  o_value := v_stored.value;
 end $$;
 
 -- A replay found a corrupt checkpoint (see replayed): the running task, whose lease the caller
--- holds, is quarantined with {"type": "corrupt_checkpoint", "seq", "kind", "message"}.
-create function ripresa.quarantine_corrupt(p_task ripresa.tasks, p_seq int, p_kind text, p_now timestamptz,
+-- holds, is quarantined with p_error, at the time read after the lock, and the call's response is
+-- recorded (OI-15).
+create function ripresa.quarantine_corrupt(p_task ripresa.tasks, p_error jsonb, p_now timestamptz,
   p_lease_token uuid, p_operation text, p_hash bytea)
 returns void
 language plpgsql
 as $$
-declare
-  v_error jsonb := jsonb_build_object('type', 'corrupt_checkpoint', 'seq', p_seq, 'kind', p_kind,
-    'message', format('the %s checkpoint stored at seq %s doesn''t have the engine''s schema', p_kind, p_seq));
 begin
-  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'quarantined', v_error, p_now,
+  perform ripresa.end_attempt(p_task.id, p_task.epoch, 'quarantined', p_error, p_now,
     p_lease_token, p_operation, p_hash, 'quarantined', null);
-  update ripresa.tasks as t set error = v_error where t.id = p_task.id;
+  update ripresa.tasks as t set error = p_error where t.id = p_task.id;
   perform ripresa.leave_running(p_task.id, 'quarantined', null, p_now);
 end $$;
 

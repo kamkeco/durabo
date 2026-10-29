@@ -195,4 +195,35 @@ test.describe('stored values of waits and child workflows', () => {
       expect({ kind, status: row?.status }).toEqual({ kind, status: 'exists' });
     }
   });
+
+  test("whichever call meets a stored checkpoint checks it against its own kind's schema, the engine's calls and E06's alike", async ({ db }) => {
+    const e = await Engine.open(db);
+    // [the stored kind and value, the call at its seq, what the call answers]
+    const cases: Array<[string, unknown, string, string]> = [
+      // The engine's put_checkpoint over a corrupt spawn: the spawn's schema, not just the profile.
+      ['spawn', { task_id: 'not-a-uuid', created: true }, "select status from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'quarantined'],
+      ['receive', { outcome: 'value', value: 9007199254740992 }, "select status from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'quarantined'],
+      // E06's calls over another kind's checkpoint, before answering conflict with it.
+      ['step', { neither: 1 }, "select status from ripresa_v1.receive($1, $2, $3, 0, 'x', 't')", 'quarantined'],
+      ['sleep', { wake_at: 'soon' }, "select status from ripresa_v1.spawn($1, $2, $3, 0, 'x', 'job', '{}')", 'quarantined'],
+      // Valid checkpoints of another kind are conflicts, as before.
+      ['spawn', { task_id: '00000000-0000-4000-8000-000000000000', created: true }, "select status from ripresa_v1.put_checkpoint($1, $2, $3, 0, 'step', 'x', '{\"ok\": 1}')", 'conflict'],
+      ['step', { ok: 1 }, "select status from ripresa_v1.receive($1, $2, $3, 0, 'x', 't')", 'conflict'],
+    ];
+    for (const [kind, value, sql, answer] of cases) {
+      const id = await e.enqueue('q', 'job', { kind, answer });
+      const c = await e.claimOne('q', { caps: CAPS });
+      await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, $2, 'n', $3, 1, now())", [
+        id,
+        kind,
+        JSON.stringify(value),
+      ]);
+      expect({ kind, sql, ...(await e.one(sql, [id, c.epoch, c.lease_token])) }).toEqual({ kind, sql, status: answer });
+      if (answer === 'quarantined') {
+        // The error names the checkpoint, never its value.
+        const { error } = await e.one<{ error: Record<string, unknown> }>('select error from ripresa.tasks where id = $1', [id]);
+        expect(error).toEqual({ type: 'corrupt_checkpoint', message: expect.any(String), seq: 0, kind, name: 'n' });
+      }
+    }
+  });
 });

@@ -168,7 +168,7 @@ begin
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'send', p_name);
   if v_replay.o_status = 'corrupt' then
-    perform ripresa.quarantine_corrupt(v_task, p_seq, 'send', v_now, p_lease_token, 'send', v_hash);
+    perform ripresa.quarantine_corrupt(v_task, v_replay.o_error, v_now, p_lease_token, 'send', v_hash);
     status := 'quarantined';
     return next;
     return;
@@ -236,7 +236,7 @@ begin
   end if;
   v_replay := ripresa.replayed(p_task_id, p_seq, 'receive', p_name);
   if v_replay.o_status = 'corrupt' then
-    perform ripresa.quarantine_corrupt(v_task, p_seq, 'receive', v_now, p_lease_token, 'receive', v_hash);
+    perform ripresa.quarantine_corrupt(v_task, v_replay.o_error, v_now, p_lease_token, 'receive', v_hash);
     status := 'quarantined';
     return next;
     return;
