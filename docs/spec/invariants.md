@@ -220,13 +220,13 @@ WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM ripresa.checkpoints
 SELECT coalesce(cw.task_id, rs.task_id) AS task_id, coalesce(cw.seq, rs.seq) AS seq
 FROM cw FULL JOIN rs ON rs.task_id = cw.task_id AND rs.seq = cw.seq
 WHERE cw.task_id IS NULL
-   OR NOT CASE
+   OR CASE
         WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
           coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
           AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
         WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
           cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
-        ELSE false END
+        ELSE false END IS NOT TRUE
 UNION ALL
 SELECT r.task_id, r.seq FROM ripresa.wait_results r
 LEFT JOIN ripresa.tasks ch ON ch.id = r.child_id
@@ -453,7 +453,7 @@ WITH pol (field, row_id, p) AS (
   UNION ALL SELECT 'queues.default_retry', name, default_retry FROM ripresa.queues
 )
 SELECT field, row_id FROM pol
-WHERE NOT CASE
+WHERE CASE
   WHEN jsonb_typeof(p) IS DISTINCT FROM 'object' THEN false
   WHEN p = '{"kind": "none"}' THEN true
   WHEN p->>'kind' = 'fixed' THEN
@@ -467,7 +467,7 @@ WHERE NOT CASE
           && @.base_ms >= 0 && @.base_ms <= 604800000 && @.factor >= 1 && @.factor <= 10
           && @.max_ms == @.max_ms.floor() && @.max_ms >= 0 && @.max_ms <= 604800000
           && @.jitter >= 0 && @.jitter <= 1)', '{}', true)
-  ELSE false END;
+  ELSE false END IS NOT TRUE;
 
 -- Queue settings.
 SELECT name FROM ripresa.queues

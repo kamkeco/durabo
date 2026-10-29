@@ -260,7 +260,8 @@ export const INVARIANTS: readonly Invariant[] = [
       // A child wait's records that don't match its outcome: a value outcome whose rows aren't
       // exactly idx 0..count-1 (mode all) or the one winner at its index (mode first); rows of no
       // such outcome; a recorded child that is still a task but not the waiter's child; a recorded
-      // failure without its error, or a result on a child that didn't succeed.
+      // failure without its error, or a result on a child that didn't succeed. A test that can't be
+      // evaluated, such as the count of rows that aren't there, is a violation: hence IS NOT TRUE.
       `WITH cw AS (SELECT task_id, seq, value -> 'value' AS v FROM ripresa.checkpoints
                     WHERE kind = 'wait' AND value ->> 'outcome' = 'value'),
             rs AS (SELECT task_id, seq, count(*) AS n, min(idx) AS lo, max(idx) AS hi
@@ -268,13 +269,13 @@ export const INVARIANTS: readonly Invariant[] = [
        SELECT coalesce(cw.task_id, rs.task_id) AS task_id, coalesce(cw.seq, rs.seq) AS seq, cw.v, rs.n AS rows
          FROM cw FULL JOIN rs ON rs.task_id = cw.task_id AND rs.seq = cw.seq
         WHERE cw.task_id IS NULL
-           OR NOT CASE
+           OR CASE
                 WHEN cw.v ->> 'mode' = 'all' AND jsonb_typeof(cw.v -> 'count') = 'number' THEN
                   coalesce(rs.n, 0) = (cw.v ->> 'count')::numeric
                   AND (rs.n IS NULL OR (rs.lo = 0 AND rs.hi = rs.n - 1))
                 WHEN cw.v ->> 'mode' = 'first' AND jsonb_typeof(cw.v -> 'index') = 'number' THEN
                   cw.v -> 'count' = '1'::jsonb AND rs.n = 1 AND rs.lo = (cw.v ->> 'index')::numeric
-                ELSE false END
+                ELSE false END IS NOT TRUE
        UNION ALL
        SELECT r.task_id, r.seq, to_jsonb(r.idx), NULL FROM ripresa.wait_results r
          LEFT JOIN ripresa.tasks ch ON ch.id = r.child_id
@@ -321,7 +322,7 @@ export const INVARIANTS: readonly Invariant[] = [
          UNION ALL SELECT 'queues.default_retry', name, default_retry FROM ripresa.queues
        )
        SELECT field, row_id, p FROM pol
-        WHERE NOT CASE
+        WHERE CASE
           WHEN jsonb_typeof(p) IS DISTINCT FROM 'object' THEN false
           WHEN p = '{"kind": "none"}' THEN true
           WHEN p ->> 'kind' = 'fixed' THEN
@@ -335,7 +336,7 @@ export const INVARIANTS: readonly Invariant[] = [
                   && @.base_ms >= 0 && @.base_ms <= 604800000 && @.factor >= 1 && @.factor <= 10
                   && @.max_ms == @.max_ms.floor() && @.max_ms >= 0 && @.max_ms <= 604800000
                   && @.jitter >= 0 && @.jitter <= 1)', '{}', true)
-          ELSE false END`,
+          ELSE false END IS NOT TRUE`,
       `SELECT name, retention_ms, default_max_attempts, default_lease_ms FROM ripresa.queues
         WHERE name !~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
            OR NOT retention_ms BETWEEN 0 AND 3153600000000

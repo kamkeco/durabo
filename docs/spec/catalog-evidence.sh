@@ -129,17 +129,50 @@ core_workload() {
   inject 'resume audit without its count' I5.2 "update ripresa.audit set details = details - 'failures' where task_id = '$t'"
 }
 
-# F5: a claim whose statement began before a promotion, and took the task after it.
-claim_race() { # label expected(rows of I4.1)
-  enq race '{"delay_ms": 200}' >/dev/null
-  sql "with s as materialized (select pg_sleep(0.5) as z) select c.task_id from s cross join lateral ripresa_v1.claim('$worker', 'race' || left(s.z::text, 0), '$caps', 1, 30000) c" >"$work/race.out" &
-  sleep 0.3
-  sql "select next_due_at from ripresa_v1.tick()" >/dev/null
+# Polls a query until it returns the expected value, for up to 10 s.
+until_sql() { # query expected
+  local i
+  for ((i = 0; i < 100; i++)); do [[ $(sql "$1") == "$2" ]] && return 0; sleep 0.1; done
+  return 1
+}
+
+# F5: a claim whose statement began before its task was due, and took the task after tick promoted
+# it. The order comes from an advisory lock this script holds, not from sleeps: the claim's statement
+# starts and waits on the lock; then the task is enqueued, becomes due and is promoted; only then is
+# the lock released. Every step is checked, so the race can't pass without having happened.
+claim_race() { # label expected(rows of I4.1) [word printed on success]
+  local key=20261029 t='' n i why='' held
+  held="select count(*) from pg_locks where locktype = 'advisory' and objid = $key
+          and database = (select oid from pg_database where datname = current_database()) and granted ="
+  rm -f "$work/hold" "$work/race.out"; mkfifo "$work/hold"
+  "$PSQL" -X -q -At -d "$db" <"$work/hold" >/dev/null 2>&1 &
+  exec 3>"$work/hold"
+  echo "select pg_advisory_lock($key);" >&3
+  until_sql "$held true" 1 || why='the script never took the lock'
+  sql "with s as materialized (select pg_advisory_lock($key) as z) select c.task_id from s cross join lateral ripresa_v1.claim('$worker', 'race' || left(s.z::text, 0), '$caps', 1, 30000) c" >"$work/race.out" 2>&1 3>&- &
+  [[ -n $why ]] || until_sql "$held false" 1 || why='the claim never waited on the lock'
+  [[ -n $why ]] || t=$(enq race '{"delay_ms": 200}')
+  [[ -n $why ]] || [[ $(sql "select a.query_start < t.run_at from pg_stat_activity a, ripresa.tasks t
+      where t.id = '$t' and a.datname = current_database() and a.wait_event_type = 'Lock'
+        and a.wait_event = 'advisory'") == t ]] || why="the claim's statement didn't begin before the task was due"
+  [[ -n $why ]] || until_sql "select run_at <= clock_timestamp() from ripresa.tasks where id = '$t'" t \
+    || why='the task never became due'
+  if [[ -z $why ]]; then
+    why='tick never promoted the task'
+    for ((i = 0; i < 10; i++)); do
+      sql "select next_due_at from ripresa_v1.tick()" >/dev/null
+      [[ $(sql "select state from ripresa.tasks where id = '$t'") == ready ]] && { why=; break; }
+      sleep 0.1
+    done
+  fi
+  exec 3>&- # ends the script's session, which releases the lock (the claim mustn't inherit fd 3)
   wait
-  local n; n=$(sed -n 's/^I4\.1=//p' <<<"$(counts)")
-  if [[ $n == "$2" ]]; then
-    echo "  ${3:-ok}   claim race $1: claimed $(grep -c . "$work/race.out"), I4.1=$n"
-  else bad=$((bad + 1)); echo "  FAIL claim race $1: claimed $(grep -c . "$work/race.out"), I4.1=$n, expected $2"; fi
+  [[ -n $why || $(cat "$work/race.out") == "$t" ]] || why="the claim returned '$(tr '\n' ' ' <"$work/race.out")', not the task"
+  n=$(sed -n 's/^I4\.1=//p' <<<"$(counts)")
+  if [[ -n $why ]]; then bad=$((bad + 1)); echo "  FAIL claim race $1: the race didn't happen: $why"
+  elif [[ $n == "$2" ]]; then
+    echo "  ${3:-ok}   claim race $1: the claim's statement began before the task was due, and took it after tick promoted it; I4.1=$n"
+  else bad=$((bad + 1)); echo "  FAIL claim race $1: I4.1=$n, expected $2"; fi
 }
 
 e06_workload() {
@@ -190,6 +223,15 @@ e06_workload() {
   inject 'recorded child not a child' I3.5 "update ripresa.wait_results set child_id = '$w' where task_id = '$p'"
   inject 'recorded result unsafe number' I8w.1 "update ripresa.wait_results set result = '9007199254740992' where task_id = '$p'"
   inject 'recorded error malformed' I8w.2 "update ripresa.wait_results set error = '{}' where task_id = '$p'"
+  # A first-wait: its one winner is recorded.
+  p=$(enq parent1); read -r t e k <<<"$(claim parent1)"
+  c=$(sql "select child_id from ripresa_v1.spawn($(lease "$t" "$e" "$k"), 0, 'spawn', 'test', '{}', '{\"queue\": \"child1\"}')")
+  sql "select status from ripresa_v1.wait_tasks($(lease "$t" "$e" "$k"), 1, 'kids', array['$c']::uuid[], 'first')" >/dev/null
+  read -r t e k <<<"$(claim child1)"
+  sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '\"done\"')" >/dev/null
+  legal 'first-wait resolved'
+  inject 'first-wait winner row deleted' I3.5 "delete from ripresa.wait_results where task_id = '$p'"
+  inject 'first-wait outcome without its count' I3.5 "update ripresa.checkpoints set value = value #- '{value,count}' where task_id = '$p' and kind = 'wait'"
   # A queued message.
   m=$(enq mbox)
   sql "select * from ripresa_v1.send(jsonb_build_object('task_id', '$m'::uuid), 'news', '1')" >/dev/null
