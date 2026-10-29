@@ -19,6 +19,9 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   False: an exclusive holder exists, a worker is armed, so `pg_notify`. True: no worker is armed,
   and the producer now holds the key shared until its transaction ends, so no worker can arm before
   the producer has committed or rolled back.
+- **The cover key** `(ripresa.lock_space(), 1100 + s)`: idle workers that find another worker armed
+  hold it shared while they sleep, so the sentinel knows, when it gives up the arm, that someone
+  relies on it (2, the handover). Producers never touch it.
 
 Why a lock, rather than a row or a sequence:
 
@@ -51,24 +54,32 @@ behind a transaction pooler); the claims may run on other connections.
 2. **Claim** until a claim returns nothing.
 3. **Arm.** `pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)`.
    - True: armed, go to 4.
-   - False: probe with `pg_try_advisory_lock_shared(...)`, unlocking at once if it succeeds.
-     Probe true: only producers hold the key, they are deciding or committing: back off a few
-     milliseconds (wake early on a notification), then go to 2. Probe false: another worker is the
-     sentinel: sleep as a *covered sleeper* (5) without arming; whatever wakes the sentinel or ends
-     its arm notifies this session too.
+   - False: take the cover key, `pg_try_advisory_lock_shared(ripresa.lock_space(), 1100 + s)`
+     (if even that fails, a sentinel is checking it: back off), *then* probe the arm with
+     `pg_try_advisory_lock_shared(ripresa.lock_space(), 1000 + s)`, unlocking at once if it
+     succeeds. Probe true: only producers hold the arm key, deciding or committing: unlock the
+     cover, back off a few milliseconds (wake early on a notification), go to 2. Probe false:
+     another worker is the sentinel: sleep as a *covered sleeper* (5), holding the cover key.
 4. **Recheck.** Claim again, in a statement that starts after the arm returned, so its snapshot
    contains every producer that held the key shared (variant `NoRecheck` sleeps without it).
-   Work found: unlock (`pg_advisory_unlock`), send the *handover* (below), process, go to 2.
+   Work found: unlock the arm (`pg_advisory_unlock`), hand over (below), process, go to 2.
    Nothing: go to 5.
 5. **Sleep** until a notification arrives (one received before the sleep began counts) or the
    safety poll fires.
-6. **Wake.** By a notification: unlock first if armed, before any claim, then go to 2. By the
-   safety poll while armed: go to 4, still armed. By the safety poll, covered: go to 2.
+6. **Wake.** By a notification: a sentinel unlocks the arm first, before any claim, and hands
+   over; a covered sleeper unlocks the cover. Then go to 2. By the safety poll while armed: go to
+   4, still armed. By the safety poll, covered: unlock the cover, go to 2.
 
-**The handover.** A sentinel that gives up its arm without a notification having woken it (its
-recheck found work, or it stops) sends one `NOTIFY ripresa_wake_<s>`, so covered sleepers wake and
-one of them arms. Woken by a notification it sends none: every listener of the channel got that
-one. A crashed sentinel can't hand over; its covered sleepers fall back to their safety poll.
+**The handover.** Whenever a sentinel gives up its arm (woken, its recheck found work, or it
+stops), it unlocks the arm *first*, then tries the cover key exclusively,
+`pg_try_advisory_lock(ripresa.lock_space(), 1100 + s)`, unlocking it at once if it succeeds. It
+fails while covered sleepers hold the key: then the sentinel sends one `NOTIFY ripresa_wake_<s>`,
+so they wake and one of them arms. Both sides take their own key before reading the other's, so
+a covered sleeper either sees the sentinel gone or is seen by it. Handing over only after a
+wake-up without a notification is not enough: TLC found a covered sleeper whose sentinel had
+already been notified (before the sleeper's LISTEN, or before it last went to sleep), which then
+slept beside waiting work. A crashed sentinel can't hand over; its covered sleepers fall back to
+their safety poll.
 
 ## 3. The producer
 
@@ -107,7 +118,7 @@ delivers a notification to every session whose LISTEN committed before the notif
 ## 5. Requirements and the hints
 
 - **R1, no lost wake-up**: the interlock (1) and the worker's order: LISTEN committed, arm, recheck,
-  sleep, unlock first on waking, hand over when leaving without a notification.
+  sleep, unlock first on waking, hand over to covered sleepers (2).
 - **R2, busy means silent**: producers notify only on a failed shared try, which needs an armed
   worker. A worker unlocks before it claims, so a busy shard has no armed worker.
 - **R3, nobody waits on the other side**: tries only; the producer's sole wait is the existing NOTIFY
