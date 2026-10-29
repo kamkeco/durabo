@@ -63,8 +63,14 @@ test.describe('python sdk: transactional steps', () => {
     const worker = await python.worker(WORKER);
     const id = await enqueue(db, 'tx', 'tx_lease', {});
     await waitForEffect(fx, id, 'debit', { phase: 'inside', attempt: 1 });
-    // The lease runs out in the database while the step's function is inside its transaction.
-    await db.query("update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
+    // The lease runs out in the database while the step's function is inside its transaction. The
+    // task row is locked first, as every writer of a lease row does: a renewal that read the lease
+    // before this update can't then write it back over it.
+    const expire = await db.session();
+    await expire.query('begin');
+    await expire.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+    await expire.query("update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
+    await expire.query('commit');
     await db.query('insert into public.tx_signal values ($1)', [id]);
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
