@@ -26,9 +26,11 @@ const cases = [
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },
   { defect: 'disagreeing-retryable', what: 'sends an error whose retryable contradicts the fail call', scenario: 'retries/non-retryable', reads: /the error says retryable true, the call says false/ },
   { defect: 'explicit-retryable', what: '(control) repeats the retry decision inside the error', scenario: 'retries/non-retryable', passes: true },
-  { defect: 'double-body', what: 'invokes a step body twice for one checkpoint', scenario: 'lifecycle/two-steps', reads: /step reserve ran 2 time\(s\), expected 1/ },
+  { defect: 'double-body-hidden', what: 'invokes a step body twice for one checkpoint', scenario: 'lifecycle/two-steps', reads: /step reserve ran 2 time\(s\), expected 1/ },
+  { defect: 'double-body-reported', what: 'invokes a step body twice and reports one more effect', scenario: 'lifecycle/two-steps', reads: /step reserve ran 3 time\(s\), expected 1/ },
+  { defect: 'status-only-sleep', what: "(control) reads only a sleep's status", scenario: 'sleep/durable-sleep', passes: true },
   { defect: 'wrong-rejection-type', what: 'refuses values under the wrong error type', scenario: 'codec/integers-out-of-range', reads: /expected a value_profile rejection, got .*authentication_failed/ },
-  { defect: 'accept-refused-sleep', what: 'accepts an operation it must refuse', scenario: 'timeouts/sleep-durations', reads: /accepted op 0 of t1 attempt 1, which the scenario says must be refused/ },
+  { defect: 'accept-invalid-sleep', what: 'accepts an operation it must refuse', scenario: 'timeouts/sleep-durations', reads: /accepted op 0 of t1 attempt 1, which the scenario says must be refused/ },
   { defect: 'nonzero-stop', what: 'exits with a failure code after a graceful stop', scenario: 'shutdown/idle-worker', reads: /not code 0/ },
   { defect: 'ignore-renew-lost', what: 'runs on after a renewal said its lease was lost', scenario: 'fencing/stale-renewal', reads: /no handler of t1 ending lease_lost/ },
   {

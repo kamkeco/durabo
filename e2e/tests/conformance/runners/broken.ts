@@ -44,11 +44,31 @@ const defects: Record<string, new () => SqlRunner> = {
       return true;
     }
   },
-  /** Invokes every step's body twice, as an SDK that calls the user's callback again would; one checkpoint. */
-  'double-body': class extends SqlRunner {
+  /**
+   * Invokes every step's body twice, as an SDK that calls the user's callback again would; one
+   * checkpoint. The review's double-body-hidden: the body reports its own effect (review F11), so
+   * the second invocation can't hide.
+   */
+  'double-body-hidden': class extends SqlRunner {
     override runStepBody(...args: Parameters<SqlRunner['runStepBody']>): ReturnType<SqlRunner['runStepBody']> {
-      super.runStepBody(...args);
+      void super.runStepBody(...args);
       return super.runStepBody(...args);
+    }
+  },
+  /** The review's double-body-reported: the body twice, and one more effect reported around it. */
+  'double-body-reported': class extends SqlRunner {
+    override runStepBody(...args: Parameters<SqlRunner['runStepBody']>): ReturnType<SqlRunner['runStepBody']> {
+      const [ins, attempt, lease, op] = args;
+      void super.runStepBody(...args);
+      const out = super.runStepBody(...args);
+      this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
+      return out;
+    }
+  },
+  /** Not a defect: reads only a sleep's status, not its wake_at (the review's status-only-sleep, F4). */
+  'status-only-sleep': class extends SqlRunner {
+    override call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      return super.call<R>(sql.replace('select status, wake_at from ripresa_v1.sleep', 'select status from ripresa_v1.sleep'), args);
     }
   },
   /** Sends every complete twice, the second after the first was answered ok (review F6). */
@@ -112,7 +132,7 @@ const defects: Record<string, new () => SqlRunner> = {
     }
   },
   /** Goes on past an operation it should refuse, reporting op_accepted. */
-  'accept-refused-sleep': class extends SqlRunner {
+  'accept-invalid-sleep': class extends SqlRunner {
     override rejectedOp(lease: Lease, attempt: number, op: number): 'rejected' {
       this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
       return 'rejected';
