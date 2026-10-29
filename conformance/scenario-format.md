@@ -93,6 +93,7 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `lose_reply` | `runner`, `call` | the next such call from the runner runs and commits, but its reply never arrives: the connection dies instead |
 | `hold_call` | `runner`, `call`, `timeout_ms` | the recording proxy holds the runner's next such call, unsent, with everything after it on that connection; waits until the call arrives. A deterministic gate on calls a runner makes on its own schedule, such as `renew` |
 | `release_call` | `runner` | send the held calls on |
+| `lock_task`, `unlock_task` | `task`, `checkpoint` | take the task's row lock in a transaction of the suite's own and write the checkpoint (raw JSON value), as another writer of that seq; `unlock_task` commits. For first-write-wins races |
 | `corrupt` | `task`, `payload` or `checkpoint` (`seq`, `kind`, `name`, `value`) | write a value the engine would refuse straight into the task's stored row (raw JSON text), dropping any CHECK constraint that would stop it, in the test's own database only: a malformed stored row for a runner to meet |
 | `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `transaction` (with a runner: `commit` or `rollback`), `expect` | enqueue a task. With `transaction`, the runner makes the call inside a transaction its caller owns, then commits or rolls it back. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
 | `cancel` | `task`, `via`, `expect` (the status) | cancel a task |
@@ -101,7 +102,7 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `continue` | `runner` | let the held kill points go on |
 | `await_state` | `task`, `state`, `timeout_ms` | poll until the task is in that state |
 | `await_handler` | `runner`, `task`, `attempt`, `outcome`, `timeout_ms` | wait for a `handler_done` event |
-| `await_call` | `runner`, `call`, `timeout_ms` | wait for the runner's next such call on the wire |
+| `await_call` | `runner`, `call`, `blocked`, `timeout_ms` | wait for the runner's next such call on the wire to be answered; with `blocked`, until it waits on a lock |
 | `advance_clock`, `set_clock` | `ms`, `at` | move the database clock for the suite and every runner connection; returns once every idle runner connection has confirmed the new time (a busy one takes it as soon as it is idle) |
 | `tick` | | call `tick` on the suite's session |
 

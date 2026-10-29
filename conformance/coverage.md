@@ -5,7 +5,7 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 | Guarantee | What | Scenarios |
 |---|---|---|
 | T1 | At most one live lease per task; only the current epoch changes a running task | `fencing/clock-jumps-back`, `fencing/clock-jumps-forward`, `fencing/lease-ends-at-expiry`, `fencing/lost-reply-replayed`, `fencing/paused-past-lease`, `fencing/renewal-hangs`, `fencing/stale-renewal`, `lifecycle/concurrent-tasks` |
-| T2 | A holder checkpoint commits only through the fence, under the task row lock; first write wins (the resolver half waits for E06) | `fencing/lease-ends-at-expiry`, `fencing/paused-past-lease`, `lifecycle/two-steps`, `recovery/kill-after-checkpoint`, `replay/parallel-steps`, `replay/renamed-step-quarantines`, `replay/unreplayed-checkpoint-quarantines`, `retries/caught-step-failure` |
+| T2 | A holder checkpoint commits only through the fence, under the task row lock; first write wins (the resolver half waits for E06) | `fencing/first-write-wins`, `fencing/lease-ends-at-expiry`, `fencing/paused-past-lease`, `lifecycle/two-steps`, `recovery/kill-after-checkpoint`, `replay/parallel-steps`, `replay/renamed-step-quarantines`, `replay/unreplayed-checkpoint-quarantines`, `retries/caught-step-failure` |
 | T3 | Fencing holds whatever the clock does; the clock only decides who wins near expiry | `fencing/clock-jumps-back`, `fencing/clock-jumps-forward`, `fencing/lease-ends-at-expiry`, `fencing/paused-past-lease`, `fencing/stale-renewal` |
 | T4 | Every wait resolves exactly once, with outcome value, timeout or cancelled | waits for E06 (waits, mailboxes, child workflows): instructions `wait`, `send`, `receive` |
 | T5 | A message is consumed by at most one wait | waits for E06: instructions `send`, `receive` |

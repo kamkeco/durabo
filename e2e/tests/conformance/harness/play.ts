@@ -93,6 +93,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const ids = new Map<string, string>(); // alias → task id
   const aliases = new Map<string, string>(); // task id → alias
   const runners = new Map<string, { runner: RunnerProcess; proxy: FaultProxy }>();
+  let locker: pg.Client | undefined; // a suite session holding a task's row lock (lock_task)
   const events = new Map<string, RunnerEvent[]>();
 
   const session: pg.Client = await clock.session();
@@ -277,6 +278,15 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const app = `conformance-${String(a.runner ?? 'A')}`;
       const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\b`, 'i');
       const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      if (a.blocked === true) {
+        // Until the call waits on a lock, such as the task row lock_task holds (review F12).
+        const sql = "select 1 from pg_stat_activity where application_name = $1 and wait_event_type = 'Lock' and query ~* $2";
+        while ((await session.query(sql, [app, `ripresa_v1"?\\s*\\.\\s*"?${String(a.call)}\\M`])).rows.length === 0) {
+          if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} had no ${String(a.call)} call waiting on a lock within ${num(a.timeout_ms) ?? awaitMs} ms`);
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return;
+      }
       while (!recording.calls.slice(from).some((c) => c.app === app && c.done && pattern.test(c.sql))) {
         if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call within ${num(a.timeout_ms) ?? awaitMs} ms`);
         await new Promise((r) => setTimeout(r, 25));
@@ -304,6 +314,27 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
           on conflict (task_id, seq) do update set value = excluded.value`, [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
       }
     },
+    // Another writer of a task's checkpoint, for a first-write-wins race (review F12): the suite takes
+    // the task's row lock in a transaction of its own, writes the checkpoint, and holds the lock
+    // until unlock_task commits.
+    lock_task: async (a) => {
+      if (locker !== undefined) throw new Error('lock_task: a task is locked already');
+      const id = taskId(a.task);
+      locker = await clock.session();
+      await locker.query('begin');
+      await locker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
+      if (isObject(a.checkpoint ?? null)) {
+        const c = a.checkpoint as JsonObject;
+        await locker.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+          select t.id, $2, $3, $4, $5::jsonb, t.epoch, ripresa.now() from ripresa.tasks as t where t.id = $1`,
+        [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
+      }
+    },
+    unlock_task: async () => {
+      if (locker === undefined) throw new Error('unlock_task: no task is locked');
+      await locker.query('commit');
+      locker = undefined;
+    },
     tick: async () => {
       await session.query('select * from ripresa_v1.tick()');
     },
@@ -320,6 +351,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   if (recording.clockError !== undefined) problems.push(`the proxy could not set the clock: ${recording.clockError}`);
   for (const what of recording.unsupported) problems.push(`the runner sent traffic the recording proxy can't record: ${what}`);
 
+  if (locker !== undefined) await locker.query('rollback').catch(() => {});
   // Freeze the record: no runner may write while it is read.
   for (const { runner } of runners.values()) await runner.kill();
   await recording.close();

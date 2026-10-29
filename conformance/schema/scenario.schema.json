@@ -268,7 +268,7 @@
       "properties": {
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
-                   "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt",
+                   "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
                    "advance_clock", "set_clock", "tick"]
         },
         "runner": { "$ref": "#/$defs/runner" },
@@ -278,10 +278,11 @@
         "task": { "$ref": "#/$defs/alias" },
         "via": { "description": "Which runner's producer API makes the call, or suite for a direct SQL call.", "type": "string" },
         "rollback": { "description": "enqueue via suite: inside a transaction that is rolled back.", "type": "boolean" },
+        "blocked": { "description": "await_call: wait until the call waits on a lock, not until it is answered.", "type": "boolean" },
         "transaction": { "description": "enqueue via a runner: inside a transaction the caller owns, then committed or rolled back.", "enum": ["commit", "rollback"] },
         "payload": { "description": "corrupt: the task's stored payload, as raw JSON text.", "type": "string" },
         "checkpoint": {
-          "description": "corrupt: a stored checkpoint, its value as raw JSON text.",
+          "description": "corrupt and lock_task: a checkpoint to store, its value as raw JSON text.",
           "type": "object",
           "required": ["seq", "kind", "name", "value"],
           "additionalProperties": false,

@@ -165,6 +165,13 @@ const defects: Record<string, new () => SqlRunner> = {
       }
     }
   },
+  /** Takes put_checkpoint's exists for stored, going on with its own value instead of the one that won (review F12). */
+  'ignore-exists': class extends SqlRunner {
+    override async putStep(...args: Parameters<SqlRunner['putStep']>) {
+      const r = await super.putStep(...args);
+      return r.status === 'exists' ? { ...r, status: 'stored' } : r;
+    }
+  },
   /** Ignores step timeouts: a body that never returns holds its step until the attempt stops (review F12). */
   'no-step-timeout': class extends SqlRunner {
     override timed<R>(_timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>) {
