@@ -21,6 +21,10 @@ test.describe('typescript sdk: unexpected histories', () => {
       // Re-review R3-1: accepted as exact, these were rebuilt differently on the replay.
       step('aggregate getter'),
       step('shared with its cause'),
+      // Re-review R4-1: an errors list held twice was accepted, and the replay rebuilt two lists.
+      step('shared errors list'),
+      step('errors list shared with its cause'),
+      step('errors list held by its cause'),
     ];
     const seen = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/seen')).map((e) => [e.attempt, e.detail]);
     expect(seen).toEqual([[1, expected], [2, expected]]);

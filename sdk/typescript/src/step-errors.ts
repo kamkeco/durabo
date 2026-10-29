@@ -10,7 +10,7 @@
 //   replay a rebuilt one (made from the class's prototype, without running its constructor).
 // - Anything else (an unregistered class, a symbol, a function, a plain object, a property JSON
 //   can't carry exactly such as a Date, a getter anywhere (a name, a message, an entry of errors),
-//   a Proxy, a cycle, an object held twice anywhere among the error, its causes and errors, a
+//   a Proxy, a cycle, an object, array or errors list held twice anywhere in the failure, a
 //   record over 64 KiB) reaches the handler as a StepError with the original's type and message,
 //   on the first run too, so both runs take the same branch. The log names the class to register.
 //   Each record is rebuilt at once and compared with the original (STATUS, SDK durable API):
@@ -114,9 +114,8 @@ function stepErrorEnvelope(step: StepError): string {
 }
 
 function envelope(err: unknown, stacks: boolean): string {
-  // One set for the whole failure graph (re-review R3-1): an object shared by the error's property
-  // and its cause's would come back as two copies.
-  const rec = record(err, 0, new Set(), stacks, new Set());
+  // One identity set for the whole failure graph (re-reviews R3-1, R4-1): see enter().
+  const rec = record(err, 0, new Set(), stacks);
   let text: string;
   try {
     text = encodeJson('step error', rec, MAX_ERROR_BYTES);
@@ -183,13 +182,24 @@ function sameJson(a: unknown, b: unknown): boolean {
   return ka.length === kb.length && ka.every((k, i) => k === kb[i] && sameJson((a as Rec)[k], (b as Rec)[k]));
 }
 
-function record(value: unknown, depth: number, seen: Set<object>, stacks: boolean, visited: Set<object>): Rec {
+/**
+ * Enters a container of the failure (an error, an errors list, an object or array in a property)
+ * into the failure's one identity set, before it's traversed (re-reviews R3-1, R4-1). A second
+ * reference to it, from any property, cause or errors list and in any traversal order, would come
+ * back as a copy on replay: Inexact, so the handler gets a StepError on the first run too.
+ */
+function enter(graph: Set<object>, obj: object, what: string): void {
+  if (graph.has(obj)) throw new Inexact(`${what} held twice (a replay would make two copies)`);
+  graph.add(obj);
+}
+
+function record(value: unknown, depth: number, graph: Set<object>, stacks: boolean): Rec {
   switch (typeof value) {
     case 'string':
-      return { type: 'string', message: bounded(value, 1000), value: exact(value, 0, seen) };
+      return { type: 'string', message: bounded(value, 1000), value: exact(value, 0, graph) };
     case 'number':
     case 'boolean':
-      return { type: typeof value, message: String(value), value: exact(value, 0, seen) };
+      return { type: typeof value, message: String(value), value: exact(value, 0, graph) };
     case 'object':
       if (value === null) return { type: 'null', message: 'null', value: null };
       break;
@@ -198,9 +208,8 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
   }
   const obj = value as object;
   if (types.isProxy(obj)) throw new Inexact('a Proxy, whose traps a replay wouldn\'t have');
-  if (seen.has(obj)) throw new Inexact('an error held twice among its causes and errors');
+  enter(graph, obj, 'an error');
   if (depth > MAX_NESTED) throw new Inexact(`causes nested deeper than ${MAX_NESTED}`);
-  seen.add(obj);
   const proto = Object.getPrototypeOf(obj) as object | null;
   const key = proto === null ? undefined : keyOf.get(proto);
   if (key === undefined) {
@@ -211,7 +220,7 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
   const message = dataProp(obj, 'message');
   if (typeof name !== 'string' || typeof message !== 'string') throw new Inexact('a name or message that isn\'t a string');
   // The errors the SDK makes are stored with the shared snake_case types (STATUS, SDK round 3).
-  const out: Rec = { type: SDK_TYPES.get(proto as object) ?? (exact(name, 0, seen) as string), message: exact(message, 0, seen) as string, class: key };
+  const out: Rec = { type: SDK_TYPES.get(proto as object) ?? (exact(name, 0, graph) as string), message: exact(message, 0, graph) as string, class: key };
   const properties: Array<[string, string]> = [];
   for (const k of Reflect.ownKeys(obj)) {
     if (typeof k === 'symbol') throw new Inexact('a property keyed by a symbol');
@@ -227,25 +236,27 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
     if (k === 'message' && !d.enumerable) {
       // recorded above
     } else if (k === 'cause' && !d.enumerable) {
-      out.cause = record(d.value, depth + 1, seen, false, visited);
+      out.cause = record(d.value, depth + 1, graph, false);
     } else if (k === 'errors' && !d.enumerable && Array.isArray(d.value)) {
       // Each entry through its descriptor (re-review R3-1): a getter would give the record one
-      // value and the handler another.
+      // value and the handler another. The list is in the graph too (re-review R4-1): a property,
+      // a cause's property or another errors list holding it would get a copy on replay.
       const list = d.value as unknown[];
       if (types.isProxy(list) || Object.getPrototypeOf(list) !== Array.prototype) throw new Inexact('an errors list that isn\'t a plain array');
+      enter(graph, list, 'an errors list');
       if (Reflect.ownKeys(list).length !== list.length + 1) throw new Inexact('an errors list with holes or extra properties');
       const errors: Rec[] = [];
       for (let i = 0; i < list.length; i += 1) {
         const entry = Object.getOwnPropertyDescriptor(list, i);
         if (entry === undefined) throw new Inexact('a sparse errors list');
         if (!('value' in entry)) throw new Inexact('an entry of errors that is a getter');
-        errors.push(record(entry.value, depth + 1, seen, false, visited));
+        errors.push(record(entry.value, depth + 1, graph, false));
       }
       out.errors = errors;
     } else if (!d.enumerable) {
       throw new Inexact(`${label} isn't enumerable`);
     } else {
-      properties.push([k, JSON.stringify(exact(d.value, 0, new Set(), visited))]);
+      properties.push([k, JSON.stringify(exact(d.value, 0, graph))]);
     }
   }
   if (properties.length > 0) out.properties = properties;
@@ -254,9 +265,10 @@ function record(value: unknown, depth: number, seen: Set<object>, stacks: boolea
 
 /**
  * `value` if JSON carries it exactly (same types, same structure, no shared objects, no -0);
- * throws Inexact otherwise. `seen` holds the path (cycles), `visited` everything met (sharing).
+ * throws Inexact otherwise. `graph` is the failure's identity set (enter), `path` the objects the
+ * value is nested in (to name a cycle).
  */
-function exact(value: unknown, level: number, seen: Set<object>, visited: Set<object> = new Set()): JsonValue {
+function exact(value: unknown, level: number, graph: Set<object>, path: Set<object> = new Set()): JsonValue {
   switch (typeof value) {
     case 'string':
       if (value.includes('\u0000') || /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value)) {
@@ -278,10 +290,9 @@ function exact(value: unknown, level: number, seen: Set<object>, visited: Set<ob
   const obj = value as object;
   if (types.isProxy(obj)) throw new Inexact('a Proxy in a property');
   if (level >= MAX_DEPTH) throw new Inexact(`properties nested deeper than ${MAX_DEPTH}`);
-  if (seen.has(obj)) throw new Inexact('a cycle in a property');
-  if (visited.has(obj)) throw new Inexact('an object or array held twice (a replay would make two copies)');
-  seen.add(obj);
-  visited.add(obj);
+  if (path.has(obj)) throw new Inexact('a cycle in a property');
+  enter(graph, obj, 'an object or array');
+  path.add(obj);
   const proto = Object.getPrototypeOf(obj) as unknown;
   if (Array.isArray(obj) && proto === Array.prototype) {
     const out: JsonValue[] = [];
@@ -289,10 +300,10 @@ function exact(value: unknown, level: number, seen: Set<object>, visited: Set<ob
       const d = Object.getOwnPropertyDescriptor(obj, i);
       if (d === undefined) throw new Inexact('a sparse array in a property');
       if (!('value' in d)) throw new Inexact('an array element that is a getter');
-      out.push(exact(d.value, level + 1, seen, visited));
+      out.push(exact(d.value, level + 1, graph, path));
     }
     if (Reflect.ownKeys(obj).length !== obj.length + 1) throw new Inexact('an array with extra properties');
-    seen.delete(obj);
+    path.delete(obj);
     return out;
   }
   if (proto !== Object.prototype) throw new Inexact('a property holding an object of a class (a Date, a Map...)');
@@ -300,9 +311,9 @@ function exact(value: unknown, level: number, seen: Set<object>, visited: Set<ob
   for (const k of Reflect.ownKeys(obj)) {
     const d = typeof k === 'string' ? Object.getOwnPropertyDescriptor(obj, k) : undefined;
     if (d === undefined || !('value' in d) || !d.enumerable) throw new Inexact('an object with a getter, a symbol key or a hidden property');
-    Object.defineProperty(out, k, { value: exact(d.value, level + 1, seen, visited), enumerable: true, writable: true, configurable: true });
+    Object.defineProperty(out, k, { value: exact(d.value, level + 1, graph, path), enumerable: true, writable: true, configurable: true });
   }
-  seen.delete(obj);
+  path.delete(obj);
   return out;
 }
 

@@ -401,8 +401,9 @@ export const surviveThenFail = app.task<{ wait?: boolean }, string>('survive_the
 /**
  * Step failures JSON can't carry exactly (a -0, an array element that's a getter, an object held by
  * two properties; re-review R3-1: an entry of an AggregateError's errors that's a getter, an object
- * held by the error and by its cause) and a plain Error, each caught; each run records what the
- * handler saw, then sleeps.
+ * held by the error and by its cause; re-review R4-1: an errors list held by a property of the
+ * error, by its cause's errors, or by a property of its cause met first) and a plain Error, each
+ * caught; each run records what the handler saw, then sleeps.
  */
 export const failureShapes = app.task<Record<string, never>, unknown[]>('failure_shapes', { queue: 'flow' }, async (ctx) => {
   const shared = { k: 1 };
@@ -426,6 +427,23 @@ export const failureShapes = app.task<Record<string, never>, unknown[]>('failure
       const both = { n: 1 };
       return Object.assign(new Error('shared with its cause', { cause: Object.assign(new Error('cause'), { details: both }) }), { details: both });
     },
+      () => {
+      const e = new AggregateError([1, 2], 'shared errors list');
+      return Object.assign(e, { details: e.errors });
+    },
+    () => {
+      const cause = new AggregateError([1], 'cause');
+      const e = new AggregateError([], 'errors list shared with its cause', { cause });
+      Object.defineProperty(e, 'errors', { value: cause.errors, writable: true, configurable: true, enumerable: false });
+      return e;
+    },
+    () => {
+      // The cause comes before errors among the error's keys: the list is met first as a property.
+      const list = [3];
+      const e = new AggregateError([], 'errors list held by its cause', { cause: Object.assign(new Error('cause'), { details: list }) });
+      Object.defineProperty(e, 'errors', { value: list, writable: true, configurable: true, enumerable: false });
+      return e;
+    },
   ];
   const seen: unknown[] = [];
   for (const [i, make] of makers.entries()) {
@@ -439,6 +457,8 @@ export const failureShapes = app.task<Record<string, never>, unknown[]>('failure
       const shape: Record<string, unknown> = { name: e.name, message: e.message, native: types.isNativeError(e), negativeZero: Object.is(e.n, -0), hasList: e.list !== undefined, alias: e.a === undefined ? null : e.a === e.b };
       if (e.errors !== undefined) shape.firstError = e.errors[0];
       if (e.details !== undefined) shape.sharedWithCause = (e.cause as { details?: unknown } | undefined)?.details === e.details;
+      const cause = e.cause as { errors?: unknown; details?: unknown } | undefined;
+      if (e.errors !== undefined) shape.listShared = e.errors === e.details || e.errors === cause?.errors || e.errors === cause?.details;
       seen.push(shape);
     }
   }
