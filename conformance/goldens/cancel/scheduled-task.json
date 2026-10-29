@@ -18,8 +18,8 @@
       "effects": [],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{"delay_ms":60000},"payload":null,"queue":"q","task":"job"},"result":"created"},
-        {"call":"cancel","args":{},"result":"cancelled"},
-        {"call":"cancel","args":{},"result":"already_finished"}
+        {"call":"cancel","args":{"options":{}},"result":"cancelled"},
+        {"call":"cancel","args":{"options":{}},"result":"already_finished"}
       ],
       "worker_calls": []
     }

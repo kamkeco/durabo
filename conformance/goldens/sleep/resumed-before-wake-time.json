@@ -36,7 +36,7 @@
       ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"},
-        {"call":"cancel","args":{},"result":"cancelled"}
+        {"call":"cancel","args":{"options":{}},"result":"cancelled"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},

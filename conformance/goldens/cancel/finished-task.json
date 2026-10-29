@@ -20,7 +20,7 @@
       "effects": [],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"},
-        {"call":"cancel","args":{},"result":"already_finished"}
+        {"call":"cancel","args":{"options":{}},"result":"already_finished"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},

@@ -94,7 +94,7 @@
       ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"napper"},"result":"created"},
-        {"call":"cancel","args":{},"result":"cancelled"}
+        {"call":"cancel","args":{"options":{}},"result":"cancelled"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-at@1"},
@@ -140,7 +140,7 @@
       ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"napper"},"result":"created"},
-        {"call":"cancel","args":{},"result":"cancelled"}
+        {"call":"cancel","args":{"options":{}},"result":"cancelled"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@1"},
