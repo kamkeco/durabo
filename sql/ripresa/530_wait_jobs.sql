@@ -308,10 +308,10 @@ begin
                   where not exists (select 1 from ripresa.tasks as t where t.id = k.id));
   v_ids := array(select t.id from ripresa.tasks as t where t.id = any (v_ids) order by t.id for no key update skip locked);
   -- The parents, as tick_lock_related takes them; a left join rather than its NOT EXISTS under an
-  -- OR, which the planner may hash over all of ripresa.tasks.
+  -- OR, which the planner may hash over all of ripresa.tasks, and no parent_id filter that would
+  -- make tasks_children a candidate for a full scan (a null never matches).
   v_held := array(select p.id from ripresa.tasks as p
-                  where p.id = any (array(select t.parent_id from ripresa.tasks as t
-                                          where t.id = any (v_ids) and t.parent_id is not null))
+                  where p.id = any (array(select t.parent_id from ripresa.tasks as t where t.id = any (v_ids)))
                   order by p.id for no key update skip locked);
   v_ids := array(select t.id from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
                  where t.id = any (v_ids) and (p.id is null or p.id = any (v_held)))
