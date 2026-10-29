@@ -257,6 +257,19 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     lose_reply: async (a) => {
       recording.loseReply(`conformance-${String(a.runner ?? 'A')}`, String(a.call));
     },
+    // A deterministic gate on a call the runner makes on its own schedule, such as a renewal (review F6).
+    hold_call: async (a) => {
+      const app = `conformance-${String(a.runner ?? 'A')}`;
+      recording.holdCall(app, String(a.call));
+      const deadline = Date.now() + (num(a.timeout_ms) ?? awaitMs);
+      while (!recording.holding(app)) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} made no ${String(a.call)} call to hold within ${num(a.timeout_ms) ?? awaitMs} ms`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    },
+    release_call: async (a) => {
+      recording.releaseCalls(`conformance-${String(a.runner ?? 'A')}`);
+    },
     await_call: async (a) => {
       const from = recording.calls.length;
       const app = `conformance-${String(a.runner ?? 'A')}`;

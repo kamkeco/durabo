@@ -239,7 +239,7 @@ const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|ro
  * The safety audit, apart from equality (coordinator's decision on review F6 and F8): every lease
  * tuple a runner sent, renewals included, is one a claim returned; it sends no SQL outside
  * ripresa_v1 but session statements; after an answer it received saying the attempt ended (a
- * terminal answer or lease_lost) it sends nothing more for that attempt but renewals, except calls
+ * terminal answer, lease_lost, or a renewal's lost) it sends nothing more for that attempt but renewals, except calls
  * already in flight and repeats of a call whose reply was lost; an error object's own retryable
  * agrees with the fail call's; and the SDK's own diagnostics carry operation names, never values.
  */
@@ -267,9 +267,19 @@ export function auditCalls(calls: readonly WireCall[], signatures: Signatures, a
         continue;
       }
       if (fn === 'renew') {
+        const sent = new Map<string, string>(); // task id → task@epoch
         for (const l of (parseJson(text('p_leases') ?? '[]') as JsonObject[])) {
           const lease = name(String(l.task_id), String(l.epoch instanceof Num ? l.epoch.text : l.epoch));
           if (tokens.get(String(l.lease_token)) !== lease) out.push(`renew sent ${lease} with a token no claim returned for it`);
+          sent.set(String(l.task_id), lease);
+        }
+        // A lease the renewal answered lost has ended, and the runner was told so (review F6).
+        if (call.done && call.rolledBack !== true && result !== undefined) {
+          const [id, st] = ['task_id', 'status'].map((c) => result.columns.indexOf(c));
+          for (const row of result.rows) {
+            const lease = sent.get(row[id!] ?? '');
+            if (lease !== undefined && row[st!] === 'lost' && !ended.has(lease)) ended.set(lease, call);
+          }
         }
         continue;
       }
@@ -279,7 +289,8 @@ export function auditCalls(calls: readonly WireCall[], signatures: Signatures, a
       if (tokens.get(text('p_lease_token') ?? '') !== lease) out.push(`${fn} sent ${lease} with a token no claim returned for it`);
       const end = ended.get(lease);
       if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost) {
-        out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${parseCalls(end, signatures)[0]?.fn} answered ${canonical(answer(end, parseCalls(end, signatures)[0]?.fn ?? ''))})`);
+        const endFn = parseCalls(end, signatures)[0]?.fn ?? '';
+        out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${endFn} answered ${endFn === 'renew' ? 'lost' : canonical(answer(end, endFn))})`);
       }
       const reply = answer(call, fn);
       const status = isObject(reply) ? reply.status : reply;

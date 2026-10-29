@@ -90,6 +90,8 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `kill`, `pause`, `resume` | `runner` | SIGKILL, SIGSTOP, SIGCONT to the runner's process group |
 | `network` | `runner`, `mode`: `pass`, `blackhole`, `reset` | switch the runner's fault proxy |
 | `lose_reply` | `runner`, `call` | the next such call from the runner runs and commits, but its reply never arrives: the connection dies instead |
+| `hold_call` | `runner`, `call`, `timeout_ms` | the recording proxy holds the runner's next such call, unsent, with everything after it on that connection; waits until the call arrives. A deterministic gate on calls a runner makes on its own schedule, such as `renew` |
+| `release_call` | `runner` | send the held calls on |
 | `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `expect` | enqueue a task. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
 | `cancel` | `task`, `via`, `expect` (the status) | cancel a task |
 | `resume_task` | `task` | an administrator's `resume` |
@@ -105,7 +107,7 @@ Kill points a script waits for are armed from the start, so a runner that gets t
 
 ## Time
 
-The database clock is virtual: `ripresa.fake_now`, set on the suite's session and, by the recording proxy, on every runner connection whenever it is idle (no transaction, no open extended-protocol cycle, nothing in flight); a clock step waits until every idle connection has confirmed it. Time moves only when the script moves it, so leases never expire, sleeps never end and retries never fall due by themselves: a scenario is deterministic however slow the machine. Real-time behaviour (renewal every `lease_ms / 3`, the local lease deadline) still runs on the runner's own clock; scenarios keep leases long enough that it never decides an outcome, except `cancel/running-acknowledged`, which waits for a renewal to deliver the cancellation.
+The database clock is virtual: `ripresa.fake_now`, set on the suite's session and, by the recording proxy, on every runner connection whenever it is idle (no transaction, no open extended-protocol cycle, nothing in flight); a clock step waits until every idle connection has confirmed it. Time moves only when the script moves it, so leases never expire, sleeps never end and retries never fall due by themselves: a scenario is deterministic however slow the machine. Real-time behaviour (renewal every `lease_ms / 3`, the local lease deadline) still runs on the runner's own clock; scenarios keep leases long enough that it never decides an outcome, except where a scenario is about it: `cancel/running-acknowledged` waits for a renewal to deliver the cancellation, `fencing/stale-renewal` holds a renewal until its lease is gone, and `fencing/renewal-hangs` waits for the local lease deadline.
 
 ## Expectations
 

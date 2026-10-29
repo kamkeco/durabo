@@ -59,6 +59,18 @@ Each `ripresa_v1.<function>(...)` in a statement becomes a call: its arguments a
 10. **Refused input is left out:** a call answered with SQLSTATE class 22 (invalid input) is dropped, because an SDK may refuse the same value before sending it. The runner's `rejected` answer and the unchanged history carry the check.
 11. **A rolled-back call is kept and marked** `"rolled_back": true`: the runner made it and was answered, but its transaction undid it. An `enqueue` in a transaction its caller rolls back (`enqueue/caller-transaction-rolled-back`) is the one place a conformant runner produces one. The safety audit doesn't count a rolled-back answer as ending an attempt.
 
+## The safety audit
+
+Equality hides timing, so a separate audit reads the raw wire record of every run (`auditCalls` in `harness/trace.ts`; review F6 and F8), and any finding fails the scenario:
+
+- Every lease tuple a runner sent, renewals included, is one a claim returned for that task and epoch.
+- It sends no SQL but `ripresa_v1` calls and session statements (`SET`, `SHOW`, transaction control, `LISTEN`, `DISCARD`, `select 1`).
+- Once it has been told an attempt ended, it sends nothing more for that attempt: told by a lease-owned call answered `lease_lost` or a terminal status (`complete` `ok`, `fail`, `release`, `acknowledge_cancel`, `quarantine`, a suspending `sleep`), or by a renewal answering `lost` for that lease. A call already in flight when the answer came, and the repeat of a call whose reply was lost, are allowed; a rolled-back answer ends nothing.
+- An error's own `retryable`, when it has one, agrees with the fail call's `p_retryable`.
+- The SDK's own diagnostics (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`) carry operation metadata only (`type`, `message`, `retryable`, `seq`, `kind`, `name`), never a value the task's checkpoints hold.
+
+Renewals themselves are left out of traces (rule 3), because how many a runner sends is timing. Their effect is tested where it is deterministic: the recording proxy can hold a runner's next call (`hold_call`, scenario-format.md), so `fencing/stale-renewal` sends a renewal only once its lease has been reaped, and `fencing/renewal-hangs` never answers one.
+
 ## Not handled yet
 
 - `ROLLBACK TO` is matched to its savepoint by name as written in the statement; a savepoint created any other way (inside a function) isn't seen.

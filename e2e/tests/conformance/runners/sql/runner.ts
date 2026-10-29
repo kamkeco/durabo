@@ -39,7 +39,7 @@ interface Claimed {
   lease_expires_at: string;
 }
 
-interface Running {
+export interface Running {
   lease: Lease;
   abort: AbortController;
   /** Real time of the last successful renewal (step 5's local deadline). */
@@ -281,30 +281,49 @@ export class SqlRunner {
   // handlers stop as soon as they are aborted.
   async renewLoop(): Promise<void> {
     const every = Math.floor(this.options.lease_ms / 3);
+    let renewing: Promise<void> | undefined;
     while (!this.stopping || this.running.size > 0) {
       await new Promise((r) => setTimeout(r, Math.min(every, 250)));
-      const due = [...this.running.values()].filter((r) => Date.now() - r.renewedAt >= every);
+      // The local deadline holds even while a renewal hangs (contract section 6, item 7).
       for (const r of this.running.values()) {
         if (Date.now() - r.renewedAt > (2 * this.options.lease_ms) / 3) r.abort.abort(new Stop('lease_lost'));
       }
+      if (renewing !== undefined) continue; // one renewal at a time
+      // Only work that hasn't been aborted is renewed (item 6).
+      const due = [...this.running.values()].filter((r) => !r.abort.signal.aborted && Date.now() - r.renewedAt >= every);
       if (due.length === 0) continue;
-      const leases = due.map((r) => ({ task_id: r.lease.taskId, epoch: Number(r.lease.epoch), lease_token: r.lease.token }));
-      try {
-        const { rows } = await this.renewer.query<{ task_id: string; status: string }>(
-          'select task_id, status from ripresa_v1.renew($1, $2, $3)', [this.workerId, JSON.stringify(leases), this.options.lease_ms]);
-        for (const row of rows) {
-          const r = this.running.get(row.task_id);
-          if (r === undefined) continue;
-          if (row.status === 'lost') r.abort.abort(new Stop('lease_lost'));
-          else r.renewedAt = Date.now();
-          if (row.status === 'cancel_requested') r.abort.abort(new Stop('cancelled'));
-        }
-      } catch (error) {
-        process.stderr.write(`renew failed: ${(error as Error).message}\n`);
-        await this.renewer.end().catch(() => {});
-        this.renewer = await this.connectRenewer().catch(() => this.renewer);
-      }
+      renewing = this.renew(due).finally(() => {
+        renewing = undefined;
+      });
     }
+  }
+
+  /** One renew call for `due`; each answer goes to the attempt it was sent for, if that attempt still runs. */
+  async renew(due: Running[]): Promise<void> {
+    const leases = due.map((r) => ({ task_id: r.lease.taskId, epoch: Number(r.lease.epoch), lease_token: r.lease.token }));
+    const sentAt = Date.now();
+    try {
+      const { rows } = await this.renewer.query<{ task_id: string; status: string }>(
+        'select task_id, status from ripresa_v1.renew($1, $2, $3)', [this.workerId, JSON.stringify(leases), this.options.lease_ms]);
+      for (const row of rows) {
+        const r = due.find((d) => d.lease.taskId === row.task_id);
+        if (r !== undefined && this.running.get(row.task_id) === r) this.renewed(r, row.status, sentAt);
+      }
+    } catch (error) {
+      process.stderr.write(`renew failed: ${(error as Error).message}\n`);
+      await this.renewer.end().catch(() => {});
+      this.renewer = await this.connectRenewer().catch(() => this.renewer);
+    }
+  }
+
+  /** What a renewal said about one lease: `lost` stops the handler; `cancel_requested` renewed it, and stops it too. */
+  renewed(r: Running, status: string, sentAt: number): void {
+    if (status === 'lost') {
+      r.abort.abort(new Stop('lease_lost'));
+      return;
+    }
+    r.renewedAt = sentAt; // measured from when the renewal was sent
+    if (status === 'cancel_requested') r.abort.abort(new Stop('cancelled'));
   }
 
   launch(row: Claimed, giveBack = false): void {
@@ -702,7 +721,8 @@ export class SqlRunner {
     for (const r of this.running.values()) r.abort.abort(new Stop('released'));
     await Promise.all(this.#loops);
     await this.pool.end();
-    await this.renewer.end();
+    // A renewal still unanswered (a proxy holding it) doesn't hold up the exit.
+    await Promise.race([this.renewer.end(), new Promise((r) => setTimeout(r, 1000))]);
     this.protocol.emit({ event: 'stopped', id });
     process.exit(0);
   }

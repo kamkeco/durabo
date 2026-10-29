@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 
 import type { HandlerOutcome, Instruction } from './protocol.ts';
-import { type Lease, SqlRunner } from './sql/runner.ts';
+import { type Lease, type Running, SqlRunner } from './sql/runner.ts';
 
 const defects: Record<string, new () => SqlRunner> = {
   /** Writes step checkpoints with a lease token no claim returned. */
@@ -124,6 +124,29 @@ const defects: Record<string, new () => SqlRunner> = {
       super();
       const exit = process.exit.bind(process);
       process.exit = ((code?: number) => exit(code === 0 ? 7 : code)) as typeof process.exit;
+    }
+  },
+  /** Takes a renewal's lost for ok: the handler runs on without its lease (review F6). */
+  'ignore-renew-lost': class extends SqlRunner {
+    override renewed(r: Running, status: string, sentAt: number): void {
+      super.renewed(r, status === 'lost' ? 'ok' : status, sentAt);
+    }
+  },
+  /** Waits for each renewal before checking the local lease deadline, so a hanging renewal keeps the handler running (item 7). */
+  'no-local-deadline': class extends SqlRunner {
+    override async renewLoop(): Promise<void> {
+      const every = Math.floor(this.options.lease_ms / 3);
+      while (!this.stopping || this.running.size > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(every, 250)));
+        const due = [...this.running.values()].filter((r) => !r.abort.signal.aborted && Date.now() - r.renewedAt >= every);
+        if (due.length > 0) await this.renew(due);
+      }
+    }
+  },
+  /** Takes a renewal's cancel_requested for ok: the handler never learns of its cancellation (the review's mutant). */
+  'ignore-cancel': class extends SqlRunner {
+    override renewed(r: Running, status: string, sentAt: number): void {
+      super.renewed(r, status === 'cancel_requested' ? 'ok' : status, sentAt);
     }
   },
   /** Leaves running tasks claimed on shutdown instead of releasing them. */

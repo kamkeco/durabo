@@ -133,6 +133,11 @@ function message(type: string, text: string): Buffer {
   return Buffer.concat([head, body]);
 }
 
+/** A call of ripresa_v1.`fn` in SQL text. */
+function callPattern(fn: string): RegExp {
+  return new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
+}
+
 /** Where a runner learns why the proxy refused its traffic. */
 const REFUSED = 'which the recording proxy refuses (conformance/runner-protocol.md, "Connections")';
 
@@ -153,6 +158,8 @@ class Connection {
   /** The clock the server confirmed for this session: the injected SET's ReadyForQuery arrived without an error. */
   #acked: string | null | undefined = undefined;
   #injectFailed = false;
+  /** A call held by a script's hold_call: the message that starts it waits, unsent, at the head of the outbox. */
+  #holding = false;
   #status = 'I';
   /** A cancel request's connection: bytes pass through unparsed. */
   #raw = false;
@@ -193,6 +200,27 @@ class Connection {
 
   get id(): number {
     return this.#id;
+  }
+
+  get app(): string {
+    return this.#app;
+  }
+
+  /** Lets a held call go on. */
+  release(): void {
+    if (!this.#holding) return;
+    this.#holding = false;
+    this.#pump();
+  }
+
+  /** The SQL a message starts running, if it starts a statement: a Query, a Parse, or a Bind of a statement parsed in an earlier cycle. */
+  #sqlOf(msg: Buffer): string | undefined {
+    const type = String.fromCharCode(msg[0]!);
+    const body = msg.subarray(5);
+    if (type === 'Q') return cstring(body, 0)[0];
+    if (type === 'P') return cstring(body, cstring(body, 0)[1])[0];
+    if (type === 'B') return this.#statements.get(cstring(body, cstring(body, 0)[1])[0])?.sql;
+    return undefined;
   }
 
   destroy(): void {
@@ -275,8 +303,14 @@ class Connection {
         this.#server.write(message('Q', target === null ? 'reset ripresa.fake_now' : `set ripresa.fake_now = '${target}'`));
         return;
       }
-      const msg = this.#outbox.shift();
-      if (msg === undefined) return;
+      const msg = this.#outbox[0];
+      if (msg === undefined || this.#holding) return;
+      // A held call waits before its first message, so the connection stays idle and on the clock.
+      if (this.#ready && this.#proxy.takeHold(this, this.#sqlOf(msg))) {
+        this.#holding = true;
+        return;
+      }
+      this.#outbox.shift();
       this.#track(msg);
       this.#server.write(msg);
     }
@@ -630,6 +664,7 @@ export class RecordingProxy {
   readonly #server: net.Server;
   readonly #connections = new Set<Connection>();
   readonly #lostReplies: Array<{ app: string; fn: string }> = [];
+  readonly #holds: Array<{ app: string; fn: string; conn?: Connection }> = [];
   #next = 0;
   #port = 0;
 
@@ -661,10 +696,40 @@ export class RecordingProxy {
   }
 
   takeLostReply(app: string, call: WireCall): boolean {
-    const k = this.#lostReplies.findIndex((l) => l.app === app && new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${l.fn}\\b`, 'i').test(call.sql));
+    const k = this.#lostReplies.findIndex((l) => l.app === app && callPattern(l.fn).test(call.sql));
     if (k < 0) return false;
     this.#lostReplies.splice(k, 1);
     return true;
+  }
+
+  /**
+   * Arms a hold (review F6, a deterministic stale-renew gate): the next `fn` call from application
+   * `app` waits at the proxy, unsent, with everything after it on its connection, until released.
+   */
+  holdCall(app: string, fn: string): void {
+    this.#holds.push({ app, fn });
+  }
+
+  /** Whether `sql`, about to be sent on `conn`, is a call an armed hold catches; if so it is held. */
+  takeHold(conn: Connection, sql: string | undefined): boolean {
+    if (sql === undefined) return false;
+    const hold = this.#holds.find((h) => h.conn === undefined && h.app === conn.app && callPattern(h.fn).test(sql));
+    if (hold === undefined) return false;
+    hold.conn = conn;
+    return true;
+  }
+
+  /** Whether a hold armed for `app` has caught its call. */
+  holding(app: string): boolean {
+    return this.#holds.some((h) => h.app === app && h.conn !== undefined);
+  }
+
+  /** Sends the calls held for `app` on, and disarms its holds. */
+  releaseCalls(app: string): void {
+    for (const hold of this.#holds.filter((h) => h.app === app)) {
+      this.#holds.splice(this.#holds.indexOf(hold), 1);
+      hold.conn?.release();
+    }
   }
 
   /**
