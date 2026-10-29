@@ -2,7 +2,11 @@
 // records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through ripresa_v1
 // the way any producer would, SQL included.
 
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { expect, type FxEntry, type Ledger, type TestDb } from '../../fixtures/index.ts';
+import { LOG_DIR } from '../../support/paths.ts';
 import type { ExitStatus } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
 
@@ -30,22 +34,45 @@ export async function wrapClaim(db: TestDb, options: { now?: string; log?: strin
   await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result} ${body}`);
 }
 
+/** Where expectStuckExit records every SIGKILL fallback it tolerated, one line each, across runs. */
+export const FALLBACK_LOG = join(LOG_DIR, 'sigkill-fallbacks.log');
+
 /**
  * Waits for an exit the lease thread makes (status 70 for a stuck handler, 71 when it failed) and
  * checks what's guaranteed, the line `why` first: that status, or SIGKILL as the fallback the lease
  * thread logs when the process didn't exit in the time left before its deadline (a loaded machine
  * may not schedule the main thread in time). The process is gone by the deadline either way.
+ *
+ * A fallback isn't silent: it prints a line in the test's output and appends one to FALLBACK_LOG,
+ * so a regression that turns every exit into the fallback shows (re-review 5, N5-1). `strict`
+ * refuses it: for a main thread that's free to exit, with a lease whose exit margin leaves it time
+ * on a loaded machine, so the suite fails if both normal exits break.
  */
 export async function expectStuckExit(
-  proc: { waitForExit(options?: { timeoutMs?: number }): Promise<ExitStatus>; output(): string },
+  proc: { waitForExit(options?: { timeoutMs?: number }): Promise<ExitStatus>; output(): string; readonly name?: string; readonly pid?: number },
   why: RegExp,
-  options: { code?: number; timeoutMs?: number } = {},
+  options: { code?: number; timeoutMs?: number; strict?: boolean } = {},
 ): Promise<ExitStatus> {
   const code = options.code ?? 70;
   const exit = await proc.waitForExit({ timeoutMs: options.timeoutMs ?? 15_000 });
   expect(proc.output()).toMatch(why);
-  if (exit.signal === 'SIGKILL') expect(proc.output()).toMatch(new RegExp(`the process didn't exit with status ${code} within \\d+ ms; killing it with SIGKILL, -?\\d+ ms before its deadline`));
-  else expect(exit).toEqual({ code, signal: null });
+  const fallback = new RegExp(`the process didn't exit with status ${code} within \\d+ ms; killing it with SIGKILL, (-?\\d+) ms before its deadline`);
+  if (exit.signal !== 'SIGKILL' || options.strict === true) {
+    expect(exit, `the exit status (the lease thread's fallback: ${fallback.exec(proc.output())?.[0] ?? 'none logged'})`).toEqual({ code, signal: null });
+    return exit;
+  }
+  const line = fallback.exec(proc.output());
+  expect(line, 'a SIGKILL from the lease thread says so first').not.toBeNull();
+  const who = `${proc.name ?? 'the worker'} (pid ${proc.pid ?? '?'})`;
+  const note = `SIGKILL fallback: ${who} was to exit with status ${code} (${why.exec(proc.output())?.[0] ?? why.source}); ${line?.[0] ?? ''}` +
+    (Number(line?.[1]) < 0 ? ' (after its deadline)' : '');
+  console.error(note);
+  try {
+    mkdirSync(LOG_DIR, { recursive: true });
+    appendFileSync(FALLBACK_LOG, `${new Date().toISOString()} ${note}\n`);
+  } catch {
+    // the printed line is enough
+  }
   return exit;
 }
 

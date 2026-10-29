@@ -15,6 +15,12 @@ const crashKeeper = (when: 'lease' | 'start', ms: number): Record<string, string
   CRASH_KEEPER_MS: String(ms),
 });
 const late = ['--queues', 'late', '--lease', '6000', '--concurrency', '1', '--poll', '100'];
+/**
+ * The lease of a test that requires status 70 or 71 (expectStuckExit's `strict`): its exit margin,
+ * 500 ms, leaves the main thread about 400 ms to exit before the SIGKILL fallback, where a 2 s
+ * lease leaves 80 ms, too little on a loaded machine (re-review 5, N5-1).
+ */
+const STRICT_LEASE = 10_000;
 
 async function workerId(proc: { waitForLine(re: RegExp): Promise<{ match: RegExpMatchArray }> }): Promise<string> {
   return (await proc.waitForLine(/worker (\S+) started/)).match[1] as string;
@@ -73,11 +79,12 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
 
   for (const kind of ['ignores its signal', 'blocks the event loop'] as const) {
     test(`a crashed lease thread kills the process at once while a handler ${kind}`, { timeout: 120_000 }, async ({ db, fx, typescript }) => {
-      const a = await typescript.worker(stuck(2000), { name: 'ts-crashing', env: crashKeeper('lease', 800) });
+      const a = await typescript.worker(stuck(STRICT_LEASE), { name: 'ts-crashing', env: crashKeeper('lease', 800) });
       const id = await enqueue(db, 'stuck', 'stubborn', kind === 'blocks the event loop' ? { spinMs: 15_000 } : {});
       await waitForEffect(fx, id, 'start', { attempt: 1 });
-      // The lease-thread-failure exit.
-      await expectStuckExit(a, /the lease thread failed \(Error: injected lease thread crash\); exiting the process with status 71/, { code: 71, timeoutMs: 10_000 });
+      // The lease-thread-failure exit. A handler that ignores its signal leaves the main thread free
+      // to exit: status 71 is required then, never the fallback.
+      await expectStuckExit(a, /the lease thread failed \(Error: injected lease thread crash\); exiting the process with status 71/, { code: 71, timeoutMs: 10_000, strict: kind === 'ignores its signal' });
       const gone = await dbNow(db);
 
       await typescript.worker(stuck(2000), { name: 'ts-healthy' });
@@ -90,11 +97,12 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   }
 
   test('SIGTERM with a handler that ignores its abort: run() never returns, the process dies at the lease deadline', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
-    const a = await typescript.worker([...stuck(2000), '--grace', '0'], { name: 'ts-stopping' });
+    const a = await typescript.worker([...stuck(STRICT_LEASE), '--grace', '0'], { name: 'ts-stopping' });
     const id = await enqueue(db, 'stuck', 'stubborn', {});
     await waitForEffect(fx, id, 'start', { attempt: 1 });
     a.signal('SIGTERM');
-    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    // The handler awaits between its ticks, so the main thread is free to exit: status 70 is required.
+    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/, { timeoutMs: 20_000, strict: true });
     expect(a.output()).toMatch(/not released, its handler still runs/);
     expect(a.output()).not.toMatch(/worker exited|stopped$/m); // run() never returned
 
@@ -107,9 +115,9 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
   });
 
   test('a crashed lease thread kills an idle worker too', { timeout: 60_000 }, async ({ typescript }) => {
-    const a = await typescript.worker(stuck(2000), { name: 'ts-crashing', env: crashKeeper('start', 300) });
-    // The lease-thread-failure exit.
-    await expectStuckExit(a, /the lease thread failed \(Error: injected lease thread crash\); exiting the process with status 71/, { code: 71, timeoutMs: 10_000 });
+    const a = await typescript.worker(stuck(STRICT_LEASE), { name: 'ts-crashing', env: crashKeeper('start', 300) });
+    // The lease-thread-failure exit, from an idle main thread: status 71 is required.
+    await expectStuckExit(a, /the lease thread failed \(Error: injected lease thread crash\); exiting the process with status 71/, { code: 71, timeoutMs: 10_000, strict: true });
   });
 
   test('a step function that ignores its signal after the handler unwound gets the process killed before a takeover', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
