@@ -5,6 +5,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { nested } from '../engine/helpers.ts';
+import { rejection } from '../../support/wait.ts';
 import { Scheduler } from './helpers.ts';
 
 const T0 = '2030-01-01T00:00:00.000Z';
@@ -291,4 +292,38 @@ test.describe('a schedule that cannot be fired', () => {
     expect((await s.tick()).report).toMatchObject({ fired: 2, parked: 0, errors: 0 });
     expect((await s.list()).map((x) => [x.name, x.fired])).toEqual([['a', '2'], ['cursed', '0'], ['d', '2']]);
   });
+
+  // E05's rule (b): an error that isn't the schedule's own (resource, connection or configuration
+  // errors, an engine bug) never quarantines or parks it. It aborts the tick, which the caller
+  // runs again, and the schedule fires once the cause is gone. A full queue (RP001) stays
+  // backpressure (backpressure.e2e.ts).
+  for (const code of ['53100', 'XX000', '42883']) {
+    test(`an error that isn't the schedule's own (${code}) aborts the tick, and nothing is quarantined`, async ({ db }) => {
+      const s = await Scheduler.open(db, T0);
+      for (const name of ['a', 'b', 'c']) await s.put(name, { cron: '* * * * * *', queue: 'q', task: 'job' });
+      await s.e.query(`
+        create function public.system_fault() returns trigger language plpgsql as $$
+        begin
+          if new.headers ->> 'ripresa-schedule' = 'b' then
+            raise exception 'injected system error' using errcode = '${code}';
+          end if;
+          return new;
+        end $$`);
+      await s.e.query('create trigger system_fault before insert on ripresa.tasks for each row execute function public.system_fault()');
+      await s.advance(1000);
+
+      expect((await rejection(s.tick(), 'the tick')).code).toBe(code);
+      // The tick rolled back: nothing fired, and nothing is quarantined, parked or logged.
+      expect((await s.list()).map((x) => [x.name, x.state, x.fired, x.error])).toEqual([
+        ['a', 'active', '0', null],
+        ['b', 'active', '0', null],
+        ['c', 'active', '0', null],
+      ]);
+      expect(await s.e.query('select name from ripresa.schedule_parked')).toEqual([]);
+      expect(await s.e.query("select message from ripresa.maintenance_errors where job = 'schedules'")).toEqual([]);
+
+      await s.e.query('drop trigger system_fault on ripresa.tasks');
+      expect((await s.tick()).report).toMatchObject({ fired: 3, quarantined: 0, parked: 0, errors: 0 });
+    });
+  }
 });

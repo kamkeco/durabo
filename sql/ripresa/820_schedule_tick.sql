@@ -358,7 +358,8 @@ end $$;
 -- be updated, it is parked
 -- (ripresa.schedule_parked: passed over until a backoff of 1 s, doubling to an hour, runs out) and
 -- the error recorded in ripresa.maintenance_errors: 'parked'; failing that too, 'error'. Opens at
--- most two exception blocks: the second only when the first fails. 40001 and 40P01 propagate.
+-- most two exception blocks: the second only when the first fails. 40001 and 40P01 propagate, and
+-- so does any error ripresa.tick_error_kind calls 'fatal' (E05's rule b).
 -- It doesn't wait for the schedule's parking record: the job took it before firing, if there was
 -- one, and one written since and held by another transaction is left. A record another
 -- transaction is inserting can't be taken beforehand, and parking's insert waits on the unique
@@ -395,6 +396,9 @@ begin
     when serialization_failure or deadlock_detected then
       raise;
     when others then
+    if ripresa.tick_error_kind(sqlstate) = 'fatal' then
+      raise;
+    end if;
     begin
       insert into ripresa.schedule_parked as k (name, until, failures, sqlstate, message)
       values (p_name, ripresa.add_ms(p_now, 1000), 1, p_sqlstate, left(p_message, 4000))
@@ -411,6 +415,9 @@ begin
       when serialization_failure or deadlock_detected then
         raise;
       when others then
+        if ripresa.tick_error_kind(sqlstate) = 'fatal' then
+          raise;
+        end if;
         raise warning 'ripresa: tick job schedules could not fire, quarantine or park schedule %: % (%)',
           p_name, p_message, p_sqlstate;
         return 'error';
@@ -568,6 +575,12 @@ begin
         when serialization_failure or deadlock_detected then
           raise;
         when others then
+        -- E05's rule (b): only a schedule's own error, a held row or a full queue (RP001,
+        -- backpressure) is handled here. Anything else (resource, connection or configuration
+        -- errors) aborts the tick, which the caller runs again.
+        if ripresa.tick_error_kind(sqlstate) = 'fatal' and sqlstate <> 'RP001' then
+          raise;
+        end if;
         if v_lo = v_hi then
           v_outcome := ripresa.schedule_failed(v_names[v_lo], sqlstate, sqlerrm, p_now);
           -- Its blocks: one, and a second when the first failed.
