@@ -66,6 +66,8 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
     const exit = await a.waitForExit({ timeoutMs: 15_000 });
     expect(exit).toMatchObject({ code: null, signal: 'SIGKILL' });
     expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    // SIGKILL is the fallback, logged with the time left before the deadline (re-review 4).
+    expect(a.output()).toMatch(/the process didn't exit with status 70 within \d+ ms; killing it with SIGKILL, -?\d+ ms before its deadline/);
     proxy.pass();
   });
 
