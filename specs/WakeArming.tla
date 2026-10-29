@@ -38,6 +38,8 @@
 (*                  stale under REPEATABLE READ (NoLostWakeup)             *)
 (*   "norecheck"    the worker sleeps as soon as it is armed, without      *)
 (*                  claiming again (NoLostWakeup)                          *)
+(*   "earlyarm"     the worker's LISTEN commits at any later point, after  *)
+(*                  its arm and recheck if so (NoLostWakeup)               *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -51,7 +53,7 @@ CONSTANTS
 
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
-ASSUME Variant \in {"correct", "snapshotread", "norecheck"}
+ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -111,12 +113,19 @@ SetPC(w, s) == wpc' = [wpc EXCEPT ![w] = s]
 
 (* ---------------- worker w ---------------- *)
 
-\* LISTEN in autocommit: in effect once this step is over.
+\* LISTEN in autocommit: in effect once this step is over. (In "earlyarm" it
+\* takes effect at ListenCommit, which may fall after the arm.)
 Listen(w) ==
     /\ wpc[w] = "init"
-    /\ listening' = [listening EXCEPT ![w] = TRUE]
+    /\ listening' = [listening EXCEPT ![w] = Variant # "earlyarm"]
     /\ SetPC(w, "claim")
     /\ UNCHANGED <<inbox, armHolder, covered, work>> /\ UNCHANGED pvars
+
+ListenCommit(w) ==
+    /\ Variant = "earlyarm"
+    /\ wpc[w] # "init" /\ ~listening[w]
+    /\ listening' = [listening EXCEPT ![w] = TRUE]
+    /\ UNCHANGED <<wpc, inbox, armHolder, covered, work>> /\ UNCHANGED pvars
 
 \* One claim statement (FOR UPDATE SKIP LOCKED): one item committed before
 \* its snapshot, or nothing.
@@ -197,7 +206,8 @@ Wake(w) ==
     /\ UNCHANGED <<listening, work>> /\ UNCHANGED pvars
 
 Worker(w) ==
-    \/ Listen(w) \/ Claim(w) \/ Finish(w) \/ Arm(w) \/ Cover(w) \/ Probe(w)
+    \/ Listen(w) \/ ListenCommit(w) \/ Claim(w) \/ Finish(w) \/ Arm(w) \/ Cover(w)
+    \/ Probe(w)
     \/ Recheck(w) \/ HandOver(w, "handover", "busy") \/ Wake(w)
     \/ HandOver(w, "disarm", "claim")
 
