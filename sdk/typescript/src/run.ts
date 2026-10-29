@@ -216,9 +216,11 @@ export class Run {
    * Starts user code (the handler, a step's function) in a microtask of its own, right after a
    * synchronous lease check, and counts it as running until it settles, even once the run gave up
    * on it: while any runs, the lease thread ends the process at the lease deadline (unless
-   * stuckHandler is warn) and the lease slot, with its generation, isn't reused.
+   * stuckHandler is warn) and the lease slot, with its generation, isn't reused. Settles with the
+   * value boxed: resolving a promise with the value itself reads its `then` (a getter, a Proxy's
+   * trap: user code), so only the first resolution, counted as running, may (re-review R4-2).
    */
-  invoke<T>(fn: () => T | PromiseLike<T>, body: boolean): Promise<T> {
+  invoke<T>(fn: () => T | PromiseLike<T>, body: boolean): Promise<{ value: T }> {
     return Promise.resolve().then(() => {
       this.check();
       this.#live += 1;
@@ -231,9 +233,9 @@ export class Run {
         this.#publish();
         this.#notify();
       };
-      let result: Promise<T>;
+      let result: Promise<{ value: T }>;
       try {
-        result = Promise.resolve(fn());
+        result = Promise.resolve(fn()).then((value) => ({ value }));
       } catch (err) {
         leave();
         throw err;
@@ -608,8 +610,9 @@ export class Run {
 
   /** A payload or checkpoint this code can't decode: quarantine this task alone. */
   async undecodable(what: string, err: unknown): Promise<never> {
-    // The decoder's message may quote the payload: only with debugValues.
-    const message = truncate(`can't decode the ${what}: ${this.rt.debugValues ? describeThrown(err, 2000) : typeOf(err)}`, 4000);
+    // The decoder's message may quote the payload: only with debugValues. Reading what a decoder
+    // threw runs its getters or a Proxy's traps, user code: tracked (re-review R4-2).
+    const message = this.track(() => truncate(`can't decode the ${what}: ${this.rt.debugValues ? describeThrown(err, 2000) : typeOf(err)}`, 4000));
     return this.quarantine({ type: 'undecodable_checkpoint', message }, new Quarantined(this.taskId, message));
   }
 

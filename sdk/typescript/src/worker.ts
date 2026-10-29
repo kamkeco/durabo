@@ -328,9 +328,13 @@ export class Worker implements Runtime {
       let payload: unknown;
       try {
         // The codec is user code: counted as running, so the lease rules see it (re-review R9).
-        payload = await run.invoke(() => handle.decode(claimed.payload), true);
+        payload = (await run.invoke(() => handle.decode(claimed.payload), true)).value;
       } catch (err) {
-        if (isControlFlow(err)) throw err;
+        // What the decoder threw isn't classified by reading it: its getters or a Proxy's traps would
+        // run untracked (re-review R4-2). The run's own flow stops the run, anything else
+        // quarantines the task, and undecodable reads the error tracked.
+        const flow = run.flow();
+        if (flow !== null) throw flow;
         await run.undecodable('payload', err);
       }
       run.check();
@@ -344,7 +348,7 @@ export class Worker implements Runtime {
       let encoded: { json: string } | { refused: unknown } | undefined;
       if (outcome.ok && run.flow() === null) {
         try {
-          encoded = { json: run.track(() => encodeJson('result', outcome.value)) };
+          encoded = { json: run.track(() => encodeJson('result', (outcome.value as { value: unknown }).value)) };
         } catch (err) {
           encoded = { refused: err };
         }

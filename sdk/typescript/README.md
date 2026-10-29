@@ -146,9 +146,12 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   prefetch); otherwise the task is dropped unrun and the reaper retries it.
 - **The attempt's user code** is everything the SDK starts or runs for it: the handler, every step
   function it started (including attempts a step gave up on and steps the handler didn't await),
-  the payload codec's decode, and what encoding a result or reading an error runs (`toJSON`,
-  getters): each counts as running until it returns or its promise settles. The task isn't
-  completed, failed or handed back while any runs, and its lease slot isn't reused.
+  the payload codec's decode, and whatever of yours runs while the SDK reads what that code returned
+  or threw: a result's `toJSON`, getters and `then`, and the getters and `Proxy` traps of an error
+  from the handler, a step or the decoder while it's classified, recorded, logged or written into a
+  quarantine reason, and of a registered error class while a replay rebuilds it. Each counts as
+  running until it returns or its promise settles. The task isn't completed, failed or handed back
+  while any runs, and its lease slot isn't reused.
 - **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
   abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
   calls and new step attempts throw it), stop renewing the lease for it, and are written once it
@@ -217,7 +220,7 @@ quote whatever your code put in it.
 - The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it
   (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
   code starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops
-  them.
+  them. Nor is a `logger` you pass: it's called as the worker logs, outside any attempt.
 
 ## Development
 

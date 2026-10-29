@@ -111,6 +111,44 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'handler/done@1': 1, 'handler/done@2': 1 });
   });
 
+  test("what a payload decoder threw is user code too: its name getter spinning past the lease ends the process before a takeover", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(2000), { name: 'ts-decode-error', env: { RIPRESA_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-decode-error-')), 'started');
+    const id = await enqueue(db, 'stuck', 'slow_decode_error', { ms: 8_000, marker });
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+    proxy.blackhole(); // renewals hang while the getter spins
+
+    // Re-review R4-2: the getter ran while the watchdog saw no user code, and wrote 2 s after a takeover.
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    proxy.pass();
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/done@2': 1 });
+    expect(existsSync(`${marker}.late`)).toBe(false);
+  });
+
+  test("a result's then getter is user code too: read only while tracked, spinning past the lease ends the process before its late write", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(2000), { name: 'ts-then', env: { RIPRESA_DSN: proxy.url } });
+    const marker = join(mkdtempSync(join(tmpdir(), 'ripresa-then-')), 'started');
+    const id = await enqueue(db, 'stuck', 'slow_then', { ms: 8_000, marker });
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+    proxy.blackhole(); // renewals hang while the getter spins
+
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit).toMatchObject({ code: 70, signal: null });
+    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    proxy.pass();
+    await typescript.worker(stuck(2000), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/done@1': 1, 'handler/done@2': 1 });
+  });
+
   test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(20_000, '--stuck', 'warn'), { name: 'ts-warned' });
     const id = await enqueue(db, 'stuck', 'sleepless', { ms: 1_800 });

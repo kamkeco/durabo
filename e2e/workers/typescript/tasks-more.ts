@@ -1,7 +1,7 @@
 // More tasks for the TypeScript SDK's e2e tests (round 3), on the app and ledger of tasks.ts.
 // worker.ts imports this file, so its workers run these too.
 
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { app, fx } from './tasks.ts';
@@ -143,4 +143,56 @@ export const slowResult = app.task<{ ms: number; marker: string }, unknown>('slo
       return 'late';
     },
   };
+});
+
+/** Writes `marker`, spins the CPU for `ms` without yielding, then writes `<marker>.late`. */
+function spinThenLate(marker: string, ms: number): void {
+writeFileSync(marker, 'spinning');
+const end = performance.now() + ms;
+while (performance.now() < end) {
+  // spin
+}
+writeFileSync(`${marker}.late`, 'late');
+}
+
+/**
+ * A payload codec whose decode throws, until `marker` exists, an error whose `name` getter (user code
+ * the SDK runs to quarantine the task) runs spinThenLate (re-review R4-2); then it decodes.
+ */
+export const slowDecodeError = app.task<{ ms: number; marker: string }, string>('slow_decode_error', {
+queue: 'stuck',
+codec: {
+  encode: (value) => value,
+  decode: (json) => {
+    const p = json as { ms: number; marker: string };
+    if (existsSync(p.marker)) return p;
+    throw {
+      get name(): string {
+        spinThenLate(p.marker, p.ms);
+        return 'Error';
+      },
+    };
+  },
+},
+}, async (ctx) => {
+await fx(ctx, 'handler', 'done', { fenced: false });
+return 'decoded';
+});
+
+/**
+ * Returns, on epoch 1, an object whose `then` getter runs spinThenLate on its second read: the first
+ * resolves the handler's own promise; the SDK read it again once the handler had settled, untracked
+ * (re-review R4-2), where now only encoding the result reads it, tracked.
+ */
+export const slowThen = app.task<{ ms: number; marker: string }, unknown>('slow_then', { queue: 'stuck' }, async (ctx, p) => {
+await fx(ctx, 'handler', 'done', { fenced: false });
+if (ctx.epoch > 1) return 'resolved';
+let reads = 0;
+return {
+  get then(): undefined {
+    reads += 1;
+    if (reads === 2) spinThenLate(p.marker, p.ms);
+    return undefined;
+  },
+};
 });

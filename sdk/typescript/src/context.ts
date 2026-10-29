@@ -10,7 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError } from './errors.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson } from './profile.ts';
 import type { Run } from './run.ts';
-import { forLog, guard } from './safe.ts';
+import { forLog, guard, messageOf, textProp } from './safe.ts';
 import { rebuildFailure, recordFailure, Unrebuildable } from './step-errors.ts';
 
 /** In-process retries of a step: `maxAttempts` in all, with growing delays in between. */
@@ -152,12 +152,13 @@ export class Context {
     for (;;) {
       run.check();
       try {
-        value = await currentStep.run({ run, seq, name }, () => this.#attempt(fn, { attempt, key, timeoutMs: options.timeoutMs }));
+        value = (await currentStep.run({ run, seq, name }, () => this.#attempt(fn, { attempt, key, timeoutMs: options.timeoutMs }))).value;
         break;
       } catch (err) {
-        if (isControlFlow(err)) throw err;
+        // Reading the error, to classify it too, may run user code (a Proxy's traps, getters):
+        // tracked (re-reviews R3-4, R4-2). A classification that throws makes it a failure.
+        if (run.track(() => guard(() => isControlFlow(err), false))) throw err;
         run.check(); // the lease went while the attempt ran: stop here, don't retry
-        // Reading the error may run user code (a Proxy's traps, getters): tracked (re-review R3-4).
         if (run.track(() => guard(() => err instanceof NonRetryableError, false)) || attempt >= retry.maxAttempts) throw this.#failed(seq, name, err);
         const delay = retry.delay(attempt);
         const failure = run.track(() => forLog(err, run.rt.debugValues));
@@ -175,7 +176,9 @@ export class Context {
       // A returned object's toJSON and getters are user code: tracked (re-review R3-4).
       json = run.track(() => encodeJson(`step ${JSON.stringify(name)} result`, { ok: value === undefined ? null : value }));
     } catch (err) {
-      throw this.#failed(seq, name, err instanceof ValueProfileError ? new NonRetryableError(err.message, { cause: err }) : err);
+      // A toJSON or a getter may throw anything: classified and read tracked (re-review R4-2).
+      const failure = run.track(() => (guard(() => err instanceof ValueProfileError, false) ? new NonRetryableError(messageOf(err), { cause: err }) : err));
+      throw this.#failed(seq, name, failure);
     }
     return unwrap<T>(run, seq, name, await run.store(seq, 'step', name, json));
   }
@@ -198,7 +201,8 @@ export class Context {
     return failure.thrown;
   }
 
-  async #attempt<T>(fn: (call: StepCall) => T | PromiseLike<T>, o: { attempt: number; key: string; timeoutMs: number | undefined }): Promise<T> {
+  /** Runs one attempt of a step's function; settles with its value boxed (see Run.invoke). */
+  async #attempt<T>(fn: (call: StepCall) => T | PromiseLike<T>, o: { attempt: number; key: string; timeoutMs: number | undefined }): Promise<{ value: T }> {
     const local = new AbortController();
     // The handler's signal, and the attempt's ending (a sleep, the handler settling: Run.workSignal).
     const stop = AbortSignal.any([this.signal, this.#run.workSignal]);
@@ -223,7 +227,7 @@ export class Context {
       if (stop.aborted) onAbort();
       else stop.addEventListener('abort', onAbort, { once: true });
     }));
-    let work: Promise<T> | undefined;
+    let work: Promise<{ value: T }> | undefined;
     let settled = false;
     try {
       work = this.#run.invoke(() => fn({ signal, attempt: o.attempt, idempotencyKey: o.key }), true);
@@ -346,13 +350,17 @@ async function unwrap<T>(run: Run, seq: number, name: string, value: unknown): P
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
     if (Object.hasOwn(value, 'ok')) return (value as { ok: T }).ok;
     if (Object.hasOwn(value, 'error')) {
-      let failure: unknown;
-      try {
-        failure = rebuildFailure((value as { error: unknown }).error);
-      } catch (err) {
-        return run.cannotReplay(seq, 'step', name, err instanceof Unrebuildable ? err.message : 'rebuilding it threw');
-      }
-      throw failure;
+      // A registered class's getters (its prototype's name...) run as it's rebuilt: tracked, with
+      // what they throw (re-review R4-2).
+      const rebuilt = run.track((): { failure: unknown } | { why: string } => {
+        try {
+          return { failure: rebuildFailure((value as { error: unknown }).error) };
+        } catch (err) {
+          return { why: (guard(() => err instanceof Unrebuildable, false) ? textProp(err, 'message') : undefined) ?? 'rebuilding it threw' };
+        }
+      });
+      if ('why' in rebuilt) return run.cannotReplay(seq, 'step', name, rebuilt.why);
+      throw rebuilt.failure;
     }
   }
   return run.undecodable(`checkpoint ${seq} (step ${JSON.stringify(name)})`, new Error('not a step envelope: {"ok": value} or {"error": {...}}'));
