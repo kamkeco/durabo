@@ -14,18 +14,21 @@ const BROKEN: RunnerSpec = {
   reference: false,
 };
 
-const cases = [
+// Every wait gets the scenarios' own 30 s on the wall clock, room for a loaded machine (the review
+// saw rerun-step miss a 10 s one). A case marked `timesOut` fails on a wait for something the broken
+// runner never does, which a longer deadline wouldn't change: it keeps 10 s.
+const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true }> = [
   { defect: 'no-lease-token', what: 'writes checkpoints without its lease token', scenario: 'lifecycle/two-steps', reads: /with a token no claim returned/ },
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
-  { defect: 'always-retryable', what: 'reports non-retryable errors as retryable', scenario: 'retries/non-retryable', reads: /is scheduled, not failed/ },
-  { defect: 'no-release', what: 'keeps running tasks claimed on shutdown', scenario: 'shutdown/release-running-task', reads: /is running, not ready/ },
+  { defect: 'always-retryable', what: 'reports non-retryable errors as retryable', scenario: 'retries/non-retryable', reads: /is scheduled, not failed/, timesOut: true },
+  { defect: 'no-release', what: 'keeps running tasks claimed on shutdown', scenario: 'shutdown/release-running-task', reads: /is running, not ready/, timesOut: true },
   { defect: 'double-complete', what: 'completes an attempt twice', scenario: 'lifecycle/two-steps', reads: /complete sent for t1@1 after the runner was told the attempt had ended/ },
   {
     defect: 'late-double-complete', what: 'completes an attempt again a second after the task succeeded', scenario: 'lifecycle/two-steps',
     reads: /complete sent for t1@1 after the runner was told the attempt had ended/,
   },
-  { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/ },
+  { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/, timesOut: true },
   { defect: 'stale-checkpoint', what: 'writes after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended/ },
   { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },
@@ -38,22 +41,25 @@ const cases = [
   { defect: 'accept-invalid-sleep', what: 'accepts an operation it must refuse', scenario: 'timeouts/sleep-durations', reads: /accepted op 0 of t1 attempt 1, which the scenario says must be refused/ },
   { defect: 'nonzero-stop', what: 'exits with a failure code after a graceful stop', scenario: 'shutdown/idle-worker', reads: /not code 0/ },
   { defect: 'millisecond-timestamps', what: 'drops the microseconds of timestamps inside values', scenario: 'codec/timestamp-values', reads: /t1: payload is .*00\.123000Z","2030-01-01T00:00:00\.000000Z"/ },
-  { defect: 'elapsed-ends-attempt', what: "ends the attempt when a repeated sleep is answered elapsed", scenario: 'sleep/wake-time-passes-during-replay', reads: /task t1 is running, not succeeded/ },
-  { defect: 'ignore-renew-lost', what: 'runs on after a renewal said its lease was lost', scenario: 'fencing/stale-renewal', reads: /no handler of t1 ending lease_lost/ },
+  {
+    defect: 'elapsed-ends-attempt', what: 'ends the attempt when a repeated sleep is answered elapsed', scenario: 'sleep/wake-time-passes-during-replay',
+    reads: /task t1 is running, not succeeded/, timesOut: true,
+  },
+  { defect: 'ignore-renew-lost', what: 'runs on after a renewal said its lease was lost', scenario: 'fencing/stale-renewal', reads: /no handler of t1 ending lease_lost/, timesOut: true },
   {
     defect: 'stale-checkpoint', what: 'writes after a renewal said its lease was lost', scenario: 'fencing/stale-renewal',
     reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\)/,
   },
-  { defect: 'no-local-deadline', what: 'lets a hanging renewal keep its handler running', scenario: 'fencing/renewal-hangs', reads: /no handler of t1 ending lease_lost/ },
+  { defect: 'no-local-deadline', what: 'lets a hanging renewal keep its handler running', scenario: 'fencing/renewal-hangs', reads: /no handler of t1 ending lease_lost/, timesOut: true },
   { defect: 'completion-ordered-seq', what: 'numbers concurrent steps in the order they finish', scenario: 'replay/parallel-steps', reads: /t1: checkpoints is/ },
   { defect: 'decode-unsafe-number', what: 'decodes stored numbers through doubles', scenario: 'codec/malformed-stored-values', reads: /t-big: state is "failed", expected "quarantined"/ },
   { defect: 'decode-unsafe-payload', what: 'decodes claimed payloads through doubles', scenario: 'codec/malformed-stored-values', reads: /t-frac: state is "succeeded", expected "quarantined"/ },
   { defect: 'own-connection-enqueue', what: "enqueues outside its caller's transaction", scenario: 'enqueue/caller-transaction-rolled-back', reads: /enqueue t2: created is false, expected true/ },
   { defect: 'ignore-exists', what: 'keeps its own step value when another write won', scenario: 'fencing/first-write-wins', reads: /t1: result is/ },
   { defect: 'drop-returned-on-failure', what: "drops a returned step's checkpoint when a sibling's failure ends the attempt", scenario: 'replay/completed-step-kept', reads: /t1: step reserve ran 2 time\(s\), expected 1/ },
-  { defect: 'no-step-timeout', what: 'ignores step timeouts', scenario: 'timeouts/step-timeout', reads: /task t-caught is running, not succeeded/ },
-  { defect: 'serial-worker', what: 'runs one handler at a time whatever its concurrency', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/ },
-  { defect: 'ignore-cancel', what: 'ignores a cancellation a renewal reports', scenario: 'cancel/running-acknowledged', reads: /task t1 is running, not cancelled/ },
+  { defect: 'no-step-timeout', what: 'ignores step timeouts', scenario: 'timeouts/step-timeout', reads: /task t-caught is running, not succeeded/, timesOut: true },
+  { defect: 'serial-worker', what: 'runs one handler at a time whatever its concurrency', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true },
+  { defect: 'ignore-cancel', what: 'ignores a cancellation a renewal reports', scenario: 'cancel/running-acknowledged', reads: /task t1 is running, not cancelled/, timesOut: true },
   {
     defect: 'sleep-always-over', what: 'replays a stored sleep as over before its wake time', scenario: 'sleep/resumed-before-wake-time',
     reads: /t1: attempts is \["suspended","succeeded"\], expected \["suspended","suspended","succeeded"\]/,
@@ -61,12 +67,12 @@ const cases = [
 ];
 
 for (const c of cases) {
-  test('passes' in c ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 120_000 }, async ({ db, procs, network, clock }) => {
+  test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
-    const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], awaitTimeoutMs: 10_000 });
+    const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], awaitTimeoutMs: c.timesOut ? 10_000 : 30_000 });
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
-    if ('passes' in c) expect(problems).toBe('');
-    else expect(problems).toMatch(c.reads);
+    if (c.passes) expect(problems).toBe('');
+    else expect(problems).toMatch(c.reads!);
   });
 }

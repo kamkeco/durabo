@@ -106,7 +106,7 @@ Typed API arguments are milliseconds too (coordinator's decision): an instant a 
 | `await_handler` | `runner`, `task`, `attempt`, `outcome`, `timeout_ms` | wait for a `handler_done` event |
 | `await_call` | `runner`, `call`, `blocked`, `timeout_ms` | wait for the runner's next such call on the wire to be answered; with `blocked`, until it waits on a lock |
 | `advance_clock`, `set_clock` | `ms`, `at` | move the database clock for the suite and every runner connection; returns once every idle runner connection has confirmed the new time (a busy one takes it as soon as it is idle) |
-| `tick` | | call `tick` on the suite's session, again until no job reports `more` |
+| `tick` | | call `tick` on the suite's session, again until no job reports `more`, none was skipped and nothing is due at the script's time: a job whose lock another session holds (a runner's own tick, or the last tick of a runner just killed) is skipped, and a row another session holds is passed over, so a single call could leave due work undone while the clock never moves again by itself |
 
 Kill points a script waits for are armed from the start, so a runner that gets there before the script does is held anyway. Every wait has a deadline (30 s by default) and a failed step ends the script; the history is still read, so the failure shows what happened.
 

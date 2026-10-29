@@ -393,14 +393,27 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       await locker.query('commit');
       locker = undefined;
     },
+    // Ticks until every job has done what is due at the script's time. A job's share of one tick is
+    // bounded, so again while a job reports more (STATUS, tick jobs); and again while a job was
+    // skipped or work is still due now: another session held the job's lock or a row it needs (a
+    // runner's own tick or call in flight, or the last statement of a runner just killed). A script
+    // must not go on as if the job had run: the clock won't move again by itself.
     tick: async () => {
-      // A job's share of one tick is bounded, so tick until no job reports more (STATUS, tick jobs).
-      for (let k = 0; k < 50; k++) {
+      const deadline = Date.now() + awaitMs;
+      for (;;) {
         const { rows } = await session.query<{ report: Record<string, unknown> | null }>('select report from ripresa_v1.tick()');
-        const more = Object.values(rows[0]?.report ?? {}).some((job) => job !== null && typeof job === 'object' && (job as { more?: unknown }).more === true);
-        if (!more) return;
+        const report = rows[0]?.report ?? {};
+        const more = Object.values(report).some((job) => job !== null && typeof job === 'object' && (job as { more?: unknown }).more === true);
+        const skipped = Array.isArray(report.skipped) ? report.skipped.map(String) : [];
+        // Due now after a whole tick: a row someone else holds. The suite's own lock_task excepted.
+        const due = report.due_in_ms === 0 && locker === undefined;
+        if (!more && skipped.length === 0 && !due) return;
+        if (Date.now() > deadline) {
+          throw new Error(`tick: after ${awaitMs} ms, ${skipped.length > 0 ? `job(s) ${skipped.join(', ')} still skipped: another session holds their lock`
+            : more ? 'a job still reports more' : 'work is still due now: another session holds a row it needs'}`);
+        }
+        if (!more) await new Promise((r) => setTimeout(r, 20));
       }
-      throw new Error('tick: a job still reports more after 50 ticks');
     },
   };
 
