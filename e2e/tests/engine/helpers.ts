@@ -88,6 +88,13 @@ export class Engine {
     return engine;
   }
 
+  /** A session on a connection the test opened itself (on another server), its clock at `start`. */
+  static async fromClient(client: pg.Client, start: string = T0): Promise<Engine> {
+    const engine = new Engine(client, start);
+    await engine.setNow(start);
+    return engine;
+  }
+
   /** A dedicated session on the database's real clock: ripresa.fake_now is unset. */
   static async openRealClock(db: TestDb): Promise<Engine> {
     const engine = new Engine(await db.session(), T0);

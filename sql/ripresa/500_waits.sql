@@ -30,21 +30,6 @@
 -- A wait row exists exactly while its task is waiting: registration inserts it as the task enters
 -- waiting, and every way out deletes it in the transaction that moves the task.
 
--- The responses E06's lease-owned calls record when they end an attempt (OI-15), added to the
--- engine's list of known (operation, status) pairs: the engine's pairs, unchanged, plus E06's.
-alter table ripresa.attempts
-  drop constraint attempts_response_known,
-  add constraint attempts_response_known check (
-    (operation, response_status) in (
-      ('complete', 'ok'), ('fail', 'retry_scheduled'), ('fail', 'failed'), ('fail', 'cancelled'),
-      ('release', 'ok'), ('release', 'cancelled'), ('acknowledge_cancel', 'cancelled'),
-      ('quarantine', 'quarantined'), ('sleep', 'suspended'), ('sleep', 'cancelled'),
-      ('sleep', 'quarantined'),
-      ('receive', 'waiting'), ('receive', 'cancelled'), ('receive', 'quarantined'),
-      ('wait_tasks', 'waiting'), ('wait_tasks', 'cancelled'), ('wait_tasks', 'quarantined'),
-      ('send', 'quarantined'), ('spawn', 'quarantined'),
-      ('continue_as_new', 'continued'), ('continue_as_new', 'cancelled')));
-
 -- Per-task message counter: the position of the next message, so a task's messages keep the
 -- order in which their sends committed. It also makes every send write the task row (see above).
 alter table ripresa.tasks add column mailbox_seq bigint not null default 0;

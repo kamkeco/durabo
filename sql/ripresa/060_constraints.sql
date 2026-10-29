@@ -35,7 +35,8 @@ alter table ripresa.attempts
     check (response_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00');
 
 -- A recorded response (055) is whole: the token, the operation, the request's hash and the status
--- together, from the calls that end an attempt, with a status that call can return.
+-- together, from the calls that end an attempt, with a status that call can return (E06's waits,
+-- mailboxes and children included).
 alter table ripresa.attempts
   add constraint attempts_response_whole check (
     (operation is null and request_hash is null and response_status is null and response_at is null)
@@ -46,4 +47,8 @@ alter table ripresa.attempts
       ('complete', 'ok'), ('fail', 'retry_scheduled'), ('fail', 'failed'), ('fail', 'cancelled'),
       ('release', 'ok'), ('release', 'cancelled'), ('acknowledge_cancel', 'cancelled'),
       ('quarantine', 'quarantined'), ('sleep', 'suspended'), ('sleep', 'cancelled'),
-      ('sleep', 'quarantined')));
+      ('sleep', 'quarantined'), ('put_checkpoint', 'quarantined'),
+      ('receive', 'waiting'), ('receive', 'cancelled'), ('receive', 'quarantined'),
+      ('wait_tasks', 'waiting'), ('wait_tasks', 'cancelled'), ('wait_tasks', 'quarantined'),
+      ('send', 'quarantined'), ('spawn', 'quarantined'),
+      ('continue_as_new', 'continued'), ('continue_as_new', 'cancelled')));
