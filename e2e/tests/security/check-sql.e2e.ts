@@ -247,3 +247,61 @@ test('check-sql refuses functions created inside executable code, and install st
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// Review R2 and R3: an assignment's target was cut off with a regular expression, so an evaluator in
+// an array subscript passed, and a quoted variable was refused. The target is now split off with
+// PostgreSQL's lexer and parsed like any other expression.
+test('check-sql parses assignment targets: an evaluator in a subscript is caught, and quoted names pass', { timeout: 120_000 }, async ({ db }) => {
+  const plant = [
+    // The review's function: a definer whose subscript runs the caller's query.
+    `create function ripresa_v1.evil_subscript(p text) returns int language plpgsql security definer
+       set search_path = pg_catalog, ripresa, pg_temp as $b$
+       declare a int[]; begin a[length(pg_catalog.query_to_xml(p, true, true, '')::text)] := 1; return 1; end $b$`,
+    `create function ripresa.evil_slice(p text) returns int language plpgsql as $b$
+       declare a int[]; begin a[1:length(pg_catalog.query_to_xml(p, true, true, '')::text)] := array[1]; return 1; end $b$`,
+    `create function ripresa.evil_equals(p text) returns int language plpgsql as $b$
+       declare a int[]; begin a[(select count(*)::int from pg_catalog.ts_stat(p))] = 1; return 1; end $b$`,
+    `create function ripresa.evil_quoted_target(p text) returns int language plpgsql as $b$
+       declare "a b" int[]; begin "a b"[length(pg_catalog.query_to_xml(p, true, true, '')::text)] := 1; return 1; end $b$`,
+    // Positive control (R3): quoted names, names holding := and =, a record field, a slice and
+    // nested subscripts, all valid PL/pgSQL.
+    `create function ripresa.safe_targets() returns int language plpgsql as $b$
+       declare "safe x" int; "a:=b" int; "c = d" int[]; "e""f" int[]; m int[]; r record;
+       begin
+         "safe x" := 1;
+         "a:=b" := "safe x" + 1;
+         "c = d"[1] = "a:=b";
+         "c = d"[2:3] := array[3, 4];
+         "e""f"["c = d"[1]] := 5;
+         m := array[[1, 2], [3, 4]];
+         m[2][1] := 6;
+         select 7 as f into r;
+         r.f := r.f + 1;
+         return "safe x" + "a:=b" + "c = d"[3] + "e""f"[2] + m[2][1] + r.f;
+       end $b$`,
+    'revoke execute on all functions in schema ripresa, ripresa_v1 from public',
+  ];
+  for (const [i, sql] of plant.entries()) {
+    await db.query(sql).catch((error: Error) => {
+      throw new Error(`planting statement ${i}: ${error.message}`);
+    });
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'ripresa-check-sql-'));
+  try {
+    const result = await checkSql(['--url', db.directUrl, '--sql-dir', dir]);
+    expect(violations(result.out).sort()).toEqual(
+      [
+        'dynamic-sql ripresa_v1.evil_subscript(text)',
+        'dynamic-sql ripresa.evil_slice(text)',
+        'dynamic-sql ripresa.evil_equals(text)',
+        'dynamic-sql ripresa.evil_quoted_target(text)',
+      ].sort(),
+    );
+    expect(result.out).toMatch(/: 4 violations/);
+    expect(result.code).toBe(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+  // The positive control is real code the server runs: 1 + 2 + 4 + 5 + 6 + 8.
+  expect(await db.one('select ripresa.safe_targets() as n')).toEqual({ n: 26 });
+});

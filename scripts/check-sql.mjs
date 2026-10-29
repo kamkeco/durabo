@@ -2,8 +2,8 @@
 // explains why each rule exists.
 //
 // Every function in ripresa and ripresa_v1, and every statement of the install files, is read with
-// PostgreSQL's own parser: libpg-query, the server's grammar and PL/pgSQL compiler built to WASM
-// (a dev dependency of e2e/). Nothing is tokenized by hand, so quoting, comments, dollar quotes
+// PostgreSQL's own parser: libpg-query, the server's grammar, lexer and PL/pgSQL compiler built to
+// WASM (a dev dependency of e2e/). Nothing is tokenized by hand, so quoting, comments, dollar quotes
 // and SQL-standard bodies read exactly as the server reads them. A body or statement the checker
 // can't read completely is a violation, never a pass.
 //
@@ -292,20 +292,50 @@ class Inspector {
         break;
       case 3: // assignments: target := expression
       case 4:
-      case 5: {
-        const m = /^\s*[A-Za-z_][A-Za-z0-9_$]*(\s*\.\s*[A-Za-z_][A-Za-z0-9_$]*)*(\s*\[[^\]]*\])*\s*(:=|=)/.exec(query);
-        if (m === null) {
-          this.report('uninspected', `${context}: an assignment the checker can't read: ${query.slice(0, 80)}`);
-          return;
-        }
-        sql = `SELECT ${query.slice(m[0].length)}`;
-        break;
-      }
+      case 5:
+        this.assignment(query, context);
+        return;
       default:
         this.report('uninspected', `${context}: a PL/pgSQL expression in parse mode ${expr.parseMode}`);
         return;
     }
     this.statements(this.parse(sql, `${context}: the expression`), context);
+  }
+
+  /**
+   * An assignment, "target := expression" or "target = expression". PostgreSQL's lexer finds the
+   * operator: the first := or = outside brackets, since a target is a name followed by fields and
+   * subscripts. Each side is then parsed as an expression, so a subscript is checked like any other
+   * expression, and a target that isn't a variable, field or element is unread, never skipped.
+   */
+  assignment(query, context) {
+    let tokens;
+    try {
+      tokens = parser.scanSync(query).tokens;
+    } catch (error) {
+      this.report('uninspected', `${context}: an assignment the lexer rejects (${error.message}): ${query.slice(0, 80)}`);
+      return;
+    }
+    let depth = 0;
+    const op = tokens.find((t) => {
+      if (t.text === '[' || t.text === '(') depth++;
+      else if (t.text === ']' || t.text === ')') depth--;
+      return depth === 0 && (t.text === ':=' || t.text === '=');
+    });
+    // Token offsets count UTF-8 bytes.
+    const bytes = Buffer.from(query, 'utf8');
+    const target = op === undefined ? undefined : this.parse(`SELECT ${bytes.subarray(0, op.start).toString('utf8')}`, `${context}: the assignment's target`);
+    const select = target?.stmts?.length === 1 ? target.stmts[0].stmt?.SelectStmt : undefined;
+    const only = select !== undefined && Object.keys(select).every((k) => ['targetList', 'limitOption', 'op'].includes(k));
+    const res = only && select.targetList?.length === 1 ? select.targetList[0].ResTarget : undefined;
+    const ref = res !== undefined && res.name === undefined ? (res.val?.A_Indirection?.arg ?? res.val) : undefined;
+    if (ref?.ColumnRef === undefined && ref?.ParamRef === undefined) {
+      // (A target that doesn't parse has been reported by parse().)
+      if (op === undefined || target !== undefined) this.report('uninspected', `${context}: an assignment target the checker can't read: ${query.slice(0, 80)}`);
+      return;
+    }
+    this.sql(target, context);
+    this.statements(this.parse(`SELECT ${bytes.subarray(op.end).toString('utf8')}`, `${context}: the expression`), context);
   }
 
   /** A dynamic command: one string literal (whose SQL is checked), or an allowed template. */
