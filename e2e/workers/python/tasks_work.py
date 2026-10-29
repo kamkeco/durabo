@@ -232,6 +232,13 @@ async def gil_takeover(ctx: Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+@app.task("short_sleep", queue="work")
+async def short_sleep(ctx: Context, p: dict[str, Any]) -> int:
+    """Sleeps once, briefly; returns the epoch that got past the sleep."""
+    await ctx.sleep(float(p.get("secs", 0.2)))
+    return ctx.epoch
+
+
 @app.task("pause", queue="work")
 async def pause(ctx: Context, p: dict[str, Any]) -> int:
     """Holds its lease for ``secs``."""
