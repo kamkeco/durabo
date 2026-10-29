@@ -1,7 +1,9 @@
 // Hot-path review, F6: the MVCC and vacuum envelope of the constant-cost claim (contract section 7).
 // The constant holds on a vacuumed ready structure; dead index entries, and entries an old snapshot
 // can still see, cost in proportion until vacuum removes them. These tests document that envelope
-// and check the aggressive per-table autovacuum settings that keep it small.
+// and check the aggressive per-table autovacuum settings that keep it small. On the vacuumed
+// structure the constant is checked against the live backlog behind the head too, and that check
+// is shown to catch a claim that walks the ready index from its start.
 //
 // A vacuum or analyze that changes ripresa.tasks's pg_class row makes each session's next claim
 // rebuild the relcache entries and replan its statements once: about 70 buffers, whatever the
@@ -11,12 +13,18 @@
 // on a truncated table, which vacuum scans in part and re-estimates, every vacuum did.
 
 import { expect, test } from '../../fixtures/index.ts';
-import { callBuffers, claimSql, growBacklog, HEAVY, lit, record, T0, vacuumTasks, warmClaim } from './helpers.ts';
+import { backlogId, callBuffers, claimSql, growBacklog, HEAVY, lit, record, rolledBack, T0, vacuumTasks, warmClaim } from './helpers.ts';
 
 const CAPS = [{ task: 'job', version: 1 }];
 // 1M deleted rows with RIPRESA_E2E_HEAVY=1 (the review's shape); 10k by default.
 const ROWS = HEAVY ? 1_000_000 : 10_000;
 const READY = { queue: 'q', state: 'ready' as const, version: 1, runAt: `${lit(T0)}::timestamptz - interval '1 hour'` };
+// Live ready tasks behind the head: 10k and 1M with RIPRESA_E2E_HEAVY=1, 1k and 10k by default.
+const BEHIND = HEAVY ? [10_000, 1_000_000] : [1_000, 10_000];
+// How much more a claim may touch with the larger backlog behind its head: a B-tree level more on
+// each of its index descents (measured: 0 from 1k to 10k, 6 from 10k to 1M). The walking claim
+// touched 74 more from 1k to 10k, and 8,188 more from 10k to 1M.
+const MAX_GROWTH = 12;
 
 test.describe('the vacuum envelope', () => {
   test('tasks and leases are vacuumed after a small number of dead rows, not 20% of the table', async ({ db }) => {
@@ -106,5 +114,53 @@ test.describe('the vacuum envelope', () => {
     expect(vacuumed).toBeLessThanOrEqual(baseline + 10);
     expect(pinned).toBeGreaterThan(baseline + ROWS / 500);
     expect(released).toBeLessThanOrEqual(baseline + 10);
+  });
+
+  test(`after vacuum a claim costs the same with ${BEHIND.map((n) => n.toLocaleString('en')).join(' and ')} ready tasks behind its head, and a claim that walks the ready index from its start fails that check`, { timeout: HEAVY ? 900_000 : 120_000 }, async ({
+    db,
+  }) => {
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = ${lit(T0)}`);
+    await s.query("select ripresa_v1.put_queue('q', '{}')");
+    await s.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    // The mutant: the claim itself, with its queue condition hidden from the index, so its probe
+    // for the head starts at the start of the ready index and reads all of it.
+    const [source] = await rolledBack<{ def: string }>(s, "select pg_get_functiondef('ripresa_v1.claim'::regproc) as def");
+    const mutant = (source?.def ?? '').replace('ripresa_v1.claim(', 'public.claim_walk(').replaceAll('t.queue = p_queue', "t.queue || '' = p_queue");
+    expect({ renamed: mutant.includes('public.claim_walk('), mutated: mutant.includes("t.queue || '' = p_queue") }).toEqual({
+      renamed: true,
+      mutated: true,
+    });
+    await s.query(mutant);
+    const claims = { claim: claimSql('q', CAPS, 1), walk: claimSql('q', CAPS, 1).replace('ripresa_v1.claim(', 'public.claim_walk(') };
+    const warm = await warmClaim(s, 950);
+    // A measured claim follows a warm claim, and a call of its own that plans its statements.
+    const measure = async (sql: string) => {
+      await warm();
+      await rolledBack(s, sql);
+      return callBuffers(s, sql);
+    };
+
+    // The head: ten ready tasks. Behind them, a backlog grown to each size, then vacuumed.
+    await growBacklog(s, { ...READY, series: 1, runAt: `${lit(T0)}::timestamptz` }, 0, 10);
+    const behind = { ...READY, series: 2, runAt: `${lit(T0)}::timestamptz + interval '1 second' + g * interval '1 ms'` };
+    const cost: { behind: number; claim: number; walk: number }[] = [];
+    let size = 0;
+    for (const n of BEHIND) {
+      await growBacklog(s, behind, size, n);
+      size = n;
+      await s.query('vacuum analyze ripresa.tasks');
+      await vacuumTasks(s);
+      const [head] = await rolledBack<{ task_id: string }>(s, claims.claim);
+      const [walked] = await rolledBack<{ task_id: string }>(s, claims.walk);
+      // Both claim the head.
+      expect({ n, claim: head?.task_id, walk: walked?.task_id }).toEqual({ n, claim: backlogId(1, 1), walk: backlogId(1, 1) });
+      cost.push({ behind: n, claim: await measure(claims.claim), walk: await measure(claims.walk) });
+    }
+
+    record({ test: 'claim envelope behind the head', cost });
+    const [small, large] = cost as [(typeof cost)[number], (typeof cost)[number]];
+    expect(large.claim - small.claim).toBeLessThanOrEqual(MAX_GROWTH);
+    expect(large.walk - small.walk).toBeGreaterThan(MAX_GROWTH);
   });
 });
