@@ -2,6 +2,8 @@
 // 1.0 survive a parse, and values compare by meaning (canonical form) rather than by spelling.
 // conformance/normalization.md states the rules this file implements.
 
+import { createHash } from 'node:crypto';
+
 /** A JSON number, kept as the text it was written with. */
 export class Num {
   constructor(readonly text: string) {}
@@ -195,6 +197,40 @@ export function obj(entries: Array<[string, Json | undefined]>): JsonObject {
   const out: JsonObject = Object.create(null) as JsonObject;
   for (const [k, v] of entries) if (v !== undefined) out[k] = v;
   return out;
+}
+
+/**
+ * A scenario's long strings, written short: {"$repeat": {"text": "ab", "times": 3}} is "ababab"
+ * (scenario-format.md, "Values"). The suite expands them when it loads a scenario, so runners never
+ * see the tag. Throws on a malformed one.
+ */
+export function expandRepeats(value: Json, path = '$'): Json {
+  if (Array.isArray(value)) return value.map((v, i) => expandRepeats(v, `${path}[${i}]`));
+  if (!isObject(value)) return value;
+  const keys = Object.keys(value);
+  if (keys.length === 1 && keys[0] === '$repeat') {
+    const r = value.$repeat!;
+    const times = isObject(r) && r.times instanceof Num ? Number(r.times.text) : NaN;
+    if (!isObject(r) || typeof r.text !== 'string' || r.text === '' || !Number.isSafeInteger(times) || times < 0 || r.text.length * times > 4 * 1048576) {
+      throw new Error(`${path}: $repeat takes {"text": a non-empty string, "times": a whole number}, at most 4 Mi characters in all`);
+    }
+    return r.text.repeat(times);
+  }
+  return obj(keys.map((k) => [k, expandRepeats(value[k]!, `${path}.${k}`)]));
+}
+
+/** Strings longer than this are summarized in histories and traces (normalization.md, "Values", rule 5). */
+export const LONG_TEXT = 4096;
+
+/** Values, rule 5: a string longer than LONG_TEXT characters becomes "<long text: N characters, sha256 H>". */
+export function summarizeLong(value: Json): Json {
+  if (typeof value === 'string') {
+    if (value.length <= LONG_TEXT) return value;
+    return `<long text: ${[...value].length} characters, sha256 ${createHash('sha256').update(value, 'utf8').digest('hex')}>`;
+  }
+  if (Array.isArray(value)) return value.map(summarizeLong);
+  if (!isObject(value)) return value;
+  return obj(Object.keys(value).map((k) => [k, summarizeLong(value[k]!)]));
 }
 
 /** Numbers a scenario may write plainly: those a double holds exactly, so every runner reads them alike. */

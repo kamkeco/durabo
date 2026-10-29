@@ -61,6 +61,7 @@ Payloads, results, step values and options use a **tagged encoding**, so a scena
 | `{"$timestamp": "2030-01-01T02:00:00.123456+02:00"}` | the SDK's timezone-aware timestamp type for values, written with Z or an offset and up to six fractional digits: timestamps inside JSON values carry microseconds (coordinator's decision), so the SDK's value type must hold them exactly. Codecs write it as `ripresa.iso()` does: UTC, six fractional digits, Z (`"2030-01-01T00:00:00.123456Z"`); it reads back as that string |
 | `{"$absent": true}` | as an object member: no such member (JavaScript `undefined`, a missing dict key) |
 | `{"$object": {...}}` | an object taken literally, for keys that start with `$` |
+| `{"$repeat": {"text": "ab", "times": 3}}` | the string `"ababab"`: a long string written short. The suite expands it when it loads the scenario, so a runner gets the plain string and never sees the tag; goldens summarize strings longer than 4,096 characters (normalization.md) |
 
 A runner turns each into its language's native value and hands that to the SDK, which encodes it as it would for a user. Values the value profile excludes must come back as `rejected`.
 

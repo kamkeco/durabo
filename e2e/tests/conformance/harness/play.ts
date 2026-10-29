@@ -10,7 +10,7 @@ import { timestampText } from '../runners/protocol.ts';
 import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
-import { canonical, isObject, type Json, type JsonObject, Num, obj, toPlain } from './json.ts';
+import { canonical, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
@@ -468,7 +468,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     for (const field of Object.keys(scenario.ignore)) delete history[field];
     tasks.push([alias, history]);
   }
-  const actual = obj([['scenario', scenario.id], ['tasks', obj(tasks)]]);
+  // Long strings summarized (normalization.md, "Values", rule 5): a megabyte value is a length and a hash.
+  const actual = summarizeLong(obj([['scenario', scenario.id], ['tasks', obj(tasks)]])) as JsonObject;
   problems.push(...checkExpectations(scenario, actual));
   const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
   for (const v of violations) problems.push(`state predicate broken (T22): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
@@ -540,7 +541,7 @@ export function checkExpectations(scenario: Scenario, actual: JsonObject): strin
       const want = expected[field];
       if (want === undefined) continue;
       const got = h[field];
-      if (got === undefined || canonical(untag(want)) !== canonical(got)) say(field, untag(want), got);
+      if (got === undefined || canonical(summarizeLong(untag(want))) !== canonical(got)) say(field, summarizeLong(untag(want)), got);
     }
     if (isObject(expected.error ?? null)) {
       const got = isObject(h.error ?? null) ? (h.error as JsonObject) : {};
@@ -553,8 +554,8 @@ export function checkExpectations(scenario: Scenario, actual: JsonObject): strin
     if (Array.isArray(expected.checkpoints)) {
       const got = (h.checkpoints as JsonObject[] | undefined) ?? [];
       const ok = got.length === expected.checkpoints.length && expected.checkpoints.every((want, i) =>
-        Object.entries(want as JsonObject).every(([k, v]) => canonical(untag(v)) === canonical(got[i]![k] ?? null)));
-      if (!ok) say('checkpoints', expected.checkpoints, got);
+        Object.entries(want as JsonObject).every(([k, v]) => canonical(summarizeLong(untag(v))) === canonical(got[i]![k] ?? null)));
+      if (!ok) say('checkpoints', summarizeLong(expected.checkpoints), got);
     }
     if (isObject(expected.effects ?? null)) {
       const got = (h.effects as JsonObject[] | undefined) ?? [];

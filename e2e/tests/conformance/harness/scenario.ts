@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { checkPlainNumbers, isObject, type Json, type JsonObject, Num, parseJson, toPlain } from './json.ts';
+import { checkPlainNumbers, expandRepeats, isObject, type Json, type JsonObject, Num, parseJson, toPlain } from './json.ts';
 
 export const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 export const CONFORMANCE = join(ROOT, 'conformance');
@@ -126,6 +126,12 @@ export function loadScenario(file: string): Scenario {
   if (isObject(raw) && raw.id !== id) problems.push(`$.id: must be ${JSON.stringify(id)}, the file's path`);
   if (problems.length > 0 || !isObject(raw)) throw new Error(`${id}: does not match the scenario schema:\n  ${problems.join('\n  ')}`);
   for (const key of ['handlers', 'tasks', 'expect', 'queues'] as const) checkPlainNumbers(raw[key] ?? null, `${id}: $.${key}`);
+  // Long strings written short ($repeat), expanded here once: runners never see the tag.
+  try {
+    for (const key of ['handlers', 'tasks', 'expect'] as const) raw[key] = expandRepeats(raw[key] ?? null, `$.${key}`);
+  } catch (error) {
+    throw new Error(`${id}: ${(error as Error).message}`);
+  }
   const tasks: Scenario['tasks'] = {};
   for (const [alias, t] of Object.entries(raw.tasks as JsonObject)) {
     const task = t as JsonObject;

@@ -64,6 +64,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     defect: 'sleep-always-over', what: 'replays a stored sleep as over before its wake time', scenario: 'sleep/resumed-before-wake-time',
     reads: /t1: attempts is \["suspended","succeeded"\], expected \["suspended","suspended","succeeded"\]/,
   },
+  { defect: 'half-size-limit', what: 'refuses payloads the engine accepts', scenario: 'codec/size-bound', reads: /enqueue t-at: \{"event":"rejected"/ },
   // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
   { defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable', reads: /state predicate broken \(T22\): a failed or quarantined task has an error, task t1/ },
   {

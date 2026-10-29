@@ -326,6 +326,14 @@ const defects: Record<string, new () => SqlRunner> = {
       return outcome;
     }
   },
+  /** Refuses payloads over 512 KiB itself, half the engine's bound: a value the engine accepts that this SDK can't take (T21). */
+  'half-size-limit': class extends SqlRunner {
+    override enqueue(command: Parameters<SqlRunner['enqueue']>[0]): Promise<void> {
+      if (JSON.stringify(command.payload ?? null).length <= 512 * 1024) return super.enqueue(command);
+      this.protocol.emit({ event: 'rejected', id: command.id, error: 'value_profile', message: 'payload: larger than this SDK takes' });
+      return Promise.resolve();
+    }
+  },
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {

@@ -34,6 +34,7 @@ A task whose row doesn't exist is `{"state": "absent"}`; one the script never en
 
    The same applies to errors inside step checkpoints (`{"error": {...}}`), to `fail`'s and `quarantine`'s arguments and to attempts.
 4. **Strings are exact.** Goldens escape what a reviewer couldn't see or tell apart (controls, format characters such as a BOM, U+2028 and U+2029, combining marks, unassigned code points), so `"cafe\u0301"` and `"café"` read differently.
+5. **Long strings are summarized.** A string longer than 4,096 characters, in a history or a trace, is written `"<long text: N characters, sha256 H>"` (N code points, H the SHA-256 of its UTF-8 bytes, in hex), so a value at the profile's 1 MiB bound (`codec/size-bound`) is still exact in the golden without filling it. A scenario's expectations are summarized the same way before they compare.
 
 ## Traces
 
