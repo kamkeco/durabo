@@ -77,12 +77,15 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   function raises `RipresaError` (a replay returns the step's checkpoint without running it). Step
   names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
 - `await ctx.race(call, ...)`: settles like the first of these durable calls to settle (what
-  `ctx.step`, `ctx.sleep` or `ctx.race` of the same context returned, not started yet, or a task
-  running it), and records the winner's index as a step checkpoint named `ripresa:race`,
+  `ctx.step` or `ctx.race` of the same context returned, not started yet, or a task running it),
+  and records the winner's index as a step checkpoint named `ripresa:race`,
   `{"ok": index}`, at its own number, taken at the call after its calls' numbers. A replay waits for
   the recorded winner, whatever settles first then; code that passes fewer calls than the recorded
   index is nondeterministic. A failed winner raises its exception. The race runs coroutines as
-  tasks; the losers run on and checkpoint as usual (pass a task to await a loser afterwards).
+  tasks; the losers run on and checkpoint as usual (pass a task to await a loser afterwards). A call
+  that suspends the run (`ctx.sleep`, `ctx.sleep_until`) is refused at the race with a
+  `ValueProfileError`, before the race takes its number: the engine keeps one wait per task, so
+  race a timeout with the step's own `timeout` instead.
 - **Order-dependent combinators over durable calls are unsupported:**
   `asyncio.wait(return_when=FIRST_COMPLETED)` may pick another winner on a replay, where replayed
   calls settle at once, and `asyncio.as_completed` may yield them in another order; use `ctx.race`.
@@ -92,12 +95,14 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   durable operation or its completion, and a replay raises it again without running `fn`, so
   `except SomeError` takes the branch it took the first time. The record keeps the importable class,
   the message, the args, the instance attributes and the data descriptors the class defines
-  (`OSError.filename`, `__slots__`), in order, and the `__cause__` chain (8 links), each when it is
-  plain JSON. A replay rebuilds the exception from its args, or, when the constructor doesn't take
-  them back, as an instance of a subclass of that class made without calling `__init__`. **Exact
-  replay is checked when the failure is recorded:** the worker rebuilds the exception from the record
-  at once, as jsonb gives it back, and compares class, `str()`, args, attributes, data descriptors
-  and causes, with exact types. If anything differs (args holding a tuple, bytes or a `-0.0`; an
+  (`OSError.filename`, `__slots__`), in order, its `__cause__` and its implicit `__context__` (8
+  links on any path, 16 exceptions in all), each when it is plain JSON. A replay builds an instance
+  of exactly the recorded class, from its args, or, when the constructor doesn't take them back,
+  without calling `__init__`, and raises it with the recorded context, never the exception the
+  handler happens to be handling then. **Exact replay is checked when the failure is recorded:** the
+  worker rebuilds the exception from the record at once, as jsonb gives it back, and compares the
+  class itself, `str()`, args, attributes, data descriptors, cause and context, with exact types. If
+  anything differs (args holding a tuple, bytes or a `-0.0`; an exception shared within the chain; an
   attribute holding an object; a class defined inside a function; a message too big to record), or
   the exception can't even be read (a `__str__` or an `args` getter that raises), the handler gets a
   `ripresa.StepError` (`type_name`, `message`, cut at 2,000 characters) instead, on the first run
@@ -105,16 +110,19 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   recorded class that is gone since (removed or renamed) quarantines the task as nondeterministic. A
   failure that ends the handler isn't checkpointed: a retry runs the step again. A `StepError`
   standing for a `NonRetryable` is non-retryable too (`retryable=False`). The fields beyond `type`
-  and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `suppress_context`, `traceback`) are
+  and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `context`, `suppress_context`,
+  `traceback`) are
   this SDK's own encoding; conformance compares type, message and retryability only.
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
-  clock decides when the task wakes, on any worker. A sleep first waits for the attempt's other
-  code still running (a step it didn't await, a task it started; see Workers) and checkpoints the
-  failures survived meanwhile, then hands the task back. Its `Suspended` unwinds the handler; one
+  clock decides when the task wakes, on any worker. A sleep first aborts the attempt's other code
+  still running (a step it didn't await, a task it started; see Workers), waits for it to end and
+  checkpoints the failures survived meanwhile, then hands the task back. Its `Suspended` unwinds the
+  handler; one
   that catches it and runs on gets a second before the process ends (exit status 70), and
   unguarded external effects made in that second may overlap the next attempt. Nothing after a sleep runs before its wake
   time: a replay that meets the sleep earlier (a task cancelled while asleep and resumed, say),
-  judged by the database's time at the claim, suspends again until that same time.
+  judged by the database's time at the claim, suspends again until that same time, unless the
+  engine's clock says that time has come, when the sleep is over and the handler goes on.
 - `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
 - `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An
   external system that keeps the highest epoch it has seen per task id and refuses older ones
@@ -161,16 +169,20 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   and, through the task factory and default executor it installs on its loop, every task the
   handler's code creates (however deep, whatever context it is given) and every job it hands the
   default executor (`asyncio.to_thread`, `run_in_executor(None, ...)`). Payload decoding counts too
-  (pydantic validators, `__post_init__`). Before an outcome that ends the attempt (complete, fail,
-  release, the cancellation's acknowledgement) the worker waits for all of it, and before a sleep
-  for all of it but the code waiting for the sleep; the step failures survived meanwhile are
-  checkpointed first. Not tracked: callbacks scheduled with `loop.call_later` and the like, threads
+  (pydantic validators, `__post_init__`), and so do encoding the result (`model_dump`) and describing
+  the handler's exception (`__str__`). An outcome that ends the attempt (complete, fail, release,
+  the cancellation's acknowledgement, a quarantine, a sleep) first aborts all of it but the code
+  that ends the attempt and the code waiting for that: its tasks are cancelled (again every 100 ms),
+  its durable calls raise `ripresa.Abandoned`, and the lease is no longer renewed for it. The
+  outcome is written once that code has ended, after the step failures survived meanwhile are
+  checkpointed; a thread ends only when its code returns. Not tracked: callbacks scheduled with
+  `loop.call_later` and the like, threads
   and executors the application starts itself, and tasks created while the application had
   replaced the loop's task factory (the worker installs its own again, with a warning, at the next
   claim).
 - **What runs on is fenced by ending the process.** A lease is renewed only while its attempt may go
   on: not once the attempt is aborted (a lost lease, a cancellation, a shutdown after its grace) or
-  its handler has settled. A step body its timeout gave up on keeps the deadline the lease had
+  ending (see above). A step body its timeout gave up on keeps the deadline the lease had
   then, however long the handler keeps the lease. If user code of an attempt is still running at
   its *local lease deadline* (the lease, measured from before the last successful claim or renew
   was sent, less 5 % of it, 0.1 s to 1 s), or a second after the engine let go of the attempt (it
@@ -185,12 +197,18 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   `CancelledError`, a step body that ignores its timeout. `stuck_handler="warn"` logs CRITICAL
   instead and lets the code run on, at your risk; the outcome is then given up at the deadline, and
   `run()` returns at the deadline of what still runs, saying it runs on unguarded. The watchdog is
-  a Python thread: C code that holds the GIL longer than the margin delays it.
+  a Python thread, which C code holding the GIL stops: as a backstop, while user code runs it keeps
+  `faulthandler.dump_traceback_later(..., exit=True)` armed for half the margin after its own exit
+  time, so faulthandler's thread, which needs no GIL, dumps every thread's traceback (files, lines
+  and functions, no values) and ends the process with status 1 if the watchdog couldn't. That uses
+  the process's one faulthandler timer; after SIGSTOP and SIGCONT past the deadline it may beat the
+  watchdog.
 - **Exit statuses**, shared with the TypeScript SDK: **70** (`ripresa.EXIT_STUCK_HANDLER`) when user
   code of an attempt is still running at its local lease deadline or a second after the engine let
   go of it; **71** (`ripresa.EXIT_KEEPER_FAILED`) when the lease keeper fails: if its renewal or
   watchdog thread dies, whatever the reason (a log handler that raises, say), the process exits at
-  once, since nothing would renew or fence its leases any more. The watchdog itself never logs: its
+  once, since nothing would renew or fence its leases any more; **1** when the faulthandler backstop
+  ended it (C code held the GIL past the deadline). The watchdog itself never logs: its
   messages go through a queue to a logging thread, so a log handler that blocks or raises can't
   hold it.
 - **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
@@ -200,8 +218,9 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   and should the engine still refuse it, a minimal one is reported. A result outside the value
   profile (over 1 MiB, say) fails the task without a retry (spec issue OI-12).
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
-  then aborts them and releases their leases without using up attempts. A second signal skips the
-  grace period. The release waits for the attempt's tracked code, unrenewed: if it hasn't ended by
+  renewing their leases meanwhile, then aborts them and releases their leases without using up
+  attempts. A second signal skips the grace period. The release aborts the attempt's other tracked
+  code and waits for it, unrenewed: if it hasn't ended by
   the local lease deadline, the lease isn't released, and the process ends there (exit status 70),
   or with `stuck_handler="warn"`, `run()` returns then.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
