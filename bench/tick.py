@@ -32,7 +32,7 @@ CAPS = json.dumps([{"task": "job", "version": 1}])
 
 def idle(run, conn, shape: str, reps: int, labels: dict) -> None:
     samples, _ = time_calls(conn, TICK, None, reps, rollback=False)
-    buffers = call_buffers(conn, TICK, None)
+    buffers = call_buffers(conn, TICK, None, rollback=False)
     run.record("tick", {"shape": shape, **labels}, samples_ms=samples, buffers=buffers)
 
 

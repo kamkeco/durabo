@@ -19,6 +19,7 @@ the claim poll; this measures the engine on main, which has none.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import multiprocessing
 import os
@@ -47,6 +48,10 @@ def victim(url: str, pipe) -> None:
         time.sleep(0.005)
 
 
+def utc(t: dt.datetime) -> str:
+    return t.astimezone(dt.UTC).isoformat()[11:23]
+
+
 def trial(run, conn, url: str, lease_ms: int, poll_ms: int, tick_cap_ms: int) -> dict:
     ctx = multiprocessing.get_context("spawn")
     ours, theirs = ctx.Pipe()
@@ -64,17 +69,17 @@ def trial(run, conn, url: str, lease_ms: int, poll_ms: int, tick_cap_ms: int) ->
     next_tick = time.monotonic() + random.uniform(0, tick_cap_ms / 1000)
     next_claim = time.monotonic()
     reaped_at = None
-    ticks = 0
+    ticks = []
     while True:
         now = time.monotonic()
         claim_now = now >= next_claim
         if now >= next_tick:
             report = conn.execute(TICK).fetchone()[0]
-            ticks += 1
+            due = report.get("due_in_ms")
+            ticks.append((report["now"][11:23], due, report["running"].get("reaped", 0)))
             if report["running"].get("reaped"):
                 reaped_at = report["now"]
                 claim_now = True
-            due = report.get("due_in_ms")
             next_tick = time.monotonic() + min(tick_cap_ms if due is None else due, tick_cap_ms) / 1000
         if claim_now:
             rows = conn.execute(CLAIM, (survivor, QUEUE, CAPS)).fetchall()
@@ -86,11 +91,14 @@ def trial(run, conn, url: str, lease_ms: int, poll_ms: int, tick_cap_ms: int) ->
     assert str(reclaimed_id) == task_id
     conn.execute("select ripresa_v1.complete(%s, %s, %s, '{}')", (task_id, epoch, token))
     return {
-        "recovery_ms": (reclaimed_at - claimed_at).total_seconds() * 1000,
-        "overshoot_ms": (reclaimed_at - expires_at).total_seconds() * 1000,
-        "lease_ms_observed": (expires_at - claimed_at).total_seconds() * 1000,
-        "reaped_at": reaped_at,
-        "kill_delay_ms": kill_delay_ms,
+        "recovery_ms": round((reclaimed_at - claimed_at).total_seconds() * 1000, 2),
+        "overshoot_ms": round((reclaimed_at - expires_at).total_seconds() * 1000, 2),
+        # Times of day in UTC, like tick's report.
+        "claimed_at": utc(claimed_at),
+        "expires_at": utc(expires_at),
+        "reaped_at": reaped_at[11:23] if reaped_at else None,
+        "reclaimed_at": utc(reclaimed_at),
+        "kill_delay_ms": round(kill_delay_ms, 2),
         "ticks": ticks,
     }
 
@@ -112,7 +120,7 @@ def body(run, url: str, leases: list[int], trials: int, poll_ms: int, tick_cap_m
             within_lease_plus_1s=f"{within}/{trials}",
             kill_delay_ms_max=round(max(r["kill_delay_ms"] for r in results), 1),
         )
-        run.record("recovery_overshoot", labels, samples_ms=[r["overshoot_ms"] for r in results])
+        run.record("recovery_overshoot", labels, samples_ms=[r["overshoot_ms"] for r in results], trials=results)
         log(f"lease {lease_ms} ms: {within}/{trials} trials recovered within the lease plus 1 s")
     conn.close()
 

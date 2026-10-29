@@ -119,7 +119,7 @@ def body(run, url: str, sizes: list[int], reps: int) -> None:
         measure(run, conn, {"shape": "drained-unvacuumed", "pending": n, "dead": d}, reps)
         t = time.perf_counter()
         conn.execute("vacuum ripresa.tasks")
-        run.record("vacuum_after_drain", {"pending": n, "dead": d}, value=time.perf_counter() - t, unit="s")
+        run.record("vacuum_after_drain", {"pending": n, "dead": d}, value=(time.perf_counter() - t) * 1000, unit="ms")
         measure(run, conn, {"shape": "drained-vacuumed", "pending": n, "dead": d}, reps)
         log(f"done with {n} pending")
     conn.close()

@@ -307,13 +307,22 @@ def time_calls(
     return samples, rows
 
 
-def call_buffers(conn: psycopg.Connection, query: str, params, reps: int = 5) -> float:
+def call_buffers(
+    conn: psycopg.Connection, query: str, params, reps: int = 5, warmup: int = 10, rollback: bool = True
+) -> float:
     """The median of the shared buffers (hit + read) one call touches, nested statements included,
-    from EXPLAIN (ANALYZE, BUFFERS) in a rolled-back transaction (as e2e/tests/claims/helpers.ts)."""
+    from EXPLAIN (ANALYZE, BUFFERS) (as e2e/tests/claims/helpers.ts), after `warmup` calls that pay
+    for planning the session's statements: PL/pgSQL plans a statement afresh for its first five
+    calls before it settles on a generic plan, unless the function forces one. Each call runs in a
+    transaction that's rolled back, or with rollback=False commits on its own, as a call with
+    nothing to change (an idle tick) does in production."""
     text = psycopg.ClientCursor(conn).mogrify(query, params)
+    for _ in range(warmup):
+        with conn.transaction(force_rollback=rollback):
+            conn.execute(query, params).fetchall()
     counts = []
     for _ in range(reps):
-        with conn.transaction(force_rollback=True):
+        with conn.transaction(force_rollback=rollback):
             plan = conn.execute("explain (analyze, buffers, timing off, format json) " + text).fetchone()[0]
         node = plan[0]["Plan"]
         counts.append(node.get("Shared Hit Blocks", 0) + node.get("Shared Read Blocks", 0))
