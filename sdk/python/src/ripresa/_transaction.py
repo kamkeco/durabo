@@ -16,7 +16,9 @@ the commit leaves neither, and a replay returns the stored result without runnin
 
 When the connection fails during the COMMIT itself, the outcome is unknown: the checkpoint is read
 back on the worker's own connection, and found there, the step committed. Serialization failures and
-deadlocks roll the transaction back; the SDK owns it, so it runs it again, a few times.
+deadlocks roll the transaction back; the SDK owns it, so it runs it again, a few times. A connection
+of the worker's pool found broken when the transaction begins (its server process ended while it
+was idle) has run nothing: the pool replaces it, and the try starts again on another one.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ import inspect
 import time
 import weakref
 from collections.abc import Callable, Coroutine
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 
 import psycopg
 from psycopg.pq import TransactionStatus
@@ -67,6 +69,10 @@ class _Refused(Exception):
 
 class _InDoubt(Exception):
     """The connection failed during COMMIT: whether the transaction committed is unknown."""
+
+
+class _Stale(Exception):
+    """The connection was found broken when the transaction began: nothing ran on it."""
 
 
 def _engine_row(row: dict[str, Any] | None) -> EngineDatabase:
@@ -111,9 +117,10 @@ async def refused(run: Run, seq: int, name: str, refusal: _Refused) -> JSON:
         return refusal.value
     if refusal.status == "conflict":
         await run.diverged(seq, "transaction", name, {"note": "another operation holds this seq"})
-    if refusal.status == "corrupt" and isinstance(refusal.value, dict):
+    reason = cast("dict[str, Any] | None", refusal.value)
+    if refusal.status == "corrupt" and isinstance(reason, dict):
         message = f"task {run.task_id}: the checkpoint at seq {seq} is corrupt"
-        await run.quarantine(dict(refusal.value), Quarantined(message))
+        await run.quarantine(reason, Quarantined(message))
     if refusal.status == "lease_lost":
         run.lose("transaction_checkpoint")
     raise RipresaError(f"transaction_checkpoint returned {refusal.status!r}")
@@ -134,11 +141,11 @@ async def committed(run: Run, seq: int, name: str) -> JSON | None:
 
 async def transact(run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any) -> JSON:
     """One try of transactional step ``seq``: its stored envelope once committed, or found committed."""
-    tries = 0
+    tries = stale = 0
+    pool = await run.rt.transaction_pool() if connection is None else None
     while True:
         try:
-            if connection is None:
-                pool = await run.rt.transaction_pool()
+            if pool is not None:
                 async with pool.connection() as conn:
                     return await _attempt(run, seq, name, fn, conn)
             await _check(run, connection)
@@ -150,6 +157,11 @@ async def transact(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
             if found is not None:
                 return found
             raise doubt.__cause__ or doubt from None
+        except _Stale as broken:
+            # Every idle connection of the pool may have ended (a server restart): each is replaced.
+            if pool is None or stale >= pool.max_size:
+                raise broken.__cause__ or broken from None
+            stale += 1
         except psycopg.Error as exc:
             if not transient(exc) or tries >= TRANSIENT_RETRIES:
                 raise
@@ -158,15 +170,17 @@ async def transact(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
 
 
 async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any) -> JSON:
-    committing = False
+    begun = committing = False
     try:
         async with conn.transaction():
+            begun = True
             result = fn(conn)
             value = await result if inspect.isawaitable(result) else result
             plain = encode(value, f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
             cur = conn.cursor(row_factory=dict_row)
             failed: BaseException | None = None
+            row: dict[str, Any] | None = None
             try:
                 await cur.execute(TRANSACTION_CHECKPOINT, (*run.claimed.fence, seq, name, Jsonb({"ok": plain})))
                 row = await cur.fetchone()
@@ -180,6 +194,8 @@ async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
     except psycopg.Error as exc:
         if committing and exc.sqlstate is None:
             raise _InDoubt() from exc
+        if not begun and conn.broken:
+            raise _Stale() from exc
         raise
 
 
@@ -219,11 +235,12 @@ def transact_sync(
     connection: Any,
 ) -> JSON:
     """``transact`` for a sync handler, in its thread; ``call`` runs a coroutine on the worker's loop."""
-    tries = 0
+    tries = stale = 0
+    pool = run.rt.sync_transaction_pool() if connection is None else None
     while True:
         try:
-            if connection is None:
-                with run.rt.sync_transaction_pool().connection() as conn:
+            if pool is not None:
+                with pool.connection() as conn:
                     return _attempt_sync(run, seq, name, fn, conn)
             _check_sync(run, call, connection)
             return _attempt_sync(run, seq, name, fn, connection)
@@ -234,6 +251,10 @@ def transact_sync(
             if found is not None:
                 return found
             raise doubt.__cause__ or doubt from None
+        except _Stale as broken:
+            if pool is None or stale >= pool.max_size:
+                raise broken.__cause__ or broken from None
+            stale += 1
         except psycopg.Error as exc:
             if not transient(exc) or tries >= TRANSIENT_RETRIES:
                 raise
@@ -242,9 +263,10 @@ def transact_sync(
 
 
 def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any) -> JSON:
-    committing = False
+    begun = committing = False
     try:
         with conn.transaction():
+            begun = True
             value = fn(conn)
             if inspect.isawaitable(value):
                 raise TypeError("a synchronous handler's transaction must be synchronous; use an async handler")
@@ -252,6 +274,7 @@ def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn:
             run.check()  # the attempt may no longer act: nothing commits
             cur = conn.cursor(row_factory=dict_row)
             failed: BaseException | None = None
+            row: dict[str, Any] | None = None
             try:
                 cur.execute(TRANSACTION_CHECKPOINT, (*run.claimed.fence, seq, name, Jsonb({"ok": plain})))
                 row = cur.fetchone()
@@ -265,6 +288,8 @@ def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn:
     except psycopg.Error as exc:
         if committing and exc.sqlstate is None:
             raise _InDoubt() from exc
+        if not begun and conn.broken:
+            raise _Stale() from exc
         raise
 
 

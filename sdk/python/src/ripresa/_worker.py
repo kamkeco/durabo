@@ -2,7 +2,10 @@
 
 Connection use is bounded and fixed: one pool of ``pool_size`` connections (default
 ``min(concurrency, 4) + 1``) on the event loop for claims, ticks, checkpoints and transitions, plus
-one dedicated connection in the renewal thread. Nothing else opens connections.
+one dedicated connection in the renewal thread. Transactional steps (``ctx.transaction``) run on
+pools of their own, opened with the worker and empty until a step needs a connection: up to
+``concurrency`` connections for async handlers, up to ``threads`` for sync ones. Nothing else opens
+connections.
 """
 
 from __future__ import annotations
@@ -42,6 +45,7 @@ from ._errors import (
     LeaseLost,
     NonRetryable,
     Quarantined,
+    RipresaError,
     StepError,
     Suspended,
     ValueProfileError,
@@ -158,11 +162,9 @@ class Worker:
         self._keeper: Keeper | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._last_tick = 0.0
-        # Transactional steps (ctx.transaction): their own connections, opened on first use.
+        # Transactional steps (ctx.transaction): their own connections, in pools run() opens.
         self._tx_pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
-        self._tx_opening: asyncio.Lock | None = None
         self._tx_sync_pool: ConnectionPool[psycopg.Connection[Any]] | None = None
-        self._tx_lock = threading.Lock()
         self._engine_db: EngineDatabase | None = None
 
     # -- public --------------------------------------------------------------------------------
@@ -226,6 +228,7 @@ class Worker:
                 self.worker_id, ",".join(self.queues), self.concurrency, self.lease_ms / 1000, self.pool_size,
                 self.stuck_handler,
             )  # fmt: skip
+            await self._open_transaction_pools()
             ticker = asyncio.ensure_future(self._tick_loop())
             await self._claim_loop()
         finally:
@@ -282,31 +285,40 @@ class Worker:
 
     # -- claiming ------------------------------------------------------------------------------
 
+    async def _open_transaction_pools(self) -> None:
+        """Opens the pools transactional steps without a connection of their own run on, before the
+        first claim. A pool's own tasks (async) or threads (sync) add connections and replace lost
+        and expired ones for as long as it is open, so they belong to the worker: opened inside an
+        attempt, they would be pieces of it, aborted when it ends (review 6, R6-1). The shutdown
+        closes both. Neither connects before a step asks it for a connection."""
+        kwargs = {"autocommit": True, **self._kwargs}
+        if any(task.is_async for task in self.app.tasks.values()):
+            pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
+                self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.concurrency, open=False, timeout=10.0,
+                name="ripresa-transactions",
+            )  # fmt: skip
+            await pool.open()
+            self._tx_pool = pool
+        if any(not task.is_async for task in self.app.tasks.values()):
+            sync_pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
+                self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.threads, open=False, timeout=10.0,
+                name="ripresa-transactions-sync",
+            )  # fmt: skip
+            sync_pool.open()  # starts its threads; nothing to wait for with no connection to make
+            self._tx_sync_pool = sync_pool
+
     async def transaction_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
         """The connections async transactional steps run on (``ctx.transaction`` without its own
-        connection): to the engine's database, with the worker's timeouts, one per handler at most,
-        opened on first use."""
-        if self._tx_opening is None:
-            self._tx_opening = asyncio.Lock()
-        async with self._tx_opening:
-            if self._tx_pool is None:
-                pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
-                    self.app.dsn, kwargs={"autocommit": True, **self._kwargs}, min_size=1,
-                    max_size=self.concurrency, open=False, timeout=10.0, name="ripresa-transactions",
-                )  # fmt: skip
-                await pool.open(wait=True, timeout=30.0)
-                self._tx_pool = pool
+        connection): to the engine's database, with the worker's timeouts, one per handler at most."""
+        if self._tx_pool is None:
+            raise RipresaError("ctx.transaction: the worker's transaction pools open when it runs")
         return self._tx_pool
 
     def sync_transaction_pool(self) -> ConnectionPool[psycopg.Connection[Any]]:
         """The connections sync handlers' transactional steps run on, in their threads."""
-        with self._tx_lock:
-            if self._tx_sync_pool is None:
-                self._tx_sync_pool = ConnectionPool(
-                    self.app.dsn, kwargs={"autocommit": True, **self._kwargs}, min_size=1,
-                    max_size=self.threads, open=True, timeout=10.0, name="ripresa-transactions-sync",
-                )  # fmt: skip
-            return self._tx_sync_pool
+        if self._tx_sync_pool is None:
+            raise RipresaError("ctx.transaction: the worker's transaction pools open when it runs")
+        return self._tx_sync_pool
 
     async def engine_database(self) -> EngineDatabase:
         """The engine's database, as ``ripresa_v1.engine_database()`` names it, read once."""
