@@ -374,7 +374,7 @@ class Run:
         self.check(ending=not finishing)
         if kind == "transaction":  # a failure a transactional step's handler survived, written alone
             call = "transaction_checkpoint"
-            params = (*self.claimed.fence, seq, name, Jsonb(value))
+            params = (*self.claimed.fence, seq, name, Jsonb(value), None)  # alone: no step transaction
             rows = await self.rt.fetch(TRANSACTION_CHECKPOINT, params, lease=self.lease)
         else:
             call = "put_checkpoint"

@@ -90,6 +90,41 @@ test.describe('python sdk: transactional steps', () => {
     }
   });
 
+  // Review 6, R6-3: a step whose code ends the step's transaction itself. Before, a raw COMMIT or
+  // ROLLBACK in it left the checkpoint call to run in a transaction of its own, which stored the
+  // step as done: after a COMMIT, with its SQL committed apart from it; after a ROLLBACK, with its
+  // SQL lost. Now the step fails with TransactionEnded (not retried, no checkpoint): psycopg's
+  // transaction status tells a connection out of any transaction, and transaction_checkpoint, given
+  // the id the transaction's first statement read, answers transaction_ended in any other one
+  // (commit_begin). psycopg refuses conn.commit() and conn.rollback() in the block itself: those
+  // steps fail with its error, committing nothing, and the task retries as for any error.
+  const ENDS = [
+    { how: 'commit', rows: 1, type: 'transaction_ended' },
+    { how: 'rollback', rows: 0, type: 'transaction_ended' },
+    { how: 'commit_begin', rows: 1, type: 'transaction_ended' },
+    { how: 'conn_commit', rows: 0, type: 'ProgrammingError' },
+    { how: 'conn_rollback', rows: 0, type: 'ProgrammingError' },
+  ] as const;
+  for (const { how, rows: committed, type } of ENDS) {
+    test(`a step whose code ends its own transaction (${how}) fails and writes no checkpoint${type === 'transaction_ended' ? ': TransactionEnded, not retried' : ", with psycopg's refusal"}`, { timeout: 60_000 }, async ({ db, python }) => {
+      await ledgerTable(db);
+      await python.worker(WORKER);
+      const options = { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } };
+      const ids = [await enqueue(db, 'tx', 'tx_ends', { how }, options), await enqueue(db, 'tx', 'tx_ends_sync', { how }, options)];
+      for (const id of ids) {
+        await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
+        const row = await taskRow(db, id);
+        expect({ type: row.error?.type, epoch: row.epoch }).toEqual({ type, epoch: type === 'transaction_ended' ? '1' : '2' });
+        if (type === 'transaction_ended') {
+          expect(row.error?.message).toMatch(/^ctx\.transaction 'debit': the step's code ended its transaction itself \(it ran COMMIT or ROLLBACK\)/);
+          expect(row.error?.message).toMatch(/No checkpoint is written and the step doesn't run again; if the handler retries the task, the SQL it committed may run again$/);
+        }
+        expect((await rows(db, id)).length).toBe(committed);
+        expect(await checkpoints(db, id)).toEqual([]);
+      }
+    });
+  }
+
   test('durable calls inside the function are refused, and so is a connection already in a transaction', { timeout: 60_000 }, async ({ db, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'tx', 'tx_refused', {});

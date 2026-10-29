@@ -146,3 +146,7 @@ function has_type_privilege   whether a role may use a type
 function concat_ws            concatenates its arguments' text forms with a separator, skipping nulls
 function current_database     the name of the session's database
 function pg_control_system    the cluster's identity from its control file (system identifier, versions, init time); it takes no argument
+
+# The id of the session's transaction (700_transactions.sql's transaction_checkpoint, E08): a step's
+# checkpoint is written only in the transaction the SDK began for the step's SQL.
+function pg_current_xact_id   the id of the session's top-level transaction, assigned if it has none yet; it takes no argument

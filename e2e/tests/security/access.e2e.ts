@@ -67,7 +67,7 @@ const MATRIX: Record<string, Role[]> = {
   'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)': ['worker'],
   // E08 (transactional steps). The checkpoint is lease-owned; which database a connection reaches
   // is every connecting role's, so an SDK can refuse a transactional step on another database.
-  'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb)': ['worker'],
+  'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb,xid8)': ['worker'],
   'engine_database()': ALL,
 };
 

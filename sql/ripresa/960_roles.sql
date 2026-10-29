@@ -59,7 +59,7 @@ from (values
   ('worker', 'quarantine(uuid,bigint,uuid,jsonb)'),
   ('worker,observer', 'checkpoints(uuid,integer,integer)'),
   ('worker', 'put_checkpoint(uuid,bigint,uuid,integer,text,text,jsonb)'),
-  ('worker', 'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb)'),             -- E08
+  ('worker', 'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb,xid8)'),        -- E08
   ('worker', 'sleep(uuid,bigint,uuid,integer,text,timestamp with time zone,bigint)'),
   ('worker', 'tick(uuid,integer)'),
   ('worker', 'queue_channels(text[])'),

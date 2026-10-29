@@ -13,6 +13,10 @@ the commit leaves neither, and a replay returns the stored result without runnin
 * ``corrupt``: the stored checkpoint fails its schema: roll back, then quarantine with the error the
   engine returned (it can't quarantine from inside a transaction that rolls back).
 * ``lease_lost``: roll back and stop.
+* ``transaction_ended``: the step's code ended its transaction itself (a ``COMMIT`` or ``ROLLBACK``
+  it ran), so the call runs in another transaction than the one whose id the step read first: it
+  writes nothing, and the step fails with ``TransactionEnded``, never run again. A connection psycopg
+  says is out of any transaction is known to be in that case without asking.
 
 When the connection fails during the COMMIT itself, the outcome is unknown: the checkpoint is read
 back on the worker's own connection, and found there, the step committed. Serialization failures and
@@ -37,8 +41,8 @@ from psycopg.types.json import Jsonb
 
 from ._codec import JSON, encode
 from ._dberrors import TRANSIENT_RETRIES, backoff, db_message, transient, value_profile_error
-from ._errors import Quarantined, RipresaError, WrongDatabase
-from ._sql import CHECKPOINTS, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
+from ._errors import Quarantined, RipresaError, TransactionEnded, WrongDatabase
+from ._sql import CHECKPOINTS, CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
 
 if TYPE_CHECKING:
     from ._run import Run
@@ -95,6 +99,22 @@ def _missing(dbname: str, exc: psycopg.Error, engine: EngineDatabase) -> WrongDa
     )
 
 
+def _xact(row: dict[str, Any] | None) -> str:
+    """The id of the step's transaction, read by its first statement (``CURRENT_XACT``)."""
+    if row is None or not isinstance(row.get("xact_id"), str):
+        raise RipresaError("pg_current_xact_id() returned no id")
+    return str(row["xact_id"])
+
+
+def _ended(name: str) -> TransactionEnded:
+    return TransactionEnded(
+        f"ctx.transaction {name!r}: the step's code ended its transaction itself (it ran COMMIT or ROLLBACK),"
+        " so its SQL didn't commit with the step's checkpoint: what it committed stays, the rest rolled back."
+        " No checkpoint is written and the step doesn't run again; if the handler retries the task, the SQL"
+        " it committed may run again"
+    )
+
+
 def _stored(row: dict[str, Any] | None) -> JSON:
     """The value of a ``stored`` answer; otherwise raises ``_Refused``, inside the transaction."""
     status = row.get("status") if row else None
@@ -123,6 +143,8 @@ async def refused(run: Run, seq: int, name: str, refusal: _Refused) -> JSON:
         await run.quarantine(reason, Quarantined(message))
     if refusal.status == "lease_lost":
         run.lose("transaction_checkpoint")
+    if refusal.status == "transaction_ended":
+        raise _ended(name)
     raise RipresaError(f"transaction_checkpoint returned {refusal.status!r}")
 
 
@@ -173,16 +195,21 @@ async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
     begun = committing = False
     try:
         async with conn.transaction():
+            cur = conn.cursor(row_factory=dict_row)
+            await cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
+            xact = _xact(await cur.fetchone())
             begun = True
             result = fn(conn)
             value = await result if inspect.isawaitable(result) else result
             plain = encode(value, f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
-            cur = conn.cursor(row_factory=dict_row)
+            if conn.info.transaction_status == TransactionStatus.IDLE:
+                raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask
             failed: BaseException | None = None
             row: dict[str, Any] | None = None
             try:
-                await cur.execute(TRANSACTION_CHECKPOINT, (*run.claimed.fence, seq, name, Jsonb({"ok": plain})))
+                params = (*run.claimed.fence, seq, name, Jsonb({"ok": plain}), xact)
+                await cur.execute(TRANSACTION_CHECKPOINT, params)
                 row = await cur.fetchone()
             except psycopg.Error as exc:
                 failed = _mapped(exc)
@@ -266,17 +293,21 @@ def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn:
     begun = committing = False
     try:
         with conn.transaction():
+            cur = conn.cursor(row_factory=dict_row)
+            cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
+            xact = _xact(cur.fetchone())
             begun = True
             value = fn(conn)
             if inspect.isawaitable(value):
                 raise TypeError("a synchronous handler's transaction must be synchronous; use an async handler")
             plain = encode(value, f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
-            cur = conn.cursor(row_factory=dict_row)
+            if conn.info.transaction_status == TransactionStatus.IDLE:
+                raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask
             failed: BaseException | None = None
             row: dict[str, Any] | None = None
             try:
-                cur.execute(TRANSACTION_CHECKPOINT, (*run.claimed.fence, seq, name, Jsonb({"ok": plain})))
+                cur.execute(TRANSACTION_CHECKPOINT, (*run.claimed.fence, seq, name, Jsonb({"ok": plain}), xact))
                 row = cur.fetchone()
             except psycopg.Error as exc:
                 failed = _mapped(exc)

@@ -34,10 +34,19 @@ exception when data_exception then
 end $$;
 
 -- Writes the checkpoint of transactional step p_seq, named p_name, in the caller's transaction:
--- call it on the connection that ran the step's SQL, after that SQL and before COMMIT. Fenced like
--- put_checkpoint: the task row is locked (FOR NO KEY UPDATE) and the lease checked against the
+-- call it on the connection that ran the step's SQL, after that SQL and before COMMIT. p_xact_id is
+-- that transaction's id, which the SDK read with pg_current_xact_id() as the transaction's first
+-- statement, before the step's code ran: if the step's code ended the transaction itself (a COMMIT
+-- or a ROLLBACK), this call runs in another one, and must write nothing. It is null only for an
+-- {"error"} value, which is written alone, in a transaction of its own (22023 otherwise). Fenced
+-- like put_checkpoint: the task row is locked (FOR NO KEY UPDATE) and the lease checked against the
 -- fence clock read after the lock. It writes nothing but the checkpoint (and the task's progress
--- time), and nothing at all unless the status is stored. Status:
+-- time), and nothing at all unless the status is stored. Status: lease_lost first, then
+-- transaction_ended, then stored if p_seq is free, or else exists, conflict or corrupt:
+--   lease_lost the attempt no longer holds the lease: roll back, and stop;
+--   transaction_ended  the current transaction isn't p_xact_id: the step's code ended it, so what
+--              it committed is outside the step and the rest rolled back. Value is null: roll back,
+--              and fail the step without running it again (TransactionEnded, non-retryable);
 --   stored     the checkpoint is written, value as stored: COMMIT (the step's SQL commits with it);
 --   exists     p_seq already holds this transaction (it committed before): value is the stored one;
 --              roll back, so the step's SQL doesn't commit twice, and use the stored value;
@@ -46,11 +55,10 @@ end $$;
 --   corrupt    p_seq holds this transaction, but its stored value fails the transaction schema:
 --              value is the error that quarantines the task, {"type": "corrupt_checkpoint",
 --              "message", "seq", "kind", "name"}. The caller's transaction rolls back, so the engine
---              can't quarantine from here: roll back, then call quarantine with that error;
---   lease_lost the attempt no longer holds the lease: roll back, and stop.
+--              can't quarantine from here: roll back, then call quarantine with that error.
 -- It ends no attempt and records no response: a repeat of a call that committed answers exists.
 create function ripresa_v1.transaction_checkpoint(
-  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text, p_value jsonb)
+  p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text, p_value jsonb, p_xact_id xid8)
 returns table (status text, value jsonb)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
@@ -68,12 +76,22 @@ begin
   perform ripresa.check_seq(p_seq);
   perform ripresa.check_text('name', p_name, 255);
   v_value := ripresa.check_step_value('value', p_value);
+  if p_xact_id is null and v_value ? 'ok' then
+    perform ripresa.invalid('xact_id', 'must not be null with an {"ok"} value: it is the id of the step''s'
+      ' transaction, read with pg_current_xact_id() as its first statement');
+  end if;
 
   v_lock := ripresa.lock_lease(p_task_id, p_epoch, p_lease_token);
   v_task := v_lock.o_task;
   v_now := v_lock.o_now;
   if v_task.id is null then
     status := 'lease_lost';
+    return next;
+    return;
+  end if;
+  -- The row lock gave this transaction an id, if the step's statements hadn't.
+  if p_xact_id is not null and p_xact_id <> pg_current_xact_id() then
+    status := 'transaction_ended';
     return next;
     return;
   end if;

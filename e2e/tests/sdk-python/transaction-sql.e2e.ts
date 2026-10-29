@@ -9,15 +9,19 @@ import { createTestDb, urlFor } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, type Lease, sqlError, waitUntilBlocked, waitUntilLeaseExpired } from '../engine/helpers.ts';
 
-function txCheckpoint(e: Engine, l: Lease, seq: number, name: string, value: unknown) {
-  return e.one<{ status: string; value: unknown }>('select * from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6)', [
-    l.task_id,
-    l.epoch,
-    l.lease_token,
-    seq,
-    name,
-    JSON.stringify(value),
-  ]);
+// `xact` is the id of the step's transaction, which an SDK reads with pg_current_xact_id() as the
+// transaction's first statement; 'current' passes the calling transaction's own.
+function txCheckpoint(e: Engine, l: Lease, seq: number, name: string, value: unknown, xact: string | null = 'current') {
+  const params: unknown[] = [l.task_id, l.epoch, l.lease_token, seq, name, JSON.stringify(value)];
+  const id = xact === 'current' ? 'pg_current_xact_id()' : '$7::xid8';
+  return e.one<{ status: string; value: unknown }>(
+    `select * from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6, ${id})`,
+    xact === 'current' ? params : [...params, xact],
+  );
+}
+
+async function xactId(e: Engine): Promise<string> {
+  return (await e.one<{ id: string }>('select pg_current_xact_id()::text as id')).id;
 }
 
 async function ledger(e: Engine): Promise<number[]> {
@@ -52,9 +56,10 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
     await e.query('rollback');
     // A step at that seq conflicts with the transaction, whose stored value passed its schema.
     expect(await e.putCheckpoint(c, 0, 'step', 'debit', { ok: { n: 1 } })).toEqual({ status: 'conflict', value: { ok: { n: 1 } } });
-    // A failure the handler survived is written alone, after the step's transaction rolled back.
+    // A failure the handler survived is written alone, after the step's transaction rolled back:
+    // with no step transaction's id.
     const failure = { error: { type: 'IntegrityError', message: 'duplicate key' } };
-    expect(await txCheckpoint(e, c, 1, 'credit', failure)).toEqual({ status: 'stored', value: failure });
+    expect(await txCheckpoint(e, c, 1, 'credit', failure, null)).toEqual({ status: 'stored', value: failure });
     expect(await ledger(e)).toEqual([1]);
     expect((await e.task(id)).state).toBe('running');
   });
@@ -91,6 +96,44 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
     expect(await e.checkpoints(id)).toEqual([]);
   });
 
+  // Review 6, R6-3: the step's code ended its transaction itself, so its SQL committed apart from the
+  // checkpoint (COMMIT) or rolled back (ROLLBACK), and the call runs in another transaction than the
+  // one whose id the SDK read first. Before, the call stored the checkpoint there all the same.
+  test("a call made after the step's own transaction ended answers transaction_ended and writes nothing, whatever transaction it runs in", async ({ db }) => {
+    await db.query('create table public.ledger (id int primary key)');
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {});
+    const c = await e.claimOne();
+    const ended = { status: 'transaction_ended', value: null };
+    // COMMIT: the call then runs in a statement's own transaction, or in one the step's code began.
+    await e.query('begin');
+    const committed = await xactId(e);
+    await e.query('insert into public.ledger values (1)');
+    await e.query('commit');
+    expect(await txCheckpoint(e, c, 0, 'debit', { ok: 1 }, committed)).toEqual(ended);
+    await e.query('begin');
+    expect(await txCheckpoint(e, c, 0, 'debit', { ok: 1 }, committed)).toEqual(ended);
+    await e.query('commit');
+    // ROLLBACK, the same.
+    await e.query('begin');
+    const rolledBack = await xactId(e);
+    await e.query('insert into public.ledger values (2)');
+    await e.query('rollback');
+    expect(await txCheckpoint(e, c, 0, 'debit', { ok: 1 }, rolledBack)).toEqual(ended);
+    expect(await e.checkpoints(id)).toEqual([]);
+    expect(await ledger(e)).toEqual([1]);
+    // A lost lease answers first.
+    expect(await txCheckpoint(e, { ...c, epoch: 2 }, 0, 'debit', { ok: 1 }, committed)).toEqual({ status: 'lease_lost', value: null });
+    // In the transaction whose id the step read, the checkpoint is stored.
+    await e.query('begin');
+    const own = await xactId(e);
+    await e.query('insert into public.ledger values (3)');
+    expect(await txCheckpoint(e, c, 0, 'debit', { ok: 3 }, own)).toEqual({ status: 'stored', value: { ok: 3 } });
+    await e.query('commit');
+    expect((await e.checkpoints(id)).map((r) => [r.seq, r.kind, r.value])).toEqual([[0, 'transaction', { ok: 3 }]]);
+    expect(await ledger(e)).toEqual([1, 3]);
+  });
+
   test('invalid input raises 22023 before anything is locked or written', { timeout: 60_000 }, async ({ db }) => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
@@ -111,6 +154,9 @@ test.describe('E08 SQL: transaction_checkpoint', () => {
       const err = await sqlError(txCheckpoint(e, lease, seq, name, value));
       expect({ code: err?.code, message: err?.message }).toEqual({ code: '22023', message: expect.stringMatching(message) });
     }
+    // A result, unlike a failure written alone, comes with the id of the step's transaction.
+    const err = await sqlError(txCheckpoint(e, c, 0, 'debit', { ok: 1 }, null));
+    expect({ code: err?.code, message: err?.message }).toEqual({ code: '22023', message: expect.stringMatching(/^xact_id: must not be null with an \{"ok"\} value/) });
     await holder.query('rollback');
     expect(await e.checkpoints(id)).toEqual([]);
   });

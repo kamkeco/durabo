@@ -122,6 +122,50 @@ async def tx_connections(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+@app.task("tx_ends", queue="tx")
+async def tx_ends(ctx: Context, p: dict[str, Any]) -> int:
+    """The step's function writes a row, then ends the step's transaction itself, as ``how`` says
+    (review 6, R6-3): raw ``commit`` or ``rollback``, ``commit_begin`` (a COMMIT, then a BEGIN, so
+    the checkpoint call runs in another open transaction), or psycopg's ``conn_commit`` or
+    ``conn_rollback``, which psycopg refuses inside a transaction block."""
+    how = p["how"]
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> int:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        if how in ("commit", "rollback"):
+            await conn.execute(how)
+        elif how == "commit_begin":
+            await conn.execute("commit")
+            await conn.execute("begin")
+        elif how == "conn_commit":
+            await conn.commit()
+        elif how == "conn_rollback":
+            await conn.rollback()
+        return 1
+
+    return await ctx.transaction("debit", debit)
+
+
+@app.task("tx_ends_sync", queue="tx")
+def tx_ends_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
+    how = p["how"]
+
+    def debit(conn: psycopg.Connection[Any]) -> int:
+        conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        if how in ("commit", "rollback"):
+            conn.execute(how)
+        elif how == "commit_begin":
+            conn.execute("commit")
+            conn.execute("begin")
+        elif how == "conn_commit":
+            conn.commit()
+        elif how == "conn_rollback":
+            conn.rollback()
+        return 1
+
+    return ctx.transaction("debit", debit)
+
+
 @app.task("tx_refused", queue="tx")
 async def tx_refused(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
     """Durable calls inside a transaction's function are refused; so is a connection in a transaction."""
