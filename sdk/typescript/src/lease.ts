@@ -2,6 +2,7 @@
 // the synchronous lease check every durable call makes.
 
 import { writeSync } from 'node:fs';
+import { url as inspectorUrl } from 'node:inspector';
 import { Worker as Thread } from 'node:worker_threads';
 
 import type pg from 'pg';
@@ -147,6 +148,7 @@ export class Leases {
       slots: this.#options.slots,
       buffer: this.#buffer,
       stuckHandler: this.#options.stuckHandler,
+      inspectorOpen: inspectorUrl() !== undefined,
     };
     const thread = new Thread(new URL(`./keeper-thread${ext}`, import.meta.url), { workerData: init, name: 'ripresa-leases' });
     this.#stopped = new Promise((resolve) => {

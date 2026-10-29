@@ -16,7 +16,7 @@ import {
   Cancelled, type ControlFlow, isControlFlow, LeaseLost, NonRetryableError, Quarantined, RipresaError, StepError, Suspended, ValueProfileError, WorkerStopping,
 } from './errors.ts';
 import { Leases } from './lease.ts';
-import { monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
+import { exitMarginMs, monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
 import { childLogger, describe, type Logger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
@@ -169,7 +169,7 @@ export class Worker implements Runtime {
         process.on('SIGINT', onSignal);
       }
       this.logger.info(
-        `worker ${this.workerId} started: queues=${this.queues.join(',')} concurrency=${this.concurrency} lease=${this.leaseMs / 1000}s connections=${this.poolSize}+1`,
+        `worker ${this.workerId} started: queues=${this.queues.join(',')} concurrency=${this.concurrency} lease=${this.leaseMs / 1000}s exit-margin=${exitMarginMs(this.leaseMs)}ms connections=${this.poolSize}+1`,
       );
       ticker = this.#tickLoop();
       await this.#claimLoop();

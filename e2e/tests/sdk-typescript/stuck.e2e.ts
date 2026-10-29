@@ -44,9 +44,32 @@ test.describe('typescript sdk: stuck handlers and late replies', () => {
       expect(summary['start/done@2']).toBe(1);
       expect(summary['end/done@1']).toBeUndefined(); // the spin never got to finish
       expect((await attempts(db, id))[0]).toMatchObject({ epoch: 1, outcome: 'lost' });
+      // The exit ran process.exit through an in-process inspector session: no port was opened.
+      expect(a.output()).not.toMatch(/Debugger listening/);
       proxy.pass();
     });
   }
+
+  test('the exit margin is 5% of the lease, at least 100 ms and at most 1 s', { timeout: 60_000 }, async ({ typescript }) => {
+    // STATUS, SDK round 3: the process exits at the local lease deadline minus this margin.
+    for (const [lease, margin] of [[1000, 100], [6000, 300], [30000, 1000]] as const) {
+      const w = await typescript.worker(['--queues', 'stuck', '--lease', String(lease), '--poll', '100'], { name: `ts-margin-${lease}` });
+      await expect.poll(() => w.output(), { timeout: 10_000 }).toMatch(new RegExp(` lease=${lease / 1000}s exit-margin=${margin}ms `));
+    }
+  });
+
+  test('with the inspector listening (--inspect), a handler blocking past its lease is killed with SIGKILL', { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    // STATUS, SDK round 3: a debugger may hold the main thread, so the exit doesn't go through it.
+    const proxy = await network.proxy();
+    const a = await typescript.worker(stuck(2000), { name: 'ts-inspected', env: { RIPRESA_DSN: proxy.url, NODE_OPTIONS: '--inspect=127.0.0.1:0' } });
+    const id = await enqueue(db, 'stuck', 'stubborn', { spinMs: 15_000 });
+    await waitForEffect(fx, id, 'start', { attempt: 1 });
+    proxy.blackhole();
+    const exit = await a.waitForExit({ timeoutMs: 15_000 });
+    expect(exit).toMatchObject({ code: null, signal: 'SIGKILL' });
+    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    proxy.pass();
+  });
 
   for (const kind of ['ignores its signal', 'blocks the event loop'] as const) {
     test(`a crashed lease thread kills the process at once while a handler ${kind}`, { timeout: 120_000 }, async ({ db, fx, typescript }) => {

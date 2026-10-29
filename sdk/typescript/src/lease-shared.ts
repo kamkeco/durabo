@@ -102,9 +102,17 @@ export function sharedBytes(slots: number): number {
   return slots * 32;
 }
 
-/** How long after the last renewal was sent user code may still run: the lease, less a margin. */
+/**
+ * The exit margin: what the exit may spend before the lease deadline, clamp(5% of the lease, 100 ms,
+ * 1 s) (STATUS, SDK round 3).
+ */
+export function exitMarginMs(leaseMs: number): number {
+  return Math.min(1000, Math.max(100, leaseMs * 0.05));
+}
+
+/** How long after the last renewal was sent user code may still run: the lease, less the exit margin. */
 export function stuckAfterUs(leaseMs: number): bigint {
-  return BigInt(Math.floor((leaseMs - Math.min(250, leaseMs / 10)) * 1000));
+  return BigInt(Math.floor((leaseMs - exitMarginMs(leaseMs)) * 1000));
 }
 
 /**
@@ -149,6 +157,8 @@ export interface KeeperInit {
   readonly slots: number;
   readonly buffer: SharedArrayBuffer;
   readonly stuckHandler: StuckHandler;
+  /** The main thread's inspector listens (--inspect): a debugger may hold it, so the exit uses SIGKILL. */
+  readonly inspectorOpen: boolean;
 }
 
 export type ToKeeper =

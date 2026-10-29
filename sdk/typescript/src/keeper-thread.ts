@@ -29,7 +29,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import pg from 'pg';
 
 import {
-  ABANDONED, ACTIVE, CANCEL_REQUESTED, DEADLINE, EXIT_LEASE_THREAD_FAILED, EXIT_STUCK_HANDLER, FINISHING, type FromKeeper, genOf, IDLE,
+  ABANDONED, ACTIVE, CANCEL_REQUESTED, DEADLINE, EXIT_LEASE_THREAD_FAILED, EXIT_STUCK_HANDLER, exitMarginMs, FINISHING, type FromKeeper, genOf, IDLE,
   type KeeperInit, LOST, markRenewed, monoUs, renewable, sharedLeases, stateOf, stuckAfterUs, SUSPENSION_GRACE_MS, type ToKeeper, transition, watched,
 } from './lease-shared.ts';
 import { isTransient, sqlstate, transientDelay } from './dberrors.ts';
@@ -52,14 +52,17 @@ const intervalMs = init.leaseMs / 3;
 const callTimeoutMs = intervalMs * 0.9;
 const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
 // A handler still running this long after the last renewal was sent could outlive the lease. The
-// margin left before the lease deadline is what exitProcess may spend.
-const marginMs = Math.min(250, init.leaseMs / 10);
+// margin left before the lease deadline, clamp(5% of the lease, 100 ms, 1 s), is what exitProcess
+// may spend.
+const marginMs = exitMarginMs(init.leaseMs);
 const stuckUs = stuckAfterUs(init.leaseMs);
 /** The steps of exitProcess: the main thread's own exit, then the inspector's, then SIGKILL. */
 const exitStepMs = Math.max(20, Math.floor(marginMs / 3));
-// Lets this thread run code in the main thread even while synchronous code blocks it (absent from
-// Node builds without the inspector: exitProcess then goes from the message to SIGKILL).
-const inspector = await import('node:inspector').catch(() => undefined);
+// Lets this thread run code in the main thread even while synchronous code blocks it, through an
+// in-process session that never opens a network port (absent from Node builds without the
+// inspector: exitProcess then goes from the message to SIGKILL). When the main thread's inspector
+// listens (--inspect), a debugger may hold the main thread: SIGKILL instead (STATUS, SDK round 3).
+const inspector = init.inspectorOpen ? undefined : await import('node:inspector').catch(() => undefined);
 const held = new Map<number, Held>();
 /** Removed leases whose handler still runs: watched until it settles, then their slot is freed. */
 const zombies = new Set<number>();
