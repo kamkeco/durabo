@@ -298,8 +298,11 @@ begin
     missed_through = coalesce(p.missed_through, s.missed_through)
   from unnest(v_plans) as p
   where s.name = p.name and s.name = any (p_names);
-  -- Fired: no longer parked.
-  delete from ripresa.schedule_parked as k where k.name = any (p_names);
+  -- Fired: no longer parked. The job took the batch's parking records before firing it; one
+  -- written since and held by another transaction is left, not waited for (E05's rule c).
+  delete from ripresa.schedule_parked as k
+  where k.name in (select p.name from ripresa.schedule_parked as p where p.name = any (p_names)
+                   order by p.name for update skip locked);
 
   return (
     select jsonb_build_object(
@@ -321,13 +324,19 @@ end $$;
 -- (ripresa.schedule_parked: passed over until a backoff of 1 s, doubling to an hour, runs out) and
 -- the error recorded in ripresa.maintenance_errors: 'parked'; failing that too, 'error'. Opens at
 -- most two exception blocks: the second only when the first fails. 40001 and 40P01 propagate.
+-- It doesn't wait for the schedule's parking record: the job took it before firing, if there was
+-- one, and one written since and held by another transaction is left. A record another
+-- transaction is inserting can't be taken beforehand, and parking's insert waits on the unique
+-- index for it, so the function runs under a 10 ms lock_timeout: that wait ends in 'error'.
 create function ripresa.schedule_failed(p_name text, p_sqlstate text, p_message text, p_now timestamptz)
 returns text
 language plpgsql
+set lock_timeout = '10ms'
 as $$
 begin
   begin
-    delete from ripresa.schedule_parked as k where k.name = p_name;
+    delete from ripresa.schedule_parked as k
+    where k.name in (select p.name from ripresa.schedule_parked as p where p.name = p_name for update skip locked);
     if p_sqlstate = '22023' and not ripresa.zone_resolves((select s.time_zone from ripresa.schedules as s where s.name = p_name)) then
       p_message := format('time_zone %s no longer resolves in PostgreSQL''s time-zone data (%s): give the schedule a zone that does, '
         || 'after ripresa.refresh_time_zones() if the data changed', quote_literal(
@@ -376,15 +385,19 @@ end $$;
 
 -- tick's schedules job, job number 50, in the shape E05 gives every job (contract, "Adding a
 -- job"): under its advisory lock, an index probe finds at most 100 due schedules after the
--- previous batch's key, locked FOR NO KEY UPDATE SKIP LOCKED; one set-based statement fires the
--- batch in one subtransaction, and only when it raises are the batch's halves retried, down to the
--- bad schedule, which is quarantined, so every other schedule keeps firing (design rule 3); one
--- that can't even be quarantined is parked, so the next calls serve the schedules after it. A
--- part is smaller than half when the scopes left couldn't take a half down to a single schedule
--- and its handling, so a call with four scopes or more always fires, quarantines or parks one. It
--- stops between batches on the wall-clock budget, and before any exception block that could take
--- it over p_subxacts (E05's one budget for the whole tick: the caller passes what is left),
--- counting every block it opens, reporting more. Its report has E05's keys and its own counters.
+-- previous batch's key, locked FOR NO KEY UPDATE SKIP LOCKED, then their run-out parking records,
+-- FOR UPDATE SKIP LOCKED, before anything is written. A schedule whose parking record another
+-- transaction holds is passed over at no scope, counted in locked, and stays due, so it never
+-- holds back the others (E05's rules c and d). One set-based statement fires the batch in one
+-- subtransaction, and only when it raises are the batch's halves retried, down to the bad
+-- schedule, which is quarantined, so every other schedule keeps firing (design rule 3); one that
+-- can't even be quarantined is parked, so the next calls serve the schedules after it. A part is
+-- smaller than half when the scopes left couldn't take a half down to a single schedule and its
+-- handling, so a call with four scopes or more always fires a schedule or reaches one's handling,
+-- which quarantines or parks it unless even parking fails. It stops between batches on the
+-- wall-clock budget, and before any exception block that could take it over p_subxacts (E05's
+-- one budget for the whole tick: the caller passes what is left), counting every block it opens,
+-- reporting more. Its report has E05's keys and its own counters.
 create function ripresa.tick_schedules(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -414,6 +427,10 @@ declare
   v_split int := 0;
   v_subxacts int := 0;
   v_more boolean := false;
+  v_held text[];
+  v_skip text[];
+  v_m int;
+  v_locked int := 0;
 begin
   if not pg_try_advisory_xact_lock(ripresa.lock_space(), 50) then
     return '{"skipped": true}'::jsonb;
@@ -436,8 +453,26 @@ begin
     v_after_due := v_dues[v_n];
     v_after_name := v_names[v_n];
 
+    -- Then the parking records firing or handling the batch may touch, before anything is written
+    -- (E05's rule c): the run-out ones, FOR UPDATE SKIP LOCKED. A schedule with a parking record
+    -- this call doesn't hold now (another transaction holds it, or wrote it since the probe) is
+    -- passed over, counted in locked, and stays due: no scope is spent on it, and the statements
+    -- that write parking records never wait for it.
+    v_held := array(select k.name from ripresa.schedule_parked as k
+                    where k.name = any (v_names) and k.until <= p_now
+                    order by k.name
+                    for update skip locked);
+    v_skip := array(select k.name from ripresa.schedule_parked as k
+                    where k.name = any (v_names) and k.name <> all (v_held));
+    if cardinality(v_skip) > 0 then
+      v_names := array(select d.name from unnest(v_names) with ordinality as d (name, i)
+                       where d.name <> all (v_skip) order by d.i);
+      v_locked := v_locked + cardinality(v_skip);
+    end if;
+    v_m := cardinality(v_names);
+
     -- One statement for the whole batch; halves, down to single schedules, only when it raises.
-    v_todo := array[1, v_n];
+    v_todo := case when v_m > 0 then array[1, v_m] else '{}' end;
     while cardinality(v_todo) > 0 loop
       v_lo := v_todo[cardinality(v_todo) - 1];
       v_hi := v_todo[cardinality(v_todo)];
@@ -469,7 +504,7 @@ begin
             else v_errors := v_errors + 1;
           end case;
         else
-          if v_lo = 1 and v_hi = v_n then
+          if v_lo = 1 and v_hi = v_m then
             v_split := v_split + 1;
           end if;
           -- The left part is processed first: half the range, or at most 2^(scopes left - 3)
@@ -501,7 +536,7 @@ begin
                            order by k.until limit 1));
   return jsonb_build_object(
       'processed', (v_counts ->> 'processed')::int, 'quarantined', v_quarantined, 'errors', v_errors,
-      'contended', v_contended, 'backpressure', v_backpressure, 'parked', v_parked,
+      'contended', v_contended, 'backpressure', v_backpressure, 'parked', v_parked, 'locked', v_locked,
       'lag_ms', case when v_oldest is not null then greatest(0, ripresa.ms_between(v_oldest, p_now)) end,
       'next_due_at', ripresa.iso(v_next), 'more', v_more, 'batches', v_batches, 'split', v_split,
       'subxacts', v_subxacts,

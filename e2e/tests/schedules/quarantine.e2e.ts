@@ -203,4 +203,86 @@ test.describe('a schedule that cannot be fired', () => {
       expect(await s.e.one('select count(*)::int as n from ripresa.schedule_parked')).toEqual({ n: 30 });
     });
   }
+
+  // An operator's cleanup of run-out parking records, left open, held the record that firing and
+  // handling a schedule delete or write: each of those statements waited for it, or failed on the
+  // caller's lock_timeout, so every call spent its four scopes on that schedule, and the healthy
+  // schedules behind it never fired, even once its row was repaired.
+  for (const [poisoned, lockTimeout] of [[false, '25ms'], [true, '0']] as const) {
+    const variant = poisoned ? 'its row still cursed, no lock_timeout' : 'its row repaired, a 25 ms lock_timeout';
+    test(`a schedule whose parking record another transaction holds is passed over at no scope (${variant}), and the others fire`, async ({ db, sessions }) => {
+      const s = await Scheduler.open(db, T0);
+      await s.e.query(
+        `select ripresa_v1.put_schedule(format('s%s', lpad(i::text, 3, '0')), '{"every_ms": 1000, "queue": "q", "task": "job"}')
+           from generate_series(1, 100) as i`,
+      );
+      await s.e.query(`
+        create function public.curse() returns trigger language plpgsql as $$
+        begin
+          if new.name = 's001' then
+            raise exception 'cursed row';
+          end if;
+          return new;
+        end $$`);
+      await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+      type Report = { fired: number; parked: number; errors: number; locked: number; subxacts: number; next_due_at: string };
+      // The job on its own, with the four scopes the runner promises it.
+      const job = async () =>
+        (await s.e.one<{ r: Report }>("select ripresa.tick_schedules(ripresa.now(), clock_timestamp() + interval '60 s', 4) as r")).r;
+      await s.advance(1000);
+      expect(await job()).toMatchObject({ parked: 1, fired: 0 });
+      if (!poisoned) await s.e.query('drop trigger curse on ripresa.schedules');
+
+      // Its parking has run out, and an operator deleting run-out parking records leaves the
+      // transaction open.
+      await s.advance(1000);
+      const cleanup = await sessions.holding('cleanup', 'delete from ripresa.schedule_parked where until <= $1', [s.now.toISOString()]);
+      await s.e.query(`set lock_timeout = '${lockTimeout}'`);
+      await s.e.query("set statement_timeout = '10s'"); // a wait would fail the call, not hang the test
+      for (const call of [1, 2, 3]) {
+        // The 99 others fire at the first call, two occurrences each; s001 stays due.
+        expect([call, await job()]).toMatchObject([call, {
+          fired: call === 1 ? 198 : 0, locked: 1, parked: 0, errors: 0, subxacts: call === 1 ? 1 : 0,
+          next_due_at: '2030-01-01T00:00:01.000000Z',
+        }]);
+      }
+      expect(await s.e.one('select count(*)::int as n from ripresa.schedules where fired = 2')).toEqual({ n: 99 });
+
+      // Free again: s001 fires, or, still cursed, is parked again with its backoff doubled.
+      await cleanup.rollback();
+      expect(await job()).toMatchObject(poisoned ? { fired: 0, parked: 1, locked: 0 } : { fired: 2, errors: 0, locked: 0 });
+      expect(await s.e.query('select name, failures from ripresa.schedule_parked')).toEqual(poisoned ? [{ name: 's001', failures: 2 }] : []);
+    });
+  }
+
+  // Nor does parking wait for a parking record another transaction is inserting, which no lock can
+  // take beforehand: parking's insert waits on the unique index for 10 ms at most, and the
+  // schedule counts as an error until that transaction ends.
+  test('parking a schedule does not wait for another transaction inserting its parking record', async ({ db, sessions }) => {
+    const s = await Scheduler.open(db, T0);
+    for (const name of ['a', 'cursed', 'd']) await s.put(name, { every_ms: 1000, queue: 'q', task: 'job' });
+    await s.e.query(`
+      create function public.curse() returns trigger language plpgsql as $$
+      begin
+        if new.name = 'cursed' then
+          raise exception 'cursed row';
+        end if;
+        return new;
+      end $$`);
+    await s.e.query('create trigger curse before update on ripresa.schedules for each row execute function public.curse()');
+    const writer = await sessions.holding(
+      'writer',
+      "insert into ripresa.schedule_parked (name, until, failures) values ('cursed', $1, 1)",
+      [new Date(Date.parse(T0) + 60_000).toISOString()],
+    );
+    await s.e.query("set statement_timeout = '10s'"); // a wait would fail the tick, not hang the test
+
+    await s.advance(1000);
+    expect((await s.tick()).report).toMatchObject({ fired: 2, quarantined: 0, parked: 0, errors: 1 });
+    // That record parks it once committed: passed over while the others fire.
+    await writer.commit();
+    await s.advance(1000);
+    expect((await s.tick()).report).toMatchObject({ fired: 2, parked: 0, errors: 0 });
+    expect((await s.list()).map((x) => [x.name, x.fired])).toEqual([['a', '2'], ['cursed', '0'], ['d', '2']]);
+  });
 });
