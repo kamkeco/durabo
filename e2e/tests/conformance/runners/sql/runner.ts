@@ -298,14 +298,34 @@ export class SqlRunner {
     try {
       const payload = encodeTagged(command.payload ?? null, 'payload') ?? 'null';
       const options = encodeTagged(command.options ?? {}, 'options') ?? '{}';
-      const { rows } = await this.pool.query<{ task_id: string; created: boolean }>(
-        'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)',
-        [command.queue, command.task, payload, options]);
+      const send = async (client: pg.Pool | pg.PoolClient): Promise<Array<{ task_id: string; created: boolean }>> => (await client.query<{ task_id: string; created: boolean }>(
+        'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [command.queue, command.task, payload, options])).rows;
+      const rows = command.transaction === undefined ? await send(this.pool) : await this.inCallerTransaction(command.transaction, send);
       this.protocol.emit({ event: 'enqueued', id: command.id, task_id: rows[0]!.task_id, created: rows[0]!.created });
     } catch (error) {
       // Input the value profile excludes: refused here (no JSON form) or by the engine (class 22).
       if (!(error instanceof ValueProfileError) && !sqlstate(error)?.startsWith('22')) throw error;
       this.protocol.emit({ event: 'rejected', id: command.id, error: 'value_profile', message: (error as Error).message });
+    }
+  }
+
+  /**
+   * A producer call inside a transaction its caller owns (review F12): the caller's own connection,
+   * begun and ended by the caller, the call made on it, and no retry inside it (contract section 6,
+   * item 17). Ends with `end`, or rolls back when the call failed.
+   */
+  async inCallerTransaction<R>(end: 'commit' | 'rollback', work: (client: pg.PoolClient) => Promise<R>): Promise<R> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('begin');
+      const out = await work(client);
+      await client.query(end);
+      return out;
+    } catch (error) {
+      await client.query('rollback').catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
   }
 

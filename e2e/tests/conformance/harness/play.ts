@@ -196,6 +196,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       } else {
         reply = await runnerFor(a.via).request({
           type: 'enqueue', queue: task.queue, task: task.task, payload: toPlain(task.payload), ...(task.options === null ? {} : { options: toPlain(task.options) }),
+          ...(typeof a.transaction === 'string' ? { transaction: a.transaction } : {}),
         }, awaitMs);
       }
       if (expect.rejected !== undefined) {

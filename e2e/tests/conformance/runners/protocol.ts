@@ -33,7 +33,7 @@ export interface StartCommand {
 
 export type Command =
   | StartCommand
-  | { type: 'enqueue'; id: number; queue: string; task: string; payload?: unknown; options?: Record<string, unknown> }
+  | { type: 'enqueue'; id: number; queue: string; task: string; payload?: unknown; options?: Record<string, unknown>; transaction?: 'commit' | 'rollback' }
   | { type: 'cancel'; id: number; task_id: string }
   | { type: 'continue'; id: number }
   | { type: 'stop'; id: number };

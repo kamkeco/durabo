@@ -14,7 +14,7 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 | Command | Fields | Answer |
 |---|---|---|
 | `start` | `protocol` (1), `database_url`, `worker`, `handlers` | `ready`, or `fatal` and exit |
-| `enqueue` | `id`, `queue`, `task`, `payload`, `options` | `enqueued` or `rejected`, with the same `id` |
+| `enqueue` | `id`, `queue`, `task`, `payload`, `options`, `transaction` | `enqueued` or `rejected`, with the same `id` |
 | `cancel` | `id`, `task_id` | `cancel_result` with the same `id` |
 | `continue` | `id` of a kill point | nothing: the runner goes on from that kill point |
 | `stop` | `id` | `stopped` with the same `id`, then exit with code 0 |
@@ -32,6 +32,8 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 `handlers` maps each task name to its instruction list (scenario-format.md, "Handlers"). Answer `{"event": "ready", "runner": "<name>", "protocol": 1, "supports": ["step", "sleep", ...]}` once the worker is polling. `supports` lists the instruction kinds the runner maps; the suite fails a scenario that uses one the runner doesn't.
 
 **`enqueue`** goes through the SDK's producer API. `payload` and `options` are in the tagged value encoding (scenario-format.md, "Values"); option names are the contract's (`delay_ms`, `run_at`, `priority`, `max_attempts`, `retry`, `idempotency_key`, `headers`, `deadlines`), each mapped to the SDK's own way of saying it. Answer `{"event": "enqueued", "id", "task_id", "created"}`, or `{"event": "rejected", "id", "error": "value_profile", "message"}` when the SDK or the engine refused the value (SQLSTATE class 22, or the SDK's own value-profile error).
+
+With **`transaction`** (`commit` or `rollback`), the runner plays an application that owns a transaction: it opens one on a connection of its own, hands it to the SDK's producer API (Python: the caller's connection; TypeScript: the caller's client), makes the call, then commits or rolls back itself, and answers with the task id the call returned. The SDK neither commits nor retries inside a caller's transaction (contract section 6, item 17).
 
 **`cancel`** goes through the SDK's producer API: `{"event": "cancel_result", "id", "status"}` with the engine's status.
 

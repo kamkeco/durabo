@@ -94,7 +94,7 @@ Durations (`delay_ms`, and the `*_ms` options and deadlines) are milliseconds, m
 | `hold_call` | `runner`, `call`, `timeout_ms` | the recording proxy holds the runner's next such call, unsent, with everything after it on that connection; waits until the call arrives. A deterministic gate on calls a runner makes on its own schedule, such as `renew` |
 | `release_call` | `runner` | send the held calls on |
 | `corrupt` | `task`, `payload` or `checkpoint` (`seq`, `kind`, `name`, `value`) | write a value the engine would refuse straight into the task's stored row (raw JSON text), dropping any CHECK constraint that would stop it, in the test's own database only: a malformed stored row for a runner to meet |
-| `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `expect` | enqueue a task. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
+| `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `transaction` (with a runner: `commit` or `rollback`), `expect` | enqueue a task. With `transaction`, the runner makes the call inside a transaction its caller owns, then commits or rolls it back. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
 | `cancel` | `task`, `via`, `expect` (the status) | cancel a task |
 | `resume_task` | `task` | an administrator's `resume` |
 | `await_kill_point` | `runner`, `point`, `task`, `op`, `name`, `attempt`, `timeout_ms` | wait until the runner reports that kill point, and hold it there (`name` tells a group's steps apart) |

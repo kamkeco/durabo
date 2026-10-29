@@ -154,6 +154,17 @@ const defects: Record<string, new () => SqlRunner> = {
       super.launch({ ...row, payload: JSON.stringify(JSON.parse(row.payload)) }, giveBack);
     }
   },
+  /** Makes a caller's producer call on a connection of its own, outside the caller's transaction (review F12). */
+  'own-connection-enqueue': class extends SqlRunner {
+    override async inCallerTransaction<R>(_end: 'commit' | 'rollback', work: (client: pg.PoolClient) => Promise<R>): Promise<R> {
+      const client = await this.pool.connect();
+      try {
+        return await work(client);
+      } finally {
+        client.release();
+      }
+    }
+  },
   /** Ignores step timeouts: a body that never returns holds its step until the attempt stops (review F12). */
   'no-step-timeout': class extends SqlRunner {
     override timed<R>(_timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>) {
