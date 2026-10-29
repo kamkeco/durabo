@@ -41,16 +41,23 @@ test.describe('recovery', () => {
         [leases.map((l) => l.task_id)],
       ))[0]?.n;
     await expect.poll(lost, { timeout: 30_000 }).toBe('3');
-    const ticks = ticker.lines
-      .map((l) => /^tick \d+ (\[.*\])$/.exec(l.text)?.[1])
-      .filter((j): j is string => j !== undefined)
-      .flatMap((j) => JSON.parse(j) as { started: string; ended: string }[])
-      .map((t) => ({ started: Date.parse(t.started), ended: Date.parse(t.ended) }));
+    const attempts = await db.query<{ task_id: string; started: Date; ended: Date }>(
+      'select task_id, started_at as started, ended_at as ended from ripresa.attempts where task_id = any ($1) and epoch = 1',
+      [leases.map((l) => l.task_id)],
+    );
+    const parsed = () =>
+      ticker.lines
+        .map((l) => /^tick \d+ (\[.*\])$/.exec(l.text)?.[1])
+        .filter((j): j is string => j !== undefined)
+        .flatMap((j) => JSON.parse(j) as { started: string; ended: string }[])
+        .map((t) => ({ started: Date.parse(t.started), ended: Date.parse(t.ended) }));
+    // The ticker prints a tick once it has returned, so the line of the tick that reaped the last
+    // lease can arrive after the reaping is visible in the database.
+    const lastEnded = Math.max(...attempts.map((a) => a.ended.getTime()));
+    await expect.poll(() => parsed().some((t) => t.ended >= lastEnded), { timeout: 10_000 }).toBe(true);
+    const ticks = parsed();
     for (const l of leases) {
-      const { started, ended } = await db.one<{ started: Date; ended: Date }>(
-        'select started_at as started, ended_at as ended from ripresa.attempts where task_id = $1 and epoch = 1',
-        [l.task_id],
-      );
+      const { started, ended } = attempts.find((a) => a.task_id === l.task_id) as { started: Date; ended: Date };
       const expiry = l.lease_expires_at.getTime();
       const first = ticks.find((t) => t.started >= expiry);
       expect(first).toBeDefined();
