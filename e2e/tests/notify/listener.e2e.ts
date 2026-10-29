@@ -218,6 +218,36 @@ test('S2: a wake_arm that fails gives back the keys it took; a wake_release that
   expect(c.take(ch1)).toEqual({ work: false, handover: true });
 });
 
+test('N3: the SKIP LOCKED test gives up after 100 locked rows and reports locked, without the plain read', async ({ db }) => {
+  const { e, ch } = await setup(db);
+  const w = await WakeListener.open(db, Q, [ch]);
+  const items = Array.from({ length: 1000 }, (_, i) => ({ queue: 'q', task: 'job', payload: { i } }));
+  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+  // An open transaction locks every ready row (a bulk cancellation, say).
+  const l = await db.session();
+  await l.query('begin');
+  await l.query("select count(*) from (select 1 from ripresa.tasks where state = 'ready' for no key update) as x");
+  expect(await w.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'locked' }]);
+  // What one check reads: the rows its index scans fetch from ripresa.tasks (PostgreSQL counts them
+  // on each index), from the backend's pending counts, compared inside one transaction block.
+  const fetched = async () =>
+    (
+      await w.client.query<{ n: number }>(
+        "select coalesce(sum(pg_stat_get_xact_tuples_fetched(i.indexrelid)), 0)::int as n from pg_index as i where i.indrelid = 'ripresa.tasks'::regclass",
+      )
+    ).rows[0]?.n ?? 0;
+  await w.client.query('begin');
+  const before = await fetched();
+  expect(await w.check([ch])).toEqual([{ channel: ch, state: 'locked' }]);
+  const read = (await fetched()) - before;
+  await w.client.query('commit');
+  console.log(`a check over 1,000 locked ready rows read ${read} task rows`);
+  // About 100 candidates and 100 lock probes; a test that walked every locked row would read 1,000.
+  expect(read).toBeLessThan(400);
+  await l.query('rollback');
+  expect(await w.check([ch])).toEqual([{ channel: ch, state: 'work' }]);
+});
+
 test('wake_arm, wake_check and wake_release validate their input', async ({ db }) => {
   const work = JSON.stringify(Q);
   const cases: [string, unknown[], string][] = [

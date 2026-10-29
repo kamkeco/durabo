@@ -90,8 +90,10 @@ end $$;
 -- claim's own predicate, over the ready tasks of the unpaused queues of the work set (p_shards,
 -- p_queues, p_tasks, p_versions: one entry per (queue, task, version), with its shard) in this
 -- shard. Every statement starts after the caller's key.
---   The test: a ready row, FOR NO KEY UPDATE SKIP LOCKED: 'work' (the row stays locked until the
---   call's transaction ends, like a claim that rolls back).
+--   The test: the rows in index order, each tried FOR NO KEY UPDATE SKIP LOCKED. The first it
+--   locks: 'work' (the row stays locked until the call's transaction ends, like a claim that rolls
+--   back). After 100 rows it couldn't lock (other transactions hold them, or they are no longer
+--   ready): 'locked', at once, as a claim gives up after 100 heads.
 --   The check, after a test that locked nothing: a plain read of committed state, a statement of
 --   its own. A ready row, locked or not: 'locked'. None: 'empty'.
 create function ripresa.wake_test(
@@ -100,20 +102,29 @@ returns text
 language plpgsql
 as $$
 declare
+  v_skipped int := 0;
   v_paused boolean;
+  r record;
 begin
   for i in 1 .. cardinality(p_shards) loop
     continue when p_shards[i] <> p_shard;
     select q.paused into v_paused from ripresa.queues as q where q.name = p_queues[i];
     continue when not found or v_paused;
-    perform 1 from ripresa.tasks as t
-    where t.state = 'ready' and t.queue = p_queues[i] and t.task = p_tasks[i]
-      and t.handler_version = p_versions[i]
-    limit 1
-    for no key update skip locked;
-    if found then
-      return 'work';
-    end if;
+    for r in
+      select t.id from ripresa.tasks as t
+      where t.state = 'ready' and t.queue = p_queues[i] and t.task = p_tasks[i]
+        and t.handler_version = p_versions[i]
+      order by t.claim_rank, t.run_at, t.id
+    loop
+      perform 1 from ripresa.tasks as t where t.id = r.id and t.state = 'ready' for no key update skip locked;
+      if found then
+        return 'work';
+      end if;
+      v_skipped := v_skipped + 1;
+      if v_skipped >= 100 then
+        return 'locked';
+      end if;
+    end loop;
   end loop;
   for i in 1 .. cardinality(p_shards) loop
     continue when p_shards[i] <> p_shard;
