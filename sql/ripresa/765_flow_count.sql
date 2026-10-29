@@ -245,5 +245,5 @@ begin
     end if;
   end loop;
   -- Passes left: past the tenth queue, or a row put_queue holds.
-  o_more := exists (select 1 from ripresa.flow_establish as f);
+  o_more := (select f.queue from ripresa.flow_establish as f order by f.queue limit 1) is not null;
 end $$;

@@ -11,10 +11,12 @@
 -- step of each establishing pass of an admission count (765_flow_count.sql), and folds each queue's
 -- outstanding-count rows into one.
 
--- Where the visit of the limits stopped: the last limit id done, -1 to start over.
+-- Where the visit of the limits stopped: the last limit id done, -1 to start over; and where the
+-- fold of the count rows stopped: the last queue done, '' to start over.
 create table ripresa.flow_sweep (
   one boolean primary key default true check (one),
-  after_key bigint not null default -1
+  after_key bigint not null default -1,
+  fold_after text not null default ''
 );
 insert into ripresa.flow_sweep default values;
 
@@ -28,7 +30,7 @@ declare
 begin
   update ripresa.tasks as t set
     state = 'ready', run_at = p_now,
-    held_by = case when exists (select 1 from ripresa.flow_keys as k where k.id = t.held_by) then t.held_by end
+    held_by = (select k.id from ripresa.flow_keys as k where k.id = t.held_by)
   where t.id = any (p_ids) and t.state = 'held';
   get diagnostics v_n = row_count;
   return v_n;
@@ -86,20 +88,23 @@ begin
 end $$;
 
 -- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
--- at once. Returns the rows removed.
+-- at once: up to 100 queues a call, from where the last call stopped. Returns the rows removed.
 create function ripresa.flow_fold_counts() returns int
 language plpgsql
 as $$
 declare
-  v_queue text := '';
+  v_queue text := (select s.fold_after from ripresa.flow_sweep as s where s.one);
   v_rows tid[];
   v_sum bigint;
   v_folded int := 0;
 begin
-  loop
+  for i in 1 .. 100 loop
     select c.queue into v_queue from ripresa.flow_counts as c where c.queue > v_queue
     order by c.queue limit 1;
-    exit when not found;
+    if not found then
+      v_queue := '';
+      exit;
+    end if;
     if (select count(*) from (select 1 from ripresa.flow_counts as c where c.queue = v_queue limit 2) as x) > 1 then
       select array_agg(x.ctid), sum(x.n) into v_rows, v_sum from (
         select c.ctid, c.n from ripresa.flow_counts as c where c.queue = v_queue
@@ -111,12 +116,15 @@ begin
       end if;
     end if;
   end loop;
+  update ripresa.flow_sweep as s set fold_after = v_queue where s.one;
   return v_folded;
 end $$;
 
+-- Every statement probes by id or an index head, on generic plans (contract section 8, rule g).
 create function ripresa.tick_flow(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(40, 'flow', p_subxacts, true, p_now, '{"admitted": 0}');
@@ -170,8 +178,8 @@ begin
           v_items := v_items || array(
             select row(h.run_at, h.id, null)::ripresa.tick_item from ripresa.tasks as h
             where h.state = 'held' and h.held_by = v_key
-              and (v_clear or not exists (select 1 from ripresa.tick_deferrals as d
-                                          where d.job = 40 and d.task_id = h.id))
+              and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
+                               where d.job = 40 and d.task_id = h.id) is null)
             order by h.claim_rank, h.run_at, h.id
             limit v_room
             for no key update skip locked);
