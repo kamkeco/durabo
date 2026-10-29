@@ -54,6 +54,8 @@
 (*                  works, and unlocks after its task (ArmedMeansIdle)     *)
 (*   "recheckhandover" the sentinel hands over only when its recheck      *)
 (*                  found work, not after a notification (NoLostWakeup)    *)
+(*   "coverlate"    a worker probes the arm first and takes the cover key  *)
+(*                  after, so a sentinel may check before it (NoLostWakeup)*)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -69,7 +71,7 @@ ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
                     "producerexclusive", "producerwaits", "workerwaits",
-                    "keeparmed", "recheckhandover"}
+                    "keeparmed", "recheckhandover", "coverlate"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -173,10 +175,12 @@ Arm(w) ==
 \* After a failed arm, first pg_try_advisory_lock_shared on the cover key,
 \* kept while sleeping covered. (It fails only during a sentinel's
 \* momentary check, folded into HandOver; the worker would back off.)
+\* "coverlate" probes the arm here instead, and takes the cover in Probe.
 Cover(w) ==
     /\ wpc[w] = "cover"
-    /\ covered' = covered \cup {w}
-    /\ SetPC(w, "probe")
+    /\ IF Variant = "coverlate"
+       THEN covered' = covered /\ SetPC(w, IF armHolder # NoOne THEN "probe" ELSE "claim")
+       ELSE covered' = covered \cup {w} /\ SetPC(w, "probe")
     /\ UNCHANGED <<listening, inbox, armHolder, work>> /\ UNCHANGED pvars
 
 \* Then pg_try_advisory_lock_shared on the arm key, unlocked at once when it
@@ -186,9 +190,9 @@ Cover(w) ==
 \* only producers hold the key: drop the cover, back off, claim again.
 Probe(w) ==
     /\ wpc[w] = "probe"
-    /\ IF armHolder # NoOne
-       THEN covered' = covered /\ SetPC(w, "sleep")
-       ELSE covered' = covered \ {w} /\ SetPC(w, "claim")
+    /\ CASE Variant = "coverlate" -> covered' = covered \cup {w} /\ SetPC(w, "sleep")
+         [] armHolder # NoOne -> covered' = covered /\ SetPC(w, "sleep")
+         [] OTHER -> covered' = covered \ {w} /\ SetPC(w, "claim")
     /\ UNCHANGED <<listening, inbox, armHolder, work>> /\ UNCHANGED pvars
 
 \* A claim whose snapshot is taken after the arm returned. Work found:
