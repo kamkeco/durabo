@@ -21,6 +21,11 @@ const cases = [
   { defect: 'always-retryable', what: 'reports non-retryable errors as retryable', scenario: 'retries/non-retryable', reads: /is scheduled, not failed/ },
   { defect: 'no-release', what: 'keeps running tasks claimed on shutdown', scenario: 'shutdown/release-running-task', reads: /is running, not ready/ },
   { defect: 'double-complete', what: 'completes an attempt twice', scenario: 'lifecycle/two-steps', reads: /complete sent for t1@1 after the runner was told the attempt had ended/ },
+  {
+    defect: 'late-double-complete', what: 'completes an attempt again a second after the task succeeded', scenario: 'lifecycle/two-steps',
+    reads: /complete sent for t1@1 after the runner was told the attempt had ended/,
+  },
+  { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/ },
   { defect: 'stale-checkpoint', what: 'writes after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended/ },
   { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },

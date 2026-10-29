@@ -48,11 +48,13 @@ With **`transaction`** (`commit` or `rollback`), the runner plays an application
 | `effect` | `task_id`, `attempt`, `op`, `name` | a step's body ran: the stand-in for an external side effect |
 | `op_rejected` | `task_id`, `attempt`, `op`, `error`, `message` | an instruction marked `rejected` was refused, as it should be |
 | `op_accepted` | `task_id`, `attempt`, `op` | an instruction marked `rejected` was accepted: a conformance failure |
-| `handler_done` | `task_id`, `attempt`, `outcome` | a handler run ended |
+| `handler_done` | `task_id`, `attempt`, `outcome` | an attempt ended: the runner sends nothing more for it |
 | `enqueued`, `rejected`, `cancel_result`, `stopped` | `id`, ... | answers to commands |
 | `fatal` | `message` | the runner can't go on |
 
 `attempt` is the claim's epoch. `op` is the instruction's index in its handler's list (from 0), not the durable sequence number. `handler_done`'s `outcome` is one of `completed`, `failed`, `suspended`, `lease_lost`, `cancelled`, `released`, `quarantined` and `aborted` (the runner itself failed).
+
+Report `handler_done` exactly once for **every attempt a claim hands the runner**, a task given back without running included (`released`), and only once every call of the attempt has been answered or abandoned (the observer's `attempt_ended`). The suite relies on it: when a script is over, it waits until each live runner has reported `handler_done` for every attempt it started, then stops the runner and waits for it to exit, and only then reads the record (review N1; scenario-format.md, "Script"). An attempt with no `handler_done` fails the scenario, and so does a call the runner sends for an attempt after the answer that ended it.
 
 ## Connections
 

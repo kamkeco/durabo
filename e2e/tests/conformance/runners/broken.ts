@@ -79,6 +79,31 @@ const defects: Record<string, new () => SqlRunner> = {
       return rows;
     }
   },
+  /**
+   * Sends every complete twice, the second a second after the first was answered ok: long after the
+   * task shows succeeded, so only a suite that lets every attempt end before it reads the record
+   * sees it (review N1).
+   */
+  'late-double-complete': class extends SqlRunner {
+    override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      const rows = await super.call<R>(sql, args);
+      if (sql.includes('ripresa_v1.complete')) {
+        await new Promise((r) => setTimeout(r, 1000));
+        await super.call<R>(sql, args);
+      }
+      return rows;
+    }
+  },
+  /** Never reports handler_done, so the suite can't tell when an attempt will send nothing more (review N1). */
+  'no-handler-done': class extends SqlRunner {
+    constructor() {
+      super();
+      const emit = this.protocol.emit.bind(this.protocol);
+      this.protocol.emit = (e) => {
+        if (e.event !== 'handler_done') emit(e);
+      };
+    }
+  },
   /** Writes one more checkpoint after it was told lease_lost (review F6). */
   'stale-checkpoint': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {

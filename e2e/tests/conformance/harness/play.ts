@@ -109,9 +109,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   }
 
   // Kill points the script waits for, in script order. A reported kill point is held by the first
-  // unclaimed one it matches; every other kill point is answered at once.
+  // unclaimed one it matches; every other kill point is answered at once, and so is every kill
+  // point once the script is over.
   const armed = scenario.script.flatMap((action, index) => (action.do === 'await_kill_point' ? [{ index, action, event: undefined as RunnerEvent | undefined }] : []));
+  let over = false;
   const policy: HoldPolicy = (runner, event) => {
+    if (over) return 'continue';
     for (const slot of armed) {
       const a = slot.action;
       if (slot.event !== undefined || (a.runner !== undefined && a.runner !== runner.label) || a.point !== event.point) continue;
@@ -147,6 +150,62 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     const { rows } = await session.query<{ state: string }>('select state from ripresa.tasks where id = $1', [id]);
     return rows[0]?.state ?? 'deleted';
   };
+  /** A graceful stop: `stopped`, then exit code 0 (runner-protocol.md, "Commands"). */
+  const stopGracefully = async (runner: RunnerProcess): Promise<void> => {
+    const reply = await runner.request({ type: 'stop' }, awaitMs);
+    if (reply.event !== 'stopped') throw new Error(`the runner answered ${JSON.stringify(reply)}, not stopped`);
+    const exit = await runner.proc.waitForExit({ timeoutMs: awaitMs });
+    if (exit.code !== 0) throw new Error(`the runner exited with ${JSON.stringify(exit)}, not code 0`);
+  };
+  /**
+   * The attempts `runner` started that it hasn't reported handler_done for: every task a claim it
+   * sent answered with (unless the script withheld that reply), and every attempt its events name.
+   */
+  const unended = (runner: RunnerProcess): string[] => {
+    const app = `conformance-${runner.label}`;
+    const started = new Set<string>();
+    for (const call of recording.calls) {
+      const result = call.results.at(-1);
+      if (call.app !== app || !call.done || call.replyLost === true || call.error !== undefined || call.rolledBack === true || result === undefined) continue;
+      if (!/ripresa_v1"?\s*\.\s*"?claim\b/i.test(call.sql)) continue;
+      const [id, epoch] = ['task_id', 'epoch'].map((c) => result.columns.indexOf(c)) as [number, number];
+      if (id >= 0 && epoch >= 0) for (const row of result.rows) started.add(`${row[id]}@${row[epoch]}`);
+    }
+    for (const e of runner.events) if (e.task_id !== undefined && e.attempt !== undefined) started.add(`${e.task_id}@${e.attempt}`);
+    for (const e of runner.events) if (e.event === 'handler_done') started.delete(`${e.task_id}@${e.attempt}`);
+    return [...started];
+  };
+  /**
+   * The script is over (review N1): the suite lets go of everything it held (a paused runner, held
+   * calls, kill points) and waits, as long as an await, until each live runner has reported
+   * handler_done for every attempt it started, then stops it gracefully and waits for it to exit.
+   * Whatever a runner sends late, such as a second complete after the task already shows
+   * succeeded, is then in the record the audit reads. Returns what went wrong.
+   */
+  const settle = async (): Promise<string[]> => {
+    over = true;
+    const live = [...runners.values()].map(({ runner }) => runner).filter((runner) => runner.proc.running);
+    for (const runner of live) {
+      if (runner.proc.paused) runner.proc.resume();
+      recording.releaseCalls(`conformance-${runner.label}`);
+      runner.redecide();
+      runner.continueAll();
+    }
+    const deadline = Date.now() + awaitMs;
+    while (live.some((runner) => unended(runner).length > 0) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    const out: string[] = [];
+    for (const runner of live) {
+      const open = unended(runner);
+      for (const key of open) {
+        const [id, epoch] = key.split('@') as [string, string];
+        out.push(`runner ${runner.label} never reported handler_done for ${aliases.get(id) ?? id} attempt ${epoch} within ${awaitMs} ms of the script's end; `
+          + 'a runner reports it for every attempt it starts, once it will send nothing more for it (runner-protocol.md, "Events")');
+      }
+      if (open.length > 0) continue; // a stop would release its task: it is killed instead
+      await stopGracefully(runner).catch((error: Error) => out.push(`runner ${runner.label} didn't stop gracefully at the script's end: ${error.message}`));
+    }
+    return out;
+  };
 
   const actions: Record<string, (a: JsonObject) => Promise<void>> = {
     start: async (a) => {
@@ -165,11 +224,9 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (missing.length > 0) throw new Error(`runner ${options.runner.name} doesn't support ${missing.join(', ')}`);
     },
     stop: async (a) => {
-      const runner = runnerFor(a.runner);
-      const reply = await runner.request({ type: 'stop' }, awaitMs);
-      if (reply.event !== 'stopped') throw new Error(`stop: the runner answered ${JSON.stringify(reply)}, not stopped`);
-      const exit = await runner.proc.waitForExit({ timeoutMs: awaitMs });
-      if (exit.code !== 0) throw new Error(`stop: the runner exited with ${JSON.stringify(exit)}, not code 0`);
+      await stopGracefully(runnerFor(a.runner)).catch((error: Error) => {
+        throw new Error(`stop: ${error.message}`);
+      });
     },
     kill: async (a) => runnerFor(a.runner).kill(),
     pause: async (a) => runnerFor(a.runner).proc.pause(),
@@ -347,21 +404,23 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     },
   };
 
+  let failed = false;
   for (const [k, action] of scenario.script.entries()) {
     try {
       await actions[String(action.do)]!(action);
     } catch (error) {
       problems.push(`script step ${k} (${canonical(action)}): ${(error as Error).message}`);
+      failed = true;
       break;
     }
   }
-  if (recording.clockError !== undefined) problems.push(`the proxy could not set the clock: ${recording.clockError}`);
-  for (const what of recording.unsupported) problems.push(`the runner sent traffic the recording proxy can't record: ${what}`);
-
   if (locker !== undefined) await locker.query('rollback').catch(() => {});
+  if (!failed) problems.push(...(await settle()));
   // Freeze the record: no runner may write while it is read.
   for (const { runner } of runners.values()) await runner.kill();
   await recording.close();
+  if (recording.clockError !== undefined) problems.push(`the proxy could not set the clock: ${recording.clockError}`);
+  for (const what of recording.unsupported) problems.push(`the runner sent traffic the recording proxy can't record: ${what}`);
 
   const effects: Effect[] = [...runners.values()]
     .flatMap(({ runner }) => runner.events.filter((e) => e.event === 'effect'))
