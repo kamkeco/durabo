@@ -379,4 +379,32 @@ NoCrossWait ==
 \* transaction's NOTIFYs per channel), plus at most one handover.
 ArmedMeansIdle == armHolder # NoOne => wpc[armHolder] \in {"recheck", "sleep"}
 
+(* ---------------- reachability witnesses ---------------- *)
+(* scripts/check-tla.sh checks each alone on a correct config and expects  *)
+(* it violated: the model reaches the situation it names.                  *)
+
+\* A worker asleep on the arm.
+NeverArmedSleep == ~\E w \in Workers : wpc[w] = "sleep" /\ armHolder = w
+
+\* A sentinel woken by a producer's notification.
+NeverWoken == \A w \in Workers : wpc[w] # "disarm"
+
+\* A busy period: a producer decided, without notifying, while a worker works.
+NeverBusySilent ==
+    ~\E p \in Producers : ppc[p] = "decided" /\ ~pnotify[p] /\ \E w \in Workers : wpc[w] = "busy"
+
+\* A worker's arm refused because producers hold the key: it will back off.
+NeverArmRefused ==
+    ~\E w \in Workers : wpc[w] = "cover" /\ shared # {} /\ armHolder = NoOne
+
+\* A producer whose snapshot predates the arm notified anyway.
+NeverNotifiedPastSnapshot ==
+    ~\E p \in Producers : ppc[p] = "decided" /\ pnotify[p] /\ ~psnap[p] /\ Iso # "rc"
+
+\* A covered sleeper.
+NeverCovered == ~\E w \in Workers : wpc[w] = "sleep" /\ w \in covered
+
+\* A sentinel about to hand over to covered sleepers.
+NeverHandedOver == ~\E w \in Workers : wpc[w] \in {"handover", "disarm"} /\ covered # {}
+
 =============================================================================
