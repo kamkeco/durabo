@@ -34,9 +34,11 @@ interface Claimed {
   lease_token: string;
   task: string;
   payload: string;
-  /** ISO 8601, as jsonb writes it: the post-lock time the lease was computed from (ws/hot-path), or null. */
+  /** ISO 8601, as jsonb writes it: the post-lock time the lease was computed from, or null from an engine without it. */
   now: string | null;
   lease_expires_at: string;
+  /** The claim gave up on heads another transaction held: claim again at once. */
+  more: boolean;
 }
 
 export interface Running {
@@ -354,17 +356,20 @@ export class SqlRunner {
       const queue = this.options.queues[turn++ % this.options.queues.length]!;
       const sent = Date.now();
       // `now` and `lease_expires_at` go through to_jsonb, which writes ISO 8601 whatever the
-      // session's DateStyle, and gives null for `now` until the engine returns that column.
+      // session's DateStyle (an engine without the `now` column gives null there).
       const { rows } = await this.pool.query<Claimed>(
         `select c.task_id, c.epoch::text as epoch, c.lease_token, c.task, c.payload, j ->> 'now' as now,
-                j ->> 'lease_expires_at' as lease_expires_at
+                j ->> 'lease_expires_at' as lease_expires_at, c.more
            from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
       // A claim reply that took more than half the lease to arrive is given back without running
       // the task (STATUS, SDK lease safety); so is one that arrives once the worker is stopping.
       const late = Date.now() - sent > this.options.lease_ms / 2;
       for (const row of rows) this.launch(row, late || this.stopping);
-      return rows.length === 0 ? this.options.poll_ms : 0;
+      // Rows with more = true: the claim gave up on heads others held, so claim again at once for
+      // the slots still free (contract section 6, item 3). This runner does after any claim that got work.
+      if (rows.some((r) => r.more)) return 0;
+      return rows.length > 0 ? 0 : this.options.poll_ms;
     });
   }
 
@@ -751,8 +756,8 @@ export class SqlRunner {
 
   /**
    * The claim's database time, which decides whether a replayed sleep is over (T8): the claim's
-   * `now` column, the post-lock time its lease was computed from, once the engine returns it
-   * (ws/hot-path); until then the lease's expiry less the lease the claim asked for.
+   * `now` column, the post-lock time its lease was computed from (contract section 6, item 5); from
+   * an engine without it, the lease's expiry less the lease the claim asked for.
    */
   claimTime(row: Claimed): bigint {
     const at = row.now !== null ? micros(row.now) : micros(row.lease_expires_at);
