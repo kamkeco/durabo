@@ -11,7 +11,7 @@ const CAPS = [
 ];
 
 test.describe('input checks of waits and child workflows', () => {
-  test('a child list that is empty, nested, null-holding or repeating is invalid input', async ({ db }) => {
+  test('a child list that is empty, over 1,000 long, nested, null-holding or repeating is invalid input', async ({ db }) => {
     const e = await Engine.open(db);
     await e.enqueue('q', 'parent', {});
     const p = await e.claimOne('q', { caps: CAPS });
@@ -19,7 +19,9 @@ test.describe('input checks of waits and child workflows', () => {
     const b = (await spawn(e, p, 1, 's1', 'child', {})).child_id as string;
     const call = (children: string) =>
       sqlError(e.query(`select * from ripresa_v1.wait_tasks($1, $2, $3, 2, 'w', ${children}, 'all')`, [p.task_id, p.epoch, p.lease_token]));
-    for (const children of [`'{}'::uuid[]`, `array[['${a}', '${b}']]::uuid[]`, `array['${a}', null]::uuid[]`, `array['${a}', '${a}']::uuid[]`]) {
+    // A wait covers at most 1,000 tasks, which bounds what its resolution records in one transaction.
+    const over = `(select array_agg(gen_random_uuid()) from generate_series(1, 1001))`;
+    for (const children of [`'{}'::uuid[]`, over, `array[['${a}', '${b}']]::uuid[]`, `array['${a}', null]::uuid[]`, `array['${a}', '${a}']::uuid[]`]) {
       expect(await call(children)).toMatchObject({ code: '22023', message: expect.stringMatching(/^children: /) });
     }
     expect((await waitTasks(e, p, 2, 'w', [a, b])).status).toBe('waiting');

@@ -3,8 +3,10 @@
 -- batches locked with SKIP LOCKED and processed by set-based statements, each writing at most 300
 -- rows, every row counted, those the triggers write included (a cancelled child's parent, its wait
 -- and checkpoint, a parent wait the cancellation resolves): no subtransaction per row or per batch.
--- The one exception is a single cancellation that resolves its parent's child wait, whose recorded
--- rows (up to 1,000) can't be split: it runs as a batch of its own. They never wait for a row
+-- The one exception is a cancellation that resolves its parent's child wait: the child's final
+-- transition and the resolution its trigger performs are one unit, which records up to 1,000 rows
+-- (a wait covers at most 1,000 tasks) and writes at most 1,008 in all; it runs alone in its batch,
+-- the fallback's included, even above 300 (contract section 9). They never wait for a row
 -- lock: every row a batch writes, including the parent a cancelled child's final transition
 -- writes, is locked SKIP LOCKED first, and a row another transaction holds is skipped before the
 -- batch's limit counts it, so held work never starves the work after it; it's left for the next
@@ -528,6 +530,10 @@ declare
   v_queue record;
   v_id uuid;
   v_one record;
+  v_victims record;
+  v_expand record;
+  -- What the fallback's units may write, as planned: the queue gets the rest of the batch's 300.
+  v_rows int := 0;
 begin
   if not pg_try_advisory_xact_lock(ripresa.lock_space(), 11) then
     return jsonb_build_object('skipped', true);
@@ -572,7 +578,9 @@ begin
     -- can't be cleared, abandoned children that can't be queued, or a queue entry that can't be
     -- dequeued, is recorded in maintenance_errors and left as it is. Nothing is retried outside a
     -- subtransaction. Every time a unit writes is sampled when the unit runs, after its rows were
-    -- locked (contract section 3), never the tick's start.
+    -- locked (contract section 3), never the tick's start. The batch stays within 300 rows as on
+    -- the fast path: the queue gets what the units before it may have written left, and takes a
+    -- cancellation that can't be split only when they wrote nothing, so it runs alone.
     v_cancelled := 0;
     v_requested := 0;
     v_parents_done := 0;
@@ -580,7 +588,9 @@ begin
     v_queued := 0;
     v_batches := 1;
     v_more := true;
-    foreach v_id in array (ripresa.cascade_victims(null, 100)).o_ids loop
+    v_victims := ripresa.cascade_victims(null, 100);
+    v_rows := v_victims.o_rows;
+    foreach v_id in array v_victims.o_ids loop
       -- Every subtransaction counts: the unit's, and quarantine_row's two at most.
       exit when v_subxacts + 3 > p_subxacts;
       v_subxacts := v_subxacts + 1;
@@ -603,6 +613,7 @@ begin
     foreach v_id in array ripresa.cascade_done(null) loop
       exit when v_subxacts + 2 > p_subxacts;
       v_subxacts := v_subxacts + 1;
+      v_rows := v_rows + 1;
       begin
         update ripresa.tasks as p set cascade_pending = false where p.id = v_id;
         v_parents_done := v_parents_done + 1;
@@ -618,7 +629,9 @@ begin
     if v_subxacts + 2 <= p_subxacts then
       v_subxacts := v_subxacts + 1;
       begin
-        v_queued := (ripresa.expand_abandoned(50)).o_queued;
+        v_expand := ripresa.expand_abandoned(50);
+        v_queued := v_expand.o_queued;
+        v_rows := v_rows + v_expand.o_rows;
       exception when others then
         if ripresa.transient_error(sqlstate) then
           raise;
@@ -628,7 +641,7 @@ begin
         v_errors := v_errors + 1;
       end;
     end if;
-    v_queue := ripresa.cascade_queue();
+    v_queue := ripresa.cascade_queue(300 - v_rows, v_rows = 0);
     foreach v_id in array v_queue.o_entries loop
       -- Two units, each with its handler's: at most five.
       exit when v_subxacts + 5 > p_subxacts;

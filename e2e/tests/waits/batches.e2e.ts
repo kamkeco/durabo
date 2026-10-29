@@ -42,6 +42,37 @@ async function measured<R extends Record<string, unknown>>(e: Engine, sql: strin
   return { rows, written };
 }
 
+/**
+ * A parent waiting for all of 1,000 children: 999 already cancelled, and x, whose cancellation
+ * resolves the wait, a unit of more than 300 rows. x and y, both waiting on a receive (so that
+ * cancelling one writes its own wait and checkpoint too), were abandoned by an earlier wait of the
+ * parent that timed out; x sorts first, so the cascade's queue reaches it first.
+ */
+async function resolvingUnit(e: Engine): Promise<{ parent: string; x: string; y: string }> {
+  const parent = await e.enqueue('q', 'parent', {});
+  const p = await e.claimOne('q', { caps: [CAPS[0]] });
+  const others = await spawnMany(e, p, 999);
+  for (const seq of [999, 1000]) {
+    expect((await spawn(e, p, seq, `spawn-${seq}`, 'child', {}, { queue: 'x' })).status).toBe('stored');
+  }
+  const pair = await e.claim('x', { caps: [CAPS[1]], limit: 2 });
+  expect(pair).toHaveLength(2);
+  for (const c of pair) expect((await receive(e, c, 0, 'r', 't')).status).toBe('waiting');
+  const [x, y] = pair.map((c) => c.task_id).sort() as [string, string];
+  await e.query('select ripresa_v1.cancel(id) from unnest($1::uuid[]) as id', [others]);
+  expect((await waitTasks(e, p, 1001, 'pair', [x, y], 'all', 1)).status).toBe('waiting');
+  await e.advance(1_000);
+  const timeout = await e.one<{ r: unknown }>("select ripresa.tick_waits(ripresa.now(), clock_timestamp() + interval '10 seconds', 30) as r");
+  expect(timeout.r).toMatchObject({ resolved: 1 });
+  const again = await e.claimOne('q', { caps: [CAPS[0]] });
+  expect((await waitTasks(e, again, 1002, 'all', [...others, x], 'all')).status).toBe('waiting');
+  return { parent, x, y };
+}
+
+// One call of the cascade whose budget is spent from the start: it runs one batch, then stops.
+const SPENT_SQL = 'select ripresa.tick_cascade(ripresa.now(), clock_timestamp(), 30) as r';
+type Job = { r: Record<string, unknown> };
+
 test.describe("a held prefix never starves tick's E06 jobs", () => {
   for (const level of LEVELS) {
     test(`${level}: 100 held due waits don't starve the one after them`, async ({ db, sessions }) => {
@@ -169,6 +200,31 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(await stateOf(e, parent)).toBe('ready');
     expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1 and seq = 1001', [parent])).n).toBe(1000);
   });
+
+  test('a cancellation that resolves a wait for 1,000 children runs alone, within 1,008 rows, and the job stops after it once its budget is spent', async ({ db }) => {
+    const e = await Engine.open(db);
+    const { parent, x, y } = await resolvingUnit(e);
+    // The batch that queues x and y stops short of x's cancellation, which shares no batch.
+    const first = await measured<Job>(e, SPENT_SQL);
+    expect(first.rows[0]!.r).toMatchObject({ batches: 1, queued: 2, cancelled: 0, more: true });
+    expect(first.written).toBeLessThanOrEqual(300);
+    expect(await stateOf(e, x)).toBe('waiting');
+    // The next batch is that cancellation alone: x, its wait and checkpoint, its queue entry, the
+    // parent's row twice, the parent's wait and checkpoint, and the 1,000 rows the wait records.
+    const unit = await measured<Job>(e, SPENT_SQL);
+    expect(unit.rows[0]!.r).toMatchObject({ batches: 1, cancelled: 1, dequeued: 1, queued: 0, more: true });
+    expect(unit.written).toBeGreaterThan(1000);
+    expect(unit.written).toBeLessThanOrEqual(1000 + 8);
+    expect(await stateOf(e, x)).toBe('cancelled');
+    expect(await stateOf(e, parent)).toBe('ready');
+    expect((await e.one<{ n: number }>('select count(*)::int as n from ripresa.wait_results where task_id = $1 and seq = 1002', [parent])).n).toBe(1000);
+    // Its budget spent, the job stopped there: y is still queued, and the job is due at once.
+    expect(await stateOf(e, y)).toBe('waiting');
+    expect(Date.parse(unit.rows[0]!.r.next_due_at as string)).toBe(e.now.getTime());
+    const rest = await e.one<Job>("select ripresa.tick_cascade(ripresa.now(), clock_timestamp() + interval '10 seconds', 30) as r");
+    expect(rest.r).toMatchObject({ cancelled: 1, dequeued: 1, more: false });
+    expect(await stateOf(e, y)).toBe('cancelled');
+  });
 });
 
 test.describe("the cascade's fallback", () => {
@@ -204,5 +260,37 @@ test.describe("the cascade's fallback", () => {
         await real.one('select finished_at >= $2::timestamptz + interval \'200 milliseconds\' as late from ripresa.tasks where id = $1', [id, t.report.now]),
       ).toEqual({ late: true });
     }
+  });
+
+  test('leaves a cancellation that resolves a wait for 1,000 children to a batch of its own', async ({ db }) => {
+    const e = await Engine.open(db);
+    const { parent, x } = await resolvingUnit(e);
+    // A finished parent's open child, which the cascade cancels first.
+    await e.enqueue('r', 'parent', {});
+    const r = await e.claimOne('r', { caps: [CAPS[0]] });
+    const orphan = (await spawn(e, r, 0, 'spawn', 'child', {})).child_id as string;
+    expect(await e.complete(r, null)).toBe('ok');
+    // The first cancellation fails, so the fast path rolls back and the fallback redoes the batch
+    // unit by unit: the orphan, the parent's flag, queueing x and y, then the queue within what's left.
+    await db.query('create sequence public.fault_seq');
+    await db.query(`create function public.fault() returns trigger language plpgsql as $$
+      begin
+        if nextval('public.fault_seq') = 1 then
+          raise exception 'injected fault';
+        end if;
+        return new;
+      end $$`);
+    await db.query(`create trigger fault before update on ripresa.tasks for each row
+      when (new.state = 'cancelled' and old.state <> 'cancelled') execute function public.fault()`);
+    const redone = await measured<Job>(e, SPENT_SQL);
+    expect(redone.rows[0]!.r).toMatchObject({ cancelled: 1, parents_done: 1, queued: 2, dequeued: 0, errors: 0, quarantined: 0, more: true });
+    expect(redone.written).toBeLessThanOrEqual(300);
+    expect(await stateOf(e, orphan)).toBe('cancelled');
+    expect(await stateOf(e, x)).toBe('waiting');
+    // x's cancellation then runs alone.
+    const unit = await measured<Job>(e, SPENT_SQL);
+    expect(unit.rows[0]!.r).toMatchObject({ batches: 1, cancelled: 1, dequeued: 1, more: true });
+    expect(unit.written).toBeLessThanOrEqual(1000 + 8);
+    expect(await stateOf(e, parent)).toBe('ready');
   });
 });

@@ -71,7 +71,9 @@ create table ripresa.waits (
   deadline_at timestamptz,
   created_at timestamptz not null,
   constraint waits_receive_has_topic check ((kind = 'receive') = (topic is not null)),
-  constraint waits_children check ((kind = 'wait') = (children is not null and mode is not null))
+  constraint waits_children check ((kind = 'wait') = (children is not null and mode is not null)),
+  -- What bounds the rows a child wait's resolution records in one transaction (contract section 9).
+  constraint waits_children_bound check (cardinality(children) between 1 and 1000)
 );
 -- The timeout job's index: due waits by deadline.
 create index waits_deadline on ripresa.waits (deadline_at, task_id) where deadline_at is not null;
@@ -108,7 +110,7 @@ create index cancel_queue_queued on ripresa.cancel_queue (queued_at);
 create table ripresa.abandoned (
   id uuid primary key,
   owner_id uuid not null,
-  children uuid[] not null,
+  children uuid[] not null check (cardinality(children) between 1 and 1000),
   next_idx int not null default 0 check (next_idx >= 0),
   queued_at timestamptz not null
 );
