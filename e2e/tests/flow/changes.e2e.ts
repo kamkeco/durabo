@@ -4,7 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
-import { enqueueKeyed, i7Violations, lease, states } from './helpers.ts';
+import { enqueueKeyed, i7Violations, keyUse, lease, states } from './helpers.ts';
 
 import type { TestDb } from '../../fixtures/index.ts';
 
@@ -16,13 +16,17 @@ async function heldPutQueue(db: TestDb, options: Record<string, unknown>, queue 
   return { commit: async () => void (await admin.client.query('commit')) };
 }
 
-/** Rows of every flow table that belong to limit `keyId`. */
-async function limitRows(e: Engine, keyId: number): Promise<{ free: number; held: number; owed: number; removed: number }> {
+/** Rows of the slot tables that belong to limit `keyId`: tokens, holders and owed slots. */
+async function limitRows(e: Engine, keyId: number): Promise<{ free: number; held: number; owed: number }> {
   return e.one(`
     select (select count(*)::int from ripresa.flow_free where key_id = $1) as free,
            (select count(*)::int from ripresa.flow_slots where key_id = $1) as held,
-           (select count(*)::int from ripresa.flow_owed where key_id = $1) as owed,
-           (select count(*)::int from ripresa.flow_removed where key_id = $1) as removed`, [keyId]);
+           (select count(*)::int from ripresa.flow_owed where key_id = $1) as owed`, [keyId]);
+}
+
+/** Whether limit `keyId` is still recorded as removed with rows left for the flow job. */
+async function removed(e: Engine, keyId: number): Promise<boolean> {
+  return (await e.query('select 1 from ripresa.flow_removed where key_id = $1', [keyId])).length > 0;
 }
 
 async function keyId(e: Engine, key: string | null, queue = 'q'): Promise<number> {
@@ -48,10 +52,12 @@ test.describe('limit changes', () => {
     await removal.commit();
     // Its slot is a row of a limit that no longer exists, owned by the running attempt, whose end
     // deletes it.
-    expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0, removed: 1 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0 });
+    expect(await removed(e, k)).toBe(true);
     expect(await e.complete(lease(again as never))).toBe('ok');
     await e.tick();
-    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0, removed: 0 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0 });
+    expect(await removed(e, k)).toBe(false);
     expect(await i7Violations(e.client)).toEqual({});
   });
 
@@ -63,12 +69,14 @@ test.describe('limit changes', () => {
     expect((await e.sleep(lease(c), 0, 'nap', { delayMs: 0 })).status).toBe('suspended');
     const k = await keyId(e, 'k');
     await e.putQueue('q', { max_running_per_key: null });
-    expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0, removed: 1 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0 });
+    expect(await removed(e, k)).toBe(true);
     const [again] = await e.claim('q', { limit: 1 });
     expect(again?.task_id).toBe(id);
     expect(await e.query('select key_id from ripresa.flow_slots where task_id = $1', [id])).toEqual([]);
     await e.tick();
-    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0, removed: 0 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0 });
+    expect(await removed(e, k)).toBe(false);
   });
 
   test("tick's reaper waits for no put_queue removing the limit of the holders it reaps", async ({ db }) => {
@@ -102,12 +110,44 @@ test.describe('limit changes', () => {
     await removal.commit();
     // The free still saw the limit, so its slot came back as a token after the removal had deleted
     // the limit's tokens; the other holder is its running task's.
-    expect(await limitRows(e, k)).toEqual({ free: 1, held: 1, owed: 0, removed: 1 });
+    expect(await limitRows(e, k)).toEqual({ free: 1, held: 1, owed: 0 });
+    expect(await removed(e, k)).toBe(true);
     expect((await e.tick()).report.flow).toMatchObject({ swept: 1 });
-    expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0, removed: 1 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 1, owed: 0 });
+    expect(await removed(e, k)).toBe(true);
     expect(await e.complete(lease(second as never))).toBe('ok');
     await e.tick();
-    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0, removed: 0 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 0, owed: 0 });
+    expect(await removed(e, k)).toBe(false);
     expect(await i7Violations(e.client)).toEqual({});
+  });
+
+  test('a free during a lowering leaves a token beside the debt, and the next claim pays the debt with it and parks instead of passing the new limit', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running: 3 });
+    const ids = await enqueueKeyed(e, 6, null);
+    const running = await e.claim('q', { limit: 3 });
+    expect(running).toHaveLength(3);
+    const lowering = await heldPutQueue(db, { max_running: 1 });
+    expect(await e.complete(lease(running[0] as never))).toBe('ok');
+    await lowering.commit();
+    const k = await keyId(e, null);
+    // The free couldn't see the owed rows put_queue was writing: a token beside a debt of two, with
+    // two tasks running under a limit of one.
+    expect(await limitRows(e, k)).toEqual({ free: 1, held: 2, owed: 2 });
+    expect(await i7Violations(e.client)).toEqual({ token_beside_debt: [expect.objectContaining({ id: String(k) })] });
+    // The claim locks the token, pays one slot of the debt with it, and parks what it can't run.
+    expect(await e.claim('q', { limit: 1 })).toEqual([]);
+    expect(await keyUse(e, null)).toEqual({ inUse: 2, held: 3, owed: 1, max: 1 });
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 2, owed: 1 });
+    expect(await i7Violations(e.client)).toEqual({});
+    // The next finish pays the rest of the debt; the one after frees the slot for a held task.
+    expect(await e.complete(lease(running[1] as never))).toBe('ok');
+    expect(await e.claim('q', { limit: 10 })).toEqual([]);
+    expect(await e.complete(lease(running[2] as never))).toBe('ok');
+    expect(await e.claim('q', { limit: 10 })).toHaveLength(1);
+    expect(await keyUse(e, null)).toEqual({ inUse: 1, held: 2, owed: 0, max: 1 });
+    expect(await i7Violations(e.client)).toEqual({});
+    expect(ids).toHaveLength(6);
   });
 });

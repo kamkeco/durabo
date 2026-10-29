@@ -417,6 +417,20 @@ JOIN ripresa.flow_keys k ON k.queue = t.queue AND (k.key IS NULL OR k.key = t.fl
 WHERE t.state = 'running'
   AND NOT EXISTS (SELECT 1 FROM ripresa.flow_slots s
                   WHERE s.key_id = k.id AND s.task_id = t.id AND s.epoch = t.epoch);
+
+-- A token beside an owed row: a debt a free couldn't see (it overlapped the lowering), which the
+-- limit's next claim pays with the token. Empty except between such a free and that claim.
+SELECT k.id FROM ripresa.flow_keys k
+WHERE EXISTS (SELECT 1 FROM ripresa.flow_free f WHERE f.key_id = k.id)
+  AND EXISTS (SELECT 1 FROM ripresa.flow_owed o WHERE o.key_id = k.id);
+
+-- More tasks running under a limit than its max_running plus what it owes (valid while no limit
+-- was set after the claims of the tasks running).
+SELECT k.id FROM ripresa.flow_keys k
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.tasks t WHERE t.queue = k.queue
+                    AND t.state = 'running' AND (k.key IS NULL OR t.flow_key = k.key)) r
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+WHERE r.n > k.max_running + o.n;
 ```
 
 All must return nothing at any commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. The promise of (3) is checked per pass: `e2e/tests/flow/crashes.e2e.ts` snapshots the expired holders before a `tick`, when no other transaction holds their rows, and finds none of their slots afterwards, after every step of a random run with workers killed mid-claim.

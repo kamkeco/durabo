@@ -12,7 +12,12 @@ import { Engine, type Lease } from '../engine/helpers.ts';
  * - ownership: a holder belongs to its task's current attempt, which is running, or on a limit that
  *   keeps slots suspended, woken or held;
  * - running: a running task holds a slot of every limit it is under (valid while no limit was set
- *   after its claim, as in these tests).
+ *   after its claim, as in these tests);
+ * - token_beside_debt: a limit with both a token and an owed row. A free that overlapped a lowering
+ *   leaves one, until the limit's next claim pays the debt with the token; these tests check where
+ *   no such free is in flight, or after that claim;
+ * - running_over_limit: more tasks running under a limit than its max_running plus what it owes
+ *   (valid while no limit was set after the claims of the tasks running).
  */
 export const I7_QUERIES = {
   conservation: `
@@ -38,6 +43,18 @@ export const I7_QUERIES = {
     where t.state = 'running'
       and not exists (select 1 from ripresa.flow_slots as s
                       where s.key_id = k.id and s.task_id = t.id and s.epoch = t.epoch)`,
+  token_beside_debt: `
+    select k.id, k.queue, k.key
+    from ripresa.flow_keys as k
+    where exists (select 1 from ripresa.flow_free as f where f.key_id = k.id)
+      and exists (select 1 from ripresa.flow_owed as o where o.key_id = k.id)`,
+  running_over_limit: `
+    select k.id, k.queue, k.key, k.max_running, r.n as running, o.n as owed
+    from ripresa.flow_keys as k
+    cross join lateral (select count(*)::int as n from ripresa.tasks as t
+                        where t.queue = k.queue and t.state = 'running' and (k.key is null or t.flow_key = k.key)) as r
+    cross join lateral (select count(*)::int as n from ripresa.flow_owed as x where x.key_id = k.id) as o
+    where r.n > k.max_running + o.n`,
 } as const;
 
 /** Every I7 violation, by query; empty when the invariant holds. */

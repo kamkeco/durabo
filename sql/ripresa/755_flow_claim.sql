@@ -39,7 +39,9 @@ end $$;
 -- The claim's slots (T03, T20), for task p_task_id's new epoch p_epoch, under its row lock: one per
 -- limit it is under, the queue's own (p_own) and its key's (p_per_key, p_key). A slot it kept
 -- through a suspension is re-keyed to the new epoch, and one it kept of a limit it is no longer
--- under (removed since) is dropped; otherwise a free token is taken without waiting. Returns 0
+-- under (removed since) is dropped; otherwise a free token is taken without waiting. A token
+-- beside an owed row pays that debt instead (both go) and the claim looks for another (FlowSlots'
+-- ClaimPay): a free that overlapped a lowering couldn't see the owed rows. Returns 0
 -- when it holds every slot it needs; a limit's id when that limit has no token it can lock, and
 -- the caller parks the task as held by it (the tokens locked so far stay as they are); -1 when a
 -- key's limit is being created or changed, and the caller leaves the task ready. Every statement
@@ -55,6 +57,7 @@ declare
   v_slots bigint[] := '{}';
   v_id bigint;
   v_slot bigint;
+  v_owed bigint;
   r record;
 begin
   if p_own then
@@ -84,11 +87,18 @@ begin
     if v_slot is not null then
       v_slots := v_slots || 0::bigint;
     else
-      select f.slot into v_slot from ripresa.flow_free as f
-      where f.key_id = v_limits[i] limit 1 for update skip locked;
-      if not found then
-        return v_limits[i];
-      end if;
+      loop
+        select f.slot into v_slot from ripresa.flow_free as f
+        where f.key_id = v_limits[i] limit 1 for update skip locked;
+        if not found then
+          return v_limits[i];
+        end if;
+        select o.slot into v_owed from ripresa.flow_owed as o
+        where o.key_id = v_limits[i] limit 1 for update skip locked;
+        exit when not found;
+        delete from ripresa.flow_free as f where f.key_id = v_limits[i] and f.slot = v_slot;
+        delete from ripresa.flow_owed as o where o.key_id = v_limits[i] and o.slot = v_owed;
+      end loop;
       v_slots := v_slots || v_slot;
     end if;
   end loop;
