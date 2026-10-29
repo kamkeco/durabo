@@ -123,6 +123,7 @@ class Lease:
         self._redeliver_at = 0.0
         self._lock = threading.Lock()
         self._work: set[Work] = set()  # the attempt's user code running now
+        self.on_start: Callable[[], None] | None = None  # called when user code starts running
 
     @property
     def deadline(self) -> float:
@@ -183,10 +184,15 @@ class Lease:
         return len(self._work)
 
     def start(self, parent: Work | None) -> Work:
-        """A piece of the attempt's user code starts; ``end`` it when it has."""
+        """A piece of the attempt's user code starts; ``end`` it when it has. The first one arms
+        the keeper's backstop before any user code runs (``on_start``)."""
         work = Work(self, parent)
         with self._lock:
+            first = not self._work
             self._work.add(work)
+        hook = self.on_start
+        if first and hook is not None:
+            hook()
         return work
 
     def end(self, work: Work) -> None:
@@ -252,6 +258,7 @@ class Keeper:
         self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
         self._backstop_at: float | None = None  # when faulthandler ends the process, if armed
         self._no_backstop = False  # arming it failed once: not tried again
+        self._arm_lock = threading.Lock()
         self._logs: queue.SimpleQueue[tuple[int, str, tuple[Any, ...]]] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
@@ -272,6 +279,7 @@ class Keeper:
             conn.close()
 
     def add(self, lease: Lease) -> None:
+        lease.on_start = self._backstop
         with self._lock:
             self._leases[(lease.task_id, lease.epoch)] = lease
 
@@ -387,7 +395,6 @@ class Keeper:
                 self._arm(None)
                 return
             wake = now + _TICK_S
-            exit_by: float | None = None  # the earliest moment the process must end, if any
             for lease in leases:
                 if not lease.held and lease.running <= 0:
                     with self._lock:
@@ -415,9 +422,7 @@ class Keeper:
                         for limit in (lease.expires, grace, given_up):
                             if limit is not None:
                                 wake = min(wake, limit)
-                                backstop = limit + deadline_margin(lease.lease_s) / 2
-                                exit_by = backstop if exit_by is None else min(exit_by, backstop)
-            self._arm(exit_by if self._stuck_handler == "exit" else None)
+            self._arm(self._exit_by(leases))
             since = self._in_flight_since
             if since is not None and since != cut_for and time.monotonic() - since > self._call_timeout:
                 cut_for = since
@@ -447,29 +452,52 @@ class Keeper:
                 what,
             )  # fmt: skip
 
+    def _exit_by(self, leases: list[Lease]) -> float | None:
+        """When the backstop ends the process: half the margin after the earliest moment the
+        watchdog would end it itself (the local deadline, the suspension grace, a given-up step
+        body's deadline of an attempt whose user code runs); None when nothing would."""
+        if self._stuck_handler != "exit":
+            return None
+        out: float | None = None
+        for lease in leases:
+            if lease.running <= 0 or lease.final:
+                continue
+            grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
+            for limit in (lease.expires, grace, lease.given_up_until()):
+                if limit is not None:
+                    backstop = limit + deadline_margin(lease.lease_s) / 2
+                    out = backstop if out is None else min(out, backstop)
+        return out
+
+    def _backstop(self) -> None:
+        """User code of an attempt starts: the backstop is armed before it runs, so code that takes
+        the GIL at once can't keep the watchdog from arming it."""
+        self._arm(self._exit_by(self.snapshot()))
+
     def _arm(self, at: float | None) -> None:
         """Arms (or moves, or with None cancels) the faulthandler backstop: the process ends at
-        ``at`` if this thread can't end it by then."""
-        armed = self._backstop_at
-        if at is None:
-            if armed is not None:
-                self._backstop_at = None
-                faulthandler.cancel_dump_traceback_later()
-            return
-        if self._no_backstop or (armed is not None and abs(armed - at) < _TICK_S):
-            return
-        stderr = sys.__stderr__
-        try:
-            out: Any = stderr if stderr is not None and stderr.fileno() >= 0 else 2
-        except (AttributeError, OSError, ValueError):
-            out = 2
-        try:
-            faulthandler.dump_traceback_later(max(0.001, at - time.monotonic()), exit=True, file=out)
-        except Exception as exc:  # noqa: BLE001 - the watchdog itself still works
-            self._no_backstop = True
-            self._log(30, "can't arm the faulthandler backstop for C code holding the GIL: %s", describe(exc))
-            return
-        self._backstop_at = at
+        ``at`` if the watchdog can't end it by then. Thread-safe."""
+        with self._arm_lock:
+            armed = self._backstop_at
+            if at is None:
+                if armed is not None:
+                    self._backstop_at = None
+                    faulthandler.cancel_dump_traceback_later()
+                return
+            if self._no_backstop or (armed is not None and abs(armed - at) < _TICK_S):
+                return
+            stderr = sys.__stderr__
+            try:
+                out: Any = stderr if stderr is not None and stderr.fileno() >= 0 else 2
+            except (AttributeError, OSError, ValueError):
+                out = 2
+            try:
+                faulthandler.dump_traceback_later(max(0.001, at - time.monotonic()), exit=True, file=out)
+            except Exception as exc:  # noqa: BLE001 - the watchdog itself still works
+                self._no_backstop = True
+                self._log(30, "can't arm the faulthandler backstop for C code holding the GIL: %s", describe(exc))
+                return
+            self._backstop_at = at
 
     def _log(self, level: int, message: str, *args: Any) -> None:
         """Logs from the watchdog without blocking it: the logging thread emits the record."""

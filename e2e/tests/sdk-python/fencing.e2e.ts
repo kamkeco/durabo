@@ -115,8 +115,9 @@ test.describe('python sdk: leases', () => {
     paused.resume();
     await expect.poll(() => taskState(db, id), { timeout: 15_000 }).toBe('succeeded');
     // Never silent: the resumed worker says why it stopped. Its handler was still running past
-    // the local lease deadline, so the watchdog may get there first and end the process at once.
-    await paused.waitForLine(/lease not renewed|lost the lease|lease is lost|still running at its local lease deadline/, { timeoutMs: 5_000 });
+    // the local lease deadline, so the watchdog may get there first and end the process at once;
+    // so may the faulthandler backstop, whose thread needs no GIL and wakes with the watchdog's.
+    await paused.waitForLine(/lease not renewed|lost the lease|lease is lost|still running at its local lease deadline|Timeout \(0:00:/, { timeoutMs: 5_000 });
     // ...and gets the time its step would have needed to "finish", if it weren't fenced.
     await sleep(3_000);
 
@@ -125,6 +126,10 @@ test.describe('python sdk: leases', () => {
     expect(await fxSummary(fx, id)).toEqual(RESUMED);
     expect(await taskRow(db, id)).toMatchObject({ result: { ok: true, epoch: 2 } });
     if (paused.running) return;
+    if (paused.exitStatus?.code === 1) {
+      expect(paused.output()).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+      return;
+    }
     expect(paused.exitStatus?.code).toBe(70);
     expect(paused.output()).toMatch(/CRITICAL ripresa\.worker: .* still running at its local lease deadline/);
   });
