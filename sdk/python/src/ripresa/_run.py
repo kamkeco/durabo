@@ -82,6 +82,7 @@ class Run:
         self.seq = 0  # the next sequence number to reserve
         self._seq_lock = threading.Lock()  # a sync handler's own threads may make durable calls
         self.calls: weakref.WeakSet[Any] = weakref.WeakSet()  # what durable calls returned: what ctx.race takes
+        self.suspending: weakref.WeakSet[Any] = weakref.WeakSet()  # those that suspend the run: ctx.race refuses them
         self.halt: ControlFlow | None = None
         self.dropped = False  # admit() refused to start the handler
         # The database's time at the claim: from the claim itself once the engine returns it,
@@ -181,9 +182,12 @@ class Run:
             self.seq += 1
         return seq
 
-    def register(self, call: C) -> C:
-        """Remembers the coroutine a durable call returns, so ``ctx.race`` can tell it from others."""
+    def register(self, call: C, *, suspends: bool = False) -> C:
+        """Remembers the coroutine a durable call returns, so ``ctx.race`` can tell it from others,
+        and whether it suspends the run (a sleep), which a race can't take."""
         self.calls.add(call)
+        if suspends:
+            self.suspending.add(call)
         return call
 
     async def lookup(self, seq: int, kind: str, name: str) -> Checkpoint | None:

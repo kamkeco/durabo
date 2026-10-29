@@ -81,6 +81,18 @@ test.describe('python sdk: ctx.race', () => {
     expect(rows[5]?.value).toEqual({ ok: 0 });
   });
 
+  test('calls that suspend the run are refused at the race, before it takes a number', { timeout: 60_000 }, async ({ db, python }) => {
+    // Two sleeps in a race waited for each other forever, renewing the lease (review 3, R3-5).
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'flow', 'race_sleeps', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const refused = (i: number) =>
+      `ctx.race calls[${i}]: suspends the run (ctx.sleep, ctx.sleep_until): a race takes only calls that settle within the attempt (ctx.step, ctx.race); to race a timeout, give the step a timeout instead`;
+    expect(await taskRow(db, id)).toMatchObject({ epoch: '1', result: { sleeps: refused(0), mixed: refused(1), quick: 'ran', next: 'ran' } });
+    // The sleeps took 0, 1 and 3 when called; the refused races took none.
+    expect((await checkpoints(db, id)).map((c) => `${c.seq} ${c.kind} ${c.name}`)).toEqual(['2 step quick', '4 step next']);
+  });
+
   test('a recorded winner the replaying code no longer passes is nondeterminism', { timeout: 60_000 }, async ({ db, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'race_shrinks', {});

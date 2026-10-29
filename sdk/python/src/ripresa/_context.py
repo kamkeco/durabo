@@ -276,14 +276,15 @@ class Context(_Base):
         self._outside_step("ctx.sleep")
         delay_ms = duration_ms("duration", duration)
         check_text("sleep name", name, 255)
-        return self._run.register(self._sleep(self._run.reserve(), name, None, delay_ms))
+        return self._run.register(self._sleep(self._run.reserve(), name, None, delay_ms), suspends=True)
 
     def sleep_until(self, when: datetime, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
         """Suspends the run until ``when``, an aware datetime."""
         self._outside_step("ctx.sleep_until")
         check_timestamp("when", when)
         check_text("sleep name", name, 255)
-        return self._run.register(self._sleep(self._run.reserve(), name, when.astimezone(timezone.utc), None))
+        wake_at = when.astimezone(timezone.utc)
+        return self._run.register(self._sleep(self._run.reserve(), name, wake_at, None), suspends=True)
 
     async def _sleep(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         found = await self._run.lookup(seq, "sleep", name)
@@ -300,11 +301,13 @@ class Context(_Base):
         replayed calls settle at once, so use this instead (``asyncio.gather`` and ``TaskGroup``
         don't depend on order and are fine).
 
-        ``calls`` are what this context's durable calls returned (``ctx.step``, ``ctx.sleep``,
-        ``ctx.race``), not started yet, or tasks running them. The race runs the coroutines as
-        tasks; the losers run on and checkpoint as usual (pass a task to await a loser later). A
-        failed winner makes the race raise its exception. Like every durable call, the race takes
-        its sequence number when called, after those of its calls.
+        ``calls`` are what this context's durable calls that settle within the attempt returned
+        (``ctx.step``, ``ctx.race``), not started yet, or tasks running them. A call that suspends
+        the run (``ctx.sleep``, ``ctx.sleep_until``) is refused before the race takes its number:
+        the engine keeps one wait per task, and a step's ``timeout`` races a timeout. The race runs
+        the coroutines as tasks; the losers run on and checkpoint as usual (pass a task to await a
+        loser later). A failed winner makes the race raise its exception. Like every durable call,
+        the race takes its sequence number when called, after those of its calls.
         """
         self._outside_step("ctx.race")
         run = self._run
@@ -316,8 +319,13 @@ class Context(_Base):
             if coro not in run.calls:
                 raise ValueProfileError(
                     f"ctx.race calls[{i}]",
-                    "must be what a durable call of this context returned (ctx.step, ctx.sleep, ctx.race), or a task"
-                    " running it",
+                    "must be what a durable call of this context returned (ctx.step, ctx.race), or a task running it",
+                )
+            if coro in run.suspending:
+                raise ValueProfileError(
+                    f"ctx.race calls[{i}]",
+                    "suspends the run (ctx.sleep, ctx.sleep_until): a race takes only calls that settle within the"
+                    " attempt (ctx.step, ctx.race); to race a timeout, give the step a timeout instead",
                 )
             if id(coro) in seen:
                 raise ValueProfileError(f"ctx.race calls[{i}]", "is passed twice")

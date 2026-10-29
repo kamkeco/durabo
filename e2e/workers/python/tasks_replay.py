@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import ripresa
@@ -126,6 +127,32 @@ async def race_shrinks(ctx: Context, p: dict[str, Any]) -> str:
     await first
     await ctx.sleep(0.2)
     return winner
+
+
+def _race_refusal(ctx: Context, *calls: Any) -> str:
+    try:
+        made = ctx.race(*calls)
+    except ripresa.ValueProfileError as exc:
+        return str(exc)
+    made.close()
+    return "took a number"
+
+
+@app.task("race_sleeps", queue="flow")
+async def race_sleeps(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Calls that suspend the run can't race (two sleeps would wait for each other forever): the race
+    refuses them, as coroutines or tasks, before it takes a number; the steps after take the next."""
+    one, two = ctx.sleep(0.1, name="one"), ctx.sleep(0.2, name="two")
+    out = {"sleeps": _race_refusal(ctx, one, two)}
+    one.close()
+    two.close()
+    quick = ctx.step("quick", lambda: "ran")
+    until = asyncio.ensure_future(ctx.sleep_until(datetime.now(timezone.utc) + timedelta(seconds=0.1), name="until"))
+    out["mixed"] = _race_refusal(ctx, quick, until)
+    until.cancel()
+    out["quick"] = await quick
+    out["next"] = await ctx.step("next", lambda: "ran")
+    return out
 
 
 @app.task("stored_form", queue="flow")
