@@ -173,15 +173,13 @@ choose_runner() {
 }
 
 # Deadlock detection stays on (no -deadlock flag): see the header.
-tlc_args() { echo -workers "$workers"; }
-
 run_tlc() { # module config-file (relative to specs/)
   local module=$1 cfg=$2 meta code
   if [[ $runner == local ]]; then
     meta=$(mktemp -d)
     set +e
     (cd "$specs" && "$java" -XX:+UseParallelGC "-Xmx$heap" -cp "$jar" tlc2.TLC \
-      $(tlc_args) -metadir "$meta" -config "$cfg" "$module.tla")
+      -workers "$workers" -metadir "$meta" -config "$cfg" "$module.tla")
     code=$?
     set -e
     rm -rf "$meta"
@@ -189,7 +187,7 @@ run_tlc() { # module config-file (relative to specs/)
   else
     docker run --rm --memory 1536m --cpus 2 -v "$specs":/specs:ro -w /specs "$image" \
       java -XX:+UseParallelGC "-Xmx$heap" -cp /specs/.tools/tla2tools.jar tlc2.TLC \
-      $(tlc_args) -metadir /tmp/tlc -config "$cfg" "$module.tla"
+      -workers "$workers" -metadir /tmp/tlc -config "$cfg" "$module.tla"
   fi
 }
 
