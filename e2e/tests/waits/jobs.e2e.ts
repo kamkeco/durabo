@@ -171,18 +171,23 @@ test.describe("tick's wait and cascade jobs", () => {
       await e.query("insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 0, 'step', 'x', '{}', 1, now())", [c.task_id]);
     }
     await e.advance(5_000);
+    // pg_stat_get_backend_subxact exists from PostgreSQL 16: older servers skip that assertion.
+    const { v } = await e.one<{ v: number }>("select current_setting('server_version_num')::int as v");
     await e.query('begin');
     const t = await e.tick();
-    const [stats] = await e.query<{ subxact_count: number; subxact_overflowed: boolean }>(
-      `select s.subxact_count, s.subxact_overflowed
-       from pg_stat_get_backend_idset() as b(id), pg_stat_get_backend_subxact(b.id) as s
-       where pg_stat_get_backend_pid(b.id) = pg_backend_pid()`,
-    );
+    const [stats] =
+      v >= 160000
+        ? await e.query<{ subxact_count: number; subxact_overflowed: boolean }>(
+            `select s.subxact_count, s.subxact_overflowed
+             from pg_stat_get_backend_idset() as b(id), pg_stat_get_backend_subxact(b.id) as s
+             where pg_stat_get_backend_pid(b.id) = pg_backend_pid()`,
+          )
+        : [];
     await e.query('commit');
     const used = (t.report.waits!.subxacts as number) + (t.report.cascade!.subxacts as number);
     expect(used).toBeLessThanOrEqual(30);
     expect(t.report.waits).toMatchObject({ quarantined: 9, more: true });
-    expect(stats).toMatchObject({ subxact_overflowed: false });
+    if (v >= 160000) expect(stats).toMatchObject({ subxact_overflowed: false });
     // Later ticks take the rest, a budget's worth at a time.
     for (let i = 0; i < 4; i++) await e.tick();
     expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
