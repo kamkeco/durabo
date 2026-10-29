@@ -58,22 +58,35 @@ export const test = Object.assign(
  * Replaces ripresa_v1.claim with a wrapper around the original (renamed claim_unwrapped): `now`, an
  * SQL expression, replaces the claimed rows' `now` (the engine's claim reports it since the hot
  * path), and `log`, a table this creates, gets a row per call with the number of rows it returned.
+ * With `giveUp`, the first `giveUp` calls take nothing and return what a claim that stopped at its
+ * bound of heads not taken does (STATUS, a claim reports work it couldn't take): one row whose
+ * task_id is null, with `more` true and `now` (ripresa.now()), logged with `gave_up`. The calls are
+ * counted in the log (public.claim_calls unless `log` names another): emptying it gives up again.
  */
-export async function wrapClaim(db: TestDb, options: { now?: string; log?: string }): Promise<void> {
+export async function wrapClaim(db: TestDb, options: { now?: string; log?: string; giveUp?: number }): Promise<void> {
   const sig = await db.one<{ args: string; result: string }>(
     "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
   );
   const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
-  const columns = (/^TABLE\((.*)\)$/s.exec(sig.result)?.[1] ?? '').split(',').map((c) => c.trim().split(' ')[0] as string);
-  if (options.now !== undefined && !columns.includes('now')) throw new Error(`claim reports no now: ${sig.result}`);
+  const typed = (/^TABLE\((.*)\)$/s.exec(sig.result)?.[1] ?? '').split(',').map((c) => {
+    const [name = '', ...type] = c.trim().split(' ');
+    return { name, type: type.join(' ') };
+  });
+  const columns = typed.map((c) => c.name);
+  if ((options.now !== undefined || options.giveUp !== undefined) && !columns.includes('now')) throw new Error(`claim reports no now: ${sig.result}`);
+  if (options.giveUp !== undefined && !columns.includes('more')) throw new Error(`claim reports no more: ${sig.result}`);
   const select = columns.map((c) => (c === 'now' && options.now !== undefined ? options.now : `c.${c}`)).join(', ');
   await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
   const settings = 'security definer set search_path = pg_catalog, ripresa, pg_temp';
   let body = `language sql ${settings} as $$ select ${select} from ripresa_v1.claim_unwrapped(${names}) c $$`;
-  if (options.log !== undefined) {
-    await db.query(`create table ${options.log} (at timestamptz not null default clock_timestamp(), n int not null)`);
-    body = `language plpgsql ${settings} as $$ declare k int; begin return query select ${select} from ripresa_v1.claim_unwrapped(${names}) c; ` +
-      `get diagnostics k = row_count; insert into ${options.log} (n) values (k); end $$`;
+  const log = options.log ?? (options.giveUp === undefined ? undefined : 'public.claim_calls');
+  if (log !== undefined) {
+    await db.query(`create table ${log} (at timestamptz not null default clock_timestamp(), n int not null, gave_up boolean not null default false)`);
+    const gaveUpRow = typed.map((c) => (c.name === 'more' ? 'true' : c.name === 'now' ? (options.now ?? 'ripresa.now()') : `null::${c.type}`)).join(', ');
+    const giveUp = options.giveUp === undefined ? '' :
+      `if (select count(*) from ${log}) < ${options.giveUp} then insert into ${log} (n, gave_up) values (1, true); return query select ${gaveUpRow}; return; end if; `;
+    body = `language plpgsql ${settings} as $$ declare k int; begin ${giveUp}return query select ${select} from ripresa_v1.claim_unwrapped(${names}) c; ` +
+      `get diagnostics k = row_count; insert into ${log} (n) values (k); end $$`;
   }
   await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result} ${body}`);
 }
