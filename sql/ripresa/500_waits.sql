@@ -130,11 +130,11 @@ create table ripresa.abandoned (
 create index abandoned_queued on ripresa.abandoned (queued_at, id);
 
 -- What a child wait recorded when it resolved: one row per child for mode all, in the caller's
--- order, or the winner for mode first, each with the child's final state, result and error as of
--- resolution. The wait's checkpoint holds the outcome and the count, and SDKs page the rows with
--- ripresa_v1.wait_results, so no single value grows with the number of children. Rows never
--- change: resuming a child later doesn't change what its parent recorded. Deleted with the task,
--- or with its checkpoints by continue_as_new.
+-- order, or the winner for mode first, each with the child's final state, result, error and
+-- finished_at as of resolution. The wait's checkpoint holds the outcome and the count, and SDKs
+-- page the rows with ripresa_v1.wait_results, so no single value grows with the number of
+-- children. Rows never change: resuming a child later doesn't change what its parent recorded.
+-- Deleted with the task, or with its checkpoints by continue_as_new.
 create table ripresa.wait_results (
   task_id uuid not null references ripresa.tasks (id) on delete cascade,
   seq int not null,
@@ -144,14 +144,23 @@ create table ripresa.wait_results (
   state text not null check (state in ('succeeded', 'failed', 'cancelled')),
   result jsonb,
   error jsonb,
+  -- When the child finished, so a later first-wait over a child retention deleted still compares
+  -- completion times truthfully.
+  finished_at timestamptz,
+  -- The recording order: a later record has a higher number. A parent's records are written under
+  -- its row lock and the sequence isn't cached, so for one parent this is the order its waits
+  -- resolved in, whichever session wrote them.
+  recorded bigint generated always as identity,
   primary key (task_id, seq, idx)
 );
--- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child.
-create index wait_results_child on ripresa.wait_results (child_id, task_id);
+-- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child, which
+-- takes the most recent record.
+create index wait_results_child on ripresa.wait_results (child_id, task_id, recorded);
 
 -- The children of a child wait as they stand, in the caller's order: from the live task, or for a
--- child retention deleted after its parent recorded it, from that record (finished first of all).
--- state is NULL for a child that is neither: missing.
+-- child retention deleted after its parent recorded it, from the parent's most recent record of
+-- it (a child resumed and finished again can have several), finished_at included. state is NULL
+-- for a child that is neither: missing.
 create function ripresa.child_states(p_task_id uuid, p_children uuid[])
 returns table (idx int, child_id uuid, state text, result jsonb, error jsonb, finished_at timestamptz)
 language sql stable
@@ -160,12 +169,13 @@ as $$
          coalesce(t.state, r.state),
          case when t.id is not null then t.result else r.result end,
          case when t.id is not null then t.error else r.error end,
-         case when t.id is not null then t.finished_at else '-infinity'::timestamptz end
+         case when t.id is not null then t.finished_at else r.finished_at end
   from unnest(p_children) with ordinality as c(id, ord)
   left join ripresa.tasks as t on t.id = c.id
   left join lateral (
-    select r.state, r.result, r.error from ripresa.wait_results as r
+    select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
     where r.child_id = c.id and r.task_id = p_task_id
+    order by r.recorded desc
     limit 1) as r on t.id is null
   order by c.ord
 $$;
@@ -194,8 +204,8 @@ begin
                where s.state not in ('succeeded', 'failed', 'cancelled')) then
       return null;
     end if;
-    insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error)
-    select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error
+    insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at)
+    select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error, s.finished_at
     from ripresa.child_states(p_task_id, p_children) as s;
     return jsonb_build_object('outcome', 'value', 'value',
       jsonb_build_object('mode', 'all', 'count', cardinality(p_children)));
@@ -207,8 +217,8 @@ begin
   if v_winner is null then
     return null;
   end if;
-  insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error)
-  select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error
+  insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at)
+  select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error, s.finished_at
   from ripresa.child_states(p_task_id, p_children) as s
   where s.idx = v_winner;
   return jsonb_build_object('outcome', 'value', 'value',

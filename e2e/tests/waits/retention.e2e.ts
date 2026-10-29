@@ -113,4 +113,67 @@ test.describe('retention of waits and child workflows', () => {
     expect(await e.query('select * from ripresa.wait_results where task_id = $1', [parent])).toEqual([]);
     expect(await e.query('select 1 from ripresa.waits where task_id = $1', [parent])).toEqual([]);
   });
+
+  test('a new first-wait over children retention deleted compares the completion times their records kept', async ({ db }) => {
+    const e = await Engine.open(db);
+    const { parent, p, kids, leases } = await family(e);
+    const [a, b] = kids as [string, string];
+    // b finishes first, a two seconds later.
+    await e.advance(2_000);
+    expect(await e.complete(leases[1]!, 'b')).toBe('ok');
+    await e.advance(2_000);
+    expect(await e.complete(leases[0]!, 'a')).toBe('ok');
+    const winnerB = { outcome: 'value', value: { index: 1, task_id: b, state: 'succeeded', result: 'b', error: null } };
+    // A wait records a, and a first-wait over both picks b, the earlier.
+    expect((await waitTasks(e, p, 2, 'w2', [a], 'all')).status).toBe('resolved');
+    expect((await waitTasks(e, p, 3, 'w3', [a, b], 'first')).status).toBe('resolved');
+    expect(await childWaitAt(e, parent, 3)).toEqual(winnerB);
+    // a goes (recorded, so the guard lets it): a new first-wait still picks b, against a's record.
+    await e.query('delete from ripresa.tasks where id = $1', [a]);
+    expect([await exists(e, a), await exists(e, b)]).toEqual([false, true]);
+    expect((await waitTasks(e, p, 4, 'w4', [a, b], 'first')).status).toBe('resolved');
+    expect(await childWaitAt(e, parent, 4)).toEqual(winnerB);
+    // Retention deletes b too: between two records, still b.
+    await e.tick();
+    expect(await exists(e, b)).toBe(false);
+    expect((await waitTasks(e, p, 5, 'w5', [a, b], 'first')).status).toBe('resolved');
+    expect(await childWaitAt(e, parent, 5)).toEqual(winnerB);
+    const kept = await e.query<{ seq: number; child_id: string; finished_at: Date }>(
+      'select seq, child_id, finished_at from ripresa.wait_results where task_id = $1 order by seq, idx',
+      [parent],
+    );
+    const at = (s: number) => new Date(Date.parse(e.now.toISOString()) - s * 1000);
+    expect(kept).toEqual([
+      { seq: 2, child_id: a, finished_at: at(0) },
+      { seq: 3, child_id: b, finished_at: at(2) },
+      { seq: 4, child_id: b, finished_at: at(2) },
+      { seq: 5, child_id: b, finished_at: at(2) },
+    ]);
+  });
+
+  test('a new wait over a deleted child that was recorded more than once uses the most recent record', async ({ db }) => {
+    const e = await Engine.open(db);
+    const { parent, p, kids, leases } = await family(e);
+    const a = kids[0]!;
+    expect((await e.fail(leases[0]!, { type: 'x', message: 'first run' }, false)).status).toBe('failed');
+    expect((await waitTasks(e, p, 2, 'w2', [a], 'all')).status).toBe('resolved');
+    // Resumed, it runs again and succeeds: a second wait records that.
+    expect((await e.one<{ s: string }>('select ripresa_v1.resume($1) as s', [a])).s).toBe('resumed');
+    const again = await e.claimOne('q', { caps: CAPS });
+    expect(again.task_id).toBe(a);
+    expect(await e.complete(again, 'second run')).toBe('ok');
+    expect((await waitTasks(e, p, 3, 'w3', [a], 'all')).status).toBe('resolved');
+    // Deleted, the child is known only by its two records; a new wait takes the later one.
+    await e.query('delete from ripresa.tasks where id = $1', [a]);
+    expect(await exists(e, a)).toBe(false);
+    expect((await waitTasks(e, p, 4, 'w4', [a], 'all')).status).toBe('resolved');
+    const second = [expect.objectContaining({ task_id: a, state: 'succeeded', result: 'second run' })];
+    expect(await childWaitAt(e, parent, 4)).toEqual({ outcome: 'value', value: second });
+    // The records themselves never change.
+    expect(await childWaitAt(e, parent, 2)).toEqual({
+      outcome: 'value',
+      value: [{ task_id: a, state: 'failed', result: null, error: expect.objectContaining({ type: 'x', message: 'first run' }) }],
+    });
+    expect(await childWaitAt(e, parent, 3)).toEqual({ outcome: 'value', value: second });
+  });
 });
