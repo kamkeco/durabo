@@ -38,8 +38,11 @@ indicative, and ratios between layouts measured back to back mean more than abso
   layout itself, so no release ever ships today's layout. The rest can follow.
 - **E. The upgrade CI job** installs the previous release, runs a mixed fleet with a ledger, migrates
   under it, and compares the migrated schema with a fresh install: about 6 minutes a pair.
-- **F. Vacuum:** see the measured effect of a long snapshot on claims, the autovacuum settings for
-  the active tables and the guidance for operators.
+- **F. Vacuum.** On today's engine, 40,000 tasks drained behind a long REPEATABLE READ snapshot
+  make every idle claim on that queue read about 5,000 buffers instead of 7, and no vacuum helps
+  until the snapshot ends; without one, the claims' own scans kill the dead entries (336 buffers)
+  and vacuum restores 7. The active tables get absolute autovacuum thresholds, finished partitions
+  early freezing, and operators a list of what holds the horizon back and how to bound it.
 
 ## A. One migration mechanism for every SDK and the CLI
 
@@ -150,7 +153,8 @@ worker connecting with the CLI fails at the schema (the probe: `permission denie
 Grants survive because every migration ends with `migration_finish()`, the same lock-down every
 install ends with: revoke everything from PUBLIC on both schemas, run the convergence of
 `configure_grants` with the stored mapping (`ripresa.role_grantees`, which no migration touches),
-and assert that PUBLIC holds nothing. So:
+and assert that PUBLIC holds nothing. It updates `configure_grants`' lock row first, so an
+administrator's concurrent `configure_grants` runs wholly before or after it. So:
 
 - a function replaced in place (`CREATE OR REPLACE`, same signature) keeps its privileges anyway;
 - a new function gets its rows in `ripresa.role_functions` in the same step that creates it, and the
@@ -329,7 +333,15 @@ producer reads a result soon after its notification), as cheap in buffers as L1'
 locks remain one per partition and index: past PostgreSQL 15 to 17's 16 fast-path slots per backend
 they go to the shared lock table, a contention point under many concurrent readers. That is why the
 recommendation below caps a table at about 16 partitions by widening buckets as retention grows.
-PLACEHOLDER_PPD4_RUN
+The layouts' run at six-hour buckets (500,000 finished tasks: 37 partitions a table for L2, 42 for
+L3; [`results/layouts_l2_500k_ppd4.json`](../../research/e17/results/layouts_l2_500k_ppd4.json),
+`_l3_`) shows the other side: L2's model read takes 69 buffers and 74 relation locks, 58 of them
+outside the fast path, with custom or generic plans alike, since nothing prunes it. L3's read stays
+at 10 buffers and 15 locks with custom plans, which prune at planning, but a generic plan takes 47
+locks (31 outside the fast path): PostgreSQL 15 to 18 lock every partition of a generic plan before
+pruning, so L3's functions would have to force custom plans and pay for planning on each call.
+Final transitions, the retention check and the claim didn't change with the partition count in
+either layout.
 
 ### Lock behaviour of removing a partition
 
@@ -526,7 +538,9 @@ workload uses.
 | 1.n+1 | 6 | tx | none | `migration_finish()` |
 
 Step 1.n.2 is what makes it online: from its commit, every call, from a worker of any 1.x release,
-runs a body that accepts what the old bodies wrote. No dual writes are needed, because all the
+runs a body that accepts what the old bodies wrote. The same holds for `tick`'s state across calls:
+a halving `ripresa.tick_bisections` keeps for a job resumes with the job's new body, its ids that
+have moved to `ripresa.finished` drop out of the job's locking select, and job numbers never change. No dual writes are needed, because all the
 logic is in SQL and switches at one commit. The contract waits for the data, not for the fleet:
 old SDKs never knew where history lived.
 
@@ -584,7 +598,25 @@ snapshot) on today's engine, with autovacuum off on its hot tables: 40,000 tasks
 and completed, then the claim measured, then the same with a REPEATABLE READ snapshot taken before
 the drain and held throughout ([`results/vacuum_snapshot.json`](../../research/e17/results/vacuum_snapshot.json)):
 
-PLACEHOLDER_VACUUM
+| State of queue `v` | idle claim (nothing to claim) | claim with work behind the dead entries | claim on another queue |
+|---|---|---|---|
+| fresh install | 4 buffers, 1.0 ms | 42 buffers | 42 buffers |
+| 40,000 drained, before vacuum (117,812 dead tuples) | 336 buffers, 1.6 ms (first call 4.4 ms) | 382 buffers | 61 buffers |
+| the same after VACUUM | 7 buffers, 0.9 ms | 50 buffers | 52 buffers |
+| 40,000 more drained with a snapshot held | 4,980 buffers, 95 ms (first call 195 ms) | 5,031 buffers, 68 ms | 61 buffers |
+| snapshot held, after VACUUM (120,300 dead tuples left) | 4,994 buffers, 74 ms | 5,043 buffers, 58 ms | 61 buffers |
+| snapshot ended, after VACUUM | 7 buffers, 1.9 ms | 50 buffers | 52 buffers |
+
+The first part ran at a load average of 22 to 27, the snapshot part at 40 and more, so the
+latencies are inflated and only the buffers compare. Without a long snapshot, the claims' own index
+scans mark the dead entries they pass as killed, so before any vacuum a claim behind 40,000
+completed tasks reads 336 buffers (the killed entries' index pages) instead of visiting their heap
+tuples, and VACUUM brings it back to 7. A snapshot older than the drain prevents both: the entries
+can't be killed and VACUUM can't remove them, so every claim on that queue reads about 5,000
+buffers, 15 times more, until the snapshot ends, about a buffer for every eight tasks completed
+since it began. Claims on other queues don't notice: their part of the ready index is clean. That's
+Opus's 2.4 to 12.5 ms in Absurd, in Ripresa's terms: proportional, as the contract states, and
+cleared only by ending the snapshot.
 
 ### Autovacuum settings
 
