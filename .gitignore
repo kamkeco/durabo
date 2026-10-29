@@ -19,3 +19,7 @@ pycache/
 # research/fetch-sources.sh re-creates research/src.
 research/src/
 research/*/raw/
+
+# TLA+ tools (downloaded by scripts/check-tla.sh) and TLC output
+specs/.tools/
+specs/.out/
