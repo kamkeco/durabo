@@ -2,8 +2,28 @@
 // records into it (effect `<task_id>/<step>`, attempt = epoch), and enqueueing through ripresa_v1
 // the way any producer would, SQL included.
 
-import type { FxEntry, Ledger, TestDb } from '../../fixtures/index.ts';
+import { expect, type FxEntry, type Ledger, type TestDb } from '../../fixtures/index.ts';
+import type { ExitStatus } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
+
+/**
+ * Waits for an exit the lease thread makes (status 70 for a stuck handler, 71 when it failed) and
+ * checks what's guaranteed, the line `why` first: that status, or SIGKILL as the fallback the lease
+ * thread logs when the process didn't exit in the time left before its deadline (a loaded machine
+ * may not schedule the main thread in time). The process is gone by the deadline either way.
+ */
+export async function expectStuckExit(
+  proc: { waitForExit(options?: { timeoutMs?: number }): Promise<ExitStatus>; output(): string },
+  why: RegExp,
+  options: { code?: number; timeoutMs?: number } = {},
+): Promise<ExitStatus> {
+  const code = options.code ?? 70;
+  const exit = await proc.waitForExit({ timeoutMs: options.timeoutMs ?? 15_000 });
+  expect(proc.output()).toMatch(why);
+  if (exit.signal === 'SIGKILL') expect(proc.output()).toMatch(new RegExp(`the process didn't exit with status ${code} within \\d+ ms; killing it with SIGKILL, -?\\d+ ms before its deadline`));
+  else expect(exit).toEqual({ code, signal: null });
+  return exit;
+}
 
 export interface TaskRow {
   readonly task_id: string;

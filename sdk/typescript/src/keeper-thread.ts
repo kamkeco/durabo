@@ -56,8 +56,11 @@ const deadlineUs = BigInt(Math.floor((init.leaseMs * 2000) / 3));
 // may spend.
 const marginMs = exitMarginMs(init.leaseMs);
 const stuckUs = stuckAfterUs(init.leaseMs);
-/** The steps of exitProcess: the main thread's own exit, then the inspector's, then SIGKILL. */
-const exitStepMs = Math.max(20, Math.floor(marginMs / 3));
+const leaseUs = BigInt(Math.floor(init.leaseMs * 1000));
+const marginUs = BigInt(Math.floor(marginMs * 1000));
+/** exitProcess's SIGKILL comes this long before its deadline, in case this thread wakes a little late. */
+const killSlackUs = BigInt(Math.max(5, Math.floor(marginMs / 10)) * 1000);
+const WATCH_MS = 50;
 // Lets this thread run code in the main thread even while synchronous code blocks it, through an
 // in-process session that never opens a network port (absent from Node builds without the
 // inspector: exitProcess then goes from the message to SIGKILL). When the main thread's inspector
@@ -77,29 +80,47 @@ function fatal(what: string): void {
   exitProcess(EXIT_LEASE_THREAD_FAILED, `the lease thread failed (${what}); exiting the process with status ${EXIT_LEASE_THREAD_FAILED}: without it no lease is renewed or watched`);
 }
 
-/**
- * Ends the whole process with `code`, whatever the main thread is doing. A worker thread can't
- * exit the process itself: it asks the main thread (which exits at once if its event loop is
- * free), then has the inspector run process.exit there (which interrupts synchronous code, even an
- * Atomics.wait), and kills the process with SIGKILL if it's still there. This thread blocks until
- * then: nothing else of it may run. Within the margin before the lease deadline.
- */
-function exitProcess(code: number, line: string): void {
-  if (exiting) return;
-  exiting = true;
+/** An error line on stderr, written synchronously: the main thread may be blocked. */
+function say(line: string): void {
   try {
     writeSync(2, `${new Date().toISOString()} ERROR ripresa.worker: ${line}\n`);
   } catch {
     // stderr is gone: exit all the same
   }
+}
+
+/**
+ * Ends the whole process with `code`, whatever the main thread is doing, before `byUs` (monotonic:
+ * the local deadline of the lease at stake, by default the exit margin from now). A worker thread
+ * can't exit the process itself: it asks the main thread (which exits at once if its event loop is
+ * free) and, at the same moment, has the inspector run process.exit there (which interrupts
+ * synchronous code, even an Atomics.wait), then waits for either until just before `byUs`. If the
+ * process is still there (a loaded machine may not schedule the main thread in time), it says so and
+ * kills it with SIGKILL: the deadline holds, the status is lost. This thread blocks until then:
+ * nothing else of it may run.
+ */
+function exitProcess(code: number, line: string, byUs: bigint = monoUs() + marginUs): void {
+  if (exiting) return;
+  exiting = true;
+  say(line);
+  const askedUs = monoUs();
   const pause = new Int32Array(new SharedArrayBuffer(4));
   try {
     port?.postMessage({ t: 'exit', code } satisfies FromKeeper);
-    Atomics.wait(pause, 0, 0, exitStepMs);
-    const session = inspector === undefined ? undefined : new inspector.Session();
-    session?.connectToMainThread();
-    session?.post('Runtime.evaluate', { expression: `process.exit(${code})` });
-    Atomics.wait(pause, 0, 0, exitStepMs);
+    try {
+      const session = inspector === undefined ? undefined : new inspector.Session();
+      session?.connectToMainThread();
+      session?.post('Runtime.evaluate', { expression: `process.exit(${code})` });
+    } catch {
+      // no session: the main thread's own exit, or SIGKILL
+    }
+    const waitUs = byUs - killSlackUs - monoUs();
+    if (waitUs > 0n) Atomics.wait(pause, 0, 0, Number(waitUs) / 1000);
+    const now = monoUs();
+    say(
+      `the process didn't exit with status ${code} within ${(Number(now - askedUs) / 1000).toFixed(0)} ms; ` +
+        `killing it with SIGKILL, ${(Number(byUs - now) / 1000).toFixed(0)} ms before its deadline`,
+    );
   } finally {
     process.kill(process.pid, 'SIGKILL');
   }
@@ -148,8 +169,13 @@ port.on('message', (message: ToKeeper) => {
 
 // -- the watchdog ----------------------------------------------------------------------------
 
-const watchdog = setInterval(() => {
+/** A one-shot timer for the next stuck deadline that falls before the next tick, and when it fires. */
+let precise: NodeJS.Timeout | undefined;
+let preciseAtUs = 0n;
+
+function watch(): void {
   const now = monoUs();
+  let nextUs = 0n;
   for (const lease of held.values()) {
     const since = Atomics.load(renewed, lease.slot);
     const state = current(lease);
@@ -159,11 +185,16 @@ const watchdog = setInterval(() => {
       post({ t: 'abort', slot: lease.slot, gen: lease.gen, reason: 'deadline' });
     }
     if (Atomics.load(running, lease.slot) !== IDLE) {
-        const until = Atomics.load(grace, lease.slot);
-      if (now - since >= stuckUs) stuck(lease, `lease not renewed for ${(Number(now - since) / 1e6).toFixed(2)} s and its handler still runs after the abort`);
-      else if (until !== 0n && now >= until) stuck(lease, `its handler still runs ${SUSPENSION_GRACE_MS / 1000} s after the engine let go of the lease (a suspension)`);
-      else if (Atomics.load(bodies, lease.slot) !== 0n && now >= Atomics.load(bodies, lease.slot)) {
-        stuck(lease, 'a step function still runs after its timeout, past the lease deadline it had then');
+      const until = Atomics.load(grace, lease.slot);
+      const bodiesAt = Atomics.load(bodies, lease.slot);
+      if (now - since >= stuckUs) {
+        stuck(lease, `lease not renewed for ${(Number(now - since) / 1e6).toFixed(2)} s and its handler still runs after the abort`, since + leaseUs);
+      } else if (until !== 0n && now >= until) {
+        stuck(lease, `its handler still runs ${SUSPENSION_GRACE_MS / 1000} s after the engine let go of the lease (a suspension)`, now + marginUs);
+      } else if (bodiesAt !== 0n && now >= bodiesAt) {
+        stuck(lease, 'a step function still runs after its timeout, past the lease deadline it had then', bodiesAt + marginUs);
+      } else {
+        for (const at of [since + stuckUs, until, bodiesAt]) if (at > now && (nextUs === 0n || at < nextUs)) nextUs = at;
       }
     }
   }
@@ -174,7 +205,19 @@ const watchdog = setInterval(() => {
     held.delete(slot);
     post({ t: 'removed', slot, gen: lease.gen });
   }
-}, 50);
+  // A stuck deadline before the next tick is checked when it comes, not up to a tick late: the exit
+  // gets the whole margin.
+  if (nextUs !== 0n && nextUs - now < BigInt(WATCH_MS * 1000) && (precise === undefined || nextUs < preciseAtUs)) {
+    clearTimeout(precise);
+    preciseAtUs = nextUs;
+    precise = setTimeout(() => {
+      precise = undefined;
+      watch();
+    }, Number(nextUs - now) / 1000);
+  }
+}
+
+const watchdog = setInterval(watch, WATCH_MS);
 
 /**
  * User code still runs at its local lease deadline, after it was aborted or abandoned, or past the
@@ -182,10 +225,10 @@ const watchdog = setInterval(() => {
  * process exits with status 70 (nothing more of it runs, even if it blocks the main thread);
  * `stuckHandler: 'warn'` only says so.
  */
-function stuck(lease: Held, why: string): void {
+function stuck(lease: Held, why: string, byUs: bigint): void {
   const what = `task ${lease.taskId} (epoch ${lease.epoch}): ${why}`;
   if (init.stuckHandler === 'exit') {
-    exitProcess(EXIT_STUCK_HANDLER, `${what}; exiting the process with status ${EXIT_STUCK_HANDLER} (stuckHandler: 'exit') before another worker can take over`);
+    exitProcess(EXIT_STUCK_HANDLER, `${what}; exiting the process with status ${EXIT_STUCK_HANDLER} (stuckHandler: 'exit') before another worker can take over`, byUs);
     return;
   }
   if (warned.has(lease)) return;
@@ -332,6 +375,7 @@ try {
   fatal(describeThrown(err));
 }
 clearInterval(watchdog);
+clearTimeout(precise);
 const last = client;
 client = undefined;
 if (last !== undefined) destroy(last);

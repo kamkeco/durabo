@@ -175,12 +175,14 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
 - **Exit statuses,** shared with the Python SDK: 70 when user code still runs at its local lease
   deadline or 1 s after a suspension (`stuckHandler: 'exit'`), 71 when the lease thread fails; let
   your supervisor restart the worker. A worker thread can't end the process itself: the lease
-  thread asks the main thread, then has the inspector run `process.exit` there through an in-process
-  session, which never opens a network port (it interrupts synchronous code; stderr then also says
-  `Waiting for the debugger to disconnect...`), and sends `SIGKILL` if the process is still there,
-  all within the exit margin before the lease deadline: 5% of the lease, at least 100 ms and at most
-  1 s. When the process runs with `--inspect`, a debugger may hold the main thread, so the lease
-  thread skips the inspector and sends `SIGKILL`.
+  thread asks the main thread and, at the same moment, has the inspector run `process.exit` there
+  through an in-process session, which never opens a network port (it interrupts synchronous code;
+  stderr then also says `Waiting for the debugger to disconnect...`). The exit gets the exit margin
+  before the lease deadline: 5% of the lease, at least 100 ms and at most 1 s. A process still there
+  just before the deadline (a loaded machine may not run the main thread in time) is killed with
+  `SIGKILL`, logged first: the deadline holds, but the status is a signal instead of 70 or 71. When
+  the process runs with `--inspect`, a debugger may hold the main thread, so the lease thread skips
+  the inspector.
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives handlers `shutdownGraceMs` (their leases are
   renewed meanwhile), aborts the rest
   and releases their leases without using attempts. A second signal skips the grace period. Code

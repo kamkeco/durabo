@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
-import { attempts, dbNow, enqueue, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
+import { attempts, dbNow, enqueue, expectStuckExit, fxSummary, sleep, taskEffects, taskState, waitForEffect } from './support.ts';
 
 const stuck = (lease: number, ...more: string[]): string[] => ['--queues', 'stuck', '--lease', String(lease), '--concurrency', '1', '--poll', '100', '--abandon', '500', ...more];
 
@@ -24,10 +24,8 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     const second = (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0];
     if (second !== undefined) expect(second.expires_at.getTime()).toBe(first.expires_at.getTime());
 
-    const exit = await a.waitForExit({ timeoutMs: 10_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
     // Whichever rule sees it first: the lease's own deadline, or the one the step's function had at its timeout.
-    expect(a.output()).toMatch(/(lease not renewed for \S+ s and its handler still runs after the abort|a step function still runs after its timeout, past the lease deadline it had then); exiting the process with status 70/);
+    await expectStuckExit(a, /(lease not renewed for \S+ s and its handler still runs after the abort|a step function still runs after its timeout, past the lease deadline it had then); exiting the process with status 70/, { timeoutMs: 10_000 });
     expect((await taskEffects(fx, id)).find((e) => e.effect.endsWith('/caught'))?.detail).toBe('StepTimeoutError');
 
     // The lease expires and another worker runs the task again.
@@ -43,9 +41,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     const busy = await waitForEffect(fx, id, 'busy', { phase: 'start', attempt: 1 });
 
     // The retry succeeded and the 6 s step runs, renewed; the first attempt's function still runs.
-    const exit = await a.waitForExit({ timeoutMs: 10_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/a step function still runs after its timeout, past the lease deadline it had then; exiting the process with status 70/);
+    await expectStuckExit(a, /a step function still runs after its timeout, past the lease deadline it had then; exiting the process with status 70/, { timeoutMs: 10_000 });
     const hung = (await taskEffects(fx, id)).find((e) => e.effect.endsWith('/hangs') && e.phase === 'start1');
     expect((await dbNow(db)).getTime() - (hung?.at.getTime() ?? 0)).toBeLessThan(4_000); // not when busy ends
     expect(busy.attempt).toBe(1);
@@ -61,9 +57,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     const caught = await waitForEffect(fx, id, 'caught', { attempt: 1 });
     expect(caught.detail).toBe('Suspended');
 
-    const exit = await a.waitForExit({ timeoutMs: 10_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/its handler still runs 1 s after the engine let go of the lease \(a suspension\); exiting the process with status 70/);
+    await expectStuckExit(a, /its handler still runs 1 s after the engine let go of the lease \(a suspension\); exiting the process with status 70/, { timeoutMs: 10_000 });
     // Its code ran on for about the grace, not until the 20 s lease's deadline.
     const ticks = (await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/tick'));
     expect((ticks.at(-1)?.at.getTime() ?? 0) - caught.at.getTime()).toBeLessThan(1_500);
@@ -83,9 +77,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while decode spins
 
-    const exit = await a.waitForExit({ timeoutMs: 15_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/its handler still runs after the abort; exiting the process with status 70/);
+    await expectStuckExit(a, /its handler still runs after the abort; exiting the process with status 70/);
     proxy.pass();
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
     await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
@@ -100,10 +92,9 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while toJSON spins
 
-    // Re-review R3-4: the watchdog saw no user code run, and toJSON wrote 2 s after a takeover.
-    const exit = await a.waitForExit({ timeoutMs: 15_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    // Re-review R3-4: the watchdog saw no user code run, and toJSON wrote 2 s after a takeover. On a
+    // loaded machine the status may be the logged SIGKILL fallback instead of 70 (re-review 4).
+    await expectStuckExit(a, /still runs after the abort; exiting the process with status 70/);
     expect(existsSync(`${marker}.late`)).toBe(false);
     proxy.pass();
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
@@ -120,9 +111,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     proxy.blackhole(); // renewals hang while the getter spins
 
     // Re-review R4-2: the getter ran while the watchdog saw no user code, and wrote 2 s after a takeover.
-    const exit = await a.waitForExit({ timeoutMs: 15_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    await expectStuckExit(a, /still runs after the abort; exiting the process with status 70/);
     expect(existsSync(`${marker}.late`)).toBe(false);
     proxy.pass();
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
@@ -139,9 +128,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
     proxy.blackhole(); // renewals hang while the getter spins
 
-    const exit = await a.waitForExit({ timeoutMs: 15_000 });
-    expect(exit).toMatchObject({ code: 70, signal: null });
-    expect(a.output()).toMatch(/still runs after the abort; exiting the process with status 70/);
+    await expectStuckExit(a, /still runs after the abort; exiting the process with status 70/);
     expect(existsSync(`${marker}.late`)).toBe(false);
     proxy.pass();
     await typescript.worker(stuck(2000), { name: 'ts-healthy' });
