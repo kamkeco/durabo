@@ -8,10 +8,6 @@
     "T8",
     "T10"
   ],
-  "pending": {
-    "waits_for": "the engine's elapsed answer to a sleep repeated at or after its stored wake time (decided by the coordinator, not built yet)",
-    "reason": "the round-2 engine answers suspended and makes the task ready, so the task takes a third attempt"
-  },
   "queues": {
     "q": {
       "default_retry": {

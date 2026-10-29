@@ -2,8 +2,8 @@
   "$schema": "../../schema/scenario.schema.json",
   "format": 1,
   "id": "timeouts/at-their-time",
-  "title": "a deadline has passed and a delayed task is due exactly at their time, not a millisecond earlier; an absent or null deadline never passes",
-  "description": "Time conditions hold at or past their time (STATUS): a start deadline has passed at now >= deadline, a task is due at run_at <= now. The tasks with deadlines sit in a queue no worker claims from, so only tick decides them.",
+  "title": "a deadline has passed, a delayed task is due and a replayed sleep is over exactly at their time, not a millisecond earlier; an absent or null deadline never passes",
+  "description": "Time conditions hold at or past their time (STATUS): a start deadline has passed at now >= deadline, a task is due at run_at <= now, and a sleep is over at wake_at <= now. The tasks with deadlines sit in a queue no worker claims from, so only tick decides them. Each napping task is cancelled asleep, resumed and claimed again before its wake time, then held until the clock is at its wake time or a millisecond before; the repeated sleep call is answered elapsed exactly at the wake time, and the attempt goes on, or suspended a millisecond earlier, and the next claim, at the wake time, finds the sleep over.",
   "guarantees": [
     "T8",
     "timeouts"
@@ -32,6 +32,22 @@
       {
         "op": "complete",
         "result": "ran"
+      }
+    ],
+    "napper": [
+      {
+        "op": "sleep",
+        "name": "nap",
+        "delay_ms": 1000
+      },
+      {
+        "op": "step",
+        "name": "after",
+        "returns": 1
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
       }
     ]
   },
@@ -63,6 +79,16 @@
       "options": {
         "delay_ms": 1000
       }
+    },
+    "t-nap-at": {
+      "queue": "q",
+      "task": "napper",
+      "payload": null
+    },
+    "t-nap-early": {
+      "queue": "q",
+      "task": "napper",
+      "payload": null
     }
   },
   "script": [
@@ -127,6 +153,100 @@
       "do": "await_state",
       "task": "t-none",
       "state": "ready"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-nap-at"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t-nap-at",
+      "attempt": 1,
+      "outcome": "suspended"
+    },
+    {
+      "do": "cancel",
+      "task": "t-nap-at",
+      "expect": "cancelled"
+    },
+    {
+      "do": "resume_task",
+      "task": "t-nap-at"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t-nap-at",
+      "point": "after_claim",
+      "attempt": 2
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1000
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_state",
+      "task": "t-nap-at",
+      "state": "succeeded"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-nap-early"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t-nap-early",
+      "attempt": 1,
+      "outcome": "suspended"
+    },
+    {
+      "do": "cancel",
+      "task": "t-nap-early",
+      "expect": "cancelled"
+    },
+    {
+      "do": "resume_task",
+      "task": "t-nap-early"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t-nap-early",
+      "point": "after_claim",
+      "attempt": 2
+    },
+    {
+      "do": "advance_clock",
+      "ms": 999
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t-nap-early",
+      "attempt": 2,
+      "outcome": "suspended"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t-nap-early",
+      "state": "succeeded"
     }
   ],
   "expect": {
@@ -147,6 +267,35 @@
       "state": "succeeded",
       "epoch": 1,
       "result": "ran"
+    },
+    "t-nap-at": {
+      "state": "succeeded",
+      "epoch": 2,
+      "result": {
+        "after": 1
+      },
+      "attempts": [
+        "suspended",
+        "succeeded"
+      ],
+      "effects": {
+        "after": 1
+      }
+    },
+    "t-nap-early": {
+      "state": "succeeded",
+      "epoch": 3,
+      "result": {
+        "after": 1
+      },
+      "attempts": [
+        "suspended",
+        "suspended",
+        "succeeded"
+      ],
+      "effects": {
+        "after": 1
+      }
     }
   }
 }

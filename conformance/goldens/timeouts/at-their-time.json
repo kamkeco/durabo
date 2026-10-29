@@ -64,6 +64,96 @@
         {"call":"checkpoints"},
         {"call":"complete","lease":"t-due@1","args":{"result":"ran"},"result":"ok"}
       ]
+    },
+    "t-nap-at": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": {"after":1},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → cancelled, cancel requested",
+        "cancelled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"nap","value":{"wake_at":"2030-01-02T00:00:02.000000Z"},"attempt":1},
+        {"seq":1,"kind":"step","name":"after","value":{"ok":1},"attempt":2}
+      ],
+      "effects": [
+        {"step":"after","op":1,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"napper"},"result":"created"},
+        {"call":"cancel","args":{},"result":"cancelled"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-nap-at@1"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t-nap-at@1","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-nap-at@2"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t-nap-at@2","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"elapsed"},
+        {"call":"put_checkpoint","lease":"t-nap-at@2","args":{"kind":"step","name":"after","seq":1,"value":{"ok":1}},"result":"stored"},
+        {"call":"complete","lease":"t-nap-at@2","args":{"result":{"after":1}},"result":"ok"}
+      ]
+    },
+    "t-nap-early": {
+      "state": "succeeded",
+      "epoch": 3,
+      "failures": 0,
+      "payload": null,
+      "result": {"after":1},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → cancelled, cancel requested",
+        "cancelled → ready",
+        "ready → running (attempt 2)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 3)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"suspended"},
+        {"attempt":3,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"nap","value":{"wake_at":"2030-01-02T00:00:03.000000Z"},"attempt":1},
+        {"seq":1,"kind":"step","name":"after","value":{"ok":1},"attempt":3}
+      ],
+      "effects": [
+        {"step":"after","op":1,"attempt":3}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"napper"},"result":"created"},
+        {"call":"cancel","args":{},"result":"cancelled"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@1"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t-nap-early@1","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@2"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t-nap-early@2","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@3"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t-nap-early@3","args":{"kind":"step","name":"after","seq":1,"value":{"ok":1}},"result":"stored"},
+        {"call":"complete","lease":"t-nap-early@3","args":{"result":{"after":1}},"result":"ok"}
+      ]
     }
   }
 }

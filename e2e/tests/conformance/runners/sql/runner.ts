@@ -801,7 +801,7 @@ export class SqlRunner {
     if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
     if (row.status === 'conflict') throw new Conflict(seq, 'sleep', name); // nothing changed; the lease is kept
     if (row.status === 'lease_lost') return 'lease_lost';
-    // The stored wake time passed after the claim (decided, not built yet): the lease is kept, go on.
+    // The stored wake time came after the claim: the engine answers elapsed and keeps the lease; go on.
     if (row.status === 'elapsed') return undefined;
     // Every other answer ended the lease: suspended, cancelled (a cancellation was pending) or
     // quarantined (the stored sleep at this seq is corrupt; the engine quarantined the task).

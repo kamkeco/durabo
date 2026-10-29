@@ -205,6 +205,12 @@ const defects: Record<string, new () => SqlRunner> = {
       return super.start(...args);
     }
   },
+  /** Takes a repeated sleep's elapsed for a suspension and ends the attempt, though the engine kept its lease. */
+  'elapsed-ends-attempt': class extends SqlRunner {
+    override async sleep(...args: Parameters<SqlRunner['sleep']>): Promise<HandlerOutcome | undefined> {
+      return (await super.sleep(...args)) ?? 'suspended';
+    }
+  },
   /** Takes a renewal's lost for ok: the handler runs on without its lease (review F6). */
   'ignore-renew-lost': class extends SqlRunner {
     override renewed(r: Running, status: string, sentAt: number): void {
