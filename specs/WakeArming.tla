@@ -45,6 +45,9 @@
 (*                  (NoLostWakeup)                                         *)
 (*   "producerexclusive" producers try the arm key exclusively, collide    *)
 (*                  with each other and notify (BusyMeansSilent)           *)
+(*   "producerwaits" producers wait for the shared lock                    *)
+(*                  (pg_advisory_xact_lock_shared) while a worker is armed *)
+(*                  (NoCrossWait)                                          *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -59,7 +62,7 @@ CONSTANTS
 ASSUME MaxTx \in Nat \ {0} /\ NoOne \notin Workers
 ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
-                    "producerexclusive"}
+                    "producerexclusive", "producerwaits"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -243,7 +246,8 @@ Write(p) ==
 \* The step falls anywhere between the write and the commit, so it covers
 \* the immediate trigger and the deferred constraint trigger alike.
 Decide(p) ==
-    /\ ppc[p] = "written"
+    /\ ppc[p] \in {"written", "blocked"}
+    /\ Variant = "producerwaits" => armHolder = NoOne
     /\ CASE Variant = "snapshotread" ->
               \* the arm row: READ COMMITTED reads it as now committed, the
               \* others as of their snapshot
@@ -266,6 +270,14 @@ Decide(p) ==
     /\ loudBusy' = (loudBusy \/ (pnotify'[p] /\ armHolder = NoOne))
     /\ ppc' = [ppc EXCEPT ![p] = "decided"]
     /\ UNCHANGED <<ptx, work, psnap>> /\ UNCHANGED wvars
+
+\* "producerwaits": the producer waits for the shared lock while a worker
+\* holds the arm; Decide then takes it once the arm is released.
+Block(p) ==
+    /\ Variant = "producerwaits"
+    /\ ppc[p] = "written" /\ armHolder # NoOne
+    /\ ppc' = [ppc EXCEPT ![p] = "blocked"]
+    /\ UNCHANGED <<shared, ptx, work, pnotify, psnap, loudBusy>> /\ UNCHANGED wvars
 
 EndTx(p) == ppc' = [ppc EXCEPT ![p] = IF ptx[p] < MaxTx THEN "idle" ELSE "done"]
 
@@ -291,7 +303,7 @@ Abort(p) ==
     /\ EndTx(p)
     /\ UNCHANGED <<ptx, psnap, loudBusy>> /\ UNCHANGED wvars
 
-Producer(p) == Begin(p) \/ Write(p) \/ Decide(p) \/ Commit(p) \/ Abort(p)
+Producer(p) == Begin(p) \/ Write(p) \/ Decide(p) \/ Block(p) \/ Commit(p) \/ Abort(p)
 
 \* The final states: every producer done, every worker asleep with nothing
 \* to read. They may stutter; any other state without a successor is a stall.
