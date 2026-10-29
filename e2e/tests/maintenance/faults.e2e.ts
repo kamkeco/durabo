@@ -90,8 +90,8 @@ test.describe('tick faults', () => {
     for (const c of await e.claim('q', { limit: 1000 })) await e.complete(c);
     expect((await e.tick()).next_due_at?.getTime()).toBe(e.now.getTime() + 1000);
     await e.advance(1000);
-    // Two batches, 500 and 1, in one pass.
-    const { report } = await e.tick();
+    // Two batches, 500 and 1, in one pass, whatever the machine's speed: the budget is no limit.
+    const { report } = await e.tick(60_000);
     expect(report.retention).toMatchObject({ deleted: 501, more: false });
   });
 

@@ -182,6 +182,8 @@ export async function installEngine(url: string, sql: EngineSql = engineSql()): 
   await client.connect();
   try {
     await client.query('begin');
+    // A test install (ripresa.fake_now moves its clock), recording the source hash: contract §1.
+    await client.query("select set_config('ripresa.install_test', 'on', true), set_config('ripresa.install_source_hash', $1, true)", [sql.hash]);
     for (const file of sql.files) {
       try {
         await client.query(file.text);
