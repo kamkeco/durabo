@@ -128,7 +128,7 @@ test('reset kills open connections with an error and refuses new ones until pass
 
     proxy.reset();
     const error = await waitUntil(() => errors[0], 'the client should see the reset', { timeoutMs: 5_000 });
-    expect(error.message).toMatch(/ECONNRESET|terminated|reset/i);
+    expect(error.message).toMatch(/ECONNRESET|EPIPE|terminated|reset/i);
     // A noisy partition: PostgreSQL sees the reset too, and ends the backend.
     await waitUntil(async () => ((await backend(db, pid)) === undefined ? true : undefined), `backend ${pid} should end`, {
       timeoutMs: 5_000,
@@ -136,7 +136,8 @@ test('reset kills open connections with an error and refuses new ones until pass
     expect(proxy.stats.reset).toBe(1);
 
     const refused = await rejection(connect(proxy.url, { connectionTimeoutMillis: 2_000 }));
-    expect(refused.message).toMatch(/ECONNRESET|terminated|reset|closed/i);
+    // A reset can reach the client mid-write, as EPIPE.
+    expect(refused.message).toMatch(/ECONNRESET|EPIPE|terminated|reset|closed/i);
     expect(proxy.stats.refused).toBe(1);
 
     proxy.pass();
