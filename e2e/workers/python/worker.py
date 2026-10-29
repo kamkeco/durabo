@@ -16,6 +16,7 @@ import ripresa
 
 import tasks_diag  # noqa: F401 - registers its tasks on the app
 import tasks_replay  # noqa: F401 - registers its tasks on the app
+import tasks_tx  # noqa: F401 - registers its tasks on the app
 import tasks_work  # noqa: F401 - registers its tasks on the app
 from tasks import app
 

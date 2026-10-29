@@ -21,7 +21,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, NoReturn, Protocol, TypeVar, cast
 
+import psycopg
 from psycopg.types.json import Jsonb
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from ._codec import JSON, debug_values, encode, parse_datetime
 from ._conn import log
@@ -42,8 +44,9 @@ from ._errors import (
 )
 from ._failure import bounded, clean_json, error_object, traceback_of
 from ._lease import Lease, Work
-from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, ClaimedTask, first
+from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, TRANSACTION_CHECKPOINT, ClaimedTask, first
 from ._stepfail import survived
+from ._transaction import EngineDatabase
 from ._work import current
 
 wlog = log.getChild("worker")
@@ -56,6 +59,12 @@ class Runtime(Protocol):
     checkpoint_page: int
 
     async def fetch(self, sql: Any, params: tuple[Any, ...]) -> list[dict[str, Any]]: ...
+
+    async def transaction_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]: ...
+
+    def sync_transaction_pool(self) -> ConnectionPool[psycopg.Connection[Any]]: ...
+
+    async def engine_database(self) -> EngineDatabase: ...
 
 
 @dataclass(frozen=True)
@@ -95,8 +104,9 @@ class Run:
         expires = claimed.lease_expires_at
         self.claimed_at = claimed.now or (expires - timedelta(seconds=lease.lease_s) if expires else None)
         self._checkpoints: dict[int, Checkpoint] = {}
-        # Step failures by seq, not written yet: name, record, and what the handler got.
-        self._failed: dict[int, tuple[str, dict[str, JSON], BaseException]] = {}
+        # Step failures by seq, not written yet: kind (step or transaction), name, record, and what
+        # the handler got.
+        self._failed: dict[int, tuple[str, str, dict[str, JSON], BaseException]] = {}
         self._flushing = asyncio.Lock()
         self._loaded_through = -1
         self._more = True
@@ -180,14 +190,15 @@ class Run:
                 self._more = False
             self.lease.log(logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
 
-    def reserve(self) -> int:
+    def reserve(self, count: int = 1) -> int:
         """Takes the next sequence number, synchronously, when a durable call is made: in program
         order, whenever its coroutine first runs. The call's arguments are checked before, so a
-        refused call takes none. Safe from any thread."""
+        refused call takes none. ``count`` consecutive numbers for a call that takes more (a step
+        with a reconcile function); returns the first. Safe from any thread."""
         self.check()
         with self._seq_lock:
             seq = self.seq
-            self.seq += 1
+            self.seq += count
         return seq
 
     def register(self, call: C, *, suspends: bool = False) -> C:
@@ -231,7 +242,7 @@ class Run:
             }
             await self.quarantine(reason, Nondeterminism(message))
 
-    def step_failed(self, seq: int, name: str, exc: Exception) -> Exception:
+    def step_failed(self, seq: int, name: str, exc: Exception, kind: str = "step") -> Exception:
         """A step raised; returns what the handler gets. If the handler survives it, the failure is
         checkpointed before the handler's next durable operation or its completion (``flush``), so
         a replay raises it again instead of running the step; if it ends the handler, it isn't, and
@@ -239,7 +250,7 @@ class Run:
         imported, or the rebuilt exception differs from it) becomes a ``StepError`` now already, so
         the first run and every replay agree. Never raises, whatever ``exc`` does."""
         record, delivered = survived(exc)
-        self._failed[seq] = (name, record, delivered)
+        self._failed[seq] = (kind, name, record, delivered)
         if delivered is not exc:
             self.lease.log(
                 logging.WARNING,
@@ -256,11 +267,11 @@ class Run:
         ended = [propagated] if propagated is not None else []
         async with self._flushing:
             while True:
-                pending = [seq for seq in sorted(self._failed) if not any(self._failed[seq][2] is e for e in ended)]
+                pending = [seq for seq in sorted(self._failed) if not any(self._failed[seq][3] is e for e in ended)]
                 if not pending:
                     return
-                name, error, _ = self._failed[pending[0]]
-                await self.store(pending[0], "step", name, {"error": error})
+                kind, name, error, _ = self._failed[pending[0]]
+                await self.store(pending[0], kind, name, {"error": error})
                 del self._failed[pending[0]]
 
     def _check_ending(self) -> None:
@@ -359,20 +370,28 @@ class Run:
         there), so the first run decodes exactly what a replay will. ``finishing``: see
         ``finish_step``."""
         self.check(ending=not finishing)
-        rows = await self.rt.fetch(PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)))
+        if kind == "transaction":  # a failure a transactional step's handler survived, written alone
+            call = "transaction_checkpoint"
+            rows = await self.rt.fetch(TRANSACTION_CHECKPOINT, (*self.claimed.fence, seq, name, Jsonb(value)))
+        else:
+            call = "put_checkpoint"
+            rows = await self.rt.fetch(PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)))
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status in ("stored", "exists"):
             if "value" not in row:
-                raise RipresaError(f"put_checkpoint answered {status!r} without the stored value")
+                raise RipresaError(f"{call} answered {status!r} without the stored value")
             return row["value"]
         if status == "conflict":
             await self.diverged(seq, kind, name, {"note": "another operation holds this seq"})
         if status == "quarantined":
             self._quarantined_by_engine(f"the checkpoint at seq {seq}")
+        if status == "corrupt" and isinstance(row.get("value"), dict):
+            message = f"task {self.task_id}: the checkpoint at seq {seq} is corrupt"
+            await self.quarantine(dict(row["value"]), Quarantined(message))
         if status == "lease_lost":
-            self.lose("put_checkpoint")
-        raise RipresaError(f"put_checkpoint returned {status!r}")
+            self.lose(call)
+        raise RipresaError(f"{call} returned {status!r}")
 
     async def suspend(
         self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None, line: frozenset[Work]
@@ -455,20 +474,20 @@ class Run:
         }
         await self.quarantine(reason, Nondeterminism(message))
 
-    async def unreplayable(self, seq: int, name: str, error: JSON) -> NoReturn:
+    async def unreplayable(self, seq: int, name: str, error: JSON, kind: str = "step") -> NoReturn:
         """A checkpointed step failure whose exception class can't be imported (or instantiated):
         without it the replay can't take the branch the first run took, so this is nondeterminism."""
         err = cast("dict[str, Any]", error) if isinstance(error, dict) else {}
         recorded = {key: str(err.get(key))[:500] for key in ("module", "type")}  # the class, never the message
         message = (
-            f"replay diverged at seq {seq}: step {name!r} failed with {recorded['module']}.{recorded['type']},"
+            f"replay diverged at seq {seq}: {kind} {name!r} failed with {recorded['module']}.{recorded['type']},"
             " which this code can't raise again (the class can't be imported)"
         )
         reason = {
             "type": NONDETERMINISM,
             "message": message[:4000],
             "seq": seq,
-            "replayed": {"kind": "step", "name": name},
+            "replayed": {"kind": kind, "name": name},
             "recorded": {"error": recorded},
         }
         await self.quarantine(reason, Nondeterminism(message))

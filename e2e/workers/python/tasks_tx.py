@@ -1,0 +1,225 @@
+"""Transactional steps, idempotency keys and started markers (E08), on queue tx.
+
+The tests create ``public.tx_ledger (task_id uuid, epoch bigint, n int)`` in the engine's database
+before a worker starts; a transactional step's rows go there, so they count its executions.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from typing import Any
+
+import psycopg
+from ripresa import Context, SyncContext, WrongDatabase
+
+from tasks import FX_URL, app, fx, ledger
+
+LEDGER = "insert into public.tx_ledger (task_id, epoch, n) values (%s, %s, %s)"
+_tries: dict[str, int] = {}
+
+
+def _tried(ctx: Context | SyncContext, what: str) -> int:
+    key = f"{ctx.task_id}/{what}"
+    _tries[key] = _tries.get(key, 0) + 1
+    ledger.record(FX_URL, key, "try", task_id=str(ctx.task_id), attempt=ctx.epoch)
+    return _tries[key]
+
+
+@app.task("tx_basic", queue="tx")
+async def tx_basic(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """A transactional step that writes a row and returns a value, then a sleep: the replay returns
+    the stored value without running the step again. ``conflict``: the first try of the step meets a
+    serialization failure (40001), so the SDK runs the transaction again."""
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> dict[str, Any]:
+        if _tried(ctx, "debit") == 1 and p.get("conflict"):
+            await conn.execute("do $$ begin raise exception using errcode = '40001', message = 'simulated'; end $$")
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        row = await (await conn.execute("select count(*) from public.tx_ledger where task_id = %s", (ctx.task_id,))).fetchone()
+        return {"rows": int(row[0]) if row else -1, "key": ctx.idempotency_key("debit")}
+
+    first = await ctx.transaction("debit", debit)
+    await ctx.sleep(0.2)
+    return {"first": first, "epoch": ctx.epoch}
+
+
+@app.task("tx_basic_sync", queue="tx")
+def tx_basic_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
+    def debit(conn: psycopg.Connection[Any]) -> dict[str, Any]:
+        if _tried(ctx, "debit") == 1 and p.get("conflict"):
+            conn.execute("do $$ begin raise exception using errcode = '40001', message = 'simulated'; end $$")
+        conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        row = conn.execute("select count(*) from public.tx_ledger where task_id = %s", (ctx.task_id,)).fetchone()
+        return {"rows": int(row[0]) if row else -1, "key": ctx.idempotency_key("debit")}
+
+    first = ctx.transaction("debit", debit)
+    ctx.sleep(0.2)
+    return {"first": first, "epoch": ctx.epoch}
+
+
+@app.task("tx_fails", queue="tx")
+async def tx_fails(ctx: Context, p: dict[str, Any]) -> str:
+    """The step's function writes a row, then raises: its transaction rolls back, the handler
+    survives the failure, which is checkpointed; the replay raises it again without running it."""
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> int:
+        _tried(ctx, "debit")
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        raise ValueError("insufficient funds")
+
+    try:
+        await ctx.transaction("debit", debit)
+        caught = "no error"
+    except ValueError as exc:
+        caught = f"caught {exc}"
+    await ctx.sleep(0.2)
+    return caught
+
+
+@app.task("tx_lease", queue="tx")
+async def tx_lease(ctx: Context, p: dict[str, Any]) -> int:
+    """The step's function writes a row, records that it is inside, and waits for the test's signal
+    (a row in public.tx_signal), during which the test expires the lease in the database: the
+    checkpoint call answers lease_lost (or a renewal finds it lost first) and nothing commits."""
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> int:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        if ctx.epoch == 1:
+            fx(ctx, "debit", "inside", fenced=False)
+            for _ in range(400):
+                cur = await conn.execute("select 1 from public.tx_signal where task_id = %s", (ctx.task_id,))
+                if await cur.fetchone():
+                    break
+                await asyncio.sleep(0.05)
+        return ctx.epoch
+
+    return await ctx.transaction("debit", debit)
+
+
+@app.task("tx_connections", queue="tx")
+async def tx_connections(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Transactional steps on the application's own connections: one to the engine's database
+    commits; one to another Ripresa database and one to a database without Ripresa raise
+    WrongDatabase before anything runs on them."""
+    out: dict[str, Any] = {}
+
+    async def write(conn: psycopg.AsyncConnection[Any]) -> str:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        return conn.info.dbname
+
+    for label, url in (("engine", os.environ["RIPRESA_DSN"]), ("other", p["other"]), ("plain", p["plain"])):
+        async with await psycopg.AsyncConnection.connect(url, autocommit=True) as conn:
+            try:
+                out[label] = {"ok": await ctx.transaction(f"write {label}", write, connection=conn)}
+            except WrongDatabase as exc:
+                out[label] = {"error": str(exc)}
+    return out
+
+
+@app.task("tx_refused", queue="tx")
+async def tx_refused(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
+    """Durable calls inside a transaction's function are refused; so is a connection in a transaction."""
+    out: dict[str, str] = {}
+
+    async def nested(conn: psycopg.AsyncConnection[Any]) -> str:
+        try:
+            await ctx.step("inner", lambda: 1)
+        except Exception as exc:  # noqa: BLE001 - reported to the test
+            return f"{type(exc).__name__}: {exc}"
+        return "ran"
+
+    out["nested"] = await ctx.transaction("outer", nested)
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+        await conn.execute("select 1")  # not autocommit: a transaction is open now
+        try:
+            await ctx.transaction("busy", lambda c: 1, connection=conn)
+            out["busy"] = "ran"
+        except Exception as exc:  # noqa: BLE001 - reported to the test
+            out["busy"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+@app.task("keys", queue="tx")
+async def keys(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Idempotency keys: computed outside a step and inside its function, whose first attempt fails
+    (the failure ends the handler, so the retry runs the step again), and in a later step of the
+    same name."""
+    outside = ctx.idempotency_key("charge")
+
+    def charge() -> str:
+        key = ctx.idempotency_key("charge")
+        fx(ctx, "charge", f"attempt {ctx.epoch}", key, fenced=False)
+        if ctx.epoch == 1:
+            raise ConnectionError("the payment API timed out")
+        return key
+
+    inside = await ctx.step("charge", charge)
+    again = await ctx.step("charge", lambda: ctx.idempotency_key("charge"))  # the same name, later
+    return {"outside": outside, "inside": inside, "again": again}
+
+
+@app.task("reconciled", queue="tx")
+async def reconciled(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """A step with a reconcile function, whose external effect ("charge") is recorded in the ledger
+    with the step's idempotency key. ``how`` decides what happens after the effect, in epoch 1:
+    ``raise`` (the failure ends the handler: the task retries), ``exit`` (the process dies), ``retry``
+    (the failure is retried in-process: max_attempts 2), ``none`` (it returns: the replay after the
+    sleep runs neither function)."""
+    how = p["how"]
+
+    def charge() -> str:
+        key = ctx.idempotency_key("charge")
+        fx(ctx, "charge", "effect", key, fenced=False)
+        if ctx.epoch == 1 and how in ("raise", "exit", "retry"):
+            if how == "exit":
+                os._exit(9)
+            raise ConnectionError("the payment API timed out")
+        return f"charged {key}"
+
+    def reconcile() -> str:
+        key = ctx.idempotency_key("charge")
+        fx(ctx, "charge", "reconcile", key, fenced=False)
+        return f"found {key}"
+
+    result = await ctx.step("charge", charge, reconcile=reconcile, max_attempts=2 if how == "retry" else 1)
+    after = await ctx.step("after", lambda: fx(ctx, "after", "done", fenced=False))
+    if how == "none":
+        await ctx.sleep(0.2)  # attempt 2 replays it, and the steps before it
+    return {"result": result, "after": after, "epoch": ctx.epoch}
+
+
+@app.task("reconciled_sync", queue="tx")
+def reconciled_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
+    def charge() -> str:
+        key = ctx.idempotency_key("charge")
+        fx(ctx, "charge", "effect", key, fenced=False)
+        if ctx.epoch == 1:
+            raise ConnectionError("the payment API timed out")
+        return f"charged {key}"
+
+    def reconcile() -> str:
+        key = ctx.idempotency_key("charge")
+        fx(ctx, "charge", "reconcile", key, fenced=False)
+        return f"found {key}"
+
+    return {"result": ctx.step("charge", charge, reconcile=reconcile), "epoch": ctx.epoch}
+
+
+@app.task("tx_crash", queue="tx")
+async def tx_crash(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """The fault test's workload: ``steps`` transactional steps, each writing one row (its index) and
+    returning it; between them nothing else is durable. The harness kills the worker at a random
+    moment, often inside a step's transaction or its commit (``hold`` seconds before returning)."""
+    out: list[int] = []
+    for i in range(int(p["steps"])):
+
+        async def write(conn: psycopg.AsyncConnection[Any], i: int = i) -> int:
+            await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, i))
+            if p.get("hold"):
+                time.sleep(float(p["hold"]))  # blocks the loop: a kill lands inside the transaction
+            return i
+
+        out.append(await ctx.transaction(f"write {i}", write))
+    return {"steps": out, "epoch": ctx.epoch}

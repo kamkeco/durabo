@@ -37,6 +37,7 @@ from ._errors import (
     TaskNotFound,
     ValueProfileError,
     WorkerStopping,
+    WrongDatabase,
 )
 from ._lease import EXIT_KEEPER_FAILED, EXIT_STUCK_HANDLER
 from ._profile import RetryPolicy
@@ -85,6 +86,7 @@ __all__ = [
     "ValueProfileError",
     "Worker",
     "WorkerStopping",
+    "WrongDatabase",
     "__version__",
     "enable_logging",
 ]

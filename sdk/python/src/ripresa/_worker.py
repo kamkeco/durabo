@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
+from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from ._codec import debug_values as codec_debug
 from ._codec import decode
@@ -67,6 +67,7 @@ from ._sql import (
     first,
 )  # fmt: skip
 from ._task import Task
+from ._transaction import EngineDatabase, engine_database
 from ._work import CountingExecutor, begin, task_factory
 
 if TYPE_CHECKING:
@@ -157,6 +158,12 @@ class Worker:
         self._keeper: Keeper | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._last_tick = 0.0
+        # Transactional steps (ctx.transaction): their own connections, opened on first use.
+        self._tx_pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
+        self._tx_opening: asyncio.Lock | None = None
+        self._tx_sync_pool: ConnectionPool[psycopg.Connection[Any]] | None = None
+        self._tx_lock = threading.Lock()
+        self._engine_db: EngineDatabase | None = None
 
     # -- public --------------------------------------------------------------------------------
 
@@ -274,6 +281,38 @@ class Worker:
                 await asyncio.sleep(0.2 * attempt)
 
     # -- claiming ------------------------------------------------------------------------------
+
+    async def transaction_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
+        """The connections async transactional steps run on (``ctx.transaction`` without its own
+        connection): to the engine's database, with the worker's timeouts, one per handler at most,
+        opened on first use."""
+        if self._tx_opening is None:
+            self._tx_opening = asyncio.Lock()
+        async with self._tx_opening:
+            if self._tx_pool is None:
+                pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
+                    self.app.dsn, kwargs={"autocommit": True, **self._kwargs}, min_size=1,
+                    max_size=self.concurrency, open=False, timeout=10.0, name="ripresa-transactions",
+                )  # fmt: skip
+                await pool.open(wait=True, timeout=30.0)
+                self._tx_pool = pool
+        return self._tx_pool
+
+    def sync_transaction_pool(self) -> ConnectionPool[psycopg.Connection[Any]]:
+        """The connections sync handlers' transactional steps run on, in their threads."""
+        with self._tx_lock:
+            if self._tx_sync_pool is None:
+                self._tx_sync_pool = ConnectionPool(
+                    self.app.dsn, kwargs={"autocommit": True, **self._kwargs}, min_size=1,
+                    max_size=self.threads, open=True, timeout=10.0, name="ripresa-transactions-sync",
+                )  # fmt: skip
+            return self._tx_sync_pool
+
+    async def engine_database(self) -> EngineDatabase:
+        """The engine's database, as ``ripresa_v1.engine_database()`` names it, read once."""
+        if self._engine_db is None:
+            self._engine_db = await engine_database(self.fetch)
+        return self._engine_db
 
     async def _claim_loop(self) -> None:
         assert self._wake is not None
@@ -702,6 +741,10 @@ class Worker:
                     break
                 await asyncio.sleep(0.05)
                 lingering = self._keeper.lingering()
+        if self._tx_pool is not None:
+            await self._tx_pool.close()
+        if self._tx_sync_pool is not None:
+            await asyncio.get_running_loop().run_in_executor(None, self._tx_sync_pool.close)
         if self._pool is not None:
             await self._pool.close()
         if self._executor is not None:

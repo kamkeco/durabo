@@ -1,0 +1,161 @@
+// Transactional steps in the Python SDK (E08; core contract, "Transactional steps (E08)"):
+// ctx.transaction commits a step's SQL with its checkpoint or neither, a replay returns the stored
+// result without running the step, and a lost lease commits nothing. Then idempotency keys, and
+// started markers with their reconcile functions. Rows land in public.tx_ledger, which counts a
+// transactional step's executions; external effects land in the e2e ledger.
+
+import { createTestDb, urlFor } from '../../fixtures/db.ts';
+import type { TestDb } from '../../fixtures/index.ts';
+import { expect, test } from '../../fixtures/index.ts';
+import { enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+
+const WORKER = ['--queues', 'tx', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
+
+async function ledgerTable(db: TestDb): Promise<void> {
+  await db.query('create table public.tx_ledger (task_id uuid not null, epoch bigint not null, n int not null)');
+}
+
+function rows(db: TestDb, id: string): Promise<{ epoch: string; n: number }[]> {
+  return db.query<{ epoch: string; n: number }>('select epoch, n from public.tx_ledger where task_id = $1 order by epoch, n', [id]);
+}
+
+function checkpoints(db: TestDb, id: string): Promise<{ seq: number; kind: string; name: string; value: unknown }[]> {
+  return db.query('select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
+}
+
+test.describe('python sdk: transactional steps', () => {
+  for (const task of ['tx_basic', 'tx_basic_sync']) {
+    for (const conflict of [false, true]) {
+      test(`a transaction's rows commit with its checkpoint, once; the replay returns the stored result${conflict ? '; a serialization failure runs it again' : ''} (${task})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
+        await ledgerTable(db);
+        await python.worker(WORKER);
+        const id = await enqueue(db, 'tx', task, { conflict });
+        await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+        const key = `${id}:0:debit`;
+        // The sleep after it ended attempt 1: attempt 2 replayed the step without running it.
+        expect(await taskRow(db, id)).toMatchObject({ result: { first: { rows: 1, key }, epoch: 2 }, epoch: '2' });
+        expect(await rows(db, id)).toEqual([{ epoch: '1', n: 1 }]);
+        expect(await checkpoints(db, id)).toEqual([
+          { seq: 0, kind: 'transaction', name: 'debit', value: { ok: { key, rows: 1 } } },
+          { seq: 1, kind: 'sleep', name: 'sleep', value: expect.anything() },
+        ]);
+        // Tries of the function: one, or two when the first met the serialization failure.
+        expect(await fxSummary(fx, id)).toEqual({ 'debit/try@1': conflict ? 2 : 1 });
+      });
+    }
+  }
+
+  test('a function that raises rolls its transaction back; the failure the handler survived is checkpointed and raised again on replay', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await ledgerTable(db);
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_fails', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 'caught insufficient funds', epoch: '2' });
+    expect(await rows(db, id)).toEqual([]);
+    const [first] = await checkpoints(db, id);
+    expect(first).toMatchObject({ seq: 0, kind: 'transaction', name: 'debit', value: { error: { type: 'ValueError', message: 'insufficient funds' } } });
+    expect(await fxSummary(fx, id)).toEqual({ 'debit/try@1': 1 });
+  });
+
+  test('a lost lease commits nothing: the rows of the attempt that lost it roll back, and the next attempt writes them once', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    await ledgerTable(db);
+    await db.query('create table public.tx_signal (task_id uuid primary key)');
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_lease', {});
+    await waitForEffect(fx, id, 'debit', { phase: 'inside', attempt: 1 });
+    // The lease runs out in the database while the step's function is inside its transaction.
+    await db.query("update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
+    await db.query('insert into public.tx_signal values ($1)', [id]);
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
+    expect(await rows(db, id)).toEqual([{ epoch: '2', n: 1 }]);
+    expect(worker.output()).toMatch(new RegExp(`task ${id}: (transaction_checkpoint found the lease lost|.*lost the lease)|lost the lease of task ${id}`));
+  });
+
+  test("the application's own connection: to the engine's database it commits; to another database the step raises WrongDatabase before running", { timeout: 60_000 }, async ({ db, python }) => {
+    await ledgerTable(db);
+    const other = await createTestDb();
+    try {
+      await python.worker(WORKER);
+      const id = await enqueue(db, 'tx', 'tx_connections', { other: other.directUrl, plain: urlFor('postgres') });
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      const result = (await taskRow(db, id)).result as Record<string, { ok?: string; error?: string }>;
+      expect(result.engine).toEqual({ ok: db.name });
+      expect(result.other?.error).toMatch(new RegExp(`^ctx\\.transaction: the connection is to database '${other.name}', not the engine's database '${db.name}'`));
+      expect(result.plain?.error).toMatch(new RegExp(`^ctx\\.transaction: the connection's database 'postgres' has no Ripresa engine its role can use .*SQLSTATE 3F000`));
+      expect(await rows(db, id)).toEqual([{ epoch: '1', n: 1 }]);
+      expect(await other.query('select count(*)::int as n from ripresa.checkpoints')).toEqual([{ n: 0 }]);
+    } finally {
+      await other.drop();
+    }
+  });
+
+  test('durable calls inside the function are refused, and so is a connection already in a transaction', { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_refused', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({
+      result: {
+        nested: "RipresaError: ctx.step can't be called inside the function of step 'outer': durable calls belong to the handler, and a replay returns the step's checkpoint without running its function",
+        busy: 'RipresaError: ctx.transaction: the connection is in a transaction; the step begins and ends its own',
+      },
+    });
+  });
+});
+
+test.describe('python sdk: idempotency keys and started markers', () => {
+  test("ctx.idempotency_key is the same in every attempt, outside the step and in its function, and differs for a later step of the same name", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'keys', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const key = `${id}:0:charge`;
+    expect(await taskRow(db, id)).toMatchObject({ result: { outside: key, inside: key, again: `${id}:1:charge` }, epoch: '2' });
+    const effects = await taskEffects(fx, id);
+    expect(effects.map((e) => [e.phase, e.detail])).toEqual([
+      ['attempt 1', key],
+      ['attempt 2', key],
+    ]);
+  });
+
+  for (const how of ['raise', 'retry', 'exit'] as const) {
+    test(`a step that started and recorded no result runs its reconcile function instead (${how})`, { timeout: 90_000 }, async ({ db, fx, python }) => {
+      const args = how === 'exit' ? ['--queues', 'tx', '--lease', '4', '--concurrency', '1', '--poll', '0.1'] : WORKER;
+      const a = await python.worker(args, { name: 'worker-a' });
+      const id = await enqueue(db, 'tx', 'reconciled', { how });
+      if (how === 'exit') {
+        expect((await a.waitForExit({ timeoutMs: 20_000 })).code).toBe(9);
+        await python.worker(args, { name: 'worker-b' });
+      }
+      await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+      const key = `${id}:0:charge`;
+      const epoch = how === 'retry' ? 1 : 2;
+      expect(await taskRow(db, id)).toMatchObject({ result: { result: `found ${key}`, after: 1, epoch }, epoch: String(epoch) });
+      // The effect ran once, in attempt 1; then only the reconcile function, with the same key.
+      expect(await fxSummary(fx, id)).toEqual({ 'charge/effect@1': 1, [`charge/reconcile@${epoch}`]: 1, [`after/done@${epoch}`]: 1 });
+      expect((await taskEffects(fx, id)).filter((e) => e.effect.endsWith('/charge')).map((e) => e.detail)).toEqual([key, key]);
+      expect(await checkpoints(db, id)).toEqual([
+        { seq: 0, kind: 'step', name: 'charge', value: { ok: `found ${key}` } },
+        { seq: 1, kind: 'step', name: 'ripresa:started', value: { ok: { step: 'charge', epoch: 1 } } },
+        { seq: 2, kind: 'step', name: 'after', value: { ok: 1 } },
+      ]);
+    });
+  }
+
+  test('a step with a reconcile function that recorded its result replays both checkpoints and runs neither function', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const key = `${id}:0:charge`;
+    expect(await taskRow(db, id)).toMatchObject({ result: { result: `charged ${key}`, after: 1, epoch: 2 }, epoch: '2' });
+    expect(await fxSummary(fx, id)).toEqual({ 'charge/effect@1': 1, 'after/done@1': 1 });
+  });
+
+  test('a sync handler reconciles the same way', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'reconciled_sync', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const key = `${id}:0:charge`;
+    expect(await taskRow(db, id)).toMatchObject({ result: { result: `found ${key}`, epoch: 2 } });
+    expect(await fxSummary(fx, id)).toEqual({ 'charge/effect@1': 1, 'charge/reconcile@2': 1 });
+  });
+});
