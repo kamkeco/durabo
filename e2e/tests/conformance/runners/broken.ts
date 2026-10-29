@@ -285,6 +285,32 @@ const defects: Record<string, new () => SqlRunner> = {
       super.renewed(r, status === 'cancel_requested' ? 'ok' : status, sentAt);
     }
   },
+  /**
+   * Erases a failed task's error behind the engine's back, as an engine bug would: the suite's state
+   * predicates must notice (T22, S5), not only the stray SQL.
+   */
+  'drop-failure-error': class extends SqlRunner {
+    override async fail(...args: Parameters<SqlRunner['fail']>): Promise<HandlerOutcome> {
+      const outcome = await super.fail(...args);
+      await this.call("update ripresa.tasks set error = null where id = $1 and state = 'failed'", [args[0].taskId]);
+      return outcome;
+    }
+  },
+  /**
+   * Marks every task it enqueues for later as cancel-requested behind the engine's back: a pending
+   * cancellation on a task nobody would act on, which the state predicates must notice (T22, S2).
+   */
+  'flag-scheduled-cancel': class extends SqlRunner {
+    constructor() {
+      super();
+      const emit = this.protocol.emit.bind(this.protocol);
+      this.protocol.emit = (e) => {
+        if (e.event !== 'enqueued') return emit(e);
+        void this.call(`update ripresa.tasks set cancel_requested = true, cancel_requested_at = ripresa.now(), cancel_lease_ms = 1000
+          where id = $1 and state = 'scheduled'`, [e.task_id]).catch(() => []).then(() => emit(e));
+      };
+    }
+  },
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {

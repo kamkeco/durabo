@@ -64,6 +64,12 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     defect: 'sleep-always-over', what: 'replays a stored sleep as over before its wake time', scenario: 'sleep/resumed-before-wake-time',
     reads: /t1: attempts is \["suspended","succeeded"\], expected \["suspended","suspended","succeeded"\]/,
   },
+  // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
+  { defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable', reads: /state predicate broken \(T22\): a failed or quarantined task has an error, task t1/ },
+  {
+    defect: 'flag-scheduled-cancel', what: 'marks a scheduled task cancel-requested', scenario: 'timeouts/enqueue-delay',
+    reads: /state predicate broken \(T22\): no cancellation is pending on a task that can still be promoted, claimed or woken, task t-century/,
+  },
 ];
 
 for (const c of cases) {

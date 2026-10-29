@@ -6,7 +6,8 @@
   "guarantees": [
     "retries",
     "T13",
-    "T16"
+    "T16",
+    "T22"
   ],
   "error_types": [
     "PaymentDeclined"

@@ -65,13 +65,25 @@ function num(value: Json | undefined): number | undefined {
   return value instanceof Num ? Number(value.text) : undefined;
 }
 
-/** T22: each state has its predicate. Rows returned are violations. */
+/**
+ * T22: each state has its predicate (the specification's S1 to S6, docs/spec/invariants.md, and the
+ * attempts of state-machine section 7). Rows returned are violations.
+ */
 const STATE_PREDICATES = `
   select 'finished_at is set exactly when the task is terminal' as rule, t.id from ripresa.tasks as t
     where (t.state in ('succeeded', 'failed', 'cancelled')) <> (t.finished_at is not null)
   union all
+  select 'no cancellation is pending on a task that can still be promoted, claimed or woken', t.id from ripresa.tasks as t
+    where t.cancel_requested and t.state in ('scheduled', 'ready', 'held', 'waiting')
+  union all
+  select 'a lease token and a worker are set exactly when the task is running', t.id from ripresa.tasks as t
+    where (t.state = 'running') <> (t.lease_token is not null) or (t.state = 'running') <> (t.worker_id is not null)
+  union all
   select 'a lease row exists exactly when the task is running', t.id from ripresa.tasks as t
     where (t.state = 'running') <> exists (select 1 from ripresa.leases as l where l.task_id = t.id)
+  union all
+  select 'a failed or quarantined task has an error', t.id from ripresa.tasks as t
+    where t.state in ('failed', 'quarantined') and t.error is null
   union all
   select 'only a succeeded task has a result', t.id from ripresa.tasks as t where t.result is not null and t.state <> 'succeeded'
   union all

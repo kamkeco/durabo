@@ -6,6 +6,7 @@
   "guarantees": [
     "cancellation",
     "T16",
+    "T22",
     "T23"
   ],
   "queues": {
