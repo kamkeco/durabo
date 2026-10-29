@@ -158,8 +158,12 @@ end $$;
 -- validated, then adds them, so a definition damaged by hand is refused (and the schedule
 -- quarantined) rather than enqueued. It never waits. The key's reservation is locked NOWAIT: one another transaction holds
 -- (retention, a task's resume) raises 55P03, and the caller leaves the occurrence due. A missing
--- reservation is made here, and that insert can't wait either: only this route makes such keys, and
--- the job's lock runs it one transaction at a time. Status:
+-- reservation is made here: only this route makes such keys, and the job's lock runs it one
+-- transaction at a time, but a writer inserting the key by hand would make that insert wait on the
+-- key's unique index, and other locks may be held by hand too. So the function runs under a 10 ms
+-- lock_timeout, whose 55P03 also leaves the occurrence due: long enough for a writer that is
+-- committing, short enough that halving a batch down to the held schedule (about eight waits)
+-- stays within tick's default budget of 100 ms. Status:
 --   created;
 --   existed: the key belongs to this occurrence (its task's headers name this schedule and fire
 --     time), or its reservation outlives a task retention deleted;
@@ -169,6 +173,7 @@ create function ripresa.create_occurrence(
   p_s ripresa.schedules, p_fire_at timestamptz, p_now timestamptz,
   out o_task_id uuid, out o_status text)
 language plpgsql
+set lock_timeout = '10ms'
 as $$
 declare
   v_fire text := ripresa.iso(p_fire_at);

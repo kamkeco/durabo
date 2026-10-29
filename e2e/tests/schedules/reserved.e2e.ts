@@ -81,4 +81,29 @@ test.describe('reserved keys and headers', () => {
     expect((await s.tick()).report).toMatchObject({ existed: 1, contended: 0 });
     expect(await s.fired('held')).toEqual([at(1000), at(2000), at(3000)]);
   });
+
+  test("nor for a writer inserting an occurrence's key by hand: the occurrence stays due until that transaction ends", async ({ db, sessions }) => {
+    const s = await Scheduler.open(db, T0);
+    await s.put('held', every);
+    await s.put('free', every);
+    // The reservation isn't committed, so the NOWAIT probe can't see it, but the key's unique
+    // index makes the occurrence's own reservation wait for the writer's transaction.
+    const writer = await sessions.holding(
+      'writer',
+      "insert into ripresa.idempotency_keys (queue, key, task_id, created_at) values ('q', $1, gen_random_uuid(), now())",
+      [keyOf('held', 1000)],
+    );
+    await s.e.query("set statement_timeout = '10s'"); // a wait would fail the tick, not hang the test
+
+    await s.setNow(at(1000));
+    const { report, next_due_at } = await s.tick();
+    expect(report).toMatchObject({ fired: 1, contended: 1, quarantined: 0, errors: 0 });
+    expect(await s.get('held')).toMatchObject({ state: 'active', fired: '0', next_fire_at: new Date(at(1000)) });
+    expect(next_due_at).toEqual(new Date(at(2000)));
+    await writer.rollback();
+
+    await s.setNow(at(2000));
+    expect((await s.tick()).report).toMatchObject({ fired: 3, contended: 0 });
+    expect(await s.fired('held')).toEqual([at(1000), at(2000)]);
+  });
 });
