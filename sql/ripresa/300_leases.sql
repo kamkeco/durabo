@@ -189,7 +189,7 @@ begin
     else
       v_expires := ripresa.add_ms(v_lock.o_now, p_lease_ms);
       -- Only expires_at changes, and no index holds it: a HOT update.
-      update ripresa.leases as l set expires_at = v_expires where l.task_id = r.id;
+      update ripresa.leases as l set expires_at = v_expires, lease_ms = p_lease_ms where l.task_id = r.id;
       status := case when v_task.cancel_requested then 'cancel_requested' else 'ok' end;
       lease_expires_at := v_expires;
     end if;

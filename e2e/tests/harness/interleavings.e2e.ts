@@ -7,10 +7,10 @@ import pg from 'pg';
 
 import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
-import { backendPidOf, closeConnection } from '../../support/backends.ts';
+import { backendPidOf, closeConnection, signalBackend } from '../../support/backends.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
-import { expectBlocked, Sessions, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
-import { rejection, within } from '../../support/wait.ts';
+import { backendsNamed, expectBlocked, Sessions, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
+import { rejection, waitUntil, within } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
 const byNumber = (a: number, b: number): number => a - b;
@@ -260,6 +260,74 @@ test('a gate whose holder goes silent gives up on time, and isOpen stays true to
   }
 });
 
+test('a gate whose holder dies is open, and its next call says so, even one with nothing to change', async ({ db, sessions }) => {
+  const gate = await sessions.gate('dying');
+  const [pid] = await backendsNamed(db, 'gate:dying');
+  expect(await signalBackend(db.directUrl, pid as number, 'terminate')).toBe(true);
+  await waitUntil(async (signal) => ((await backendsNamed(db, 'gate:dying', signal)).length === 0 ? true : undefined), 'the holder should end');
+  // Its locks went with it: participants pass the gate that was never opened.
+  const participant = await sessions.open('participant');
+  await within(participant.query(gate.sql), 5_000, 'passing the gate whose holder died');
+  expect(gate.isOpen).toBe(true);
+  // Closing it "again" must not look like success.
+  const error = await rejection(gate.close({ timeoutMs: 5_000 }));
+  expect(error.message).toContain(`gate dying lost its holder (pid ${pid}): `);
+  expect(error.message).toContain('so the gate has been open since');
+  expect(gate.isOpen).toBe(true);
+  // It gets a new holder, and works again.
+  await gate.close({ timeoutMs: 5_000 });
+  expect(gate.isOpen).toBe(false);
+  const passing = participant.start(gate.sql);
+  await gate.waitForWaiters(1);
+  expect(passing.settled).toBe(false);
+  await gate.open();
+  await within(passing, 5_000, 'passing the gate opened again');
+  // And a holder that dies while the gate is open fails the next open(), which has nothing to do.
+  const [next] = await backendsNamed(db, 'gate:dying');
+  expect(await signalBackend(db.directUrl, next as number, 'terminate')).toBe(true);
+  await waitUntil(async (signal) => ((await backendsNamed(db, 'gate:dying', signal)).includes(next as number) ? undefined : true), 'the new holder should end');
+  expect((await rejection(gate.open())).message).toContain(`gate dying lost its holder (pid ${next}): `);
+  await gate.open();
+  expect(gate.isOpen).toBe(true);
+});
+
+test('a closed gate whose holder died unnoticed, behind a blackhole, fails a close() with nothing to change', async ({ db, network, sessions }) => {
+  const proxy = await network.proxy({ name: 'holder', url: db.directUrl });
+  const opened: pg.Client[] = [];
+  const proxied: TestDb = {
+    ...db,
+    async session() {
+      const client = new pg.Client({ connectionString: proxy.url, connectionTimeoutMillis: 5_000 });
+      client.on('error', () => {});
+      opened.push(client);
+      await client.connect();
+      return client;
+    },
+  };
+  try {
+    const gate = await new Sessions(proxied).gate('unnoticed');
+    const [pid] = await backendsNamed(db, 'gate:unnoticed');
+    // Its backend ends, and the proxy keeps that from its client.
+    proxy.blackhole();
+    expect(await signalBackend(db.directUrl, pid as number, 'terminate')).toBe(true);
+    const participant = await sessions.open('participant');
+    await within(participant.query(gate.sql), 5_000, 'passing the gate whose holder died');
+    const error = await rejection(within(gate.close({ timeoutMs: 20 }), 10_000, 'closing a closed gate whose holder died unnoticed'));
+    expect(error.message).toContain('gate unnoticed: no answer from its holder');
+    proxy.pass();
+    await gate.close({ timeoutMs: 5_000 });
+    expect(gate.isOpen).toBe(false);
+    const passing = participant.start(gate.sql);
+    await gate.waitForWaiters(1);
+    expect(passing.settled).toBe(false);
+    await gate.open();
+    await within(passing, 5_000, 'passing the gate opened again');
+  } finally {
+    proxy.pass();
+    await Promise.all(opened.map((client) => closeConnection(client)));
+  }
+});
+
 test('a gate call gives up at its deadline even while it waits for an earlier one', async ({ sessions }) => {
   const gate = await sessions.gate('busy');
   await gate.open();
@@ -277,4 +345,69 @@ test('a gate call gives up at its deadline even while it waits for an earlier on
   await inside.rollback();
   await gate.close({ timeoutMs: 5_000 });
   expect(gate.isOpen).toBe(false);
+});
+
+test('a close() that runs out of time names who is inside at its deadline, even with every pool connection busy', async ({ db, sessions }) => {
+  const gate = await sessions.gate('crowded');
+  await gate.open();
+  const inside = await sessions.open('inside');
+  await inside.begin();
+  await inside.query(gate.sql);
+  // Every pool connection waits on a lock that a session holds.
+  const blocker = await sessions.holding('blocker', 'select pg_advisory_xact_lock(4242)');
+  const hogs = Array.from({ length: 8 }, () => db.query('select pg_advisory_xact_lock(4242) /* hog */'));
+  const watcher = await sessions.open('watcher');
+  await waitUntil(async () => {
+    const row = await watcher.one<{ n: number }>(
+      `select count(*)::int as n from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock' and query like '%/* hog */%' and pid <> pg_backend_pid()`,
+    );
+    return row.n === 8 ? true : undefined;
+  }, 'all eight pool connections should wait on the lock');
+  const error = await within(rejection(gate.close({ timeoutMs: 20 })), 5_000, 'closing the gate with every pool connection busy');
+  expect(error.message).toBe(`gate crowded did not close within 20 ms: participants still inside a transaction past it: pid ${inside.pid}`);
+  expect(gate.isOpen).toBe(true);
+  await blocker.rollback();
+  await Promise.all(hogs);
+  await inside.rollback();
+  await gate.close({ timeoutMs: 5_000 });
+});
+
+test('making a gate gives up at its deadline though its holder goes silent at the last step, and cuts that holder off', async ({ db, network }) => {
+  const proxy = await network.proxy({ name: 'holder', url: db.directUrl });
+  const opened: pg.Client[] = [];
+  const proxied: TestDb = {
+    ...db,
+    async session() {
+      const client = new pg.Client({ connectionString: proxy.url, connectionTimeoutMillis: 5_000 });
+      client.on('error', () => {});
+      opened.push(client);
+      await client.connect();
+      // The partition starts just before the holder is named: the last step of making a gate.
+      const query = client.query.bind(client) as (...args: unknown[]) => unknown;
+      (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+        if (typeof args[0] === 'string' && args[0].includes("set_config('application_name'")) proxy.blackhole();
+        return query(...args);
+      };
+      return client;
+    },
+  };
+  try {
+    const error = await within(rejection(new Sessions(proxied).gate('mute', { timeoutMs: 200 })), 5_000, 'making a gate whose holder goes silent');
+    expect(error.message).toBe('making gate mute did not finish within 200 ms (naming its holder)');
+    // The holder took the gate's locks before it went silent: they don't outlive the call.
+    await waitUntil(async (signal) => {
+      const rows = await db.query<{ n: number }>(
+        `select count(*)::int as n from pg_locks
+          where locktype = 'advisory' and classid in (15015, 15017) and objsubid = 2
+            and database = (select oid from pg_database where datname = current_database())`,
+        [],
+        { signal },
+      );
+      return rows[0]?.n === 0 ? true : undefined;
+    }, 'the abandoned holder should give its locks up');
+  } finally {
+    proxy.pass();
+    await Promise.all(opened.map((client) => closeConnection(client)));
+  }
 });
