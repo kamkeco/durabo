@@ -129,8 +129,16 @@ test('enqueue returns a task id', async ({ db }) => {
 `db.url` is the database's URL for worker processes, `db.query` and `db.one` run on a small pool.
 Given `{ signal }` as a third argument, a statement is cancelled on the server when the signal
 aborts (pg_cancel_backend from a separate connection, with a 2 s deadline of its own), and half a
-second later its connection is dropped, never returned to the pool, whether the cancel got through
-or not; the call rejects. Aborted while it waits for a pool connection, the call rejects at once.
+second later its connection is dropped, never returned to the pool. When that cancel can't get
+through (the database refuses connections, say), the statement's backend is stopped from the admin
+database instead: named by pid, database and start time, cancelled, terminated if it must be, and
+watched until it's gone; when even that fails, the database is poisoned and every later use of it
+fails, teardown included. Cancellation is best-effort, and an abort is no evidence of rollback:
+what came back by then is the outcome, a result (the call can succeed) or an error such as the
+cancel's 57014; with nothing back, the call rejects with an `OutcomeUnknownError`
+(`outcomeUnknown: true`, the signal's reason as its `cause`): the statement may have run, or
+committed, anyway, so check its effects independently. Aborted while it waits for a pool
+connection, nothing was sent, and the call rejects at once with the signal's reason.
 Every pool connection has an error listener, checked out or not, and teardown closes the
 connections a test still has checked out before its forced drop, so neither crashes the worker.
 

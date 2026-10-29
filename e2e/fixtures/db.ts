@@ -24,7 +24,7 @@ import type { FixtureDefinitions, TestFixtures } from 'e2e';
 import pg from 'pg';
 
 import { backendPidOf, closeConnection, destroySocket, signalBackend } from '../support/backends.ts';
-import { settlesWithin, sleep } from '../support/wait.ts';
+import { settlesWithin, sleep, within } from '../support/wait.ts';
 
 export const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 export const SQL_DIR = join(REPO_ROOT, 'sql', 'ripresa');
@@ -44,6 +44,8 @@ const TEARDOWN_GRACE_MS = 2_000;
 const CANCEL_TIMEOUT_MS = 2_000;
 /** How long an aborted statement gets to end after its cancel, before its connection is dropped. */
 const CANCEL_GRACE_MS = 500;
+/** How long stopping an aborted statement's backend from the admin database may take, all told. */
+const STOP_TIMEOUT_MS = 5_000;
 /** How often a process marks the template it uses as used (in its database comment). */
 const TOUCH_EVERY_MS = 60 * 60 * 1000;
 
@@ -675,11 +677,83 @@ export async function ensureTemplate(): Promise<string> {
 
 export interface QueryOptions {
   /**
-   * Abandons the statement when aborted: it's cancelled on the server (pg_cancel_backend, from a
-   * separate connection), its connection is dropped from the pool, and the call rejects. waitUntil
-   * hands each probe one.
+   * Abandons the statement when aborted, best-effort: it's cancelled on the server
+   * (pg_cancel_backend from a separate connection; when that can't get through, from the admin
+   * database, terminating its backend if it must, until it's seen gone), and its connection is
+   * dropped from the pool. What came back by then is the outcome: a result (the call can succeed),
+   * or an error, such as the cancel's 57014. Nothing back, and the call rejects with an
+   * OutcomeUnknownError: the statement may have run, or committed, anyway. An abort is never
+   * evidence of rollback. Aborted while it waits for a pool connection, nothing was sent, and the
+   * call rejects at once with the signal's reason. waitUntil hands each probe one.
    */
   readonly signal?: AbortSignal | undefined;
+}
+
+/**
+ * How a statement abandoned when its signal aborted fails: its outcome never came back, so whether
+ * it ran, or committed, is unknown; check its effects independently. `cause` is the signal's reason.
+ */
+export class OutcomeUnknownError extends Error {
+  readonly outcomeUnknown = true;
+
+  constructor(message: string, reason: unknown) {
+    super(message, { cause: reason });
+    this.name = 'OutcomeUnknownError';
+  }
+}
+
+/**
+ * Stops the backend of an aborted statement whose cancel didn't get through, from the admin
+ * database, which takes connections when the test database doesn't (allow_connections false, its
+ * connection limit). The backend is named by pid, database and start time, read while the caller's
+ * connection to it is still open, so a backend that reused the pid is never signalled. Cancels its
+ * statement, terminates it when `done` hasn't settled CANCEL_GRACE_MS later, cuts the caller's
+ * connection (`cut`), and watches until the backend is gone, terminating it then if it must.
+ * Returns undefined once it's gone, or why it may still be running.
+ */
+async function stopFromAdmin(database: string, pid: number, done: Promise<unknown>, cut: () => void): Promise<string | undefined> {
+  const deadline = Date.now() + STOP_TIMEOUT_MS;
+  const left = (): number => Math.max(1, deadline - Date.now());
+  const connecting = connectAdmin('ripresa-e2e:stop');
+  let admin: pg.Client | undefined;
+  try {
+    admin = await within(connecting, Math.min(CANCEL_TIMEOUT_MS, left()), 'connecting to the admin database');
+    const connection = admin;
+    const ask = async (sql: string, params: unknown[]): Promise<Record<string, unknown>[]> =>
+      (await within(connection.query(sql, params), left(), 'a statement on the admin database')).rows;
+    const [row] = await ask('select backend_start::text as started from pg_stat_activity where pid = $1 and datname = $2', [pid, database]);
+    if (row === undefined) return undefined; // gone already
+    const backend = [pid, database, row.started];
+    const ours = 'pid = $1 and datname = $2 and backend_start::text = $3';
+    const send = (fn: 'pg_cancel_backend' | 'pg_terminate_backend'): Promise<unknown> => ask(`select ${fn}(pid) from pg_stat_activity where ${ours}`, backend);
+    const gone = async (): Promise<boolean> => (await ask(`select 1 from pg_stat_activity where ${ours}`, backend)).length === 0;
+    await send('pg_cancel_backend');
+    let terminated = !(await settlesWithin(done, CANCEL_GRACE_MS));
+    if (terminated) await send('pg_terminate_backend');
+    // Cancelled, the backend ends as soon as it reads that its connection closed.
+    cut();
+    const cutAt = Date.now();
+    while (!(await gone())) {
+      if (Date.now() >= deadline) return `its backend (pid ${pid}) was still there ${STOP_TIMEOUT_MS} ms later, ${terminated ? 'terminated' : 'cancelled'}`;
+      if (!terminated && Date.now() - cutAt >= CANCEL_GRACE_MS) {
+        await send('pg_terminate_backend');
+        terminated = true;
+      }
+      await sleep(10);
+    }
+    return undefined;
+  } catch (error) {
+    if (admin === undefined) {
+      void connecting.then(
+        (late) => closeConnection(late),
+        () => {},
+      );
+    }
+    return reasonOf(error);
+  } finally {
+    cut();
+    if (admin !== undefined) await closeConnection(admin);
+  }
 }
 
 /**
@@ -784,6 +858,13 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   pool.on('acquire', (client) => checkedOut.add(client));
   pool.on('release', (_error, client) => checkedOut.delete(client));
   pool.on('remove', (client) => checkedOut.delete(client as pg.PoolClient));
+  // An aborted statement that may still be running on the server makes the database untrustworthy:
+  // every later use fails with why, teardown included (after the drop, which ends that backend).
+  let poisoned: Error | undefined;
+  const usable = async (): Promise<void> => {
+    await ensureLeased(lease);
+    if (poisoned !== undefined) throw poisoned;
+  };
   // The pool is fenced like the other handles. pg-pool's query() acquires through this.connect, so
   // fencing connect fences both: an acquisition waits while the lease is taken back and fails once
   // it's lost, and the lease lost while it waits for a connection fails it at once (a connection
@@ -791,7 +872,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   const acquire = pool.connect.bind(pool) as () => Promise<pg.PoolClient>;
   const waitingForPool = new Set<(lost: Error) => void>();
   const fencedConnect = async (): Promise<pg.PoolClient> => {
-    await ensureLeased(lease);
+    await usable();
     const connecting = acquire();
     return new Promise<pg.PoolClient>((resolve, reject) => {
       const fail = (lost: Error): void => {
@@ -823,14 +904,15 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
   const sessions = new Set<pg.Client>();
 
   const query = async <R extends pg.QueryResultRow>(text: string, params: unknown[] = [], options: QueryOptions = {}): Promise<R[]> => {
-    await ensureLeased(lease);
+    await usable();
     const { signal } = options;
     if (signal === undefined) return (await pool.query<R>(text, params)).rows;
     signal.throwIfAborted();
     // Aborted while waiting for a connection: rejects at once, and a connection that comes later
     // goes straight back.
     const client = await unlessAborted(pool.connect(), signal, (late) => late.release());
-    let outcome: { readonly rows: R[] } | { readonly error: unknown } | undefined;
+    type Outcome = { readonly rows: R[] } | { readonly error: unknown };
+    let outcome: Outcome | undefined;
     const done = client.query<R>(text, params).then(
       (result) => void (outcome = { rows: result.rows }),
       (error: unknown) => void (outcome = { error }),
@@ -848,14 +930,40 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       // Aborted mid-statement: cancel it on the server, from a connection with a deadline of its
       // own, and give it a moment to end. Then the connection goes, whatever happened: never back
       // into the pool, where a cancel still on its way would hit the next statement, and never
-      // kept waiting for a statement whose cancel failed.
+      // kept waiting for a statement whose cancel failed. What came back by then is the outcome.
+      let final = undefined as Outcome | undefined;
+      let cutOff = false;
+      const cut = (): void => {
+        if (cutOff) return;
+        cutOff = true;
+        final = outcome;
+        client.release(true);
+      };
       const pid = backendPidOf(client);
+      let unresolved: string | undefined;
       if (pid !== undefined) {
         await Promise.race([signalBackend(directUrl, pid, 'cancel', { timeoutMs: CANCEL_TIMEOUT_MS }).catch(() => false), done]);
-        await settlesWithin(done, CANCEL_GRACE_MS);
+        // A cancel that didn't get through (the database refuses connections, say), or didn't stop
+        // the statement: a backend waiting on a lock doesn't notice its connection closing, so it's
+        // stopped from the admin database, and must be seen gone.
+        if (!(await settlesWithin(done, CANCEL_GRACE_MS))) unresolved = await stopFromAdmin(name, pid, done, cut);
       }
-      client.release(true);
-      if (outcome === undefined) throw signal.reason;
+      cut();
+      if (unresolved !== undefined) {
+        poisoned ??= new Error(
+          `e2e: an aborted statement on test database ${name} may still be running: its cancel didn't get through, and stopping ` +
+            `its backend (pid ${pid}) from the admin database failed: ${unresolved}. Every later use of the database fails, its teardown included`,
+        );
+        throw new OutcomeUnknownError(poisoned.message, signal.reason);
+      }
+      if (final === undefined) {
+        throw new OutcomeUnknownError(
+          `${reasonOf(signal.reason)} (the statement was abandoned before its outcome came back: whether it ran, or committed, is unknown)`,
+          signal.reason,
+        );
+      }
+      if ('error' in final) throw final.error;
+      return final.rows;
     } else {
       client.release();
     }
@@ -875,7 +983,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
       return rows[0] as R;
     },
     async session(): Promise<pg.Client> {
-      await ensureLeased(lease);
+      await usable();
       const client = new pg.Client({ connectionString: directUrl, connectionTimeoutMillis: CONNECT_TIMEOUT_MS });
       client.on('error', () => {});
       await client.connect();
@@ -903,6 +1011,7 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
         } else {
           await dropLeased(lease);
         }
+        if (poisoned !== undefined) throw poisoned;
       } finally {
         // A kept database is given up too: the cleanup drops it once it's stale.
         await releaseDb();

@@ -5,6 +5,8 @@
 // every pool connection and starts one more acquisition, which prints "ninth ok" or "ninth error
 // <message>" once it settles, and prints "filled"; "pool" (pool.query) and "connect"
 // (pool.connect) each create table public.foreign_write and print "ok" or "error <message>".
+// "read" starts a read of public.locked with a signal and prints "reading"; "abort" aborts it,
+// and prints "ok" or "error <message>" once it settles.
 
 import { createInterface } from 'node:readline';
 
@@ -19,6 +21,7 @@ const failed =
   (error: unknown): void =>
     console.log(`${prefix}error ${String((error as Error)?.message ?? error).split('\n')[0]}`);
 const held: pg.PoolClient[] = [];
+let reading: { controller: AbortController; read: Promise<unknown> } | undefined;
 const FOREIGN_WRITE = 'create table public.foreign_write (n int)';
 for await (const line of createInterface({ input: process.stdin })) {
   if (line === 'query') {
@@ -30,6 +33,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       console.log('ninth ok');
     }, failed('ninth '));
     console.log('filled');
+  } else if (line === 'read') {
+    const controller = new AbortController();
+    reading = { controller, read: db.query('select count(*) from public.locked /* owner read */', [], { signal: controller.signal }) };
+    reading.read.catch(() => {});
+    console.log('reading');
+  } else if (line === 'abort') {
+    reading?.controller.abort(new Error('the owner gave up'));
+    await reading?.read.then(() => console.log('ok'), failed());
   } else if (line === 'pool') {
     await db.pool.query(FOREIGN_WRITE).then(() => console.log('ok'), failed());
   } else if (line === 'connect') {

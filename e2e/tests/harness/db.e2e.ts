@@ -45,30 +45,115 @@ async function exhaustPool(db: TestDb, signals: readonly (AbortSignal | undefine
   return Promise.allSettled(reads);
 }
 
-test('an aborted statement whose cancel cannot connect still gives its pool connection up', async ({ db, sessions }) => {
+test('aborted statements whose cancel cannot connect are stopped from the admin database, wave after wave', async ({ db, sessions }) => {
   await db.query('create table public.locked (id int)');
   const holder = await sessions.holding('holder', 'lock table public.locked in access exclusive mode');
   const observer = await db.session();
-  const controllers = Array.from({ length: 8 }, () => new AbortController());
-  const reads = exhaustPool(
-    db,
-    controllers.map((controller) => controller.signal),
-  );
-  await waitForBlockedReads(observer, 'public.locked', 8);
-  // From now on no new connection to this database: every cancel's connection is refused.
-  await asAdmin(`alter database "${db.name}" allow_connections false`);
-  try {
-    const started = Date.now();
-    for (const controller of controllers) controller.abort(new Error('abandoned'));
-    const outcomes = await within(reads, 10_000, 'the eight aborted reads');
-    expect(outcomes.map((outcome) => (outcome.status === 'rejected' ? (outcome.reason as Error).message : 'fulfilled'))).toEqual(Array(8).fill('abandoned'));
-    expect(Date.now() - started).toBeLessThan(5_000);
+  const backendsOfWave = async (wave: number): Promise<number> =>
+    (await asAdmin<{ n: number }>('select count(*)::int as n from pg_stat_activity where datname = $1 and query like $2', [db.name, `%/* wave ${wave} */`]))[0]?.n ?? -1;
+  for (let wave = 1; wave <= 5; wave += 1) {
+    const controllers = Array.from({ length: 8 }, () => new AbortController());
+    const reads = Promise.allSettled(
+      controllers.map((controller) => db.query(`select count(*) from public.locked /* wave ${wave} */`, [], { signal: controller.signal })),
+    );
+    await waitUntil(
+      async () => {
+        const { rows } = await observer.query<{ n: number }>(
+          "select count(*)::int as n from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock' and query like $1",
+          [`%/* wave ${wave} */`],
+        );
+        return rows[0]?.n === 8 ? true : undefined;
+      },
+      `the eight reads of wave ${wave} should wait for the lock`,
+    );
+    // From now on no new connection to this database: every cancel's connection is refused.
+    await asAdmin(`alter database "${db.name}" allow_connections false`);
+    let outcomes: PromiseSettledResult<unknown>[];
+    try {
+      for (const controller of controllers) controller.abort(new Error(`abandoned wave ${wave}`));
+      outcomes = await within(reads, 30_000, `the eight aborted reads of wave ${wave}`);
+    } finally {
+      await asAdmin(`alter database "${db.name}" allow_connections true`);
+    }
+    // Gone from the server, not just from the pool: no wave leaves backends behind.
+    expect(await backendsOfWave(wave)).toBe(0);
     expect(db.pool.totalCount).toBe(0);
-  } finally {
-    await asAdmin(`alter database "${db.name}" allow_connections true`);
+    // Cancelled from the admin database instead: each ends with the cancel's error.
+    expect(outcomes.map((outcome) => (outcome.status === 'rejected' ? (outcome.reason as { code?: string }).code : 'fulfilled'))).toEqual(Array(8).fill('57014'));
   }
   expect(await within(db.one('select 1 as ok'), 5_000, 'a query after the aborted ones')).toEqual({ ok: 1 });
   await holder.rollback();
+});
+
+test('a statement abandoned before its outcome comes back rejects as outcome-unknown, though it committed', async ({ db, sessions }) => {
+  await db.query('create table public.written (n int)');
+  // The pool's one connection, its replies withheld from now on.
+  const client = await db.pool.connect();
+  (client as unknown as { connection: { stream: { pause(): void } } }).connection.stream.pause();
+  client.release();
+  const controller = new AbortController();
+  const insert = db.query('insert into public.written values (1) returning n', [], { signal: controller.signal });
+  const observer = await sessions.open('observer');
+  await waitUntil(async () => ((await observer.query('select n from public.written')).length === 1 ? true : undefined), 'the insert should commit');
+  const reason = new Error('given up');
+  controller.abort(reason);
+  const error = (await rejection(within(insert, 15_000, 'the abandoned insert'))) as Error & { outcomeUnknown?: boolean; cause?: unknown };
+  expect(error.outcomeUnknown).toBe(true);
+  expect(error.cause).toBe(reason);
+  expect(error.message).toContain('given up (the statement was abandoned before its outcome came back');
+  // The rejection is no evidence of rollback: the row is there.
+  expect(await observer.query('select n from public.written')).toEqual([{ n: 1 }]);
+  expect(await db.one('select count(*)::int as n from public.written')).toEqual({ n: 1 });
+});
+
+test('an aborted statement whose backend cannot be stopped at all poisons its database, teardown included', async ({ procs, network }) => {
+  // The owner reaches the server only through this proxy: its admin connections and its database's.
+  const proxy = await network.proxy({ name: 'admin', url: ADMIN_URL });
+  const owner = await procs.node('owner', LEASE_OWNER, [], { ready: 'ready', stdin: true, env: { RIPRESA_TEST_ADMIN_URL: proxy.url } });
+  const name = /^ready (\S+)$/m.exec(owner.output('out'))?.[1] as string;
+  const locker = new pg.Client({ connectionString: urlFor(name) });
+  locker.on('error', () => {});
+  try {
+    await locker.connect();
+    await locker.query('create table public.locked (id int)');
+    await locker.query('begin');
+    await locker.query('lock table public.locked in access exclusive mode');
+    owner.write('read\n');
+    await owner.waitForLine('reading');
+    await waitUntil(
+      async () =>
+        (
+          await asAdmin<{ n: number }>(
+            "select count(*)::int as n from pg_stat_activity where datname = $1 and wait_event_type = 'Lock' and query like '%/* owner read */%'",
+            [name],
+          )
+        )[0]?.n === 1
+          ? true
+          : undefined,
+      "the owner's read should wait for the lock",
+    );
+    // Neither its cancel nor the admin database reaches the server now.
+    proxy.blackhole();
+    owner.write('abort\n');
+    const poisoned = new RegExp(`^error e2e: an aborted statement on test database ${name} may still be running: `);
+    const aborted = await owner.waitForLine(/^(ok|error .*)$/, { timeoutMs: 20_000 });
+    expect(aborted.text).toMatch(poisoned);
+    owner.write('query\n');
+    const queried = await owner.waitForLine(/^(ok|error .*)$/, { after: aborted.seq + 1 });
+    expect(queried.text).toMatch(poisoned);
+    // Healed, teardown drops the database (which ends that backend), and fails all the same.
+    proxy.pass();
+    owner.write('drop\n');
+    const dropped = await owner.waitForLine(/^(dropped|error .*)$/, { after: queried.seq + 1 });
+    expect(dropped.text).toMatch(poisoned);
+    expect(await owner.waitForExit()).toEqual({ code: 0, signal: null });
+    expect(await databaseExists(name)).toBe(false);
+  } finally {
+    proxy.pass();
+    await locker.end().catch(() => {});
+    if (owner.running) await owner.kill();
+    await asAdmin(`drop database if exists "${name}" with (force)`);
+  }
 });
 
 test('a statement aborted while it waits for a pool connection rejects at once and takes none', async ({ db, sessions }) => {
