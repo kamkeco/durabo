@@ -35,7 +35,7 @@ const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabil
 // p_retryable argument, kept in the trace); an error's own field is audited against it (auditCalls).
 const ERROR_KEYS = ['type', 'message', 'deadline', 'job', 'sqlstate'];
 /** Error types the engine writes itself (contract section 2, STATUS). */
-export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'maintenance_error', 'recovery_budget_exhausted', 'corrupt_checkpoint'];
+export const ENGINE_ERROR_TYPES = ['lease_expired', 'deadline_exceeded', 'maintenance_error', 'recovery_budget_exhausted', 'corrupt_checkpoint', 'cancel_enforced'];
 
 /**
  * Keeps ERROR_KEYS. The message stays only for error types the scenario declares (it raised them,

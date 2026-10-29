@@ -22,7 +22,7 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 | T16 | A task held by flow control is eventually admitted | waits for E09 |
 | T17 | Every accepted value can be processed by every conforming SDK | `codec/fractions-beyond-safe-range`, `codec/integers`, `codec/integers-out-of-range`, `codec/malformed-stored-values`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/results-out-of-profile`, `codec/timestamp-values`, `codec/timestamps`, `codec/unicode`, `timeouts/deadlines`, `timeouts/enqueue-delay` |
 | T18 | Each state has its predicate (finish time, lease columns, attempts) | `lifecycle/delayed-enqueue`, `lifecycle/empty-handler`, `lifecycle/two-steps`, `replay/renamed-step-quarantines`, `replay/unreplayed-checkpoint-quarantines` |
-| T19 | A pending cancellation ends the task on every exit but complete | `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`; pending: `cancel/forced-one-lease-after-request` |
+| T19 | A pending cancellation ends the task on every exit but complete | `cancel/forced-one-lease-after-request`, `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task` |
 | T20 | One bad row never blocks another: tick quarantines it and carries on | no runner behaviour: an engine property, tested by the workbench (E05, E15) |
 | T21 | External side effects are at least once (stated, not guaranteed away) | `fencing/lease-ends-at-expiry`, `fencing/paused-past-lease`, `recovery/kill-after-effect`, `retries/uncaught-step-failure-reruns` |
 | T22 | Notifications are hints: losing or duplicating one costs only latency | waits for E07 (the SDK listener and poll-only mode) |
@@ -30,7 +30,7 @@ Which scenarios exercise each guarantee of the specification's traceability tabl
 | codec | Codec round trips: Unicode and escapes, integers at ±(2^53 − 1) and beyond, nesting at the depth limit, null versus absent, timestamps | `codec/fractions-beyond-safe-range`, `codec/integers`, `codec/integers-out-of-range`, `codec/malformed-stored-values`, `codec/nesting-depth`, `codec/non-finite-numbers`, `codec/null-and-absent`, `codec/results-out-of-profile`, `codec/timestamp-values`, `codec/timestamps`, `codec/unicode` |
 | timeouts | Durations of zero, negative, NaN, infinite and huge, in enqueue delays, deadlines and sleeps | `codec/timestamps`, `sleep/sleep-until`, `timeouts/at-their-time`, `timeouts/deadlines`, `timeouts/enqueue-delay`, `timeouts/sleep-durations`, `timeouts/step-timeout` |
 | retries | Retries, retry delays, exhausted attempts, non-retryable errors, caught and uncaught step failures | `codec/results-out-of-profile`, `replay/parallel-steps`, `retries/attempts-exhausted`, `retries/caught-step-failure`, `retries/non-retryable`, `retries/retryable-then-success`, `retries/uncaught-step-failure-reruns`, `timeouts/step-timeout` |
-| cancellation | Cancelling scheduled, running and finished tasks, on every exit path | `cancel/finished-task`, `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`, `sleep/resumed-before-wake-time`; pending: `cancel/forced-one-lease-after-request` |
+| cancellation | Cancelling scheduled, running and finished tasks, on every exit path | `cancel/finished-task`, `cancel/forced-one-lease-after-request`, `cancel/requested-then-complete`, `cancel/requested-then-fail`, `cancel/requested-then-lease-expires`, `cancel/requested-then-shutdown`, `cancel/requested-then-sleep`, `cancel/running-acknowledged`, `cancel/scheduled-task`, `sleep/resumed-before-wake-time` |
 | shutdown | Graceful shutdown releases running tasks without using an attempt | `cancel/requested-then-shutdown`, `shutdown/idle-worker`, `shutdown/release-running-task` |
 | recovery | Crash recovery and the recovery budget for lost leases | `recovery/kill-after-checkpoint`, `recovery/kill-after-claim`, `recovery/kill-after-complete`, `recovery/kill-after-effect`, `recovery/kill-after-sleep`, `recovery/kill-before-complete`, `recovery/kill-before-step`; pending: `recovery/lost-lease-uses-recovery-budget` |
 
@@ -40,7 +40,6 @@ Written to the coordinator's decisions, which the engine on this branch doesn't 
 
 | Scenario | Waits for |
 |---|---|
-| `cancel/forced-one-lease-after-request` | forced cancellation (OI-7), from ws/hot-path |
 | `recovery/lost-lease-uses-recovery-budget` | the recovery budget (STATUS, revised OI-14): losses and max_losses |
 | `sleep/wake-time-passes-during-replay` | the engine's elapsed answer to a sleep repeated at or after its stored wake time (decided by the coordinator, not built yet) |
 

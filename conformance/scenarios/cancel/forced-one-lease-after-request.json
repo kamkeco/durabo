@@ -7,10 +7,6 @@
     "cancellation",
     "T19"
   ],
-  "pending": {
-    "waits_for": "forced cancellation (OI-7), from ws/hot-path",
-    "reason": "the base engine waits for the holder or for its lease to expire"
-  },
   "queues": {
     "q": {
       "default_retry": {
@@ -98,7 +94,10 @@
   "expect": {
     "t1": {
       "state": "cancelled",
-      "failures": 0
+      "failures": 0,
+      "epoch": 1,
+      "attempts": ["cancelled"],
+      "error": { "type": "cancel_enforced" }
     }
   }
 }
