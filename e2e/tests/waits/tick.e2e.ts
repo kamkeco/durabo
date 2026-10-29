@@ -292,6 +292,59 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(planProblems(plans)).toEqual([]);
   });
 
+  test('a tick that times out 2,000 due waits among 10,000 tasks probes each wait by its task, never the range of due waits', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (g: string) => `('00000000-0000-7000-0017-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    await e.query(
+      `with t as (
+         insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, root_id)
+         select ${id('g')}, 'q', 'job', case when g <= 2000 then 'waiting' else 'ready' end, $1::timestamptz, '{}', 5, '{"kind": "none"}',
+                case when g <= 2000 then 1 else 0 end, $1::timestamptz, ${id('g')}
+         from generate_series(1, 10000) as g
+         returning id, state)
+       insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+       select t.id, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from t where t.state = 'waiting'`,
+      [T0],
+    );
+    await e.query('vacuum analyze ripresa.tasks, ripresa.waits');
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = '${T0}'`);
+    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
+    expect(plans.some((p) => p.query.includes('delete from ripresa.waits as w'))).toBe(true);
+    // Each batch's timeouts read their own waits: the deadline is checked on the wait, not by
+    // reading waits_deadline up to now, which holds every due wait.
+    expect(planProblems(plans)).toEqual([]);
+  });
+
+  test('a tick that cancels a wide tree level by level probes every child and parent by its key', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', {});
+    const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+    const task = (series: number, parent: string | null, pending: boolean, n: number) =>
+      `select ${id(series, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz,
+              ${parent ?? 'null::uuid'}, ${parent === null ? id(series, 'g') : id(22, '1')}, ${pending} from generate_series(1, ${n}) as g`;
+    // 10,000 other tasks, and a finished root with 300 children of three children each: the cascade
+    // cancels the children from tasks_cascade, then follows them as its frontier to the 900.
+    await e.query(
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, cascade_pending)
+       ${task(21, null, false, 10_000)}
+       union all ${task(22, null, true, 1)}
+       union all ${task(23, id(22, '1'), true, 300)}
+       union all ${task(24, id(23, '((g - 1) % 300) + 1'), false, 900)}`,
+      [T0],
+    );
+    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1 where id = ${id(22, '1')}`, [T0]);
+    await e.query('vacuum analyze ripresa.tasks');
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = '${T0}'`);
+    const plans = await statementPlans(s, 'select * from ripresa_v1.tick(null, 60000)');
+    // The frontier was followed, and every parent's flag cleared.
+    expect(plans.some((p) => p.query.includes("'parent_finished'") && p.query.includes('p_parents'))).toBe(true);
+    expect(plans.some((p) => p.query.includes('set cascade_pending = false'))).toBe(true);
+    expect(planProblems(plans)).toEqual([]);
+  });
+
   test('held queue entries and abandoned rows whose owners are held starve nothing, and no statement reads more than its bound', { timeout: 180_000 }, async ({
     db,
     sessions,

@@ -25,6 +25,16 @@
 -- the batch holds, and every other writer of that key holds that row until it commits (a
 -- checkpoint or a wait's records: the waiting task's row; a cancel_queue entry: the queued task's
 -- parent, the owner of the abandoned row it comes from).
+-- (g) Every statement reaches a set of rows by their keys on PostgreSQL 15 to 18, whatever the
+--     statistics say: it reads them in key order (ORDER BY the key, an order no other index gives
+--     without the sort tick disables), or it probes each key from unnest() through a lateral
+--     subquery the planner can't flatten (OFFSET 0, or LIMIT 1 to ask whether a row exists), with
+--     every other filter outside the probe. Left to the planner, = any (array), a join or an EXISTS
+--     can read a whole small partial index (tasks_cascade), a range of another (waits_deadline), or
+--     a whole table through a merge join: 15 and 16 cost a btree scan with = any (array) per
+--     element, 17 and 18 match the array against a later column of an index, and 18 hashes an
+--     EXISTS it can't turn into a join over a sequential scan, since a disabled scan no longer costs
+--     more there.
 
 -- Times out the due waits of tasks the caller holds, set-based: {"outcome": "timeout"} as the
 -- checkpoint, the task woken (T11), and a child wait's unfinished children handed to the cascade
@@ -37,11 +47,16 @@ as $$
 declare
   v_count int;
 begin
+  -- Each wait probed by its task (rule g), its deadline checked outside the probe: waits_deadline's
+  -- range would read every due wait.
   with resolved as (
     delete from ripresa.waits as w
-    using ripresa.tasks as t
-    where w.task_id = any (p_ids) and t.id = w.task_id and t.state = 'waiting'
-      and w.deadline_at <= p_now
+    where w.task_id = any (array(
+      select k.id from unnest(p_ids) as k(id)
+      cross join lateral (select w.deadline_at, t.state from ripresa.waits as w
+                          join ripresa.tasks as t on t.id = w.task_id
+                          where w.task_id = k.id offset 0) as d
+      where d.state = 'waiting' and d.deadline_at <= p_now))
     returning w.*
   ), stored as (
     insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at, written_by)
@@ -59,8 +74,10 @@ begin
   get diagnostics v_count = row_count;
   -- A wait whose task left waiting without it (none should exist) is dropped.
   delete from ripresa.waits as w
-  using ripresa.tasks as t
-  where w.task_id = any (p_ids) and t.id = w.task_id and t.state <> 'waiting';
+  where w.task_id = any (array(
+    select k.id from unnest(p_ids) as k(id)
+    cross join lateral (select t.state from ripresa.tasks as t where t.id = k.id offset 0) as t
+    where t.state <> 'waiting'));
   return v_count;
 end $$;
 
@@ -118,7 +135,9 @@ begin
       v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(10, p_now, 100) end;
       v_items := array(select row(coalesce(w.deadline_at, p_now), t.id,
                                   case when w.kind = 'wait' and w.cancel_on_timeout then '4' else '3' end)::ripresa.tick_item
-                       from ripresa.tasks as t left join ripresa.waits as w on w.task_id = t.id
+                       from ripresa.tasks as t
+                       left join lateral (select w.deadline_at, w.kind, w.cancel_on_timeout from ripresa.waits as w
+                                          where w.task_id = t.id offset 0) as w on true
                        where t.id = any (v_ids) order by t.id for no key update of t skip locked);
     else
       if v_pass > 1 and clock_timestamp() >= p_budget_end then
@@ -260,8 +279,9 @@ begin
           if v_at is null then
             v_parents := v_parents || v_task.parent_id;
             v_left := v_left || case when v_wait.mode = 'first' then 1 else
-              (select count(*)::int from ripresa.tasks as ct
-               where ct.id = any (v_wait.children) and ct.state not in ('succeeded', 'failed', 'cancelled')) end;
+              (select count(*)::int from unnest(v_wait.children) as k(id)
+               cross join lateral (select ct.state from ripresa.tasks as ct where ct.id = k.id offset 0) as ct
+               where ct.state not in ('succeeded', 'failed', 'cancelled')) end;
             v_at := cardinality(v_parents);
           end if;
           v_left[v_at] := v_left[v_at] - 1;
@@ -325,15 +345,17 @@ begin
   v_ids := array(select q.task_id from ripresa.cancel_queue as q where q.task_id = any (v_ids)
                  order by q.task_id for update skip locked);
   v_gone := array(select k.id from unnest(v_ids) as k(id)
-                  where not exists (select 1 from ripresa.tasks as t where t.id = k.id));
+                  left join lateral (select t.id from ripresa.tasks as t where t.id = k.id offset 0) as t on true
+                  where t.id is null);
   v_ids := array(select t.id from ripresa.tasks as t where t.id = any (v_ids) order by t.id for no key update skip locked);
-  -- The parents, as tick_lock_related takes them; a left join rather than its NOT EXISTS under an
-  -- OR, which the planner may hash over all of ripresa.tasks, and no parent_id filter that would
-  -- make tasks_children a candidate for a full scan (a null never matches).
+  -- The parents, as tick_lock_related takes them; each probed (rule g) rather than its NOT EXISTS
+  -- under an OR, which the planner may hash over all of ripresa.tasks, and no parent_id filter that
+  -- would make tasks_children a candidate for a full scan (a null never matches).
   v_held := array(select p.id from ripresa.tasks as p
                   where p.id = any (array(select t.parent_id from ripresa.tasks as t where t.id = any (v_ids)))
                   order by p.id for no key update skip locked);
-  v_ids := array(select t.id from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
+  v_ids := array(select t.id from ripresa.tasks as t
+                 left join lateral (select p.id from ripresa.tasks as p where p.id = t.parent_id offset 0) as p on true
                  where t.id = any (v_ids) and (p.id is null or p.id = any (v_held)))
            || v_gone;
   o_locked := o_locked - cardinality(v_ids);
@@ -361,47 +383,59 @@ end $$;
 -- recursion. Neither: the oldest final parents in tasks_cascade. A family another transaction holds
 -- is passed over, so it never starves the others, and stays due; so are the children the job set
 -- aside. Running children already asked to cancel are left to their lease holder or to the running
--- job. Key: the reason.
+-- job. Every child and parent is probed by its key (rule g): a child through its parent's entry in
+-- tasks_open_children, a parent by its id. Key: the reason.
 create function ripresa.cascade_victims(p_parents uuid[], p_ids uuid[], p_clear boolean)
 returns ripresa.tick_item[]
 language plpgsql
 as $$
 begin
   if p_ids is not null then
+    -- In p_ids' order: each child taken, then its parent read and, final with its flag, taken.
     return array(
       select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
-      from ripresa.tasks as c join ripresa.tasks as p on p.id = c.parent_id
-      where c.id = any (p_ids)
-        and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
-        and p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
-      order by c.id
-      for no key update of c, p skip locked);
+      from unnest(p_ids) with ordinality as k(id, n)
+      cross join lateral (select c.id, c.parent_id from ripresa.tasks as c
+                          where c.id = k.id
+                            and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
+                          offset 0 for no key update skip locked) as c
+      cross join lateral (select p.id, p.finished_at, p.cascade_pending, p.state from ripresa.tasks as p
+                          where p.id = c.parent_id offset 0) as p
+      cross join lateral (select from ripresa.tasks as h where h.id = p.id offset 0 for no key update skip locked) as h
+      where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+      order by k.n);
   elsif p_parents is not null then
     return array(
       select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
-      from ripresa.tasks as c join ripresa.tasks as p on p.id = c.parent_id
-      where c.parent_id = any (p_parents)
-        and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
-        and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
-      limit 50
-      for no key update of c skip locked);
+      from unnest(p_parents) as k(id)
+      cross join lateral (select p.finished_at from ripresa.tasks as p where p.id = k.id offset 0) as p
+      cross join lateral (select c.id from ripresa.tasks as c
+                          where c.parent_id = k.id
+                            and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
+                            and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
+                          offset 0 for no key update skip locked) as c
+      limit 50);
   end if;
+  -- The parents in tasks_cascade's order, each child taken before its parent.
   return array(
     select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
     from ripresa.tasks as p
-    join ripresa.tasks as c on c.parent_id = p.id
+    cross join lateral (select c.id from ripresa.tasks as c
+                        where c.parent_id = p.id
+                          and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
+                          and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
+                        offset 0 for no key update skip locked) as c
     where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
-      and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
-      and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
     order by p.finished_at, p.id
     limit 50
-    for no key update of c, p skip locked);
+    for no key update of p skip locked);
 end $$;
 
 -- Up to 50 final parents with cascade_pending and no child left to cancel (running children
 -- already asked to cancel don't count), taken SKIP LOCKED: their flag can be cleared, one row each.
 -- Among p_parents (the frontier, or the job's deferred rows due again) when given, else the oldest
--- in tasks_cascade past the parents the job set aside.
+-- in tasks_cascade past the parents the job set aside. Whether a parent has a child left is a probe
+-- of its entries in tasks_open_children (rule g).
 create function ripresa.cascade_done(p_parents uuid[], p_clear boolean) returns ripresa.tick_item[]
 language plpgsql
 as $$
@@ -409,22 +443,24 @@ begin
   if p_parents is not null then
     return array(
       select row(p.finished_at, p.id, null)::ripresa.tick_item from ripresa.tasks as p
+      left join lateral (select 1 as open from ripresa.tasks as c
+                         where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                           and not (c.state = 'running' and c.cancel_requested)
+                         limit 1) as c on true
       where p.id = any (p_parents)
-        and p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
-        and not exists (select 1 from ripresa.tasks as c
-                        where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
-                          and not (c.state = 'running' and c.cancel_requested))
+        and p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled') and c.open is null
       order by p.id
       limit 50
       for no key update of p skip locked);
   end if;
   return array(
     select row(p.finished_at, p.id, null)::ripresa.tick_item from ripresa.tasks as p
-    where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
+    left join lateral (select 1 as open from ripresa.tasks as c
+                       where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                         and not (c.state = 'running' and c.cancel_requested)
+                       limit 1) as c on true
+    where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled') and c.open is null
       and (p_clear or not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id))
-      and not exists (select 1 from ripresa.tasks as c
-                      where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
-                        and not (c.state = 'running' and c.cancel_requested))
     order by p.finished_at, p.id
     limit 50
     for no key update of p skip locked);
@@ -510,12 +546,14 @@ begin
       select c.n - 1 into v_take
       from unnest(v_children[v_next + 1 : cardinality(v_children)]) with ordinality as c(id, n)
       cross join lateral (select 1 from ripresa.tasks as t
-                          where t.id = c.id and t.state not in ('succeeded', 'failed', 'cancelled')) as t
+                          where t.id = c.id and t.state not in ('succeeded', 'failed', 'cancelled') offset 0) as t
       order by c.n
       offset 49 - v_planned limit 1;
       v_take := coalesce(v_take, v_todo);
-      select count(*)::int into v_open from ripresa.tasks as t
-      where t.id = any (v_children[v_next + 1 : v_next + v_take]) and t.state not in ('succeeded', 'failed', 'cancelled');
+      select count(*)::int into v_open
+      from unnest(v_children[v_next + 1 : v_next + v_take]) as c(id)
+      cross join lateral (select 1 from ripresa.tasks as t
+                          where t.id = c.id and t.state not in ('succeeded', 'failed', 'cancelled') offset 0) as t;
       o_owners := o_owners || v_owner;
       o_rows := o_rows || v_item.id;
       o_takes := o_takes || v_take;
@@ -542,17 +580,23 @@ declare
   v_dequeued int;
   v_done int;
 begin
+  -- Each row probed by its id, its filters outside the probe, then written by id (rule g).
   delete from ripresa.cancel_queue as q
-  where q.task_id = any (p_ids)
-    and not exists (select 1 from ripresa.tasks as t
-                    where t.id = q.task_id and t.state not in ('succeeded', 'failed', 'cancelled', 'quarantined')
-                      and not (t.state = 'running' and t.cancel_requested));
+  where q.task_id = any (array(
+    select k.id from unnest(p_ids) as k(id)
+    left join lateral (select t.state, t.cancel_requested from ripresa.tasks as t where t.id = k.id offset 0) as t on true
+    where t.state is null or t.state in ('succeeded', 'failed', 'cancelled', 'quarantined')
+       or (t.state = 'running' and t.cancel_requested)));
   get diagnostics v_dequeued = row_count;
   update ripresa.tasks as p set cascade_pending = false
-  where p.id = any (p_ids) and p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
-    and not exists (select 1 from ripresa.tasks as c
-                    where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
-                      and not (c.state = 'running' and c.cancel_requested));
+  where p.id = any (array(
+    select k.id from unnest(p_ids) as k(id)
+    cross join lateral (select p.cascade_pending, p.state from ripresa.tasks as p where p.id = k.id offset 0) as p
+    left join lateral (select 1 as open from ripresa.tasks as c
+                       where c.parent_id = k.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                         and not (c.state = 'running' and c.cancel_requested)
+                       limit 1) as c on true
+    where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled') and c.open is null));
   get diagnostics v_done = row_count;
   return jsonb_build_object('dequeued', v_dequeued, 'parents_done', v_done);
 end $$;
@@ -567,18 +611,18 @@ as $$
 declare
   v_queued int;
 begin
-  -- Probes by id (lateral), whatever the planner thinks of a join with the arrays.
+  -- Each row and each child probed by its id (rule g).
   with plan as (
     select a.id, a.owner_id, a.children, a.next_idx, k.take
     from unnest(p_rows, p_takes) as k(id, take)
-    cross join lateral (select a.* from ripresa.abandoned as a where a.id = k.id) as a
+    cross join lateral (select a.* from ripresa.abandoned as a where a.id = k.id offset 0) as a
   ), queued as (
     insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
     select t.id, 'abandoned', plan.owner_id, p_now
     from plan
+    cross join lateral unnest(plan.children[plan.next_idx + 1 : plan.next_idx + plan.take]) as c(id)
     cross join lateral (select t.id from ripresa.tasks as t
-                        where t.id = any (plan.children[plan.next_idx + 1 : plan.next_idx + plan.take])
-                          and t.state not in ('succeeded', 'failed', 'cancelled')) as t
+                        where t.id = c.id and t.state not in ('succeeded', 'failed', 'cancelled') offset 0) as t
     on conflict (task_id) do nothing
     returning 1
   ), moved as (
@@ -595,7 +639,10 @@ end $$;
 -- When the cascade's next item falls due: the oldest of its work not set aside, a queue entry, an
 -- abandoned row, or a final parent with cascade_pending that has a child to cancel or, with none
 -- left, its flag to clear (each due since it was queued or finished, so the job is due now), and
--- the earliest of the rows it set aside. Work another transaction holds counts: it stays due.
+-- the earliest of the rows it set aside. Work another transaction holds counts: it stays due. The
+-- parents are two probes from tasks_cascade's head, one per kind of work, each asking about a
+-- parent's children through a lateral probe (rule g): an EXISTS under an OR can't become a join,
+-- and 18 hashes it over a sequential scan of ripresa.tasks.
 create function ripresa.cascade_next_due(p_now timestamptz) returns timestamptz
 language plpgsql stable
 as $$
@@ -608,15 +655,20 @@ begin
      where not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = a.owner_id)
      order by a.queued_at, a.id limit 1),
     (select p.finished_at from ripresa.tasks as p
+     cross join lateral (select 1 from ripresa.tasks as c
+                         where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                           and not (c.state = 'running' and c.cancel_requested)
+                           and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id)
+                         limit 1) as c
      where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
-       and (exists (select 1 from ripresa.tasks as c
-                    where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
-                      and not (c.state = 'running' and c.cancel_requested)
-                      and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = c.id))
-            or (not exists (select 1 from ripresa.tasks as c
-                            where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
-                              and not (c.state = 'running' and c.cancel_requested))
-                and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id)))
+     order by p.finished_at, p.id limit 1),
+    (select p.finished_at from ripresa.tasks as p
+     left join lateral (select 1 as open from ripresa.tasks as c
+                        where c.parent_id = p.id and c.state not in ('succeeded', 'failed', 'cancelled')
+                          and not (c.state = 'running' and c.cancel_requested)
+                        limit 1) as c on true
+     where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled') and c.open is null
+       and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = p.id)
      order by p.finished_at, p.id limit 1),
     ripresa.tick_deferred_next(11));
 end $$;
@@ -749,7 +801,7 @@ begin
       if v_run.quarantined > v_quarantined then
         v_run.deferred := v_run.deferred + ripresa.tick_defer(11, array(
             select t.id from unnest(v_kids) as k(id)
-            cross join lateral (select t.id, t.state, t.error from ripresa.tasks as t where t.id = k.id) as t
+            cross join lateral (select t.id, t.state, t.error from ripresa.tasks as t where t.id = k.id offset 0) as t
             where t.state = 'quarantined' and t.error ->> 'job' = 'cascade'
               and not exists (select 1 from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = t.id)),
           p_now, 60000, false, 'quarantined', null, null);
@@ -838,10 +890,12 @@ begin
       end if;
     end if;
 
-    -- Follow the level just cancelled; back to the index when it has no children.
-    v_frontier := nullif(array(select t.id from ripresa.tasks as t
-                               where t.id = any (v_kids) and t.cascade_pending
-                                 and t.state in ('succeeded', 'failed', 'cancelled')), '{}');
+    -- Follow the level just cancelled; back to the index when it has no children. Each child probed
+    -- by its id (rule g): tasks_cascade holds every final parent with its flag.
+    v_frontier := nullif(array(select k.id from unnest(v_kids) as k(id)
+                               cross join lateral (select t.cascade_pending, t.state from ripresa.tasks as t
+                                                   where t.id = k.id offset 0) as t
+                               where t.cascade_pending and t.state in ('succeeded', 'failed', 'cancelled')), '{}');
     if v_deferred then
       -- Deferred rows due again that no part took (gone from its work, or held) are done with: the
       -- selectors find them again while they still have work.

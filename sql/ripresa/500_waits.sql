@@ -160,9 +160,10 @@ as $$
          case when t.id is not null then t.error else r.error end,
          case when t.id is not null then t.finished_at else r.finished_at end
   from unnest(p_children) with ordinality as c(id, ord)
-  -- A probe by id for each child (lateral), whatever the planner thinks of a join with the array.
+  -- A probe by id for each child, whatever the planner thinks of a join with the array: a lateral
+  -- subquery it can't flatten into a join (offset 0), as 530_wait_jobs.sql's rule g says.
   left join lateral (
-    select t.id, t.state, t.result, t.error, t.finished_at from ripresa.tasks as t where t.id = c.id) as t on true
+    select t.id, t.state, t.result, t.error, t.finished_at from ripresa.tasks as t where t.id = c.id offset 0) as t on true
   left join lateral (
     select r.state, r.result, r.error, r.finished_at from ripresa.wait_results as r
     where r.child_id = c.id and r.task_id = p_task_id
