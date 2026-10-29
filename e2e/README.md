@@ -239,7 +239,12 @@ never runs. `close()` waits for participants still inside a transaction past the
 (`gate.inside()` lists them); at its deadline it throws, naming them, and the gate stays open. A
 holder that doesn't answer at all (its connection is in a blackhole) fails the call half a second
 past its deadline, since whether it happened is unknown, and is replaced before the next call: its
-backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says.
+backend is terminated, which gives its locks up, so the gate is open then, as `isOpen` says. A
+holder whose connection ends or fails by itself (a test terminated its backend, say) took its locks
+with it: the gate is open from then on, `isOpen` says so at once, and the next `open()` or `close()`
+fails saying so, even one with nothing to change, while the holder is replaced the same way. A call
+with nothing to change still asks the holder what it holds, so one that died behind a blackhole
+gives no answer and fails it too.
 
 ### `clock`: virtual time
 

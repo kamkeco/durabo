@@ -7,10 +7,10 @@ import pg from 'pg';
 
 import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
-import { backendPidOf, closeConnection } from '../../support/backends.ts';
+import { backendPidOf, closeConnection, signalBackend } from '../../support/backends.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
-import { expectBlocked, Sessions, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
-import { rejection, within } from '../../support/wait.ts';
+import { backendsNamed, expectBlocked, Sessions, uniqueApplicationName, waitForBackend } from '../../support/sessions.ts';
+import { rejection, waitUntil, within } from '../../support/wait.ts';
 
 const PG_QUERY = join(SCRIPTS_DIR, 'pg-query.ts');
 const byNumber = (a: number, b: number): number => a - b;
@@ -249,6 +249,74 @@ test('a gate whose holder goes silent gives up on time, and isOpen stays true to
     await within(participant.query(gate.sql), 5_000, 'passing the gate isOpen calls open');
     // And it still works.
     await gate.close({ timeoutMs: 5_000 });
+    const passing = participant.start(gate.sql);
+    await gate.waitForWaiters(1);
+    expect(passing.settled).toBe(false);
+    await gate.open();
+    await within(passing, 5_000, 'passing the gate opened again');
+  } finally {
+    proxy.pass();
+    await Promise.all(opened.map((client) => closeConnection(client)));
+  }
+});
+
+test('a gate whose holder dies is open, and its next call says so, even one with nothing to change', async ({ db, sessions }) => {
+  const gate = await sessions.gate('dying');
+  const [pid] = await backendsNamed(db, 'gate:dying');
+  expect(await signalBackend(db.directUrl, pid as number, 'terminate')).toBe(true);
+  await waitUntil(async (signal) => ((await backendsNamed(db, 'gate:dying', signal)).length === 0 ? true : undefined), 'the holder should end');
+  // Its locks went with it: participants pass the gate that was never opened.
+  const participant = await sessions.open('participant');
+  await within(participant.query(gate.sql), 5_000, 'passing the gate whose holder died');
+  expect(gate.isOpen).toBe(true);
+  // Closing it "again" must not look like success.
+  const error = await rejection(gate.close({ timeoutMs: 5_000 }));
+  expect(error.message).toContain(`gate dying lost its holder (pid ${pid}): `);
+  expect(error.message).toContain('so the gate has been open since');
+  expect(gate.isOpen).toBe(true);
+  // It gets a new holder, and works again.
+  await gate.close({ timeoutMs: 5_000 });
+  expect(gate.isOpen).toBe(false);
+  const passing = participant.start(gate.sql);
+  await gate.waitForWaiters(1);
+  expect(passing.settled).toBe(false);
+  await gate.open();
+  await within(passing, 5_000, 'passing the gate opened again');
+  // And a holder that dies while the gate is open fails the next open(), which has nothing to do.
+  const [next] = await backendsNamed(db, 'gate:dying');
+  expect(await signalBackend(db.directUrl, next as number, 'terminate')).toBe(true);
+  await waitUntil(async (signal) => ((await backendsNamed(db, 'gate:dying', signal)).includes(next as number) ? undefined : true), 'the new holder should end');
+  expect((await rejection(gate.open())).message).toContain(`gate dying lost its holder (pid ${next}): `);
+  await gate.open();
+  expect(gate.isOpen).toBe(true);
+});
+
+test('a closed gate whose holder died unnoticed, behind a blackhole, fails a close() with nothing to change', async ({ db, network, sessions }) => {
+  const proxy = await network.proxy({ name: 'holder', url: db.directUrl });
+  const opened: pg.Client[] = [];
+  const proxied: TestDb = {
+    ...db,
+    async session() {
+      const client = new pg.Client({ connectionString: proxy.url, connectionTimeoutMillis: 5_000 });
+      client.on('error', () => {});
+      opened.push(client);
+      await client.connect();
+      return client;
+    },
+  };
+  try {
+    const gate = await new Sessions(proxied).gate('unnoticed');
+    const [pid] = await backendsNamed(db, 'gate:unnoticed');
+    // Its backend ends, and the proxy keeps that from its client.
+    proxy.blackhole();
+    expect(await signalBackend(db.directUrl, pid as number, 'terminate')).toBe(true);
+    const participant = await sessions.open('participant');
+    await within(participant.query(gate.sql), 5_000, 'passing the gate whose holder died');
+    const error = await rejection(within(gate.close({ timeoutMs: 20 }), 10_000, 'closing a closed gate whose holder died unnoticed'));
+    expect(error.message).toContain('gate unnoticed: no answer from its holder');
+    proxy.pass();
+    await gate.close({ timeoutMs: 5_000 });
+    expect(gate.isOpen).toBe(false);
     const passing = participant.start(gate.sql);
     await gate.waitForWaiters(1);
     expect(passing.settled).toBe(false);
