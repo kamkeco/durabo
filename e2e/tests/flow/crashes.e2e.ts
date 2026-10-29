@@ -7,6 +7,7 @@
 import { signalBackend } from '../../support/backends.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, type Lease, Rng, seedFromEnv } from '../engine/helpers.ts';
+import { spawn, waitTasks } from '../waits/helpers.ts';
 import { i7Violations, lease } from './helpers.ts';
 
 const STEPS = Number(process.env.RIPRESA_E2E_STEPS ?? 250);
@@ -25,6 +26,8 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
   const workers: Engine[] = [];
   for (let i = 0; i < 4; i++) workers.push(await Engine.open(db));
   const leases: Lease[] = [];
+  // Each task's next seq for a child wait (E06): a spawn and a wait_tasks per wait.
+  const seqs = new Map<string, number>();
   let now = monitor.now.getTime();
   const everyone = () => [monitor, ...workers];
   const advance = async (ms: number) => {
@@ -60,9 +63,16 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
       for (const c of await worker.claim('q', { limit: rng.int(1, 3), leaseMs: 5_000 })) if (c.task_id !== null) leases.push(lease(c));
     } else if (roll < 0.62 && leases.length > 0) {
       const l = leases.splice(rng.int(0, leases.length - 1), 1)[0] as Lease;
-      const how = rng.pick(['complete', 'complete', 'fail', 'sleep', 'release'] as const);
+      const how = rng.pick(['complete', 'complete', 'fail', 'sleep', 'release', 'wait'] as const);
       what = how;
-      if (how === 'complete') await worker.complete(l);
+      if (how === 'wait') {
+        // A child wait (E06): the child, without a key, runs under the queue's own limit only, so
+        // parents keeping key slots can't hold back what they wait for.
+        const seq = seqs.get(l.task_id) ?? 0;
+        seqs.set(l.task_id, seq + 2);
+        const child = await spawn(worker, l, seq, `c${seq}`, 'job', 'child');
+        if (child.child_id !== null) await waitTasks(worker, l, seq + 1, `w${seq}`, [child.child_id]);
+      } else if (how === 'complete') await worker.complete(l);
       else if (how === 'fail') await worker.fail(l, { type: 'Boom', message: 'boom' }, true);
       else if (how === 'sleep') await worker.sleep(l, 0, 'nap', { delayMs: rng.int(500, 4_000) });
       else await worker.release(l);
@@ -104,5 +114,7 @@ test('random claims, exits, sleeps and kills never over-allocate a slot or leak 
   }
   expect(await monitor.query("select count(*)::int as n from ripresa.tasks where state not in ('succeeded', 'failed', 'cancelled')"), `seed ${seed}`).toEqual([{ n: 0 }]);
   expect(await monitor.query('select count(*)::int as n from ripresa.flow_slots'), `seed ${seed}`).toEqual([{ n: 0 }]);
+  // The run waited on children.
+  expect((await monitor.query<{ n: number }>('select count(*)::int as n from ripresa.tasks where parent_id is not null'))[0]?.n, `seed ${seed}`).toBeGreaterThan(0);
   await check('the drain');
 });
