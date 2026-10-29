@@ -34,6 +34,10 @@ test.describe('late claims', () => {
     const s = await db.session();
     await s.query(`create or replace function ripresa.now() returns timestamptz
                    language sql stable as $$ select statement_timestamp() $$`);
+    // Both clocks take a fake time only from ripresa.fake_now(), which a production install's gate
+    // makes NULL whatever the setting holds (000_schemas.sql): that is the production clock here.
+    await s.query(`create or replace function ripresa.fake_now() returns timestamptz
+                   language sql stable as $$ select null::timestamptz $$`);
     await s.query("set ripresa.fake_now = 'anything'");
     const { rows } = await s.query<{ task_id: string }>(
       `select task_id from ripresa_v1.enqueue('q', 'job', '{}', '{"deadlines": {"start_ms": 1000, "total_ms": 1000}}')`,
