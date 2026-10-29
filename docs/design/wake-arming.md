@@ -355,8 +355,9 @@ its flag; the next wait returns at once.
 on the pool (N1); claiming everything means every queue. After a claim on `s`:
 
 - a task: take it (step 3);
-- the give-up row (`task_id` null, `more = true`): back off as `locked`, keeping whatever key `s`
-  holds, and claim `s` again; no `wake_arm`;
+- the give-up row (`task_id` null, `more = true`): back off as the SDKs do for it (10 ms, doubling
+  to 1 s while every round of claims gives up: STATUS, "The give-up backoff"), keeping whatever key
+  `s` holds, and claim `s` again; no `wake_arm`;
 - nothing, right after a `work` answer on `s`: back off as `locked` (the claim lost the row the test
   found, or refused it; 6, N1);
 - nothing otherwise: `wake_check` `s` if it holds a key, else `wake_arm` `s` (step 2).
@@ -415,9 +416,9 @@ SQL with real sessions.
 
 ## 8. The model
 
-`specs/WakeArming.tla`, one shard, checked by `scripts/check-tla.sh`: 33 checks, 32 minutes in all
-with 2 TLC workers, measured on a machine shared with other runs (load average about 30 on 8
-cores). Besides workers and producers it has *lockers*, ordinary transactions that UPDATE a ready
+`specs/WakeArming.tla`, one shard, checked by `scripts/check-tla.sh`: 33 checks, 14 minutes in all
+with 2 TLC workers in round 3's run, on a machine shared with other runs (load average 10 to 20 on
+8 cores; 32 minutes at about 30). Besides workers and producers it has *lockers*, ordinary transactions that UPDATE a ready
 row, keep its lock to their end, and commit (the row is no longer claimable) or roll back (it is
 claimable again, and nobody is notified). A claim locks the row it takes until its transaction
 commits or rolls back, and a claim or recheck skips rows other transactions lock.
@@ -434,33 +435,33 @@ one.
 
 | Config | Bounds | Distinct states | Time | Liveness | Witnesses |
 |---|---|---|---|---|---|
-| `WakeArming` | READ COMMITTED; 1 worker; 1 producer × 3 transactions; 1 locker; 1 claim rollback | 10,537 | 18 s | both | an armed sleep, a wake-up, a silent busy period, an arm refused, a sleep after a lock's commit, a claim after a lock's rollback |
-| `WakeArmingRR` | REPEATABLE READ, long transactions; 2 workers; 1 × 2; 1 locker; 1 claim rollback | 258,477 | 7 min | both | a notification past a snapshot older than the arm, a covered sleeper, a handover |
-| `WakeArmingSER` | SERIALIZABLE, commit may fail; 1 worker; 2 × 2; 1 locker; 1 claim rollback | 406,046 | 8½ min | `ReadyIsClaimed` (one worker: no handover) | a notification past an older snapshot |
-| `WakeArmingPair` | REPEATABLE READ; 2 workers; 2 × 2; 1 claim rollback | 5,986,443 | 10½ min | none | none |
-| `WakeArmingTrio` | READ COMMITTED; 3 workers; 1 × 1 | 90,208 | 76 s | both | a handover sent after another worker armed |
-| `WakeArmingSplit` | READ COMMITTED; 2 workers serving two kinds of work; 1 × 2; 1 locker | 40,314 | 49 s | both | a covered worker's recheck takes an item the sentinel can't claim; a covered worker backs off |
+| `WakeArming` | READ COMMITTED; 1 worker; 1 producer × 3 transactions; 1 locker; 1 claim rollback | 10,537 | 8 s | both | an armed sleep, a wake-up, a silent busy period, an arm refused, a sleep after a lock's commit, a claim after a lock's rollback |
+| `WakeArmingRR` | REPEATABLE READ, long transactions; 2 workers; 1 × 2; 1 locker; 1 claim rollback | 258,477 | 4½ min | both | a notification past a snapshot older than the arm, a covered sleeper, a handover |
+| `WakeArmingSER` | SERIALIZABLE, commit may fail; 1 worker; 2 × 2; 1 locker; 1 claim rollback | 406,046 | 3½ min | `ReadyIsClaimed` (one worker: no handover) | a notification past an older snapshot |
+| `WakeArmingPair` | REPEATABLE READ; 2 workers; 2 × 2; 1 claim rollback | 5,986,443 | 100 s | none | none |
+| `WakeArmingTrio` | READ COMMITTED; 3 workers; 1 × 1 | 90,208 | 21 s | both | a handover sent after another worker armed |
+| `WakeArmingSplit` | READ COMMITTED; 2 workers serving two kinds of work; 1 × 2; 1 locker; 1 claim rollback | 78,009 | 24 s | both | a covered worker's recheck takes an item the sentinel can't claim; a covered worker backs off |
 
-Trio has one producer transaction because two took over half an hour on that machine. Broken
-variants, each caught. Unless stated otherwise, a variant's config runs READ COMMITTED with one
+Trio has one producer transaction because two took over half an hour on that machine. Split gained
+a claim rollback in round 3, as the round-2 review proposed. Broken variants, each caught. Unless stated otherwise, a variant's config runs READ COMMITTED with one
 producer, no locker and no claim rollback. The states are those TLC had found when it stopped.
 
 | Variant | What it breaks | Caught by | Bounds | States |
 |---|---|---|---|---|
-| `SnapshotRead` | the arm kept in a row, read through a REPEATABLE READ snapshot | `NoLostWakeup` | REPEATABLE READ; 1 worker; 1 × 2 | 147 |
-| `NoRecheck` | the sentinel sleeps without a recheck | `NoLostWakeup` | 1 worker; 1 × 2 | 75 |
-| `EarlyArm` | LISTEN commits after the arm | `NoLostWakeup` | 1 worker; 1 × 2 | 239 |
-| `NoLock` | the producer looks at the arm and keeps nothing to its commit | `NoLostWakeup` | 1 worker; 1 × 2 | 109 |
-| `RecheckHandover` | no handover after a notification | `NoLostWakeup` | 2 workers; 1 × 3 | 59,973 |
-| `CoverLate` | the arm probed before the cover key is taken | `NoLostWakeup` | 2 workers; 1 × 3 | 22,476 |
-| `SkipLocked` | sleeping after an empty SKIP LOCKED recheck, as at a2e5654; the review's schedule (a CONSTRAINT keeps producers that notify) | `NoLostWakeup` | 1 worker; 1 × 1; 1 locker | 77 |
-| `NoCoverRecheck` | a covered worker sleeps without a recheck, as at a2e5654 | `NoLostWakeup` | two kinds of work; 2 workers; 1 × 2 | 1,206 |
-| `ProducerExclusive` | producers try the arm key exclusively | `BusyMeansSilent` | 1 worker; 2 × 1 | 112 |
-| `ProducerWaits` | producers wait for the shared lock | `NoCrossWait` | 1 worker; 1 × 1 | 33 |
-| `WorkerWaits` | workers wait for the arm | `NoCrossWait` | 1 worker; 1 × 1 | 54 |
-| `KeepArmed` | a woken sentinel keeps the arm through its task | `ArmedMeansIdle` | 1 worker; 1 × 2 | 113 |
+| `SnapshotRead` | the arm kept in a row, read through a REPEATABLE READ snapshot | `NoLostWakeup` | REPEATABLE READ; 1 worker; 1 × 2 | 136 |
+| `NoRecheck` | the sentinel sleeps without a recheck | `NoLostWakeup` | 1 worker; 1 × 2 | 59 |
+| `EarlyArm` | LISTEN commits after the arm | `NoLostWakeup` | 1 worker; 1 × 2 | 201 |
+| `NoLock` | the producer looks at the arm and keeps nothing to its commit | `NoLostWakeup` | 1 worker; 1 × 2 | 102 |
+| `RecheckHandover` | no handover after a notification | `NoLostWakeup` | 2 workers; 1 × 3 | 61,907 |
+| `CoverLate` | the arm probed before the cover key is taken | `NoLostWakeup` | 2 workers; 1 × 3 | 22,169 |
+| `SkipLocked` | sleeping after an empty SKIP LOCKED recheck, as at a2e5654; the review's schedule (a CONSTRAINT keeps producers that notify) | `NoLostWakeup` | 1 worker; 1 × 1; 1 locker | 71 |
+| `NoCoverRecheck` | a covered worker sleeps without a recheck, as at a2e5654 | `NoLostWakeup` | two kinds of work; 2 workers; 1 × 2 | 1,251 |
+| `ProducerExclusive` | producers try the arm key exclusively | `BusyMeansSilent` | 1 worker; 2 × 1 | 105 |
+| `ProducerWaits` | producers wait for the shared lock | `NoCrossWait` | 1 worker; 1 × 1 | 34 |
+| `WorkerWaits` | workers wait for the arm | `NoCrossWait` | 1 worker; 1 × 1 | 51 |
+| `KeepArmed` | a woken sentinel keeps the arm through its task | `ArmedMeansIdle` | 1 worker; 1 × 2 | 115 |
 | `OwnHandover` | a session acts on its own handover, as at a2e5654; the review's loop | `Quiescence` | 2 workers; 1 × 1 | 1,294 |
-| `PidOnly` | the PID filter alone: a handover still wakes a sentinel | `Quiescence` | 3 workers; 1 × 1 | 43,859 |
+| `PidOnly` | the PID filter alone: a handover still wakes a sentinel | `Quiescence` | 3 workers; 1 × 1 | 30,535 |
 
 What it abstracts: a claim statement is one step and its transaction's end another (its READ
 COMMITTED snapshot is taken at its start, and it touches no arm state); COMMIT makes rows visible,
@@ -472,7 +473,29 @@ sentinel's exclusive cover check) are folded into one step each, since they can 
 try fail, and every failed try backs off; the row lock of `wake_arm`'s test is a claim that rolls
 back at once, as the configs' claim rollbacks do; a locker's UPDATE
 waiting for a lock is not modelled (it locks only a free ready row); one item per producer
-transaction; one shard; no safety poll, crash or reconnect.
+transaction; one shard (two in `WakeArmingShards`, below); no safety poll, crash or reconnect.
+
+**Two shards.** `specs/WakeArmingShards.tla` checks the listener's per-shard rule (7) on two shards:
+two workers, each listening on both, with one task slot, and per shard a key (none, the arm or the
+cover), a back-off and the *work* and *handover* flags; one producer per shard with one transaction;
+READ COMMITTED, no lockers and no claim rollbacks (the one-shard model checks those). A
+notification on a shard releases that shard alone and claims it; taking a task releases every
+shard, handing over where the worker was the sentinel (the release without a notification that the
+one-shard model lacks); the handover filter is per shard. The listener's calls run one at a time;
+otherwise its shards' steps interleave in any order, and claims (on the pool) at any time. It checks,
+per shard, `NoLostWakeup`, `SleeperHoldsKey`, `HandoverSkipsSentinel`, `BusyMeansSilent` and
+`ArmedMeansIdle`, and `ReadyIsClaimed` and `Quiescence`, with fairness per worker, per worker and
+shard, and per producer. 7 checks, 39 minutes, most of them the correct config's.
+
+| Config | Bounds | Distinct states | Time | Liveness | Witnesses |
+|---|---|---|---|---|---|
+| `WakeArmingShards` | 2 shards; 2 workers; 1 producer per shard × 1 | 1,553,960 | 33 min | both | a worker asleep as one shard's sentinel and covered on the other; a release on taking a task that hands over; a handover that reaches the other shard's sentinel |
+
+| Variant | What it breaks | Caught by | States |
+|---|---|---|---|
+| `WakeArmingShardsReleaseAll` | any notification releases every shard: X covered on one shard and armed on the other, Y the reverse, hand over to each other forever | `Quiescence` | 1,353,301 |
+| `WakeArmingShardsAnyArmFilter` | a handover is dropped while the session holds any shard's arm, so a covered sleeper misses its sentinel's departure | `NoLostWakeup` | 194,921 |
+| `WakeArmingShardsKeepOnTask` | taking a task releases only that task's shard, so a busy worker stays the other's sentinel | `ArmedMeansIdle` | 2,838 |
 
 ## 9. Measurement plan (E16)
 
@@ -503,8 +526,13 @@ per point, medians and p99.
    (11, item 1), and the idle queue's wake latency, which the busy queue's producers can push to
    the `retry` back-off by holding the arm key shared through their commits.
 
-`bench/wake.py` runs items 1, 2, 6 and 7 and the deferred trigger's per-row cost; the report of
-round 3 has the numbers.
+`bench/wake.py` runs items 1, 2, 6 and 7, one producer's per-commit cost, and the deferred
+decision's cost on `enqueue_many(1000)`; the contract's "Cost" (section "Notifications (E07)") has
+round 3's numbers. In short, on the shared dev machine: a decision adds about 40 µs to a commit
+(+7% for one producer); eight producers' rates were too noisy to judge E07's 10%; the shared key
+showed no contention; wake-up p99 was above 20 ms, as always-notify's was; and an idle queue
+beside a busy one on its shard waited for its `retry` back-off (p99 279 ms against 12.8 ms on
+separate shards), which (11) item 1 must weigh.
 
 ## 10. Decisions
 
