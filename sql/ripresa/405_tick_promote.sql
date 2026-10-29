@@ -1,6 +1,9 @@
 -- Job 1, promote: due scheduled tasks become ready (T02). The template for every job: copy it and
 -- change the job number, the selectors, the related rows taken (tick_lock_related), the rows a
--- batch may select (tick_batch_size() over the rows each touches) and the statement.
+-- batch may select (tick_batch_size() over the rows each touches) and the statement. Like claim, a
+-- job plans its statements once per session (force_generic_plan, which applies to the runner's
+-- functions it calls too): with custom plans, which tick's planner settings make look cheaper, it
+-- planned them all again on every call, and an idle tick paid for that planning.
 
 -- promote's set-based statement for one slice of a batch. A row's outcome never depends on the
 -- other rows of the slice, so halving finds a bad row.
@@ -33,6 +36,7 @@ end $$;
 create function ripresa.tick_promote(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(1, 'promote', p_subxacts, true, p_now, '{"promoted": 0}');

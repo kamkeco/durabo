@@ -43,6 +43,7 @@ end $$;
 create function ripresa.tick_deadlines(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
+set plan_cache_mode = force_generic_plan
 as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(3, 'deadlines', p_subxacts, true, p_now, '{"failed": 0}');
