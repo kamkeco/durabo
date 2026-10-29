@@ -30,7 +30,7 @@ dbs=()
 bad=0
 
 cleanup() {
-  for d in "${dbs[@]}"; do "$PSQL" -X -q -d postgres -c "drop database if exists $d" >/dev/null 2>&1; done
+  for d in ${dbs[@]+"${dbs[@]}"}; do "$PSQL" -X -q -d postgres -c "drop database if exists $d" >/dev/null 2>&1; done
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -67,7 +67,7 @@ install() { # name ref
     id=$(basename "$q" .sql)
     ok=1
     read -ra tables <"$work/q/${id%.*}.requires"
-    for t in "${tables[@]}"; do
+    for t in ${tables[@]+"${tables[@]}"}; do
       [[ $(sql "select to_regclass('$t') is not null") == t ]] || ok=0
     done
     [[ $ok == 1 ]] && printf "select '%s=' || count(*) from (%s) q;\n" "$id" "$(cat "$q")" >>"$work/$1.count.sql"
