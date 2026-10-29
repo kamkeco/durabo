@@ -54,7 +54,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--queues", default="fencing", help="comma-separated")
     parser.add_argument("--concurrency", type=int, default=1)
-    parser.add_argument("--lease", type=float, default=2.0)
+    parser.add_argument("--lease", type=float, default=10.0, help="tests about lease timing pass a shorter one")
     parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--grace", type=float, default=5.0)
     parser.add_argument("--pool", type=int, default=None)

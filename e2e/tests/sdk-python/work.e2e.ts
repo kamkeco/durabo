@@ -7,7 +7,12 @@ import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
-const WORKER = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
+// STATUS, lease lengths in tests: a test about lease timing uses the shortest lease its property
+// needs (SHORT_LEASE: a process that must end at its local deadline, a takeover once the lease has
+// expired); every other test uses 10 s, since shorter leases are lost to connection and statement
+// timeouts on a loaded machine.
+const WORKER = ['--queues', 'work', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
+const SHORT_LEASE = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
 const EXIT_STUCK_HANDLER = 70;
 
 test.describe('python sdk: tracked work', () => {
@@ -62,7 +67,7 @@ test.describe('python sdk: tracked work', () => {
         "create function public.slow_checkpoint() returns trigger language plpgsql as $$ begin if new.name = 'slow_checkpoint' then perform pg_sleep(1); end if; return new; end $$",
       );
       await db.query('create trigger slow_checkpoint before insert on ripresa.checkpoints for each row execute function public.slow_checkpoint()');
-      await python.worker(['--queues', 'work', '--lease', '5', '--concurrency', '2', '--poll', '0.1']);
+      await python.worker(WORKER);
       const id = await enqueue(db, 'work', 'step_returns_as_attempt_ends', { end });
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       const rows = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [id]);
@@ -96,7 +101,7 @@ test.describe('python sdk: tracked work', () => {
   });
 
   test('a step body its timeout gave up on keeps the completion waiting, unrenewed, until the process ends at the deadline', { timeout: 90_000 }, async ({ db, fx, python }) => {
-    const a = await python.worker(WORKER, { name: 'worker-a' });
+    const a = await python.worker(SHORT_LEASE, { name: 'worker-a' });
     const id = await enqueue(db, 'work', 'hanging_timeout', {});
     await waitForEffect(fx, id, 'body', { phase: 'start', attempt: 1 });
     const status = await a.waitForExit({ timeoutMs: 15_000 });
@@ -104,7 +109,7 @@ test.describe('python sdk: tracked work', () => {
     expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
     // No outcome was written: the lease expired, and another worker ran the task again.
     expect((await taskRow(db, id)).state).not.toBe('succeeded');
-    await python.worker(WORKER, { name: 'worker-b' });
+    await python.worker(SHORT_LEASE, { name: 'worker-b' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 'returned at epoch 2', epoch: '2' });
   });
@@ -125,19 +130,21 @@ test.describe('python sdk: tracked work', () => {
 });
 
 test.describe('python sdk: the lease keeper', () => {
-  test('a keeper thread that dies ends the process at once with status 71', { timeout: 60_000 }, async ({ db, fx, python }) => {
-    // The renewer logs its first connection; this log handler raises then, killing that thread.
+  test('a keeper thread that dies ends the process at once with status 71', { timeout: 60_000 }, async ({ db, python }) => {
+    // The renewer connects once it has a lease to renew, right after the claim, and logs it; this
+    // log handler raises then, killing that thread. Whether the handler has started by then, the
+    // process ends: nothing here waits for it (the test once waited for the handler's first effect,
+    // which the exit can come before).
     const a = await python.worker([...WORKER, '--hostile-log', 'lease renewal connected'], { name: 'worker-a' });
-    const id = await enqueue(db, 'work', 'pause', { secs: 5 });
-    await waitForEffect(fx, id, 'pause', { phase: 'start', attempt: 1 });
-    const status = await a.waitForExit({ timeoutMs: 10_000 });
+    await enqueue(db, 'work', 'pause', { secs: 30 });
+    const status = await a.waitForExit({ timeoutMs: 20_000 });
     expect(status.code).toBe(71);
     expect(a.output()).toMatch(/the lease keeper's ripresa-renewer thread failed \(RuntimeError: hostile log handler: lease renewal connected\); ending the process \(exit status 71\)/);
   });
 
   test('C code holding the GIL past the local deadline: faulthandler ends the process with status 1 and a traceback', { timeout: 60_000 }, async ({ db, fx, python }) => {
     // STATUS, SDK round 3: the watchdog can't run while C code holds the GIL; its backstop can.
-    const a = await python.worker(WORKER, { name: 'worker-a' });
+    const a = await python.worker(SHORT_LEASE, { name: 'worker-a' });
     const id = await enqueue(db, 'work', 'gil_holder', {});
     await waitForEffect(fx, id, 'gil', { phase: 'start', attempt: 1 });
     const status = await a.waitForExit({ timeoutMs: 15_000 });
@@ -146,7 +153,7 @@ test.describe('python sdk: the lease keeper', () => {
     expect(a.output()).toMatch(/File ".*tasks_work\.py", line \d+ in gil_holder/);
     expect(a.output()).not.toContain('CRITICAL');
     // No outcome was written: the lease expires, and another worker runs the task.
-    await python.worker(WORKER, { name: 'worker-b' });
+    await python.worker(SHORT_LEASE, { name: 'worker-b' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
   });
@@ -286,7 +293,7 @@ test.describe('python sdk: user callbacks', () => {
 
 test.describe('python sdk: payload decoding', () => {
   test("a payload validator that blocks past the lease is the attempt's code: the process ends first", { timeout: 60_000 }, async ({ db, fx, python }) => {
-    const a = await python.worker(WORKER, { name: 'worker-a' });
+    const a = await python.worker(SHORT_LEASE, { name: 'worker-a' });
     const effect = `slow-validator-${Date.now()}`;
     const id = await enqueue(db, 'work', 'slow_payload', { effect, secs: 6 });
     await waitUntil(async () => (await fx.entries(effect, { phase: 'started' }))[0], 'the validator started', { timeoutMs: 10_000, intervalMs: 20 });
@@ -303,7 +310,7 @@ test.describe('python sdk: payload decoding', () => {
 
   for (const task of ['slow_result', 'slow_result_sync']) {
     test(`a result serializer that blocks past the lease is the attempt's code: the process ends first (${task})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
-      const a = await python.worker(WORKER, { name: 'worker-a' });
+      const a = await python.worker(SHORT_LEASE, { name: 'worker-a' });
       const effect = `slow-serializer-${task}-${Date.now()}`;
       const id = await enqueue(db, 'work', task, { effect, secs: 6 });
       await waitUntil(async () => (await fx.entries(effect, { phase: 'started' }))[0], 'the serializer started', { timeoutMs: 10_000, intervalMs: 20 });

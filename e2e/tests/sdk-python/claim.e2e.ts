@@ -41,7 +41,7 @@ function calls(db: TestDb): Promise<ClaimCall[]> {
 test.describe('python sdk: the claim', () => {
   test("the claim's now is the database's time at the claim: a replayed sleep that wakes after it suspends again", { timeout: 60_000 }, async ({ db, python }) => {
     await wrapClaim(db, '1 hour');
-    const worker = await python.worker(['--queues', 'work', '--lease', '2', '--concurrency', '1', '--poll', '0.1']);
+    const worker = await python.worker(['--queues', 'work', '--lease', '10', '--concurrency', '1', '--poll', '0.1']);
     const id = await enqueue(db, 'work', 'short_sleep', { secs: 0.2 });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
