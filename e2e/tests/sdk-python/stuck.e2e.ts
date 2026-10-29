@@ -103,17 +103,36 @@ test.describe('python sdk: handlers that outlive their lease', () => {
     });
   }
 
-  test('a worker stopped while work a handler started still runs keeps the lease and ends at its local deadline', { timeout: 90_000 }, async ({ db, fx, python }) => {
+  test('a worker stopped while a task a handler started still runs aborts it, then releases the task', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const a = await python.worker([...ARGS, '--grace', '0.5'], { name: 'worker-a' });
     const id = await enqueue(db, 'stuck', 'escaped', { secs: 15, via: 'task' });
     await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
 
-    // SIGTERM: the handler stops when cancelled after the grace period, the work it started doesn't.
+    // SIGTERM: the handler stops when cancelled after the grace period; the release aborts the task
+    // it started (STATUS, SDK round 3) and is written once that task has ended.
+    const stopped = await a.terminate({ timeoutMs: 15_000 });
+    expect(stopped).toMatchObject({ code: 0, forced: false });
+    expect(a.output()).toContain(`task ${id}: aborting work of the attempt before it ends (its handler has settled)`);
+    expect(a.output()).toContain(`task ${id} released for another worker (shutdown)`);
+
+    // Released, not expired: B runs it at once, and no failure is charged.
+    const b = await python.worker(ARGS, { name: 'worker-b' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: 2 });
+    await expectFenced(fx, id, b.pid);
+  });
+
+  test('a worker stopped while a thread a handler started still runs keeps the lease and ends at its local deadline', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const a = await python.worker([...ARGS, '--grace', '0.5'], { name: 'worker-a' });
+    const id = await enqueue(db, 'stuck', 'escaped', { secs: 15, via: 'thread' });
+    await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
+
+    // SIGTERM: the handler stops when cancelled after the grace period, the thread it started can't.
     const stopped = await a.terminate({ timeoutMs: 15_000 });
     const exitedBy = Date.now();
     expect(stopped).toMatchObject({ code: EXIT_STUCK_HANDLER, forced: false });
     // The release waits for that work, unrenewed: the process ends at the lease's local deadline.
-    expect(a.output()).toContain(`task ${id}: waiting for work its handler started before ending the attempt`);
+    expect(a.output()).toContain(`task ${id}: aborting work of the attempt before it ends (its handler has settled)`);
     expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
     expect(a.output()).not.toMatch(/released for another worker/);
     const lease = await db.one<{ expires_at: Date; epoch: string }>(

@@ -131,6 +131,12 @@ class WorkerStopping(ControlFlow):
     """The worker is shutting down and released the task; it will run again elsewhere."""
 
 
+class Abandoned(ControlFlow):
+    """The attempt is ending (it suspends, its handler has settled, or the task is quarantined)
+    while this piece of its code still runs: the worker aborted it (its task is cancelled), and its
+    durable calls raise this. The attempt's outcome is written once every such piece has ended."""
+
+
 # The ``type`` the database stores for an error the SDK made (STATUS: conformance conventions): one
 # snake_case vocabulary, shared with the TypeScript SDK, in task errors, quarantine reasons and step
 # failure records. The classes keep their Python names; a user's exception is stored with its class's.

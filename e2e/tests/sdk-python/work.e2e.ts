@@ -1,7 +1,7 @@
-// The user code a Python worker tracks, from the re-review: no outcome that ends an attempt
-// (complete, fail, sleep) is written while work its handler started can still act; a step body its
-// timeout gave up on can't keep the task renewed forever; a handler that runs on after its
-// suspension ends the process a second later.
+// The user code a Python worker tracks, from the re-reviews: an outcome that ends an attempt
+// (complete, fail, sleep, release, quarantine) aborts the work its handler started and is written
+// once that work has ended (STATUS, SDK round 3); a step body its timeout gave up on can't keep the
+// task renewed forever; a handler that runs on after its suspension ends the process a second later.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
@@ -11,47 +11,68 @@ const WORKER = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--pol
 const EXIT_STUCK_HANDLER = 70;
 
 test.describe('python sdk: tracked work', () => {
-  test('a short sleep waits for a task its handler started and never awaited', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test('a short sleep aborts a task its handler started and never awaited, and is written once it has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'escape_sleep', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    const effects = await taskEffects(fx, id);
-    const late = effects.find((e) => e.effect.endsWith('/late'));
-    const after = effects.find((e) => e.effect.endsWith('/after'));
-    if (!late || !after) throw new Error('missing effects');
-    expect(late.attempt).toBe(1);
-    expect(after.attempt).toBe(2);
-    // The late effect landed before the sleep was written, so before the next attempt could start.
+    // Aborted while the attempt still ran: the sleep was written after, and the task never got to
+    // its late effect.
+    expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1, 'after/done@2': 1 });
+    const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
     const sleep = await db.one<{ created_at: Date }>("select created_at from ripresa.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
     expect(late.at.getTime()).toBeLessThanOrEqual(sleep.created_at.getTime());
     expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0 });
   });
 
   for (const task of ['escape_complete', 'escape_empty_context']) {
-    test(`a completion waits for the tasks its handler started, however they were created (${task})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
+    test(`a completion aborts the tasks its handler started, however they were created, and waits for them (${task})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
       await python.worker(WORKER);
       const id = await enqueue(db, 'work', task, {});
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-      const late = await waitForEffect(fx, id, 'late');
+      expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1 });
+      const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
       const row = await db.one<{ finished_at: Date }>('select finished_at from ripresa.tasks where id = $1', [id]);
       expect(late.at.getTime()).toBeLessThanOrEqual(row.finished_at.getTime());
       expect(await taskRow(db, id)).toMatchObject({ result: 'done', epoch: '1' });
     });
   }
 
-  test('a step failure caught while the sleep waits for it is checkpointed before the sleep', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test('a sleep aborts a step running in a task its handler started; the replay runs it again', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'failure_while_waiting', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 'caught background step failed', epoch: '2' });
-    // The step ran once: epoch 2 replayed its failure.
-    expect(await fxSummary(fx, id)).toEqual({ 'bg/done@1': 1 });
+    // Aborted in epoch 1 before it failed, the step ran again in epoch 2, which checkpointed the
+    // failure it survived before completing.
+    expect(await fxSummary(fx, id)).toEqual({ 'bg/done@2': 1 });
     const rows = await db.query<{ seq: number; name: string; value: unknown }>(
       'select seq, name, value from ripresa_v1.checkpoints($1) order by seq',
       [id],
     );
     expect(rows.map((r) => `${r.seq} ${r.name}`)).toEqual(['0 bg', '1 sleep']);
     expect(rows[0]?.value).toMatchObject({ error: { type: 'ValueError', message: 'background step failed' } });
+  });
+
+  // Review 3, R3-4: a quarantine, and a CancelledError the handler raised itself, ended the attempt
+  // at once while a task the handler started went on acting.
+  test('a quarantine aborts a task its handler started and is written once it has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'work', 'quarantine_with_work', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ type: 'undecodable_checkpoint' });
+    await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
+    expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1 });
+  });
+
+  test('a CancelledError the handler raises releases the task once the work it started, aborted, has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'work', 'cancelled_with_work', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2', failures: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'start/done@1': 1, 'late/aborted while running@1': 1, 'start/done@2': 1 });
+    const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
+    const second = await waitForEffect(fx, id, 'start', { attempt: 2 });
+    expect(late.at.getTime()).toBeLessThanOrEqual(second.at.getTime());
   });
 
   test('a step body its timeout gave up on keeps the completion waiting, unrenewed, until the process ends at the deadline', { timeout: 90_000 }, async ({ db, fx, python }) => {
@@ -114,7 +135,9 @@ test.describe('python sdk: the lease keeper', () => {
 
   test("with stuck_handler='warn', a worker stopped while work a handler started runs on returns at the lease deadline", { timeout: 90_000 }, async ({ db, fx, python }) => {
     const a = await python.worker(['--queues', 'stuck', '--lease', '2', '--concurrency', '1', '--poll', '0.1', '--grace', '0.3', '--stuck-handler', 'warn'], { name: 'worker-a' });
-    const id = await enqueue(db, 'stuck', 'escaped', { secs: 30, via: 'task' });
+    // A thread, which nothing can abort (a task would be aborted, and the release written), and
+    // which ends by itself a few seconds later: the interpreter waits for it before exiting.
+    const id = await enqueue(db, 'stuck', 'escaped', { secs: 6, via: 'thread' });
     await waitForEffect(fx, id, 'work', { phase: 'beat', attempt: 1 });
     const stopped = await a.terminate({ timeoutMs: 15_000 });
     expect(stopped).toMatchObject({ code: 0, forced: false });

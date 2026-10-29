@@ -1,17 +1,20 @@
-"""Tasks for the tests of the user code the worker tracks: no outcome that ends an attempt
-(complete, fail, sleep) is written while work its handler started can still act, a step body its
-timeout gave up on can't keep the task forever, and a handler that runs on after its suspension
-ends the process. Their late effects are unfenced, as an external call's would be.
+"""Tasks for the tests of the user code the worker tracks: an outcome that ends an attempt
+(complete, fail, sleep, release, quarantine) aborts the work its handler started and is written once
+that work has ended, a step body its timeout gave up on can't keep the task forever, and a handler
+that runs on after its suspension ends the process. Their late effects are unfenced, as an external
+call's would be.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextvars
+import os
 import time
 from typing import Any
 
 import fx as ledger
+import psycopg
 import ripresa
 from pydantic import BaseModel, SerializerFunctionWrapHandler, model_serializer, model_validator
 from ripresa import Context
@@ -26,16 +29,29 @@ def _keep(task: Any) -> None:
     task.add_done_callback(_background.discard)
 
 
+def _task_state(ctx: Context) -> str:
+    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        row = conn.execute("select state from ripresa.tasks where id = %s", (ctx.task_id,)).fetchone()
+    return str(row[0]) if row else "missing"
+
+
 async def _late(ctx: Context, secs: float) -> None:
-    await asyncio.sleep(secs)
+    """An effect ``secs`` from now; aborted, it records the task's state it sees instead."""
+    try:
+        await asyncio.sleep(secs)
+    except asyncio.CancelledError:
+        fx(ctx, "late", f"aborted while {_task_state(ctx)}", fenced=False)
+        raise
     fx(ctx, "late", "done", fenced=False)
 
 
 @app.task("escape_sleep", queue="work")
 async def escape_sleep(ctx: Context, p: dict[str, Any]) -> int:
-    """Starts a task it never awaits, then sleeps briefly: the sleep waits for the task."""
+    """Starts a task it never awaits, then sleeps briefly: the sleep aborts the task, and is
+    written once it has ended."""
     if ctx.epoch == 1:
         _keep(asyncio.create_task(_late(ctx, 1.0)))
+        await asyncio.sleep(0.05)  # the task has started: an abort interrupts it, not prevents it
     await ctx.sleep(0.1)
     fx(ctx, "after", "done")
     return ctx.epoch
@@ -43,19 +59,23 @@ async def escape_sleep(ctx: Context, p: dict[str, Any]) -> int:
 
 @app.task("escape_complete", queue="work")
 async def escape_complete(ctx: Context, p: dict[str, Any]) -> str:
-    """Starts a task it never awaits and returns: the completion waits for the task."""
+    """Starts a task it never awaits and returns: the completion aborts the task, and is written
+    once it has ended."""
     _keep(asyncio.create_task(_late(ctx, 1.0)))
+    await asyncio.sleep(0.05)
     return "done"
 
 
 @app.task("escape_empty_context", queue="work")
 async def escape_empty_context(ctx: Context, p: dict[str, Any]) -> str:
-    """A task given an empty context starts another: both are the attempt's, the completion waits."""
+    """A task given an empty context starts another: both are the attempt's, the completion aborts
+    them."""
 
     async def outer() -> None:
         _keep(asyncio.create_task(_late(ctx, 1.0)))
 
     _keep(asyncio.create_task(outer(), context=contextvars.Context()))
+    await asyncio.sleep(0.05)
     return "done"
 
 
@@ -74,8 +94,9 @@ async def _catching(call: Any) -> str:
 
 @app.task("failure_while_waiting", queue="work")
 async def failure_while_waiting(ctx: Context, p: dict[str, Any]) -> str:
-    """A step running in a task the handler doesn't await fails, caught, while the sleep waits for
-    it: that failure is checkpointed before the sleep, so the replay raises it, not runs it."""
+    """A step running in a task the handler doesn't await when the handler sleeps: the sleep aborts
+    it before it fails, so nothing is checkpointed for it, and the replay runs it, fails it and
+    checkpoints the failure the handler survives before the completion."""
     step = ctx.step("bg", lambda: _fails_later(ctx))
     background = asyncio.create_task(_catching(step))
     _keep(background)
@@ -111,6 +132,26 @@ async def linger_after_sleep(ctx: Context, p: dict[str, Any]) -> int:
         await asyncio.sleep(3)
         fx(ctx, "lingered", "done", fenced=False)
         raise
+    return ctx.epoch
+
+
+@app.task("quarantine_with_work", queue="work")
+async def quarantine_with_work(ctx: Context, p: dict[str, Any]) -> int:
+    """Starts a task it never awaits, then gets a step value it can't decode: the quarantine aborts
+    the task, and is written once it has ended."""
+    _keep(asyncio.create_task(_late(ctx, 0.5)))
+    return await ctx.step("text", lambda: "not a number", returns=int)
+
+
+@app.task("cancelled_with_work", queue="work")
+async def cancelled_with_work(ctx: Context, p: dict[str, Any]) -> int:
+    """Starts a task it never awaits, then raises CancelledError itself, at its first attempt: the
+    release aborts the task, and comes once it has ended."""
+    fx(ctx, "start", "done", fenced=False)
+    if ctx.epoch == 1:
+        _keep(asyncio.create_task(_late(ctx, 0.5)))
+        await asyncio.sleep(0.05)
+        raise asyncio.CancelledError
     return ctx.epoch
 
 

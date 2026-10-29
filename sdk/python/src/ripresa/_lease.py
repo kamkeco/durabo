@@ -18,9 +18,10 @@ hangs on the network can stop a lease from being renewed or a handler from being
   renewer whatever the kernel's TCP timeouts are.
 
 A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
-a cancellation, a shutdown), its handler has settled, or a step body was given up by its timeout.
-What still runs then has until the local deadline to end. If either thread dies, the process exits
-at once with ``EXIT_KEEPER_FAILED``: nothing would renew or fence the leases any more.
+a cancellation, a shutdown past its grace) or ending (it suspends, its handler has settled, it is
+quarantined: the worker aborts the attempt's other work then), or a step body was given up by its
+timeout. What still runs then has until the local deadline to end. If either thread dies, the
+process exits at once with ``EXIT_KEEPER_FAILED``: nothing would renew or fence the leases any more.
 """
 
 from __future__ import annotations
@@ -70,12 +71,13 @@ class Work:
     """A piece of an attempt's user code the worker tracks: the handler, or what its code started (a
     task, an executor job, a step body run on its own). ``parent`` is the piece that started it."""
 
-    __slots__ = ("__weakref__", "deadline", "lease", "parent")
+    __slots__ = ("__weakref__", "deadline", "lease", "parent", "task")
 
     def __init__(self, lease: Lease, parent: Work | None) -> None:
         self.lease = lease
         self.parent = parent
         self.deadline: float | None = None  # given up by a step timeout: when it must have ended
+        self.task: Any = None  # the asyncio task running it, which an abort cancels; None in a thread
 
     def give_up(self) -> None:
         """A step's timeout gave up on it: renewals the handler keeps making don't extend it, so it
@@ -104,7 +106,7 @@ class Lease:
         self.reason: Reason | None = None
         self.held = True  # renewed until the attempt reports its outcome or gives the lease up
         self.final = False  # the outcome ended the task: nobody can take it over
-        self.settled = False  # the handler settled: what it started and still runs is abandoned
+        self.ending: str | None = None  # why the attempt is ending: its other work is aborted
         self.suspended_at: float | None = None  # when the attempt suspended (monotonic)
         self.abort_queued = False  # an abort waits for the event loop
         self.stuck_logged = False
@@ -187,6 +189,11 @@ class Lease:
         with self._lock:
             return sum(1 for work in self._work if work not in line)
 
+    def pieces(self) -> list[Work]:
+        """The pieces running now."""
+        with self._lock:
+            return list(self._work)
+
     def let_go(self) -> None:
         """The engine has let go of the attempt (it suspended, was cancelled or quarantined): no
         more renewals, and its code must end within ``SUSPEND_GRACE_S``."""
@@ -202,8 +209,8 @@ class Lease:
     @property
     def renewable(self) -> bool:
         """Renewed while the attempt may go on: not once it is aborted (lost, cancelled, stopped)
-        or its handler has settled. What still runs then has until the local deadline to end."""
-        return self.held and self.reason is None and not self.settled
+        or ending. What still runs then has until the local deadline to end."""
+        return self.held and self.reason is None and self.ending is None
 
 
 class Keeper:
@@ -409,7 +416,7 @@ class Keeper:
             if lease.reason is not None
             else "it suspended"
             if lease.suspended_at is not None
-            else "its handler has settled"
+            else lease.ending or "its handler has settled"
         )
         what = f"task {lease.task_id} (epoch {lease.epoch}): user code of this attempt is still running {when} ({why})"
         if self._stuck_handler == "exit":

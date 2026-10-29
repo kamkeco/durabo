@@ -27,6 +27,7 @@ from ._conn import log
 from ._errors import (
     NONDETERMINISM,
     UNDECODABLE_CHECKPOINT,
+    Abandoned,
     Cancelled,
     CodecError,
     ControlFlow,
@@ -84,6 +85,9 @@ class Run:
         self.calls: weakref.WeakSet[Any] = weakref.WeakSet()  # what durable calls returned: what ctx.race takes
         self.suspending: weakref.WeakSet[Any] = weakref.WeakSet()  # those that suspend the run: ctx.race refuses them
         self.halt: ControlFlow | None = None
+        # Once the attempt is ending: the pieces of its code that may go on (the line of the piece
+        # ending it), and what the durable calls of the others raise.
+        self.ending: tuple[frozenset[Work], ControlFlow] | None = None
         self.dropped = False  # admit() refused to start the handler
         # The database's time at the claim: from the claim itself once the engine returns it,
         # until then the lease's expiry less the lease this worker asked for.
@@ -128,6 +132,7 @@ class Run:
         request or a shutdown, no durable call may run anything. Safe from any thread."""
         if self.halt is not None:
             raise type(self.halt)(*self.halt.args)
+        self._check_ending()
         reason = self.lease.state()
         if reason is None:
             return
@@ -254,32 +259,54 @@ class Run:
                 await self.store(pending[0], "step", name, {"error": error})
                 del self._failed[pending[0]]
 
-    async def quiesce(self, line: frozenset[Work] | None, propagated: BaseException | None = None) -> None:
-        """Before an outcome that ends the attempt (complete, fail, sleep, release): waits until no
-        tracked user code of the attempt runs but ``line`` (a sleep's caller and the pieces waiting
-        for it), then checkpoints the step failures survived meanwhile. ``None``: the handler has
-        settled, so whatever it started and still runs is abandoned; the lease is no longer
-        renewed, and the watchdog ends the process if it still runs at the local lease deadline.
-        Raises ``LeaseLost`` if the lease ran out meanwhile."""
-        lease = self.lease
+    def _check_ending(self) -> None:
+        """Raises ``Abandoned`` in a piece of the attempt's code the ending attempt aborted."""
+        ending = self.ending
+        if ending is None:
+            return
         here = current()
-        none: frozenset[Work] = frozenset()
-        keep = (line or none) | (here.line() if here is not None else none)
-        if line is None:
-            lease.settled = True
+        if here is not None and here not in ending[0]:
+            raise type(ending[1])(*ending[1].args)
+
+    async def quiesce(self, why: str, line: frozenset[Work] = frozenset(), propagated: BaseException | None = None,
+                      *, flush: bool = True) -> None:  # fmt: skip
+        """Before an outcome that ends the attempt (complete, fail, sleep, release, quarantine):
+        aborts the attempt's other tracked code, all but ``line`` and the line of the piece calling
+        (a sleep's caller and the pieces waiting for it), stops renewing the lease, and waits until
+        that code has ended; then checkpoints the step failures survived meanwhile (``flush``).
+        Aborting cancels the pieces' tasks, again every 100 ms, and makes their durable calls raise
+        ``Abandoned``; a thread ends when its code returns. If it still runs at the local lease
+        deadline, the watchdog ends the process. Raises ``LeaseLost`` if the lease ran out meanwhile,
+        and ``Abandoned`` if another piece is ending the attempt already."""
+        lease = self.lease
+        self._check_ending()
+        here = current()
+        keep: frozenset[Work] = line | here.line() if here is not None else line
+        aborted = Abandoned(f"task {self.task_id}: the attempt is ending ({why}): this code of it is aborted")
+        self.ending = (keep, aborted)
+        lease.ending = why
+        abort_at = 0.0
         waited = False
         while lease.others(keep) > 0:
-            if time.monotonic() >= lease.expires:
+            now = time.monotonic()
+            if now >= lease.expires:
                 # Only with stuck_handler='warn' (the watchdog ends the process otherwise): the
                 # outcome is given up, the lease expires and the task runs again elsewhere.
                 raise LeaseLost(f"task {self.task_id}: work its handler started still runs at the lease deadline")
+            if now >= abort_at:
+                abort_at = now + 0.1
+                for work in lease.pieces():
+                    task = work.task
+                    if work not in keep and task is not None and not task.done():
+                        task.cancel()
             if not waited:
                 waited = True
-                wlog.info("task %s: waiting for work its handler started before ending the attempt", self.task_id)
+                wlog.info("task %s: aborting work of the attempt before it ends (%s)", self.task_id, why)
             await asyncio.sleep(0.01)
         if lease.state() in ("lost", "deadline") or time.monotonic() > lease.deadline:
             raise LeaseLost(f"task {self.task_id}: the lease ran out while work its handler started still ran")
-        await self.flush(propagated)
+        if flush:
+            await self.flush(propagated)
 
     async def store(self, seq: int, kind: str, name: str, value: JSON) -> JSON:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins), in
@@ -303,9 +330,9 @@ class Run:
         self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None, line: frozenset[Work]
     ) -> NoReturn:
         """Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease.
-        Other work of the attempt (a step not awaited, a task the handler started) ends first, so
-        none of it runs once another worker can resume the task."""
-        await self.quiesce(line)
+        Other work of the attempt (a step not awaited, a task the handler started) is aborted and
+        ends first, so none of it runs once another worker can resume the task."""
+        await self.quiesce("it suspends", line)
         self.check()
         rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms))
         row: Mapping[str, Any] = rows[0] if rows else {}
@@ -401,8 +428,10 @@ class Run:
         await self.quarantine({"type": UNDECODABLE_CHECKPOINT, "message": message[:4000]}, Quarantined(message))
 
     async def quarantine(self, reason: dict[str, Any], flow: Quarantined) -> NoReturn:
+        """Quarantines the task, once the attempt's other work, aborted, has ended."""
         wlog.error("task %s quarantined: %s", self.task_id, reason["message"])
         reason = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile, always
+        await self.quiesce("it is quarantined", flush=False)
         rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)))
         if first(rows[0] if rows else None) == "lease_lost":
             self.lose("quarantine")

@@ -18,6 +18,7 @@ from ._app import App, SyncApp
 from ._conn import PROTOCOL, SDK_VERSION, enable_logging
 from ._context import Context, FencingToken, SyncContext
 from ._errors import (
+    Abandoned,
     Cancelled,
     CodecError,
     ControlFlow,
@@ -49,6 +50,7 @@ __all__ = [
     "EXIT_KEEPER_FAILED",
     "EXIT_STUCK_HANDLER",
     "PROTOCOL",
+    "Abandoned",
     "App",
     "CancelOutcome",
     "Cancelled",

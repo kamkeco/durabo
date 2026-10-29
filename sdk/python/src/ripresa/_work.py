@@ -9,8 +9,9 @@ hooks are. Tasks the handler's code creates and jobs it hands the loop's default
 installs on its loop: an application that replaces them, schedules callbacks (``loop.call_later``)
 or starts its own threads takes that work out of the worker's sight.
 
-A piece's parent is the piece whose code started it. A durable sleep waits for every piece but its
-own line of parents, which wait for it.
+A piece's parent is the piece whose code started it. When the attempt ends (a sleep, the handler
+settling, a quarantine), the worker aborts every piece but the line of parents of the piece ending
+it, which wait for it: their tasks are cancelled, and their durable calls raise ``Abandoned``.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ def begin(lease: Lease, parent: Work | None) -> Work:
         task = None
     if task is not None:
         _tasks[task] = work
+        work.task = task
     _thread.set(work)
     return work
 
@@ -62,6 +64,7 @@ def adopt(task: asyncio.Future[Any], lease: Lease, parent: Work | None) -> Work:
     if found is not None:
         return found
     work = lease.start(parent)
+    work.task = task
     _tasks[task] = work
     task.add_done_callback(lambda _: lease.end(work))
     return work

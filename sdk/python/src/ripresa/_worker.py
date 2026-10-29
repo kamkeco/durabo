@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from ._app import App
 
 wlog = log.getChild("worker")
+SETTLED = "its handler has settled"
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -382,13 +383,14 @@ class Worker:
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
                     returned = await loop.run_in_executor(self._executor, call)
                 run.check()
+                # The handler has settled. What it started and still runs is aborted: it ends
+                # before the history is checked and the outcome written.
+                await run.quiesce(SETTLED, flush=False)
                 await run.returned()  # no recorded operation left unreplayed
                 if returned.error is not None:
                     raise returned.error  # the result couldn't be encoded: that fails the task
                 result = returned.plain
-                # The handler has settled. What it started and still runs is abandoned: wait for
-                # it, then checkpoint the failures survived meanwhile, before the completion.
-                await run.quiesce(None)
+                await run.flush()  # the failures it survived, before the completion
             except ControlFlow as flow:
                 final = await self._after(run, flow)
                 return
@@ -403,7 +405,9 @@ class Worker:
                     )
                     raise
                 if run.halt is None and lease.reason is None:
-                    await self._finish_call(run, RELEASE, ())
+                    # The handler raised CancelledError itself: what it started ends first.
+                    if await self._quiesced(run):
+                        await self._finish_call(run, RELEASE, ())
                     raise
                 try:
                     run.check()
@@ -478,11 +482,12 @@ class Worker:
         return False
 
     async def _quiesced(self, run: Run, propagated: BaseException | None = None) -> bool:
-        """Waits for what the settled handler started and still runs, and checkpoints the failures
-        it survived (not ``propagated``, the one that ended it); False if the lease ran out
-        meanwhile: no outcome is written then, the lease expires and the task runs again."""
+        """Aborts what the settled handler started and still runs, waits for it to end, and
+        checkpoints the failures the handler survived (not ``propagated``, the one that ended it);
+        False if the lease ran out meanwhile: no outcome is written then, the lease expires and the
+        task runs again."""
         try:
-            await run.quiesce(None, propagated)
+            await run.quiesce(SETTLED, propagated=propagated)
         except ControlFlow as flow:
             wlog.warning("task %s: its outcome isn't reported: %s", run.task_id, flow)
             return False
