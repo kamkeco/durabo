@@ -17,8 +17,8 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
 
-A number gated against the baseline fails above baseline x 1.10 (plus 2 for a buffer count); a
-ceiling is a design limit that holds whatever the baseline. Timing checks are re-measured once
+A number gated against the baseline fails more than 10% above it; a ceiling is a design limit
+that holds whatever the baseline. Timing checks are re-measured once
 before they fail. Baseline checks need the baseline's PostgreSQL major version; on another one
 they are reported and skipped.
 """
@@ -50,18 +50,18 @@ from common import (
 BASELINE = Path(__file__).resolve().parent / "gate-baseline.json"
 SMALL, LARGE = 2_000, 100_000
 TOLERANCE = 0.10
-# name: (checked against the baseline, ceiling, absolute slack against the baseline)
+# name: (checked against the baseline, ceiling)
 GATES = {
-    "claim_buffers": (True, None, 2),
-    "claim_buffers_growth": (True, 1.5, 0),
-    "claim_locked10_buffers": (True, None, 2),
-    "claim_p50_ratio": (False, 1.5, 0),
-    "enqueue_buffers": (True, None, 2),
-    "enqueue_many_buffers_per_task": (True, None, 0),
-    "tick_idle_buffers": (True, None, 2),
-    "tick_idle_buffers_growth": (True, 1.5, 0),
-    "tick_promote_buffers_per_task": (True, None, 0),
-    "recovery_overshoot_ms": (False, 1000, 0),
+    "claim_buffers": (True, None),
+    "claim_buffers_growth": (True, 1.5),
+    "claim_locked10_buffers": (True, None),
+    "claim_p50_ratio": (False, 1.5),
+    "enqueue_buffers": (True, None),
+    "enqueue_many_buffers_per_task": (True, None),
+    "tick_idle_buffers": (True, None),
+    "tick_idle_buffers_growth": (True, 1.5),
+    "tick_promote_buffers_per_task": (True, None),
+    "recovery_overshoot_ms": (False, 1000),
 }
 TIMED = {"claim_p50_ratio", "recovery_overshoot_ms"}
 
@@ -135,12 +135,12 @@ def recovery_overshoot(conn, url: str, trials: int = 3) -> float:
 
 def check(numbers: dict, baseline: dict | None) -> list[dict]:
     verdicts = []
-    for name, (against_baseline, ceiling, slack) in GATES.items():
+    for name, (against_baseline, ceiling) in GATES.items():
         value = numbers[name]
         base = (baseline or {}).get("numbers", {}).get(name)
         limits = []
         if against_baseline and base is not None:
-            limits.append(("baseline", base * (1 + TOLERANCE) + slack))
+            limits.append(("baseline", base * (1 + TOLERANCE)))
         if ceiling is not None:
             limits.append(("ceiling", ceiling))
         failed = [kind for kind, limit in limits if value > limit]

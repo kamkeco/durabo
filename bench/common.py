@@ -34,7 +34,8 @@ from urllib.parse import urlsplit, urlunsplit
 import psycopg
 
 ROOT = Path(__file__).resolve().parents[1]
-SQL_DIR = ROOT / "sql" / "ripresa"
+# Another engine to measure, for before-and-after runs: a directory of NNN_area.sql files.
+SQL_DIR = Path(os.environ.get("RIPRESA_BENCH_SQL_DIR", str(ROOT / "sql" / "ripresa")))
 RESULTS_DIR = Path(os.environ.get("RIPRESA_BENCH_OUT", str(ROOT / "bench" / "results")))
 
 # The durable server, which is for timings only. CI points this at its own service.

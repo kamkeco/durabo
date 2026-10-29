@@ -7,7 +7,8 @@ Each shape runs `connections` processes, one connection each, making `calls` cal
 call committing on its own: enqueue (one commit per task), enqueue with an idempotency key (a
 reservation row per task too), and enqueue_many with batches of 10, 100 and 1,000 built on the
 client, as an SDK would send them. Rates are tasks over the time from the start signal to the last
-call's end; latencies are per call, client-side, after 20 unrecorded warm-up calls per process.
+call's end; latencies are per call, client-side, after unrecorded warm-up calls (20 per process,
+2 for batches over 10).
 --scale multiplies every shape's calls.
 """
 
@@ -48,7 +49,7 @@ def worker(url: str, queue: str, mode: str, batch: int, calls: int, barrier, out
         else:
             conn.execute(ENQUEUE_MANY, (items,)).fetchall()
 
-    for i in range(20):
+    for i in range(20 if batch <= 10 else 2):
         call(-1 - i)
     barrier.wait()
     samples = []
