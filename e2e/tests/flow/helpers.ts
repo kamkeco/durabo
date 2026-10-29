@@ -105,13 +105,22 @@ export async function states(e: Engine, ids: string[]): Promise<string[]> {
   return ids.map((id) => by.get(id) ?? 'missing');
 }
 
-/** Enqueues `n` tasks with concurrency key `key` (null: none). */
+/**
+ * Enqueues `n` tasks with concurrency key `key` (null: none), and returns them in claim order, which
+ * is also the order admission takes them in. That is enqueue order, except for tasks enqueued in one
+ * millisecond under a frozen clock: their run_at is equal and their ids, uuidv7, are ordered by
+ * their random bits.
+ */
 export async function enqueueKeyed(e: Engine, n: number, key: string | null, queue = 'q', extra: Record<string, unknown> = {}): Promise<string[]> {
   const ids: string[] = [];
   for (let i = 0; i < n; i++) {
     ids.push(await e.enqueue(queue, 'job', { i, key }, key === null ? extra : { ...extra, concurrency_key: key }));
   }
-  return ids;
+  const rows = await e.query<{ id: string }>(
+    'select id from ripresa.tasks where id = any ($1) order by claim_rank, run_at, id',
+    [ids],
+  );
+  return rows.map((r) => r.id);
 }
 
 /** A lease from a claimed row. */
