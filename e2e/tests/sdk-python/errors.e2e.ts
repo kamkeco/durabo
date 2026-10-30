@@ -7,7 +7,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, fxSummary, taskRow, taskState } from './support.ts';
 
-const WORKER = ['--queues', 'basic', '--lease', '5', '--poll', '0.1'];
+const WORKER = ['--queues', 'basic', '--lease', '10', '--poll', '0.1'];
 const FIVE_ATTEMPTS = { max_attempts: 5, retry: { kind: 'fixed', delay_ms: 0 } };
 
 test.describe('python sdk: error reports', () => {

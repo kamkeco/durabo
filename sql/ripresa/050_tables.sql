@@ -114,8 +114,9 @@ create index tasks_running on ripresa.tasks (id) where state = 'running';
 create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)), id)
   where state in ('scheduled', 'ready', 'held', 'waiting')
     and (start_deadline_at is not null or total_deadline_at is not null);
--- Operators look for quarantined tasks.
-create index tasks_quarantined on ripresa.tasks (queue) where state = 'quarantined';
+-- Operators look for quarantined tasks; flow control's admission count walks a queue's by id
+-- (765_flow_count.sql).
+create index tasks_quarantined on ripresa.tasks (queue, id) where state = 'quarantined';
 
 -- One row per claim.
 create table ripresa.attempts (

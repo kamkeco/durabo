@@ -2,7 +2,10 @@
 
 Connection use is bounded and fixed: one pool of ``pool_size`` connections (default
 ``min(concurrency, 4) + 1``) on the event loop for claims, ticks, checkpoints and transitions, plus
-one dedicated connection in the renewal thread. Nothing else opens connections.
+one dedicated connection in the renewal thread. Transactional steps (``ctx.transaction``) run on
+pools of their own, opened with the worker and empty until a step needs a connection: up to
+``concurrency`` connections for async handlers, up to ``threads`` for sync ones. Nothing else opens
+connections.
 """
 
 from __future__ import annotations
@@ -11,13 +14,14 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import logging
 import os
 import signal
 import socket
 import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timedelta
@@ -26,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from psycopg_pool import AsyncConnectionPool, PoolTimeout
+from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from ._codec import debug_values as codec_debug
 from ._codec import decode
@@ -41,6 +45,7 @@ from ._errors import (
     LeaseLost,
     NonRetryable,
     Quarantined,
+    RipresaError,
     StepError,
     Suspended,
     ValueProfileError,
@@ -66,6 +71,7 @@ from ._sql import (
     first,
 )  # fmt: skip
 from ._task import Task
+from ._transaction import EngineDatabase, engine_database
 from ._work import CountingExecutor, begin, task_factory
 
 if TYPE_CHECKING:
@@ -156,6 +162,10 @@ class Worker:
         self._keeper: Keeper | None = None
         self._executor: ThreadPoolExecutor | None = None
         self._last_tick = 0.0
+        # Transactional steps (ctx.transaction): their own connections, in pools run() opens.
+        self._tx_pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
+        self._tx_sync_pool: ConnectionPool[psycopg.Connection[Any]] | None = None
+        self._engine_db: EngineDatabase | None = None
 
     # -- public --------------------------------------------------------------------------------
 
@@ -218,6 +228,7 @@ class Worker:
                 self.worker_id, ",".join(self.queues), self.concurrency, self.lease_ms / 1000, self.pool_size,
                 self.stuck_handler,
             )  # fmt: skip
+            await self._open_transaction_pools()
             ticker = asyncio.ensure_future(self._tick_loop())
             await self._claim_loop()
         finally:
@@ -238,13 +249,19 @@ class Worker:
         SQLSTATE only, unless ``debug_values``."""
         return describe(exc, debug=self.debug_values)
 
-    async def fetch(self, sql: Any, params: tuple[Any, ...], retries: int = 3) -> list[dict[str, Any]]:
+    async def fetch(
+        self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
+    ) -> list[dict[str, Any]]:
         """Runs one statement on the pool. Connection failures are logged and retried, which is
         safe for every lease-owned call: they are fenced, and a repeated checkpoint returns
-        ``exists``. Claims pass ``retries=0``."""
-        return (await self._fetch_timed(sql, params, retries))[0]
+        ``exists``. Claims pass ``retries=0``. A lease-owned call passes its attempt's ``lease``:
+        its retries are that attempt's events, logged through ``Lease.log``, so the application's
+        log handlers run for them as the attempt's user code (review 6, R6-2)."""
+        return (await self._fetch_timed(sql, params, retries, lease))[0]
 
-    async def _fetch_timed(self, sql: Any, params: tuple[Any, ...], retries: int) -> tuple[list[dict[str, Any]], float]:
+    async def _fetch_timed(
+        self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
+    ) -> tuple[list[dict[str, Any]], float]:
         """Also returns the monotonic time just before the statement was sent: nothing can run
         between that moment and the send, so a lease measured from it is never overestimated."""
         assert self._pool is not None
@@ -267,16 +284,62 @@ class Worker:
                 if attempt >= retries:
                     raise
                 attempt += 1
-                wlog.warning(
-                    "database call failed (%s); reconnecting, retry %d of %d", self._describe(exc), attempt, retries
-                )
+                why = self._describe(exc)
+                if lease is None:
+                    wlog.warning("database call failed (%s); reconnecting, retry %d of %d", why, attempt, retries)
+                else:
+                    lease.log(
+                        logging.WARNING, "task %s: database call failed (%s); reconnecting, retry %d of %d",
+                        lease.task_id, why, attempt, retries,
+                    )  # fmt: skip
                 await asyncio.sleep(0.2 * attempt)
 
     # -- claiming ------------------------------------------------------------------------------
 
+    async def _open_transaction_pools(self) -> None:
+        """Opens the pools transactional steps without a connection of their own run on, before the
+        first claim. A pool's own tasks (async) or threads (sync) add connections and replace lost
+        and expired ones for as long as it is open, so they belong to the worker: opened inside an
+        attempt, they would be pieces of it, aborted when it ends (review 6, R6-1). The shutdown
+        closes both. Neither connects before a step asks it for a connection."""
+        kwargs = {"autocommit": True, **self._kwargs}
+        if any(task.is_async for task in self.app.tasks.values()):
+            pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
+                self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.concurrency, open=False, timeout=10.0,
+                name="ripresa-transactions",
+            )  # fmt: skip
+            await pool.open()
+            self._tx_pool = pool
+        if any(not task.is_async for task in self.app.tasks.values()):
+            sync_pool: ConnectionPool[psycopg.Connection[Any]] = ConnectionPool(
+                self.app.dsn, kwargs=kwargs, min_size=0, max_size=self.threads, open=False, timeout=10.0,
+                name="ripresa-transactions-sync",
+            )  # fmt: skip
+            sync_pool.open()  # starts its threads; nothing to wait for with no connection to make
+            self._tx_sync_pool = sync_pool
+
+    async def transaction_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
+        """The connections async transactional steps run on (``ctx.transaction`` without its own
+        connection): to the engine's database, with the worker's timeouts, one per handler at most."""
+        if self._tx_pool is None:
+            raise RipresaError("ctx.transaction: the worker's transaction pools open when it runs")
+        return self._tx_pool
+
+    def sync_transaction_pool(self) -> ConnectionPool[psycopg.Connection[Any]]:
+        """The connections sync handlers' transactional steps run on, in their threads."""
+        if self._tx_sync_pool is None:
+            raise RipresaError("ctx.transaction: the worker's transaction pools open when it runs")
+        return self._tx_sync_pool
+
+    async def engine_database(self) -> EngineDatabase:
+        """The engine's database, as ``ripresa_v1.engine_database()`` names it, read once."""
+        if self._engine_db is None:
+            self._engine_db = await engine_database(self.fetch)
+        return self._engine_db
+
     async def _claim_loop(self) -> None:
         assert self._wake is not None
-        start, backoff = 0, 0.0
+        start, backoff, again = 0, 0.0, 0.0
         while not self._stopping:
             free = self.concurrency - len(self._running)
             if free <= 0:
@@ -284,7 +347,7 @@ class Worker:
                 continue
             self._wake.clear()
             try:
-                claimed, more = await self._claim(free, start)
+                claimed, more, gave_up = await self._claim(free, start)
                 backoff = 0.0
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                 backoff = min(max(0.1, backoff * 2), 5.0)
@@ -293,20 +356,33 @@ class Worker:
                 continue
             start = (start + 1) % len(self.queues)
             if claimed >= free or more:
+                again = 0.0
                 continue  # every slot taken, or a claim that stopped early: more may be waiting
+            if gave_up:
+                # A claim stopped at its bound of heads it couldn't take (locked, or parked by flow
+                # control) with nothing taken: work may be waiting behind them. Claim again soon,
+                # 10 ms doubling to 1 s while that repeats, or once a slot frees.
+                again = min(max(0.01, again * 2), 1.0)
+                await self._wait(again)
+                continue
+            again = 0.0
             # Every queue gave fewer than asked, so none has more ready now: tick, then wait for a
             # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
 
-    async def _claim(self, free: int, start: int) -> tuple[int, bool]:
-        """Claims up to ``free`` tasks, queue by queue; returns how many, and whether a claim said
-        it stopped early (``more``), so the next one comes at once."""
+    async def _claim(self, free: int, start: int) -> tuple[int, bool, bool]:
+        """Claims up to ``free`` tasks, queue by queue; returns how many, whether a claim said it
+        stopped early (``more``), so the next one comes at once, and whether one gave up with
+        nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take)."""
         assert self._keeper is not None
-        count, more = 0, False
+        count, more, gave_up = 0, False, False
         for i in range(len(self.queues)):
             queue = self.queues[(start + i) % len(self.queues)]
             params = (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms)
             rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+            if any(row.get("task_id") is None for row in rows):
+                gave_up = True
+                rows = [row for row in rows if row.get("task_id") is not None]
             for row in rows:
                 claimed = ClaimedTask.from_row(row)
                 more = more or claimed.more is True
@@ -314,11 +390,11 @@ class Worker:
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
-                slot.runner = asyncio.ensure_future(self._execute(slot))
+                slot.runner = _create(lease, self._execute(slot))
             count += len(rows)
             if count >= free or self._stopping:
                 break
-        return count, more
+        return count, more, gave_up
 
     async def _wait(self, timeout: float | None) -> None:
         assert self._wake is not None
@@ -369,15 +445,15 @@ class Worker:
         try:
             try:
                 if task is None:
-                    await self._quarantine_unknown(claimed)
+                    await self._quarantine_unknown(claimed, lease)
                     return
                 await run.load(0)
                 self._watch_hooks(loop)
-                wlog.debug("task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
+                lease.log(logging.DEBUG, "task %s (%s) started, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
                 returned: Returned
                 if task.is_async:
                     entry = _enter_async(run, task, Context(run), claimed.payload)
-                    handler: asyncio.Future[Returned] = asyncio.ensure_future(entry)
+                    handler: asyncio.Future[Returned] = _create(lease, entry)
                     slot.handler = handler
                     returned = await handler
                 else:
@@ -402,10 +478,11 @@ class Worker:
                 if not handler_ended and lease.running > 0:
                     # The runner itself is cancelled (the worker is going away) while user code still
                     # runs: releasing the lease would let another worker in at once. It expires instead.
-                    wlog.error(
+                    lease.log(
+                        logging.ERROR,
                         "task %s: stopped waiting for a handler that is still running; its lease will expire",
                         run.task_id,
-                    )
+                    )  # fmt: skip
                     raise
                 if run.halt is None and lease.reason is None:
                     # The handler raised CancelledError itself: what it started ends first.
@@ -424,7 +501,7 @@ class Worker:
                     final = await self._fail(run, exc)
                 return
             try:
-                status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result))))[0])
+                status = first((await self.fetch(COMPLETE, (*claimed.fence, Jsonb(result)), lease=lease))[0])
             except (ValueProfileError, psycopg.DataError) as refused:
                 # The engine refused the result: no retry can change that (spec issue OI-12).
                 why = describe(refused)  # never the value, nor a database error's DETAIL
@@ -432,15 +509,22 @@ class Worker:
                 return
             except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
                 why = self._describe(exc)
-                wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, why)
-                status = None
-            if status == "lease_lost":
-                wlog.warning(
-                    "task %s: the lease was lost before its result was recorded (epoch %d)", run.task_id, claimed.epoch
+                lease.log(
+                    logging.ERROR, "task %s: could not report its outcome: %s; the lease will expire", run.task_id, why
                 )
+                status = None
             final = status == "ok"
+            if status is not None:
+                self._reported(lease, final)
+            if status == "lease_lost":
+                lease.log(
+                    logging.WARNING,
+                    "task %s: the lease was lost before its result was recorded (epoch %d)", run.task_id, claimed.epoch,
+                )  # fmt: skip
             if status == "ok":
-                wlog.info("task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch)
+                lease.log(
+                    logging.INFO, "task %s (%s) succeeded, epoch %d", claimed.task_id, claimed.task, claimed.epoch
+                )
         finally:
             assert self._keeper is not None and self._wake is not None
             self._keeper.finish(lease, final)
@@ -458,31 +542,43 @@ class Worker:
 
     async def _after(self, run: Run, flow: ControlFlow) -> bool:
         """Reports what ended the attempt; True when that ended the task."""
-        tid = run.task_id
+        tid, log = run.task_id, run.lease.log
         if isinstance(flow, Suspended):
-            wlog.debug("task %s suspended: %s", tid, flow)
+            log(logging.DEBUG, "task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
             if flow.acknowledged:
-                wlog.info("task %s cancelled", tid)
+                log(logging.INFO, "task %s cancelled", tid)
                 return True
             if await self._quiesced(run) and await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
-                wlog.info("task %s cancelled", tid)
+                log(logging.INFO, "task %s cancelled", tid)
                 return True
         elif isinstance(flow, WorkerStopping):
             if not await self._quiesced(run):
                 return False
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
-                wlog.info("task %s released for another worker (shutdown)", tid)
+                log(logging.INFO, "task %s released for another worker (shutdown)", tid)
             elif status == "cancelled":
-                wlog.info("task %s cancelled while shutting down (a cancellation was pending)", tid)
+                log(logging.INFO, "task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
-            wlog.warning("task %s: attempt %d abandoned after losing its lease: %s", tid, run.claimed.epoch, flow)
+            log(
+                logging.WARNING,
+                "task %s: attempt %d abandoned after losing its lease: %s",
+                tid,
+                run.claimed.epoch,
+                flow,
+            )
             if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
-                wlog.info("task %s: released, its lease still held: another worker can start it at once", tid)
+                log(logging.INFO, "task %s: released, its lease still held: another worker can start it at once", tid)
         elif not isinstance(flow, Quarantined):
-            wlog.error("task %s: unexpected control flow %r", tid, flow)
+            log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
         return False
+
+    def _reported(self, lease: Lease, final: bool) -> None:
+        """The engine answered the call that ends the attempt: no more renewals, and the attempt's
+        log records only report the past from now on (``Lease.log``)."""
+        assert self._keeper is not None
+        self._keeper.finish(lease, final)
 
     async def _quiesced(self, run: Run, propagated: BaseException | None = None) -> bool:
         """Aborts what the settled handler started and still runs, waits for it to end, and
@@ -492,7 +588,7 @@ class Worker:
         try:
             await run.quiesce(SETTLED, propagated=propagated)
         except ControlFlow as flow:
-            wlog.warning("task %s: its outcome isn't reported: %s", run.task_id, flow)
+            run.lease.log(logging.WARNING, "task %s: its outcome isn't reported: %s", run.task_id, flow)
             return False
         return True
 
@@ -505,53 +601,69 @@ class Worker:
         report, trace = run.report(exc)  # described in the handler's frame: no user code runs now
         try:
             try:
-                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable))
+                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable), lease=run.lease)
             except (ValueProfileError, psycopg.DataError) as refused:
                 # Never expected (the error object is cleaned and bounded), never fatal either.
-                wlog.error(
+                run.lease.log(
+                    logging.ERROR,
                     "task %s: the engine refused its error report (%s); reporting a minimal one",
                     run.task_id, self._describe(refused),
                 )  # fmt: skip
-                rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(minimal_error(exc, refused)), retryable))
+                minimal = Jsonb(minimal_error(exc, refused))
+                rows = await self.fetch(FAIL, (*run.claimed.fence, minimal, retryable), lease=run.lease)
         except Exception as db_exc:  # noqa: BLE001 - the lease will expire and count the failure
-            wlog.error(
+            run.lease.log(
+                logging.ERROR,
                 "task %s failed and reporting it failed too (%s); the lease will expire:\n%s",
                 run.task_id, self._describe(db_exc), trace,
             )  # fmt: skip
             return False
         row = rows[0] if rows else {}
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
-        tid, attempt = run.task_id, run.claimed.epoch
+        tid, attempt, log = run.task_id, run.claimed.epoch, run.lease.log
+        self._reported(run.lease, status in ("failed", "cancelled"))
         if status == "retry_scheduled":
-            wlog.warning(
-                "task %s failed on attempt %d; retry at %s:\n%s",
-                tid, attempt, retry_at, trace,
-            )  # fmt: skip
+            log(logging.WARNING, "task %s failed on attempt %d; retry at %s:\n%s", tid, attempt, retry_at, trace)
         elif status == "failed":
-            wlog.error("task %s failed for good on attempt %d:\n%s", tid, attempt, trace)
+            log(logging.ERROR, "task %s failed for good on attempt %d:\n%s", tid, attempt, trace)
         elif status == "cancelled":
-            wlog.info("task %s failed on attempt %d and was cancelled (a cancellation was pending)", tid, attempt)
+            log(
+                logging.INFO,
+                "task %s failed on attempt %d and was cancelled (a cancellation was pending)",
+                tid,
+                attempt,
+            )
         else:
-            wlog.warning("task %s failed on attempt %d but the lease was already lost (%s)", tid, attempt, status)
+            log(
+                logging.WARNING,
+                "task %s failed on attempt %d but the lease was already lost (%s)",
+                tid,
+                attempt,
+                status,
+            )
         return status in ("failed", "cancelled")
 
     async def _finish_call(self, run: Run, sql: Any, extra: tuple[Any, ...]) -> Any:
         try:
-            status = first((await self.fetch(sql, (*run.claimed.fence, *extra)))[0])
+            status = first((await self.fetch(sql, (*run.claimed.fence, *extra), lease=run.lease))[0])
         except Exception as exc:  # noqa: BLE001 - the lease will expire; say so
             why = self._describe(exc)
-            wlog.error("task %s: could not report its outcome: %s; the lease will expire", run.task_id, why)
-            return None
-        if status == "lease_lost":
-            wlog.warning(
-                "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch
+            run.lease.log(
+                logging.ERROR, "task %s: could not report its outcome: %s; the lease will expire", run.task_id, why
             )
+            return None
+        self._reported(run.lease, status == "cancelled")
+        if status == "lease_lost":
+            run.lease.log(
+                logging.WARNING,
+                "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch,
+            )  # fmt: skip
         return status
 
-    async def _quarantine_unknown(self, claimed: ClaimedTask) -> None:
+    async def _quarantine_unknown(self, claimed: ClaimedTask, lease: Lease) -> None:
         reason = {"type": UNKNOWN_TASK, "message": f"worker {self.worker_id} has no handler for task {claimed.task!r}"}
-        wlog.error("task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
-        await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)))
+        lease.log(logging.ERROR, "task %s quarantined: no handler for %r", claimed.task_id, claimed.task)
+        await self.fetch(QUARANTINE, (*claimed.fence, Jsonb(reason)), lease=lease)
 
     # -- aborting and stopping -----------------------------------------------------------------
 
@@ -577,7 +689,8 @@ class Worker:
                 slot.handler.cancel()  # again and again: a handler may catch CancelledError
         elif lease.running > 0 and not slot.warned and lease.reason in ("lost", "deadline"):
             slot.warned = True
-            wlog.warning(
+            lease.log(
+                logging.WARNING,
                 "task %s: its sync handler can't be interrupted: its next durable call raises, and the process ends"
                 " (exit status %d) if it is still running at the local lease deadline",
                 lease.task_id, EXIT_STUCK_HANDLER,
@@ -624,9 +737,10 @@ class Worker:
             if slot.lease.running > 0 and self._keeper is not None:
                 # Never released while it runs: the lease expires, and the watchdog ends the
                 # process at its local deadline if the handler is still running then.
-                wlog.error(
-                    "task %s: its handler ignores the shutdown; its lease is no longer renewed", slot.lease.task_id
-                )
+                slot.lease.log(
+                    logging.ERROR, "task %s: its handler ignores the shutdown; its lease is no longer renewed",
+                    slot.lease.task_id,
+                )  # fmt: skip
                 self._keeper.finish(slot.lease)
         if ticker is not None:
             ticker.cancel()
@@ -651,6 +765,10 @@ class Worker:
                     break
                 await asyncio.sleep(0.05)
                 lingering = self._keeper.lingering()
+        if self._tx_pool is not None:
+            await self._tx_pool.close()
+        if self._tx_sync_pool is not None:
+            await asyncio.get_running_loop().run_in_executor(None, self._tx_sync_pool.close)
         if self._pool is not None:
             await self._pool.close()
         if self._executor is not None:
@@ -695,6 +813,19 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
         raise
     finally:
         run.lease.end(work)
+
+
+def _create(lease: Lease, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
+    """A task the worker runs for ``lease``'s attempt (its runner, its handler). Creating it runs the
+    application's task factory, if it installed one before the worker's: user code, so a piece of
+    the attempt while it runs."""
+    if getattr(asyncio.get_running_loop().get_task_factory(), "previous", None) is None:
+        return asyncio.ensure_future(coro)
+    work = lease.start(None)
+    try:
+        return asyncio.ensure_future(coro)
+    finally:
+        lease.end(work)
 
 
 def _restore_signal(loop: asyncio.AbstractEventLoop, sig: signal.Signals, previous: Any) -> None:

@@ -8,11 +8,11 @@
 # Each line is "function <name> <why>" or "operator <name> <why>": why the entry runs no SQL and
 # reads nothing a value names beyond its own arguments. An entry allows every pg_catalog overload of
 # its name, so a name with an overload that runs SQL or reads what a value names can't be listed.
-# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules and
-# ws/notify-security; add an entry only with the code that needs it, never an evaluator (NEVER in
-# check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath, the cursor and dblink
-# families, large objects and file readers). set_config is checked further: a literal setting name,
-# never search_path.
+# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules, ws/flow-control,
+# ws/notify-security and ws/python-r5 (E08); add an entry only with the code that needs it, never
+# an evaluator (NEVER in check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath,
+# the cursor and dblink families, large objects and file readers). set_config is checked further: a
+# literal setting name, never search_path.
 
 # Comparisons, arithmetic and the text, array and jsonb operators: each overload a built-in
 # function of its operand types, which only computes a value.
@@ -124,15 +124,17 @@ function timezone             a timestamp in a time zone (AT TIME ZONE)
 # Settings, identifiers, locks and notifications.
 function current_setting      reads a setting; check-sql takes only a literal setting name
 function gen_random_uuid      a random uuid
+function hashtext             a 32-bit hash of text, for the two-key advisory locks of flow control (750_flow.sql)
 function hashtextextended     a 64-bit hash of text, for advisory lock keys
 function pg_notification_queue_usage how full the notification queue is
 function pg_notify            sends a notification; LISTEN carries its payload, nothing runs it
+function pg_advisory_xact_lock takes an advisory lock for the transaction, waiting for it: put_queue's, which waits for claims making a key's limit
 function pg_try_advisory_xact_lock takes an advisory lock for the transaction, if free
 function pg_advisory_unlock   releases a session-level advisory lock this session holds: a worker's wake keys (620_wake.sql)
 function pg_advisory_unlock_shared releases a shared session-level advisory lock this session holds: a worker's wake keys
 function pg_try_advisory_lock takes a session-level advisory lock, if free: a worker's wake arm, and the momentary cover check of a handover (620_wake.sql); it never waits
 function pg_try_advisory_lock_shared takes a session-level advisory lock in shared mode, if no session holds it exclusively: a worker's cover key and its probe of the arm (620_wake.sql); it never waits
-function pg_try_advisory_xact_lock_shared takes an advisory lock in shared mode for the transaction, if no session holds it exclusively: a producer's wake decision (600_notify.sql); it never waits
+function pg_try_advisory_xact_lock_shared takes an advisory lock in shared mode for the transaction, if no session holds it exclusively: a producer's wake decision (600_notify.sql) and a claim making a key's limit (755_flow_claim.sql); it never waits
 function set_config           changes a setting; check-sql takes only a literal setting name, never search_path
 function pg_backend_pid       this session's pid: whether it holds the migration lock, and which session does (971_migrate_lock.sql)
 function current_database     this database's name: the holder of the migration lock among the advisory locks of every database (971_migrate_lock.sql)
@@ -149,3 +151,13 @@ function has_sequence_privilege whether a role holds a privilege on a sequence
 function has_table_privilege  whether a role holds a privilege on a table
 function has_type_privilege   whether a role may use a type
 function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped; migrate_lock: is the lock holder's login role a member of the owner, 971_migrate_lock.sql)
+
+# Which cluster, database and installation a connection reaches (700_transactions.sql's
+# engine_database, E08), so an SDK refuses a transactional step on a connection to another database.
+function concat_ws            concatenates its arguments' text forms with a separator, skipping nulls
+function current_database     the name of the session's database
+function pg_control_system    the cluster's identity from its control file (system identifier, versions, init time); it takes no argument
+
+# The id of the session's transaction (700_transactions.sql's transaction_checkpoint, E08): a step's
+# checkpoint is written only in the transaction the SDK began for the step's SQL.
+function pg_current_xact_id   the id of the session's top-level transaction, assigned if it has none yet; it takes no argument
