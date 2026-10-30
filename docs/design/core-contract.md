@@ -415,7 +415,7 @@ Push wake-ups (E07), in `sql/ripresa/600_notify.sql`, `610_notify_api.sql` and `
 | `ripresa_result_<task>` | the task finished (`succeeded`, `failed` or `cancelled`) and its result is watched: result notifications are opt-in per task (below). `<task>` is its id as 32 lowercase hex digits |
 | `ripresa_ping_<suffix>` | `ping_listener` asked for it; `<suffix>` is 1–48 of `[a-z0-9_]`, chosen by the SDK |
 
-A queue's shard is a 64-bit hash of its name (`hashtextextended`, the hash PostgreSQL's hash partitioning keeps stable across versions) modulo 64, a constant of protocol 1. SDKs never compute it: they ask `queue_channels`. Several queues can share a shard, so a worker may wake for a queue it doesn't serve; it claims nothing and sleeps again.
+A queue's shard is assigned, not computed: a queue name gets one of the 64 shards (a constant of protocol 1) when its queue is first created, or when `queue_channels` is first asked for it, the least used and among those the next in turn, round-robin, and keeps it for good, even through a deletion and a new creation. So until there are more than 64 queues no two share a shard, and a busy queue never holds back an idle queue's wake-ups. SDKs never compute it: they ask `queue_channels`. Beyond 64 queues several share a shard, so a worker may wake for a queue it doesn't serve; it claims nothing and sleeps again.
 
 **What sends one.** Triggers on `ripresa.tasks`, so every function that makes the transition notifies, including functions added later:
 
@@ -428,7 +428,7 @@ Nothing else notifies: not a claim, a renewal, a checkpoint, a retry that's sche
 
 | Function | Returns |
 |---|---|
-| `queue_channels(p_queues text[])` | `setof (queue text, channel text, enabled boolean)`, in request order (a name may repeat): the wake channel of each queue, and whether wake-ups are on for it now. Queues needn't exist. At most 1,000 names |
+| `queue_channels(p_queues text[])` | `setof (queue text, channel text, enabled boolean)`, in request order (a name may repeat): the wake channel of each queue, and whether wake-ups are on for it now. Queues needn't exist: a name that has no shard yet gets one now, in request order, and its queue keeps it when it's created. At most 1,000 names |
 | `result_channel(p_task_id uuid)` | `(channel text, enabled boolean)`: the task's result channel, and whether result notifications are on for its queue (for an unknown task, for the installation) |
 | `watch_result(p_task_id uuid)` | `text`: the task's state, or `not_found`. Sets the task's `notify_result` flag, under the task's row lock, unless it's already set or the task is final (`succeeded`, `failed`, `cancelled`: then it changes nothing). Idempotent; producers |
 | `ping_listener(p_channel text)` | `(channel text, queue_usage double precision)`. Notifies `p_channel`, which must match `^ripresa_ping_[a-z0-9_]{1,48}$`, when the transaction commits, whatever the switches say. `queue_usage` is the share of PostgreSQL's notification queue in use, 0 to 1 |

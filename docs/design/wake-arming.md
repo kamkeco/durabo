@@ -14,6 +14,18 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
 ## 1. The arm state: an advisory lock per shard
 
 - Key: `(ripresa.lock_space(), 1000 + s)`, the two-int form; objids 1000–1063 (`tick`'s jobs use 1–4).
+- **The shard** of a queue is assigned, not hashed (round 4; STATUS, "Wake-up shards are assigned,
+  not hashed"). A queue name gets one of the 64 shards when its queue is first created, or when
+  `queue_channels` is first asked for it, and keeps it for good, even through a deletion and a new
+  creation (`ripresa.wake_queue_shards`, 6): the least used shard, and among those the next in
+  turn, round-robin. So until there are more than 64 queues no two share a shard, and a busy
+  queue's producers never hold back an idle queue's arm. Before round 4 the shard was a hash of
+  the name modulo 64, and an idle queue that shared its shard with a busy one backed off
+  (`retry`) while the busy queue's producers held the key shared (9, item 7). Only the mapping
+  changed: the protocol and the models stay per shard, and every place that maps a queue to a
+  shard reads the stored one (`queue_channels`, the producer's decision through its marks (3),
+  `wake_arm`'s and `wake_check`'s test). Beyond 64 queues, or with several handler versions on a
+  queue, a shard still serves several claimable sets (11, item 1).
 - **Armed** means a session holds the key in exclusive mode at session level. Workers take it with
   `pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)` on their listener session, so at most one
   worker per shard is armed: the shard's *sentinel*.
@@ -53,9 +65,9 @@ Why a lock, rather than a row or a sequence:
 
 Per shard it serves, on the worker process's listener session (one connection, autocommit, never
 behind a transaction pooler); the claims may run on other connections. The worker's *claimable
-set* in shard `s` is what its claims can take there: the ready tasks of its unpaused queues hashed
-to `s` whose (task, handler version) it serves. The workers of a shard needn't serve the same set:
-two queues can hash to one shard, and a deploy runs old and new handler versions side by side.
+set* in shard `s` is what its claims can take there: the ready tasks of its unpaused queues on `s`
+whose (task, handler version) it serves. The workers of a shard needn't serve the same set: beyond
+64 queues two share a shard, and a deploy runs old and new handler versions side by side.
 
 1. **Listen.** `LISTEN ripresa_wake_<s>`, committed, before anything below. A NOTIFY reaches only
    sessions whose LISTEN committed before the notifier's commit: an arm taken earlier can be seen
@@ -121,11 +133,11 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
 
 1. **Write.** The wake triggers fire on the rows that become ready. The first such row of shard `s`
    in the transaction, of a queue whose wake-ups are on (its switch and the installation's), queues
-   the decision and marks `s` in the transaction-local `ripresa.wake_marks`, which a subtransaction
-   rolls back together with the decision it queued; the shard's later rows skip it. A row of a
-   queue whose wake-ups are off queues and marks nothing, so the shard's later rows ask again (a
-   switch turned on mid-transaction, or another queue of the shard with its switch on, still gets
-   the decision).
+   the decision and marks its queue with `s` in the transaction-local `ripresa.wake_marks`, which a
+   subtransaction rolls back together with the decision it queued; the queue's later rows skip it,
+   and another queue of `s` joins the decision already queued. A row of a queue whose wake-ups are
+   off queues and marks nothing, so its later rows ask again (a switch turned on mid-transaction,
+   or another queue of the shard with its switch on, still gets the decision).
 2. **Decide, as late as possible:** in a deferred constraint trigger, which runs just before
    commit, `pg_try_advisory_xact_lock_shared(ripresa.lock_space(), 1000 + s)`; false:
    `pg_notify('ripresa_wake_<s>', '')`. Deciding in an immediate trigger is equally safe (the model
@@ -144,7 +156,10 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
    - **The session's role.** A deferred trigger runs at commit as the session's role, outside the
      `ripresa_v1` function that wrote the row, and no client role may use the `ripresa` schema.
      So the trigger functions call only `pg_catalog`, with the protocol's constants written out
-     (`lock_space()`, `1000 + s`, the shard hash modulo 64) and their `search_path` pinned.
+     (`lock_space()`, `1000 + s`) and their `search_path` pinned, and read the shard from their
+     queue's mark, which the `WHEN` clause, running inside the writer, wrote from the stored shard.
+     `e2e/tests/notify/shards.e2e.ts` checks the constants and the shards against `lock_space()`
+     and the stored ones.
 3. **Commit.** The rows become visible, the notification is queued for every session whose LISTEN
    committed earlier, then the key is released. A rollback drops the rows and the notification
    together: there is nothing to wake for.
@@ -232,11 +247,21 @@ clear survives a rollback that drops the notification: a lost wake-up.
   `tasks_notify_ready` (an update of `state` from another state to `ready`) and
   `queues_notify_unpaused` (an unpause) are constraint triggers, `DEFERRABLE INITIALLY DEFERRED`.
   Their WHEN clauses run as each row is written: `wake_undecided(queue)`, inlined, skips a decided
-  shard's later rows, then `wake_queue(queue)` checks the switches and the usage, marks the shard
-  (`,s,`, or `,s!,` with the notify suppressed) and queues the decision for this one row. Their
-  functions, `notify_ready()` and `notify_unpaused()`, run at commit: the shared try, and
-  `pg_notify` when it fails and the mark allows. So `enqueue_many(1000)` queues one deferred event
-  per shard, not one per row.
+  queue's later rows, then `wake_queue(queue)` reads the queue's stored shard, checks the switches
+  and the usage, marks the queue with it (`,<queue>=<s>,`, or `,<queue>!<s>,` with the notify
+  suppressed; another queue of a shard already decided joins that decision) and queues the
+  decision for this one row. Their functions, `notify_ready()` and `notify_unpaused()`, run at
+  commit: they read the shard from the row's queue's mark, then the shared try, and `pg_notify`
+  when it fails and the mark allows. So `enqueue_many(1000)` queues one deferred event per shard,
+  not one per row, and looks the shard up once per queue.
+- **The shards** (1). `ripresa.wake_queue_shards` keeps each queue name's shard; an insert into
+  `ripresa.queues` assigns one (`wake_assign`, from an `AFTER INSERT` trigger, so an existing
+  queue that `put_queue`'s `ON CONFLICT DO NOTHING` skips takes no turn), and so does
+  `queue_channels` for a name that has none. The assignment takes the least used shard, and among
+  those the first from its turn (an identity column) on: names fill the shards in turn, a shard a
+  rolled-back assignment left free is the next taken, and assignments running at once take
+  consecutive turns, so they pick different shards while two are least used. A name's row is
+  never deleted.
 - **`ripresa_v1.wake_arm(p_channels text[], p_work jsonb)`** returns
   `setof (channel text, key text, state text)`, in request order. Worker role; the listener
   session only, in autocommit.
@@ -249,7 +274,8 @@ clear survives a rollback that drops the notification: a lost wake-up.
     already would be taken twice, and released once).
   - `p_work`: the worker's claimable set, exactly what its claims pass: a JSON array of at most
     1,000 `{"queue": <name>, "capabilities": [{"task", "version"}, ...]}`. Each channel considers
-    the entries whose queue hashes to it.
+    the entries whose queue's stored shard it is; a name with no shard is skipped, as a claim skips
+    an unknown queue.
   - Per channel:
     1. **The key.** `pg_try_advisory_lock(lock_space(), 1000 + s)`: `key` `arm`. Else
        `pg_try_advisory_lock_shared(lock_space(), 1100 + s)`; false (a sentinel is checking the
@@ -521,10 +547,12 @@ per point, medians and p99.
    that rolls back) for 0.1 s, 1 s and 10 s: checks and back-off claims per second, and the
    latency from the rollback to the claim, bounded by the back-off's 1 s cap. One locked row, and
    many (1,000), where the test gives up after 100 (N3).
-7. **Mixed shards.** Two queues hashed to one shard, one saturated, the other with idle workers:
+7. **Mixed shards.** Two queues on one shard, one saturated, the other with idle workers:
    notifications per second on the busy queue, against the same two queues on separate shards
    (11, item 1), and the idle queue's wake latency, which the busy queue's producers can push to
-   the `retry` back-off by holding the arm key shared through their commits.
+   the `retry` back-off by holding the arm key shared through their commits. Since round 4 two
+   queues share a shard only beyond 64 queues: `bench/wake.py` takes two names the old hash put
+   on one shard, which now get two.
 
 `bench/wake.py` runs items 1, 2, 6 and 7, one producer's per-commit cost, and the deferred
 decision's cost on `enqueue_many(1000)`; the contract's "Cost" (section "Notifications (E07)") has
@@ -562,13 +590,14 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
 
 ## 11. Open questions
 
-1. **Mixed shards cost notifications.** Arming is per shard, and a shard holds several queues (the
-   channel is a hash of the queue name into 64 shards) and, during a deploy, several handler
-   versions. A worker idle on one queue keeps the shard armed while another queue of the shard is
-   busy, so that queue's producers notify, and each notification wakes the sentinel, which hands
-   over or re-arms. R1 holds (covered workers recheck their own claimable set), but R2 holds per
-   shard, not per queue. Options: per-queue arm keys (a key per queue and worker, against the
-   lock table's size), more shards, or accepting it; (9) item 7 measures it.
+1. **Mixed shards cost notifications** (decided for up to 64 queues: shards are assigned, 1).
+   Arming is per shard, and beyond 64 queues a shard holds several, and during a deploy several
+   handler versions. A worker idle on one queue keeps the shard armed while another queue of the
+   shard is busy, so that queue's producers notify, and each notification wakes the sentinel,
+   which hands over or re-arms. R1 holds (covered workers recheck their own claimable set), but
+   R2 holds per shard, not per queue. Options beyond 64 queues: per-queue arm keys (a key per
+   queue and worker, against the lock table's size), more shards, or accepting it; (9) item 7
+   measures it.
 2. **One shard in the model** (closed). `WakeArmingShards` checks the listener's per-shard rule
    ((7), step 5) with two shards: each worker listens on both, a notification releases its own
    shard, taking a task releases every shard (the release without a notification that the

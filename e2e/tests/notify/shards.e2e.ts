@@ -1,0 +1,125 @@
+// Wake shards are assigned, not hashed (epics/STATUS.md, "Wake-up shards are assigned, not
+// hashed"; docs/design/wake-arming.md, section 1; 600_notify.sql): a queue name takes the next of
+// the 64 shards when its queue is created, or when queue_channels is first asked for it, and keeps
+// it. Every place that maps a queue to a shard reads the stored one: queue_channels, the
+// producer's deferred decision (whose constants are written out, checked here against
+// lock_space() and the stored shards), and wake_arm's and wake_check's test.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { Engine } from '../engine/helpers.ts';
+import { ALL_WAKE_CHANNELS, Listener, shardOf, wakeChannels } from './helpers.ts';
+import { JOB, WakeListener } from './wake.ts';
+
+const names = (n: number, prefix = 'tenant') => Array.from({ length: n }, (_, i) => `${prefix}-${i}.jobs`);
+
+test('each new queue takes the next of the 64 shards: 64 queues on 64 distinct shards, in turn, and the 65th shares one', async ({ db }) => {
+  const e = await Engine.open(db);
+  const queues = names(65);
+  // Created by put_queue, by a first enqueue, or named to queue_channels before either: each takes
+  // the next shard, and a queue created after queue_channels named it keeps the shard it was given.
+  for (const q of queues.slice(0, 32)) await e.putQueue(q, {});
+  for (const q of queues.slice(32, 48)) await e.enqueue(q, 'job', {});
+  const early = await wakeChannels(db, queues.slice(48, 64));
+  for (const q of queues.slice(48, 64)) await e.putQueue(q, { paused: false });
+  const map = await wakeChannels(db, queues.slice(0, 64));
+  for (const q of queues.slice(48, 64)) expect(map.get(q)).toBe(early.get(q));
+  expect([...map.values()].sort()).toEqual([...ALL_WAKE_CHANNELS].sort());
+  const turns = queues.slice(0, 64).map((q) => shardOf(map.get(q) ?? '') ?? -1);
+  expect(turns.slice(1).every((s, i) => s === ((turns[i] ?? -1) + 1) % 64)).toBe(true);
+  // Configuring an existing queue takes no turn.
+  for (const q of queues.slice(0, 8)) await e.putQueue(q, { paused: true });
+  // The 65th shares the shard whose turn comes round again, the first queue's.
+  const last = queues[64] ?? '';
+  await e.enqueue(last, 'job', {});
+  expect((await wakeChannels(db, [last])).get(last)).toBe(map.get(queues[0] ?? ''));
+});
+
+test("a busy queue never holds back an idle queue's arm: two names the old hash put on one shard now have two", async ({ db }) => {
+  const e = await Engine.open(db);
+  const pair = await db.one<{ busy: string; idle: string }>(
+    `with n as (select 'q-' || i as name, (hashtextextended('q-' || i, 0) & 9223372036854775807) % 64 as old
+                from generate_series(0, 300) as i)
+     select a.name as busy, b.name as idle from n as a join n as b on a.old = b.old and a.name < b.name
+     order by a.name, b.name limit 1`,
+  );
+  await e.putQueue(pair.busy, {});
+  await e.putQueue(pair.idle, {});
+  const map = await wakeChannels(db, [pair.busy, pair.idle]);
+  const busy = map.get(pair.busy) ?? '';
+  const idle = map.get(pair.idle) ?? '';
+  expect(busy).not.toBe(idle);
+
+  // The busy queue's producer holds its shard's arm key shared, from its decision to its end (an
+  // immediate decision here, in an open transaction).
+  await e.query('begin');
+  await e.enqueue(pair.busy, 'job', {});
+  await e.query('set constraints all immediate');
+  // The idle queue's worker arms at once and sleeps, instead of backing off until that commit...
+  const w = await WakeListener.open(db, [{ queue: pair.idle, capabilities: JOB }], [idle]);
+  expect(await w.arm([idle])).toEqual([{ channel: idle, key: 'arm', state: 'armed' }]);
+  // ... and its producer's notification reaches it while the busy transaction is still open.
+  await db.query(`select ripresa_v1.enqueue($1, 'job', '{}')`, [pair.idle]);
+  await w.settle(db.pool);
+  expect(w.take(idle)).toEqual({ work: true, handover: false });
+  // Only the busy queue's own worker backs off.
+  const b = await WakeListener.open(db, [{ queue: pair.busy, capabilities: JOB }], [busy]);
+  expect(await b.arm([busy])).toEqual([{ channel: busy, key: null, state: 'retry' }]);
+  await e.query('commit');
+});
+
+test('a queue deleted and created again keeps its shard: a worker that asked before hears it, and wake_arm finds its work', async ({ db }) => {
+  const e = await Engine.open(db);
+  for (const q of names(3)) await e.putQueue(q, {});
+  const q = 'tenant-1.jobs';
+  const channel = (await wakeChannels(db, [q])).get(q) ?? '';
+  const w = await WakeListener.open(db, [{ queue: q, capabilities: JOB }], [channel]);
+  // Nothing in the API deletes a queue: an operator's DELETE of one with no tasks. Queues created
+  // meanwhile take the next shards, not this one's.
+  await db.query('delete from ripresa.queues where name = $1', [q]);
+  for (const other of names(2, 'later')) await e.putQueue(other, {});
+  expect(await w.arm([channel])).toEqual([{ channel, key: 'arm', state: 'armed' }]);
+  // Created again by its first enqueue: the same shard, and the armed worker is notified.
+  await e.enqueue(q, 'job', {});
+  await w.settle(db.pool);
+  expect(w.take(channel)).toEqual({ work: true, handover: false });
+  expect((await wakeChannels(db, [q])).get(q)).toBe(channel);
+  expect(await w.release()).toEqual([]);
+  expect(await w.arm([channel])).toEqual([{ channel, key: 'arm', state: 'work' }]);
+  expect(await w.check([channel])).toEqual([{ channel, state: 'work' }]);
+});
+
+test("the deferred decision's written-out constants agree with lock_space() and the stored shards, on every shard", async ({ db }) => {
+  const e = await Engine.open(db);
+  const queues = names(64);
+  for (const q of queues) await e.putQueue(q, {});
+  const map = await wakeChannels(db, queues);
+  const k = await db.one<{ space: string; arm: number }>('select ripresa.lock_space()::text as space, ripresa.wake_arm_key(0) as arm');
+  for (const fn of ['notify_ready', 'notify_unpaused']) {
+    const src = (await db.one<{ src: string }>(`select pg_get_functiondef('ripresa.${fn}()'::regprocedure) as src`)).src;
+    expect(src).toContain(`pg_try_advisory_xact_lock_shared(${k.space}, ${k.arm} + `);
+    expect(src).toContain(`pg_notify('ripresa_wake_' || `);
+  }
+
+  // No worker armed: each queue's decision takes its stored shard's arm key shared, and no other.
+  for (const q of queues) {
+    await e.query('begin');
+    await e.enqueue(q, 'job', {});
+    await e.query('set constraints all immediate');
+    const keys = await e.query<{ key: string }>(
+      `select classid::bigint || ':' || objid::bigint as key from pg_locks
+        where pid = pg_backend_pid() and locktype = 'advisory' and mode = 'ShareLock'`,
+    );
+    expect(keys).toEqual([{ key: `${k.space}:${k.arm + (shardOf(map.get(q) ?? '') ?? -1)}` }]);
+    await e.query('rollback');
+  }
+
+  // Every shard armed: one transaction readying a task on each queue notifies each stored channel
+  // once, and an unpause notifies its queue's.
+  const listener = await Listener.open(db, ALL_WAKE_CHANNELS);
+  await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(queues.map((queue) => ({ queue, task: 'job', payload: {} })))]);
+  expect((await listener.drain(e.client)).map((n) => n.channel).sort()).toEqual([...map.values()].sort());
+  const fifth = queues[5] ?? '';
+  await e.putQueue(fifth, { paused: true });
+  await e.putQueue(fifth, { paused: false });
+  expect(await listener.drain(e.client)).toEqual([{ channel: map.get(fifth), payload: '' }]);
+});

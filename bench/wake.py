@@ -27,10 +27,12 @@ time.time() on one machine, so producer and worker samples compare.
               (LWLock:LockManager, Lock:advisory).
   pertask     the deferred decision on enqueue_many(1000): per-task microseconds with wake-ups
               off, arming, and always-notify (one decision per shard, not per row).
-  mixed       two queues on one shard (section 11.1): one busy (8 producers, no worker: its
-              workers are saturated), the other with an idle armed worker that a producer wakes
-              every 0 to 500 ms. Notifications per second the idle worker gets, and its wake
-              latency; against the same two queues on different shards.
+  mixed       a busy queue beside an idle one (section 11.1): one busy (8 producers, no worker:
+              its workers are saturated), the other with an idle armed worker that a producer
+              wakes every 0 to 500 ms. Notifications per second the idle worker gets, and its wake
+              latency. Two names the old hash put on one shard (before round 4 they shared it;
+              since, shards are assigned and they get two; the record says which), against two
+              names on different shards whatever the mapping.
   locked      N3: wake_check over 1 and 1,000 ready rows an open transaction locks; and the
               latency from that transaction's rollback to the armed worker's claim, which its
               back-off (10 ms doubling to 1 s) bounds.
@@ -63,19 +65,28 @@ def channel(conn, queue: str) -> tuple[str, int]:
 
 
 def queues_on_shards(conn, n: int, same: bool) -> list[str]:
-    """n queue names, all on one shard (same) or each on a shard of its own."""
-    names, seen = [], {}
+    """n queue names: with same, names the old mapping (a hash of the name modulo 64, before round
+    4) put on one shard, found without asking queue_channels, which would give each a shard; else
+    names each on a shard of its own, as queue_channels maps them."""
+    if same:
+        rows = conn.execute(
+            """select array_agg(name order by i) from (
+                 select i, 'wq' || i as name,
+                        (hashtextextended('wq' || i, 0) & 9223372036854775807) % 64 as old
+                 from generate_series(0, 5000) as i) as n
+               group by old order by min(i) limit 1"""
+        ).fetchone()[0]
+        return rows[:n]
+    names, seen = [], set()
     i = 0
     while len(names) < n:
-        q = f"wq{i}"
+        q = f"wd{i}"
         i += 1
         s = channel(conn, q)[1]
-        if same and names and s != seen[names[0]]:
-            continue
-        if not same and s in seen.values():
+        if s in seen:
             continue
         names.append(q)
-        seen[q] = s
+        seen.add(s)
     return names
 
 
@@ -328,7 +339,8 @@ def modes_compared(run, url: str, queue: str, shard: int, batch: int, rounds: in
 def mixed(run, url: str, same: bool, n: int) -> None:
     """A busy queue and an idle one, on one shard or two: the idle worker's notifications and latency."""
     with connect(url) as conn:
-        busy, idle = queues_on_shards(conn, 2, same) if same else queues_on_shards(conn, 2, False)
+        busy, idle = queues_on_shards(conn, 2, same)
+        shards = [channel(conn, busy)[1], channel(conn, idle)[1]]
     stop_at = time.time() + 33 + n * 0.25 * 1.5
     seconds = stop_at - time.time() - 20
     args = [("enqueuer", (url, busy, 1, seconds))] * 8
@@ -343,7 +355,9 @@ def mixed(run, url: str, same: bool, n: int) -> None:
     busy_rate = sum(r["tasks"] for r in results if "tasks" in r) / seconds
     run.record(
         "mixed",
-        {"shards": "one" if same else "two"},
+        {"names": "old hash's pair" if same else "two shards"},
+        shards=shards,
+        same_shard=shards[0] == shards[1],
         slowest_ms_at_s=[[round(ms), round(at, 1)] for ms, at in slowest],
         worker=worker["stats"],
         samples_ms=samples,
@@ -424,7 +438,7 @@ def body(run, url: str, scale: float, only: set[str]) -> None:
             conn.execute("select ripresa_v1.put_queue(%s, '{}')", (q,))
         wq_shard = channel(conn, "wq")[1]
         enq_shard = channel(conn, "enq")[1]
-        one = queues_on_shards(conn, 8, same=True)
+        one = ["wone"]  # 8 producers on one queue: one shard, one advisory key
         eight = queues_on_shards(conn, 8, same=False)
     n = max(20, int(200 * scale))
     rounds = max(3, int(6 * scale))
@@ -467,7 +481,7 @@ def body(run, url: str, scale: float, only: set[str]) -> None:
         for mode, samples in per1.items():
             run.record("enqueue_one_producer", {"mode": mode}, samples_ms=samples)
     if "contention" in only:
-        for label, queues in (("one shard", one), ("eight shards", eight)):
+        for label, queues in (("one queue", one), ("eight shards", eight)):
             rate, waits = phase(url, queues, 1, 5.0, sampler_url=url)
             run.record("contention", {"producers": 8, "keys": label}, value=rate, unit="tasks/s", waits=waits)
     if "pertask" in only:
