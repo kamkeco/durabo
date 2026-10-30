@@ -178,19 +178,26 @@ test('retention falling behind: finished tasks outlive their queue\'s retention'
   expect(r.by.retention?.details[0]).toMatch(/^oldest past retention: task \S+ of queue q, due 2030-01-08 00:00:00Z$/);
 });
 
-test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows', async ({ db, procs }) => {
-  const pooler = await startTransactionPooler(ADMIN_URL);
-  try {
-    const r = await doctor(procs, pooler.url(db.name));
-    expect(r.by.listen).toMatchObject({ status: 'problem', summary: expect.stringContaining('never arrived'), fix: expect.stringContaining('session-mode pool') });
-    expect(r.by.pooler).toMatchObject({ status: 'problem', summary: 'a transaction-pooling pooler sits between this client and PostgreSQL', fix: expect.stringContaining('pool_mode = session') });
-    expect(r.by.pooler?.details).toEqual(expect.arrayContaining([
-      expect.stringMatching(/^how: the server process changed between transactions on one connection/),
-      expect.stringMatching(/^how: a session setting didn't survive into the next transaction/),
-    ]));
-    expect(pooler.stats.transactions).toBeGreaterThan(10);
-  } finally {
-    await pooler.close();
+test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows, whether the pooler hands out server connections in turn or LIFO', async ({ db, procs }) => {
+  // In turn, one connection's transactions move between server processes. LIFO, PgBouncer's
+  // default, gives a client alone on the pooler the server connection it just used, which hides
+  // that (CLI review 1, F1); doctor's two connections then share it.
+  const signs = {
+    turn: [/^how: the server process changed between transactions on one connection/, /^how: a session setting didn't survive into the next transaction/],
+    lifo: [/^how: one server process served both of doctor's connections/, /^how: a session setting made on one of doctor's connections was seen on the other/],
+  };
+  for (const mode of ['turn', 'lifo'] as const) {
+    const pooler = await startTransactionPooler(ADMIN_URL, 2, mode);
+    try {
+      const r = await doctor(procs, pooler.url(db.name));
+      expect(r.by.listen, mode).toMatchObject({ status: 'problem', summary: expect.stringContaining('never arrived'), fix: expect.stringContaining('session-mode pool') });
+      expect(r.by.pooler, mode).toMatchObject({ status: 'problem', summary: 'a transaction-pooling pooler sits between this client and PostgreSQL', fix: expect.stringContaining('pool_mode = session') });
+      expect(r.by.pooler?.details, mode).toEqual(expect.arrayContaining(signs[mode].map((re) => expect.stringMatching(re))));
+      if (mode === 'lifo') expect(r.by.pooler?.details.filter((d) => signs.turn.some((re) => re.test(d))), 'LIFO hides the one-connection signs').toEqual([]);
+      expect(pooler.stats.transactions).toBeGreaterThan(10);
+    } finally {
+      await pooler.close();
+    }
   }
   // A run whose processes go through a real pooler (CI's PgBouncer job): db.url is its URL.
   if (POOLER_URL !== undefined) {

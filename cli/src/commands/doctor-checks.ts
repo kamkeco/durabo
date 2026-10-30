@@ -190,16 +190,25 @@ export async function checkListen(db: Db, other: Db): Promise<CheckResult> {
   }
 }
 
-export async function checkPooler(db: Db, f: Facts): Promise<CheckResult> {
+// Two kinds of probe. On one connection, transaction after transaction: the server process
+// changing, or a session setting lost, is a pooler handing out its server connections in turn.
+// Across doctor's two connections: one server process serving both, or a setting made on one seen
+// on the other, is a pooler reusing the server connection released last (PgBouncer's default),
+// which keeps the first kind quiet for a client alone on it.
+export async function checkPooler(db: Db, other: Db, f: Facts): Promise<CheckResult> {
   const strong: string[] = [];
   const weak: string[] = [];
+  const pid = async (c: Db) => (await c.one<{ pid: number }>('select pg_backend_pid() as pid')).pid;
   const pids = new Set<number>();
-  for (let i = 0; i < 4; i++) pids.add((await db.one<{ pid: number }>('select pg_backend_pid() as pid')).pid);
+  for (let i = 0; i < 4; i++) pids.add(await pid(db));
   if (pids.size > 1) strong.push(`the server process changed between transactions on one connection (pg_backend_pid ${[...pids].join(', ')})`);
+  const mine = await pid(db);
+  if ((await pid(other)) === mine) strong.push(`one server process served both of doctor's connections (pg_backend_pid ${mine}): clients share server sessions`);
   const probe = randomBytes(6).toString('hex');
+  const setting = "select current_setting('ripresa_doctor.probe', true) as v";
   await db.query("select set_config('ripresa_doctor.probe', $1, false)", [probe]);
-  const kept = (await db.one<{ v: string | null }>("select current_setting('ripresa_doctor.probe', true) as v")).v;
-  if (kept !== probe) strong.push('a session setting didn\'t survive into the next transaction (SET is lost between transactions)');
+  if ((await db.one<{ v: string | null }>(setting)).v !== probe) strong.push('a session setting didn\'t survive into the next transaction (SET is lost between transactions)');
+  if ((await other.one<{ v: string | null }>(setting)).v === probe) strong.push('a session setting made on one of doctor\'s connections was seen on the other (session state leaks between clients)');
   if (f.serverPort !== null && f.serverPort !== f.clientPort) {
     weak.push(`the CLI connected to port ${f.clientPort} but the server listens on ${f.serverPort}: something forwards connections`);
   }
