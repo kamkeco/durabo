@@ -9,6 +9,8 @@ import { join } from 'node:path';
 
 import { engineFiles, sourceHash, sqlDir } from 'ripresa/admin';
 
+import { usage } from './errors.ts';
+
 declare const __RIPRESA_ENGINE_SQL__: ReadonlyArray<{ name: string; text: string }> | undefined;
 
 export interface EngineSql {
@@ -30,7 +32,12 @@ export function engineSql(): EngineSql {
   let origin: string;
   let dir: string | undefined;
   if (env) {
-    files = engineFiles(env);
+    try {
+      files = engineFiles(env);
+    } catch (err) {
+      throw usage(`RIPRESA_SQL_DIR (${env}) has no engine files: ${err instanceof Error ? err.message : String(err)}`,
+        'point RIPRESA_SQL_DIR at the engine\'s sql/ripresa, or unset it to use the files this CLI carries');
+    }
     origin = `RIPRESA_SQL_DIR (${env})`;
     dir = env;
   } else if (typeof __RIPRESA_ENGINE_SQL__ !== 'undefined') {

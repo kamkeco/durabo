@@ -78,11 +78,18 @@ const NETWORK: Record<string, string> = {
   ENOENT: 'no such socket',
 };
 
+/** A Node error from connecting: ENOENT only counts for a socket path. */
+function isNetwork(err: Error): boolean {
+  const { code, syscall } = err as { code?: unknown; syscall?: unknown };
+  if (typeof code !== 'string' || NETWORK[code] === undefined) return false;
+  return code !== 'ENOENT' || syscall === 'connect';
+}
+
 function messageOf(err: unknown): string {
   if (err instanceof AggregateError && err.errors.length > 0) return err.errors.map(messageOf).join('; ');
   if (err instanceof Error) {
     const code = (err as { code?: unknown }).code;
-    if (typeof code === 'string' && NETWORK[code] !== undefined) return NETWORK[code];
+    if (isNetwork(err) && typeof code === 'string') return `${NETWORK[code]} (${err.message})`;
     return err.message || err.name;
   }
   return String(err);
@@ -90,8 +97,8 @@ function messageOf(err: unknown): string {
 
 function networkCode(err: unknown): string | undefined {
   if (err instanceof AggregateError) return err.errors.map(networkCode).find((c) => c !== undefined);
-  const code = err instanceof Error ? (err as { code?: unknown }).code : undefined;
-  return typeof code === 'string' && NETWORK[code] !== undefined ? code : undefined;
+  if (!(err instanceof Error) || !isNetwork(err)) return undefined;
+  return (err as { code?: string }).code;
 }
 
 const GRANT_FIX = (role: string) =>
@@ -126,7 +133,11 @@ export function toCliError(err: unknown, target?: Target): CliError {
     return new CliError('connection', `no such database${where}: ${text}`, 'check the database name in --url, RIPRESA_URL or PGDATABASE');
   }
   if (state === '57014') {
-    return new CliError('connection', `PostgreSQL cancelled the statement${where}: ${text}`, 'run it again; if it keeps timing out, look at the server\'s load and statement_timeout');
+    return new CliError('connection', `PostgreSQL cancelled the statement${where}: ${text}`,
+      'run it again; if it keeps timing out, look for a transaction holding the rows it needs (pg_stat_activity), the server\'s load, and statement_timeout');
+  }
+  if (state === '55P03') {
+    return new CliError('connection', `a lock it needs is held${where}: ${text}`, 'another transaction holds the rows: run it again once that transaction ends (pg_stat_activity shows it)');
   }
   if (state === '25006') {
     return new CliError('connection', `the server${where} is read-only: ${text}`, 'connect to the primary, not a standby');
