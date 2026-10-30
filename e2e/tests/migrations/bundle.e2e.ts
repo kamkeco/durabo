@@ -7,7 +7,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
-import { sqlError } from '../security/helpers.ts';
+import { sqlError, withScratch } from '../security/helpers.ts';
 import { BUNDLE_FILE, FINISH, bundleWith, checksum, releaseBundle } from './helpers.ts';
 import type { Bundle, Step } from './helpers.ts';
 import { readFileSync } from 'node:fs';
@@ -36,6 +36,25 @@ test('the release bundle is the base every install records: the same migration, 
   ]);
   const run = await migrate({ url: db.directUrl, bundle: readFileSync(BUNDLE_FILE, 'utf8') });
   expect(run).toEqual({ adopt: 'not needed', loaded: [{ version: 1, name: release.migrations[0]?.name, status: 'installed' }], plan: [], events: [], schemaVersion: 1 });
+});
+
+test('an install by an owner that isn\'t a superuser records the base, and that owner migrates after SET ROLE', async () => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const s = await scratch.session(true);
+    expect((await s.query('select version, checksum, recorded_by from ripresa.migrations')).rows).toEqual([
+      { version: 1, checksum: releaseBundle().migrations[0]?.checksum, recorded_by: 'install' },
+    ]);
+    const steps: Step[] = [{ ...COLUMN, statement: 'alter table ripresa.queues add column e17_note text', verify: { column: ['ripresa.queues', 'e17_note'] } }, FINISH];
+    const migration = { version: 2, name: 'queue note', steps };
+    const sum = (await s.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+    const bundle = releaseBundle();
+    bundle.migrations.push({ ...migration, checksum: sum });
+    const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(bundle) });
+    expect([run.adopt, run.loaded.map((m) => m.status), run.schemaVersion]).toEqual(['not needed', ['installed', 'registered'], 2]);
+    // What the migration created belongs to the owner, so the lock-down at its end could be exact.
+    expect((await s.query("select pg_get_userbyid(c.relowner) as owner from pg_class c where c.oid = 'ripresa.queues'::regclass")).rows).toEqual([{ owner: scratch.owner }]);
+  });
 });
 
 test('a checksum is mandatory and covers the whole migration: a bundle edited without it, or edited under it, is refused, dry run included (review F11)', async ({ db }) => {
