@@ -28,7 +28,8 @@
         "result": {
           "total": {
             "$int": "9007199254740992"
-          }
+          },
+          "note": "s3cr3t-total"
         }
       }
     ],
@@ -39,12 +40,13 @@
         "returns": {
           "n": {
             "$int": "-9007199254740992"
-          }
+          },
+          "note": "s3cr3t-fetch"
         }
       },
       {
         "op": "complete",
-        "result": "unreachable"
+        "result": "s3cr3t-unreachable"
       }
     ],
     "nul-error": [
@@ -62,7 +64,8 @@
         "result": {
           "ratio": {
             "$float": "NaN"
-          }
+          },
+          "note": "s3cr3t-ratio"
         }
       }
     ],
@@ -71,12 +74,15 @@
         "op": "step",
         "name": "measure",
         "returns": {
-          "$float": "Infinity"
+          "measure": {
+            "$float": "Infinity"
+          },
+          "note": "s3cr3t-measure"
         }
       },
       {
         "op": "complete",
-        "result": "unreachable"
+        "result": "s3cr3t-unreachable"
       }
     ]
   },

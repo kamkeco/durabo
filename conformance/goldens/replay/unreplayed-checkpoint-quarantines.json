@@ -20,7 +20,7 @@
         {"attempt":2,"outcome":"quarantined","error":{"type":"nondeterminism"}}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"reserve","value":{"ok":1},"attempt":1}
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":"s3cr3t-reserve"},"attempt":1}
       ],
       "effects": [
         {"step":"reserve","op":0,"attempt":1}
@@ -31,7 +31,7 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
         {"call":"checkpoints"},
-        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":1}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":"s3cr3t-reserve"}},"result":"stored"},
         {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

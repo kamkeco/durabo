@@ -39,6 +39,14 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'stale-checkpoint', what: 'writes after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended/ },
   { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },
+  {
+    defect: 'leaky-unreplayed', what: "quotes an unreplayed operation's value in its nondeterminism diagnostic", scenario: 'replay/unreplayed-checkpoint-quarantines',
+    reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-reserve\)/,
+  },
+  {
+    defect: 'leaky-undecodable', what: 'quotes a stored value it read in its undecodable_checkpoint diagnostic', scenario: 'codec/malformed-stored-values',
+    reads: /quarantine for t-cp@1: the undecodable_checkpoint diagnostic carries a seeded value \(s3cr3t-cp/,
+  },
   { defect: 'disagreeing-retryable', what: 'sends an error whose retryable contradicts the fail call', scenario: 'retries/non-retryable', reads: /the error says retryable true, the call says false/ },
   { defect: 'explicit-retryable', what: '(control) repeats the retry decision inside the error', scenario: 'retries/non-retryable', passes: true },
   { defect: 'double-body-hidden', what: 'invokes a step body twice for one checkpoint', scenario: 'lifecycle/two-steps', reads: /step reserve ran 2 time\(s\), expected 1/ },

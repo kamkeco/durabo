@@ -6,7 +6,7 @@
       "epoch": 1,
       "failures": 0,
       "payload": null,
-      "result": {"after":1},
+      "result": {"after":"s3cr3t-after","before":"s3cr3t-before"},
       "error": null,
       "transitions": [
         "enqueued ready",
@@ -17,12 +17,14 @@
         {"attempt":1,"outcome":"succeeded"}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"slow","value":{"error":{"type":"step_timeout"}},"attempt":1},
-        {"seq":1,"kind":"step","name":"after","value":{"ok":1},"attempt":1}
+        {"seq":0,"kind":"step","name":"before","value":{"ok":"s3cr3t-before"},"attempt":1},
+        {"seq":1,"kind":"step","name":"slow","value":{"error":{"type":"step_timeout"}},"attempt":1},
+        {"seq":2,"kind":"step","name":"after","value":{"ok":"s3cr3t-after"},"attempt":1}
       ],
       "effects": [
-        {"step":"slow","op":0,"attempt":1},
-        {"step":"after","op":1,"attempt":1}
+        {"step":"before","op":0,"attempt":1},
+        {"step":"slow","op":1,"attempt":1},
+        {"step":"after","op":2,"attempt":1}
       ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"caught"},"result":"created"}
@@ -30,9 +32,10 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-caught@1"},
         {"call":"checkpoints"},
-        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"slow","seq":0,"value":{"error":{"type":"step_timeout"}}},"result":"stored"},
-        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"after","seq":1,"value":{"ok":1}},"result":"stored"},
-        {"call":"complete","lease":"t-caught@1","args":{"result":{"after":1}},"result":"ok"}
+        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"before","seq":0,"value":{"ok":"s3cr3t-before"}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"slow","seq":1,"value":{"error":{"type":"step_timeout"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"after","seq":2,"value":{"ok":"s3cr3t-after"}},"result":"stored"},
+        {"call":"complete","lease":"t-caught@1","args":{"result":{"after":"s3cr3t-after","before":"s3cr3t-before"}},"result":"ok"}
       ]
     },
     "t-uncaught": {
@@ -40,7 +43,7 @@
       "epoch": 2,
       "failures": 1,
       "payload": null,
-      "result": {"slow":"done"},
+      "result": {"before":"s3cr3t-before","slow":"s3cr3t-done"},
       "error": {"type":"step_timeout"},
       "transitions": [
         "enqueued ready",
@@ -55,11 +58,13 @@
         {"attempt":2,"outcome":"succeeded"}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"slow","value":{"ok":"done"},"attempt":2}
+        {"seq":0,"kind":"step","name":"before","value":{"ok":"s3cr3t-before"},"attempt":1},
+        {"seq":1,"kind":"step","name":"slow","value":{"ok":"s3cr3t-done"},"attempt":2}
       ],
       "effects": [
-        {"step":"slow","op":0,"attempt":1},
-        {"step":"slow","op":0,"attempt":2}
+        {"step":"before","op":0,"attempt":1},
+        {"step":"slow","op":1,"attempt":1},
+        {"step":"slow","op":1,"attempt":2}
       ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"uncaught"},"result":"created"}
@@ -67,11 +72,12 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-uncaught@1"},
         {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t-uncaught@1","args":{"kind":"step","name":"before","seq":0,"value":{"ok":"s3cr3t-before"}},"result":"stored"},
         {"call":"fail","lease":"t-uncaught@1","args":{"error":{"type":"step_timeout"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t-uncaught@2"},
         {"call":"checkpoints"},
-        {"call":"put_checkpoint","lease":"t-uncaught@2","args":{"kind":"step","name":"slow","seq":0,"value":{"ok":"done"}},"result":"stored"},
-        {"call":"complete","lease":"t-uncaught@2","args":{"result":{"slow":"done"}},"result":"ok"}
+        {"call":"put_checkpoint","lease":"t-uncaught@2","args":{"kind":"step","name":"slow","seq":1,"value":{"ok":"s3cr3t-done"}},"result":"stored"},
+        {"call":"complete","lease":"t-uncaught@2","args":{"result":{"before":"s3cr3t-before","slow":"s3cr3t-done"}},"result":"ok"}
       ]
     }
   }

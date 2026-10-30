@@ -23,7 +23,7 @@
       {
         "op": "step",
         "name": "reserve",
-        "returns": 1,
+        "returns": "s3cr3t-reserve",
         "on_attempts": [
           1
         ]
@@ -40,7 +40,7 @@
       },
       {
         "op": "complete",
-        "result": "unreachable"
+        "result": "s3cr3t-unreachable"
       }
     ]
   },

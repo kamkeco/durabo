@@ -7,8 +7,9 @@ import { join, relative } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { goldenPath } from './harness/golden.ts';
-import { parseJson } from './harness/json.ts';
-import { CONFORMANCE, loadScenarios, ROOT, validate } from './harness/scenario.ts';
+import { canonical, isObject, type Json, parseJson } from './harness/json.ts';
+import { CONFORMANCE, loadScenarios, ROOT, type Scenario, validate } from './harness/scenario.ts';
+import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
 /**
  * Guarantees this slice covers: the engine core's rows of the traceability table
@@ -79,6 +80,53 @@ test('conformance: the scenarios match the schema and the coverage table covers 
     }
     if (s.pending !== undefined && !readFileSync(join(CONFORMANCE, 'coverage.md'), 'utf8').includes(`| \`${s.id}\` | ${s.pending.waits_for} |`)) {
       problems.push(`${s.id} is pending, but coverage.md's list of pending scenarios doesn't name it with what it waits for`);
+    }
+  }
+  expect(problems).toEqual([]);
+});
+
+/** Whether a value holds a string with the leak marker. */
+function marked(value: Json | undefined): boolean {
+  if (typeof value === 'string') return value.includes(SECRET_MARKER);
+  if (Array.isArray(value)) return value.some(marked);
+  return isObject(value) && Object.values(value).some(marked);
+}
+
+/** The SDK diagnostics a scenario's expectations name: a task's error, or a checkpointed step error. */
+function diagnosticsReached(s: Scenario): string[] {
+  const types = new Set<string>();
+  const add = (error: Json | undefined): void => {
+    if (isObject(error) && SDK_ERROR_TYPES.includes(String(error.type))) types.add(String(error.type));
+  };
+  for (const e of Object.values(s.expect)) {
+    add(e.error);
+    for (const c of Array.isArray(e.checkpoints) ? e.checkpoints : []) add(isObject(c) && isObject(c.value) ? c.value.error : undefined);
+  }
+  return [...types].sort();
+}
+
+test('conformance: in a scenario that reaches an SDK diagnostic, every value a diagnostic could quote carries the leak marker', async () => {
+  const problems: string[] = [];
+  for (const s of loadScenarios()) {
+    const reached = diagnosticsReached(s);
+    for (const [handler, list] of Object.entries(s.handlers)) {
+      for (const ins of list.filter(isObject)) {
+        for (const m of Array.isArray(ins.steps) ? ins.steps.filter(isObject) : [ins]) {
+          // A diagnostic may carry an operation's name and repeat an error's text: neither may look like a quoted value.
+          if (typeof m.name === 'string' && m.name.includes(SECRET_MARKER)) problems.push(`${s.id}: ${handler}'s operation ${m.name} has the marker in its name`);
+          if (marked((isObject(m.raises) ? m.raises.error : undefined) ?? m.error)) problems.push(`${s.id}: an error ${handler} raises holds the marker, and a diagnostic may repeat an error's text`);
+          if (reached.length === 0) continue;
+          for (const [what, value] of [[`step ${String(m.name)}'s value`, m.returns], ['result', m.result]] as const) {
+            if (value !== undefined && !marked(value)) problems.push(`${s.id} reaches ${reached.join(', ')}, but ${handler}'s ${what} ${canonical(value).slice(0, 40)} holds no string with the marker ${SECRET_MARKER}`);
+          }
+        }
+      }
+    }
+    if (reached.length === 0) continue;
+    for (const [k, action] of s.script.entries()) {
+      if (action.do !== 'corrupt') continue;
+      const raw = action.payload ?? (isObject(action.checkpoint) ? action.checkpoint.value : undefined);
+      if (typeof raw !== 'string' || !raw.includes(SECRET_MARKER)) problems.push(`${s.id} reaches ${reached.join(', ')}, but script[${k}] stores a value without the marker ${SECRET_MARKER}`);
     }
   }
   expect(problems).toEqual([]);

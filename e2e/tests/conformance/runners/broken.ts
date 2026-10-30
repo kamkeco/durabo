@@ -146,6 +146,23 @@ const defects: Record<string, new () => SqlRunner> = {
       return 'quarantined';
     }
   },
+  /** Quotes the stored value it can't decode in its undecodable_checkpoint diagnostic: a value it only read (review 4 S3). */
+  'leaky-undecodable': class extends SqlRunner {
+    override async undecodable(lease: Lease, seq: number, stored: Parameters<SqlRunner['undecodable']>[2]): Promise<HandlerOutcome> {
+      const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): can't decode ${stored.value}` };
+      const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+      return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+    }
+  },
+  /** Quotes the unreplayed operation's value in its nondeterminism diagnostic (review 4 S3). */
+  'leaky-unreplayed': class extends SqlRunner {
+    override async unreplayed(lease: Lease, seq: number, stored: Parameters<SqlRunner['unreplayed']>[2]): Promise<HandlerOutcome> {
+      const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
+      const reason = { type: 'nondeterminism', message: `the handler returned before operation ${first}, which recorded ${stored.get(first)?.value}` };
+      const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+      return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+    }
+  },
   /** Puts a retryable field in the error that contradicts the fail call's own decision (review F8). */
   'disagreeing-retryable': class extends SqlRunner {
     override async fail(...args: Parameters<SqlRunner['fail']>): Promise<HandlerOutcome> {

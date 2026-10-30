@@ -242,9 +242,12 @@ const HANDLER_DONE_GRACE_MS = 100;
  * never its error envelope (the handler's or the SDK's own text, which a diagnostic may repeat), and
  * only strings an SDK-made message can't hold by accident: a seeded marker (any string holding
  * SECRET_MARKER, scenario-format.md), or one of SECRET_MIN_LENGTH characters or more that isn't the
- * name of one of the task's operations (metadata a diagnostic may carry).
+ * name of one of the task's operations (metadata a diagnostic may carry). And the marker itself,
+ * wherever a diagnostic holds it outside an operation's name: every value a diagnostic could quote
+ * carries it (scenario-format.md, "The leak marker"; coverage.e2e.ts checks), so it finds a stored
+ * value the runner only read, or one the profile refused, which no put_checkpoint shows the audit.
  */
-const SECRET_MARKER = 's3cr3t';
+export const SECRET_MARKER = 's3cr3t';
 const SECRET_MIN_LENGTH = 12;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
@@ -330,20 +333,36 @@ export function auditCalls(
         const op = text('p_name');
         if (typeof op === 'string') operations.set(task, (operations.get(task) ?? new Set<string>()).add(op));
       }
+      // The diagnostics the call carries: its error or reason, and a caught step error it checkpoints.
+      const diagnostics: JsonObject[] = [];
       for (const k of ['p_error', 'p_reason']) {
         const error = text(k) === undefined || text(k) === null ? null : parseJson(text(k)!);
         if (!isObject(error)) continue;
         if (k === 'p_error' && typeof error.retryable === 'boolean' && String(error.retryable) !== String(typed('boolean', text('p_retryable') ?? 'true', { signatures, aliases, knownErrors: new Set() }, new Map()))) {
           out.push(`${fn} for ${lease}: the error says retryable ${String(error.retryable)}, the call says ${text('p_retryable')}`);
         }
+        diagnostics.push(error);
+      }
+      if (fn === 'put_checkpoint') {
+        const value = parseJson(text('p_value') ?? 'null');
+        if (isObject(value) && isObject(value.error ?? null)) diagnostics.push(value.error as JsonObject);
+      }
+      for (const error of diagnostics) {
         if (!SDK_ERROR_TYPES.includes(String(error.type))) continue;
         const extra = Object.keys(error).filter((x) => !['type', 'message', 'retryable', 'seq', 'kind', 'name'].includes(x));
         if (extra.length > 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic has fields beyond operation metadata: ${extra.join(', ')}`);
         const said = canonical(error);
+        let quoted = false;
         for (const secret of secrets.get(task) ?? []) {
           if (operations.get(task)?.has(secret) === true || !said.includes(JSON.stringify(secret).slice(1, -1))) continue;
           out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a checkpoint value (${secret.slice(0, 20)})`);
+          quoted = true;
         }
+        // A marked value the runner never wrote (a stored value it read, one the profile refused):
+        // no scenario marks an operation name or an error message, so the marker is a quoted value.
+        const own = operations.get(task)?.has(String(error.name)) === true ? { ...error, name: null } : error;
+        const at = canonical(own).indexOf(SECRET_MARKER);
+        if (!quoted && at >= 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a seeded value (${canonical(own).slice(at, at + 20)})`);
       }
     }
   }

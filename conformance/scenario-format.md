@@ -65,6 +65,10 @@ Payloads, results, step values and options use a **tagged encoding**, so a scena
 
 A runner turns each into its language's native value and hands that to the SDK, which encodes it as it would for a user. Values the value profile excludes must come back as `rejected`.
 
+## The leak marker
+
+The SDK's own diagnostics (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`) carry operation metadata, never a value (normalization.md, the safety audit). A diagnostic's text can't be told from a quoted value when the value is a number or a short string like `"done"`, so a scenario makes every value a diagnostic could quote recognizable instead: **a scenario whose `expect` names one of those diagnostics (a task's `error`, or a checkpointed step error) seeds the marker `s3cr3t` into every value its handlers return, each step's `returns` and each `complete`'s `result`, and into every value it writes with `corrupt`.** A value the profile refuses carries it beside what makes it refused (`{"n": {"$int": "-9007199254740992"}, "note": "s3cr3t-fetch"}`), and a long string through `$repeat`'s text. No scenario puts the marker in an operation's name or an error's message, which a diagnostic may carry or repeat. The audit then fails any diagnostic that holds the marker, whether the value came through a checkpoint the runner wrote, a stored row it read, or a value the profile refused; `coverage.e2e.ts` checks the rule.
+
 ## Handlers
 
 A handler is a list of instructions run in order; a runner maps each onto the SDK's API. Running off the end completes with `null`.
