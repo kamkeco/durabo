@@ -17,7 +17,7 @@ import {
 } from './errors.ts';
 import { Leases } from './lease.ts';
 import { exitMarginMs, monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
-import { childLogger, describe, type Logger } from './log.ts';
+import { childLogger, describe, type Logger, userLogger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
 import { acknowledged, errorObject, Run, type Runtime, storedType } from './run.ts';
@@ -116,7 +116,7 @@ export class Worker implements Runtime {
     this.stuckHandler = options.stuckHandler ?? 'exit';
     if (this.stuckHandler !== 'exit' && this.stuckHandler !== 'warn') throw new ValueProfileError('stuckHandler', 'must be exit or warn');
     this.debugValues = options.debugValues === true;
-    this.logger = childLogger(options.logger ?? app.logger, 'worker');
+    this.logger = userLogger(childLogger(options.logger ?? app.logger, 'worker'), (log) => this.#asUserCode(log));
     this.#handleSignals = options.handleSignals ?? true;
     this.#caps = [...app.tasks.values()].map((t) => ({ task: t.name, version: t.version }));
     if (this.#caps.length < 1 || this.#caps.length > MAX_BATCH) {
@@ -218,6 +218,7 @@ export class Worker implements Runtime {
   async #claimLoop(): Promise<void> {
     let start = 0;
     let backoff = 0;
+    let gaveUp = 0;
     while (!this.#stopping) {
       const free = Math.min(this.concurrency - this.#running.size, this.#leases?.available ?? 0);
       if (free <= 0) {
@@ -225,7 +226,7 @@ export class Worker implements Runtime {
         continue;
       }
       this.#wake.reset();
-      let claimed: { count: number; more: boolean };
+      let claimed: { count: number; more: boolean; gaveUp: boolean };
       try {
         claimed = await this.#claim(free, start);
         backoff = 0;
@@ -238,23 +239,46 @@ export class Worker implements Runtime {
       start = (start + 1) % this.queues.length;
       // Every slot taken, or the engine says more is ready (a claimed row's `more`, from the hot path;
       // absent before it): claim again at once.
-      if (claimed.count >= free || claimed.more) continue;
+      if (claimed.count >= free || claimed.more) {
+        gaveUp = 0;
+        continue;
+      }
+      // A claim gave up at its bound of heads it couldn't take (locked, or held by flow control): there
+      // is work it may take soon. Claim again after 10 ms, doubling to 1 s while that repeats, or once
+      // a slot frees (STATUS, a claim reports work it couldn't take).
+      if (claimed.gaveUp) {
+        gaveUp = Math.min(gaveUp === 0 ? 10 : gaveUp * 2, 1000);
+        this.logger.debug(`a claim gave up at its bound of heads it couldn't take; claiming again in ${gaveUp} ms`);
+        await this.#wake.wait(gaveUp);
+        continue;
+      }
+      gaveUp = 0;
       // Every queue gave fewer than asked, so none has more ready now: tick, then wait for a freed
       // slot, the next due time (on the database clock) or the poll interval.
       await this.#wake.wait(await this.#idleTick());
     }
   }
 
-  async #claim(free: number, start: number): Promise<{ count: number; more: boolean }> {
+  /**
+   * One claim per queue until the free slots are taken. A row without a task is a claim that took
+   * nothing and stopped at its bound of heads it couldn't take: it runs nothing (`gaveUp`).
+   */
+  async #claim(free: number, start: number): Promise<{ count: number; more: boolean; gaveUp: boolean }> {
     const leases = this.#leases;
-    if (leases === undefined) return { count: 0, more: false };
+    if (leases === undefined) return { count: 0, more: false, gaveUp: false };
     let count = 0;
     let more = false;
+    let gaveUp = false;
     for (let i = 0; i < this.queues.length && count < free && !this.#stopping; i += 1) {
       const queue = this.queues[(start + i) % this.queues.length] as string;
       const sentUs = monoUs();
       const rows = await this.fetch<Record<string, unknown>>(CLAIM, [this.workerId, queue, JSON.stringify(this.#caps), free - count, this.leaseMs], 0);
       for (const row of rows) {
+        if (row.task_id === null || row.task_id === undefined) {
+          gaveUp = true;
+          continue;
+        }
+        count += 1;
         if (row.more === true) more = true;
         const claimed = claimedTask(row);
         const lease = leases.acquire(claimed.taskId, claimed.epoch, claimed.leaseToken, sentUs);
@@ -268,9 +292,8 @@ export class Worker implements Runtime {
         this.#bySlot.set(lease.slot, slot);
         slot.done = this.#execute(slot);
       }
-      count += rows.length;
     }
-    return { count, more };
+    return { count, more, gaveUp };
   }
 
   async #tick(): Promise<number | null> {
@@ -565,6 +588,24 @@ export class Worker implements Runtime {
       this.logger.warn(`task ${run.taskId}: the lease was lost before the outcome was recorded (epoch ${run.claimed.epoch})`, { taskId: run.taskId });
     }
     return status ?? null;
+  }
+
+  /**
+   * Runs the logger (user code: STATUS, user callbacks are user code). It holds up every run while
+   * it runs, so it counts as running for each attempt whose lease this worker still holds by its
+   * local deadline, like a step function: one still running at that deadline ends the process (70),
+   * and none of those attempts' outcomes is written meanwhile. A record made once an attempt's lease
+   * is lost, let go or past that deadline only reports the past: it isn't counted for that attempt.
+   */
+  #asUserCode(log: () => void): void {
+    const runs: Run[] = [];
+    for (const slot of this.#running.values()) if (slot.run.lease.held()) runs.push(slot.run);
+    for (const run of runs) run.enter();
+    try {
+      log();
+    } finally {
+      for (const run of runs) run.leave();
+    }
   }
 
   // -- aborting and stopping -----------------------------------------------------------------

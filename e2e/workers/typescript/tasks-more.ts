@@ -146,7 +146,7 @@ export const slowResult = app.task<{ ms: number; marker: string }, unknown>('slo
 });
 
 /** Writes `marker`, spins the CPU for `ms` without yielding, then writes `<marker>.late`. */
-function spinThenLate(marker: string, ms: number): void {
+export function spinThenLate(marker: string, ms: number): void {
 writeFileSync(marker, 'spinning');
 const end = performance.now() + ms;
 while (performance.now() < end) {
@@ -195,4 +195,46 @@ return {
     return undefined;
   },
 };
+});
+
+/**
+ * On epoch 1, a step whose function adds a listener to its abort signal and returns at once, while
+ * the handler goes on as soon as the function ran and returns without awaiting the step. The SDK
+ * fires the listener (user code: STATUS, abort listeners are user code) as the step's attempt ends,
+ * after the function and the handler have both settled (re-review 5's follow-up), and it runs
+ * spinThenLate. Later epochs return at once.
+ */
+export const listenerLate = app.task<{ ms: number; marker: string }, string>('listener_late', { queue: 'stuck' }, async (ctx, p) => {
+  await fx(ctx, 'handler', 'start', { fenced: false });
+  if (ctx.epoch > 1) return 'done';
+  let ran = (): void => undefined;
+  const running = new Promise<void>((resolve) => (ran = resolve));
+  void ctx.step('s', ({ signal }) => {
+    signal.addEventListener('abort', () => spinThenLate(p.marker, p.ms), { once: true });
+    ran();
+    return 1;
+  });
+  await running;
+  return 'returned';
+});
+
+/**
+ * Survives a failed step and returns. On epoch 1 it first adds a listener to the handler's own
+ * signal that runs spinThenLate, and returns only once the file `go` exists: the failure's
+ * checkpoint is written once the handler has settled, and if the lease goes meanwhile the SDK fires
+ * the signal, with nothing else of the attempt running. Later epochs replay the failure, or run the
+ * step again if its checkpoint never got through.
+ */
+export const signalListener = app.task<{ ms: number; marker: string; go: string }, string>('signal_listener', { queue: 'stuck' }, async (ctx, p) => {
+  await fx(ctx, 'handler', 'start', { fenced: false });
+  if (ctx.epoch === 1) ctx.signal.addEventListener('abort', () => spinThenLate(p.marker, p.ms), { once: true });
+  try {
+    await ctx.step('fails', () => {
+      throw new Error('fails');
+    });
+  } catch (err) {
+    rethrowControlFlow(err);
+  }
+  while (ctx.epoch === 1 && !existsSync(p.go)) await delay(20);
+  return 'returned';
 });

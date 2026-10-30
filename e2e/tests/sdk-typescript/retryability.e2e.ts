@@ -1,10 +1,10 @@
 // Failures that must not be retried stay so: a NonRetryableError that reaches the handler as a
 // StepError, and a result the engine refuses at completion.
 
-import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskRow, taskState } from './support.ts';
+import { expect } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, taskRow, taskState, test } from './support.ts';
 
-const WORKER = ['--queues', 'basic', '--lease', '2000', '--poll', '100'];
+const WORKER = ['--queues', 'basic', '--lease', '10000', '--poll', '100'];
 const THRICE = { max_attempts: 3, retry: { kind: 'fixed', delay_ms: 0 } };
 
 test.describe('typescript sdk: retryability', () => {

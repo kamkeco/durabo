@@ -1,0 +1,55 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/step-timeout",
+  "title": "a step still running at its local timeout fails with step_timeout: caught, that failure is its checkpoint; uncaught, the attempt fails and the retry runs the step again",
+  "description": "Step timeouts are local: the worker measures them on its own clock, aborts the body and raises the SDK's step_timeout at the step (review F12). A caught one is checkpointed like any caught step failure, so a replay raises it again without running the body; an uncaught one isn't, so the next attempt runs the body again.",
+  "guarantees": ["timeouts", "retries"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "caught": [
+      { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": true, "caught": true },
+      { "op": "step", "name": "after", "returns": 1 },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "uncaught": [
+      { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": [1], "returns": "done" },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": {
+    "t-caught": { "queue": "q", "task": "caught", "payload": null },
+    "t-uncaught": { "queue": "q", "task": "uncaught", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-caught" },
+    { "do": "await_state", "task": "t-caught", "state": "succeeded" },
+    { "do": "enqueue", "task": "t-uncaught" },
+    { "do": "await_handler", "runner": "A", "task": "t-uncaught", "attempt": 1, "outcome": "failed" },
+    { "do": "advance_clock", "ms": 1000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-uncaught", "state": "succeeded" }
+  ],
+  "expect": {
+    "t-caught": {
+      "state": "succeeded",
+      "epoch": 1,
+      "result": { "after": 1 },
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "slow", "value": { "error": { "type": "step_timeout" } } },
+        { "seq": 1, "kind": "step", "name": "after", "value": { "ok": 1 } }
+      ],
+      "effects": { "slow": 1, "after": 1 }
+    },
+    "t-uncaught": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "result": { "slow": "done" },
+      "attempts": ["failed", "succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "slow", "value": { "ok": "done" }, "attempt": 2 }],
+      "effects": { "slow": 2 }
+    }
+  }
+}

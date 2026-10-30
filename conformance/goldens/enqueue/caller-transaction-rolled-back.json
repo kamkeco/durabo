@@ -1,0 +1,46 @@
+{
+  "scenario": "enqueue/caller-transaction-rolled-back",
+  "tasks": {
+    "t1": {
+      "state": "absent",
+      "transitions": [],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":1},"queue":"q","task":"job"},"result":"created","rolled_back":true}
+      ],
+      "worker_calls": []
+    },
+    "t2": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"try":2},
+      "result": {"try":2},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":2},"queue":"q","task":"job"},"result":"created"},
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":3},"queue":"q","task":"job"},"result":"exists"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t2@1","args":{"result":{"try":2}},"result":"ok"}
+      ]
+    },
+    "t3": {
+      "same_task_as": "t2"
+    }
+  }
+}

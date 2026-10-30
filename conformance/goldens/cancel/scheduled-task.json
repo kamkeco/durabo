@@ -1,0 +1,27 @@
+{
+  "scenario": "cancel/scheduled-task",
+  "tasks": {
+    "t1": {
+      "state": "cancelled",
+      "epoch": 0,
+      "failures": 0,
+      "cancel_requested": true,
+      "payload": null,
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → cancelled, cancel requested"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":60000},"payload":null,"queue":"q","task":"job"},"result":"created"},
+        {"call":"cancel","args":{"options":{}},"result":"cancelled"},
+        {"call":"cancel","args":{"options":{}},"result":"already_finished"}
+      ],
+      "worker_calls": []
+    }
+  }
+}

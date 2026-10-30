@@ -1,0 +1,47 @@
+{
+  "scenario": "retries/retryable-then-success",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": {"order":42},
+      "result": {"charge":4200,"reserve":"ok"},
+      "error": {"message":"card declined","type":"PaymentDeclined"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"card declined","type":"PaymentDeclined"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":"ok"},"attempt":1},
+        {"seq":1,"kind":"step","name":"charge","value":{"ok":4200},"attempt":2}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1},
+        {"step":"charge","op":1,"attempt":1},
+        {"step":"charge","op":1,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":"ok"}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"card declined","type":"PaymentDeclined"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"result":"stored"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"charge":4200,"reserve":"ok"}},"result":"ok"}
+      ]
+    }
+  }
+}

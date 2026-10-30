@@ -150,8 +150,13 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   or threw: a result's `toJSON`, getters and `then`, and the getters and `Proxy` traps of an error
   from the handler, a step or the decoder while it's classified, recorded, logged or written into a
   quarantine reason, and of a registered error class while a replay rebuilds it. Each counts as
-  running until it returns or its promise settles. The task isn't completed, failed or handed back
-  while any runs, and its lease slot isn't reused.
+  running until it returns or its promise settles. So do the listeners you add to the handler's or a
+  step's `AbortSignal` while the SDK fires them (whenever it aborts, even once nothing else of the
+  attempt runs), and the worker's `logger` while it's called: it holds up every attempt, so it counts
+  for each one whose lease the worker still holds by its local deadline (a record made after that
+  only reports the past). A logger that throws loses that record and can't break the worker. The
+  task isn't completed, failed or handed back while any of these runs, and its lease slot isn't
+  reused.
 - **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
   abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
   calls and new step attempts throw it), stop renewing the lease for it, and are written once it
@@ -222,7 +227,9 @@ quote whatever your code put in it.
 - The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it
   (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
   code starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops
-  them. Nor is a `logger` you pass: it's called as the worker logs, outside any attempt.
+  them. Neither is what runs after a listener or the `logger` has returned (a promise it left, a
+  timer), nor node-postgres's own callbacks in the `pg` options (a `password` function, type parsers,
+  TLS callbacks), which run inside the SDK's database calls.
 
 ## Development
 
