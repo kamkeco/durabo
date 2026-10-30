@@ -1,0 +1,28 @@
+{
+  // Type-checks the CLI and the parts of the TypeScript SDK it uses. The CLI depends on the SDK
+  // (package `ripresa`, sdk/typescript) through its `ripresa/admin` subpath, mapped here to the
+  // SDK's sources, so a build needs no prior SDK build; build.mjs bundles both, with `pg`, into
+  // dist/ripresa.cjs. The options are the SDK's own, so its sources check the same way here.
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+    "paths": {
+      "ripresa/admin": ["../sdk/typescript/src/admin.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"]
+}

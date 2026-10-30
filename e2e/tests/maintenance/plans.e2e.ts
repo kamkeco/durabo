@@ -129,7 +129,9 @@ function ran(plans: { query: string }[], fragments: string[]): Record<string, bo
 test.describe("tick's jobs plan every statement as index probes over grown tables", () => {
   test('running and deadlines: due running tasks of every kind and tasks past their deadlines, with held, free and gone parents and deferred rows', { timeout: 120_000 }, async ({
     db,
+    invariants,
   }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5', 'S']);
     const s = await db.session();
     await growBase(s);
     // Parents 1 to 20 another transaction holds, 21 to 40 free; 41 to 60 are gone.
@@ -177,7 +179,9 @@ test.describe("tick's jobs plan every statement as index probes over grown table
 
   test('promote and retention: due scheduled tasks and finished tasks past retention with history and reservations, in two queues, with deferred rows', { timeout: 120_000 }, async ({
     db,
+    invariants,
   }) => {
+    invariants.optOut('grows its tables with generate_series inserts, whose attempts don\'t match the tasks\' counters', ['I5']);
     const s = await db.session();
     await growBase(s);
     await s.query("select ripresa_v1.put_queue('r', '{}')");

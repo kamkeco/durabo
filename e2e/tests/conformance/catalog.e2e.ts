@@ -1,0 +1,119 @@
+// The specification's invariant catalog (docs/spec/invariant-catalog.ts) checked against every
+// test's database at teardown, through the `invariants` fixture: a violation fails the test, naming
+// the invariant, its query and the rows, unless the test opted out of that invariant, saying why.
+//
+// A fixture's teardown can't be watched from inside its own test, so the probes below run in a
+// nested e2e run (RIPRESA_E2E_CATALOG_PROBE=1, the only run that defines them), and the test that
+// starts it reads the nested run's report.
+
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { expect, test, type TestDb } from '../../fixtures/index.ts';
+import { INVARIANTS } from '../../support/invariant-catalog.ts';
+import { InvariantChecks, InvariantViolation, TEARDOWN_LOCK_TIMEOUT_MS } from '../../support/invariants.ts';
+import { E2E_DIR } from '../../support/paths.ts';
+import { rejection, within } from '../../support/wait.ts';
+
+const PROBE_ENV = 'RIPRESA_E2E_CATALOG_PROBE';
+/** The e2e CLI, run on this Node (scripts/e2e.sh picked a version the framework supports). */
+const E2E_CLI = join(E2E_DIR, 'node_modules', 'e2e', 'dist', 'cli', 'bin.js');
+
+/** A ready task whose failures no failed attempt accounts for: the second check of I5 returns it. */
+async function overcount(db: TestDb): Promise<string> {
+  const { task_id: id } = await db.one<{ task_id: string }>("select task_id from ripresa_v1.enqueue('catalog-probe', 'probe', '{}', '{}')");
+  await db.query('update ripresa.tasks set failures = 2 where id = $1', [id]);
+  return id;
+}
+
+if (process.env[PROBE_ENV] === '1') {
+  test('probe: a test that leaves a violation', async ({ db }) => {
+    await overcount(db);
+  });
+
+  test('probe: a test opted out of the invariant it violates', async ({ db, invariants }) => {
+    invariants.optOut('the probe leaves an I5 violation on purpose', ['I5']);
+    await overcount(db);
+  });
+
+  test('probe: a test opted out of the whole catalog', async ({ db, invariants }) => {
+    invariants.optOut('the probe leaves I5 and I8 violations on purpose');
+    const id = await overcount(db);
+    await db.query(`update ripresa.tasks set headers = '[]' where id = $1`, [id]);
+  });
+} else {
+  interface NestedResult {
+    readonly titlePath: readonly string[];
+    readonly status: string;
+    readonly attempts: readonly { readonly error?: { readonly message: string } }[];
+  }
+
+  test("every test's database is checked against the catalog at teardown: a violation fails the test, naming the invariant, its query and rows", async ({
+    procs,
+  }) => {
+    // Its own output directory (the framework wants it inside the project), so the nested run leaves
+    // this run's report alone.
+    mkdirSync(join(E2E_DIR, '.e2e'), { recursive: true });
+    const output = mkdtempSync(join(E2E_DIR, '.e2e', 'catalog-run-'));
+    try {
+      const run = await procs.spawn(
+        'catalog-run',
+        [process.execPath, E2E_CLI, 'run', 'tests/conformance/catalog.e2e.ts', '--grep', '^probe: ', '--output', output, '--reporter', 'list', '--workers', '1'],
+        { cwd: E2E_DIR, env: { [PROBE_ENV]: '1', E2E_TELEMETRY_DISABLED: '1' } },
+      );
+      const exit = await run.waitForExit({ timeoutMs: 120_000 });
+      expect(exit, run.output()).toEqual({ code: 1, signal: null });
+      const report = JSON.parse(readFileSync(join(output, 'report.json'), 'utf8')) as { run: { results: NestedResult[] } };
+      const outcome = (title: string): NestedResult => {
+        const result = report.run.results.find((r) => r.titlePath.at(-1) === `probe: ${title}`);
+        if (result === undefined) throw new Error(`the nested run has no probe "${title}":\n${run.output()}`);
+        return result;
+      };
+      const failed = outcome('a test that leaves a violation');
+      expect(failed.status, run.output()).toBe('failed');
+      const message = failed.attempts.at(-1)?.error?.message ?? '';
+      expect(message).toContain("invariants failed at teardown, on the test's database");
+      // The invariant, where the spec states it, the query that returned rows, and the rows.
+      expect(message).toContain('I5 violated: attempts are numbered 1..epoch, and only failed or lost attempts use up the budget (docs/spec/invariants.md#i5');
+      expect(message).toContain('check 2 of 3: SELECT t.id AS task_id, t.failures, k.counted');
+      expect(message).toMatch(/\{"check":2,"task_id":"[0-9a-f-]{36}","failures":2,"counted":"0"/);
+      expect(message).toContain("invariants.optOut('<why>', ['<id>'])");
+      expect(message).not.toContain('I8 violated');
+      expect(outcome('a test opted out of the invariant it violates').status, run.output()).toBe('passed');
+      expect(outcome('a test opted out of the whole catalog').status, run.output()).toBe('passed');
+    } finally {
+      rmSync(output, { recursive: true, force: true });
+    }
+  });
+
+  test('an opt-out says why, and names only invariants the catalog has', async ({ db, invariants }) => {
+    expect((await rejection(Promise.resolve().then(() => invariants.optOut('  ', ['I5'])))).message).toContain('says why');
+    expect((await rejection(Promise.resolve().then(() => invariants.optOut('a reason', ['I5', 'I99'])))).message).toContain('no catalog invariant I99');
+    expect((await rejection(Promise.resolve().then(() => invariants.optOut('a reason', [])))).message).toContain('(none named)');
+    invariants.optOut('the test leaves an I5 violation on purpose', ['I5']);
+    expect(invariants.atTeardown.map((inv) => inv.id)).toEqual(INVARIANTS.map((inv) => inv.id).filter((id) => id !== 'I5'));
+    expect(invariants.optOuts).toEqual([{ reason: 'the test leaves an I5 violation on purpose', ids: ['I5'] }]);
+    await overcount(db);
+    // The same database, checked as at teardown without the opt-out, fails on I5 alone.
+    const error = await rejection(new InvariantChecks(db).verifyCatalog());
+    expect(error instanceof InvariantViolation).toBe(true);
+    expect((error as InvariantViolation).reports[0]?.failures.map((r) => r.id)).toEqual(['I5']);
+  });
+
+  test("the teardown check doesn't wait on a lock a session still holds", async ({ db }) => {
+    const holder = await db.session();
+    await holder.query('begin');
+    await holder.query('lock table ripresa.tasks in access exclusive mode');
+    const started = Date.now();
+    const error = await rejection(within(new InvariantChecks(db).verifyCatalog(), 4 * TEARDOWN_LOCK_TIMEOUT_MS, 'the teardown check'));
+    // The first query that waits fails its invariant; the rest are skipped, not waited for one by one.
+    expect(Date.now() - started).toBeLessThan(3 * TEARDOWN_LOCK_TIMEOUT_MS);
+    const report = (error as InvariantViolation).reports[0];
+    expect(report?.failures).toHaveLength(1);
+    expect(report?.failures[0]?.reason).toContain(`waited more than ${TEARDOWN_LOCK_TIMEOUT_MS} ms for a lock that a session still holds`);
+    const skipped = report?.results.filter((r) => r.status === 'skipped') ?? [];
+    expect(skipped.length).toBeGreaterThan(0);
+    for (const r of skipped) expect(r.reason).toBe(`not checked: ${report?.failures[0]?.id} waited on a lock`);
+    await holder.query('rollback');
+  });
+}

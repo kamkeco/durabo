@@ -35,7 +35,8 @@ async function steadyClaimBuffers(e: Engine): Promise<number> {
   return claimBuffers(e);
 }
 
-test(`${WAITING.toLocaleString('en')} waiting tasks hold no leases and add nothing to a claim`, { timeout: 300_000 }, async ({ db }) => {
+test(`${WAITING.toLocaleString('en')} waiting tasks hold no leases and add nothing to a claim`, { timeout: 300_000 }, async ({ db, invariants }) => {
+  invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I3', 'I5']);
   const e = await Engine.open(db);
   for (let i = 0; i < 5; i++) await e.enqueue('q', 'job', { i });
   const empty = await steadyClaimBuffers(e);

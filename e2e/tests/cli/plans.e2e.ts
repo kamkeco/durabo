@@ -1,0 +1,77 @@
+// Plan guards for the CLI's and UI's read functions (930-940), as the hot path's tests guard its
+// statements (claims/helpers.ts, planProblems): every statement each function runs, nested ones
+// included, reaches the tables that grow with the workload by index (no sequential scan, no full
+// index scan that no LIMIT bounds, no sort over a table) and reads a bounded number of rows: at
+// most a page's scan bound (10,000 entries) or a count's cap (10,001). Each listing is checked on
+// its first page and on a page after a cursor, filtered every way it can be, over a backlog in
+// every state. RIPRESA_E2E_HEAVY=1 runs it over a 1M-row history, where a plan that grew with the
+// data would read more than the bound.
+
+import { expect, test } from '../../fixtures/index.ts';
+import { growBacklog, HEAVY, lit, planProblems, statementPlans, T0 } from '../claims/helpers.ts';
+import { claim, enqueue, WORKER_ID } from './helpers.ts';
+
+const BOUND = 10_001;
+const HISTORY = HEAVY ? 1_000_000 : 10_000;
+
+test('every read function reaches growing tables by index and reads a bounded number of rows', async ({ db, invariants }) => {
+  invariants.optOut('grows its backlog with generate_series inserts and sets states by UPDATE, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5', 'S']);
+  const s = await db.session();
+  await s.query("select ripresa_v1.put_queue('q1', '{}'), ripresa_v1.put_queue('q2', '{}')");
+  const runAt = (offset: string) => `${lit(T0)}::timestamptz ${offset} + g * interval '1 ms'`;
+  await growBacklog(s, { queue: 'q1', series: 1, state: 'succeeded', version: 1, runAt: runAt("- interval '2 days'") }, 0, HISTORY);
+  await growBacklog(s, { queue: 'q1', series: 2, state: 'ready', version: 1, runAt: runAt("- interval '1 day'"), task: 'a' }, 0, 2_000);
+  await growBacklog(s, { queue: 'q1', series: 3, state: 'ready', version: 2, runAt: runAt("- interval '1 day'"), task: 'b' }, 0, 2_000);
+  await growBacklog(s, { queue: 'q2', series: 4, state: 'scheduled', version: 1, runAt: runAt("+ interval '1 day'") }, 0, 2_000);
+  await growBacklog(s, { queue: 'q2', series: 5, state: 'waiting', version: 1, runAt: runAt("- interval '1 day'") }, 0, 2_000);
+  // Some of the history failed, was cancelled or sits in quarantine.
+  await s.query(`update ripresa.tasks set state = 'failed', error = '{"type": "Boom", "message": "x"}'
+                  where id in (select id from ripresa.tasks where queue = 'q1' and state = 'succeeded' order by id limit 300)`);
+  await s.query(`update ripresa.tasks set state = 'cancelled' where id in (select id from ripresa.tasks where queue = 'q1' and state = 'succeeded' order by id desc limit 300)`);
+  await s.query(`update ripresa.tasks set state = 'quarantined', finished_at = null, result = null
+                  where id in (select id from ripresa.tasks where queue = 'q2' and state = 'waiting' order by id limit 200)`);
+  await db.query(`select ripresa_v1.register_worker($1, '{"queues": ["q1"], "capabilities": [{"task": "a", "version": 1}]}')`, [WORKER_ID]);
+  await enqueue(db, 'q1', 'a', 3);
+  await claim(db, 'q1', 'a', 3);
+  await s.query("select * from ripresa_v1.put_schedule('nightly', '{\"cron\": \"0 3 * * *\", \"queue\": \"q1\", \"task\": \"a\"}')");
+  await s.query('analyze ripresa.tasks, ripresa.workers, ripresa.queues');
+  const [some] = (await s.query<{ id: string }>("select id from ripresa.tasks where state = 'failed' limit 1")).rows;
+
+  // Each listing, filtered every way, on its first page and after the cursor that page returned.
+  const filters: Array<[string | null, string | null, string | null]> = [
+    [null, null, null], ['q1', null, null], [null, null, 'a'],
+    [null, 'ready', null], ['q1', 'ready', null], ['q1', 'ready', 'b'], [null, 'ready', 'b'],
+    [null, 'running', null], ['q1', 'running', null],
+    [null, 'succeeded', null], ['q1', 'succeeded', null], ['q1', 'succeeded', 'job'],
+    [null, 'failed', null], ['q1', 'failed', null], [null, 'cancelled', null],
+    [null, 'scheduled', null], ['q2', 'scheduled', null], ['q2', 'waiting', 'job'], [null, 'quarantined', null], [null, 'held', null],
+  ];
+  const calls: string[] = [];
+  for (const [queue, state, task] of filters) {
+    const first = `select ripresa_v1.list_tasks(${lit(queue)}, ${lit(state)}, ${lit(task)}, null, 20)`;
+    calls.push(first);
+    const page = (await s.query<{ page: { next: unknown } }>(`${first} as page`)).rows[0]?.page;
+    if (page?.next) calls.push(`select ripresa_v1.list_tasks(${lit(queue)}, ${lit(state)}, ${lit(task)}, ${lit(JSON.stringify(page.next))}::jsonb, 20)`);
+  }
+  calls.push(
+    'select * from ripresa_v1.task_counts(null, 10000)',
+    "select * from ripresa_v1.task_counts('q1', 1000)",
+    'select ripresa_v1.list_queues(null, 50, 1000)',
+    "select ripresa_v1.list_queues('q1', 50, 1000)",
+    'select ripresa_v1.list_workers(false, 30000, null, 50)',
+    'select ripresa_v1.list_workers(true, 30000, null, 1)',
+    `select ripresa_v1.list_workers(true, 30000, '{"all": true, "key": ["2030-01-01T00:00:00.000000Z", "${WORKER_ID}"]}', 50)`,
+    'select ripresa_v1.list_schedules(null, 50)',
+    "select ripresa_v1.list_schedules('a', 50)",
+    'select * from ripresa_v1.ready_versions(30000, 100)',
+    'select * from ripresa_v1.maintenance_lag()',
+    `select ripresa_v1.task_detail(${lit(some?.id ?? null)})`,
+  );
+  const problems: string[] = [];
+  for (const sql of calls) {
+    const plans = await statementPlans(s, sql);
+    expect(plans.length, sql).toBeGreaterThan(0);
+    problems.push(...planProblems(plans, BOUND).map((p) => `${sql}: ${p}`));
+  }
+  expect(problems).toEqual([]);
+});

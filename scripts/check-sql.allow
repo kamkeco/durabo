@@ -149,3 +149,4 @@ function has_schema_privilege whether a role holds a privilege on a schema
 function has_sequence_privilege whether a role holds a privilege on a sequence
 function has_table_privilege  whether a role holds a privilege on a table
 function has_type_privilege   whether a role may use a type
+function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped)
