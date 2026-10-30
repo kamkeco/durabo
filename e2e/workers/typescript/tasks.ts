@@ -294,15 +294,18 @@ export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zo
 });
 
 /**
- * A step whose first attempt times out after 50 ms while its function never settles (epoch 1); the
+ * A step whose first attempt times out after 1 s while its function never settles (epoch 1); the
  * retry succeeds and the handler goes on with a 12 s step, renewed as usual. Later epochs are quick.
+ * Only attempt 1 times out: attempt 2 takes 200 ms before its ledger write, as on a loaded machine,
+ * and has the rest of the second (re-review 6: with 50 ms, a slow write timed attempt 2 out too).
  */
 export const timeoutRetry = app.task<Record<string, never>, string>('timeout_retry', { queue: 'stuck' }, async (ctx) => {
   await ctx.step('hangs', async ({ attempt }) => {
+    if (attempt === 2) await delay(200);
     await fx(ctx, 'hangs', `start${attempt}`, { fenced: false });
     if (ctx.epoch === 1 && attempt === 1) await new Promise(() => undefined);
     return attempt;
-  }, { timeoutMs: 50, retry: { maxAttempts: 2, delayMs: 0 } });
+  }, { timeoutMs: 1_000, retry: { maxAttempts: 2, delayMs: 0 } });
   await ctx.step('busy', async ({ signal }) => {
     await fx(ctx, 'busy', 'start', { fenced: false });
     await delay(ctx.epoch === 1 ? 12_000 : 10, undefined, { signal });

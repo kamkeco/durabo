@@ -45,6 +45,7 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     const busy = await waitForEffect(fx, id, 'busy', { phase: 'start', attempt: 1 });
 
     // The retry succeeded and the 12 s step runs, renewed; the first attempt's function still runs.
+    // Only attempt 1 times out (after 1 s): attempt 2, 200 ms slow, can't time out before its write.
     await expectStuckExit(a, /a step function still runs after its timeout, past the lease deadline it had then; exiting the process with status 70/, { timeoutMs: 15_000 });
     const hung = (await taskEffects(fx, id)).find((e) => e.effect.endsWith('/hangs') && e.phase === 'start1');
     expect((await dbNow(db)).getTime() - (hung?.at.getTime() ?? 0)).toBeLessThan(8_000); // not when busy ends
