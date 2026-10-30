@@ -10,10 +10,12 @@ task is quarantined with the difference.
 The engine calls a durable call makes (its history reads, its record writes) follow one rule when
 they fail past the worker's retries (core contract, section 6, item 19): with no answer, the
 history may hold an outcome the handler would never see, so the attempt ends without recording
-anything (``abandon``) and the error never reaches user code; refused with an SQLSTATE, nothing was
-written, the error reaches the handler, and no durable call may follow (``spend``). A record write
-runs to its end whatever cancels the handler's code meanwhile, and the cancellation is delivered
-once its outcome is known (``shielded``).
+anything (``abandon``) and the error never reaches user code; a write refused with an SQLSTATE
+wrote nothing, the error reaches the handler, and no durable call may follow (``spend``). A history
+read that fails, refused or not, didn't return what the history holds, which may be the call's
+outcome: it ends the attempt as after no answer. A record write runs to its end whatever cancels
+the handler's code meanwhile, and the cancellation is delivered once its outcome is known
+(``shielded``).
 """
 
 from __future__ import annotations
@@ -221,9 +223,9 @@ class Run:
             after = self._loaded_through
             rows = await self.read(CHECKPOINTS, (self.task_id, after, page), "checkpoints", what, seq)
             for row in rows:
-                seq = int(row["seq"])
-                self._checkpoints[seq] = Checkpoint(seq, row["kind"], row["name"], row["value"])
-                self._loaded_through = max(self._loaded_through, seq)
+                at = int(row["seq"])  # not seq: that is the durable call's, for every page it loads
+                self._checkpoints[at] = Checkpoint(at, row["kind"], row["name"], row["value"])
+                self._loaded_through = max(self._loaded_through, at)
             if len(rows) < page:
                 self._more = False
             self.lease.log(logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
@@ -552,11 +554,22 @@ class Run:
     async def read(
         self, sql: Any, params: tuple[Any, ...], call: str, what: str, seq: int | None
     ) -> list[dict[str, Any]]:
-        """An engine call that reads for ``what`` (the durable call at ``seq``): its rows. A failure
-        is handled as ``failed`` says."""
+        """An engine call that reads for ``what`` (the durable call at ``seq``): its rows. Inside a
+        durable call (``seq`` given), a failure never reaches the handler, with an answer or
+        without: a refused read wrote nothing, but it didn't return what the history holds either,
+        and that may be the call's outcome, recorded by an earlier attempt. So the attempt ends
+        without recording anything (``abandon``), as after no answer (core contract, section 6,
+        item 19 (a); review 8, N2). The worker's own reads outside durable calls (the prefetch, the
+        look-ahead after the handler returns) follow ``failed``: no handler is left to reach, so a
+        refusal fails the attempt with its error."""
         rows, failure = await self._fetch(sql, params)
         if failure is not None:
-            self.failed(failure, call, what, seq)
+            if seq is None or answerless(failure):
+                self.failed(failure, call, what, seq)
+            self.abandon(
+                f"{call} for {what} at seq {seq} failed ({describe(failure, limit=300)}), so the history, which may"
+                " hold that call's outcome, can't be read"
+            )
         return rows
 
     async def write(

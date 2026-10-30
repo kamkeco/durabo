@@ -90,6 +90,27 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     expect((await checkpoints(db, id)).map((c) => `${c.seq} ${c.kind} ${c.name}`)).toEqual(['0 step a', '1 step b', '2 sleep sleep']);
   });
 
+  // Review 8, N2: a history read refused with an SQLSTATE wrote nothing, but it didn't return what
+  // the history holds either: seq 1 holds b's result. Before, the handler caught QueryCanceled at b
+  // and returned, and the task succeeded in epoch 2 on a branch its history contradicts.
+  test('a page of the history refused with an SQLSTATE (57014) inside a durable call never reaches the handler: the attempt ends without recording anything, and the next attempt replays the stored result', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker([...WORKER, '--page', '1']);
+    const id = await enqueue(db, 'faults', 'history_return', { fault: { how: 'refused', call: 'checkpoints', epoch: 2 } });
+    await worker.waitForLine(
+      new RegExp(`task ${id}: checkpoints for step 'b' at seq 1 failed \\(QueryCanceled: .*SQLSTATE 57014.*\\), so the history, which may hold that call's outcome, can't be read; the attempt ends without recording anything`),
+      { timeoutMs: 20_000 },
+    );
+    await expireLease(db, id);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 'replayed b = charged', epoch: '3' });
+    expect(await checkpoints(db, id)).toEqual([
+      { seq: 0, kind: 'step', name: 'a', value: { ok: 1 } },
+      { seq: 1, kind: 'step', name: 'b', value: { ok: 'charged' } },
+    ]);
+    expect(await fxSummary(fx, id)).toEqual({ 'b/ran@1': 1 });
+    expect(worker.output()).not.toMatch(/leaving no record/);
+  });
+
   for (const task of ['refused', 'refused_sync']) {
     test(`a step's record refused with an SQLSTATE reaches the handler, and every later durable call of the attempt fails at once; the retry replays the step (${task})`, { timeout: 60_000 }, async ({ db, fx, python }) => {
       const worker = await python.worker(WORKER);

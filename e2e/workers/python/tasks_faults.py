@@ -199,6 +199,22 @@ async def history(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"a": a, "b": b}
 
 
+@app.task("history_return", queue="faults")
+async def history_return(ctx: Context, p: dict[str, Any]) -> str:
+    """Review 8's scenario (B): epoch 1 records steps a and b (``"charged"``) and raises, so epoch 2
+    replays them, loading a page of the history (worker.py --page 1) inside step b's call. A handler
+    that catches whatever b raises returns on that path."""
+    arm(ctx, p)
+    await ctx.step("a", lambda: 1)
+    try:
+        b = await ctx.step("b", functools.partial(_ran, ctx, "b", "charged"))
+    except Exception as exc:  # noqa: BLE001 - the reproduction's broad catch
+        return f"caught {type(exc).__name__} at b"
+    if ctx.epoch == 1:
+        raise RuntimeError("epoch 1 fails after b, so epoch 2 replays")
+    return f"replayed b = {b}"
+
+
 @app.task("refused", queue="faults")
 async def refused(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """The step's record is refused; the handler catches that, and makes another durable call."""
