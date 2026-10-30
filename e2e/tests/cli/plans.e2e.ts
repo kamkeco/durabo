@@ -14,7 +14,8 @@ import { claim, enqueue, WORKER_ID } from './helpers.ts';
 const BOUND = 10_001;
 const HISTORY = HEAVY ? 1_000_000 : 10_000;
 
-test('every read function reaches growing tables by index and reads a bounded number of rows', async ({ db }) => {
+test('every read function reaches growing tables by index and reads a bounded number of rows', async ({ db, invariants }) => {
+  invariants.optOut('grows its backlog with generate_series inserts and sets states by UPDATE, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5', 'S']);
   const s = await db.session();
   await s.query("select ripresa_v1.put_queue('q1', '{}'), ripresa_v1.put_queue('q2', '{}')");
   const runAt = (offset: string) => `${lit(T0)}::timestamptz ${offset} + g * interval '1 ms'`;
