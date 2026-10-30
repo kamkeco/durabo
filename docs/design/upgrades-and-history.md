@@ -182,9 +182,14 @@ replaces such a migration with a corrected one whose optional `replaces` member 
 checksum, and which its own checksum covers. `migrate_load` accepts it only while the recorded
 migration isn't applied and every step done or started is the same, member for member, at the same
 position in the replacement; it takes the replacement's steps for the rest, and its checksum and
-name, and keeps a row in `ripresa.migration_replacements`. An applied migration is never replaced:
-a release fixes it forward with a new migration. Only a release, which vouches for the replacement
-by naming the old checksum, repairs: no operator edits the records, and no call is added.
+name, and keeps a row in `ripresa.migration_replacements`, with the deleted steps as they were
+recorded, attempts and last errors included (review N2). A batch step with committed runs is
+neither done nor started: a replacement may change it, and its step at that position runs over the
+rows those runs changed (counting it started would leave a stuck batch unrepairable). An older
+bundle refused afterwards is told which checksum replaced its migration, and to run that later
+release's client. An applied migration is never replaced: a release fixes it forward with a new
+migration. Only a release, which vouches for the replacement by naming the old checksum, repairs: no
+operator edits the records, and no call is added.
 
 A bundle's first migration may be a **base**: no steps, and an `adopt` member describing the install
 it stands for (its protocol, and conditions that must hold). A fresh install runs `sql/ripresa` as
