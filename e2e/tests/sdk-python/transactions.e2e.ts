@@ -194,6 +194,51 @@ test.describe('python sdk: transactional steps', () => {
     expect(worker.output()).toMatch(new RegExp(`task ${id}: transactional step 'debit' committed`));
   });
 
+  // Review 7, F3: the probe begins at READ COMMITTED, whatever the session's default. Here the
+  // database's default is REPEATABLE READ (review 7's rv_probe_rr.py cases, through the SDK). At that
+  // level the probe's snapshot, taken by its first statement before it waits on the task's row lock,
+  // can't see the row the COMMIT in flight writes: before, when that COMMIT committed, the probe's
+  // call failed with 40001 and the attempt was abandoned until its lease expired. A COMMIT that fails
+  // instead (the deferred trigger raises) leaves the probe's own write in place: stored, the step
+  // didn't commit, and the handler gets the try's failure.
+  for (const outcome of ['commits', 'fails'] as const) {
+    test(`with the session's default at REPEATABLE READ, the probe settles a COMMIT that ${outcome} while its answer is lost`, { timeout: 60_000 }, async ({ db, network, python }) => {
+      await ledgerTable(db);
+      await db.query(`alter database "${db.name}" set default_transaction_isolation = 'repeatable read'`);
+      const end = outcome === 'commits' ? 'return null;' : "raise exception 'the deferred check fails';";
+      await db.query(`create function public.tx_slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); ${end} end $$`);
+      await db.query('create constraint trigger tx_slow_commit after insert on public.tx_ledger deferrable initially deferred for each row execute function public.tx_slow_commit()');
+      const proxy = await network.proxy();
+      const worker = await python.worker(WORKER);
+      const id = await enqueue(db, 'tx', 'tx_in_doubt', { url: proxy.url });
+      await waitUntil(
+        async () => ((await db.query("select 1 from pg_stat_activity where application_name = 'tx-in-doubt' and state = 'active' and query = 'COMMIT'")).length > 0 ? true : undefined),
+        "the step's COMMIT in flight",
+        { timeoutMs: 20_000, intervalMs: 10 },
+      );
+      proxy.reset();
+      proxy.pass();
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      const defaults = await db.query<{ setconfig: string[] }>(
+        'select setconfig from pg_db_role_setting where setrole = 0 and setdatabase = (select oid from pg_database where datname = current_database())',
+      );
+      expect(defaults[0]?.setconfig).toContain('default_transaction_isolation=repeatable read');
+      expect(worker.output()).toMatch(new RegExp(`task ${id}: the COMMIT of transactional step 'debit' failed with no answer`));
+      // The worker's own engine calls run at the session's level too and may retry a 40001; the
+      // probe never fails.
+      expect(worker.output()).not.toMatch(/so did the call that asks whether it committed/);
+      if (outcome === 'commits') {
+        expect(await taskRow(db, id)).toMatchObject({ result: { step: { ok: { debited: 1 } }, epoch: 1 }, epoch: '1' });
+        expect(await rows(db, id)).toEqual([{ epoch: '1', n: 1 }]);
+        expect(worker.output()).toMatch(new RegExp(`task ${id}: transactional step 'debit' committed`));
+      } else {
+        expect(await taskRow(db, id)).toMatchObject({ result: { step: { caught: expect.any(String) }, epoch: 1 }, epoch: '1' });
+        expect(await rows(db, id)).toEqual([]);
+        expect(worker.output()).toMatch(new RegExp(`task ${id}: transactional step 'debit' did not commit`));
+      }
+    });
+  }
+
   // Review 6, R6-4: whenever writing a step's record answers exists with another value than the
   // one the run acts on, the run doesn't carry on with its own. Here the handler survived the step's
   // failure, and the test stores another outcome for the step before that failure is written (as a

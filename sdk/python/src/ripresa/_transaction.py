@@ -35,14 +35,16 @@ checkpoint call is sent it waits until the transaction's outcome is known, and i
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
 import weakref
-from collections.abc import Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, cast
 
 import psycopg
+from psycopg import IsolationLevel
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -57,6 +59,34 @@ from ._work import adopt, current
 
 if TYPE_CHECKING:
     from ._run import Run
+
+
+@contextlib.asynccontextmanager
+async def _begun_at(conn: Any, level: IsolationLevel) -> AsyncGenerator[None, None]:
+    """The transactions ``conn`` begins in this block begin at ``level``: psycopg puts it in their
+    ``BEGIN``. The connection's own setting is back afterwards, while it is usable."""
+    previous = conn.isolation_level
+    if previous != level:
+        await conn.set_isolation_level(level)
+    try:
+        yield
+    finally:
+        if previous != level and conn.info.transaction_status == TransactionStatus.IDLE:
+            await conn.set_isolation_level(previous)
+
+
+@contextlib.contextmanager
+def _begun_at_sync(conn: Any, level: IsolationLevel) -> Generator[None, None, None]:
+    """``_begun_at`` for a synchronous connection."""
+    previous = conn.isolation_level
+    if previous != level:
+        conn.isolation_level = level
+    try:
+        yield
+    finally:
+        if previous != level and conn.info.transaction_status == TransactionStatus.IDLE:
+            conn.isolation_level = previous
+
 
 T = TypeVar("T")
 _MISSING = frozenset({"3F000", "42883", "42501"})  # no ripresa_v1, no such function, no access
@@ -204,7 +234,10 @@ async def probe(run: Run, seq: int, name: str, plain: JSON) -> JSON | None:
     transaction on a connection of the worker's own, rolled back. It takes the task's row lock,
     which that COMMIT holds while it is in flight, so it answers after it: ``exists``, the step
     committed (its stored value); ``stored``, it didn't (None). ``lease_lost`` stops the attempt, and
-    when the probe fails too, the attempt ends without recording anything (``Run.abandon``)."""
+    when the probe fails too, the attempt ends without recording anything (``Run.abandon``). It
+    begins at READ COMMITTED, whatever the session's default or the step's isolation: at REPEATABLE
+    READ or SERIALIZABLE its snapshot, taken before it waits, can't see the row that COMMIT writes,
+    and its call would fail with 40001 instead of answering ``exists`` (review 7, F3)."""
     pool = await run.rt.transaction_pool()
     stale = 0
     while True:
@@ -223,7 +256,7 @@ async def probe(run: Run, seq: int, name: str, plain: JSON) -> JSON | None:
 async def _probe(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[str, Any] | None:
     begun = False
     try:
-        async with conn.transaction(force_rollback=True):
+        async with _begun_at(conn, IsolationLevel.READ_COMMITTED), conn.transaction(force_rollback=True):
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)
             xact = _xact(await cur.fetchone())
@@ -471,7 +504,7 @@ def probe_sync(run: Run, call: Callable[[Coroutine[Any, Any, Any]], Any], seq: i
 def _probe_sync(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[str, Any] | None:
     begun = False
     try:
-        with conn.transaction(force_rollback=True):
+        with _begun_at_sync(conn, IsolationLevel.READ_COMMITTED), conn.transaction(force_rollback=True):
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)
             xact = _xact(cur.fetchone())
