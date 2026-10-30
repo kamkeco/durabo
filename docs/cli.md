@@ -225,9 +225,10 @@ database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a dire
 The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
 observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
 search_path, keeps to its indexes whatever the statistics say (sequential scans, bitmap scans, sorts
-and incremental sorts off), and reads at most 10,000 index entries a call, as the contract's
-"Operator reads (E19)" states; e2e/tests/cli/plans.e2e.ts guards their plans and
-e2e/tests/cli/budget.e2e.ts counts what each call reads.
+and incremental sorts off), and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
+guards their plans and e2e/tests/cli/budget.e2e.ts counts what each call reads. Their signatures,
+roles, bounds, cursors, orderings and caps are public interface, stated in the contract's
+[Operator reads (E19)](design/core-contract.md#operator-reads-e19), with who sees a task's result.
 
 | Function | Returns |
 |---|---|
