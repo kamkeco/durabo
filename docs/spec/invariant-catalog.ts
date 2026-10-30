@@ -10,7 +10,8 @@
 //   - checks that need the workbench's own records (I2 immutability, I6, I1's call log);
 //   - checks that compare with the checking session's clock (a `ready` task's run_at), which give
 //     false alarms when the scenario runs on virtual time (ripresa.fake_now) and the checker doesn't;
-//   - I7, whose tables E09 hasn't designed yet.
+//   - I7's checks that hold only while no limit was set after the running tasks' claims, or only
+//     between a free and the next claim (invariants.md, I7);
 // I2r, I3 and I8w are E06's, checked against main's E06 (merged in 7e510b7), and skipped (requires)
 // on an engine without its tables. Columns that only a later engine has (written_by, reset_epoch)
 // are read through to_jsonb, so every query also runs on the core engine.
@@ -417,6 +418,42 @@ export const INVARIANTS: readonly Invariant[] = [
     ],
     requires: ['ripresa.messages', 'ripresa.wait_results'],
     source: `${spec}#i8--whatever-the-engine-accepts-every-sdk-can-process`,
+  },
+  {
+    // E09's flow control: checks 1 to 3 of invariants.md's I7. A limit is a row of flow_keys (a
+    // queue's own, key NULL, or one key's); each of its slots is a token (flow_free) or a holder
+    // (flow_slots), and flow_owed counts the slots a lowered limit still owes. A removed limit's
+    // leftover rows (flow_removed) have no flow_keys row and are left to the flow job's sweep.
+    id: 'I7',
+    title: "flow-control slots are conserved, held only by their task's current attempt, and never over-allocated",
+    violations: [
+      `SELECT k.id AS key_id, k.queue, k.key, k.max_running, f.n AS tokens, s.n AS holders, o.n AS owed
+         FROM ripresa.flow_keys k
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_free x WHERE x.key_id = k.id) f
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+        WHERE f.n + s.n - o.n <> k.max_running
+           OR EXISTS (SELECT 1 FROM ripresa.flow_free x JOIN ripresa.flow_slots y USING (key_id, slot)
+                       WHERE x.key_id = k.id)`,
+      `SELECT s.key_id, s.slot, s.task_id, s.epoch, t.state, t.epoch AS task_epoch
+         FROM ripresa.flow_slots s
+         JOIN ripresa.flow_keys k ON k.id = s.key_id
+         LEFT JOIN ripresa.tasks t ON t.id = s.task_id
+        WHERE t.id IS NULL
+           OR t.epoch <> s.epoch
+           OR NOT (t.state IN ('running', 'waiting')
+                   OR (t.state IN ('scheduled', 'ready', 'held')
+                       AND EXISTS (SELECT 1 FROM ripresa.attempts a
+                                    WHERE a.task_id = t.id AND a.epoch = t.epoch
+                                      AND a.outcome IN ('suspended', 'waiting'))))`,
+      `SELECT k.id AS key_id, k.queue, k.key, k.max_running, s.n AS holders, o.n AS owed
+         FROM ripresa.flow_keys k
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+        WHERE s.n > k.max_running + o.n`,
+    ],
+    requires: ['ripresa.flow_keys', 'ripresa.flow_free', 'ripresa.flow_slots', 'ripresa.flow_owed', 'ripresa.tasks', 'ripresa.attempts'],
+    source: `${spec}#i7--flow-control-slots`,
   },
   {
     id: 'S',

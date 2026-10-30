@@ -27,6 +27,7 @@ async function tasks(s: pg.Client, series: number, to: number, queue: string, co
 
 test("the flow job plans every statement as index probes over grown tables, in every region of the establishing pass", { timeout: 180_000 }, async ({ db, invariants }) => {
   invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5', 'S']);
+  invariants.optOut("writes flow-control rows directly (limits, tokens, owed rows, and holders of tasks that don't exist), which neither conserve slots nor belong to attempts", ['I7']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);
@@ -160,6 +161,7 @@ test('the flow job plans its statements once: after warming up, its idle call co
 // round of calls reaches every one of them.
 test('the flow job visits at most 100 removed limits, 100 limits holding tasks and 100 owing limits a call: its idle call costs as much over 2,000 of each as over 200, and a round of calls reaches them all (review N1)', { timeout: 180_000 }, async ({ db, invariants }) => {
   invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I1', 'I5', 'S']);
+  invariants.optOut("writes flow-control rows directly (limits, tokens, owed rows, and holders of tasks that don't exist), which neither conserve slots nor belong to attempts", ['I7']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);

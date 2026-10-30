@@ -4,12 +4,13 @@
 # return rows, with no query raising. The evidence for the catalog's soundness claims
 # (docs/spec/invariants.md, "Executable form").
 #
-#   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref]
+#   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref] [flow-ref]
 #
 # Defaults: main (the engine core with the hot path, whose claim samples its times after each row
 # lock), main again for E06's workload (merged in 7e510b7; name another ref to try an E06 change), and
 # a870110, the engine core before the hot path merged, whose claim used
-# the statement's start: the negative control of the claim race (invariants.md I4). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
+# the statement's start: the negative control of the claim race (invariants.md I4), and main for flow
+# control's workload (E09; name another ref to try a flow-control change). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
 # transaction, into a fresh database of its own, dropped at the end. Server: PGHOST, PGPORT, PGUSER,
 # PGPASSWORD (default 127.0.0.1:55440, ripresa). Needs psql, node (to read the catalog) and git.
 # CATALOG names another catalog file to run instead, such as an older revision's, to see which
@@ -21,6 +22,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 core_ref=${1:-main}
 e06_ref=${2:-main}
 control_ref=${3:-a870110}
+flow_ref=${4:-main}
 export PGHOST=${PGHOST:-127.0.0.1} PGPORT=${PGPORT:-55440} PGUSER=${PGUSER:-ripresa}
 export PGPASSWORD=${PGPASSWORD:-ripresa}
 PSQL=${PSQL:-psql}
@@ -277,12 +279,42 @@ e06_workload() {
   inject 'failures above the count since the reset' I5.2 "update ripresa.tasks set failures = 2 where id = '$r'"
 }
 
+# E09: limits whose slots attempts take, keep through a sleep and a wait, and give back, and a limit
+# lowered while its slots are held, so it owes one. Each I7 check gets a corruption of its own.
+flow_workload() {
+  local t e k t2 e2 k2 q
+  sql "select * from ripresa_v1.put_queue('flow', '{\"max_running\": 2, \"max_running_per_key\": 1, \"keep_slots\": true, \"keep_slots_per_key\": true}')" >/dev/null
+  enq flow '{"concurrency_key": "a"}' >/dev/null; read -r t e k <<<"$(claim flow)"
+  enq flow '{"concurrency_key": "b"}' >/dev/null; read -r t2 e2 k2 <<<"$(claim flow)"
+  enq flow '{"concurrency_key": "a"}' >/dev/null; claim flow >/dev/null
+  legal 'two holders under a queue limit and two key limits, a third task held'
+  q=$(sql "select id from ripresa.flow_keys where queue = 'flow' and key is null")
+  inject 'a token too many' I7.1 "insert into ripresa.flow_free (key_id) values ($q)"
+  inject 'a slot both a token and a holder' I7.1 "insert into ripresa.flow_free (key_id, slot) select key_id, slot from ripresa.flow_slots where key_id = $q and task_id = '$t'"
+  inject 'a holder of another epoch' I7.2 "update ripresa.flow_slots set epoch = epoch + 1 where task_id = '$t'"
+  inject 'a holder whose task is gone' I7.2 "update ripresa.flow_slots set task_id = '00000000-0000-4000-8000-0000000000ff' where task_id = '$t2'"
+  inject 'a limit over-allocated' I7.3 "update ripresa.flow_keys set max_running = 1 where id = $q"
+  sql "select status from ripresa_v1.sleep($(lease "$t" "$e" "$k"), 0, 'nap', null, 600000)" >/dev/null
+  sql "select status from ripresa_v1.receive($(lease "$t2" "$e2" "$k2"), 0, 'recv', 'topic')" >/dev/null
+  legal 'slots kept through a sleep and a wait'
+  inject 'a kept slot of a task that ran again' I7.2 "update ripresa.attempts set outcome = 'succeeded' where task_id = '$t'"
+  sql "select * from ripresa_v1.put_queue('flow', '{\"max_running\": 1, \"max_running_per_key\": 1, \"keep_slots\": true, \"keep_slots_per_key\": true}')" >/dev/null
+  legal 'a limit lowered below its holders owes a slot'
+  inject 'a debt forgotten' I7.3 "delete from ripresa.flow_owed where key_id = $q"
+  sql "select * from ripresa_v1.send(jsonb_build_object('task_id', '$t2'::uuid), 'topic', '1')" >/dev/null
+  read -r t2 e2 k2 <<<"$(claim flow)"
+  sql "select ripresa_v1.complete($(lease "$t2" "$e2" "$k2"), '1')" >/dev/null
+  legal 'a woken task takes its kept slot over, completes and pays the debt'
+}
+
 install core "$core_ref"
 core_workload
 claim_race "post-lock claim" 0
 install e06 "$e06_ref"
 core_workload
 e06_workload
+install flow "$flow_ref"
+flow_workload
 install control "$control_ref"
 claim_race "statement-time claim (negative control)" 1 control
 
