@@ -185,6 +185,17 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   and executors the application starts itself, and tasks created while the application had
   replaced the loop's task factory (the worker installs its own again, with a warning, at the next
   claim).
+- **Long-lived objects: `with ripresa.untracked(): ...`.** Since the worker adopts every task a
+  handler's code creates, an object that a handler creates lazily and the process keeps (a
+  connection pool of your own, a client with background tasks) would belong to the first attempt
+  that used it, and its tasks would be cancelled when that attempt ends. Create it inside
+  `ripresa.untracked()`: the tasks created on the worker's loop and the jobs handed to its default
+  executor inside the block, or by the tasks started there, however deep, aren't the attempt's.
+  The SDK opens its own producer pool that way. **For long-lived infrastructure only, never for the
+  attempt's own work:** what starts inside isn't tracked, so it isn't aborted when the attempt ends,
+  the outcome doesn't wait for it, and the lease-deadline exit doesn't fence it. It can outlive the
+  lease and act beside another worker's attempt of the same task. The code inside the block is
+  still the handler's, and so are its durable calls.
 - **What runs on is fenced by ending the process.** A lease is renewed only while its attempt may go
   on: not once the attempt is aborted (a lost lease, a cancellation, a shutdown after its grace) or
   ending (see above). A step body its timeout gave up on keeps the deadline the lease had
@@ -230,7 +241,8 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   or with `stuck_handler="warn"`, `run()` returns then.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
   `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
-  one dedicated connection in the renewal thread. The producer API has its own small pool (4).
+  one dedicated connection in the renewal thread. The producer API has its own small pool (4),
+  opened on first use and kept by the process, even when a handler's enqueue opens it.
 - **Timeouts on every connection:** connect timeout, TCP keepalives, TCP user timeout and a
   statement timeout, all derived from the lease and shorter than `lease / 3` where libpq allows it
   (its connect timeout can't go below 2 s and keepalive settings are whole seconds; TCP user timeout
