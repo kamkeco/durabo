@@ -4,8 +4,9 @@ core contract, "Notifications (E07)".
 One listener session per worker, of its own: autocommit, opened with
 ``default_transaction_isolation=read committed`` in its startup options (which win over a role's or
 a database's default: S1), TCP keepalives and a user timeout, and a client-side timeout of 5 s on
-every call (S3). Nothing runs on it but ``LISTEN``, the ``wake_*`` calls and the safety poll's
-round trip; claims, ``tick``, ``ping_listener`` and the checks of step 8 run on the worker's pool.
+every call (S3). Nothing runs on it but the read of its own start time, ``LISTEN``, the ``wake_*``
+calls and the safety poll's round trip; claims, ``tick``, ``ping_listener`` and the checks of step 8
+run on the worker's pool, and so do a stopping worker's owed handovers when it has no session.
 A task reads its notifications whenever no call runs on it, so a busy worker's backend never holds
 the server's notification queue back; a call pauses it, and psycopg keeps what arrives meanwhile
 for the next read.
