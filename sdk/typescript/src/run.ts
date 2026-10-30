@@ -134,11 +134,16 @@ export class Run {
     if (flow !== null) throw flow;
   }
 
-  /** Sets the halt (the first wins) and fires the handler's AbortSignal. */
+  /**
+   * Sets the halt (the first wins) and fires the handler's AbortSignal. Its listeners, and those of
+   * the step signals made from it, are user code: they run tracked (STATUS, abort listeners are user
+   * code), however late the abort comes.
+   */
   stop(flow: ControlFlow): ControlFlow {
     if (this.halt === null) this.halt = flow;
     this.#publish();
-    if (!this.controller.signal.aborted) this.controller.abort(this.halt);
+    const halt = this.halt;
+    if (!this.controller.signal.aborted) this.track(() => this.controller.abort(halt));
     this.#notify(); // an ending waiting for work to settle stops waiting
     return this.halt;
   }
@@ -150,8 +155,11 @@ export class Run {
    */
   #abandon(why: string): void {
     if (this.#ending !== null) return;
-    this.#ending = new Abandoned(this.taskId, `task ${this.taskId}: ${why}; the work it started is aborted`);
-    this.#work.abort(this.#ending); // the handler's own signal is spared: it waits for the ending
+    const ending = new Abandoned(this.taskId, `task ${this.taskId}: ${why}; the work it started is aborted`);
+    this.#ending = ending;
+    // The handler's own signal is spared: it waits for the ending. The step signals' listeners run
+    // tracked, even with no step function left running (see stop).
+    this.track(() => this.#work.abort(ending));
     this.#publish();
   }
 
@@ -252,15 +260,27 @@ export class Run {
    * abandoned.
    */
   track<T>(fn: () => T): T {
-    this.#live += 1;
-    this.#publish();
+    this.enter();
     try {
       return fn();
     } finally {
-      this.#live -= 1;
-      this.#publish();
-      this.#notify();
+      this.leave();
     }
+  }
+
+  /**
+   * Counts user code that isn't the run's own as running for it until leave(): the application's
+   * logger, which blocks every run of the worker while it runs (Worker.asUserCode).
+   */
+  enter(): void {
+    this.#live += 1;
+    this.#publish();
+  }
+
+  leave(): void {
+    this.#live -= 1;
+    this.#publish();
+    this.#notify();
   }
 
   /**

@@ -1,10 +1,10 @@
 // Histories the engine returns in an unexpected form: a sleep checkpoint without a wake time, and a
 // put_checkpoint that reports `stored` without the stored value.
 
-import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect, wrapClaim } from './support.ts';
+import { expect } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, test, waitForEffect, wrapClaim } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
+const WORKER = ['--queues', 'flow', '--lease', '10000', '--poll', '100'];
 
 test.describe('typescript sdk: unexpected histories', () => {
   test('step failures replay as native errors, and those JSON would change (-0, getters, shared objects) are StepErrors on both runs', { timeout: 60_000 }, async ({ db, fx, typescript }) => {

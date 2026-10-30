@@ -289,7 +289,7 @@ export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zo
 
 /**
  * A step whose first attempt times out after 50 ms while its function never settles (epoch 1); the
- * retry succeeds and the handler goes on with a 6 s step, renewed as usual. Later epochs are quick.
+ * retry succeeds and the handler goes on with a 12 s step, renewed as usual. Later epochs are quick.
  */
 export const timeoutRetry = app.task<Record<string, never>, string>('timeout_retry', { queue: 'stuck' }, async (ctx) => {
   await ctx.step('hangs', async ({ attempt }) => {
@@ -299,7 +299,7 @@ export const timeoutRetry = app.task<Record<string, never>, string>('timeout_ret
   }, { timeoutMs: 50, retry: { maxAttempts: 2, delayMs: 0 } });
   await ctx.step('busy', async ({ signal }) => {
     await fx(ctx, 'busy', 'start', { fenced: false });
-    await delay(ctx.epoch === 1 ? 6_000 : 10, undefined, { signal });
+    await delay(ctx.epoch === 1 ? 12_000 : 10, undefined, { signal });
     return 1;
   });
   return 'done';
