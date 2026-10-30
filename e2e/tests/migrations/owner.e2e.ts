@@ -28,6 +28,9 @@ const CALLS = [
   "select ripresa.migrate_failed(2, 1, 'x')",
   'select * from ripresa.migrate_plan()',
   'select ripresa.migration_finish()',
+  // The internal helpers that change state check too (review N4).
+  'select ripresa.migration_step_for(2, 1)',
+  'select ripresa.migration_step_finish(2, 1, false)',
 ];
 
 test('every migrate_* function refuses a role that isn\'t the owner, even one granted every privilege on them (review F12)', async ({ db }) => {

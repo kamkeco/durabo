@@ -50,7 +50,7 @@ test('an install from before E17 is adopted as the base once 970 to 974 have run
     const protocol = await sqlError(migrate(client));
     expect([protocol?.code, protocol?.message]).toEqual([
       '55000',
-      'migrate_adopt: migration 1 adopts an install of protocol 1; this one was installed with protocol 2 and speaks up to 1',
+      'migrate_adopt failed: 55000: migrate_adopt: migration 1 adopts an install of protocol 1; this one was installed with protocol 2 and speaks up to 1',
     ]);
     await s.query('update ripresa.installation set protocol = 1');
     const strict = releaseBundle();
@@ -61,7 +61,7 @@ test('an install from before E17 is adopted as the base once 970 to 974 have run
     const requires = await sqlError(migrate({ ...client, bundle: JSON.stringify(strict) }));
     expect([requires?.code, requires?.message]).toEqual([
       '55000',
-      'migrate_adopt: this install isn\'t the one migration 1 describes: {"relation": "ripresa.e17_not_there"} doesn\'t hold',
+      'migrate_adopt failed: 55000: migrate_adopt: this install isn\'t the one migration 1 describes: {"relation": "ripresa.e17_not_there"} doesn\'t hold',
     ]);
     expect((await s.query('select * from ripresa.migrations')).rows).toEqual([]);
 

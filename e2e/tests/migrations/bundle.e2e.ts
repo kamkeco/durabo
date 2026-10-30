@@ -65,7 +65,7 @@ test('a checksum is mandatory and covers the whole migration: a bundle edited wi
   (unsummed.migrations[1]?.steps as Record<string, unknown>[])[0]!.statement = 'alter table ripresa.tasks add column pwned int';
   for (const dryRun of [true, false]) {
     const error = await failure(db, unsummed, dryRun);
-    expect([error?.code, error?.message]).toEqual(['22023', 'migration 2: checksum: the SHA-256 its release computed, 64 hex digits; every migration of format 1 has one']);
+    expect([error?.code, error?.message]).toEqual(['22023', 'migrate_load failed: 22023: migration 2: checksum: the SHA-256 its release computed, 64 hex digits; every migration of format 1 has one']);
   }
   // Edited under its checksum: any member, the name and the version included.
   for (const edit of [
@@ -76,7 +76,7 @@ test('a checksum is mandatory and covers the whole migration: a bundle edited wi
     edit(tampered.migrations[1]!);
     const error = await failure(db, tampered, true);
     expect(error?.code).toBe('22023');
-    expect(error?.message).toMatch(/^migration 2: the bundle says checksum [0-9a-f]{64}, its content hashes to [0-9a-f]{64}: the bundle is damaged$/);
+    expect(error?.message).toMatch(/^migrate_load failed: 22023: migration 2: the bundle says checksum [0-9a-f]{64}, its content hashes to [0-9a-f]{64}: the bundle is damaged$/);
   }
   expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
 
@@ -86,22 +86,33 @@ test('a checksum is mandatory and covers the whole migration: a bundle edited wi
   const other = await bundleWith(db, [{ name: 'bucket column', steps: [{ ...COLUMN, lock_budget_ms: 200 }, FINISH] }]);
   const error = await failure(db, other);
   expect(error?.code).toBe('22023');
-  expect(error?.message).toMatch(/^migration 2 \(bucket column\) is recorded here with checksum [0-9a-f]{64}; this bundle's is [0-9a-f]{64}: this database was installed or migrated from a different bundle$/);
+  expect(error?.message).toMatch(
+    /^migrate_load failed: 22023: migration 2 \(bucket column\) is recorded here with checksum [0-9a-f]{64}; this bundle's is [0-9a-f]{64}: this database was installed or migrated from a different bundle$/,
+  );
 });
 
 test('a bundle that isn\'t format 1, a step with members format 1 doesn\'t have, a nontx step without its cleanup, and a step that blocks writes but isn\'t a tx step are refused', async ({ db }) => {
   const cases: [string, (b: Bundle) => void, string][] = [
-    ['format 2', (b) => (b.format = 2), 'migrations: bundle format 2; this engine reads format 1'],
-    ['unknown step member', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.retries = 3), 'migration 2: step 1: unknown members retries (bundle format 1)'],
-    ['nontx without cleanup', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.kind = 'nontx'), 'migration 2: step 1: a nontx step needs cleanup'],
-    ['no finish', (b) => (b.migrations[1]!.steps as unknown[]).pop(), 'migration 2: step 1: the last step of every migration is a tx step running exactly select ripresa.migration_finish()'],
-    ['a blocking lock without a budget', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.lock_budget_ms = 0), 'migration 2: step 1: lock_budget_ms: an integer from 0 to 60000, at least 1 for a lock that blocks writes'],
+    // migrate_adopt reads the bundle's envelope first; migrate_load reads every migration.
+    ['format 2', (b) => (b.format = 2), 'migrate_adopt failed: 22023: migrations: bundle format 2; this engine reads format 1'],
+    ['unknown step member', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.retries = 3), 'migrate_load failed: 22023: migration 2: step 1: unknown members retries (bundle format 1)'],
+    ['nontx without cleanup', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.kind = 'nontx'), 'migrate_load failed: 22023: migration 2: step 1: a nontx step needs cleanup'],
+    [
+      'no finish',
+      (b) => (b.migrations[1]!.steps as unknown[]).pop(),
+      'migrate_load failed: 22023: migration 2: step 1: the last step of every migration is a tx step running exactly select ripresa.migration_finish()',
+    ],
+    [
+      'a blocking lock without a budget',
+      (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.lock_budget_ms = 0),
+      'migrate_load failed: 22023: migration 2: step 1: lock_budget_ms: an integer from 0 to 60000, at least 1 for a lock that blocks writes',
+    ],
     // Review R4: lock_timeout bounds the wait for the lock, not the hold, and a batch's report
     // needs its row count, so it can't go in one message with its statement.
     [
       'a batch that blocks writes',
       (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.kind = 'batch'),
-      'migration 2: step 1: locks: a step whose lock blocks writes (ShareLock and stronger) is a tx step, a catalog-only change whose statement, migrate_done and COMMIT the client sends in one message',
+      'migrate_load failed: 22023: migration 2: step 1: locks: a step whose lock blocks writes (ShareLock and stronger) is a tx step, a catalog-only change whose statement, migrate_done and COMMIT the client sends in one message',
     ],
   ];
   for (const [label, edit, message] of cases) {
@@ -126,10 +137,10 @@ test('conditions and estimates name Ripresa\'s objects schema-qualified, never t
     const bundle = await bundleWith(db, [{ name: 'unqualified', steps: [{ ...COLUMN, verify }, FINISH] }]);
     const error = await failure(db, bundle, true);
     expect({ verify, code: error?.code }).toEqual({ verify, code: '22023' });
-    expect(error?.message ?? '').toMatch(/^migration 2: step 1: verify: [a-z_]+: .*in ripresa or ripresa_v1$/);
+    expect(error?.message ?? '').toMatch(/^migrate_load failed: 22023: migration 2: step 1: verify: [a-z_]+: .*in ripresa or ripresa_v1$/);
   }
   const estimate = await bundleWith(db, [{ name: 'unqualified', steps: [{ ...COLUMN, estimate: { rows_of: 'tasks', us_per_row: 1 } }, FINISH] }]);
-  expect((await failure(db, estimate, true))?.message).toBe('migration 2: step 1: estimate: rows_of names a table as schema.name, in ripresa or ripresa_v1');
+  expect((await failure(db, estimate, true))?.message).toBe('migrate_load failed: 22023: migration 2: step 1: estimate: rows_of names a table as schema.name, in ripresa or ripresa_v1');
 });
 
 test('a bundle must reach the database\'s next migration, and an older client leaves a newer bundle\'s unfinished migration alone', async ({ db }) => {
@@ -138,7 +149,7 @@ test('a bundle must reach the database\'s next migration, and an older client le
   const three = { version: 3, name: 'three', steps: [COLUMN, FINISH] };
   ahead.migrations.push({ ...three, checksum: await checksum(db, three) });
   expect((await failure(db, ahead))?.message).toBe(
-    'this database is at version 1 and the bundle\'s next migration is 3: migrate it with an older release first',
+    'migrate_load failed: 22023: this database is at version 1 and the bundle\'s next migration is 3: migrate it with an older release first',
   );
 
   // A newer bundle's migration that stopped half way (its check fails), then the release bundle.
@@ -152,7 +163,7 @@ test('a bundle must reach the database\'s next migration, and an older client le
   const older = await failure(db, releaseBundle());
   expect([older?.code, older?.message]).toEqual([
     '55000',
-    'migration 2 (gated) was registered by a newer bundle and isn\'t finished: finish it with the client of the release that ships it',
+    'migrate_load failed: 55000: migration 2 (gated) was registered by a newer bundle and isn\'t finished: finish it with the client of the release that ships it',
   ]);
 
   // Finished, the newer migration is just newer: the older client has nothing to run.

@@ -123,6 +123,20 @@ const sqlstate = (error: unknown): string | undefined => {
   return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
 };
 
+/**
+ * One of the loop's calls outside a step: a failure with a SQLSTATE stops the run, naming the call,
+ * the SQLSTATE and the message (contract, "The loop", call 6); without one the connection is gone.
+ */
+async function call<T>(name: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    const code = sqlstate(error);
+    if (error instanceof MigrationError || code === undefined) throw error;
+    throw new MigrationError(`${name} failed: ${code}: ${(error as Error).message}`, code);
+  }
+}
+
 async function status(client: pg.Client, sql: string, values: readonly unknown[]): Promise<string> {
   return (await client.query<{ status: string }>(sql, [...values])).rows[0]!.status;
 }
@@ -269,24 +283,26 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
     await client.query("set client_connection_check_interval = '1s'");
     log(`machinery ${await machinery(client)}`);
     await hook('lock', client);
-    await takeLock(client, options, log);
+    await call('migrate_lock', () => takeLock(client, options, log));
     if (options.dryRun) await client.query('begin');
     await hook('adopt', client);
-    const adopt = await status(client, 'select ripresa.migrate_adopt($1::jsonb) as status', [options.bundle]);
+    const adopt = await call('migrate_adopt', () => status(client, 'select ripresa.migrate_adopt($1::jsonb) as status', [options.bundle]));
     if (adopt === 'adopted') log('adopted the install as the bundle\'s base migration');
     await hook('load', client);
-    const loaded = (await client.query<LoadRow>('select * from ripresa.migrate_load($1::jsonb)', [options.bundle])).rows;
+    const loaded = await call('migrate_load', async () => (await client.query<LoadRow>('select * from ripresa.migrate_load($1::jsonb)', [options.bundle])).rows);
     log(`bundle: ${loaded.map((m) => `${m.version} ${m.status}`).join(', ')}`);
     if (options.dryRun) {
-      const plan = (await client.query<PlanRow>('select * from ripresa.migrate_plan()')).rows;
-      const version = (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v;
+      const plan = await call('migrate_plan', async () => (await client.query<PlanRow>('select * from ripresa.migrate_plan()')).rows);
+      const version = await call('schema_version', async () => (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v);
       await client.query('rollback');
-      return { adopt, loaded, plan, events, schemaVersion: version };
+      // A ROLLBACK leaves session-level locks held: the lock goes now, not when the session ends.
+        await call('migrate_unlock', () => client.query('select ripresa.migrate_unlock()'));
+        return { adopt, loaded, plan, events, schemaVersion: version };
     }
-    let retries = 0;
-    for (;;) {
+      let retries = 0;
+      for (;;) {
       await hook('next', client);
-      const row = (await client.query<NextRow>('select * from ripresa.migrate_next()')).rows[0];
+      const row = await call('migrate_next', async () => (await client.query<NextRow>('select * from ripresa.migrate_next()')).rows[0]);
       if (row === undefined) break;
       const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
       const t0 = performance.now();
@@ -303,8 +319,15 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
         try {
           await hook('failed', client, row);
           await status(client, 'select ripresa.migrate_failed($1, $2, $3) as status', [row.version, row.step, message]);
-        } catch {
-          throw error;
+        } catch (failure) {
+          // migrate_failed itself failed: stop, naming it; the connection gone: nothing to report.
+          const failed = sqlstate(failure);
+          if (failed === undefined) throw error;
+          throw new MigrationError(
+            `migrate_failed failed: ${failed}: ${(failure as Error).message}, reporting migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}): ${message}`,
+            failed,
+            row,
+          );
         }
         if (RETRYABLE.has(code) && retries < (options.maxRetries ?? 20)) {
           const pause = Math.min((options.backoffMs ?? 200) * 2 ** retries, 5_000) * (0.5 + Math.random());
@@ -316,8 +339,8 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
         throw new MigrationError(`migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}) failed: ${message}`, code, row);
       }
     }
-    const version = (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v;
-    await client.query('select ripresa.migrate_unlock()');
+    const version = await call('schema_version', async () => (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v);
+    await call('migrate_unlock', () => client.query('select ripresa.migrate_unlock()'));
     return { adopt, loaded, plan: [], events, schemaVersion: version };
   } finally {
     await Promise.race([client.end().catch(() => {}), sleep(2_000)]);

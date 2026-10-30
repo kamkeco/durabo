@@ -25,7 +25,8 @@ language sql stable
 set search_path = pg_catalog, pg_temp
 as $$ select coalesce(max(m.version), 0) from ripresa.migrations as m where m.applied_at is not null $$;
 
--- A step a client reports on, locked; it must be the next one.
+-- A step a client reports on, locked; it must be the next one. Like every function here that
+-- changes something, it checks the owner and the lock itself (review N4), though its callers do.
 create function ripresa.migration_step_for(p_version int, p_step int) returns ripresa.migration_steps
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -33,6 +34,8 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
   select * into s from ripresa.migration_steps as x where x.version = p_version and x.step = p_step for update;
   if not found then
     raise exception using errcode = '22023', message = format('migrations: migration %s has no step %s', p_version, p_step);
@@ -46,12 +49,15 @@ begin
   return s;
 end $$;
 
--- Records a step done, and its migration applied with its last step: done or applied.
+-- Records a step done, and its migration applied with its last step: done or applied. It checks
+-- the owner and the lock itself (review N4).
 create function ripresa.migration_step_finish(p_version int, p_step int, p_attempt boolean) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
 as $$
 begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
   update ripresa.migration_steps as s
   set done_at = clock_timestamp(), attempts = s.attempts + case when p_attempt then 1 else 0 end
   where s.version = p_version and s.step = p_step;
@@ -199,9 +205,11 @@ begin
 end $$;
 
 -- After a nontx step's cleanup ran to its end. A cleanup that completes the step must leave its
--- postcondition holding: the step is done. One that undoes it leaves the step not started, and
--- migrate_next checks the postcondition again before it hands the statement out. Returns done,
--- applied or undone.
+-- postcondition holding: the step is done. One that undoes it must leave the step's cleanup_if,
+-- when it has one, false: nothing left for the cleanup (review N3), so a cleanup that did nothing
+-- (a wrong name, IF EXISTS over a typo) never hands the statement out over the partial effect. It
+-- leaves the step not started, and migrate_next checks the postcondition again before it hands
+-- the statement out. Returns done, applied or undone.
 create function ripresa.migrate_cleaned(p_version int, p_step int) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -225,6 +233,11 @@ begin
     end if;
     return ripresa.migration_step_finish(p_version, p_step, false);
   end if;
+  if s.cleanup_if is not null and ripresa.migration_condition_holds(s.cleanup_if) then
+    raise exception using errcode = '55000', message = format(
+      'migration %s step %s: its cleanup undoes it, but its cleanup_if %s still holds after it: the cleanup didn''t '
+      'remove what the interrupted run left', p_version, p_step, s.cleanup_if);
+  end if;
   update ripresa.migration_steps as x set started_at = null where x.version = p_version and x.step = p_step;
   return 'undone';
 end $$;
@@ -247,9 +260,12 @@ begin
   return 'recorded';
 end $$;
 
--- The dry run: every step not done, in order, with what migrate_next would do with it now (run,
--- cleanup, or done: its postcondition holds already), the lock it declares, its lock budget (null
--- when its lock lets writes through), its timeouts, a rough duration, and its history.
+-- The dry run: every step not done, in order, with what migrate_next would do with it now: for the
+-- first, run, cleanup, or done (its postcondition holds already); for every later one, run, since
+-- its postcondition is read only once the steps before it have run (review N1: today's catalogs
+-- say little about a step whose tables an earlier step creates). Then the lock it declares, its
+-- lock budget (null when its lock lets writes through), its timeouts, a rough duration, and its
+-- history.
 create function ripresa.migrate_plan()
 returns table (version int, step int, kind text, next text, locks text, lock_budget_ms int, lock_timeout_ms int,
                statement_timeout_ms int, estimate_ms bigint, attempts int, cleanups int, last_error text, statement text)
@@ -257,11 +273,15 @@ language plpgsql stable
 set search_path = pg_catalog, pg_temp
 as $$
 #variable_conflict use_column
+declare
+  v_first record;
 begin
   perform ripresa.migration_owner_check();
+  select x.version, x.step into v_first from ripresa.migration_steps as x where x.done_at is null order by x.version, x.step limit 1;
   return query
   select s.version, s.step, s.kind,
-         case when s.kind = 'nontx' and ripresa.migration_condition_holds(s.verify) then 'done'
+         case when s.version <> v_first.version or s.step <> v_first.step then 'run'
+              when s.kind = 'nontx' and ripresa.migration_condition_holds(s.verify) then 'done'
               when s.started_at is not null and (s.cleanup_if is null or ripresa.migration_condition_holds(s.cleanup_if)) then 'cleanup'
               else 'run' end,
          s.locks, case when ripresa.migration_blocks_writes(s.locks) then s.lock_budget_ms end,

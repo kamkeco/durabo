@@ -10,6 +10,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
 import { uniqueApplicationName } from '../../support/sessions.ts';
+import { sqlError } from '../security/helpers.ts';
 import { FINISH, MIGRATE_SCRIPT, bundleFile, bundleWith, gone, indexState, steps, waitingOn } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
@@ -137,6 +138,50 @@ test('a client killed while its cleanup\'s DROP INDEX CONCURRENTLY waits leaves 
   } finally {
     file.cleanup();
   }
+});
+
+test('the dry run reads only the first step not done from the catalogs, and detached needs the partition: a detach after the step that creates its tables shows run (review N1)', async ({ db }) => {
+  const create: Step = { kind: 'tx', statement: PARTITIONS, locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 };
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'partitions, then detach b1', steps: [create, DETACH, FINISH] }]));
+  // Neither table exists yet: nothing is detached.
+  expect((await db.one<{ v: boolean }>('select ripresa.migration_condition_holds($1::jsonb) as v', [JSON.stringify(DETACH.verify)])).v).toBe(false);
+  const dry = await migrate({ url: db.directUrl, bundle, dryRun: true });
+  expect(dry.plan.map((s) => `${s.step} ${s.next}`)).toEqual(['1 run', '2 run', '3 run']);
+  const run = await migrate({ url: db.directUrl, bundle });
+  expect(outcome(run.events)).toEqual(['1 run done', '2 run done', '3 run applied']);
+  expect(await partition(db)).toBe('detached');
+});
+
+test('an undoing cleanup that leaves its cleanup_if true is refused, so the statement never runs again over what the interrupted run left (review N3)', async ({ db }) => {
+  await db.query('create table ripresa.e17_dups (k int); insert into ripresa.e17_dups values (1), (1)');
+  const unique: Step = {
+    kind: 'nontx',
+    statement: 'create unique index concurrently e17_dups_k on ripresa.e17_dups (k)',
+    verify: { index_valid: 'ripresa.e17_dups_k' },
+    // A typo: the cleanup drops nothing.
+    cleanup: 'drop index concurrently if exists ripresa.e17_dups_kk',
+    cleanup_effect: 'undoes',
+    cleanup_if: { relation: 'ripresa.e17_dups_k' },
+    locks: 'ShareUpdateExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 60_000,
+  };
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'unique k', steps: [unique, FINISH] }]));
+  // The build meets duplicates and fails, leaving an invalid index; the step stays started.
+  expect((await sqlError(migrate({ url: db.directUrl, bundle })))?.code).toBe('23505');
+  expect(await indexState(db, 'ripresa.e17_dups_k')).toBe('invalid');
+  // The cleanup runs to its end and leaves the invalid index: refused, and the step still started,
+  // where the first build ran CREATE INDEX again over it ("already exists").
+  const second = await sqlError(migrate({ url: db.directUrl, bundle }));
+  expect([second?.code, second?.message]).toEqual([
+    '55000',
+    'migration 2 step 1 (nontx, cleanup) failed: 55000: migration 2 step 1: its cleanup undoes it, but its cleanup_if ' +
+      '{"relation": "ripresa.e17_dups_k"} still holds after it: the cleanup didn\'t remove what the interrupted run left',
+  ]);
+  expect(await steps(db, 2)).toEqual([
+    { step: 1, started: true, done: false, attempts: 1, cleanups: 0 },
+    { step: 2, started: false, done: false, attempts: 0, cleanups: 0 },
+  ]);
 });
 
 test('a DETACH CONCURRENTLY interrupted before its first transaction committed runs again without its cleanup (cleanup_if)', async ({ db }) => {

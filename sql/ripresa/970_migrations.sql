@@ -139,7 +139,7 @@ $$;
 --   {"column": ["s.table", "col"]}, {"no_column": [...]}  a column exists, or not
 --   {"function": "s.name(argtypes)"}, {"no_function": ...} a function exists, or not; argtypes as
 --                                                        ripresa.signature_of writes them
---   {"detached": ["s.parent", "s.child"]}                child isn't a partition of parent (any longer)
+--   {"detached": ["s.parent", "s.child"]}                child exists and isn't a partition of parent (any longer)
 --   {"detach_pending": ["s.parent", "s.child"]}          child's DETACH ... CONCURRENTLY began and wasn't finished
 -- Every name is schema-qualified, in ripresa or ripresa_v1, and only objects the schema's owner owns
 -- count: another role's object of that name is as good as none (review R2).
@@ -213,8 +213,11 @@ begin
       where n.nspname = v_fn[1] and p.proname = v_fn[3] and p.proowner = n.nspowner
         and ripresa.signature_of(p.oid) = v_fn[2]);
   when 'detached' then
-    return not exists (select 1 from pg_inherits as i
-                       where i.inhparent = ripresa.migration_relation(v_arg ->> 0)
+    -- The partition must exist (review N1): before the step that creates both tables has run,
+      -- nothing is detached.
+      return ripresa.migration_relation(v_arg ->> 1) is not null
+         and not exists (select 1 from pg_inherits as i
+                         where i.inhparent = ripresa.migration_relation(v_arg ->> 0)
                          and i.inhrelid = ripresa.migration_relation(v_arg ->> 1));
   when 'detach_pending' then
     return exists (select 1 from pg_inherits as i

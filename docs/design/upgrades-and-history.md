@@ -123,17 +123,23 @@ logging) is the same in Python, TypeScript and the CLI:
 connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s
 machinery_version()                 -- 42883: an install from before E17 (below)
 migrate_lock(): acquired; held: show the holder and the advice, ask again each second
+  (takeover, held by your login role: set role none; end it; set role to the owner; ask again)
 migrate_adopt(bundle)               -- adopted, or not needed
-migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress, registered
+migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress,
+                                    -- replaced, registered
 loop: row := migrate_next(); stop when none
   tx/batch/check run: begin; migrate_begin; set local lock_timeout, statement_timeout; run;
-                      migrate_done(rows); commit (batch: again while it answers again)
+                      migrate_done(rows); commit (batch: again while it answers again;
+                      a lock that blocks writes: run, migrate_done and commit in one message)
   nontx run:          migrate_started; set lock_timeout, statement_timeout; run; reset; migrate_done
   cleanup:            set lock_timeout, statement_timeout; run; reset; migrate_cleaned
   on any error: roll back, reset, migrate_failed;
     on 55P03, 40001, 40P01: back off (0.2 s doubling to 5 s, jittered), then migrate_next again
+      (at most 20 in a row; a step reported resets the count)
     on anything else: stop with the step, its SQLSTATE and message
+a call outside a step fails: stop with the call, its SQLSTATE and message
 schema_version(); migrate_unlock()
+-- every call, statement and cleanup on the one session that holds the lock
 ```
 
 The client never reruns a statement itself: after a retried error it asks `migrate_next`, which
@@ -325,11 +331,13 @@ rises only in a major release. An SDK supports a range of its own, and on every 
 ### Dry runs
 
 `migrate_plan()` lists every step not yet done: its kind, what `migrate_next` would do with it now
-(run it, clean up first, or record it done), its declared lock, its lock budget (none for a lock
+(for the first, run it, clean up first, or record it done; for every later one, run it, since its
+postcondition is read only once the steps before it have run: review N1 found a detach shown done
+before the step creating its tables had run), its declared lock, its lock budget (none for a lock
 that lets writes through) and `lock_timeout`, its `statement_timeout`, an estimated duration from
 the planner's row counts, and its attempts, cleanups and last error so far. The CLI's
 `ripresa migrate --dry-run` takes the lock, then adopts and loads the bundle in a transaction it
-rolls back, so a dry run writes nothing. The upgrade guide (Done-when 4) prints each release's plan
+rolls back, so a dry run writes nothing, and releases the lock after (a `ROLLBACK` doesn't). The upgrade guide (Done-when 4) prints each release's plan
 against a reference dataset.
 
 ### Alternatives rejected

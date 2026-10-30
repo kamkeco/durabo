@@ -94,18 +94,18 @@ test('a replacement is refused when it changes a step done or started here, does
   const kept = 'a replacement keeps every step done or started as it is';
   // A done step changed (its budget), and a started one (its statement).
   const done = await refusal({ name: 'gated column', replaces: [broken.sum], steps: [{ ...COLUMN, lock_budget_ms: 200 }, build, gate('select 1'), FINISH] });
-  expect(done).toEqual(['55000', `migration 2 (gated column): this bundle's replacement (checksum ${done[2]}) changes step 1, which is done here: ${kept}`, done[2]]);
+  expect(done).toEqual(['55000', `migrate_load failed: 55000: migration 2 (gated column): this bundle's replacement (checksum ${done[2]}) changes step 1, which is done here: ${kept}`, done[2]]);
   const started = await refusal({
     name: 'gated column',
     replaces: [broken.sum],
     steps: [COLUMN, { ...build, statement: 'create index concurrently e17_tasks_probe on ripresa.tasks (id)' }, gate('select 1'), FINISH],
   });
-  expect(started).toEqual(['55000', `migration 2 (gated column): this bundle's replacement (checksum ${started[2]}) changes step 2, which is started here: ${kept}`, started[2]]);
+  expect(started).toEqual(['55000', `migrate_load failed: 55000: migration 2 (gated column): this bundle's replacement (checksum ${started[2]}) changes step 2, which is started here: ${kept}`, started[2]]);
   // A checksum it doesn't replace.
   const other = await refusal({ name: 'gated column', replaces: ['0'.repeat(64)], steps: [COLUMN, build, gate('select 1'), FINISH] });
   expect(other).toEqual([
     '22023',
-    `migration 2 (gated column) is recorded here with checksum ${broken.sum}; this bundle's is ${other[2]}, whose replaces doesn't list it: ` +
+    `migrate_load failed: 22023: migration 2 (gated column) is recorded here with checksum ${broken.sum}; this bundle's is ${other[2]}, whose replaces doesn't list it: ` +
       'this database was installed or migrated from a different bundle',
     other[2],
   ]);
@@ -119,7 +119,7 @@ test('a replacement is refused when it changes a step done or started here, does
   const applied = await refusal({ name: 'gated column', replaces: [broken.sum, fixed.sum], steps: [COLUMN, build, gate('select 2'), FINISH] });
   expect(applied).toEqual([
     '55000',
-    `migration 2 (gated column) is applied here with checksum ${fixed.sum}, which this bundle's (${applied[2]}) replaces: an applied migration is never ` +
+    `migrate_load failed: 55000: migration 2 (gated column) is applied here with checksum ${fixed.sum}, which this bundle's (${applied[2]}) replaces: an applied migration is never ` +
       'replaced; a release fixes it forward with a new migration',
     applied[2],
   ]);
