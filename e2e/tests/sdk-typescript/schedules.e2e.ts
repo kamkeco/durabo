@@ -55,4 +55,66 @@ test.describe('typescript sdk: schedules (E10)', () => {
     expect(r.byName).toEqual({ name: 'ValueProfileError', message: 'queue: is required with a task given by its name' });
     expect(await db.one("select count(*)::int as n from ripresa.schedules where name = 'x'")).toEqual({ n: 0 });
   });
+
+  test('a definition with every field, by interval and by cron: each stored value is the one sent, field by field, and calls on a client roll back with its transaction', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const r = lastJson((await typescript.run('producer.ts', ['schedules-full'])).stdout);
+    expect([r.every, r.cron]).toMatchObject([{ name: 'every_field', status: 'created' }, { name: 'cron_field', status: 'created' }]);
+    const stored = async (name: string): Promise<Record<string, unknown>> => (await db.one<{ spec: Record<string, unknown> }>('select spec from ripresa.schedules where name = $1', [name])).spec;
+
+    const every = await stored('every_field');
+    expect(Object.keys(every).sort()).toEqual(['anchor', 'catch_up_max', 'every_ms', 'grace_ms', 'missed', 'options', 'overlap', 'payload', 'queue', 'task', 'time_zone']);
+    expect(every.every_ms).toBe(90_000);
+    expect(every.anchor).toBe('2029-12-31T23:00:30.000000Z'); // 00:00:30+01:00, in UTC
+    expect(every.time_zone).toBe('Europe/Rome');
+    expect(every.missed).toBe('catch_up');
+    expect(every.catch_up_max).toBe(7);
+    expect(every.grace_ms).toBe(5_000);
+    expect(every.overlap).toBe('queue_one');
+    expect(every.task).toBe('stamped');
+    expect(every.queue).toBe('stamps'); // the definition's
+    expect(every.payload).toEqual({ at: '2030-05-06T07:08:09.010Z', n: 4, v: 1 }); // through its codec
+    const options = every.options as Record<string, unknown>;
+    expect(Object.keys(options).sort()).toEqual(['deadlines', 'handler_version', 'headers', 'max_attempts', 'priority', 'retry']);
+    expect(options.priority).toBe(-3);
+    expect(options.max_attempts).toBe(9);
+    expect(options.retry).toEqual({ kind: 'exponential', base_ms: 250, factor: 3, max_ms: 60_000, jitter: 0.25 });
+    expect(options.handler_version).toBe(3); // the definition's version
+    expect(options.headers).toEqual({ traceparent: '00-abc-01', tenant: 't1' });
+    expect(options.deadlines).toEqual({ start_ms: 1_000, run_ms: 2_000, progress_ms: 3_000, total_ms: 4_000 });
+
+    const cron = await stored('cron_field');
+    expect(Object.keys(cron).sort()).toEqual(['cron', 'grace_ms', 'missed', 'options', 'overlap', 'payload', 'queue', 'task', 'time_zone']);
+    expect(cron.cron).toBe('*/15 9-17 * * mon-fri');
+    expect(cron.time_zone).toBe('America/New_York');
+    expect(cron.missed).toBe('skip');
+    expect(cron.grace_ms).toBe(120_000);
+    expect(cron.overlap).toBe('skip');
+    expect([cron.task, cron.queue]).toEqual(['elsewhere', 'other']);
+    expect(cron.payload).toEqual({ raw: [1, 'two', null] });
+    expect(cron.options).toEqual({ priority: 7, max_attempts: 2, retry: { kind: 'fixed', delay_ms: 1_500 }, handler_version: 4, headers: { a: 'b' }, deadlines: { total_ms: 86_400_000 } });
+
+    // schedule(): the same values in putSchedule's shape; put back, each is unchanged.
+    expect(r.every_field_spec).toEqual({
+      everyMs: 90_000, anchor: '2029-12-31T23:00:30.000000Z', timeZone: 'Europe/Rome', missed: 'catch_up', catchUpMax: 7, graceMs: 5_000, overlap: 'queue_one',
+      task: 'stamped', queue: 'stamps', payload: { at: '2030-05-06T07:08:09.010Z', n: 4, v: 1 },
+      options: {
+        priority: -3, maxAttempts: 9, retry: { kind: 'exponential', baseMs: 250, factor: 3, maxMs: 60_000, jitter: 0.25 }, handlerVersion: 3,
+        headers: { traceparent: '00-abc-01', tenant: 't1' }, deadlines: { startMs: 1_000, runMs: 2_000, progressMs: 3_000, totalMs: 4_000 },
+      },
+    });
+    expect(r.cron_field_spec).toEqual({
+      cron: '*/15 9-17 * * mon-fri', timeZone: 'America/New_York', missed: 'skip', graceMs: 120_000, overlap: 'skip', task: 'elsewhere', queue: 'other',
+      payload: { raw: [1, 'two', null] },
+      options: { priority: 7, maxAttempts: 2, retry: { kind: 'fixed', delayMs: 1_500 }, handlerVersion: 4, headers: { a: 'b' }, deadlines: { totalMs: 86_400_000 } },
+    });
+    expect([r.every_field_again, r.cron_field_again]).toMatchObject([{ status: 'unchanged' }, { status: 'unchanged' }]);
+
+    // On a client, in its transaction: seen there, gone with the rollback; a rolled-back delete keeps the schedule.
+    expect(r.putInTx).toMatchObject({ name: 'rolled_back', status: 'created' });
+    expect(r.reconcileInTx).toMatchObject([{ name: 'tx_a', status: 'created' }]);
+    expect([r.seenInTx, r.seenAfter]).toEqual([2, 0]);
+    expect([r.deleteInTx, r.goneInTx, r.keptAfter]).toEqual(['deleted', 0, 'cron_field']);
+    expect(await db.one("select count(*)::int as n from ripresa.schedules where name in ('rolled_back', 'tx_a')")).toEqual({ n: 0 });
+    expect(await db.one("select count(*)::int as n from ripresa.audit where details ->> 'schedule' = 'cron_field' and action like '%delete%'")).toEqual({ n: 0 });
+  });
 });

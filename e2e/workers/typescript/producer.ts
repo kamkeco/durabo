@@ -3,6 +3,7 @@
 //   node producer.ts rollback|commit|profile|shapes|sqlstates|many|results|migrate|url-settings
 //   node producer.ts send <task id> <topic> <payload json> [times]
 //   node producer.ts schedules
+//   node producer.ts schedules-full
 
 import pg from 'pg';
 
@@ -310,6 +311,80 @@ async function schedules(): Promise<void> {
   out(r);
 }
 
+/** A task whose codec stores its Date as ISO text, with a tag: a schedule stores the encoded payload. */
+const stamped = app.task<{ at: Date; n: number }, null>('stamped', {
+  queue: 'stamps',
+  version: 3,
+  codec: {
+    encode: (p) => ({ at: p.at.toISOString(), n: p.n, v: 1 }),
+    decode: (json) => {
+      const j = json as { at: string; n: number };
+      return { at: new Date(j.at), n: j.n };
+    },
+  },
+}, () => null);
+
+/**
+ * Review 7's N4: a definition with every field, by interval and by cron; what schedule() returns and
+ * putting it back; then putSchedule, reconcileSchedules and deleteSchedule on a client, rolled back.
+ */
+async function schedulesFull(): Promise<void> {
+  const every = {
+    everyMs: 90_000,
+    anchor: '2030-01-01T00:00:30+01:00',
+    timeZone: 'Europe/Rome',
+    missed: 'catch_up',
+    catchUpMax: 7,
+    graceMs: 5_000,
+    overlap: 'queue_one',
+    task: stamped,
+    payload: { at: new Date('2030-05-06T07:08:09.010Z'), n: 4 },
+    options: {
+      priority: -3,
+      maxAttempts: 9,
+      retry: { kind: 'exponential', baseMs: 250, factor: 3, maxMs: 60_000, jitter: 0.25 },
+      headers: { traceparent: '00-abc-01', tenant: 't1' },
+      deadlines: { startMs: 1_000, runMs: 2_000, progressMs: 3_000, totalMs: 4_000 },
+    },
+  } as const;
+  const cron = {
+    cron: '*/15 9-17 * * mon-fri',
+    timeZone: 'America/New_York',
+    missed: 'skip',
+    graceMs: 120_000,
+    overlap: 'skip',
+    task: 'elsewhere',
+    queue: 'other',
+    payload: { raw: [1, 'two', null] },
+    options: { priority: 7, maxAttempts: 2, retry: { kind: 'fixed', delayMs: 1_500 }, handlerVersion: 4, headers: { a: 'b' }, deadlines: { totalMs: 86_400_000 } },
+  } as const;
+  const r: Record<string, unknown> = {};
+  r.every = await app.putSchedule('every_field', every);
+  r.cron = await app.putSchedule('cron_field', cron);
+  for (const name of ['every_field', 'cron_field']) {
+    const spec = (await app.schedule(name))?.spec ?? null;
+    r[`${name}_spec`] = spec;
+    r[`${name}_again`] = spec === null ? null : await app.putSchedule(name, spec);
+  }
+  const client = new pg.Client(app.url);
+  await client.connect();
+  const count = async (names: string[]): Promise<number> =>
+    (await client.query<{ n: number }>('select count(*)::int as n from ripresa.schedules where name = any($1)', [names])).rows[0]?.n ?? -1;
+  await client.query('begin');
+  r.putInTx = await app.putSchedule('rolled_back', cron, { client });
+  r.reconcileInTx = await app.reconcileSchedules('tx_owner', { tx_a: every }, { client });
+  r.seenInTx = await count(['rolled_back', 'tx_a']);
+  await client.query('rollback');
+  r.seenAfter = await count(['rolled_back', 'tx_a']);
+  await client.query('begin');
+  r.deleteInTx = await app.deleteSchedule('cron_field', { client, reason: 'rolled back' });
+  r.goneInTx = await count(['cron_field']);
+  await client.query('rollback');
+  r.keptAfter = (await app.schedule('cron_field'))?.name ?? null;
+  await client.end();
+  out(r);
+}
+
 const commands: Record<string, () => Promise<void>> = {
   quoted,
   rollback: () => inTransaction('rollback'),
@@ -323,6 +398,7 @@ const commands: Record<string, () => Promise<void>> = {
   'url-settings': urlSettings,
   send,
   schedules,
+  'schedules-full': schedulesFull,
 };
 const run = command === undefined ? undefined : commands[command];
 if (run === undefined) {
