@@ -246,7 +246,10 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   once, since nothing would renew or fence its leases any more; **1** when the faulthandler backstop
   ended it (C code held the GIL past the deadline). The watchdog itself never logs: its
   messages go through a queue to a logging thread, so a log handler that blocks or raises can't
-  hold it.
+  hold it. Your log handlers are user code: while one runs for a record of an attempt (the
+  renewer's records included, for every attempt its renew call is for), it counts as that attempt's
+  running code, so one that blocks holding up renewals ends the process at the local lease deadline
+  (70).
 - **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
   `ValueProfileError` or a `CodecError`), reported as an error object with its type, message,
   module and as much of its traceback as fits. Reports never fail: NUL and lone surrogates become

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import faulthandler
 import json
+import logging
 import os
 import queue
 import socket
@@ -316,6 +317,25 @@ class Lease:
             if work is not None:
                 self.end(work)
 
+    @staticmethod
+    def log_all(leases: list[Lease], level: int, message: str, *args: Any) -> None:
+        """Logs one record about several attempts' leases (a renew call's): while the application's
+        log handlers run for it, they are a piece of each of those attempts, as for ``log``. The
+        renewer's own records go through here, so a handler that blocks on one, holding up
+        renewals, is fenced by the lease-deadline exit like any user code of those attempts."""
+        if not wlog.isEnabledFor(level):
+            return
+        tracked: list[tuple[Lease, Work]] = []
+        for lease in leases:
+            work = lease._track()
+            if work is not None:
+                tracked.append((lease, work))
+        try:
+            wlog.log(level, message, *args, stacklevel=2)
+        finally:
+            for lease, work in tracked:
+                lease.end(work)
+
     def _track(self) -> Work | None:
         """A piece for an application callback the worker calls about this attempt, started under
         the keeper's arm lock unless the attempt is no longer the worker's (see ``log``)."""
@@ -442,16 +462,20 @@ class Keeper:
             if not leases:
                 next_at = time.monotonic() + min(self._interval, 0.2)
                 continue
+            # The renewer's records are events of the attempts it renews (Lease.log_all).
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
                 failures += 1
-                wlog.warning("lease renewal failed (attempt %d): %s; reconnecting", failures, describe(exc))
-                self._drop()
+                Lease.log_all(
+                    leases, logging.WARNING, "lease renewal failed (attempt %d): %s; reconnecting", failures,
+                    describe(exc),
+                )  # fmt: skip
+                self._drop(leases)
                 next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
                 continue
             if failures:
-                wlog.warning("lease renewal recovered after %d failed attempts", failures)
+                Lease.log_all(leases, logging.WARNING, "lease renewal recovered after %d failed attempts", failures)
                 failures = 0
             self._apply(leases, rows, sent)
             self._rearm(wait=False)  # the backstop moves on with the deadlines
@@ -459,7 +483,7 @@ class Keeper:
 
     def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
         """One renew call; also returns when it was sent, after any reconnection."""
-        conn = self._connection()
+        conn = self._connection(leases)
         payload = json.dumps(
             [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
         )
@@ -491,7 +515,7 @@ class Keeper:
                 self._on_abort(lease)
                 lease.log(30, "lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
 
-    def _connection(self) -> psycopg.Connection[Any]:
+    def _connection(self, leases: list[Lease]) -> psycopg.Connection[Any]:
         """The renewal connection, opened at the first renewal and after a failure. Each opening
         is logged with its backend pid: the renewer's report that it is working."""
         if self._conn is None or self._conn.closed:
@@ -499,19 +523,19 @@ class Keeper:
             pid = self._conn.info.backend_pid
             if self._dropped:
                 self._dropped = False
-                wlog.warning("renewal connection re-established (backend pid %d)", pid)
+                Lease.log_all(leases, logging.WARNING, "renewal connection re-established (backend pid %d)", pid)
             else:
-                wlog.info("lease renewal connected (backend pid %d)", pid)
+                Lease.log_all(leases, logging.INFO, "lease renewal connected (backend pid %d)", pid)
         return self._conn
 
-    def _drop(self) -> None:
+    def _drop(self, leases: list[Lease]) -> None:
         conn, self._conn = self._conn, None
         self._dropped = True
         if conn is not None:
             try:
                 conn.close()
             except Exception as exc:  # noqa: BLE001 - the connection is already broken
-                wlog.debug("closing the broken renewal connection: %s", describe(exc))
+                Lease.log_all(leases, logging.DEBUG, "closing the broken renewal connection: %s", describe(exc))
 
     # -- the watchdog --------------------------------------------------------------------------
 

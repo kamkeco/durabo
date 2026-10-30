@@ -322,6 +322,23 @@ test.describe('python sdk: user callbacks', () => {
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
   });
+
+  // The renewer's own records (its connection, its failures and reconnections) are events of the
+  // attempts it renews, logged through Lease.log like R6-2's retries. Here the application's handler
+  // blocks on the renewer's first record, "lease renewal connected", so the renewer hangs in it and
+  // no lease is renewed. Before, the record was logged untracked: the watchdog aborted the handler at
+  // 2/3 of the lease, the handler ended, nothing of the attempt seemed to run, and the process went
+  // on with a renewer that wouldn't come back for 30 s.
+  test('a log handler that blocks on a renewer record ends the process at the local lease deadline (70)', { timeout: 90_000 }, async ({ db, python }) => {
+    const args = ['--queues', 'work', '--lease', '6', '--concurrency', '1', '--poll', '0.1'];
+    const a = await python.worker([...args, '--slow-log', 'lease renewal connected'], { name: 'worker-a' });
+    const id = await enqueue(db, 'work', 'pause', { secs: 30 });
+    await a.waitForLine(/slow log handler: blocking 30 s on a record of _connection/, { timeoutMs: 30_000 });
+    const status = await a.waitForExit({ timeoutMs: 20_000 });
+    expect(status.code).toBe(EXIT_STUCK_HANDLER);
+    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
+    expect(a.output()).not.toMatch(/slow log handler: returned/);
+  });
 });
 
 test.describe('python sdk: payload decoding', () => {
