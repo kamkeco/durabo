@@ -689,12 +689,13 @@ Isolation levels: under `READ COMMITTED` (the default) every statement reads the
 A step may have a reconcile function, for an effect outside the database: once the step has started without recording a result (the process died, the lease was lost, its function raised), later tries run the reconcile function instead of starting over. It finds out what became of the effect, typically by asking the external API with the step's idempotency key, and returns the step's result, or makes the effect after all.
 
 - Such a step takes two consecutive sequence numbers when called: `n` for the step and `n + 1` for its marker, together, so no other call takes a number between them.
-- The marker is a step checkpoint at `n + 1`, named `ripresa:started`, with the value `{"ok": {"step": "<the step's name>", "epoch": <the epoch of the attempt that started it>}}`, written with `put_checkpoint` before the step's function first runs.
+- The marker is a step checkpoint at `n + 1`, named `ripresa:started`, with the value `{"ok": {"step": "<the step's name>", "epoch": <JSON number>}}`, written with `put_checkpoint` before the step's function first runs. `epoch` is the epoch of the attempt that started the step, written as a JSON number, never as a string, even where the driver returns `bigint` as text (node-postgres does).
+- Readers check only `step`: a marker is a value `{"ok": {...}}` whose object has `step`, a string equal to the step's name. `epoch` is for people reading the history; no SDK compares it, requires it or checks its type, so a marker that another SDK, or an older version, wrote with another `epoch` is still the step's marker.
 - Running it, the SDK looks up `n` and then `n + 1`, and replays both (so a handler that returns doesn't leave them unreplayed):
   - `n` holds the step's result: replay it; neither function runs;
   - otherwise `n + 1` holds a marker whose `step` is this name: the step started before; run the reconcile function instead of the step's function, and checkpoint its outcome at `n` as the step's;
   - otherwise `n + 1` is empty: write the marker, then run the step's function;
-  - `n + 1` holds anything else (another kind or name, or a marker for another step): nondeterminism.
+  - `n + 1` holds anything else (another kind or name, a value that isn't a marker, or a marker for another step): nondeterminism.
 - Once the marker is written, every later try of the step runs the reconcile function, an in-process retry (`max_attempts`) included.
 - Both functions take no arguments and see the same idempotency key, `n`'s.
 

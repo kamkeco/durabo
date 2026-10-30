@@ -275,6 +275,27 @@ test.describe('python sdk: idempotency keys and started markers', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'charge/effect@1': 1, 'after/done@1': 1 });
   });
 
+  // Review 6, R6-6 (core contract, "Started markers and reconcile functions"): the marker's epoch is
+  // a JSON number, and readers check only its step. The SDK writes a number; a marker that another
+  // SDK wrote with a string epoch (node-postgres returns bigint as text) is still the step's marker,
+  // so the reconcile function runs instead of the step's function.
+  test("a started marker's epoch is a JSON number, and readers check only its step: a marker with a string epoch still runs the reconcile function", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const written = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
+    const foreign = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
+    await db.query(
+      `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 1, 'step', 'ripresa:started', '{"ok": {"step": "charge", "epoch": "1"}}', 1, clock_timestamp())`,
+      [foreign],
+    );
+    await python.worker(WORKER);
+    for (const id of [written, foreign]) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const epochType = async (id: string) => (await db.one<{ type: string }>("select jsonb_typeof(value #> '{ok,epoch}') as type from ripresa.checkpoints where task_id = $1 and seq = 1", [id])).type;
+    expect(await epochType(written)).toBe('number');
+    expect(await epochType(foreign)).toBe('string');
+    const key = `${foreign}:0:charge`;
+    expect(await taskRow(db, foreign)).toMatchObject({ result: { result: `found ${key}`, after: 1, epoch: 2 }, epoch: '2' });
+    expect(await fxSummary(fx, foreign)).toEqual({ 'charge/reconcile@1': 1, 'after/done@1': 1 });
+  });
+
   test('a sync handler reconciles the same way', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'tx', 'reconciled_sync', {});
