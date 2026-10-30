@@ -234,7 +234,7 @@ Everything in this section is an SDK rule. The engine can't see a worker's user 
 **Connections**
 
 1. On every new connection, call `hello` first, with the SDK's protocol: it raises `RP002` on a mismatch and keeps nothing in the session, so it works through any pooler (section 5, **Every client**). On start, `register_worker`.
-2. Every call binds its values as parameters (the extended protocol), never as literals in the SQL text. Every connection has socket, keepalive and statement timeouts shorter than `lease_ms / 3`.
+2. Every call binds its values as parameters (the extended protocol), never as literals in the SQL text. Every connection has socket, keepalive and statement timeouts shorter than `lease_ms / 3`, except the listener session, which holds no lease and sits idle between calls: it has the keepalives, user timeout and 5 s client-side call timeout of [wake-arming.md](wake-arming.md) section 7, and no statement timeout.
 
 **Claiming**
 
