@@ -159,6 +159,10 @@ as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 -- commit or abort and rolled back with a subtransaction, like the queued decision itself
 -- (PostgreSQL drops the deferred trigger events of a subtransaction that rolls back). Its name is
 -- a literal, as scripts/check-sql.mjs requires of every setting a function reads or changes.
+--   The entries follow the transaction's id, pg_current_xact_id() (the top-level transaction's,
+-- in a subtransaction too): '7342,orders=3,'. A value with any other prefix counts as empty. Any
+-- role may set the placeholder setting, at session level too, so without the prefix a session's
+-- own 'set ripresa.wake_marks = ...' could skip the decisions of every transaction it runs (N-1).
 
 -- True until this transaction has marked the queue with its shard's decision, and while that
 -- decision's notify is suppressed (the entry is ',<queue>!<shard>,' then). The wake triggers'
@@ -166,7 +170,10 @@ as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 -- cost no function call and no lookup of the shard.
 create function ripresa.wake_undecided(p_queue text) returns boolean
 language sql stable
-as $$ select strpos(coalesce(current_setting('ripresa.wake_marks', true), ''), ',' || p_queue || '=') = 0 $$;
+as $$
+  select not starts_with(coalesce(current_setting('ripresa.wake_marks', true), ''), pg_current_xact_id()::text || ',')
+      or strpos(coalesce(current_setting('ripresa.wake_marks', true), ''), ',' || p_queue || '=') = 0
+$$;
 
 -- Whether notifications of a kind ('wake' or 'results') go out for a queue now; for the
 -- installation alone when p_queue is NULL.
@@ -201,11 +208,15 @@ create function ripresa.wake_queue(p_queue text) returns boolean
 language plpgsql
 as $$
 declare
+  v_xact text := pg_current_xact_id()::text;
   v_marks text := coalesce(current_setting('ripresa.wake_marks', true), '');
   v_shard int := ripresa.wake_assign(p_queue);
   v_on text := '=' || v_shard::text || ',';
   v_quiet text := '!' || v_shard::text || ',';
 begin
+  if not starts_with(v_marks, v_xact || ',') then
+    v_marks := v_xact;  -- another transaction's marks, or a session's own setting: none
+  end if;
   if strpos(v_marks, v_quiet) > 0 then
     if pg_notification_queue_usage() < ripresa.notify_queue_limit() then
       v_marks := replace(v_marks, v_quiet, v_on);
@@ -239,8 +250,9 @@ end $$;
 -- wrote the row, and no client role may use the ripresa schema. So it calls only pg_catalog, with
 -- the protocol's constants written out, lock_space() (1380536402) and wake_arm_key (1000 +
 -- shard), and reads the shard from its queue's entry in ripresa.wake_marks, which wake_queue wrote
--- from the stored shard as the row was written. An entry it can't find or read (the transaction
--- rewrote the setting itself) decides nothing. e2e/tests/notify/shards.e2e.ts checks the constants
+-- from the stored shard as the row was written, after this transaction's id. Marks of another
+-- transaction, or an entry it can't find or read (the transaction rewrote the setting itself after
+-- its rows), decide nothing. e2e/tests/notify/shards.e2e.ts checks the constants
 -- and the shards against lock_space() and the stored ones. Its search_path is pinned, so a
 -- session's own functions can't stand in for pg_catalog's.
 create function ripresa.notify_ready() returns trigger
@@ -254,6 +266,9 @@ declare
   v_shard text;
   v_quiet boolean;
 begin
+  if not starts_with(v_marks, pg_current_xact_id()::text || ',') then
+    return null;
+  end if;
   if not v_notify then
     v_at := strpos(v_marks, ',' || new.queue || '!');
   end if;
@@ -306,6 +321,9 @@ declare
   v_shard text;
   v_quiet boolean;
 begin
+  if not starts_with(v_marks, pg_current_xact_id()::text || ',') then
+    return null;
+  end if;
   if not v_notify then
     v_at := strpos(v_marks, ',' || new.name || '!');
   end if;

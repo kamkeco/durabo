@@ -93,6 +93,29 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   expect(await covered.release()).toEqual([]);
 });
 
+test("N-1: marks a session sets itself skip none of its decisions: ripresa.wake_marks counts only after its transaction's id", async ({ db }) => {
+  const e = await Engine.open(db);
+  await e.putQueue('q7', {});
+  const channel = (await wakeChannels(db, ['q7'])).get('q7') ?? '';
+  const s = shardOf(channel) ?? -1;
+  const listener = await Listener.open(db, [channel]);
+  // The review's probe H, in every shape a mark has had (round 3's per shard, round 4's per queue,
+  // and another transaction's id before it), set at session level.
+  const earlier = (await e.one<{ x: string }>('select pg_current_xact_id()::text as x')).x;
+  for (const marks of [`,${s},`, `,q7=${s},`, `${earlier},q7=${s},`]) {
+    await e.query("select set_config('ripresa.wake_marks', $1, false)", [marks]);
+    await e.enqueue('q7', 'job', { marks });
+    expect(await listener.drain(e.client), marks).toEqual([{ channel, payload: '' }]);
+  }
+  // Set in the transaction before its first row, with another transaction's id, too.
+  await e.query('begin');
+  await e.query("select set_config('ripresa.wake_marks', $1, true)", [`${earlier},q7=${s},`]);
+  await e.enqueue('q7', 'job', {});
+  await e.query('commit');
+  expect(await listener.drain(e.client)).toEqual([{ channel, payload: '' }]);
+  await e.query('reset ripresa.wake_marks');
+});
+
 test('a producer holds its shard key from its decision to its end, and a rollback sends nothing', async ({ db }) => {
   const e = await Engine.open(db);
   const channel = (await wakeChannels(db, ['q'])).get('q') ?? '';

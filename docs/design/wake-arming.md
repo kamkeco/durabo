@@ -137,7 +137,10 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
    subtransaction rolls back together with the decision it queued; the queue's later rows skip it,
    and another queue of `s` joins the decision already queued. A row of a queue whose wake-ups are
    off queues and marks nothing, so its later rows ask again (a switch turned on mid-transaction,
-   or another queue of the shard with its switch on, still gets the decision).
+   or another queue of the shard with its switch on, still gets the decision). The marks follow
+   the transaction's id (`pg_current_xact_id()`, the top-level transaction's), and a value with any
+   other prefix counts as none: any role may set the placeholder setting, at session level too,
+   and a value it set itself would otherwise skip the decisions of every transaction it runs (N-1).
 2. **Decide, as late as possible:** in a deferred constraint trigger, which runs just before
    commit, `pg_try_advisory_xact_lock_shared(ripresa.lock_space(), 1000 + s)`; false:
    `pg_notify('ripresa_wake_<s>', '')`. Deciding in an immediate trigger is equally safe (the model
