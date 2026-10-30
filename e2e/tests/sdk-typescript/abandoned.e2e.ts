@@ -39,12 +39,33 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
+  test('a timed-out step whose function never settles, then a sleep: the sleep waits for it (nothing aborted) without renewing the lease for it, so the attempt ends by the lease deadline even with stuckHandler warn', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(4000, '--stuck', 'warn'), { name: 'ts-zombie-sleep' });
+    const id = await enqueue(db, 'stuck', 'timeout_zombie', { sleep: true });
+    await waitForEffect(fx, id, 'caught', { attempt: 1 });
+
+    // The sleep waits only for the given-up function: the lease isn't renewed for it.
+    await sleep(300);
+    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await sleep(1_600); // more than a renewal interval (lease / 3)
+    const second = (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0];
+    if (second !== undefined) expect(second.expires_at.getTime()).toBe(first.expires_at.getTime());
+
+    // The lease runs out and the task runs again; the timeout the handler survived was recorded.
+    await typescript.worker(stuck(HEALTHY_LEASE), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'suspended' }, { epoch: 3, outcome: 'succeeded' }]);
+    expect(await fxSummary(fx, id)).toEqual({ 'hangs/start@1': 1, 'caught/done@1': 1, 'caught/done@2': 1, 'caught/done@3': 1 });
+    expect(a.running).toBe(true); // stuckHandler warn: no exit
+  });
+
   test("a timed-out step's function gets the lease deadline it had then, though the handler's later work keeps renewing", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(4000), { name: 'ts-given-up' });
     const id = await enqueue(db, 'stuck', 'timeout_retry', {});
     const busy = await waitForEffect(fx, id, 'busy', { phase: 'start', attempt: 1 });
 
     // The retry succeeded and the 12 s step runs, renewed; the first attempt's function still runs.
+    // Only attempt 1 times out (after 1 s): attempt 2, 200 ms slow, can't time out before its write.
     await expectStuckExit(a, /a step function still runs after its timeout, past the lease deadline it had then; exiting the process with status 70/, { timeoutMs: 15_000 });
     const hung = (await taskEffects(fx, id)).find((e) => e.effect.endsWith('/hangs') && e.phase === 'start1');
     expect((await dbNow(db)).getTime() - (hung?.at.getTime() ?? 0)).toBeLessThan(8_000); // not when busy ends
@@ -195,6 +216,35 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('quarantined');
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'lost' }, { epoch: 3, outcome: 'quarantined' }]);
     expect(existsSync(`${marker}.late`)).toBe(false);
+  });
+
+  test("the App's logger is user code too: one spinning on an idle producer connection's failure while an outcome is written ends the process before a takeover", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    // Re-review 6, S1: the app's producer pool logged that failure untracked, so the lease thread
+    // saw no user code: it kept the process up while the logger ran on past the lease.
+    const proxy = await network.proxy();
+    const dir = mkdtempSync(join(tmpdir(), 'ripresa-app-logger-'));
+    const [marker, go] = [join(dir, 'started'), join(dir, 'go')];
+    const spin = JSON.stringify({ match: 'an idle producer connection failed', ms: 12_000, marker });
+    // The worker has no logger of its own: it uses the app's (connect's `logger`), as the producer pool does.
+    const a = await typescript.worker(stuck(4000), { name: 'ts-app-logger', env: { RIPRESA_DSN: proxy.url, E2E_APP_SPIN_LOG: spin } });
+    const id = await enqueue(db, 'stuck', 'producer_then_wait', { go });
+    await waitForEffect(fx, id, 'handler', { phase: 'start', attempt: 1 });
+    // The handler returns once its outcome can't be written (blackholed), then every connection is
+    // reset: the producer pool's idle one fails, and the app's logger spins on its record.
+    proxy.blackhole();
+    writeFileSync(go, 'go');
+    await waitForEffect(fx, id, 'handler', { phase: 'returning', attempt: 1 });
+    await sleep(200);
+    proxy.reset();
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+
+    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    proxy.pass();
+    await typescript.worker(stuck(HEALTHY_LEASE), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/start@1': 1, 'handler/returning@1': 1, 'handler/start@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
   test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
