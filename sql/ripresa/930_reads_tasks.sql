@@ -5,7 +5,8 @@
 -- when that bound stops it before it has p_limit rows, it returns what it found and a cursor to go
 -- on from. A count stops at its cap and says so (capped), until E18's incremental metrics exist.
 -- Like tick's (contract section 8), the planner settings keep every statement on its index
--- whatever the statistics say. Observers and administrators call these (960_roles.sql).
+-- whatever the statistics say; incremental sorts are off too, or a partial index on fewer columns
+-- would be read and sorted. Observers and administrators call these (960_roles.sql).
 
 -- The states operators list by queue that have no queue-led index of their own (tasks_ready,
 -- tasks_finished and the running set serve the others). No ready or running task is in it, so
@@ -30,6 +31,7 @@ set jit = off
 set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
+set enable_incremental_sort = off
 as $$
 #variable_conflict use_column
 declare

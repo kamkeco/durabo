@@ -26,6 +26,7 @@ set jit = off
 set enable_seqscan = off
 set enable_bitmapscan = off
 set enable_sort = off
+set enable_incremental_sort = off
 as $$
 declare
   v_listing jsonb := jsonb_build_object('state', p_state, 'queue', p_queue, 'task', p_task);
