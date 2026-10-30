@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { app, fx } from './tasks.ts';
 
-import { type Child, NonRetryableError, rethrowControlFlow, TaskBoundError } from '../../../sdk/typescript/src/index.ts';
+import { type Child, type Context, NonRetryableError, rethrowControlFlow, TaskBoundError } from '../../../sdk/typescript/src/index.ts';
 
 interface Kid {
   readonly n: number;
@@ -140,6 +140,48 @@ export const again = app.task<Again, unknown>('again', { queue: 'waits' }, async
   const child = await ctx.spawn(kid, { n: p.n });
   if (p.n + 1 < (p.upto ?? 3)) await ctx.continueAsNew({ ...p, n: p.n + 1, keys: [...p.keys, key] });
   return { keys: [...p.keys, key], run: ctx.run, received: received.outcome, created: child.created };
+});
+
+/** A step of `ms` that records `<name>/start` and `<name>/done`, and returns 1. */
+function slowStep(ctx: Context, name: string, ms: number): Promise<number> {
+  return ctx.step(name, async ({ signal }) => {
+    await fx(ctx, name, 'start', { fenced: false });
+    await delay(ms, undefined, { signal });
+    await fx(ctx, name, 'done', { fenced: false });
+    return 1;
+  });
+}
+
+/** Review 7's `rv_concurrent`: a 300 ms step beside a receive with a timeout of 0, which resolves at once. */
+export const rvConcurrent = app.task<Record<string, never>, unknown>('rv_concurrent', { queue: 'waits' }, async (ctx) => {
+  const [s, r] = await Promise.all([slowStep(ctx, 'slow', 300), ctx.receive('none', { timeoutMs: 0 })]);
+  return { s, r };
+});
+
+/** A 300 ms step beside a sleep, which suspends the run: the step finishes and is recorded first. */
+export const sleepBeside = app.task<Record<string, never>, unknown>('sleep_beside', { queue: 'waits' }, async (ctx) => {
+  const [s] = await Promise.all([slowStep(ctx, 'slow', 300), ctx.sleep(10)]);
+  return s;
+});
+
+/**
+ * A step made while a receive on `go` is in flight: it runs once the receive is answered, after the
+ * replay if it suspends. A rejection of the step is recorded as `held/done`, with its name, and rethrown.
+ */
+export const heldStep = app.task<Record<string, never>, unknown>('held_step', { queue: 'waits' }, async (ctx) => {
+  const [r, s] = await Promise.allSettled([ctx.receive<string>('go'), ctx.step('after', () => fx(ctx, 'after'))]);
+  if (s.status === 'rejected') {
+    await fx(ctx, 'held', 'done', { fenced: false, detail: (s.reason as Error).name });
+    throw s.reason;
+  }
+  if (r.status === 'rejected') throw r.reason;
+  return { r: r.value.value, s: s.value };
+});
+
+/** Two concurrent receives, on `a` then `b`: made one after the other, in seq order. */
+export const twoReceives = app.task<Record<string, never>, unknown>('two_receives', { queue: 'waits' }, async (ctx) => {
+  const [a, b] = await Promise.all([ctx.receive<string>('a'), ctx.receive<string>('b')]);
+  return [a.value, b.value];
 });
 
 /**

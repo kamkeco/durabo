@@ -59,8 +59,10 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     const kids = await children(db, id);
     expect((await taskRow(db, id)).result).toEqual({ outcome: 'value', index: 1, child: { taskId: kids[1]?.id, state: 'succeeded', result: 4 } });
-    writeFileSync(hold, 'go'); // the loser finishes too; the winner stays recorded
-    await expect.poll(async () => (await children(db, id))[0]?.state, { timeout: 20_000 }).toBe('succeeded');
+    // The loser finishes too, or the cascade cancels it first (its parent is final: section
+    // "Waits, mailboxes and child workflows (E06)", Ownership); either way the winner stays recorded.
+    writeFileSync(hold, 'go');
+    await expect.poll(async () => (await children(db, id))[0]?.state, { timeout: 20_000 }).toMatch(/^(succeeded|cancelled)$/);
     expect((await db.query('select idx, child_id::text as child from ripresa.wait_results where task_id = $1', [id]))).toEqual([{ idx: 1, child: kids[1]?.id }]);
   });
 

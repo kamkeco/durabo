@@ -277,9 +277,10 @@ export const stubborn = app.task<{ spinMs?: number }, string>('stubborn', { queu
 
 /**
  * A step that times out after 50 ms while its function never settles and ignores its signal (epoch
- * 1); the handler catches the timeout and returns 1. Later attempts' functions return at once.
+ * 1); the handler catches the timeout and returns 1 (with `sleep`, after a sleep of 10 ms). Later
+ * attempts' functions return at once.
  */
-export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zombie', { queue: 'stuck' }, async (ctx) => {
+export const timeoutZombie = app.task<{ sleep?: boolean }, number>('timeout_zombie', { queue: 'stuck' }, async (ctx, p) => {
   try {
     await ctx.step('hangs', async () => {
       await fx(ctx, 'hangs', 'start', { fenced: false });
@@ -290,6 +291,7 @@ export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zo
     rethrowControlFlow(err);
     await fx(ctx, 'caught', 'done', { fenced: false, detail: (err as Error).name });
   }
+  if (p.sleep === true) await ctx.sleep(10);
   return 1;
 });
 
@@ -365,7 +367,7 @@ export const straggler = app.task<{ ms: number }, string[]>('straggler', { queue
   ]);
 });
 
-/** A step still running when a sleep suspends the run: awaited (and caught) after the sleep, or never. */
+/** A step still running when the handler sleeps (the sleep waits for it): awaited (and caught) after the sleep, or never. */
 export const leftBehind = app.task<{ awaitIt?: boolean }, string>('left_behind', { queue: 'flow' }, async (ctx, p) => {
   const work = ctx.step('long', async () => {
     await fx(ctx, 'long', 'start', { fenced: false });
@@ -525,7 +527,7 @@ export const race = app.task<Record<string, never>, string>('race', { queue: 'fl
 
 /**
  * ctx.race of a slow and a fast step (which can fail), then a sleep once both have settled (a sleep
- * aborts steps still running). Each run records what the race gave it. On the replay both steps
+ * would wait for steps still running). Each run records what the race gave it. On the replay both steps
  * resolve at once, slow first; `shrink` passes only slow then.
  */
 export const ctxRace = app.task<{ failFast?: boolean; shrink?: boolean }, unknown>('ctx_race', { queue: 'flow' }, async (ctx, p) => {

@@ -402,10 +402,10 @@ export class Context<P = unknown> {
       if (wake === null) return run.undecodable(`checkpoint ${seq} (sleep ${JSON.stringify(name)})`, new Error('not {"wake_at": an ISO 8601 timestamp with a UTC offset or Z}'));
       if (!(wake > run.claimedAtMs)) return;
     }
-    // The sleep ends the attempt (STATUS, SDK round 3): steps still running (not awaited, or given
-    // up on after a timeout) are aborted, and once they've settled the failures the handler survived
-    // are checkpointed and the sleep is written; a replay runs the aborted steps again.
-    await run.suspending(`sleep ${JSON.stringify(name)} (seq ${seq}) suspends it`);
+    // The sleep may end the attempt, and aborts nothing (contract E06 rule 5): once every durable
+    // call made before it has settled and been recorded, and no step function runs, the failures the
+    // handler survived are checkpointed and the sleep is written. Calls made after it wait for it.
+    await run.drain(seq);
     await run.flushFailures();
     await run.suspend(seq, name, wakeAt, delayMs);
   }
@@ -460,9 +460,9 @@ export class Context<P = unknown> {
   /**
    * Takes the oldest message on `topic`, waiting for one if none is queued: the run suspends (the
    * worker lets go of the task) until a send, the timeout or a cancellation, then replays to here. A
-   * call that can't resolve from its checkpoint ends the attempt like a sleep first (its other work
-   * is aborted and settles); a message already queued, or a timeout of 0, resolves at once and the
-   * attempt goes on.
+   * call that can't resolve from its checkpoint is made like a sleep: once the durable calls made
+   * before it have settled, nothing aborted; a message already queued, or a timeout of 0, resolves
+   * at once and the attempt goes on. Durable calls made after it wait for its answer.
    */
   receive<T = unknown>(topic: string, options?: ReceiveOptions & { readonly timeoutMs?: undefined }): Promise<Received<T>>;
   receive<T = unknown>(topic: string, options: ReceiveOptions & { readonly timeoutMs: number }): Promise<Received<T> | TimedOut>;
@@ -537,8 +537,8 @@ export class Context<P = unknown> {
   /**
    * Ends this run and starts the task again with `payload` and an empty history (the attempt counts
    * as succeeded): the way to bound a long-lived workflow. It keeps its id, mailbox, parent and
-   * idempotency key; the old run's open children are cancelled. Like a sleep, it waits for the
-   * attempt's other work, aborted, to settle first. Never returns: it throws `ContinuedAsNew`.
+   * idempotency key; the old run's open children are cancelled. Like a completion, it aborts the
+   * attempt's other work and waits for it to settle first. Never returns: it throws `ContinuedAsNew`.
    */
   continueAsNew(payload: P, options: ContinueAsNewOptions = {}): Promise<never> {
     return this.#run.durable('wait', () => this.#continueAsNew(payload, options));
@@ -559,11 +559,12 @@ export class Context<P = unknown> {
 
   /**
    * A wait with no checkpoint at its seq: it may end the attempt, so it's made like a sleep, once the
-   * attempt's other work is aborted and has settled, and the survived step failures are recorded.
+   * durable calls before it have settled and been recorded (nothing is aborted: Run.drain), and the
+   * survived step failures are recorded.
    */
   async #waitCall(seq: number, kind: string, name: string, sql: string, args: unknown[]): Promise<unknown> {
     const run = this.#run;
-    await run.suspending(`${kind} ${JSON.stringify(name)} (seq ${seq}) may suspend it`);
+    await run.drain(seq);
     await run.flushFailures();
     return run.wait(sql, args, seq, kind, name);
   }

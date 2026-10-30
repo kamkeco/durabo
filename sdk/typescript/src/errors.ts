@@ -198,8 +198,9 @@ export class Nondeterminism extends Quarantined {
 }
 
 /**
- * The attempt is ending (its handler settled, it suspends, it's quarantined): the work it started
- * that still runs is aborted with this, and its durable calls fail with it (STATUS, SDK round 3).
+ * The attempt is ending (its handler settled, it continues as new, it's quarantined): the work it
+ * started that still runs is aborted with this, and its durable calls fail with it (STATUS, SDK
+ * round 3). A sleep or a wait aborts nothing: it waits for the work started before it.
  */
 export class Abandoned extends ControlFlow {
   override name = 'Abandoned';

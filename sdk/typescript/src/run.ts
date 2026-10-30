@@ -81,6 +81,17 @@ export class Run {
   #races = 0;
   /** The promises durable calls returned, with their kind: ctx.race takes those that settle in the attempt. */
   readonly #calls = new WeakMap<object, CallKind>();
+  /** The seq of every durable call in flight, from its seq (begin) until it settles (durable). */
+  readonly #open = new Set<number>();
+  /**
+   * The suspending calls among them (sleep, receive, a child wait): each holds every durable call
+   * with a higher seq at its start until it's answered (begin; contract E06 rule 5).
+   */
+  readonly #holding = new Set<number>();
+  /** The durable call whose op runs synchronously now: begin gives it the seq it takes (see durable). */
+  #making: { seq: number; readonly suspends: boolean } | null = null;
+  /** A drain waits only for step functions given up on: the lease isn't renewed for them (see drain). */
+  #stalled = false;
   readonly #waiters: Array<{ readonly ready: () => boolean; readonly resolve: () => void }> = [];
   /** Set when the worker makes the run's final call: no durable call may start after that. */
   #closed = false;
@@ -179,6 +190,7 @@ export class Run {
     // tracked, even with no step function left running (see stop).
     this.track(() => this.#work.abort(ending));
     this.#publish();
+    this.#notify(); // durable calls held or draining stop waiting
   }
 
   /** The signal step attempts see besides the handler's: aborted when the attempt ends (#abandon). */
@@ -187,8 +199,8 @@ export class Run {
   }
 
   /**
-   * The engine says a replayed sleep is over (`elapsed`): the attempt goes on under its lease, renewed
-   * again, with new durable calls allowed; the work aborted for the sleep stays aborted.
+   * continue_as_new failed without an answer: the attempt goes on under its lease, renewed again,
+   * with new durable calls allowed; the work aborted for it stays aborted.
    */
   #resume(): void {
     this.#ending = null;
@@ -211,15 +223,50 @@ export class Run {
   }
 
   /**
-   * A sleep suspends the run: aborts the attempt's other work (#abandon) and resolves once no step
+   * continueAsNew ends the run: aborts the attempt's other work (#abandon) and resolves once no step
    * runs or checkpoints and no race is in flight; throws the run's control flow if it halts first.
-   * A replay runs the aborted steps again.
+   * The next run starts a fresh history.
    */
   async suspending(why: string): Promise<void> {
     this.checkLease();
     this.#abandon(why);
     await this.#until(() => this.halt !== null || (this.#steps === 0 && this.#bodies === 0 && this.#races === 0));
     this.checkLease();
+  }
+
+  /**
+   * Before a suspending call (sleep, receive, a child wait) at `seq` asks the engine (contract E06
+   * rule 5): it aborts nothing, and resolves once every durable call with a lower seq has settled
+   * (and so been recorded, a failure in #failures) and no step function runs, given-up ones
+   * included. Calls with a higher seq are held at their start meanwhile (begin), so none of them
+   * runs. Throws the run's control flow, or Abandoned, if the attempt stops or ends first.
+   */
+  async drain(seq: number): Promise<void> {
+    this.check();
+    const lower = (): boolean => [...this.#open].some((s) => s < seq);
+    const drained = (): boolean => this.#bodies === 0 && !lower();
+    try {
+      await this.#until(() => {
+        if (this.halt !== null || this.#ending !== null || drained()) return true;
+        // Left waiting only for step functions given up on (their timeout aborted them): the lease
+        // isn't renewed for them, as for any aborted work (section 6, item 8), so this wait ends by
+        // the lease deadline at the latest, whatever stuckHandler says.
+        const stalled = !lower() && this.#bodies === this.#givenUp.size;
+        if (stalled !== this.#stalled) {
+          this.#stalled = stalled;
+          this.#publish();
+        }
+        return false;
+      });
+    } finally {
+      this.#stalled = false;
+      this.#publish();
+    }
+    // A call that just failed may be one the handler doesn't survive: its reaction (a rethrow that
+    // settles the handler, which ends the attempt) runs in microtasks, before this check.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    this.check();
+    if (!drained()) await this.drain(seq);
   }
 
   /** Before a call that ends the attempt: one at a time, the others throw what ended it. */
@@ -235,7 +282,8 @@ export class Run {
    * deadline to settle, or the process exits (stuckHandler).
    */
   #publish(): void {
-    this.lease.setRunning(this.#live === 0 ? IDLE : this.halt === null && this.#ending === null && !this.#handlerSettled ? WORKING : ABANDONED);
+    const renewed = this.halt === null && this.#ending === null && !this.#handlerSettled && !this.#stalled;
+    this.lease.setRunning(this.#live === 0 ? IDLE : renewed ? WORKING : ABANDONED);
   }
 
   /**
@@ -314,14 +362,22 @@ export class Run {
       result = Promise.reject(new RipresaError(`task ${this.taskId}: a durable call started after the handler returned; await every durable call inside the handler`));
     } else {
       this.#count(kind, 1);
+      // begin, which op calls synchronously, sets call.seq when the call takes its seq.
+      const call = { seq: -1, suspends: kind === 'sleep' || kind === 'wait' };
       done = () => {
         this.#count(kind, -1);
+        this.#open.delete(call.seq);
+        this.#holding.delete(call.seq);
         this.#notify();
       };
+      const outer = this.#making;
+      this.#making = call;
       try {
         result = op();
       } catch (err) {
         result = Promise.reject(err);
+      } finally {
+        this.#making = outer;
       }
     }
     result.then(done, done);
@@ -369,6 +425,7 @@ export class Run {
     const key = {};
     this.#givenUp.set(key, this.lease.stuckAtUs());
     this.#publishBodies();
+    this.#notify(); // a drain left waiting only for given-up functions stops renewing for them
     const done = (): void => {
       this.#givenUp.delete(key);
       this.#publishBodies();
@@ -397,14 +454,19 @@ export class Run {
     return new Promise((resolve) => this.#waiters.push({ ready, resolve }));
   }
 
+  /** Resolves the waiters that are ready, in the order they started waiting (calls held in begin: seq order). */
   #notify(): void {
-    for (let i = this.#waiters.length - 1; i >= 0; i -= 1) {
+    const ready: Array<() => void> = [];
+    for (let i = 0; i < this.#waiters.length;) {
       const waiter = this.#waiters[i] as { ready: () => boolean; resolve: () => void };
       if (waiter.ready()) {
         this.#waiters.splice(i, 1);
-        waiter.resolve();
+        ready.push(waiter.resolve);
+      } else {
+        i += 1;
       }
     }
+    for (const resolve of ready) resolve();
   }
 
   /** Runs a call that ends the lease when it succeeds (see Lease.finishing), one at a time. */
@@ -457,20 +519,25 @@ export class Run {
   /**
    * Takes the next sequence number for a durable call, synchronously at the call, so calls started
    * together (Promise.all) are numbered in program order; returns the checkpoint to replay, if any.
-   * The step failures the handler survived to make this call are checkpointed first: it moved past
-   * them, so a replay must see the same failures rather than run the steps again.
+   * A suspending call in flight with a lower seq holds the call here until it's answered: if it
+   * suspends the attempt, the call throws without running anything (contract E06 rule 5). Then the
+   * step failures the handler survived to make this call are checkpointed: it moved past them, so a
+   * replay must see the same failures rather than run the steps again.
    */
   async begin(kind: string, name: string): Promise<{ seq: number; found: Checkpoint | undefined }> {
     this.check();
-    if (this.#spent !== null) {
-      const { seq, what, err } = this.#spent;
-      throw new RipresaError(
-        `task ${this.taskId}: ${what} at seq ${seq} failed without a record (${describeThrown(err, 300, this.rt.debugValues)}); this attempt can make no durable call after it`,
-        { cause: err },
-      );
-    }
+    this.#checkSpent();
     const seq = this.seq;
     this.seq += 1;
+    const call = this.#making;
+    if (call !== null && call.seq < 0) {
+      call.seq = seq;
+      this.#open.add(seq);
+      if (call.suspends) this.#holding.add(seq);
+    }
+    await this.#until(() => this.halt !== null || this.#ending !== null || ![...this.#holding].some((s) => s < seq));
+    this.check();
+    this.#checkSpent();
     await this.flushFailures();
     if (seq > this.#loadedThrough) await this.load(seq);
     this.check(); // the lease may have gone during the round trips
@@ -480,6 +547,16 @@ export class Run {
       await this.diverged(seq, kind, name, { kind: found.kind, name: found.name }, found.value);
     }
     return { seq, found };
+  }
+
+  /** Throws once a durable call failed without a record (#spent): no durable call may follow it. */
+  #checkSpent(): void {
+    if (this.#spent === null) return;
+    const { seq, what, err } = this.#spent;
+    throw new RipresaError(
+      `task ${this.taskId}: ${what} at seq ${seq} failed without a record (${describeThrown(err, 300, this.rt.debugValues)}); this attempt can make no durable call after it`,
+      { cause: err },
+    );
   }
 
   /** A step failed for good: kept, by seq, until the handler survives it (see flushFailures). */
@@ -562,11 +639,12 @@ export class Run {
   }
 
   /**
-   * Durable sleep: the engine writes the checkpoint, schedules the task and drops the lease. Returns
-   * only when the engine answers `elapsed`: a replayed sleep whose wake time has come is over.
+   * Durable sleep, once drained (see drain): the engine writes the checkpoint, schedules the task and
+   * drops the lease. Returns only when the engine answers `elapsed`: a replayed sleep whose wake time
+   * has come is over, and the attempt goes on (its work was never aborted).
    */
   async suspend(seq: number, name: string, wakeAt: string | null, delayMs: number | null): Promise<void> {
-    this.checkLease();
+    this.check();
     this.#takeFinal();
     const previous = this.lease.finishing();
     let rows: Array<{ status: string; wake_at: Date | null }>;
@@ -585,7 +663,6 @@ export class Run {
       case 'elapsed':
         this.lease.restore(previous);
         this.#final = false;
-        this.#resume();
         this.rt.logger.info(`task ${id}: sleep ${JSON.stringify(name)} at seq ${seq} is over (the engine says it woke at ${row.wake_at?.toISOString() ?? '?'})`, { taskId: id });
         return;
       case 'cancelled': {
@@ -642,13 +719,13 @@ export class Run {
   }
 
   /**
-   * A wait (receive, wait_tasks), made like a sleep once the attempt's other work has settled
-   * (suspending): `waiting` ends the attempt (Suspended); `resolved` (a message queued, children
-   * done, a timeout of 0) and `exists` return the outcome, and the attempt goes on under its lease,
-   * as after a sleep's `elapsed`. `cancelled`: the engine cancelled the task instead.
+   * A wait (receive, wait_tasks), made like a sleep once drained (see drain): `waiting` ends the
+   * attempt (Suspended); `resolved` (a message queued, children done, a timeout of 0) and `exists`
+   * return the outcome, and the attempt goes on under its lease, as after a sleep's `elapsed`, with
+   * the calls held meanwhile. `cancelled`: the engine cancelled the task instead.
    */
   async wait(sql: string, args: unknown[], seq: number, kind: string, name: string): Promise<unknown> {
-    this.checkLease();
+    this.check();
     this.#takeFinal();
     const previous = this.lease.finishing();
     let row: { status: string; outcome: unknown; deadline_at: unknown } | undefined;
@@ -657,7 +734,6 @@ export class Run {
     } catch (err) {
       this.lease.restore(previous);
       this.#final = false;
-      this.#resume();
       this.spend(seq, `${kind} ${JSON.stringify(name)}`, err);
       throw err;
     }
@@ -667,7 +743,6 @@ export class Run {
       case 'exists':
         this.lease.restore(previous);
         this.#final = false;
-        this.#resume();
         return row.outcome ?? null;
       case 'waiting': {
         const until = row.deadline_at instanceof Date ? `, until ${row.deadline_at.toISOString()} at the latest` : '';

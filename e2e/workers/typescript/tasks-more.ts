@@ -74,8 +74,9 @@ export const sdkTypes = app.task<Record<string, never>, never>('sdk_types', { qu
 
 /**
  * A step the handler starts and doesn't await (STATUS, SDK round 3), waiting on its signal for 5 s
- * on epoch 1 (10 ms later): once it runs, the handler sleeps 100 ms (`sleep`) or returns at once
- * (`return`). Each run of the step records its start, and its abort with the abort's reason.
+ * on epoch 1 (10 ms later): once it runs (or is replayed), the handler sleeps 100 ms (`sleep`: the
+ * sleep waits for it) or returns at once (`return`: the completion aborts it). Each run of the step
+ * records its start, and its abort with the abort's reason.
  */
 export const leftRunning = app.task<{ then: 'sleep' | 'return' }, string>('left_running', { queue: 'flow' }, async (ctx, p) => {
   let started = (): void => undefined;
@@ -91,6 +92,7 @@ export const leftRunning = app.task<{ then: 'sleep' | 'return' }, string>('left_
     }
     return 'bg';
   });
+  void bg.then(started, started); // a replay returns the step's record without running it
   await ready;
   if (p.then === 'return') return 'returned';
   await ctx.sleep(100);

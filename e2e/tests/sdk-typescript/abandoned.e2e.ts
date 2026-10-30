@@ -39,6 +39,26 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
+  test('a timed-out step whose function never settles, then a sleep: the sleep waits for it (nothing aborted) without renewing the lease for it, so the attempt ends by the lease deadline even with stuckHandler warn', { timeout: 120_000 }, async ({ db, fx, typescript }) => {
+    const a = await typescript.worker(stuck(4000, '--stuck', 'warn'), { name: 'ts-zombie-sleep' });
+    const id = await enqueue(db, 'stuck', 'timeout_zombie', { sleep: true });
+    await waitForEffect(fx, id, 'caught', { attempt: 1 });
+
+    // The sleep waits only for the given-up function: the lease isn't renewed for it.
+    await sleep(300);
+    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await sleep(1_600); // more than a renewal interval (lease / 3)
+    const second = (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0];
+    if (second !== undefined) expect(second.expires_at.getTime()).toBe(first.expires_at.getTime());
+
+    // The lease runs out and the task runs again; the timeout the handler survived was recorded.
+    await typescript.worker(stuck(HEALTHY_LEASE), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'suspended' }, { epoch: 3, outcome: 'succeeded' }]);
+    expect(await fxSummary(fx, id)).toEqual({ 'hangs/start@1': 1, 'caught/done@1': 1, 'caught/done@2': 1, 'caught/done@3': 1 });
+    expect(a.running).toBe(true); // stuckHandler warn: no exit
+  });
+
   test("a timed-out step's function gets the lease deadline it had then, though the handler's later work keeps renewing", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(4000), { name: 'ts-given-up' });
     const id = await enqueue(db, 'stuck', 'timeout_retry', {});

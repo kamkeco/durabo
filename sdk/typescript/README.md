@@ -85,8 +85,10 @@ console.log(await ref.result(120_000));
   that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
 - A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.
 - `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
-  sleep ends the attempt: steps still running (not awaited, or given up on after a timeout) are
-  aborted, and the sleep is written once they've settled; a replay runs them again.
+  sleep aborts nothing: it waits until every durable call made before it has settled and been
+  recorded (and step functions given up on after a timeout have settled), then suspends the run.
+  Durable calls made while it's in flight wait for it: they never start if it suspends, and go on
+  in order if it's over (a replayed sleep whose wake time has passed).
 - Durable calls belong to the handler: `ctx.step`, `ctx.sleep`, `ctx.race` and the calls of the next
   section inside a step's function throw (a replay returns the step's checkpoint without running its
   function).
@@ -95,8 +97,8 @@ console.log(await ref.result(120_000));
   `ctx.race` promises of the same context, each once), and records the winner's index as a step
   checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
   calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
-  run on and checkpoint as usual, unless the attempt ends first (a sleep, the handler settling)
-  and aborts them. Only steps and races can race: a sleep or a wait (`ctx.sleep`, `ctx.sleepUntil`,
+  run on and checkpoint as usual, unless the attempt ends first (the handler settling) and aborts
+  them. Only steps and races can race: a sleep or a wait (`ctx.sleep`, `ctx.sleepUntil`,
   `ctx.receive`, `ctx.waitAll`, `ctx.waitFirst`) suspends the run instead, so the race refuses it at
   the call (a `ValueProfileError`, before the race takes a number), and refuses a spawn or a send too.
   To bound a step's time, give it `timeoutMs`.
@@ -155,13 +157,17 @@ rules this follows):
   with the payload (through its codec) and an empty history; it keeps its id, mailbox, parent and
   idempotency key, and the next run's steps get keys of their own (`ctx.idempotencyKey`). It never
   returns: it throws `ContinuedAsNew`.
-- **Suspension:** a wait (`receive`, `waitAll`, `waitFirst`) with no checkpoint yet ends the attempt
-  like a sleep: the attempt's other work is aborted with `Abandoned` and settles, the step failures
-  the handler survived are recorded, then the engine is asked. A message already queued, children
-  already final or a timeout of 0 resolve at once, and the attempt goes on. Otherwise the task
-  waits and the worker lets go of it; once a send, the children, the timeout or a cancellation
-  resolves the wait, any worker resumes it, and the replay reaches the wait, which returns the
-  recorded outcome. A wait called while a cancellation is pending cancels the task instead.
+- **Suspension:** a wait (`receive`, `waitAll`, `waitFirst`) with no checkpoint yet is made like a
+  sleep: it aborts nothing, waits until every durable call made before it has settled and been
+  recorded, records the step failures the handler survived, then asks the engine. Durable calls
+  made while it's in flight (another wait included) wait for its answer. A message already queued,
+  children already final or a timeout of 0 resolve at once: the attempt goes on, and so do those
+  calls, in order, so `Promise.all` of a step and a wait loses nothing. Otherwise the task
+  waits and the worker lets go of it (the calls made after the wait never start: they throw
+  `Suspended`); once a send, the children, the timeout or a cancellation resolves the wait, any
+  worker resumes it, and the replay reaches the wait, which returns the recorded outcome. A wait
+  called while a cancellation is pending cancels the task instead. `continueAsNew`, like a
+  completion, aborts the attempt's other work first.
 - Default names in the history: a spawn takes the task's name, a send and a receive the topic, a
   child wait `wait`. Kinds and names are checked on replay, as for steps.
 - **Errors:** `TaskBoundError` (RP003, with `bound` `children` or `messages`) when a spawn would give
@@ -244,10 +250,11 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   after that only reports the past). A logger that throws loses that record and can't break the
   worker. The task isn't completed, failed or handed back while any of these runs, and its lease slot
   isn't reused.
-- **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
-  abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
-  calls and new step attempts throw it), stop renewing the lease for it, and are written once it
-  has settled. A step whose function had already returned still checkpoints.
+- **Ending an attempt:** the handler settling (a completion, a failure), `continueAsNew` and a
+  quarantine abort the attempt's other work with `Abandoned` (step functions see their signal fire;
+  durable calls and new step attempts throw it), stop renewing the lease for it, and are written
+  once it has settled. A step whose function had already returned still checkpoints. A sleep or a
+  wait aborts nothing: it waits for the durable calls made before it (see Suspension).
 - **Renewal stops for aborted and abandoned work:** a lease is renewed for the handler until it's
   aborted (a step timeout aborts only that attempt; a lost lease, a cancellation or a stop abort the
   handler) or settles, and for the step functions it starts meanwhile. Aborted code, and step
