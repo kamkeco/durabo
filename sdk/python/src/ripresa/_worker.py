@@ -44,6 +44,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     NonRetryable,
+    ProtocolMismatch,
     Quarantined,
     RipresaError,
     StepError,
@@ -395,6 +396,8 @@ class Worker:
             try:
                 got = await self._claim(free, self._rotated(start))
                 backoff = 0.0
+            except ProtocolMismatch:
+                raise  # a claimed row this SDK refuses: the worker stops (_refuse)
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                 backoff = min(max(0.1, backoff * 2), 5.0)
                 wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), backoff)
@@ -466,6 +469,8 @@ class Worker:
                 try:
                     got = await self._claim(free, queues)
                     failing = 0.0
+                except ProtocolMismatch:
+                    raise  # a claimed row this SDK refuses: the worker stops (_refuse)
                 except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                     failing = min(max(0.1, failing * 2), 5.0)
                     wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), failing)
@@ -592,8 +597,12 @@ class Worker:
             if any(row.get("task_id") is None for row in rows):
                 got.gave_up.add(queue)
                 rows = [row for row in rows if row.get("task_id") is not None]
-            for row in rows:
-                claimed = ClaimedTask.from_row(row)
+            try:
+                parsed = [ClaimedTask.from_row(row) for row in rows]
+            except ProtocolMismatch as refused:
+                await self._refuse(refused, got.slots, rows)
+                raise
+            for claimed in parsed:
                 got.more = got.more or claimed.more is True
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
                 slot = _Slot(claimed, lease)
@@ -605,6 +614,33 @@ class Worker:
             if len(got.slots) >= free or self._stopping:
                 break
         return got
+
+    async def _refuse(self, refused: ProtocolMismatch, slots: list[_Slot], rows: list[dict[str, Any]]) -> None:
+        """A claimed row this SDK refuses (one without ``run``): no row of the claim starts. Each one,
+        the refused ones included, is released with its own task id, epoch and token, so its attempt
+        ends ``released``, as at shutdown, and isn't charged; then the worker stops (section 6, item
+        20). One that can't be released keeps its lease until it expires."""
+        assert self._keeper is not None
+        wlog.error("claim refused: %s; the worker stops", refused)
+        for slot in slots:
+            if self._running.get(slot.claimed.task_id) is slot:
+                del self._running[slot.claimed.task_id]
+            self._keeper.finish(slot.lease)
+        fences = [slot.claimed.fence for slot in slots]
+        fences += [(row.get("task_id"), row.get("epoch"), row.get("lease_token")) for row in rows]
+        for task_id, epoch, token in fences:
+            try:
+                status = first((await self.fetch(RELEASE, (task_id, epoch, token)))[0])
+            except Exception as exc:  # noqa: BLE001 - logged; its lease expires and tick recovers it
+                wlog.warning("task %s: couldn't release it (%s); its lease will expire", task_id, self._describe(exc))
+                continue
+            if status == "ok":
+                wlog.warning(
+                    "task %s released: this worker refused the claim that took it (attempt %s ends released, not"
+                    " charged)", task_id, epoch,
+                )  # fmt: skip
+            else:
+                wlog.warning("task %s: release answered %s", task_id, status)
 
     def _start(self, slots: list[_Slot]) -> None:
         """Starts the handlers of claimed slots."""

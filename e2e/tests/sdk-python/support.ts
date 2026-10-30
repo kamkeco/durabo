@@ -73,6 +73,44 @@ export async function taskState(db: TestDb, taskId: string): Promise<string> {
   return (await taskRow(db, taskId)).state;
 }
 
+/** A task's attempts, in epoch order, with how each ended. */
+export function attempts(db: TestDb, taskId: string): Promise<Array<{ epoch: number; outcome: string }>> {
+  return db.query<{ epoch: number; outcome: string }>(
+    'select epoch::int as epoch, outcome from ripresa.attempts where task_id = $1 order by epoch',
+    [taskId],
+  );
+}
+
+/**
+ * Wraps ripresa_v1.claim in a function that leaves the columns `drop` names out of its result, as
+ * an older engine's claim would. The signature and the result's columns come from the catalog.
+ */
+export async function wrapClaimDropping(db: TestDb, drop: readonly string[]): Promise<void> {
+  const sig = await db.one<{ args: string; result: string }>(
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+  );
+  const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
+  const all = (/^TABLE\((.*)\)$/s.exec(sig.result)?.[1] ?? '').split(',').map((c) => {
+    const [name = '', ...type] = c.trim().split(' ');
+    return { name, type: type.join(' ') };
+  });
+  for (const name of drop) if (!all.some((c) => c.name === name)) throw new Error(`claim has no column ${name} to drop: ${sig.result}`);
+  const kept = all.filter((c) => !drop.includes(c.name));
+  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
+  await db.query(
+    `create function ripresa_v1.claim(${sig.args}) returns table (${kept.map((c) => `${c.name} ${c.type}`).join(', ')})
+     language sql security definer set search_path = pg_catalog, ripresa, pg_temp
+     as $$ select ${kept.map((c) => `c.${c.name}`).join(', ')} from ripresa_v1.claim_unwrapped(${names}) c $$`,
+  );
+}
+
+/** Undoes wrapClaimDropping: drops the wrapper and gives the engine's claim its name back. */
+export async function unwrapClaim(db: TestDb): Promise<void> {
+  const { args } = await db.one<{ args: string }>("select pg_get_function_identity_arguments('ripresa_v1.claim_unwrapped'::regproc) as args");
+  await db.query(`drop function ripresa_v1.claim(${args})`);
+  await db.query(`alter function ripresa_v1.claim_unwrapped(${args}) rename to claim`);
+}
+
 export async function dbNow(db: TestDb): Promise<Date> {
   return (await db.one<{ now: Date }>('select clock_timestamp() as now')).now;
 }

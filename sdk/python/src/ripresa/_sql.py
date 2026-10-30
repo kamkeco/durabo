@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
 from ._codec import JSON
+from ._errors import ProtocolMismatch
 from ._profile import (
     RetryPolicy,
     check_headers,
@@ -116,6 +117,12 @@ def enqueue_options(
     return opts
 
 
+NO_RUN: Final = (
+    "a claimed row has no run column: the engine is older than this SDK, and idempotency keys name the"
+    " task's run (contract section 6, item 20); upgrade the engine"
+)
+
+
 @dataclass(frozen=True)
 class TaskInfo:
     """What ``ripresa_v1.task`` says about a task. ``result`` and ``error`` are plain JSON."""
@@ -160,13 +167,21 @@ class ClaimedTask:
     root_id: uuid.UUID | None
     deadline_at: datetime | None
     now: datetime | None  # the database's time at the claim, once the engine returns it
+    # The task's run: 1, and one more at each continue_as_new (section 6, item 20's keys name it).
+    run: int
     # True when the claim stopped early (it skipped its share of locked heads): claim again at once.
     # Absent (None) until the hot path's claim returns it.
     more: bool | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ClaimedTask:
+        """The row, or ``ProtocolMismatch`` for one without ``run``: it comes from an engine older
+        than this SDK, and reading it as run 1 would give every run run 1's idempotency keys."""
+        run = row.get("run")
+        if run is None:
+            raise ProtocolMismatch(NO_RUN)
         values: dict[str, Any] = {f.name: row.get(f.name) for f in fields(cls)}
+        values["run"] = int(run)
         return cls(**values)
 
     @property
