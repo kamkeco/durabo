@@ -213,7 +213,8 @@ bounds is the wait for the lock; once the step has it, the workload also waits o
 step that blocks writes is a `tx` step and a catalog-only change (no table rewrite, no scan; the
 engine refuses a batch, check or nontx step whose lock blocks writes), and the client sends its
 statement, `migrate_done` and `COMMIT` in one message, so the lock is held across no round trip
-(review R4). The workload then waits at most the budget plus the step's hold, which such a step
+(review R4). The budget bounds the lock queue: the workload then waits at most the budget, plus
+how late `lock_timeout`'s timer fires on a loaded server, plus the step's hold, which such a step
 keeps to milliseconds. A step whose lock lets writes through (`ShareUpdateExclusiveLock`: building
 or dropping an index concurrently, `VALIDATE CONSTRAINT`, `DETACH ... CONCURRENTLY`) gets no
 `lock_timeout`: those statements wait for older transactions by design and must not give up
@@ -226,11 +227,14 @@ in 92 ms. The slowest enqueue of the whole run took 292 ms, the slowest claim 29
 budget. Lowering the budget lowers both and raises the retries. The e2e suite holds it
 (`e2e/tests/migrations/online.e2e.ts`): with the reader holding the table until the ALTER has timed
 out twice, each enqueue first takes its lock on `ripresa.tasks`, timed on the server apart from its
-work, and that wait must stay within the budget plus the ALTER's hold (its successful attempt, from
-its start to its `COMMIT`, read on the migrator's side) plus 50 ms for the timers. In five runs on
-the shared machine the slowest lock wait was 299.8, 302.1, 293.0, 298.8 and 299.9 ms, the hold
-14.2, 8.8, 7.3, 3.0 and 6.7 ms, and the enqueue's own work at most 4.6 ms. A second test checks
-that the client holds no lock that blocks writes at any point between its messages. A lock that
+work, and that wait must stay within the budget plus the ALTER's hold plus 50 ms for the timer's
+lateness under load. The hold is its successful attempt's one message (statement, `migrate_done`
+and `COMMIT`), timed alone on the migrator's side: the BEGIN, `migrate_begin` and `SET LOCAL` round
+trips come before the lock request (review N1). In review 2's five runs on the shared machine, with
+the hold still timed from BEGIN, the slowest lock wait was 296.7 to 315.0 ms; the 315.0 ms run was
+8.1 ms past the budget plus its 6.9 ms hold, the timer firing late under load. A second test checks
+that the client holds no lock that blocks writes at any point between its messages, and that the
+hold counts nothing before the message. A lock that
 blocks writes needs a budget of at least 1 ms, since a `lock_timeout` of 0 would wait for ever.
 
 ### Who may migrate, and how grants and the role map survive

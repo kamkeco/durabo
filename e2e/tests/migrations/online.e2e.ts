@@ -5,9 +5,10 @@
 // task runs twice, the dry run lists every step's lock and lock budget, the new function reaches
 // the mapped roles, and protocol_range() moves to (1, 2): hello(2) answers, hello(3) gets RP002.
 // What the budget bounds (review R4): an enqueue's wait for its lock on the tasks table, timed
-// apart from its work, stays within the budget plus the ALTER's hold (its successful attempt, read
-// on the migrator's side) plus timer slack; and a step that blocks writes holds its lock across
-// no round trip of the client's. Contract: "Upgrades and history (E17)", the lock_budget_ms row.
+// apart from its work, stays within the budget, plus lock_timeout's timer's lateness under load,
+// plus the ALTER's hold: its successful attempt's one message (statement, report and COMMIT), timed
+// alone on the migrator's side (review N1); and a step that blocks writes holds its lock across no
+// round trip of the client's. Contract: "Upgrades and history (E17)", the lock_budget_ms row.
 
 import { randomUUID } from 'node:crypto';
 
@@ -23,7 +24,7 @@ import { DEMO, FINISH, bundleWith, withLoginRoles } from './helpers.ts';
 const CAPS = JSON.stringify([{ task: 'job', version: 1 }]);
 /** The ALTER's lock budget in DEMO. */
 const BUDGET_MS = 300;
-/** lock_timeout's timer firing in the ALTER's backend, and the queued enqueue waking, on a shared machine. */
+/** lock_timeout's timer firing late in the ALTER's backend, and the queued enqueue waking, on a loaded machine. */
 const TIMER_SLACK_MS = 50;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -98,17 +99,21 @@ class Workload {
           this.calls.push({ at, kind: 'hello', ms: performance.now() - t });
           t = performance.now();
           at = Date.now();
-          const { rows } = await c.query<{ task_id: string; epoch: string; lease_token: string }>(
+          const { rows } = await c.query<{ task_id: string | null; epoch: string; lease_token: string }>(
             'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 5, 30000)',
             [id, 'e17', CAPS],
           );
           this.calls.push({ at, kind: 'claim', ms: performance.now() - t });
-          for (const row of rows) {
+          // A give-up row (task_id null: flow control's claim stopped at its bound of heads it
+          // couldn't take, here the rows the batch step holds) is no task (contract section 5,
+          // claim); a call that claimed nothing backs off, as the SDKs do.
+          const tasks = rows.filter((row) => row.task_id !== null);
+          for (const row of tasks) {
             const { rows: done } = await c.query<{ status: string }>("select ripresa_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
             if (done[0]?.status !== 'ok') this.errors.push(`complete: ${done[0]?.status}`);
-            this.completed.push(row.task_id);
+            this.completed.push(row.task_id!);
           }
-          if (rows.length === 0) await sleep(20);
+          if (tasks.length === 0) await sleep(20);
         } catch (error) {
           this.failed('worker', error);
         }
@@ -119,7 +124,7 @@ class Workload {
   }
 }
 
-test('the previous release\'s workers and producers run through every expand step: no call fails, no task runs twice, an enqueue waits for its lock at most the lock budget plus the step\'s hold, and protocol_range moves to (1, 2)', async ({ db }) => {
+test('the previous release\'s workers and producers run through every expand step: no call fails, no task runs twice, an enqueue waits for its lock at most the lock budget, plus the timer\'s lateness, plus the step\'s one message, and protocol_range moves to (1, 2)', async ({ db }) => {
   await withLoginRoles(db, ['producer', 'worker'], async ({ producer, worker }) => {
     await db.query('select * from ripresa_v1.configure_grants($1::jsonb)', [JSON.stringify({ producer: [producer!.name], worker: [worker!.name] })]);
     await db.query("select ripresa_v1.put_queue('e17')");
@@ -205,10 +210,11 @@ test('the previous release\'s workers and producers run through every expand ste
       const enqueues = during('enqueue');
       expect(enqueues.length).toBeGreaterThan(0);
       // Some enqueue queued behind the ALTER's lock request, and none waited for its lock longer
-      // than lock_timeout gives: the budget, while the ALTER waits for its lock, plus the ALTER's
-      // hold once it has it, read on the migrator's side (its successful attempt, from its start
-      // to its COMMIT), plus timer slack.
-      const hold = result.events.find((e) => e.step === 1 && e.status === 'done')!.ms;
+      // than lock_timeout gives: the budget, while the ALTER waits for its lock, plus the timer's
+      // lateness under load, plus the ALTER's hold once it has it. The hold is read on the
+      // migrator's side: its successful attempt's one message (statement, report and COMMIT),
+      // timed alone, without the BEGIN, migrate_begin and SET LOCAL before it (review N1).
+      const hold = result.events.find((e) => e.step === 1 && e.status === 'done')!.messageMs!;
       const slowest = Math.max(...enqueues.map((c) => c.lockMs ?? 0));
       const busiest = Math.max(...enqueues.map((c) => c.ms - (c.lockMs ?? 0)));
       console.log(`online: slowest lock wait ${slowest.toFixed(1)} ms; ALTER hold ${hold.toFixed(1)} ms; budget ${BUDGET_MS} ms; slowest enqueue work ${busiest.toFixed(1)} ms`);
@@ -231,22 +237,31 @@ test('the previous release\'s workers and producers run through every expand ste
   });
 });
 
-test('a step whose lock blocks writes holds it across no round trip: its statement, report and COMMIT go in one message, so wherever the client stops between messages its session holds no lock that blocks writes (review R4)', async ({ db }) => {
-const bundle = JSON.stringify(await bundleWith(db, [{ name: 'bucket column', steps: [DEMO[0]!, FINISH] }]));
-const held: string[] = [];
-const run = await migrate({
-  url: db.directUrl,
-  bundle,
-  hook: async (point, client, row) => {
-    const locks = await db.query<{ mode: string; relation: string }>(
-      `select l.mode, l.relation::regclass::text as relation from pg_locks as l join pg_class as c on c.oid = l.relation
-        where l.pid = $1 and l.granted and c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
-          and l.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')`,
-      [backendPidOf(client)],
-    );
-    held.push(...locks.map((l) => `${point} ${row?.step ?? '-'}: ${l.mode} on ${l.relation}`));
-  },
-});
-expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['1 done', '2 applied']);
-expect(held).toEqual([]);
+test('a step whose lock blocks writes holds it across no round trip: its statement, report and COMMIT go in one message, so wherever the client stops between messages its session holds no lock that blocks writes, and its hold is timed as that message alone (reviews R4, N1)', async ({ db }) => {
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'bucket column', steps: [DEMO[0]!, FINISH] }]));
+  const held: string[] = [];
+  const BEFORE_MS = 250;
+  const run = await migrate({
+    url: db.directUrl,
+    bundle,
+    hook: async (point, client, row) => {
+      const locks = await db.query<{ mode: string; relation: string }>(
+        `select l.mode, l.relation::regclass::text as relation from pg_locks as l join pg_class as c on c.oid = l.relation
+          where l.pid = $1 and l.granted and c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+            and l.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')`,
+        [backendPidOf(client)],
+      );
+      held.push(...locks.map((l) => `${point} ${row?.step ?? '-'}: ${l.mode} on ${l.relation}`));
+      // A slow round trip before the lock request (BEGIN, migrate_begin, SET LOCAL): no lock held.
+      if (point === 'statement' && row?.step === 1) await sleep(BEFORE_MS);
+    },
+  });
+  expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['1 done', '2 applied']);
+  expect(held).toEqual([]);
+  // The hold is the one message alone: the step's time less what came before its lock request.
+  // A step sent in several messages (the finish, whose lock lets writes through) has none.
+  const [alter, finish] = run.events;
+  expect(alter!.messageMs).toBeGreaterThan(0);
+  expect(alter!.messageMs!).toBeLessThanOrEqual(alter!.ms - BEFORE_MS);
+  expect(finish!.messageMs).toBeUndefined();
 });
