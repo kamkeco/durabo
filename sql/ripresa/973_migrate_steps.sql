@@ -2,8 +2,8 @@
 -- history (E17)", "The loop". ADR 0009. Model: specs/MigrationLoop.tla (P4).
 --
 -- migrate_next hands out one statement at a time; the client runs it and reports. A tx, batch or
--- check step reports in its own transaction (migrate_done), so the step and its record commit
--- together. A nontx step runs outside any transaction: migrate_started commits first, so an
+-- check step reports in its own transaction (migrate_done), which migrate_begin marked as the
+-- step's, so the step and its record commit together. A nontx step runs outside any transaction: migrate_started commits first, so an
 -- interruption leaves the step started, and a started step stays started until it is done or the
 -- client reports a cleanup that undoes it (migrate_cleaned). For a started step, migrate_next
 -- checks the postcondition from the catalogs: when it holds the step is done; when it doesn't, the
@@ -108,6 +108,31 @@ begin
   end loop;
 end $$;
 
+-- The first statement of a tx, batch or check step's transaction, right after BEGIN (review R3):
+-- marks the transaction as that step's with a transaction-local setting, ripresa.step =
+-- '<version>.<step>', which ends with the transaction. migrate_done records such a step only
+-- where the marker names it: so a report in any other transaction (after a ROLLBACK, say, or in
+-- autocommit) is refused, and a report in the step's own transaction never is, whatever messages
+-- the client sends it in. Each run of a batch step begins again. Returns begun.
+create function ripresa.migrate_begin(p_version int, p_step int) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  s ripresa.migration_steps;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  s := ripresa.migration_step_for(p_version, p_step);
+  if s.kind = 'nontx' then
+    raise exception using errcode = '55000', message = format(
+      'migrations: migration %s step %s: migrate_begin is for a tx, batch or check step; a nontx step runs outside any transaction',
+      p_version, p_step);
+  end if;
+  perform set_config('ripresa.step', format('%s.%s', p_version, p_step), true);
+  return 'begun';
+end $$;
+
 -- Before a nontx step's statement, committed on its own: so an interruption leaves a trace.
 create function ripresa.migrate_started(p_version int, p_step int) returns text
 language plpgsql volatile
@@ -128,11 +153,11 @@ begin
   return 'started';
 end $$;
 
--- After a step's statement: in its transaction for a tx, batch or check step, on its own after a
--- nontx one. p_rows: the rows the statement changed (batch) or returned (check). A batch step
--- answers again until a run changes no row; a check step fails with its message when its query
--- returns no row; a postcondition must hold. Returns done, again, or applied (the migration's
--- last step).
+-- After a step's statement: in its transaction for a tx, batch or check step, which migrate_begin
+-- began, on its own after a nontx one. p_rows: the rows the statement changed (batch) or returned
+-- (check). A batch step answers again until a run changes no row; a check step fails with its
+-- message when its query returns no row; a postcondition must hold. Returns done, again, or
+-- applied (the migration's last step).
 create function ripresa.migrate_done(p_version int, p_step int, p_rows bigint default null) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -143,14 +168,18 @@ begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
-  -- A tx, batch or check step reports in its own transaction, after its statement, so the two
-  -- commit together; a report in a transaction of its own (the transaction began with this
-  -- statement) would record a step whose statement may never have committed.
-  if s.kind <> 'nontx' and transaction_timestamp() = statement_timestamp() then
-    raise exception using errcode = '55000', message = format(
-      'migrations: migration %s step %s: a %s step reports with migrate_done in its own transaction, after its statement',
-      p_version, p_step, s.kind);
-  elsif s.kind = 'nontx' and s.started_at is null then
+  -- A tx, batch or check step reports in the transaction migrate_begin marked as its own, after
+  -- its statement, so the two commit together; a report anywhere else would record a step whose
+  -- statement may never have committed. The report uses the marker up: one report per begin.
+  if s.kind <> 'nontx' then
+    if current_setting('ripresa.step', true) is distinct from format('%s.%s', p_version, p_step) then
+      raise exception using errcode = '55000', message = format(
+        'migrations: migration %s step %s: a %s step reports with migrate_done in its own transaction, which '
+        'select ripresa.migrate_begin(%s, %s) began, after its statement', p_version, p_step, s.kind, p_version, p_step);
+    end if;
+    perform set_config('ripresa.step', '', true);
+  end if;
+  if s.kind = 'nontx' and s.started_at is null then
     raise exception using errcode = '55000', message = format(
       'migrations: migration %s step %s: call migrate_started before running a nontx step', p_version, p_step);
   elsif s.kind in ('batch', 'check') and (p_rows is null or p_rows < 0) then

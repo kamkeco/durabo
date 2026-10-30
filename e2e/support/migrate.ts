@@ -167,11 +167,12 @@ function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
 async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['hook'] & {}): Promise<string> {
   const ms = (n: number): number => Math.max(0, Math.trunc(n));
   if (row.phase === 'run' && row.kind !== 'nontx') {
-    // tx, batch, check: the statement and its report commit together; a batch runs again while
-    // the engine answers again.
+    // tx, batch, check: the statement and its report commit together, in a transaction that
+    // migrate_begin marks as the step's; a batch runs again while the engine answers again.
     for (;;) {
       await client.query('begin');
       try {
+        await client.query('select ripresa.migrate_begin($1, $2)', [row.version, row.step]);
         await client.query(`set local lock_timeout = ${ms(row.lock_timeout_ms)}`);
         await client.query(`set local statement_timeout = ${ms(row.statement_timeout_ms)}`);
         await hook('statement', client, row);

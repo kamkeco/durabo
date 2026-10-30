@@ -29,7 +29,8 @@ upgrade path at all.
 - The client loop is the same everywhere and decides nothing: as the owner, holding the advisory
   keys `(lock_space, 70)` and `(lock_space, 71)` for its session, it runs each statement under the
   `lock_timeout` and `statement_timeout` it is handed and reports with `migrate_done` (in the step's
-  own transaction when it has one), `migrate_started` before a `nontx` statement and
+  own transaction when it has one, which `migrate_begin` marks as the step's, so a report anywhere
+  else is refused), `migrate_started` before a `nontx` statement and
   `migrate_cleaned` after a cleanup. On `55P03`, `40001` and `40P01` it backs off and asks
   `migrate_next` again; it never reruns a statement on its own.
 - A `nontx` step stays started until it is done or a cleanup that undoes it is reported. For a

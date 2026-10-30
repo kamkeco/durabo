@@ -21,6 +21,7 @@ const CALLS = [
   'select ripresa.migrate_adopt($1::jsonb)',
   'select * from ripresa.migrate_load($1::jsonb)',
   'select * from ripresa.migrate_next()',
+  'select ripresa.migrate_begin(2, 1)',
   'select ripresa.migrate_started(2, 1)',
   'select ripresa.migrate_done(2, 1, 0)',
   'select ripresa.migrate_cleaned(2, 1)',

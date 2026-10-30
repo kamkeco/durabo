@@ -12,12 +12,16 @@
 (*   2 "completes"  a nontx step whose cleanup completes it: DETACH         *)
 (*                  PARTITION ... CONCURRENTLY, cleaned up by DETACH ...    *)
 (*                  FINALIZE, only when the detach is pending (cleanup_if); *)
-(*   3 "tx"         a tx step: the statement and migrate_done commit        *)
+(*   3 "tx"         a tx step: BEGIN, migrate_begin (which marks the        *)
+(*                  transaction as the step's), the statement, migrate_done *)
+(*                  and COMMIT; the statement and its record commit         *)
 (*                  together (a batch step is one per run).                 *)
 (* A nontx statement leaves effect "none", "partial" (the invalid index,    *)
 (* the pending detach: its first transaction committed) or "complete" (the  *)
 (* postcondition holds). Every engine call is one atomic transaction; every *)
 (* statement and cleanup is a client action that a crash can interrupt.     *)
+(* So is the statement of a tx step, inside its transaction: a crash or a   *)
+(* retried error rolls the transaction back, and its marker with it.        *)
 (*                                                                          *)
 (* A client may crash at any point: its session ends, which releases the    *)
 (* lock, rolls back its open transaction and interrupts its statement or    *)
@@ -25,9 +29,13 @@
 (* server's side; the lock is the session's, so it goes with it). A        *)
 (* statement or cleanup may also fail where it stands with an error the     *)
 (* client retries (55P03, 40001, 40P01): the client keeps its session and   *)
-(* asks migrate_next again. Clients race for the lock; a client stops (its  *)
-(* run ends) on any other error, and every client starts at most MaxRuns    *)
-(* runs. Crashes and retried errors together are at most MaxFaults.         *)
+(* asks migrate_next again. A client may also report a tx step after its    *)
+(* transaction rolled back, in a new one (review R3: a driver outside       *)
+(* autocommit sends BEGIN of its own): the engine refuses it, since the     *)
+(* marker migrate_begin set ended with the step's transaction. Clients race *)
+(* for the lock; a client stops (its run ends) on any other error, and      *)
+(* every client starts at most MaxRuns runs. Crashes, retried errors and    *)
+(* stray reports together are at most MaxFaults.                            *)
 (*                                                                          *)
 (* Variant:                                                                 *)
 (*   "correct"         as built (review F3 fixed);                          *)
@@ -47,7 +55,12 @@
 (*   "nocleanupif"     a completing cleanup is handed out whatever the      *)
 (*                     interruption left, so FINALIZE meets a detach that   *)
 (*                     never began, fails on every run, and the migration   *)
-(*                     is never applied: must violate EventuallyApplied.    *)
+(*                     is never applied: must violate EventuallyApplied;    *)
+(*   "nomarker"        migrate_done takes a tx step's report in any         *)
+(*                     transaction but one it begins (ee54b90's timing      *)
+(*                     check), so a report after the step's transaction     *)
+(*                     rolled back records the step without its effect:     *)
+(*                     must violate DoneInPlace.                            *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences
 
@@ -55,10 +68,10 @@ CONSTANTS
     Clients,     \* client processes
     MaxRuns,     \* runs each client may start
     MaxFaults,   \* faults and retried errors, all clients together
-    Variant      \* "correct", "clearonhandout", "norecheck", "nolock", "retryinplace" or "nocleanupif"
+    Variant      \* "correct", "clearonhandout", "norecheck", "nolock", "retryinplace", "nocleanupif" or "nomarker"
 
 ASSUME MaxRuns \in Nat \ {0} /\ MaxFaults \in Nat
-ASSUME Variant \in {"correct", "clearonhandout", "norecheck", "nolock", "retryinplace", "nocleanupif"}
+ASSUME Variant \in {"correct", "clearonhandout", "norecheck", "nolock", "retryinplace", "nocleanupif", "nomarker"}
 
 Kinds == <<"undoes", "completes", "tx">>
 Steps == 1..Len(Kinds)
@@ -83,12 +96,14 @@ VARIABLES
 vars == <<effect, started, done, applied, holder, pc, cur, runs, faults, commits, cleanups, skips, cutClean>>
 
 (* pc: "idle" (no run); "locking" (a run began, the lock is asked for);     *)
-(* "next" (calls migrate_next); "tx" (runs a tx step and migrate_done in    *)
-(* one transaction); "starting" (calls migrate_started); "stmt" (the nontx  *)
+(* "next" (calls migrate_next); "tx" (BEGIN and migrate_begin); "txstmt"   *)
+(* (the tx step's statement, in its transaction); "txdone" (migrate_done    *)
+(* and COMMIT); "stray" (reports a tx step in a new transaction after its   *)
+(* own rolled back); "starting" (calls migrate_started); "stmt" (the nontx  *)
 (* statement begins); "stmt2" (its first transaction committed); "report"   *)
 (* (calls migrate_done); "clean" (runs the cleanup); "cleaned" (calls       *)
 (* migrate_cleaned).                                                        *)
-Pcs == {"idle", "locking", "next", "tx", "starting", "stmt", "stmt2", "report", "clean", "cleaned"}
+Pcs == {"idle", "locking", "next", "tx", "txstmt", "txdone", "stray", "starting", "stmt", "stmt2", "report", "clean", "cleaned"}
 Active(c) == pc[c] \notin {"idle", "locking"}
 
 TypeOK ==
@@ -182,14 +197,45 @@ Next(c) ==
             /\ skips' = IF started[s] THEN skips + 1 ELSE skips
             /\ UNCHANGED <<effect, done, applied, holder, runs, faults, commits, cleanups, cutClean>>
 
-\* A tx step: the statement, migrate_done and COMMIT, atomically.
-TxStep(c) ==
+\* The marker migrate_begin sets (ripresa.step, transaction-local) names the
+\* step for exactly as long as the transaction it ran in: from migrate_begin
+\* to COMMIT, ROLLBACK or the session's end.
+Marked(c) == pc[c] \in {"txstmt", "txdone"}
+
+\* A tx step's transaction: BEGIN, then migrate_begin, which checks the lock
+\* and marks the transaction as the step's.
+TxBegin(c) ==
     /\ pc[c] = "tx" /\ Locked(c)
+    /\ pc' = [pc EXCEPT ![c] = "txstmt"]
+    /\ UNCHANGED <<effect, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
+
+\* The statement, inside the transaction: nothing shows before COMMIT.
+TxStmt(c) ==
+    /\ pc[c] = "txstmt"
+    /\ pc' = [pc EXCEPT ![c] = "txdone"]
+    /\ UNCHANGED <<effect, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
+
+\* migrate_done, where the marker names the step, and COMMIT: the statement
+\* and its record commit together (a crash before COMMIT rolls back both).
+TxDone(c) ==
+    /\ pc[c] = "txdone" /\ Locked(c) /\ (Marked(c) \/ Variant = "nomarker")
     /\ effect' = [effect EXCEPT ![cur[c]] = "complete"]
     /\ commits' = [commits EXCEPT ![cur[c]] = @ + 1]
     /\ RecordDone(cur[c])
     /\ pc' = [pc EXCEPT ![c] = "next"]
     /\ UNCHANGED <<started, holder, cur, runs, faults, cleanups, skips, cutClean>>
+
+\* A tx step's report in a new transaction, after its own rolled back: the
+\* marker ended with it, so migrate_done refuses, and the client stops. ee54b90
+\* refused only a report that began its own transaction, and took this one.
+StrayReport(c) ==
+    /\ pc[c] = "stray" /\ Locked(c)
+    /\ IF Marked(c) \/ Variant = "nomarker"
+       THEN /\ RecordDone(cur[c])
+            /\ pc' = [pc EXCEPT ![c] = "next"]
+            /\ UNCHANGED <<holder, cur>>
+       ELSE /\ EndRun(c) /\ UNCHANGED <<done, applied>>
+    /\ UNCHANGED <<effect, started, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* migrate_started, committed before the statement.
 Started(c) ==
@@ -267,6 +313,16 @@ Crash(c) ==
     /\ EndRun(c)
     /\ UNCHANGED <<effect, started, done, applied, runs, commits, cleanups, skips>>
 
+\* A tx step's statement fails with an error the client retries: ROLLBACK,
+\* which ends the transaction and its marker; the client records it, backs
+\* off and asks migrate_next again, or (a fault of the client) reports the
+\* step anyway in a transaction of its own.
+TxFail(c) ==
+    /\ pc[c] \in {"txstmt", "txdone"} /\ faults < MaxFaults
+    /\ faults' = faults + 1
+    /\ pc' \in {[pc EXCEPT ![c] = "next"], [pc EXCEPT ![c] = "stray"]}
+    /\ UNCHANGED <<effect, started, done, applied, holder, cur, runs, commits, cleanups, skips, cutClean>>
+
 \* A statement or cleanup fails where it stands with an error the client
 \* retries: it records it (migrate_failed changes nothing the model tracks),
 \* backs off, and asks migrate_next again, still holding the lock. The
@@ -281,13 +337,13 @@ Interrupt(c) ==
     /\ UNCHANGED <<effect, started, done, applied, holder, cur, runs, commits, cleanups, skips>>
 
 Work(c) ==
-    StartRun(c) \/ TakeLock(c) \/ Next(c) \/ TxStep(c) \/ Started(c) \/ StmtBegin(c)
-    \/ StmtEnd(c) \/ Report(c) \/ Clean(c) \/ Cleaned(c)
+    StartRun(c) \/ TakeLock(c) \/ Next(c) \/ TxBegin(c) \/ TxStmt(c) \/ TxDone(c) \/ StrayReport(c)
+    \/ Started(c) \/ StmtBegin(c) \/ StmtEnd(c) \/ Report(c) \/ Clean(c) \/ Cleaned(c)
 
 \* Every run has ended and no client may start another: the end, which stutters.
 Over == \A c \in Clients : pc[c] = "idle" /\ runs[c] = MaxRuns
 
-NextState == (\E c \in Clients : Work(c) \/ Crash(c) \/ Interrupt(c)) \/ (Over /\ UNCHANGED vars)
+NextState == (\E c \in Clients : Work(c) \/ Crash(c) \/ Interrupt(c) \/ TxFail(c)) \/ (Over /\ UNCHANGED vars)
 
 Spec == Init /\ [][NextState]_vars /\ \A c \in Clients : WF_vars(Work(c))
 
@@ -326,4 +382,6 @@ NeverCompletedByCleanup == ~(cleanups[2] > 0 /\ done[2])
 NeverCleanupSkipped == skips = 0
 \* One client waiting for the lock while another runs a step.
 NeverRaced == ~\E c, d \in Clients : c # d /\ pc[c] = "locking" /\ Active(d)
+\* A tx step reported outside its transaction (refused).
+NeverStray == \A c \in Clients : pc[c] # "stray"
 =============================================================================

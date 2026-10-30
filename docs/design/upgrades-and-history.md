@@ -66,8 +66,9 @@ client:
 | `migrate_adopt(bundle jsonb)` | records an install from before E17 as the bundle's base, after checking it is the install the base describes |
 | `migrate_load(bundle jsonb)` | registers the bundle's migrations; refuses a missing or wrong checksum, a registered migration whose checksum differs, a gap, and an older bundle while a newer one's migration is unfinished |
 | `migrate_next()` | the next thing to run: `(version, step, kind, phase, statement, lock_timeout_ms, statement_timeout_ms)`, phase `run` or `cleanup`, or no row |
+| `migrate_begin(version, step)` | the first statement of a tx, batch or check step's transaction: marks it as the step's, with a transaction-local setting that ends with it |
 | `migrate_started(version, step)` | before a step outside a transaction, committed on its own |
-| `migrate_done(version, step, rows)` | after the statement; in the step's own transaction when it has one. Checks the postcondition; for a batch step answers `again` until a run changes no row; a check fails with its message when its query returns no row |
+| `migrate_done(version, step, rows)` | after the statement; for a tx, batch or check step only in the transaction `migrate_begin` marked as the step's. Checks the postcondition; for a batch step answers `again` until a run changes no row; a check fails with its message when its query returns no row |
 | `migrate_cleaned(version, step)` | after a cleanup ran to its end: `undone`, or `done` for a cleanup that completes the step |
 | `migrate_failed(version, step, error)` | records an error before the client backs off and asks again, or stops |
 | `migrate_plan()` | the dry run |
@@ -76,8 +77,13 @@ client:
 
 Step kinds:
 
-- **`tx`**: the statement and `migrate_done` in one transaction under the step's `lock_timeout` and
-  `statement_timeout`. A crash rolls back both.
+- **`tx`**: `migrate_begin`, the statement and `migrate_done` in one transaction under the step's
+  `lock_timeout` and `statement_timeout`. A crash rolls back both. `migrate_begin` marks the
+  transaction as the step's (`ripresa.step`, a transaction-local setting), and `migrate_done`
+  refuses where the mark doesn't name the step, so a report never commits apart from its
+  statement, whatever messages the client splits the transaction into (review R3: the first
+  build compared the transaction's and the statement's start times, which caught a report in
+  autocommit only).
 - **`batch`**: the same, repeated until a run changes no row (a backfill of 500 rows at a time,
   taking rows `FOR UPDATE SKIP LOCKED` so it never waits for a worker). Each run commits its
   progress with its record, so a crash loses at most one batch's work.
@@ -120,7 +126,7 @@ migrate_lock(): acquired; held: show the holder and the advice, ask again each s
 migrate_adopt(bundle)               -- adopted, or not needed
 migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress, registered
 loop: row := migrate_next(); stop when none
-  tx/batch/check run: begin; set local lock_timeout, statement_timeout; run;
+  tx/batch/check run: begin; migrate_begin; set local lock_timeout, statement_timeout; run;
                       migrate_done(rows); commit (batch: again while it answers again)
   nontx run:          migrate_started; set lock_timeout, statement_timeout; run; reset; migrate_done
   cleanup:            set lock_timeout, statement_timeout; run; reset; migrate_cleaned
@@ -805,13 +811,15 @@ never retired while one of its tasks is pending (P2 step 1 checks).
 
 Modelled: [`specs/MigrationLoop.tla`](../../specs/MigrationLoop.tla), checked by
 `scripts/check-tla.sh --module MigrationLoop`. A session-level advisory lock serializes migrators,
-and every engine call checks it; a `tx` step commits with its record; a `nontx` step commits
+and every engine call checks it; a `tx` step commits with its record, in the transaction
+`migrate_begin` marked as the step's, and a report in a later transaction is refused; a `nontx` step commits
 `started`, runs, then commits `done` only if its postcondition holds, and stays started until then
 or until a cleanup that undoes it is reported; for a started step `migrate_next` reads the
 postcondition, and otherwise hands out the cleanup (when `cleanup_if` holds), which is itself an
 interruptible action; after an undoing cleanup the postcondition is read again before the
 statement goes out, and a completing cleanup must leave it true. Two clients race for the lock,
-and either may crash, or fail with an error it retries through `migrate_next`, at any point.
+and either may crash, or fail with an error it retries through `migrate_next`, at any point; a
+client may also report a tx step after its transaction rolled back, in a new one (review R3).
 
 Invariants: a `nontx` statement begins only where no earlier run left anything (`CleanStart`: never
 twice without its cleanup in between, nor after its effect is in place); no two clients run steps
@@ -820,13 +828,15 @@ at once (`MutualExclusion`); a step is done only with its effect in place, in or
 tx step committed once (`AppliedOnce`); with crashes bounded the migration is applied
 (`EventuallyApplied`). The model has one migration of an undone step (`CREATE INDEX
 CONCURRENTLY`), a completed one (`DETACH ... CONCURRENTLY`) and a tx step; with 2 clients, 3 runs
-each and 3 faults in all it has 16,783 states, and reaches an interrupted cleanup, both kinds of
-cleanup, a skipped one and a race. Broken variants TLC catches: the cleanup handed out with
+each and 3 faults in all it has 19,883 states, and reaches an interrupted cleanup, both kinds of
+cleanup, a skipped one, a race and a stray report. Broken variants TLC catches: the cleanup handed out with
 `started` cleared, so a client killed during it leaves the statement to be handed out again without
 its cleanup (the prototype, review F3; `CleanStart`); the statement handed out after a cleanup
 without the postcondition read again (F3's `DETACH`; `CleanStart`); a failed statement retried in
 place (`CleanStart`); no lock (`MutualExclusion`); a completing cleanup handed out without
-`cleanup_if`, so FINALIZE fails on every run (`EventuallyApplied`).
+`cleanup_if`, so FINALIZE fails on every run (`EventuallyApplied`); a tx step's report taken
+outside the transaction `migrate_begin` marked, as the first build's timing check took one after
+`BEGIN` (`DoneInPlace`).
 
 ## Decisions needed from the coordinator
 

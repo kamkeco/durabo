@@ -15,7 +15,8 @@ import { migrate } from '../../support/migrate.ts';
 import type { HookPoint, MigrateResult, NextRow } from '../../support/migrate.ts';
 import { uniqueApplicationName } from '../../support/sessions.ts';
 import { sqlError } from '../security/helpers.ts';
-import { DEMO, bundleWith, gone, indexState, steps, waitingOn } from './helpers.ts';
+import { DEMO, FINISH, bundleWith, gone, indexState, steps, waitingOn } from './helpers.ts';
+import type { Step } from './helpers.ts';
 
 class Killed extends Error {}
 
@@ -116,23 +117,61 @@ test('a check step killed before or after its query runs again; one whose query 
   await expectMigrated(db);
 });
 
-test('a tx step\'s report outside the step\'s transaction is refused, so a step never commits apart from its statement', async ({ db }) => {
-  const bundle = await demo(db, 10);
+test('a tx step\'s report counts only in the transaction migrate_begin marked as the step\'s: refused in autocommit, after BEGIN and once that transaction ended; accepted in one message with its statement and after a retry (review R3)', async ({ db }) => {
+  await db.query('create sequence ripresa.e17_once');
+  const tx = (statement: string): Step => ({ kind: 'tx', statement, locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 });
+  const steps3: Step[] = [
+    // No postcondition, as in the review's probe: only the marker stands between a report and a
+    // statement that never ran.
+    tx('create table ripresa.e17_r3_a (k int)'),
+    tx('create table ripresa.e17_r3_b (k int)'),
+    // A serialization failure the first time it runs.
+    tx("do $$ begin if nextval('ripresa.e17_once') = 1 then raise exception using errcode = '40001', message = 'e17: a serialization failure, once'; end if; end $$"),
+    FINISH,
+  ];
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'reports', steps: steps3 }]));
   const s = await db.session();
   await s.query('select ripresa.migrate_lock()');
   await s.query('select ripresa.migrate_adopt($1::jsonb)', [bundle]);
   await s.query('select * from ripresa.migrate_load($1::jsonb)', [bundle]);
   expect((await s.query('select version, step, kind, phase from ripresa.migrate_next()')).rows).toEqual([{ version: 2, step: 1, kind: 'tx', phase: 'run' }]);
-  // The statement in autocommit, then the report in a transaction of its own.
-  await s.query('alter table ripresa.tasks add column e17_bucket int');
-  const error = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
-  expect([error?.code, error?.message]).toEqual(['55000', 'migrations: migration 2 step 1: a tx step reports with migrate_done in its own transaction, after its statement']);
-  await s.query('alter table ripresa.tasks drop column e17_bucket');
-  // The loop's way: one transaction.
+  // The review's P3: (i) a report in autocommit; (ii) one after BEGIN, in a transaction of its own,
+  // as a driver outside autocommit sends it after a failed statement and its ROLLBACK.
+  const autocommit = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
   await s.query('begin');
-  await s.query('alter table ripresa.tasks add column e17_bucket int');
-  expect((await s.query('select ripresa.migrate_done(2, 1, 0) as status')).rows).toEqual([{ status: 'done' }]);
+  const begun = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
+  await s.query('rollback');
+  expect([autocommit?.code, begun?.code]).toEqual(['55000', '55000']);
+  // The marker ends with the transaction migrate_begin ran in.
+  await s.query('begin');
+  expect((await s.query('select ripresa.migrate_begin(2, 1) as status')).rows).toEqual([{ status: 'begun' }]);
   await s.query('commit');
+  await s.query('begin');
+  const later = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
+  await s.query('rollback');
+  const refused = 'migrations: migration 2 step 1: a tx step reports with migrate_done in its own transaction, which select ripresa.migrate_begin(2, 1) began, after its statement';
+  expect([autocommit, begun, later].map((e) => [e?.code, e?.message])).toEqual([['55000', refused], ['55000', refused], ['55000', refused]]);
+  expect((await steps(db, 2))[0]).toEqual({ step: 1, started: false, done: false, attempts: 0, cleanups: 0 });
+
+  // (iii) migrate_begin, the statement and the report in one simple-query message, so one implicit
+  // transaction: accepted, and committed with the statement.
+  const one = (await s.query(
+    'select ripresa.migrate_begin(2, 1); create table ripresa.e17_r3_a (k int); select ripresa.migrate_done(2, 1, 0) as status',
+  )) as unknown as pg.QueryResult[];
+  expect(one.at(-1)?.rows).toEqual([{ status: 'done' }]);
+  expect(await db.query("select to_regclass('ripresa.e17_r3_a') is not null as created")).toEqual([{ created: true }]);
+  // The loop's way: a message each, one transaction. The report uses the marker up.
+  await s.query('begin');
+  await s.query('select ripresa.migrate_begin(2, 2)');
+  await s.query('create table ripresa.e17_r3_b (k int)');
+  expect((await s.query('select ripresa.migrate_done(2, 2, 0) as status')).rows).toEqual([{ status: 'done' }]);
+  await s.query('commit');
+  await s.query('select ripresa.migrate_unlock()');
+
+  // (iv) A retry after 40001: ROLLBACK, migrate_failed, migrate_next, and a transaction begun again.
+  const run = await migrate({ url: db.directUrl, bundle, backoffMs: 10 });
+  expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['3 40001', '3 done', '4 applied']);
+  expect(run.schemaVersion).toBe(2);
 });
 
 /** A run whose index build waits for an old snapshot and whose client is killed then: the server ends the build. */
