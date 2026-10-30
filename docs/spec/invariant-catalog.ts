@@ -424,6 +424,8 @@ export const INVARIANTS: readonly Invariant[] = [
     // queue's own, key NULL, or one key's); each of its slots is a token (flow_free) or a holder
     // (flow_slots), and flow_owed counts the slots a lowered limit still owes. A removed limit's
     // leftover rows (flow_removed) have no flow_keys row and are left to the flow job's sweep.
+    // Check 1 implies check 3 (tokens are never negative): check 3 stays for its message, T17's
+    // guarantee by the holders (review 5 N2).
     id: 'I7',
     title: "flow-control slots are conserved, held only by their task's current attempt, and never over-allocated",
     violations: [

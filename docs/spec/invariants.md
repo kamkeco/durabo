@@ -438,7 +438,7 @@ SELECT k.id AS key_id, k.queue, k.key, k.max_running, s.n AS holders, o.n AS owe
  WHERE s.n > k.max_running + o.n;
 ```
 
-These three return nothing at every commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. Check 3 follows from check 1 (tokens are never negative); it is stated apart because it is the guarantee (T17), and reads as one. A test that writes flow-control rows itself opts out of `I7` at teardown, saying why; one that drives the engine never does, so a violation there is a flow-control bug.
+These three return nothing at every commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. Check 1 implies check 3: tokens are never negative, so where conservation holds, holders = `max_running` + owed − tokens ≤ `max_running` + owed, and check 3 can't return a limit that check 1 doesn't return too (review 5 N2; `catalog-evidence.sh` checks it on each corruption that makes check 3 return rows). Check 3 stays, stated apart, because it is the guarantee (T17), reads as one, and names the limit by its holders. A test that writes flow-control rows itself opts out of `I7` at teardown, saying why; one that drives the engine never does, so a violation there is a flow-control bug.
 
 **Workbench checks** (`e2e/tests/flow/helpers.ts`, `I7_QUERIES`, besides the three above), which the flow tests run where their condition holds, and the catalog leaves out because it doesn't hold on every database:
 
