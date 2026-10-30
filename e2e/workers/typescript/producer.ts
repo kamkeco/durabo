@@ -2,6 +2,7 @@
 //
 //   node producer.ts rollback|commit|profile|shapes|sqlstates|many|results|migrate|url-settings
 //   node producer.ts send <task id> <topic> <payload json> [times]
+//   node producer.ts schedules
 
 import pg from 'pg';
 
@@ -268,6 +269,39 @@ async function send(): Promise<void> {
   out({ rolledBack, results });
 }
 
+/** Every schedule call of the App, in order: prints what each returned, or the error's name and message. */
+async function schedules(): Promise<void> {
+  const tried = async (call: () => Promise<unknown>): Promise<unknown> => {
+    try {
+      return await call();
+    } catch (err) {
+      return failure(err);
+    }
+  };
+  const times = (list: Array<{ fireAt: Date; localTime: string }>): string[][] => list.map((t) => [t.fireAt.toISOString(), t.localTime]);
+  const nightly = { cron: '0 3 * * *', timeZone: 'europe/berlin', task: add, payload: { a: 1, b: 2 } };
+  const r: Record<string, unknown> = {};
+  r.created = await app.putSchedule('nightly', nightly);
+  r.unchanged = await app.putSchedule('nightly', nightly);
+  r.updated = await app.putSchedule('nightly', { ...nightly, payload: { a: 2, b: 2 }, options: { priority: 5 } });
+  const info = await app.schedule('nightly');
+  r.info = info === null ? null : { state: info.state, owner: info.owner, spec: info.spec, fired: info.fired, next: info.nextFireAt };
+  r.missing = await app.schedule('nope');
+  r.preview = times(await app.previewSchedule({ cron: '30 2 * * *', timeZone: 'America/New_York' }, { count: 3, after: '2030-03-09T00:00:00Z' }));
+  r.next = times(await app.nextFireTimes('nightly', 2));
+  r.reconciled = await app.reconcileSchedules('app-1', { a: { everyMs: 60_000, task: add }, b: { cron: '@hourly', task: 'elsewhere', queue: 'other' } });
+  r.reconciledAgain = await app.reconcileSchedules('app-1', { a: { everyMs: 60_000, task: add } });
+  r.owned = (await app.schedules('app-1')).map((s) => [s.name, s.owner]);
+  r.all = (await app.schedules()).map((s) => s.name);
+  r.conflict = await app.putSchedule('a', { everyMs: 60_000, task: add });
+  r.deleted = await app.deleteSchedule('nightly', { reason: 'the e2e test' });
+  r.deletedAgain = await app.deleteSchedule('nightly');
+  r.both = await tried(() => app.putSchedule('x', { cron: '* * * * *', everyMs: 1000, task: add } as never));
+  r.refused = await tried(() => app.putSchedule('x', { cron: '5/15 * * * *', task: add }));
+  r.byName = await tried(() => app.putSchedule('x', { cron: '@daily', task: 'elsewhere' }));
+  out(r);
+}
+
 const commands: Record<string, () => Promise<void>> = {
   quoted,
   rollback: () => inTransaction('rollback'),
@@ -280,6 +314,7 @@ const commands: Record<string, () => Promise<void>> = {
   migrate,
   'url-settings': urlSettings,
   send,
+  schedules,
 };
 const run = command === undefined ? undefined : commands[command];
 if (run === undefined) {

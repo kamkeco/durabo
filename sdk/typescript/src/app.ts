@@ -12,7 +12,14 @@ import {
   checkDuration, checkHeaders, checkInt, checkName, checkText, checkTimestamp, encodeJson, type JsonValue, MAX_BATCH, MAX_DEPTH,
   MAX_JSON_BYTES, retryPolicyJson, type RetryPolicy,
 } from './profile.ts';
-import { CANCEL, type CancelOutcome, ENQUEUE, ENQUEUE_MANY, PRODUCER_SEND, TASK, type TaskInfo, taskInfo } from './sql.ts';
+import {
+  type FireTime, fireTime, type ScheduleChange, scheduleChange, type ScheduleDefinition, type ScheduleInfo, scheduleInfo, type SchedulePolicies,
+  scheduleSpec, type ScheduleTiming,
+} from './schedules.ts';
+import {
+  CANCEL, type CancelOutcome, DELETE_SCHEDULE, ENQUEUE, ENQUEUE_MANY, NEXT_FIRE_TIMES, PREVIEW_SCHEDULE, PRODUCER_SEND, PUT_SCHEDULE, RECONCILE_SCHEDULES,
+  SCHEDULE, SCHEDULES, TASK, type TaskInfo, taskInfo,
+} from './sql.ts';
 import { Worker, type WorkerOptions } from './worker.ts';
 
 /** A handler: gets the durable context and the decoded payload; its return value is the result. */
@@ -325,6 +332,67 @@ export class App {
     return { taskId: row.task_id ?? null, delivery: row.status };
   }
 
+  // -- schedules (core contract, section "Schedules (E10)"): declared by the application, from
+  // whichever process starts it; tick fires them, and the engine computes every fire time.
+
+  /** Creates or changes a schedule: `created`, `updated`, `unchanged`, or `conflict` when another owner has it. */
+  async putSchedule<P>(name: string, definition: ScheduleDefinition<P>, options: { readonly client?: Queryable } = {}): Promise<ScheduleChange> {
+    const rows = await this.#query(PUT_SCHEDULE, [checkName('name', name), encodeJson('schedule', scheduleSpec(definition, true))], options.client);
+    if (rows[0] === undefined) throw new RipresaError('put_schedule returned no row');
+    return scheduleChange(rows[0]);
+  }
+
+  /**
+   * Makes `owner`'s schedules exactly `schedules` (by name, at most 1,000): each stored as by
+   * putSchedule with the owner, the owner's others deleted. All or nothing.
+   */
+  async reconcileSchedules(owner: string, schedules: Readonly<Record<string, ScheduleDefinition<any>>>, options: { readonly client?: Queryable } = {}): Promise<ScheduleChange[]> {
+    const items = Object.entries(schedules).map(([name, definition]) => ({ name: checkName('name', name), ...scheduleSpec(definition, true) }));
+    if (items.length > MAX_BATCH) throw new ValueProfileError('schedules', `at most ${MAX_BATCH} per call (got ${items.length})`);
+    const rows = await this.#query(RECONCILE_SCHEDULES, [checkName('owner', owner), encodeJson('schedules', items)], options.client);
+    return rows.map(scheduleChange);
+  }
+
+  /** Deletes a schedule (its occurrences stay): `deleted` or `not_found`. */
+  async deleteSchedule(name: string, options: { readonly onBehalfOf?: string; readonly reason?: string; readonly client?: Queryable } = {}): Promise<'deleted' | 'not_found'> {
+    const audit: { [key: string]: JsonValue } = {};
+    if (options.onBehalfOf !== undefined) audit.on_behalf_of = checkText('onBehalfOf', options.onBehalfOf, 255);
+    if (options.reason !== undefined) audit.reason = checkText('reason', options.reason, 1000);
+    const rows = await this.#query(DELETE_SCHEDULE, [checkName('name', name), JSON.stringify(audit)], options.client);
+    return (rows[0]?.status as 'deleted' | 'not_found' | undefined) ?? 'not_found';
+  }
+
+  /** One schedule, or null. */
+  async schedule(name: string): Promise<ScheduleInfo | null> {
+    const rows = await this.#query(SCHEDULE, [checkName('name', name)]);
+    return rows[0] === undefined ? null : scheduleInfo(rows[0]);
+  }
+
+  /** Every schedule, or one owner's, by name. */
+  async schedules(owner?: string): Promise<ScheduleInfo[]> {
+    return (await this.#query(SCHEDULES, [owner === undefined ? null : checkName('owner', owner)])).map(scheduleInfo);
+  }
+
+  /** The first `count` (1–1,000, default 10) fire times of a definition after `after` (default now); stores nothing. */
+  async previewSchedule(timing: ScheduleTiming & SchedulePolicies, options: { readonly count?: number; readonly after?: Date | string } = {}): Promise<FireTime[]> {
+    const count = checkInt('count', options.count ?? 10, 1, MAX_BATCH);
+    const after = options.after === undefined ? null : checkTimestamp('after', options.after);
+    return (await this.#query(PREVIEW_SCHEDULE, [encodeJson('schedule', scheduleSpec(timing, false)), count, after])).map(fireTime);
+  }
+
+  /** A schedule's next `count` (1–1,000, default 10) fire times, from its next one (from now when it isn't active). */
+  async nextFireTimes(name: string, count = 10): Promise<FireTime[]> {
+    return (await this.#query(NEXT_FIRE_TIMES, [checkName('name', name), checkInt('count', count, 1, MAX_BATCH)])).map(fireTime);
+  }
+
+  /** One statement: on the producer pool (rerun after 40001 or 40P01), or on `client`, in its transaction. */
+  async #query(sql: string, params: unknown[], client?: Queryable): Promise<Array<Record<string, unknown>>> {
+    const { rows } = client === undefined
+      ? await owned(() => this.pool.query<Record<string, unknown>>(sql, params))
+      : await borrowed(() => client.query<Record<string, unknown>>(sql, params));
+    return rows;
+  }
+
   /** A worker for this app's tasks. `await worker.run()` until SIGTERM, SIGINT or `stop()`. */
   worker(options: WorkerOptions = {}): Worker {
     return new Worker(this, options);
@@ -338,7 +406,7 @@ export class App {
   }
 }
 
-function deadlinesJson(field: string, d: Deadlines): { [key: string]: JsonValue } {
+export function deadlinesJson(field: string, d: Deadlines): { [key: string]: JsonValue } {
   const out: { [key: string]: JsonValue } = {};
   if (d.startMs !== undefined) out.start_ms = checkDuration(`${field}.startMs`, d.startMs);
   if (d.runMs !== undefined) out.run_ms = checkDuration(`${field}.runMs`, d.runMs);

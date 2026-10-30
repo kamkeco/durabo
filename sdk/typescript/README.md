@@ -170,6 +170,33 @@ rules this follows):
   (the task was cancelled while it waited, then resumed by an administrator) throws
   `WaitCancelledError`, which isn't retried.
 
+## Schedules
+
+Recurring tasks from cron expressions or intervals (core contract, section "Schedules (E10)"),
+declared by the application from whichever process starts it (producer or worker) and fired by
+`tick`, which any worker calls. The engine computes every fire time with PostgreSQL's time-zone
+data; the SDK never does.
+
+- `app.putSchedule(name, { cron | everyMs, anchor?, timeZone?, task, queue?, payload?, options?,
+  missed?, catchUpMax?, graceMs?, overlap? }, { client? })` returns `{ name, status, nextFireAt }`,
+  `status` being `created`, `updated`, `unchanged` or `conflict` (another owner has it). `task` is a
+  definition of this app (tsc checks the payload; its queue, version and codec apply) or a task's
+  name with its `queue`. `options` are each occurrence's `priority`, `maxAttempts`, `retry`,
+  `handlerVersion`, `headers` and `deadlines`.
+- `app.reconcileSchedules(owner, { [name]: definition }, { client? })` makes the owner's schedules
+  exactly these (at most 1,000), all or nothing; the owner's others come back `deleted`.
+- `app.deleteSchedule(name, { onBehalfOf?, reason?, client? })`: `deleted` or `not_found`; its
+  occurrences stay.
+- `app.schedule(name)` (or null) and `app.schedules(owner?)`: `{ name, owner, state, spec, nextFireAt,
+  pendingFireAt, lastFireAt, lastTaskId, fired, overlapped, dropped, missedThrough, handledThrough,
+  error, createdAt, updatedAt }`, `spec` being the stored definition, normalized, in the engine's
+  snake_case.
+- `app.previewSchedule({ cron | everyMs, anchor?, timeZone?, ... }, { count?, after? })` and
+  `app.nextFireTimes(name, count?)`: `[{ fireAt, localTime }]`, `localTime` in the schedule's zone
+  with its offset at that instant.
+- Pausing and resuming are an operator's (the administrator role), not the SDK's. Definitions the
+  engine refuses (a cron expression it reads ambiguously, an unknown zone) are a `ValueProfileError`.
+
 ## Control flow
 
 JavaScript can't make an error uncatchable. `Suspended` (and `ContinuedAsNew`), `Cancelled`, `LeaseLost`, `WorkerStopping`,
@@ -288,7 +315,7 @@ quote whatever your code put in it.
 ## Known limits of this slice
 
 - Not yet: transactional steps, spawn and send inside them (the outbox), patches, push wake-ups,
-  schedules from the SDK, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and
+  liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and
   Deno, a lint rule for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
 - `result()` polls.
 - The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it

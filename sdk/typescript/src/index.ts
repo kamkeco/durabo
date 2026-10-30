@@ -13,6 +13,9 @@ export {
   type AllDone, type Child, type ChildOutcome, Context, type ContinueAsNewOptions, type FirstDone, type Received, type ReceiveOptions, type SendOptions,
   type SleepOptions, type StepCall, type StepOptions, type StepRetry, type StoredError, type TimedOut, type WaitOptions,
 } from './context.ts';
+export type {
+  FireTime, OccurrenceOptions, ScheduleChange, ScheduleDefinition, ScheduleInfo, SchedulePolicies, ScheduleStatus, ScheduleTiming,
+} from './schedules.ts';
 export { registerError } from './step-errors.ts';
 export {
   Abandoned, Cancelled, ContinuedAsNew, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError,

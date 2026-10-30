@@ -27,6 +27,14 @@ export const RECEIVE = 'select status, outcome, deadline_at from ripresa_v1.rece
 export const WAIT_TASKS = 'select status, outcome, deadline_at from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
 export const WAIT_RESULTS = 'select idx, task_id, state, result, error from ripresa_v1.wait_results($1, $2, $3, $4)';
 export const CONTINUE_AS_NEW = 'select status, run_at from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)';
+// E10 (core contract, section "Schedules (E10)").
+export const PUT_SCHEDULE = 'select name, status, next_fire_at from ripresa_v1.put_schedule($1, $2::jsonb)';
+export const RECONCILE_SCHEDULES = 'select name, status, next_fire_at from ripresa_v1.reconcile_schedules($1, $2::jsonb) order by name';
+export const DELETE_SCHEDULE = 'select ripresa_v1.delete_schedule($1, $2::jsonb) as status';
+export const SCHEDULE = 'select * from ripresa_v1.schedule($1)';
+export const SCHEDULES = 'select * from ripresa_v1.schedules($1) order by name';
+export const PREVIEW_SCHEDULE = 'select fire_at, local_time from ripresa_v1.preview_schedule($1::jsonb, $2, $3::timestamptz)';
+export const NEXT_FIRE_TIMES = 'select fire_at, local_time from ripresa_v1.next_fire_times($1, $2)';
 // How long until the next item falls due, on the database clock: next_due_at minus the `now` tick
 // used (its report says), which honours ripresa.fake_now. The worker never compares clocks.
 export const TICK =
