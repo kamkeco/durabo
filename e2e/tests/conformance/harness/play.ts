@@ -471,6 +471,12 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
           select t.id, $2, $3, $4, $5::jsonb, t.epoch, ripresa.now() from ripresa.tasks as t where t.id = $1
           on conflict (task_id, seq) do update set value = excluded.value`, [id, num(c.seq), String(c.kind), String(c.name), String(c.value)]);
       }
+      // A resolved child wait's recorded row gone: a set of rows its record doesn't fit (E06, rule 7).
+      if (isObject(a.delete_wait_result ?? null)) {
+        const w = a.delete_wait_result as JsonObject;
+        const { rowCount } = await session.query('delete from ripresa.wait_results where task_id = $1 and seq = $2 and idx = $3', [id, num(w.seq), num(w.idx)]);
+        if (rowCount !== 1) throw new Error(`corrupt: ${String(a.task)} has no recorded row at seq ${num(w.seq)}, idx ${num(w.idx)}`);
+      }
     },
     // Another writer of a task's checkpoint, for a first-write-wins race (review F12): the suite takes
     // the task's row lock in a transaction of its own, writes the checkpoint, and holds the lock

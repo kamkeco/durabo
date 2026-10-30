@@ -125,6 +125,7 @@ test('conformance: in a scenario that reaches an SDK diagnostic, every value a d
     if (reached.length === 0) continue;
     for (const [k, action] of s.script.entries()) {
       if (action.do !== 'corrupt') continue;
+      if (action.payload === undefined && action.checkpoint === undefined && action.delete_wait_result !== undefined) continue; // deletes a row, stores no value
       const raw = action.payload ?? (isObject(action.checkpoint) ? action.checkpoint.value : undefined);
       if (typeof raw !== 'string' || !raw.includes(SECRET_MARKER)) problems.push(`${s.id} reaches ${reached.join(', ')}, but script[${k}] stores a value without the marker ${SECRET_MARKER}`);
     }

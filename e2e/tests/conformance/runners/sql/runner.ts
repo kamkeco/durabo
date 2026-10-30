@@ -110,20 +110,32 @@ function diagnostic(cause: unknown): string {
 /** A step's outcome: its value as stored JSON text, or the error it raised; `live` when it ran in this attempt. */
 type StepOutcome = ({ ok: string } | { error: { type: string; message: string }; retryable: boolean }) & { live: boolean };
 
-/** A replay met another operation than the one the history has at `seq`: nondeterminism (step 6). */
+/**
+ * A replay met another operation than the one the history has at `seq`, or one its record doesn't
+ * fit (`why`, E06's SDK rule 3): nondeterminism (step 6).
+ */
 class Diverged extends Error {
   readonly seq: number;
   readonly kind: string;
   readonly name: string;
   readonly stored: StoredCheckpoint;
-  constructor(seq: number, kind: string, name: string, stored: StoredCheckpoint) {
+  readonly why: string | undefined;
+  constructor(seq: number, kind: string, name: string, stored: StoredCheckpoint, why?: string) {
     super(`operation ${seq} diverged`);
     this.seq = seq;
     this.kind = kind;
     this.name = name;
     this.stored = stored;
+    this.why = why;
   }
 }
+
+/**
+ * The checks a replayed receive or child wait gets beyond its kind, name and shape, each named so a
+ * broken runner can skip one (runners/broken.ts): E06's SDK rule 3 (`timeout`, `mode`, `count`,
+ * `index`, `child`) and rule 7 (`rows`).
+ */
+export type WaitCheck = 'timeout' | 'mode' | 'count' | 'index' | 'child' | 'rows';
 
 /** A stored checkpoint the runner can't decode (step 6). */
 class Undecodable extends Error {
@@ -690,7 +702,7 @@ export class SqlRunner {
       if (error instanceof Conflict) {
         return this.diverged(lease, error.seq, error.kind, error.name, (await this.loadCheckpoints(lease.taskId)).get(error.seq));
       }
-      if (error instanceof Diverged) return this.diverged(lease, error.seq, error.kind, error.name, error.stored);
+      if (error instanceof Diverged) return this.diverged(lease, error.seq, error.kind, error.name, error.stored, error.why);
       if (error instanceof Undecodable) return this.undecodable(lease, error.seq, error.stored);
       throw error;
     }
@@ -805,9 +817,9 @@ export class SqlRunner {
   }
 
   /** Step 6: a replay that reaches `seq` with another kind or name diverged; quarantine with the diff. */
-  async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint | undefined): Promise<HandlerOutcome> {
+  async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint | undefined, why?: string): Promise<HandlerOutcome> {
     const has = stored === undefined ? 'another operation' : `${stored.kind} "${stored.name}"`;
-    const reason = { type: 'nondeterminism', message: `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}` };
+    const reason = { type: 'nondeterminism', message: why !== undefined ? `operation ${seq} (${kind} "${name}"): ${why}` : `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}` };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
   }
@@ -928,12 +940,15 @@ export class SqlRunner {
       return id;
     };
     if (signal.aborted) throw signal.reason as Error;
+    const ids = kind === 'wait' ? (ins.children as unknown[]).map(child) : []; // a child wait's children, as spawn returned them
     let value: string;
     const replay = stored.get(seq);
     if (replay !== undefined) {
       if (replay.kind !== kind || replay.name !== name) throw new Diverged(seq, kind, name, replay);
       const text = this.decodeStored(replay.value);
       if (text === undefined || !e06Value(kind, text)) throw new Undecodable(seq, replay);
+      const why = this.replayMismatch(kind, ins, text, ids.length);
+      if (why !== undefined) throw new Diverged(seq, kind, name, replay, why);
       value = text;
     } else {
       let sql: string;
@@ -950,7 +965,7 @@ export class SqlRunner {
         args = [seq, name, ins.topic, ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms')];
       } else {
         sql = 'select status, outcome::text as value from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
-        args = [seq, name, (ins.children as unknown[]).map(child), this.waitMode(ins), ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms'),
+        args = [seq, name, ids, this.waitMode(ins), ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms'),
           JSON.stringify(ins.cancel_on_timeout === false ? { cancel_on_timeout: false } : {})];
       }
       let row: { status: string; value: string | null };
@@ -983,7 +998,9 @@ export class SqlRunner {
       // A recorded cancellation, replayed after an administrator's resume (rule 10).
       throw new UserError({ type: 'wait_cancelled', message: `operation ${op}: the wait was cancelled` }, false, op);
     }
-    if (kind === 'wait' && /"outcome"\s*:\s*"value"/.test(value)) value = await this.childResults(lease.taskId, seq, value);
+    if (kind === 'wait' && /"outcome"\s*:\s*"value"/.test(value)) {
+      value = await this.childResults(lease.taskId, seq, name, value, ids, replay ?? { kind, name, value, ok: null });
+    }
     return { name, value };
   }
 
@@ -992,24 +1009,60 @@ export class SqlRunner {
     return ins.mode === 'first' ? 'first' : 'all';
   }
 
+  /** Whether the runner makes that check of a replayed wait: always. A broken runner skips one. */
+  checks(_check: WaitCheck): boolean {
+    return true;
+  }
+
+  /**
+   * E06's SDK rule 3: what makes a replayed receive or child wait nondeterminism beyond another kind
+   * or name (`n` is the number of children the call passes). A recorded timeout for a call without
+   * one; a child wait whose recorded mode isn't the call's, whose count isn't the number of children
+   * passed (`all`) or whose index is out of their range (`first`). Undefined when the record fits the
+   * call. The reason names the operation's metadata only, never the recorded value's numbers.
+   */
+  replayMismatch(kind: string, ins: Instruction, text: string, n: number): string | undefined {
+    if (kind !== 'receive' && kind !== 'wait') return undefined;
+    const v = JSON.parse(text) as { outcome: string; value?: { mode?: string; count?: number; index?: number } };
+    if (v.outcome === 'timeout' && ins.timeout_ms === undefined && this.checks('timeout')) return 'the history recorded a timeout, the handler waits without one';
+    if (kind !== 'wait' || v.outcome !== 'value') return undefined;
+    const w = v.value!;
+    if (w.mode !== this.waitMode(ins) && this.checks('mode')) return `the history recorded a wait for ${String(w.mode)} of the children, the handler waits for ${this.waitMode(ins)}`;
+    if (w.mode === 'all' && w.count !== n && this.checks('count')) return 'the history recorded a wait for another number of children than the handler passes';
+    if (w.mode === 'first' && (w.index ?? 0) >= n && this.checks('index')) return 'the history recorded a first child at a position beyond the children the handler passes';
+    return undefined;
+  }
+
   /**
    * Rule 7: a resolved child wait's rows, read without the lease in pages, presented in the order of
    * the children passed (`all`) or as the winner with its index (`first`): each child's state, with
-   * its result (succeeded) or error (failed, cancelled).
+   * its result (succeeded) or error (failed, cancelled). Any set of rows but `count` rows at 0 to
+   * `count` − 1, or the winner's one row at `index`, is undecodable; a row whose child isn't the one
+   * passed at its position is nondeterminism (rule 3; a position beyond them is the count's or the
+   * index's check).
    */
-  async childResults(taskId: string, seq: number, outcome: string): Promise<string> {
-    const rows: Array<{ idx: number; state: string; result: string | null; error: string | null }> = [];
+  async childResults(taskId: string, seq: number, name: string, outcome: string, ids: readonly string[], stored: StoredCheckpoint): Promise<string> {
+    type Row = { idx: number; task_id: string; state: string; result: string | null; error: string | null };
+    const rows: Row[] = [];
     for (let after = -1; ;) {
-      const page = await this.call<{ idx: number; state: string; result: string | null; error: string | null }>(
-        'select idx, state, result::text as result, error::text as error from ripresa_v1.wait_results($1, $2, $3, 1000)', [taskId, seq, after]);
+      const page = await this.call<Row>(
+        'select idx, task_id, state, result::text as result, error::text as error from ripresa_v1.wait_results($1, $2, $3, 1000)', [taskId, seq, after]);
       rows.push(...page);
       if (page.length < 1000) break;
       after = page.at(-1)!.idx;
     }
+    const w = (JSON.parse(outcome) as { value: { mode: string; count: number; index?: number } }).value;
+    const expected = w.mode === 'first' ? [w.index ?? 0] : Array.from({ length: w.count }, (_, k) => k);
+    if (this.checks('rows') && (rows.length !== expected.length || rows.some((r, k) => r.idx !== expected[k]))) throw new Undecodable(seq, stored);
+    for (const r of rows) {
+      const passed = ids[r.idx];
+      if (passed !== undefined && r.task_id !== passed && this.checks('child')) {
+        throw new Diverged(seq, 'wait', name, stored, `the history recorded another child at position ${r.idx} than the one the handler passes there`);
+      }
+    }
     const each = rows.map((r) => this.presentChild(r));
-    const first = JSON.parse(outcome) as { value?: { mode?: string; index?: number } };
-    return first.value?.mode === 'first'
-      ? `{"outcome":"value","index":${first.value.index ?? rows[0]?.idx ?? 0},"child":${each[0] ?? 'null'}}`
+    return w.mode === 'first'
+      ? `{"outcome":"value","index":${w.index ?? rows[0]?.idx ?? 0},"child":${each[0] ?? 'null'}}`
       : `{"outcome":"value","children":[${each.join(',')}]}`;
   }
 

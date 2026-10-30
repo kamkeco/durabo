@@ -1,0 +1,36 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/replay-result-row-missing",
+  "title": "a resolved child wait missing one of its recorded rows is undecodable: the task is quarantined",
+  "description": "E06's SDK rule 7: any set of rows but count rows at positions 0 to count - 1 is undecodable. The parent waits for two children run by another worker on their own queue; once the wait is resolved, and before a worker serving the parent's queue starts, the row of position 1 is deleted (review 5 S2).",
+  "guarantees": ["T9", "T22"],
+  "queues": { "q": {}, "kids": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "c1", "task": "kid", "payload": null, "options": { "queue": "kids" } },
+      { "op": "spawn", "name": "c2", "task": "kid", "payload": null, "options": { "queue": "kids" } },
+      { "op": "wait", "children": ["c1", "c2"] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "kid": [{ "op": "complete", "result": "s3cr3t-kid" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A", "worker": { "queues": ["q"] } },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "suspended" },
+    { "do": "stop", "runner": "A" },
+    { "do": "start", "runner": "B", "worker": { "queues": ["kids"] } },
+    { "do": "await_state", "task": "t1", "state": "ready" },
+    { "do": "stop", "runner": "B" },
+    { "do": "corrupt", "task": "t1", "delete_wait_result": { "seq": 2, "idx": 1 } },
+    { "do": "start", "runner": "C", "worker": { "queues": ["q"] } },
+    { "do": "await_state", "task": "t1", "state": "quarantined" }
+  ],
+  "expect": {
+    "t1": { "state": "quarantined", "epoch": 2, "attempts": ["waiting", "quarantined"], "error": { "type": "undecodable_checkpoint" } },
+    "t1/c1": { "state": "succeeded" },
+    "t1/c2": { "state": "succeeded" }
+  }
+}

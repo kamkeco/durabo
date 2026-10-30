@@ -91,6 +91,16 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     defect: 'cancelled-child-result', what: "lets a cancelled child's result reach the parent", scenario: 'waits/children-all-with-failure',
     reads: /t1: result is .*\{"result":\{"amount":30\}|t1: result is .*\{"result":null,"state":"succeeded"\}/,
   },
+  // E06's SDK rules 3 and 7 (review 5 S2): a runner without one of a replayed wait's checks takes
+  // the record it should refuse and completes.
+  ...([
+    ['timeout', 'replays a recorded timeout for a receive made without one', 'waits/replay-timeout-without-one'],
+    ['mode', 'replays a child wait recorded for another mode', 'waits/replay-mode-changed'],
+    ['count', 'replays a wait for all children recorded for another number of them', 'waits/replay-count-changed'],
+    ['index', 'replays a wait for the first child whose recorded winner is beyond the children passed', 'waits/replay-index-out-of-range'],
+    ['child', 'replays a child wait whose recorded rows name other children at their positions', 'waits/replay-child-moved'],
+    ['rows', "presents a child wait's rows when one is missing", 'waits/replay-result-row-missing'],
+  ] as const).map(([check, what, scenario]) => ({ defect: `no-wait-${check}-check`, what, scenario, reads: /t1: state is "succeeded", expected "quarantined"/ })),
   // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
   {
     defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable',

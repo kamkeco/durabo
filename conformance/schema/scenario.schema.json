@@ -359,6 +359,13 @@
           "additionalProperties": false,
           "properties": { "seq": { "type": "integer", "minimum": 0 }, "kind": { "type": "string" }, "name": { "type": "string" }, "value": { "type": "string" } }
         },
+        "delete_wait_result": {
+          "description": "corrupt: delete one of a resolved child wait's recorded rows (E06, ripresa.wait_results), the wait at seq and the child at its position idx: a set of rows the record doesn't fit.",
+          "type": "object",
+          "required": ["seq", "idx"],
+          "additionalProperties": false,
+          "properties": { "seq": { "type": "integer", "minimum": 0 }, "idx": { "type": "integer", "minimum": 0 } }
+        },
         "expect": {
           "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status. send: {\"delivery\": \"queued\"} (the default) or another delivery, or {\"rejected\": \"task_bound\", \"bound\": \"messages\"}.",
           "anyOf": [{ "type": "object" }, { "type": "string" }]

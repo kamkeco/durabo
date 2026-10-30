@@ -24,6 +24,10 @@ export const CATALOG_OPT_OUTS: Readonly<Record<string, { readonly ids: readonly 
   },
   'fencing/clock-back-after-takeover': { ids: ['I2'], why: CLOCK_BACK },
   'fencing/clock-jumps-back': { ids: ['I2'], why: CLOCK_BACK },
+  'waits/replay-result-row-missing': {
+    ids: ['I3'],
+    why: "the scenario deletes one of a resolved child wait's recorded rows behind the engine, to see each runner refuse the rows its record doesn't fit (I3's check 5 flags them)",
+  },
 };
 
 export interface Worker {

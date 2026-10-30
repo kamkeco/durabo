@@ -1,0 +1,96 @@
+{
+  "scenario": "waits/replay-result-row-missing",
+  "tasks": {
+    "t1": {
+      "state": "quarantined",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"type":"undecodable_checkpoint"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 2)",
+        "running → quarantined"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"},
+        {"attempt":2,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"spawn","name":"c1","value":{"created":true,"task_id":"t1/c1"},"attempt":1},
+        {"seq":1,"kind":"spawn","name":"c2","value":{"created":true,"task_id":"t1/c2"},"attempt":1},
+        {"seq":2,"kind":"wait","name":"wait","value":{"outcome":"value","value":{"count":2,"mode":"all"}},"attempt":1,"written_by":"resolver"}
+      ],
+      "wait_results": [
+        {"seq":2,"idx":0,"child":"t1/c1","state":"succeeded","result":"s3cr3t-kid"}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"parent"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"c1","options":{"queue":"kids"},"payload":null,"seq":0,"task":"kid"},"result":"stored"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"c2","options":{"queue":"kids"},"payload":null,"seq":1,"task":"kid"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/c1","t1/c2"],"mode":"all","name":"wait","options":{},"seq":2},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"wait_results","args":{"seq":2}},
+        {"call":"quarantine","lease":"t1@2","args":{"reason":{"type":"undecodable_checkpoint"}},"result":"quarantined"}
+      ]
+    },
+    "t1/c1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "s3cr3t-kid",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"kids"},"result":"t1/c1@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1/c1@1","args":{"result":"s3cr3t-kid"},"result":"ok"}
+      ]
+    },
+    "t1/c2": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "s3cr3t-kid",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"kids"},"result":"t1/c2@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1/c2@1","args":{"result":"s3cr3t-kid"},"result":"ok"}
+      ]
+    }
+  }
+}

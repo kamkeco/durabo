@@ -7,7 +7,16 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 
 import type { HandlerOutcome, Instruction } from './protocol.ts';
-import { type Lease, type Running, SqlRunner } from './sql/runner.ts';
+import { type Lease, type Running, SqlRunner, type WaitCheck } from './sql/runner.ts';
+
+/** The SQL runner without one of a replayed wait's checks (E06's SDK rules 3 and 7; review 5 S2). */
+function skipping(check: WaitCheck): new () => SqlRunner {
+  return class extends SqlRunner {
+    override checks(c: WaitCheck): boolean {
+      return c !== check && super.checks(c);
+    }
+  };
+}
 
 const defects: Record<string, new () => SqlRunner> = {
   /** Writes step checkpoints with a lease token no claim returned. */
@@ -429,6 +438,18 @@ const defects: Record<string, new () => SqlRunner> = {
       return Promise.resolve();
     }
   },
+  /** Replays a recorded timeout for a receive or child wait that has none (rule 3). */
+  'no-wait-timeout-check': skipping('timeout'),
+  /** Replays a child wait recorded for another mode (rule 3). */
+  'no-wait-mode-check': skipping('mode'),
+  /** Replays an all-wait recorded for another number of children (rule 3). */
+  'no-wait-count-check': skipping('count'),
+  /** Replays a first-wait whose winner is beyond the children passed (rule 3). */
+  'no-wait-index-check': skipping('index'),
+  /** Replays a child wait whose rows name other children at their positions (rule 3). */
+  'no-wait-child-check': skipping('child'),
+  /** Presents whatever rows wait_results returns (rule 7). */
+  'no-wait-rows-check': skipping('rows'),
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
