@@ -8,6 +8,7 @@ import { expect } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { shardOf, wakeChannels } from '../notify/helpers.ts';
+import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { taskRow, waitForEffect } from './support.ts';
 
 /** An idle worker that polls every 30 s: a task that starts within a second or two was woken. */
@@ -86,6 +87,27 @@ export async function failHandovers(db: TestDb): Promise<() => Promise<void>> {
     await db.query('drop function ripresa.notify_enabled(text, text)');
     await db.query('alter function ripresa.notify_enabled_real(text, text) rename to notify_enabled');
   };
+}
+
+/**
+ * Login roles named `<database>_<suffix>` (password `secret`), each mapped as a worker by
+ * configure_grants, with a URL for each; none can see or signal another's sessions. Dropped
+ * afterwards, pass or fail: stop the processes that use them inside `fn`.
+ */
+export async function withWorkerRoles<T>(db: TestDb, suffixes: readonly string[], fn: (urls: Record<string, string>) => Promise<T>): Promise<T> {
+  return withRoles(db, suffixes, async (roles) => {
+    const urls: Record<string, string> = {};
+    for (const suffix of suffixes) {
+      const role = roles[suffix] as string;
+      await db.query(`alter role ${quoteIdent(role)} login password 'secret'`);
+      const url = new URL(db.directUrl);
+      url.username = role;
+      url.password = 'secret';
+      urls[suffix] = url.toString();
+    }
+    await db.query('select * from ripresa_v1.configure_grants($1)', [JSON.stringify({ worker: Object.values(roles) })]);
+    return fn(urls);
+  });
 }
 
 /** What `wake_awaits` recorded: how late each of its awaits returned, and the worker's CPU in cores. */

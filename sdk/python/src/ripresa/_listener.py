@@ -40,6 +40,7 @@ from ._failure import describe
 from ._sql import (
     BACKEND_START,
     END_BACKEND,
+    OWN_START,
     PING_LISTENER,
     QUEUE_CHANNELS,
     WAKE_ARM,
@@ -56,6 +57,7 @@ PING_INTERVAL = 10.0  # the listener's health ping, from the pool (core contract
 PING_TIMEOUT = 10.0  # a ping not heard by then: the listener is lost (step 8)
 DEAD_STARTS = 3  # fresh listeners in a row whose first ping never came: wake-ups don't reach this worker
 STOP_WAIT = 1.0  # step 7: how long the owed handovers wait for their old backends to end
+OLD_WAIT = 120.0  # step 8: the longest an owed handover waits for its old backend (the server's keepalive bound)
 _WAKE_CHANNEL = re.compile(r"^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$")
 
 Fetch = Callable[..., Awaitable[list[dict[str, Any]]]]
@@ -110,6 +112,17 @@ class Shard:
         return self.work or (self.handover and self.key != "arm")
 
 
+@dataclass
+class OldBackend:
+    """A lost listener session's backend, which may still hold its arms: owed handovers wait for it
+    to end (step 8). Named by its PID and its start time, which the session read itself."""
+
+    pid: int
+    started: datetime
+    since: float  # when it was lost (monotonic)
+    hidden: bool = False  # the pool's role can't see its start time: logged once
+
+
 class Listener:
     """The listener of one worker process; see the module's docstring. ``fetch`` runs a statement
     on the worker's pool."""
@@ -129,7 +142,8 @@ class Listener:
         self.event = asyncio.Event()  # a flag that counts, or the connection lost
         self.disabled = False  # wake-ups don't reach this worker: it only polls
         self._reader: asyncio.Task[None] | None = None
-        self._ended: list[tuple[int, datetime | None]] = []  # old backends to end before the owed handovers
+        self._ended: list[OldBackend] = []  # old backends to end before the owed handovers
+        self._seen_checked = False  # whether the pool's view of the listener's session was checked
         self._owed_delay = 0.0
         self._owed_due = 0.0
         self._reconnect_delay = 0.0
@@ -173,6 +187,11 @@ class Listener:
     def connected(self) -> bool:
         return self.conn is not None
 
+    def _goes_on(self) -> bool:
+        """Whether the session goes on after a call's error: an error with an SQLSTATE on it is a
+        refusal, an answer; one on a broken or closed session is no answer (step 8)."""
+        return self.conn is not None and not self.conn.broken
+
     def holding(self) -> list[str]:
         return [c for c, s in self.shards.items() if s.key is not None]
 
@@ -198,21 +217,46 @@ class Listener:
             shard.key, shard.backoff, shard.delay, shard.due = None, None, 0.0, None
             shard.work = shard.handover = False
         try:
+            # Its start time first, on its own session: a session always sees its own row in
+            # pg_stat_activity, whatever its role and the pool's. With the PID, it names this
+            # backend to the pool once it is old (step 8).
+            started: datetime = (await self._call(OWN_START, None))[0]["backend_start"]
+            self.started = started
             for channel in [*self.shards, self.ping_channel]:
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
-            found = await self.fetch(BACKEND_START, (self.pid,), retries=0)
-            self.started = found[0]["backend_start"] if found else None
         except Exception as exc:  # noqa: BLE001 - nothing was armed yet: drop it and try again later
             await self._drop()
-            self._retry_connect(f"the listener couldn't LISTEN ({describe(exc)})")
+            self._retry_connect(f"the listener couldn't start ({describe(exc)})")
             return False
         self._resume()
         self._fresh = True
         self._ping_last = 0.0
         llog.info(
-            "listening for wake-ups on %s, backend pid %d", ",".join(sorted(self.shards, key=_shard_number)), self.pid
-        )
+            "listening for wake-ups on %s, backend pid %d (started %s)",
+            ",".join(sorted(self.shards, key=_shard_number)), self.pid, started.isoformat(),
+        )  # fmt: skip
+        if not self._seen_checked:
+            await self._check_seen()
         return True
+
+    async def _check_seen(self) -> None:
+        """Once, at the first session: whether the pool sees this session's start time. A pool whose
+        role can't (``listener_dsn`` connects as a role the pool's role can't see, without
+        ``pg_read_all_stats``) can't tell an old listener backend from a new session that reused its
+        PID, and may be unable to end it, so owed handovers then wait for the old PID to go."""
+        try:
+            rows = await self.fetch(BACKEND_START, (self.pid,), retries=0)
+        except Exception as exc:  # noqa: BLE001 - the pool's trouble: checked again at the next session
+            llog.debug("checking the pool's view of the listener: %s", describe(exc))
+            return
+        self._seen_checked = True
+        if not rows or rows[0]["backend_start"] != self.started:
+            llog.warning(
+                "the worker's pool can't see the listener's session (its start time), so it can't tell an old"
+                " listener backend from a new session that reused its PID, nor end it: owed handovers wait for"
+                " the old PID to go, up to %g s. listener_dsn's role should be the pool's role, or one the pool's"
+                " role can see and signal", OLD_WAIT,
+            )  # fmt: skip
 
     def _retry_connect(self, why: str) -> None:
         self._reconnect_delay = min(max(0.1, self._reconnect_delay * 2), 5.0)
@@ -348,7 +392,7 @@ class Listener:
         try:
             rows = await self._call(WAKE_RELEASE, (armed, covered))
         except psycopg.Error as exc:
-            if exc.sqlstate is None or exc.sqlstate == "22023" or self.conn is None or self.conn.broken:
+            if exc.sqlstate is None or exc.sqlstate == "22023" or not self._goes_on():
                 await self.lose(exc, "wake_release", unanswered=armed)
                 return
             # Raised on a session that goes on: every key passed was given up all the same, and no
@@ -382,7 +426,7 @@ class Listener:
         try:
             rows = await self._call(WAKE_HANDOVER, (owed,))
         except psycopg.Error as exc:
-            if exc.sqlstate is None or self.conn is None or self.conn.broken:
+            if exc.sqlstate is None or not self._goes_on():
                 await self.lose(exc, "wake_handover")
                 return
             self._owed_back_off()
@@ -422,22 +466,41 @@ class Listener:
         self._owed_due = time.monotonic() + self._owed_delay
 
     async def _old_ended(self) -> bool:
-        """Whether every old listener backend that owes handovers has ended: from the pool, each is
-        ended (``pg_terminate_backend``: a role may end its own backends) while ``pg_stat_activity``
-        shows that PID with that start time, and is gone once it no longer does."""
-        left: list[tuple[int, datetime | None]] = []
-        for pid, started in self._ended:
+        """Whether every old listener backend that owes handovers has ended, as the pool sees
+        ``pg_stat_activity``: gone once no row has its PID, or the row's start time is another
+        (a new session reused the PID). While the row has its PID and its start time, it is ended
+        (``pg_terminate_backend``: a role may end its own backends). It is never ended by its PID
+        alone: while the pool's role can't see the row's start time, the worker waits for the PID to
+        go. Every wait ends ``OLD_WAIT`` after the loss (the server's keepalives end a backend whose
+        client vanished within it, by section 7's settings), and the handovers are sent then."""
+        left: list[OldBackend] = []
+        now = time.monotonic()
+        for old in self._ended:
             try:
-                rows = await self.fetch(END_BACKEND, (pid, started), retries=0)
+                rows = await self.fetch(END_BACKEND, (old.started, old.pid), retries=0)
             except Exception as exc:  # noqa: BLE001 - not allowed, say: the server ends it in time
-                llog.debug("ending old listener backend %d: %s", pid, describe(exc))
-                left.append((pid, started))
-                continue
-            if rows:
-                llog.info("old listener backend %d still runs: ended it, before its owed handovers", pid)
-                left.append((pid, started))
+                llog.debug("ending old listener backend %d: %s", old.pid, describe(exc))
+                rows = None
+            started = rows[0]["backend_start"] if rows else None
+            if rows is not None and (not rows or (started is not None and started != old.started)):
+                llog.info("old listener backend %d has ended", old.pid)
+            elif now - old.since >= OLD_WAIT:
+                llog.warning(
+                    "old listener backend %d still shows %g s after it was lost: its owed handovers are sent"
+                    " all the same", old.pid, OLD_WAIT,
+                )  # fmt: skip
+            elif rows and started is None:
+                if not old.hidden:
+                    old.hidden = True
+                    llog.info(
+                        "old listener backend %d: the pool can't see its start time, so it isn't ended; its owed"
+                        " handovers wait for its PID to go (at most %g s)", old.pid, OLD_WAIT,
+                    )  # fmt: skip
+                left.append(old)
             else:
-                llog.info("old listener backend %d has ended", pid)
+                if rows:
+                    llog.info("old listener backend %d still runs: ended it, before its owed handovers", old.pid)
+                left.append(old)
         self._ended = left
         return not left
 
@@ -459,8 +522,8 @@ class Listener:
             if shard.key == "arm" or channel in maybe:
                 shard.owed = owes = True
             shard.key = None
-        if owes and self.pid is not None:
-            self._ended.append((self.pid, self.started))
+        if owes and self.pid is not None and self.started is not None:
+            self._ended.append(OldBackend(self.pid, self.started, time.monotonic()))
         await self._drop()
         self.lost = None
         if self._fresh and isinstance(exc, ListenerSilent):
@@ -496,7 +559,7 @@ class Listener:
             if time.monotonic() >= give_up:
                 llog.warning(
                     "the owed handovers of %s aren't sent: old listener backend %s still runs after %g s, and the"
-                    " worker is stopping", ",".join(owed), ",".join(str(pid) for pid, _ in self._ended), STOP_WAIT,
+                    " worker is stopping", ",".join(owed), ",".join(str(old.pid) for old in self._ended), STOP_WAIT,
                 )  # fmt: skip
                 return
             await asyncio.sleep(0.05)

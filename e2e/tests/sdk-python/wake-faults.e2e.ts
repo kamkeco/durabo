@@ -6,7 +6,8 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { enqueue, sleep, waitForEffect } from './support.ts';
-import { awaitsOf, failHandovers, holds, IDLE, keys, listenerPid, onShards, sessions, wokenIn } from './wake-support.ts';
+import { waitUntil } from '../../support/wait.ts';
+import { awaitsOf, failHandovers, holds, IDLE, keys, listenerPid, onShards, sessions, withWorkerRoles, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
@@ -178,5 +179,69 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa}`), { timeoutMs: 20_000 });
     expect(sessions(a)).toBe(1);
     expect(await keys(db, pa)).toContain(`arm ${two!.shard}`);
+  });
+
+  // Review 9, L4: the listener's start time came from the pool, which reads NULL when its role can't
+  // see the listener's session (listener_dsn as another role, without pg_read_all_stats); the old
+  // backend's match then found nothing, and a backend that still held the arm counted as ended at
+  // once. A's pool and listener are two worker roles that can't see or signal each other's sessions;
+  // the listener goes through a proxy, then directly (the DSN's second host), and the proxy is
+  // blackholed, so the old backend lives on, holding the arm, after A has given up on it.
+  test("a listener_dsn role the pool's role can't see: the start time is still recorded, the pool never ends the old backend by its PID alone, and the debt is paid once it has gone", { timeout: 120_000 }, async ({ db, fx, network, python }) => {
+    const [q] = await onShards(db, 1);
+    await withWorkerRoles(db, ['pool', 'listener'], async (urls) => {
+      const proxy = await network.proxy({ name: 'listener-a' });
+      const via = new URL(proxy.url);
+      const direct = new URL(urls.listener as string);
+      const dsn = `postgresql://${direct.username}:${direct.password}@${via.hostname}:${via.port},${direct.hostname}:${direct.port || '5432'}${direct.pathname}`;
+      const args = ['--queues', q!.queue, '--poll', '1', '--lease', '10', '--debug', '--listener-dsn', dsn];
+      const a = await python.worker(args, { name: 'worker-a', env: { RIPRESA_DSN: urls.pool } });
+      try {
+        const old = await listenerPid(a);
+        const started = (await db.one<{ at: string }>('select backend_start::text as at from pg_stat_activity where pid = $1', [old])).at;
+        await holds(db, old, `arm ${q!.shard}`, "worker A's listener");
+        const b = await python.worker(['--queues', q!.queue, ...IDLE], { name: 'worker-b' });
+        const pb = await listenerPid(b);
+        await holds(db, pb, `cover ${q!.shard}`, 'worker B');
+        const mark = a.cursor;
+        const since = (pattern: RegExp) => a.lines.filter((l) => l.seq >= mark && pattern.test(l.text)).map((l) => l.text);
+        const heard = new RegExp(`notification on ${q!.channel} \\(handover\\) from backend`);
+        proxy.blackhole();
+        try {
+          await a.waitForLine(/the listener is lost/, { after: mark, timeoutMs: 30_000 });
+          const fresh = await listenerPid(a, mark);
+          await a.waitForLine(new RegExp(`old listener backend ${old}(: the pool can't see its start time| has ended)`), { after: mark, timeoutMs: 30_000 });
+          await sleep(3_000);
+          // Not ended by its PID alone, and nothing handed over while it holds the arm.
+          expect(since(/owed handovers sent/)).toEqual([]);
+          expect(since(new RegExp(`old listener backend ${old} (has ended|still runs)`))).toEqual([]);
+          expect(await keys(db, old)).toEqual([`arm ${q!.shard}`]);
+          expect(b.output()).not.toMatch(heard);
+          // Once it has gone, A sends the handover: B takes the arm.
+          await db.query('select pg_terminate_backend($1)', [old]);
+          const ended = await a.waitForLine(new RegExp(`old listener backend ${old} has ended`), { after: mark, timeoutMs: 20_000 });
+          const sent = await a.waitForLine(new RegExp(`owed handovers sent on ${q!.channel} \\(to covered workers on ${q!.channel}\\)`), { after: mark, timeoutMs: 20_000 });
+          expect(sent.seq).toBeGreaterThan(ended.seq);
+          await b.waitForLine(new RegExp(`${heard.source} ${fresh}`), { timeoutMs: 20_000 });
+          await waitUntil(
+            async () => ([...(await keys(db, pb)), ...(await keys(db, fresh))].includes(`arm ${q!.shard}`) ? true : undefined),
+            'a sentinel on the shard again',
+            { timeoutMs: 20_000, intervalMs: 20 },
+          );
+          const id = await enqueue(db, q!.queue, 'wake_job', {});
+          expect(await wokenIn(db, fx, id)).toBeLessThan(2_000);
+        } finally {
+          proxy.pass();
+        }
+        // The start time A recorded is the old backend's own, which its pool couldn't see; A said
+        // so once, at its first session.
+        const logged = new RegExp(`backend pid ${old} \\(started (\\S+)\\)`).exec(a.output());
+        expect(logged).not.toBeNull();
+        expect((await db.one<{ same: boolean }>('select $1::timestamptz = $2::timestamptz as same', [started, logged?.[1]])).same).toBe(true);
+        expect(a.output().match(/the worker's pool can't see the listener's session/g)).toHaveLength(1);
+      } finally {
+        await a.terminate();
+      }
+    });
   });
 });
