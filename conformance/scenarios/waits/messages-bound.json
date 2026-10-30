@@ -1,0 +1,47 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/messages-bound",
+  "title": "a send beyond the target queue's max_task_messages raises RP003 naming messages, durable or the producer's, and stores nothing; the target receives the two it kept",
+  "description": "SDK rule 8: the durable send at the bound is the SDK's task_bound error, from CONSTRAINT max_task_messages, and leaves no checkpoint (rule 9); the producer's send on the application's connection raises it too, without retrying (rule 12). The target, scheduled meanwhile, then receives the two messages it kept, in send order (T8).",
+  "guarantees": ["T8"],
+  "queues": { "q": {}, "small": { "max_task_messages": 2 } },
+  "handlers": {
+    "sender": [
+      { "op": "send", "name": "m1", "to": { "queue": "small", "idempotency_key": "inbox-1" }, "topic": "jobs", "payload": 1 },
+      { "op": "send", "name": "m2", "to": { "queue": "small", "idempotency_key": "inbox-1" }, "topic": "jobs", "payload": 2 },
+      { "op": "send", "name": "m3", "to": { "queue": "small", "idempotency_key": "inbox-1" }, "topic": "jobs", "payload": 3, "rejected": "task_bound", "bound": "messages" },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "inbox": [
+      { "op": "receive", "name": "a", "topic": "jobs" },
+      { "op": "receive", "name": "b", "topic": "jobs" },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": {
+    "t-inbox": { "queue": "small", "task": "inbox", "payload": null, "options": { "delay_ms": 60000, "idempotency_key": "inbox-1" } },
+    "t-sender": { "queue": "q", "task": "sender", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-inbox" },
+    { "do": "enqueue", "task": "t-sender" },
+    { "do": "await_state", "task": "t-sender", "state": "succeeded" },
+    { "do": "send", "task": "t-inbox", "topic": "jobs", "message": 4, "expect": { "rejected": "task_bound", "bound": "messages" } },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-inbox", "state": "succeeded" }
+  ],
+  "expect": {
+    "t-sender": {
+      "state": "succeeded",
+      "result": { "m1": { "task_id": "t-inbox", "delivery": "queued" }, "m2": { "task_id": "t-inbox", "delivery": "queued" } },
+      "checkpoints": [
+        { "seq": 0, "kind": "send", "name": "m1", "value": { "task_id": "t-inbox", "delivery": "queued" } },
+        { "seq": 1, "kind": "send", "name": "m2", "value": { "task_id": "t-inbox", "delivery": "queued" } }
+      ]
+    },
+    "t-inbox": { "state": "succeeded", "result": { "a": { "outcome": "value", "value": 1 }, "b": { "outcome": "value", "value": 2 } } }
+  }
+}

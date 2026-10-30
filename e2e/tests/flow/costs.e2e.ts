@@ -58,7 +58,8 @@ test.describe('flow-control costs', () => {
     if (HEAVY) expect(big.ms).toBeLessThan(2);
   });
 
-  test("a claim that re-keys a kept slot, parks a head and makes a key's limit plans index probes on grown slot tables (review F7)", { timeout: 180_000 }, async ({ db }) => {
+  test("a claim that re-keys a kept slot, parks a head and makes a key's limit plans index probes on grown slot tables (review F7)", { timeout: 180_000 }, async ({ db, invariants }) => {
+    invariants.optOut("grows 10,000 other keys' limits with direct inserts, half their slots held by made-up tasks, which belong to no attempt", ['I7']);
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 1, keep_slots_per_key: true });
     // 10,000 other keys' limits, half their slots held by tasks of other attempts.

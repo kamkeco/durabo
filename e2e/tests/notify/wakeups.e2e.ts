@@ -3,6 +3,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { BOOM, Engine } from '../engine/helpers.ts';
+import { receive, send } from '../waits/helpers.ts';
 import { ALL_WAKE_CHANNELS, countByChannel, Listener, wakeChannels } from './helpers.ts';
 
 const one = (channel: string | undefined) => [{ channel, payload: '' }];
@@ -111,8 +112,7 @@ test('a retry that becomes ready wakes its shard: at once, when tick promotes it
   expect(await listener.drain(e.client)).toEqual(one(ch.get('now')));
 });
 
-test('a release, a resume, an elapsed sleep, an unpause and a resolved wait each wake the shard once', async ({ db, invariants }) => {
-  invariants.optOut('moves a claimed task to waiting and back to ready by hand, standing in for E06, which leaves its attempt running', ['I1']);
+test('a release, a resume, an elapsed sleep, an unpause and a resolved wait each wake the shard once', async ({ db }) => {
   const e = await Engine.open(db);
   const q = (await wakeChannels(db, ['q'])).get('q');
   for (let i = 0; i < 4; i++) await e.enqueue('q', 'job', { i });
@@ -139,15 +139,11 @@ test('a release, a resume, an elapsed sleep, an unpause and a resolved wait each
   await e.putQueue('q', { paused: false });
   expect(await listener.drain(e.client)).toEqual(one(q));
 
-  // waiting -> ready, as E06's wait functions will do it: the trigger covers functions that
-  // don't exist yet. Going to waiting sends nothing.
-  await db.query(
-    `with l as (delete from ripresa.leases where task_id = $1)
-     update ripresa.tasks set state = 'waiting', worker_id = null, lease_token = null where id = $1`,
-    [d.task_id],
-  );
+  // waiting -> ready through E06's own functions: a receive with nothing queued suspends the task,
+  // which sends nothing, and the send that resolves its wait makes it ready, which wakes the shard.
+  expect((await receive(e, d, 0, 'w', 'topic')).status).toBe('waiting');
   expect(await listener.drain(e.client)).toEqual([]);
-  await db.query("update ripresa.tasks set state = 'ready' where id = $1", [d.task_id]);
+  expect(await send(e, { task_id: d.task_id }, 'topic', { n: 1 })).toMatchObject({ status: 'delivered' });
   expect(await listener.drain(e.client)).toEqual(one(q));
 });
 

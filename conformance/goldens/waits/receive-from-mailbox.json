@@ -1,0 +1,42 @@
+{
+  "scenario": "waits/receive-from-mailbox",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": {"first":{"outcome":"value","value":{"n":1}},"second":{"outcome":"value","value":{"n":2}}},
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"receive","name":"first","value":{"outcome":"value","value":{"n":1}},"attempt":1},
+        {"seq":1,"kind":"receive","name":"second","value":{"outcome":"value","value":{"n":2}},"attempt":1}
+      ],
+      "mailbox": [
+        {"topic":"other","payload":"never received"}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":60000},"payload":null,"queue":"q","task":"inbox"},"result":"created"},
+        {"call":"send","args":{"payload":{"n":1},"target":{"task_id":"t1"},"topic":"orders"},"result":"queued"},
+        {"call":"send","args":{"payload":"never received","target":{"task_id":"t1"},"topic":"other"},"result":"queued"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"receive","lease":"t1@1","args":{"name":"first","seq":0,"topic":"orders"},"result":"resolved"},
+        {"call":"receive","lease":"t1@1","args":{"name":"second","seq":1,"topic":"orders"},"result":"resolved"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"first":{"outcome":"value","value":{"n":1}},"second":{"outcome":"value","value":{"n":2}}}},"result":"ok"}
+      ]
+    }
+  }
+}

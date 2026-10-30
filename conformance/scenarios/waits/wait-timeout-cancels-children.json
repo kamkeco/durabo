@@ -1,0 +1,38 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/wait-timeout-cancels-children",
+  "title": "a child wait that times out resolves with the timeout on the database clock, and the children not yet final are cancelled through the cascade",
+  "description": "tick's waits job resolves the wait once its deadline has passed on the database clock (T7), and, since cancel_on_timeout defaults to true, hands the open child to the cascade, which cancels it (SDK rule 6; contract, Ownership). The parent replays the timeout and completes.",
+  "guarantees": ["T6", "T7", "T10"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "late", "task": "good", "payload": null, "options": { "delay_ms": 3600000 } },
+      { "op": "wait", "name": "all", "children": ["late"], "timeout_ms": 60000 },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "good": [{ "op": "complete", "result": "unreached" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "waiting" },
+    { "do": "advance_clock", "ms": 59999 },
+    { "do": "tick" },
+    { "do": "advance_clock", "ms": 1 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1/late", "state": "cancelled" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "attempts": ["waiting", "succeeded"],
+      "result": { "late": { "task_id": "t1/late", "created": true }, "all": { "outcome": "timeout" } }
+    },
+    "t1/late": { "state": "cancelled", "attempts": [] }
+  }
+}

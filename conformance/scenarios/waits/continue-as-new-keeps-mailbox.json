@@ -1,0 +1,37 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/continue-as-new-keeps-mailbox",
+  "title": "a run that continues as new starts a fresh history with the new payload and keeps its mailbox: the next run receives the message the last one left",
+  "description": "continue_as_new ends the attempt as succeeded, deletes the checkpoints and makes the task ready with the new payload (contract, continue_as_new; SDK rule 11); the task keeps its id and its mailbox. Run 1 receives the oldest of two queued messages, run 2 the other, at seq 0 of its own history.",
+  "guarantees": ["T6", "T8"],
+  "queues": { "q": {} },
+  "handlers": {
+    "loop": [
+      { "op": "receive", "name": "next", "topic": "jobs" },
+      { "op": "continue_as_new", "payload": { "run": 2 }, "on_attempts": [1] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "loop", "payload": { "run": 1 }, "options": { "delay_ms": 60000 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "send", "task": "t1", "topic": "jobs", "message": "first" },
+    { "do": "send", "task": "t1", "topic": "jobs", "message": "second" },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "continued" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "payload": { "run": 2 },
+      "attempts": ["succeeded", "succeeded"],
+      "result": { "next": { "outcome": "value", "value": "second" } },
+      "checkpoints": [{ "seq": 0, "kind": "receive", "name": "next", "value": { "outcome": "value", "value": "second" }, "attempt": 2 }]
+    }
+  }
+}

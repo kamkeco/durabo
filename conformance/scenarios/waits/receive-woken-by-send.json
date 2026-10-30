@@ -1,0 +1,34 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/receive-woken-by-send",
+  "title": "a receive with nothing in the mailbox suspends the task; a message sent while it waits is written as the wait's checkpoint and wakes it, and the next attempt replays it",
+  "description": "SDK rule 5: the receive answers waiting, so the attempt ends suspended and releases its lease. The send finds the open wait and resolves it with the message in its own transaction (delivery delivered; the checkpoint is a resolver's), the task becomes ready, and attempt 2 replays the receive from its checkpoint without calling the engine again (rule 3).",
+  "guarantees": ["T2", "T6", "T7", "T8"],
+  "queues": { "q": {} },
+  "handlers": {
+    "inbox": [
+      { "op": "receive", "name": "order", "topic": "orders" },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "inbox", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "waiting" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "suspended" },
+    { "do": "send", "task": "t1", "topic": "orders", "message": { "sku": "A-7" }, "expect": { "delivery": "delivered" } },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "attempts": ["waiting", "succeeded"],
+      "result": { "order": { "outcome": "value", "value": { "sku": "A-7" } } },
+      "checkpoints": [{ "seq": 0, "kind": "receive", "name": "order", "value": { "outcome": "value", "value": { "sku": "A-7" } } }]
+    }
+  }
+}

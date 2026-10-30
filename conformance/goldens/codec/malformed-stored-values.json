@@ -5,7 +5,7 @@
       "state": "quarantined",
       "epoch": 1,
       "failures": 0,
-      "payload": {"n":9007199254740993},
+      "payload": {"n":9007199254740993,"note":"s3cr3t-big"},
       "result": null,
       "error": {"type":"undecodable_checkpoint"},
       "transitions": [
@@ -29,7 +29,7 @@
       "state": "quarantined",
       "epoch": 1,
       "failures": 0,
-      "payload": {"n":9007199254740991.4},
+      "payload": {"n":9007199254740991.4,"note":"s3cr3t-frac"},
       "result": null,
       "error": {"type":"undecodable_checkpoint"},
       "transitions": [
@@ -65,7 +65,7 @@
         {"attempt":1,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"reserve","value":{"ok":-9007199254740993},"attempt":0}
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"n":-9007199254740993,"note":"s3cr3t-cp"}},"attempt":0}
       ],
       "effects": [],
       "producer_calls": [],
@@ -91,7 +91,7 @@
         {"attempt":1,"outcome":"quarantined","error":{"type":"undecodable_checkpoint"}}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"reserve","value":{"neither":1},"attempt":0}
+        {"seq":0,"kind":"step","name":"reserve","value":{"neither":"s3cr3t-env"},"attempt":0}
       ],
       "effects": [],
       "producer_calls": [],

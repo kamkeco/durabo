@@ -1,0 +1,89 @@
+{
+  "scenario": "waits/children-first-with-failure",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": {"fast":{"created":true,"task_id":"t1/fast"},"first":{"child":{"error":{"message":"declined","type":"card_declined"},"state":"failed"},"index":1,"outcome":"value"},"slow":{"created":true,"task_id":"t1/slow"}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"spawn","name":"slow","value":{"created":true,"task_id":"t1/slow"},"attempt":1},
+        {"seq":1,"kind":"spawn","name":"fast","value":{"created":true,"task_id":"t1/fast"},"attempt":1},
+        {"seq":2,"kind":"wait","name":"first","value":{"outcome":"value","value":{"count":1,"index":1,"mode":"first"}},"attempt":1,"written_by":"resolver"}
+      ],
+      "wait_results": [
+        {"seq":2,"idx":1,"child":"t1/fast","state":"failed","error":{"message":"declined","type":"card_declined"}}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"parent"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"slow","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"good"},"result":"stored"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"fast","options":{},"payload":null,"seq":1,"task":"bad"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/slow","t1/fast"],"mode":"first","name":"first","options":{},"seq":2},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"wait_results","args":{"seq":2}},
+        {"call":"complete","lease":"t1@2","args":{"result":{"fast":{"created":true,"task_id":"t1/fast"},"first":{"child":{"error":{"message":"declined","type":"card_declined"},"state":"failed"},"index":1,"outcome":"value"},"slow":{"created":true,"task_id":"t1/slow"}}},"result":"ok"}
+      ]
+    },
+    "t1/fast": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "payload": null,
+      "result": null,
+      "error": {"message":"declined","type":"card_declined"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → failed"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"declined","type":"card_declined"}}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1/fast@1"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t1/fast@1","args":{"error":{"message":"declined","type":"card_declined"},"retryable":false},"result":"failed"}
+      ]
+    },
+    "t1/slow": {
+      "state": "cancelled",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"type":"cancelled"},
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → cancelled"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

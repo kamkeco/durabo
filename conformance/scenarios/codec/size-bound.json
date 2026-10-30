@@ -8,15 +8,15 @@
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": {
     "echo": [
-      { "op": "step", "name": "big", "returns": { "$repeat": { "text": "y", "times": 1048566 } } },
+      { "op": "step", "name": "big", "returns": { "$repeat": { "text": "s3cr3t", "times": 174761 } } },
       { "op": "complete", "echo": "payload" }
     ],
     "big-step": [
-      { "op": "step", "name": "too-big", "returns": { "$repeat": { "text": "y", "times": 1048567 } } },
-      { "op": "complete", "result": "unreached" }
+      { "op": "step", "name": "too-big", "returns": { "$repeat": { "text": "s3cr3t-yyyyyy", "times": 80659 } } },
+      { "op": "complete", "result": "s3cr3t-unreached" }
     ],
     "big-result": [
-      { "op": "complete", "result": { "$repeat": { "text": "z", "times": 1048575 } } }
+      { "op": "complete", "result": { "$repeat": { "text": "s3cr3t-zzzzzzzz", "times": 69905 } } }
     ]
   },
   "tasks": {
@@ -41,7 +41,7 @@
       "payload": { "$repeat": { "text": "x", "times": 1048574 } },
       "result": { "$repeat": { "text": "x", "times": 1048574 } },
       "attempts": ["succeeded"],
-      "checkpoints": [{ "seq": 0, "kind": "step", "name": "big", "value": { "ok": { "$repeat": { "text": "y", "times": 1048566 } } } }]
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "big", "value": { "ok": { "$repeat": { "text": "s3cr3t", "times": 174761 } } } }]
     },
     "t-over": { "state": "never enqueued" },
     "t-step-over": { "state": "failed", "error": { "type": "value_profile" }, "attempts": ["failed"], "checkpoints": [] },

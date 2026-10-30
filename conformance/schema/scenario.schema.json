@@ -95,7 +95,19 @@
   },
   "$defs": {
     "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$" },
-    "alias": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+    "alias": {
+      "description": "A task the script enqueues, or a child a handler spawned: <parent alias>/<spawn name>, grandchildren too.",
+      "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}(/[A-Za-z0-9][A-Za-z0-9._:-]{0,127})*$"
+    },
+    "topic": { "type": "string", "minLength": 1, "maxLength": 255 },
+    "target": {
+      "description": "Whom a send reaches: the task's parent, a child the handler spawned (by the spawn's name), or a task by queue and idempotency key.",
+      "anyOf": [
+        { "const": "parent" },
+        { "type": "object", "required": ["child"], "additionalProperties": false, "properties": { "child": { "type": "string", "minLength": 1 } } },
+        { "type": "object", "required": ["queue", "idempotency_key"], "additionalProperties": false, "properties": { "queue": { "$ref": "#/$defs/name" }, "idempotency_key": { "type": "string", "minLength": 1 } } }
+      ]
+    },
     "runner": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]{0,15}$" },
     "instant": {
       "type": "string",
@@ -159,7 +171,7 @@
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "transaction", "patch"] }
+        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "continue_as_new", "transaction", "patch"] }
       },
       "allOf": [
         {
@@ -246,6 +258,61 @@
         {
           "if": { "properties": { "op": { "const": "block" } } },
           "then": { "additionalProperties": false, "properties": { "op": true, "on_attempts": { "$ref": "#/$defs/attempts" } } }
+        },
+        {
+          "if": { "properties": { "op": { "const": "spawn" } } },
+          "then": {
+            "required": ["task"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "type": "string", "minLength": 1 }, "task": { "$ref": "#/$defs/name" }, "payload": { "$ref": "#/$defs/value" },
+              "options": { "description": "Enqueue options as the contract names them, plus queue.", "type": "object" },
+              "rejected": { "const": "task_bound" }, "bound": { "enum": ["children", "messages"] }, "on_attempts": { "$ref": "#/$defs/attempts" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "op": { "const": "send" } } },
+          "then": {
+            "required": ["to", "topic"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "type": "string", "minLength": 1 }, "to": { "$ref": "#/$defs/target" }, "topic": { "$ref": "#/$defs/topic" },
+              "payload": { "$ref": "#/$defs/value" }, "rejected": { "const": "task_bound" }, "bound": { "enum": ["children", "messages"] },
+              "on_attempts": { "$ref": "#/$defs/attempts" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "op": { "const": "receive" } } },
+          "then": {
+            "required": ["topic"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "type": "string", "minLength": 1 }, "topic": { "$ref": "#/$defs/topic" }, "timeout_ms": { "$ref": "#/$defs/duration" },
+              "on_attempts": { "$ref": "#/$defs/attempts" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "op": { "const": "wait" } } },
+          "then": {
+            "required": ["children"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "type": "string", "minLength": 1 },
+              "children": { "description": "The spawns' names, in order.", "type": "array", "minItems": 1, "maxItems": 1000, "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
+              "mode": { "enum": ["all", "first"] }, "timeout_ms": { "$ref": "#/$defs/duration" }, "cancel_on_timeout": { "type": "boolean" },
+              "on_attempts": { "$ref": "#/$defs/attempts" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "op": { "const": "continue_as_new" } } },
+          "then": {
+            "additionalProperties": false,
+            "properties": { "op": true, "payload": { "$ref": "#/$defs/value" }, "delay_ms": { "$ref": "#/$defs/duration" }, "on_attempts": { "$ref": "#/$defs/attempts" } }
+          }
         }
       ]
     },
@@ -269,7 +336,7 @@
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
                    "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
-                   "advance_clock", "set_clock", "tick"]
+                   "advance_clock", "set_clock", "tick", "send"]
         },
         "runner": { "$ref": "#/$defs/runner" },
         "worker": { "$ref": "#/$defs/worker" },
@@ -282,6 +349,9 @@
         "blocked": { "description": "await_call: wait until the call waits on a lock, not until it is answered.", "type": "boolean" },
         "transaction": { "description": "enqueue via a runner: inside a transaction the caller owns, then committed or rolled back.", "enum": ["commit", "rollback"] },
         "payload": { "description": "corrupt: the task's stored payload, as raw JSON text.", "type": "string" },
+        "topic": { "description": "send: the message's topic.", "$ref": "#/$defs/topic" },
+        "message": { "description": "send: the payload, in the tagged encoding.", "$ref": "#/$defs/value" },
+        "target": { "description": "send: a task by queue and idempotency key, instead of task.", "type": "object" },
         "checkpoint": {
           "description": "corrupt and lock_task: a checkpoint to store, its value as raw JSON text.",
           "type": "object",
@@ -290,7 +360,7 @@
           "properties": { "seq": { "type": "integer", "minimum": 0 }, "kind": { "type": "string" }, "name": { "type": "string" }, "value": { "type": "string" } }
         },
         "expect": {
-          "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status.",
+          "description": "enqueue: {\"rejected\": \"value_profile\"} or {\"created\": false, \"same_as\": \"<alias>\"}. cancel: the status. send: {\"delivery\": \"queued\"} (the default) or another delivery, or {\"rejected\": \"task_bound\", \"bound\": \"messages\"}.",
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
@@ -299,7 +369,7 @@
         "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },
         "state": { "type": "string" },
-        "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "aborted"] },
+        "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "continued", "aborted"] },
         "ms": { "type": "integer" },
         "at": { "$ref": "#/$defs/instant" },
         "timeout_ms": { "type": "integer", "minimum": 1 }
