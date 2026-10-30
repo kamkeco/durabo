@@ -12,5 +12,5 @@
     "verbatimModuleSyntax": true,
     "types": ["node"]
   },
-  "include": ["e2e.config.ts", "fixtures/**/*.ts", "tests/**/*.ts", "support/**/*.ts"]
+  "include": ["e2e.config.ts", "fixtures/**/*.ts", "tests/**/*.ts", "support/**/*.ts", "../docs/spec/invariant-catalog.ts"]
 }

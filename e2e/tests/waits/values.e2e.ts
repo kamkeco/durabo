@@ -112,7 +112,8 @@ test.describe('stored values of waits and child workflows', () => {
     expect((await spawn(e, p, 3, 's3', 'child', {})).status).toBe('stored');
   });
 
-  test('a replay that finds a corrupt engine checkpoint quarantines the task instead of failing on a cast', async ({ db }) => {
+  test('a replay that finds a corrupt engine checkpoint quarantines the task instead of failing on a cast', async ({ db, invariants }) => {
+    invariants.optOut('stores corrupt engine checkpoints directly, to see replays quarantine them', ['I2', 'I3']);
     const e = await Engine.open(db);
     const forged: Array<[string, string, unknown, string]> = [
       ['spawn', 's', { task_id: 'not-a-uuid', created: true }, 'select * from ripresa_v1.spawn($1, $2, $3, 0, $4, \'child\', \'{}\')'],
@@ -138,7 +139,8 @@ test.describe('stored values of waits and child workflows', () => {
     }
   });
 
-  test('a replay checks the whole stored envelope, typed counts and the recorded rows, and quarantines what fails', async ({ db }) => {
+  test('a replay checks the whole stored envelope, typed counts and the recorded rows, and quarantines what fails', async ({ db, invariants }) => {
+    invariants.optOut('stores corrupt engine checkpoints and records directly, to see replays quarantine them', ['I2', 'I3', 'I8']);
     const e = await Engine.open(db);
     const kid = '00000000-0000-4000-8000-000000000000';
     const receiveSql = "select * from ripresa_v1.receive($1, $2, $3, 0, $4, 't')";
@@ -196,7 +198,8 @@ test.describe('stored values of waits and child workflows', () => {
     }
   });
 
-  test("whichever call meets a stored checkpoint checks it against its own kind's schema, the engine's calls and E06's alike", async ({ db }) => {
+  test("whichever call meets a stored checkpoint checks it against its own kind's schema, the engine's calls and E06's alike", async ({ db, invariants }) => {
+    invariants.optOut('stores corrupt engine checkpoints directly, to see each call quarantine them', ['I2', 'I4', 'I8']);
     const e = await Engine.open(db);
     // [the stored kind and value, the call at its seq, what the call answers]
     const cases: Array<[string, unknown, string, string]> = [

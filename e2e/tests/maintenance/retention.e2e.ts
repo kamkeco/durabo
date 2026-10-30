@@ -124,7 +124,8 @@ test.describe('retention', () => {
     expect(await left(held)).toBe(false);
   });
 
-  test('queues without finished tasks cost nothing, and a sweep over many queues with nothing due keeps to its budget', async ({ db }) => {
+  test('queues without finished tasks cost nothing, and a sweep over many queues with nothing due keeps to its budget', async ({ db, invariants }) => {
+    invariants.optOut('inserts its finished tasks directly, without the attempts the engine would write', ['I5']);
     const e = await Engine.open(db);
     // 2,000 queues without finished tasks.
     await e.query(`insert into ripresa.queues (name, created_at, updated_at)

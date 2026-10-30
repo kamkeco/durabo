@@ -11,7 +11,9 @@ const LABEL = HEAVY ? '1M' : '10k';
 
 test(`an idle tick and next_due_at touch a small constant number of buffers with ${LABEL} ready and ${LABEL} finished tasks`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({
   db,
+  invariants,
 }) => {
+  invariants.optOut('grows its finished tasks with generate_series inserts, without the attempts the engine would write', ['I5']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query("select ripresa_v1.put_queue('q', '{}')");
@@ -58,7 +60,9 @@ test(`an idle tick and next_due_at touch a small constant number of buffers with
 // forces generic plans or not.
 test('each hot-path job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not', { timeout: 120_000 }, async ({
   db,
+  invariants,
 }) => {
+  invariants.optOut('grows its finished tasks with generate_series inserts, without the attempts the engine would write', ['I5']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query("select ripresa_v1.put_queue('q', '{}')");

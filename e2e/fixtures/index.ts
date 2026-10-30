@@ -23,18 +23,20 @@ export { expect } from 'e2e';
 export type { QueryOptions, TestDb } from './db.ts';
 export type { Instant, VirtualClock } from './clock.ts';
 export type { FxEntry, Ledger } from './fx.ts';
-export type { Invariant, InvariantChecks, InvariantReport } from './invariants.ts';
+export type { Invariant, InvariantChecks, InvariantReport, OptOut } from './invariants.ts';
 export type { FaultProxy, Network, ProxyMode } from './network.ts';
 export type { ExitStatus, ManagedProcess, Processes } from './processes.ts';
 export type { BackendState, Gate, Pending, Session, Sessions } from './sessions.ts';
 
 const fixtures = base
   .extend<DbFixture>(dbFixture) // db: a fresh database with the engine installed
+  // invariants: SQL invariants, now or in the background, and the spec's catalog at teardown, which
+  // runs once every fixture below is torn down: processes stopped, sessions closed
+  .extend<InvariantFixture>(invariantFixture)
   .extend<NetworkFixture>(networkFixture) // network: fault proxies in front of PostgreSQL
   .extend<ClockFixture>(clockFixture) // clock: virtual time through ripresa.fake_now
   .extend<SessionsFixture>(sessionsFixture) // sessions: step-by-step sessions, lock waits, gates
   .extend<LedgerFixture>(ledgerFixture) // fx: the side-effect ledger
-  .extend<InvariantFixture>(invariantFixture) // invariants: SQL invariants, now or in the background
   .extend<ProcessFixture>(processFixture) // procs: managed process groups
   .extend<PythonFixture>(pythonFixture) // python: Python SDK workers and scripts, run through procs
   .extend<TypeScriptFixture>(typescriptFixture); // typescript: TypeScript SDK workers and scripts
