@@ -254,6 +254,16 @@ class Connection {
     return !this.#raw && this.#expect.length > 0;
   }
 
+  /** The statement of the request in flight, when it has one: what a clock step names when it can't wait for it (review 3 N3). */
+  get inFlightSql(): string | undefined {
+    if (!this.inFlight) return undefined;
+    for (const e of this.#expect) {
+      if (e.kind === 'execute') return e.call.sql;
+      if (e.kind === 'query') return (e.calls[e.at] ?? e.calls[0])?.sql;
+    }
+    return undefined;
+  }
+
   #fromClient(chunk: Buffer): void {
     if (this.#raw) {
       this.#server.write(chunk);
@@ -743,7 +753,9 @@ export class RecordingProxy {
    * Moves the virtual clock, and resolves once every connection is on it (review F3): each idle one
    * has confirmed the new time (its SET answered), and each busy one (a transaction, an open
    * extended-protocol cycle, a request unanswered) takes it the moment it is idle, before anything
-   * it sends next. Rejects when a connection refused the time or didn't confirm it within `timeoutMs`.
+   * it sends next. Rejects when a connection refused the time or didn't confirm it within `timeoutMs`,
+   * and when a statement sent before the step is still running `inFlightMs` into it (review 3 N3):
+   * it runs on the old time, so the scenario can't go on as if the step had completed.
    */
   async setClock(instant: string | null, timeoutMs = 10_000, inFlightMs = 3_000): Promise<void> {
     this.clock = instant;
@@ -757,6 +769,11 @@ export class RecordingProxy {
       // (a claim taking a task the next tick promotes, with a lease already expired on the new time):
       // wait for its answer too, for up to inFlightMs (one blocked on a lock waits no longer).
       const waitInFlight = Date.now() - start < inFlightMs;
+      const running = waitInFlight ? [] : [...this.#connections].filter((c) => c.inFlight);
+      if (running.length > 0) {
+        const what = running.map((c) => `connection ${c.id}: ${(c.inFlightSql ?? 'a request without a statement').replace(/\s+/g, ' ').slice(0, 200)}`);
+        throw new Error(`a statement was still running ${inFlightMs} ms into the clock step, on the old time: ${what.join('; ')}`);
+      }
       const behind = [...this.#connections].filter((c) => !c.caughtUp(this.clock) || (waitInFlight && c.inFlight));
       if (behind.length === 0) return;
       if (Date.now() > deadline) throw new Error(`connection(s) ${behind.map((c) => c.id).join(', ')} didn't confirm the clock within ${timeoutMs} ms`);
