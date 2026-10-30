@@ -10,6 +10,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, armShards, countByChannel, Listener, shardOf, wakeChannels } from './helpers.ts';
+import { WakeListener } from './wake.ts';
 
 /** Whether `client` can take the shard's arm right now (and gives it back at once if so). */
 async function canArm(client: pg.Client, channel: string): Promise<boolean> {
@@ -74,6 +75,22 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   await worker.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
   await e.enqueue(armed, 'job', { n: 4 });
   expect(await listener.drain(worker)).toEqual([]);
+
+  // S-1: a session that holds the arm without being a worker (any session can, T29) is a sentinel
+  // that never hands over. A worker that finds it armed covers; when that session lets go, nothing
+  // hands over and the producers stay silent, so the covered worker's work waits for its safety
+  // poll, as behind a dead sentinel (wake-arming.md, section 5).
+  const covered = await WakeListener.open(db, [{ queue: armed, capabilities: [{ task: 'mail', version: 1 }] }], [channel]);
+  expect(await armShards(worker, [channel])).toBe(true);
+  expect(await covered.arm([channel])).toEqual([{ channel, key: 'cover', state: 'covered' }]);
+  await worker.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
+  await e.enqueue(armed, 'mail', {});
+  await covered.settle(e.client);
+  expect(covered.take(channel)).toEqual({ work: false, handover: false });
+  expect(await listener.drain(worker)).toEqual([]);
+  // The safety poll's check finds the work.
+  expect(await covered.check([channel])).toEqual([{ channel, state: 'work' }]);
+  expect(await covered.release()).toEqual([]);
 });
 
 test('a producer holds its shard key from its decision to its end, and a rollback sends nothing', async ({ db }) => {

@@ -223,6 +223,12 @@ delivers a notification to every session whose LISTEN committed before the notif
   covered workers wait for their poll (decision 4). A listener the SDK closes, or loses, while the
   process lives is handed over by the process's next listener once the old backend has ended (7,
   step 8);
+- a session that holds a shard's arm without being a worker, or waits for it, and then lets go:
+  any session can take the keys (decision 5, T29), and such a session acts as a sentinel that
+  never hands over, so the workers that covered behind it wait for their poll, as after a dead
+  sentinel. A blocking `pg_advisory_lock` queued behind a producer's shared hold is one: workers
+  cover while it waits (their probe fails on the queued waiter, 1), and it gets the arm at the
+  producer's commit;
 - a half-open listener connection, until the keepalives, the user timeout, a `wake_*` call's
   timeout or the safety poll's round trip finds it (7): about a minute with the recommended
   settings;
@@ -586,7 +592,9 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
    the SDK's default interval bounds.
 5. **Anyone with SQL access can take the keys.** Advisory locks have no privileges: a session
    holding the arm key makes producers notify (cost), one holding a key shared makes workers back
-   off (latency). Never a lost wake-up. The threat model has it as T29.
+   off (latency). And a session that holds the arm, or waits for it, is a sentinel that never
+   hands over: once it lets go, the workers it covered wait for their poll (5). No wake-up is lost
+   beyond the poll. The threat model has it as T29.
 
 ## 11. Open questions
 
