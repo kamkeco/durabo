@@ -237,6 +237,15 @@ const TERMINAL: Record<string, string[]> = {
  * suite reads the line: two pipes, read in either order. Later than this, it was sent after.
  */
 const HANDLER_DONE_GRACE_MS = 100;
+/**
+ * What an SDK diagnostic must never quote (review 2's nit): the strings inside a step's `ok` value,
+ * never its error envelope (the handler's or the SDK's own text, which a diagnostic may repeat), and
+ * only strings an SDK-made message can't hold by accident: a seeded marker (any string holding
+ * SECRET_MARKER, scenario-format.md), or one of SECRET_MIN_LENGTH characters or more that isn't the
+ * name of one of the task's operations (metadata a diagnostic may carry).
+ */
+const SECRET_MARKER = 's3cr3t';
+const SECRET_MIN_LENGTH = 12;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
 
@@ -259,12 +268,13 @@ export function auditCalls(
   const out: string[] = [];
   const tokens = new Map<string, string>(); // token -> task@epoch
   const ended = new Map<string, WireCall>(); // task@epoch -> the call whose answer ended it
-  const secrets = new Map<string, Set<string>>(); // task -> value texts its checkpoints hold
+  const secrets = new Map<string, Set<string>>(); // task -> the step values its diagnostics must not quote
+  const operations = new Map<string, Set<string>>(); // task -> the names of its checkpointed operations
   const name = (task: string | null | undefined, epoch: string | null | undefined): string => `${aliases.get(task ?? '') ?? task}@${epoch}`;
   const leaves = (v: Json, into: Set<string>): void => {
-    if (typeof v === 'string' && v.length >= 3) into.add(v);
-    else if (v instanceof Num && v.text.replace(/[^0-9]/g, '').length >= 3) into.add(v.text);
-    else if (Array.isArray(v)) v.forEach((x) => leaves(x, into));
+    if (typeof v === 'string') {
+      if (v.includes(SECRET_MARKER) || v.length >= SECRET_MIN_LENGTH) into.add(v);
+    } else if (Array.isArray(v)) v.forEach((x) => leaves(x, into));
     else if (isObject(v)) Object.values(v).forEach((x) => leaves(x, into));
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
@@ -314,8 +324,11 @@ export function auditCalls(
       const task = text('p_task_id') ?? '';
       if (fn === 'put_checkpoint') {
         const set = secrets.get(task) ?? new Set<string>();
-        leaves(parseJson(text('p_value') ?? 'null'), set);
+        const value = parseJson(text('p_value') ?? 'null');
+        if (isObject(value) && Object.hasOwn(value, 'ok')) leaves((value as JsonObject).ok as Json, set);
         secrets.set(task, set);
+        const op = text('p_name');
+        if (typeof op === 'string') operations.set(task, (operations.get(task) ?? new Set<string>()).add(op));
       }
       for (const k of ['p_error', 'p_reason']) {
         const error = text(k) === undefined || text(k) === null ? null : parseJson(text(k)!);
@@ -327,7 +340,10 @@ export function auditCalls(
         const extra = Object.keys(error).filter((x) => !['type', 'message', 'retryable', 'seq', 'kind', 'name'].includes(x));
         if (extra.length > 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic has fields beyond operation metadata: ${extra.join(', ')}`);
         const said = canonical(error);
-        for (const secret of secrets.get(task) ?? []) if (said.includes(secret)) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a checkpoint value (${secret.slice(0, 20)})`);
+        for (const secret of secrets.get(task) ?? []) {
+          if (operations.get(task)?.has(secret) === true || !said.includes(JSON.stringify(secret).slice(1, -1))) continue;
+          out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a checkpoint value (${secret.slice(0, 20)})`);
+        }
       }
     }
   }
