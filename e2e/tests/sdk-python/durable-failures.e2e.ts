@@ -132,6 +132,28 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     });
   }
 
+  // Review 8, C2, a guard: "started" is having looked the seq up in the history. Python cuts there
+  // already; the contract now says so, for TypeScript.
+  test("after a refusal, a call that had started runs to its end, record included, and one that took its seq before but hadn't started fails at once; the retry replays the started call's record", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'faults', 'started_sibling', { fault: { how: 'refused', call: 'put_checkpoint', name: 'charge' } });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    const [first, second] = reports(worker.output('out'), id);
+    expect(first).toMatchObject({ epoch: 1, seen: { charge: 'QueryCanceled', slow: 'slow' } });
+    expect(first?.seen.pending).toMatch(
+      new RegExp(`^RipresaError: task ${id}: step 'charge' at seq 2: put_checkpoint failed \\(QueryCanceled: .*SQLSTATE 57014.*\\), leaving no record, ${escaped(SPENT)}$`),
+    );
+    expect(second).toEqual({ report: id, epoch: 2, seen: { slow: 'slow', pending: 1 } });
+    expect(await taskRow(db, id)).toMatchObject({ result: { slow: 'slow', pending: 1 }, epoch: '2' });
+    // slow's function ran once: its record, written after the refusal, replays in epoch 2.
+    expect(await fxSummary(fx, id)).toEqual({ 'slow/ran@1': 1, 'charge/ran@1': 1, 'charge/ran@2': 1, 'pending/ran@2': 1 });
+    expect(await checkpoints(db, id)).toEqual([
+      { seq: 0, kind: 'step', name: 'pending', value: { ok: 1 } },
+      { seq: 1, kind: 'step', name: 'slow', value: { ok: 'slow' } },
+      { seq: 2, kind: 'step', name: 'charge', value: { ok: 42 } },
+    ]);
+  });
+
   test("the handler's own timeout landing while a step's record is written is delivered once the write has its answer; no durable call follows, and the retry replays the stored result", { timeout: 60_000 }, async ({ db, fx, python }) => {
     const worker = await python.worker(WORKER);
     const id = await enqueue(db, 'faults', 'timeout_write', { fault: { how: 'slow', call: 'put_checkpoint', name: 'charge' } });

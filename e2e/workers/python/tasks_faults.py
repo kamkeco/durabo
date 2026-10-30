@@ -252,6 +252,42 @@ def refused_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
     return seen
 
 
+@app.task("started_sibling", queue="faults")
+async def started_sibling(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Where item 19 (b) cuts (review 8, C2): step ``slow`` has started (looked its seq up) when the
+    record of its sibling ``charge`` is refused, and runs to its end, record included; ``pending``
+    took its seq before both but hasn't started, and fails at once. The first attempt raises."""
+    arm(ctx, p)
+    seen: dict[str, Any] = {}
+    refused = asyncio.Event()
+
+    async def slow() -> str:
+        await refused.wait()  # runs on once charge's refusal has reached the handler
+        fx(ctx, "slow", "ran", fenced=False)
+        return "slow"
+
+    async def charge() -> Any:
+        try:
+            return await ctx.step("charge", functools.partial(_ran, ctx, "charge", 42))
+        except Exception as exc:
+            seen["charge"] = type(exc).__name__
+            raise
+        finally:
+            refused.set()
+
+    pending = ctx.step("pending", functools.partial(_ran, ctx, "pending", 1))  # seq 0
+    done = await asyncio.gather(ctx.step("slow", slow), charge(), return_exceptions=True)  # seqs 1 and 2
+    seen["slow"] = type(done[0]).__name__ if isinstance(done[0], BaseException) else done[0]
+    try:
+        seen["pending"] = await pending
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        seen["pending"] = f"{type(exc).__name__}: {exc}"
+    report(ctx, seen)
+    if ctx.epoch == 1:
+        raise RuntimeError("the first attempt raises, so its retry replays")
+    return seen
+
+
 @app.task("timeout_write", queue="faults")
 async def timeout_write(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """The handler's own timeout around a step lands while the step's record is written (a slow
