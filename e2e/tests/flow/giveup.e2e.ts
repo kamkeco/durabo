@@ -21,7 +21,10 @@ function expectGiveUp(rows: object[]): void {
   expect(now instanceof Date).toBe(true);
   expect(more).toBe(true);
   expect(Object.values(rest).every((v) => v === null)).toBe(true);
-  expect(Object.keys(rest)).toHaveLength(15);
+  // Every column of claim's row but now and more: the 15 of the hot path's claim, and run (the
+  // task's run, which idempotency keys name: section 6, item 20).
+  expect(Object.keys(rest)).toHaveLength(16);
+  expect(rest).toHaveProperty('run', null);
 }
 
 test.describe("the claim's give-up row", () => {

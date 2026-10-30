@@ -1,0 +1,359 @@
+-- Migrations (E17): the migration lock, what a bundle may hold, and adopting an install from before
+-- E17. Contract: docs/design/core-contract.md, "Upgrades and history (E17)". ADR 0009.
+
+-- The advisory keys of E17's block (contract section 8), two-key form (ripresa.lock_space(), n),
+-- both session level: 70, the migration lock, held by a migration client for its whole run; 71,
+-- the maintenance lock, held by the owner's maintenance loop for each pass and by a migration
+-- client for its whole run, so maintenance never interleaves with a migration's steps.
+create function ripresa.migration_lock_key() returns int
+language sql immutable parallel safe
+as $$ select 70 $$;
+
+create function ripresa.maintenance_lock_key() returns int
+language sql immutable parallel safe
+as $$ select 71 $$;
+
+-- How many of keys 70 and 71 this session holds.
+create function ripresa.migration_locks_mine() returns int
+language sql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+  select count(distinct l.objid)::int from pg_locks as l
+  where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
+    and l.classid = ripresa.lock_space()::oid
+    and l.objid in (ripresa.migration_lock_key()::oid, ripresa.maintenance_lock_key()::oid)
+$$;
+
+-- Every migrate_* function that changes something starts with the owner check, then this: the
+-- session holds both keys, which migrate_lock took, so no two clients ever run steps at once.
+create function ripresa.migration_lock_check() returns void
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if ripresa.migration_locks_mine() < 2 then
+    raise exception using errcode = '55000',
+      message = 'migrations: this session doesn''t hold the migration lock: call ripresa.migrate_lock() first';
+  end if;
+end $$;
+
+-- Takes keys 70 and 71 for this session, without waiting: acquired, or held with the session
+-- that holds one and what to do about it. The client calls it again until it gets the lock or
+-- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
+-- privilege, so the holder may not be a migrator at all (ADR 0009, "Who may hold the lock").
+-- p_takeover ends a holder that is a session of the owner (a stuck client, say) and takes its
+-- place: taken over. pg_stat_activity names a session by its login role, never the role it set,
+-- and only a role with the privileges of that login role may end it (review R1). So a stuck
+-- client that logged in as a member of the owner and set its role to the owner is answered
+-- held by your login role when this session logged in as that same role: the client itself
+-- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
+-- calls again. The engine never changes role, and never ends another login role's session.
+create function ripresa.migrate_lock(p_takeover boolean default false)
+returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  v_key int;
+  v_try int;
+  v_took int;
+  v_owner name := ripresa.migration_owner();
+  v_lock text;
+  h record;
+begin
+  perform ripresa.migration_owner_check();
+  foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
+    continue when exists (select 1 from pg_locks as l
+                          where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
+                            and l.classid = ripresa.lock_space()::oid and l.objid = v_key::oid);
+    for v_try in 1 .. 3 loop
+      exit when pg_try_advisory_lock(ripresa.lock_space(), v_key);
+      select l.pid, a.usename, a.application_name, a.backend_start, a.state, left(a.query, 200) as query
+        into h
+      from pg_locks as l left join pg_stat_activity as a on a.pid = l.pid
+      where l.locktype = 'advisory' and l.granted and l.objsubid = 2 and l.pid <> pg_backend_pid()
+        and l.database = (select d.oid from pg_database as d where d.datname = current_database())
+        and l.classid = ripresa.lock_space()::oid and l.objid = v_key::oid
+      limit 1;
+      continue when not found;
+      if p_takeover and h.usename = v_owner and v_try < 3 then
+        perform pg_terminate_backend(h.pid, 5000);
+        v_took := h.pid;
+        continue;
+      end if;
+      status := 'held'; pid := h.pid; holder := h.usename; application := h.application_name;
+      since := h.backend_start; state := h.state; query := h.query;
+      v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
+      if h.usename = v_owner then
+        advice := format(
+          'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)): another migration, a maintenance pass, '
+          'or a client that lost its connection. Wait for it, or end it with select pg_terminate_backend(%s), '
+          'or take over (the owner may end its own sessions)',
+          h.pid, v_lock, ripresa.lock_space(), v_key, h.pid);
+      elsif p_takeover and h.usename = session_user then
+        status := 'held by your login role';
+        advice := format(
+          'session %s of %s, the role this session logged in as, holds Ripresa''s %s lock (advisory key (%s, %s)), likely a '
+          'migration client that set its role to the owner: take over as %s, which may end its own sessions: SET ROLE NONE, '
+          'select pg_terminate_backend(%s), wait until it is gone, set the role to the owner again and call migrate_lock again',
+          h.pid, h.usename, v_lock, ripresa.lock_space(), v_key, h.usename, h.pid);
+      elsif coalesce(pg_has_role(h.usename, v_owner, 'MEMBER'), false) then
+        advice := format(
+          'session %s of role %s, a member of the owner, likely a migration client that set its role to the owner, holds '
+          'Ripresa''s %s lock (advisory key (%s, %s)). Wait for it, or end it with select pg_terminate_backend(%s): %s itself '
+          '(connected without SET ROLE), a superuser or a member of pg_signal_backend can; a client that logs in as %s '
+          'takes over on request',
+          h.pid, h.usename, v_lock, ripresa.lock_space(), v_key, h.pid, h.usename, h.usename);
+      else
+        advice := format(
+          'session %s of role %s, which isn''t Ripresa''s owner or a member of it, holds Ripresa''s %s lock (advisory key (%s, %s)): '
+          'it isn''t a migrator. Its own role, a superuser or a member of pg_signal_backend can end it with '
+          'select pg_terminate_backend(%s); find who runs it from its application name and address in pg_stat_activity',
+          h.pid, coalesce(h.usename::text, '?'), v_lock, ripresa.lock_space(), v_key, h.pid);
+      end if;
+      return next;
+      return;
+    end loop;
+    if not exists (select 1 from pg_locks as l
+                   where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
+                     and l.classid = ripresa.lock_space()::oid and l.objid = v_key::oid) then
+      status := 'held'; advice := 'the lock changed hands while it was asked for: ask again';
+      return next;
+      return;
+    end if;
+  end loop;
+  status := case when v_took is null then 'acquired' else 'taken over' end;
+  pid := v_took;
+  return next;
+end $$;
+
+-- Releases keys 70 and 71 if this session holds them. Ending the session releases them too.
+create function ripresa.migrate_unlock() returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_key oid;
+  v_held boolean := false;
+begin
+  perform ripresa.migration_owner_check();
+  -- migrate_lock never takes a key this session holds, so each is held once.
+  for v_key in select l.objid from pg_locks as l
+               where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
+                 and l.classid = ripresa.lock_space()::oid
+                 and l.objid in (ripresa.migration_lock_key()::oid, ripresa.maintenance_lock_key()::oid) loop
+    v_held := pg_advisory_unlock(ripresa.lock_space(), v_key::text::int) or v_held;
+  end loop;
+  return case when v_held then 'released' else 'not held' end;
+end $$;
+
+-- What is wrong with a step of a bundle, or null (contract, "The bundle").
+create function ripresa.migration_step_problem(p_step jsonb, p_last boolean) returns text
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_kind text := p_step ->> 'kind';
+  v_unknown text;
+begin
+  if jsonb_typeof(p_step) is distinct from 'object' then
+    return 'a step is an object';
+  end if;
+  select string_agg(k, ', ' order by k) into v_unknown from jsonb_object_keys(p_step) as k
+  where k <> all (array['kind', 'statement', 'verify', 'cleanup', 'cleanup_effect', 'cleanup_if', 'message',
+                        'locks', 'lock_budget_ms', 'timeout_ms', 'estimate']);
+  if v_unknown is not null then
+    return format('unknown members %s (bundle format 1)', v_unknown);
+  elsif jsonb_typeof(p_step -> 'kind') is distinct from 'string' or v_kind not in ('tx', 'batch', 'check', 'nontx') then
+    return 'kind: tx, batch, check or nontx';
+  elsif jsonb_typeof(p_step -> 'statement') is distinct from 'string' or btrim(p_step ->> 'statement') = '' then
+    return 'statement: SQL text';
+  elsif jsonb_typeof(p_step -> 'locks') is distinct from 'string' or (p_step ->> 'locks') <> all (ripresa.migration_lock_modes()) then
+    return 'locks: the strongest lock the step takes on a table the workload uses, as pg_locks names it';
+  elsif not ripresa.migration_int_ok(p_step -> 'timeout_ms', 1, 86400000) then
+    return 'timeout_ms: an integer from 1 to 86400000';
+  elsif not ripresa.migration_int_ok(p_step -> 'lock_budget_ms', 0, 60000)
+        or (ripresa.migration_blocks_writes(p_step ->> 'locks') and (p_step ->> 'lock_budget_ms')::int < 1) then
+    return 'lock_budget_ms: an integer from 0 to 60000, at least 1 for a lock that blocks writes';
+  elsif p_step ? 'verify' and ripresa.migration_condition_problem(p_step -> 'verify') is not null then
+    return 'verify: ' || ripresa.migration_condition_problem(p_step -> 'verify');
+  elsif p_step ? 'estimate' and ripresa.migration_estimate_problem(p_step -> 'estimate') is not null then
+    return ripresa.migration_estimate_problem(p_step -> 'estimate');
+  elsif v_kind = 'nontx' and not p_step ? 'verify' then
+    return 'a nontx step needs verify: the postcondition that says it is done';
+  elsif v_kind = 'nontx' and (jsonb_typeof(p_step -> 'cleanup') is distinct from 'string' or btrim(p_step ->> 'cleanup') = '') then
+    return 'a nontx step needs cleanup: the statement that makes an interrupted run safe to resolve';
+  elsif v_kind = 'nontx' and (jsonb_typeof(p_step -> 'cleanup_effect') is distinct from 'string'
+                              or (p_step ->> 'cleanup_effect') not in ('undoes', 'completes')) then
+    return 'a nontx step needs cleanup_effect: undoes (the statement then runs again) or completes';
+  elsif v_kind = 'nontx' and p_step ? 'cleanup_if' and ripresa.migration_condition_problem(p_step -> 'cleanup_if') is not null then
+    return 'cleanup_if: ' || ripresa.migration_condition_problem(p_step -> 'cleanup_if');
+  elsif v_kind <> 'nontx' and (p_step ? 'cleanup' or p_step ? 'cleanup_effect' or p_step ? 'cleanup_if') then
+    return 'cleanup, cleanup_effect and cleanup_if belong to nontx steps';
+  elsif p_step ? 'message' and (v_kind <> 'check' or jsonb_typeof(p_step -> 'message') is distinct from 'string') then
+    return 'message: a string, on a check step';
+  elsif v_kind <> 'tx' and ripresa.migration_blocks_writes(p_step ->> 'locks') then
+    -- lock_timeout bounds only the wait for the lock; the workload also waits out the hold, so a
+    -- step that blocks writes is a catalog-only change, whose statement, migrate_done and COMMIT
+    -- the client sends in one message (review R4). A batch or check needs its row count first.
+    return 'locks: a step whose lock blocks writes (ShareLock and stronger) is a tx step, a catalog-only change '
+           'whose statement, migrate_done and COMMIT the client sends in one message';
+  elsif p_last and (v_kind <> 'tx' or (p_step ->> 'statement') <> 'select ripresa.migration_finish()') then
+    return 'the last step of every migration is a tx step running exactly select ripresa.migration_finish()';
+  end if;
+  return null;
+end $$;
+
+-- What is wrong with a migration of a bundle, its checksum aside, or null. p_first: whether it is
+-- the bundle's first, the only one that may be a base (adopt, no steps). replaces lists the
+-- checksums of the earlier releases of this migration it may replace where one is recorded and
+-- can't complete (review R5; migrate_load decides).
+create function ripresa.migration_problem(p_migration jsonb, p_first boolean) returns text
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_unknown text;
+  v_count int;
+  i int;
+begin
+  select string_agg(k, ', ' order by k) into v_unknown from jsonb_object_keys(p_migration) as k
+  where k <> all (array['version', 'name', 'checksum', 'adopt', 'replaces', 'steps']);
+  if v_unknown is not null then
+    return format('unknown members %s (bundle format 1)', v_unknown);
+  elsif jsonb_typeof(p_migration -> 'name') is distinct from 'string' or octet_length(p_migration ->> 'name') not between 1 and 200 then
+    return 'name: a string of 1 to 200 bytes';
+  elsif jsonb_typeof(p_migration -> 'steps') is distinct from 'array' then
+    return 'steps: an array';
+  elsif p_migration ? 'replaces'
+        and (jsonb_typeof(p_migration -> 'replaces') is distinct from 'array'
+             or jsonb_array_length(p_migration -> 'replaces') not between 1 and 100
+             or exists (select 1 from jsonb_array_elements(p_migration -> 'replaces') as r
+                        where jsonb_typeof(r) is distinct from 'string' or (r #>> '{}') !~ '^[0-9a-f]{64}$')) then
+    return 'replaces: the checksums of 1 to 100 earlier releases of this migration, 64 hex digits each';
+  elsif p_migration ? 'replaces' and p_migration ? 'adopt' then
+    return 'replaces: not on a base, which a database always records applied';
+  end if;
+  v_count := jsonb_array_length(p_migration -> 'steps');
+  if p_migration ? 'adopt' then
+    if not p_first or v_count > 0 then
+      return 'adopt: only on the bundle''s first migration, a base with no steps';
+    elsif jsonb_typeof(p_migration -> 'adopt') is distinct from 'object'
+          or exists (select 1 from jsonb_object_keys(p_migration -> 'adopt') as k where k <> all (array['protocol', 'requires']))
+          or not ripresa.migration_int_ok(p_migration -> 'adopt' -> 'protocol', 1, 1000)
+          or jsonb_typeof(p_migration -> 'adopt' -> 'requires') is distinct from 'array' then
+      return 'adopt: {"protocol": the installation''s protocol, "requires": [conditions]}';
+    end if;
+    return (select 'adopt.requires: ' || ripresa.migration_condition_problem(c.value)
+            from jsonb_array_elements(p_migration -> 'adopt' -> 'requires') as c
+            where ripresa.migration_condition_problem(c.value) is not null limit 1);
+  elsif v_count not between 1 and 1000 then
+    return 'steps: 1 to 1000 steps, unless the migration is a base (adopt)';
+  end if;
+  for i in 0 .. v_count - 1 loop
+    if ripresa.migration_step_problem(p_migration -> 'steps' -> i, i = v_count - 1) is not null then
+      return format('step %s: %s', i + 1, ripresa.migration_step_problem(p_migration -> 'steps' -> i, i = v_count - 1));
+    end if;
+  end loop;
+  return null;
+end $$;
+
+-- Refuses (22023) a bundle that isn't {"format": 1, "migrations": [...]}.
+create function ripresa.migration_bundle_check(p_bundle jsonb) returns void
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if jsonb_typeof(p_bundle) is distinct from 'object'
+     or exists (select 1 from jsonb_object_keys(p_bundle) as k where k <> all (array['format', 'migrations'])) then
+    raise exception using errcode = '22023', message = 'migrations: a bundle is {"format": 1, "migrations": [...]}';
+  elsif (p_bundle -> 'format') is distinct from '1'::jsonb then
+    raise exception using errcode = '22023', message = format(
+      'migrations: bundle format %s; this engine reads format 1: migrate with a client of this engine''s release or later',
+      coalesce(p_bundle ->> 'format', 'missing'));
+  elsif jsonb_typeof(p_bundle -> 'migrations') is distinct from 'array' or jsonb_array_length(p_bundle -> 'migrations') = 0 then
+    raise exception using errcode = '22023', message = 'migrations: a bundle''s migrations are a non-empty array';
+  end if;
+end $$;
+
+-- Refuses (22023) a bundle's migration whose checksum is missing or isn't its content's (a damaged
+-- bundle: the checksum is mandatory in format 1, review F11), or whose content isn't format 1's.
+-- p_first: whether it is the bundle's first; p_previous: the version before it, or null.
+create function ripresa.migration_check(p_migration jsonb, p_first boolean, p_previous int) returns void
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_sum text;
+  v_problem text;
+begin
+  if jsonb_typeof(p_migration) is distinct from 'object' or not ripresa.migration_int_ok(p_migration -> 'version', 1, 1000000)
+     or (p_previous is not null and (p_migration ->> 'version')::int <> p_previous + 1) then
+    raise exception using errcode = '22023', message = case
+      when p_previous is null then 'migrations: the bundle''s first migration: an object whose version is an integer from 1'
+      else format('migrations: the migration after version %s: an object whose version is %s', p_previous, p_previous + 1) end;
+  elsif jsonb_typeof(p_migration -> 'checksum') is distinct from 'string' or (p_migration ->> 'checksum') !~ '^[0-9a-f]{64}$' then
+    raise exception using errcode = '22023', message = format(
+      'migration %s: checksum: the SHA-256 its release computed, 64 hex digits; every migration of format 1 has one',
+      p_migration ->> 'version');
+  end if;
+  v_sum := ripresa.migration_checksum(p_migration);
+  if (p_migration ->> 'checksum') <> v_sum then
+    raise exception using errcode = '22023', message = format(
+      'migration %s: the bundle says checksum %s, its content hashes to %s: the bundle is damaged',
+      p_migration ->> 'version', p_migration ->> 'checksum', v_sum);
+  end if;
+  v_problem := ripresa.migration_problem(p_migration, p_first);
+  if v_problem is not null then
+    raise exception using errcode = '22023', message = format('migration %s: %s', p_migration ->> 'version', v_problem);
+  end if;
+end $$;
+
+-- Records an install from before E17 as the bundle's base migration, applied, without running
+-- anything: on a database with no migration recorded, whose installation is the one the base
+-- describes (review F11): the installation record's protocol, protocol_range()'s maximum and
+-- every condition of adopt.requires. Returns adopted; not needed when the bundle's first migration
+-- isn't a base, or when the database already records a migration (migrate_load then checks the
+-- checksums). It takes the whole bundle, like migrate_load, so a client never parses it.
+create function ripresa.migrate_adopt(p_bundle jsonb) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  p_migration jsonb := p_bundle -> 'migrations' -> 0;
+  v_protocol int;
+  v_count int;
+  v_max int;
+  v_failed jsonb;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  perform ripresa.migration_bundle_check(p_bundle);
+  if not (p_migration ? 'adopt') then
+    return 'not needed';
+  end if;
+  perform ripresa.migration_check(p_migration, true, null);
+  if exists (select 1 from ripresa.migrations) then
+    return 'not needed';
+  end if;
+  select count(*), min(i.protocol) into v_count, v_protocol from ripresa.installation as i;
+  v_max := (select r.max from ripresa_v1.protocol_range() as r);
+  if v_count <> 1 then
+    raise exception using errcode = '55000', message = 'migrate_adopt: no installation record: nothing to adopt';
+  elsif v_protocol <> (p_migration -> 'adopt' ->> 'protocol')::int or v_max <> v_protocol then
+    raise exception using errcode = '55000', message = format(
+      'migrate_adopt: migration %s adopts an install of protocol %s; this one was installed with protocol %s and speaks up to %s',
+      p_migration ->> 'version', p_migration -> 'adopt' ->> 'protocol', v_protocol, v_max);
+  end if;
+  v_failed := (select c.value from jsonb_array_elements(p_migration -> 'adopt' -> 'requires') as c
+               where not ripresa.migration_condition_holds(c.value) limit 1);
+  if v_failed is not null then
+    raise exception using errcode = '55000', message = format(
+      'migrate_adopt: this install isn''t the one migration %s describes: %s doesn''t hold', p_migration ->> 'version', v_failed);
+  end if;
+  insert into ripresa.migrations (version, name, checksum, steps, recorded_by, registered_at, applied_at)
+  values ((p_migration ->> 'version')::int, p_migration ->> 'name', p_migration ->> 'checksum', 0, 'adopt',
+          clock_timestamp(), clock_timestamp());
+  return 'adopted';
+end $$;

@@ -1,0 +1,12 @@
+{
+ "format": 1,
+ "migrations": [
+  {
+   "version": 1,
+   "name": "base: the protocol 1 install",
+   "checksum": "e5f13fd10a4a8fb11e13d52fe1a25f35c53baaf587d83af77af0933b76a3f11f",
+   "adopt": {"protocol": 1, "requires": [{"relation": "ripresa.installation"}, {"function": "ripresa_v1.hello(integer,jsonb)"}]},
+   "steps": []
+  }
+ ]
+}

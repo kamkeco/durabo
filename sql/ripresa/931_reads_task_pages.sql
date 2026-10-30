@@ -13,10 +13,10 @@ create view ripresa.cli_task_rows as
 -- running ones by id; succeeded ones by queue, most recently finished first; any other state by
 -- queue, then id descending. p_queue and p_task narrow the page, p_limit is 1 to 1,000, and
 -- p_after is the previous page's next. Returns {"tasks": [...], "next": cursor or null,
--- "scanned": entries read}: next is null once the listing is exhausted. A filter the index can't
--- apply (a task without a queue, a queue without a state...) is checked row by row, so a page that
--- reads ripresa.cli_scan_rows() entries stops with fewer than p_limit tasks, perhaps none, and a
--- next to go on from.
+-- "scanned": entries read, "capped": boolean}: next is null once the listing is exhausted. A
+-- filter the index can't apply (a task without a queue, a queue without a state...) is checked row
+-- by row, so a page that reads ripresa.cli_scan_rows() entries stops with fewer than p_limit tasks,
+-- perhaps none, says capped and gives a next to go on from.
 create function ripresa_v1.list_tasks(p_queue text default null, p_state text default null,
   p_task text default null, p_after jsonb default null, p_limit int default 50)
 returns jsonb
@@ -182,5 +182,6 @@ begin
       when 'listed' then jsonb_build_array(r.queue, r.id)
       else jsonb_build_array(r.id) end);
   end if;
-  return jsonb_build_object('tasks', to_jsonb(v_items), 'next', v_next, 'scanned', v_scanned);
+  return jsonb_build_object('tasks', to_jsonb(v_items), 'next', v_next, 'scanned', v_scanned,
+    'capped', v_next is not null and v_n < p_limit);
 end $$;

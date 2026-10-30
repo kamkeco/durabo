@@ -1,9 +1,12 @@
 // A transaction-pooling pooler for doctor's tests, standing in for PgBouncer in pool_mode =
-// transaction (no PgBouncer on the test machine): each client transaction runs on whichever
-// server connection is free, handed out in turn, and goes back to the pool at the ReadyForQuery
-// that ends it outside a transaction. So, as behind PgBouncer, the server process changes between
-// a client's transactions, session settings don't follow the client, and a notification for a
-// LISTEN that ran on a server connection now idle in the pool is dropped.
+// transaction (no PgBouncer on the test machine): each client transaction runs on a free server
+// connection and goes back to the pool at the ReadyForQuery that ends it outside a transaction.
+// Free connections are handed out in turn ('turn'), so a client's transactions move between
+// them, or LIFO ('lifo'): the one released last, as PgBouncer does by default
+// (server_round_robin = 0), so an idle client gets back the server connection it just used, and
+// the next client that comes along gets it too. Either way, as behind PgBouncer, session settings
+// don't belong to the client, and a notification for a LISTEN that ran on a server connection now
+// idle in the pool is dropped.
 //
 // Server connections are opened and authenticated by node-postgres with the admin URL's
 // credentials, then taken over at the wire level; clients connect without authentication.
@@ -43,7 +46,12 @@ interface ServerConn {
   readonly params: Buffer[];
   readonly client: pg.Client;
   bound: ((msg: Buffer) => void) | undefined;
+  /** When it last went back to the pool, as a count of releases: LIFO takes the highest. */
+  released: number;
 }
+
+/** How free server connections are handed out: in turn, or the one released last (PgBouncer's default). */
+export type PoolerMode = 'turn' | 'lifo';
 
 export interface TransactionPooler {
   /** A URL for `database` through the pooler. */
@@ -52,11 +60,12 @@ export interface TransactionPooler {
   close(): Promise<void>;
 }
 
-export async function startTransactionPooler(adminUrl: string, size = 2): Promise<TransactionPooler> {
+export async function startTransactionPooler(adminUrl: string, size = 2, mode: PoolerMode = 'turn'): Promise<TransactionPooler> {
   const pools = new Map<string, Promise<ServerConn[]>>();
   const stats = { transactions: 0, dropped: 0 };
   const sockets = new Set<Socket>();
   const turn = new Map<string, number>();
+  let releases = 0;
 
   async function open(database: string): Promise<ServerConn> {
     const url = new URL(adminUrl);
@@ -69,7 +78,7 @@ export async function startTransactionPooler(adminUrl: string, size = 2): Promis
     await client.connect();
     const socket = connection.stream;
     socket.removeAllListeners('data');
-    const conn: ServerConn = { socket, params, client, bound: undefined };
+    const conn: ServerConn = { socket, params, client, bound: undefined, released: 0 };
     const framer = new Framer();
     socket.on('data', (chunk: Buffer) => {
       for (const msg of framer.push(chunk)) {
@@ -120,8 +129,14 @@ export async function startTransactionPooler(adminUrl: string, size = 2): Promis
     client.write(Buffer.concat([AUTH_OK, ...(conns[0]?.params ?? []), message('K', key), message('Z', Buffer.from('I'))]));
     let bound: ServerConn | undefined;
     const queue: Buffer[] = [];
-    // The next free server connection, in turn, so a client's transactions move between them.
+    // The next free server connection: in turn, so a client's transactions move between them; or
+    // LIFO, the one released last.
     const nextFree = (): ServerConn | undefined => {
+      if (mode === 'lifo') {
+        let last: ServerConn | undefined;
+        for (const conn of conns) if (conn.bound === undefined && (last === undefined || conn.released > last.released)) last = conn;
+        return last;
+      }
       const start = turn.get(database) ?? 0;
       for (let k = 0; k < conns.length; k++) {
         const conn = conns[(start + k) % conns.length] as ServerConn;
@@ -144,6 +159,7 @@ export async function startTransactionPooler(adminUrl: string, size = 2): Promis
             // ReadyForQuery outside a transaction: the server connection goes back to the pool.
             if (reply[0] === 0x5a && reply[5] === 0x49) {
               conn.bound = undefined;
+              conn.released = ++releases;
               bound = undefined;
               if (queue.length > 0) setImmediate(pump);
             }

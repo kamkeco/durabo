@@ -9,9 +9,15 @@ import { types } from 'node:util';
 
 import pg from 'pg';
 
-import { connect, type Context, NonRetryableError, registerError, rethrowControlFlow, StepError } from '../../../sdk/typescript/src/index.ts';
+import { connect, ConsoleLogger, type Context, NonRetryableError, registerError, rethrowControlFlow, StepError } from '../../../sdk/typescript/src/index.ts';
+import { type SpinSpec, spinningWrite } from './spin.ts';
 
-export const app = connect();
+// E2E_APP_SPIN_LOG={"match": text, "ms": n, "marker": path} gives the app (connect's `logger`, which
+// a worker without a logger of its own uses too) a ConsoleLogger whose write runs spinThenLate on the
+// first record containing `match`.
+const appSpin = process.env.E2E_APP_SPIN_LOG;
+
+export const app = connect(appSpin ? { logger: new ConsoleLogger({ write: spinningWrite(JSON.parse(appSpin) as SpinSpec) }) } : {});
 
 const FX_URL = process.env.FX_URL ?? app.url;
 const fxPool = new pg.Pool({ connectionString: FX_URL, max: 4, application_name: 'ripresa-ts-fx' });
@@ -271,9 +277,10 @@ export const stubborn = app.task<{ spinMs?: number }, string>('stubborn', { queu
 
 /**
  * A step that times out after 50 ms while its function never settles and ignores its signal (epoch
- * 1); the handler catches the timeout and returns 1. Later attempts' functions return at once.
+ * 1); the handler catches the timeout and returns 1 (with `sleep`, after a sleep of 10 ms). Later
+ * attempts' functions return at once.
  */
-export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zombie', { queue: 'stuck' }, async (ctx) => {
+export const timeoutZombie = app.task<{ sleep?: boolean }, number>('timeout_zombie', { queue: 'stuck' }, async (ctx, p) => {
   try {
     await ctx.step('hangs', async () => {
       await fx(ctx, 'hangs', 'start', { fenced: false });
@@ -284,19 +291,23 @@ export const timeoutZombie = app.task<Record<string, never>, number>('timeout_zo
     rethrowControlFlow(err);
     await fx(ctx, 'caught', 'done', { fenced: false, detail: (err as Error).name });
   }
+  if (p.sleep === true) await ctx.sleep(10);
   return 1;
 });
 
 /**
- * A step whose first attempt times out after 50 ms while its function never settles (epoch 1); the
+ * A step whose first attempt times out after 1 s while its function never settles (epoch 1); the
  * retry succeeds and the handler goes on with a 12 s step, renewed as usual. Later epochs are quick.
+ * Only attempt 1 times out: attempt 2 takes 200 ms before its ledger write, as on a loaded machine,
+ * and has the rest of the second (re-review 6: with 50 ms, a slow write timed attempt 2 out too).
  */
 export const timeoutRetry = app.task<Record<string, never>, string>('timeout_retry', { queue: 'stuck' }, async (ctx) => {
   await ctx.step('hangs', async ({ attempt }) => {
+    if (attempt === 2) await delay(200);
     await fx(ctx, 'hangs', `start${attempt}`, { fenced: false });
     if (ctx.epoch === 1 && attempt === 1) await new Promise(() => undefined);
     return attempt;
-  }, { timeoutMs: 50, retry: { maxAttempts: 2, delayMs: 0 } });
+  }, { timeoutMs: 1_000, retry: { maxAttempts: 2, delayMs: 0 } });
   await ctx.step('busy', async ({ signal }) => {
     await fx(ctx, 'busy', 'start', { fenced: false });
     await delay(ctx.epoch === 1 ? 12_000 : 10, undefined, { signal });
@@ -356,7 +367,7 @@ export const straggler = app.task<{ ms: number }, string[]>('straggler', { queue
   ]);
 });
 
-/** A step still running when a sleep suspends the run: awaited (and caught) after the sleep, or never. */
+/** A step still running when the handler sleeps (the sleep waits for it): awaited (and caught) after the sleep, or never. */
 export const leftBehind = app.task<{ awaitIt?: boolean }, string>('left_behind', { queue: 'flow' }, async (ctx, p) => {
   const work = ctx.step('long', async () => {
     await fx(ctx, 'long', 'start', { fenced: false });
@@ -516,7 +527,7 @@ export const race = app.task<Record<string, never>, string>('race', { queue: 'fl
 
 /**
  * ctx.race of a slow and a fast step (which can fail), then a sleep once both have settled (a sleep
- * aborts steps still running). Each run records what the race gave it. On the replay both steps
+ * would wait for steps still running). Each run records what the race gave it. On the replay both steps
  * resolve at once, slow first; `shrink` passes only slow then.
  */
 export const ctxRace = app.task<{ failFast?: boolean; shrink?: boolean }, unknown>('ctx_race', { queue: 'flow' }, async (ctx, p) => {

@@ -197,4 +197,19 @@ test.describe('typescript sdk: workers', () => {
     expect(worker.running).toBe(true);
     expect(worker.output()).not.toMatch(/claim failed|task null/);
   });
+
+  test('a claim that fails resets the give-up backoff: the next give-up waits 10 ms again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    // Re-review 6, N1: a claim that threw left the give-up wait as it was, so the first give-up after
+    // it doubled the wait before the error (80 ms here) instead of starting at 10 ms.
+    const held = await enqueue(db, 'basic', 'cancellable', {});
+    await wrapClaim(db, { giveUp: 6, failAt: 4 }); // calls 1 to 3 give up, call 4 fails, calls 5 to 7 give up
+    const worker = await typescript.worker(['--queues', 'basic', '--poll', '60000'], { env: { RIPRESA_LOG_LEVEL: 'debug' } });
+    await waitForEffect(fx, held, 'wait', { phase: 'start' });
+    const backoffs = (): number[] =>
+      [...worker.output().matchAll(/a claim gave up at its bound of heads it couldn't take; claiming again in (\d+) ms/g)].map((m) => Number(m[1]));
+    await expect.poll(backoffs, { timeout: 5_000 }).toEqual([10, 20, 40, 10, 20, 40]);
+    expect(worker.output().match(/claim failed: [^\n]*claim failed for the test[^\n]*; retrying in 0\.1 s/g)).toHaveLength(1);
+    const calls = await db.query<{ n: number; gave_up: boolean }>('select n, gave_up from public.claim_calls order by at');
+    expect(calls.map((c) => [c.n, c.gave_up])).toEqual([[1, true], [1, true], [1, true], [1, true], [1, true], [1, true], [1, false]]);
+  });
 });

@@ -53,21 +53,19 @@ test.describe('typescript sdk: outcomes', () => {
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
-  // STATUS, SDK round 3: a suspension or an outcome aborts the attempt's other tracked work, stops
-  // renewing for it, and is written once that work has settled. Before, a sleep waited for the step
-  // (5 s, renewed) and a completion left it running unrenewed until the process exited (70).
-  test("a sleep aborts a step the handler didn't await, is written once it settled, and the replay runs it again", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+  // STATUS, SDK round 3: an outcome aborts the attempt's other tracked work, stops renewing for it,
+  // and is written once that work has settled. A suspension aborts nothing (STATUS, suspending calls
+  // drain; review 7's S1): the sleep waits for the step made before it, which is recorded first.
+  test("a sleep waits for a step the handler didn't await, which is recorded before the sleep and not run again by the replay", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'left_running', { then: 'sleep' });
-    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
 
     expect(await taskRow(db, id)).toMatchObject({ result: 'bg' });
-    expect(await fxSummary(fx, id)).toEqual({ 'bg/start@1': 1, 'bg/aborted@1': 1, 'bg/start@2': 1 });
-    const aborted = await waitForEffect(fx, id, 'bg', { phase: 'aborted' });
-    expect(aborted.detail).toBe('Abandoned');
-    const rows = await db.query<{ seq: number; name: string; created_at: Date }>('select seq, name, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
-    expect(rows.map((c) => [c.seq, c.name])).toEqual([[0, 'bg'], [1, 'sleep']]);
-    expect(aborted.at.getTime()).toBeLessThanOrEqual((rows[1]?.created_at as Date).getTime());
+    expect(await fxSummary(fx, id)).toEqual({ 'bg/start@1': 1 });
+    const rows = await db.query<{ seq: number; name: string; value: unknown; created_at: Date }>('select seq, name, value, created_at from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+    expect(rows.map((c) => [c.seq, c.name, c.value])).toEqual([[0, 'bg', { ok: 'bg' }], [1, 'sleep', rows[1]?.value]]);
+    expect((rows[0]?.created_at as Date).getTime()).toBeLessThanOrEqual((rows[1]?.created_at as Date).getTime());
     expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'suspended' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
