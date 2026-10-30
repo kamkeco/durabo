@@ -468,10 +468,12 @@ class Listener:
         if now - self._ping_last < PING_INTERVAL:
             return
         self._ping_last = now
+        # Noted before the call: its notification can reach the reader before the call returns.
+        self._ping_sent = now
         try:
             await self.fetch(PING_LISTENER, (self.ping_channel,), retries=0)
-            self._ping_sent = now
         except Exception as exc:  # noqa: BLE001 - the pool's trouble, not the listener's: next interval
+            self._ping_sent = None
             llog.debug("ping_listener failed: %s", describe(exc))
 
     def ping_due(self) -> float | None:
