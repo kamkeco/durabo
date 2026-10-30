@@ -30,14 +30,23 @@ was idle) has run nothing: the pool replaces it, and the try starts again on ano
 An async handler's step runs in a task of its own (``guarded``): the handler's own cancellation
 (``asyncio.timeout`` around ``ctx.transaction``) reaches the step's function as usual, but once the
 checkpoint call is sent it waits until the transaction's outcome is known, and is delivered then.
+
+The step's ``timeout`` bounds each try's function, as a step's does: at its expiry the function is
+aborted and given up, the try fails with ``StepTimeout`` (retried like any failure) and the
+transaction rolls back. A function that outlives that, or another abort, still holds the connection,
+and nothing it does from then on may commit (``_Hold``): the worker's own connection is closed; the
+application's is rolled back once the function settles, and a later step on it waits for that.
 """
 
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
+import contextvars
 import inspect
 import logging
+import sys
 import time
 import weakref
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
@@ -52,12 +61,17 @@ from psycopg_pool import PoolTimeout
 
 from ._codec import JSON, encode
 from ._dberrors import TRANSIENT_RETRIES, backoff, db_message, transient, value_profile_error
-from ._errors import Quarantined, RipresaError, TransactionEnded, ValueProfileError, WrongDatabase
+from ._errors import Quarantined, RipresaError, StepTimeout, TransactionEnded, ValueProfileError, WrongDatabase
 from ._failure import describe
 from ._sql import CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
-from ._work import adopt, current
+from ._work import adopt, current, enter, untracked
 
 if TYPE_CHECKING:
+    if sys.version_info >= (3, 11):
+        from typing import Self
+    else:
+        from typing_extensions import Self
+
     from ._run import Run
 
 
@@ -152,6 +166,203 @@ class _Phase:
 
     def __init__(self) -> None:
         self.writing = False
+
+
+# An application's connection whose step function outlived its try: rolled back once it settles.
+_unwinding: weakref.WeakKeyDictionary[Any, asyncio.Future[None]] = weakref.WeakKeyDictionary()
+_unwinding_sync: weakref.WeakKeyDictionary[Any, concurrent.futures.Future[None]] = weakref.WeakKeyDictionary()
+_helpers = concurrent.futures.ThreadPoolExecutor(thread_name_prefix="ripresa-transaction")
+
+
+def _left_log(run: Run, name: str, owned: bool) -> None:
+    run.lease.log(
+        logging.WARNING,
+        "task %s: transactional step %r: its function still runs as its try ends; %s",
+        run.task_id, name,
+        "the worker's connection it runs on is closed, so the server rolls its transaction back" if owned else
+        "the application's connection it runs on is rolled back once it settles",
+    )  # fmt: skip
+
+
+class _Hold:
+    """The step's transaction on ``conn``, begun at ``level`` (psycopg puts it in the ``BEGIN``) and
+    ended with the try: committed, or rolled back. When the step's function still runs on the
+    connection as the try ends (``left``: it outlived its timeout or an abort), nothing it does from
+    then on may commit (core contract, "Transactional steps (E08)", rule 8): the worker's own
+    connection is closed between two of its statements, so the server rolls the transaction back and
+    its next statement fails; the application's, which isn't the SDK's to close, is rolled back once
+    the function settles, and a later step on it waits for that (``_unwinding``)."""
+
+    def __init__(self, run: Run, name: str, conn: Any, level: IsolationLevel, owned: bool) -> None:
+        self.run, self.name, self.conn, self.level, self.owned = run, name, conn, level, owned
+        self.left: asyncio.Future[Any] | None = None
+        self._previous: Any = None
+        self._tx: Any = None
+
+    async def __aenter__(self) -> Self:
+        conn = self.conn
+        self._previous = conn.isolation_level
+        if self._previous != self.level:
+            await conn.set_isolation_level(self.level)
+        self._tx = conn.transaction()
+        try:
+            await self._tx.__aenter__()
+        except BaseException:
+            await self._restore()
+            raise
+        return self
+
+    async def __aexit__(self, kind: object, exc: BaseException | None, tb: object) -> bool:
+        left = self.left
+        if left is not None and not left.done():
+            _left_log(self.run, self.name, self.owned)
+            if not self.owned:
+                with untracked():  # the SDK's: never aborted with the attempt
+                    _unwinding[self.conn] = asyncio.ensure_future(self._unwind(left, exc))
+                return False
+            async with self.conn.lock:  # between two of its statements
+                if not left.done():
+                    await self.conn.close()
+        try:
+            return bool(await self._tx.__aexit__(kind, exc, tb))
+        finally:
+            await self._restore()
+
+    async def _unwind(self, left: asyncio.Future[Any], exc: BaseException | None) -> None:
+        await asyncio.wait({left})
+        try:
+            await self._tx.__aexit__(type(exc) if exc is not None else RipresaError, exc, None)  # ROLLBACK
+            await self._restore()
+        except Exception as error:  # noqa: BLE001 - the application's connection: it sees the error itself
+            self.run.lease.log(logging.WARNING, "task %s: rolling back after transactional step %r failed: %s",
+                               self.run.task_id, self.name, describe(error))  # fmt: skip
+
+    async def _restore(self) -> None:
+        conn = self.conn
+        if self._previous is None or self._previous == self.level or conn.closed:
+            return
+        if conn.info.transaction_status == TransactionStatus.IDLE:
+            await conn.set_isolation_level(self._previous)
+
+
+class _HoldSync:
+    """``_Hold`` for a sync handler's step, whose function runs in a helper thread under a timeout:
+    the worker's connection is cancelled and closed; the application's is rolled back by the helper
+    thread once the function returns."""
+
+    def __init__(self, run: Run, name: str, conn: Any, level: IsolationLevel, owned: bool) -> None:
+        self.run, self.name, self.conn, self.level, self.owned = run, name, conn, level, owned
+        self.left: concurrent.futures.Future[Any] | None = None
+        self._previous: Any = None
+        self._tx: Any = None
+
+    def __enter__(self) -> Self:
+        conn = self.conn
+        self._previous = conn.isolation_level
+        if self._previous != self.level:
+            conn.isolation_level = self.level
+        self._tx = conn.transaction()
+        try:
+            self._tx.__enter__()
+        except BaseException:
+            self._restore()
+            raise
+        return self
+
+    def __exit__(self, kind: object, exc: BaseException | None, tb: object) -> bool:
+        left = self.left
+        if left is not None and not left.done():
+            _left_log(self.run, self.name, self.owned)
+            if not self.owned:
+                unwound: concurrent.futures.Future[None] = concurrent.futures.Future()
+                _unwinding_sync[self.conn] = unwound
+                left.add_done_callback(lambda _: self._unwind(exc, unwound))
+                return False
+            with contextlib.suppress(Exception):
+                self.conn.cancel()  # its statement in flight, if any, ends now
+            with self.conn.lock:  # between two of its statements
+                if not left.done():
+                    self.conn.close()
+        try:
+            return bool(self._tx.__exit__(kind, exc, tb))
+        finally:
+            self._restore()
+
+    def _unwind(self, exc: BaseException | None, unwound: concurrent.futures.Future[None]) -> None:
+        try:
+            self._tx.__exit__(type(exc) if exc is not None else RipresaError, exc, None)  # ROLLBACK
+            self._restore()
+        except Exception as error:  # noqa: BLE001 - the application's connection: it sees the error itself
+            self.run.lease.log(logging.WARNING, "task %s: rolling back after transactional step %r failed: %s",
+                               self.run.task_id, self.name, describe(error))  # fmt: skip
+        finally:
+            unwound.set_result(None)
+
+    def _restore(self) -> None:
+        conn = self.conn
+        if self._previous is None or self._previous == self.level or conn.closed:
+            return
+        if conn.info.transaction_status == TransactionStatus.IDLE:
+            conn.isolation_level = self._previous
+
+
+async def _function(
+    run: Run, name: str, fn: Callable[[Any], Any], conn: Any, timeout: float | None, hold: _Hold
+) -> Any:
+    """Runs the step's function on ``conn``. With ``timeout``, what it returns to await runs as a
+    task of its own, a piece of the attempt: at the timeout it is cancelled and given up, and the try
+    fails with ``StepTimeout``; one still running then, or after an abort, is ``hold``'s to end."""
+    result = fn(conn)
+    if not inspect.isawaitable(result):
+        return result
+    if timeout is None:
+        return await result
+    body = asyncio.ensure_future(result)
+    work = adopt(body, run.lease, current())
+    try:
+        done, _ = await asyncio.wait({body}, timeout=timeout)
+    except asyncio.CancelledError:
+        body.cancel()
+        hold.left = body
+        raise
+    if body in done:
+        return body.result()
+    body.cancel()
+    work.give_up()  # if it ignores the cancellation, it has until the lease's present deadline
+    hold.left = body
+    raise StepTimeout(f"transaction {name!r} timed out after {timeout} s")
+
+
+def _function_sync(
+    run: Run, name: str, fn: Callable[[Any], Any], conn: Any, timeout: float | None, hold: _HoldSync
+) -> Any:
+    """``_function`` for a sync handler: with ``timeout``, the function runs in a helper thread,
+    given up (not killed) at the timeout."""
+    if timeout is None:
+        return fn(conn)
+    work = run.lease.start(current())
+    job = _helpers.submit(contextvars.copy_context().run, _helper, run, work, fn, conn)
+    job.add_done_callback(lambda _: run.lease.end(work))
+    try:
+        return job.result(timeout)
+    except concurrent.futures.TimeoutError:
+        if not job.cancel():
+            work.give_up()  # it runs on in its thread: it has until the lease's present deadline
+            hold.left = job
+        raise StepTimeout(f"transaction {name!r} timed out after {timeout} s") from None
+
+
+def _helper(run: Run, work: Any, fn: Callable[[Any], Any], conn: Any) -> Any:
+    run.check()
+    enter(work)
+    return fn(conn)
+
+
+async def _unwound(conn: Any) -> None:
+    """Waits until a step function that outlived its try on ``conn`` has settled and been rolled back."""
+    pending = _unwinding.get(conn)
+    if pending is not None:
+        await asyncio.wait({pending})
 
 
 def _engine_row(row: dict[str, Any] | None) -> EngineDatabase:
@@ -293,7 +504,13 @@ async def _probe(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[
 
 
 async def guarded(
-    run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any, level: IsolationLevel
+    run: Run,
+    seq: int,
+    name: str,
+    fn: Callable[[Any], Any],
+    connection: Any,
+    level: IsolationLevel,
+    timeout: float | None = None,
 ) -> JSON:
     """``transact`` in a task of its own, a piece of the attempt (the step's function runs in it).
     A cancellation of the calling code (the handler's own ``asyncio.timeout``, say) reaches it at
@@ -302,7 +519,7 @@ async def guarded(
     in place of the step's result or failure. Either way the attempt is spent (core contract,
     section 6, item 19 (c))."""
     phase = _Phase()
-    inner = asyncio.ensure_future(transact(run, seq, name, fn, connection, level, phase))
+    inner = asyncio.ensure_future(transact(run, seq, name, fn, connection, level, phase, timeout))
     adopt(inner, run.lease, current())  # a piece of the attempt, whatever the task factory is
     cancelled: asyncio.CancelledError | None = None
     stored: JSON = None
@@ -334,8 +551,11 @@ async def transact(
     connection: Any,
     level: IsolationLevel,
     phase: _Phase | None = None,
+    timeout: float | None = None,
 ) -> JSON:
-    """One try of transactional step ``seq``: its stored envelope once committed, or found committed."""
+    """One try of transactional step ``seq``: its stored envelope once committed, or found committed.
+    Failing to get a connection of the worker's own (``PoolTimeout``) or to begin on one (past the
+    replaced stale ones) fails the try, the step's failure like any other (rule 9)."""
     tries = stale = 0
     phase = phase or _Phase()
     pool = await run.rt.transaction_pool() if connection is None else None
@@ -344,9 +564,10 @@ async def transact(
         try:
             if pool is not None:
                 async with pool.connection() as conn:
-                    return await _attempt(run, seq, name, fn, conn, level, phase)
+                    return await _attempt(run, seq, name, fn, conn, level, phase, timeout, True)
+            await _unwound(connection)
             await _check(run, connection)
-            return await _attempt(run, seq, name, fn, connection, level, phase)
+            return await _attempt(run, seq, name, fn, connection, level, phase, timeout, False)
         except _Refused as refusal:
             return await refused(run, seq, name, refusal)
         except _InDoubt as doubt:
@@ -374,18 +595,25 @@ async def transact(
 
 
 async def _attempt(
-    run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any, level: IsolationLevel, phase: _Phase
+    run: Run,
+    seq: int,
+    name: str,
+    fn: Callable[[Any], Any],
+    conn: Any,
+    level: IsolationLevel,
+    phase: _Phase,
+    timeout: float | None,
+    owned: bool,
 ) -> JSON:
     begun = committing = False
     plain: JSON = None
     try:
-        async with _begun_at(conn, level), conn.transaction():  # BEGIN ISOLATION LEVEL <the step's>
+        async with _Hold(run, name, conn, level, owned) as hold:  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
             xact = _xact(await cur.fetchone())
             begun = True
-            result = fn(conn)
-            value = await result if inspect.isawaitable(result) else result
+            value = await _function(run, name, fn, conn, timeout, hold)
             plain = encode(value, f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
             if conn.info.transaction_status == TransactionStatus.IDLE:
@@ -447,6 +675,7 @@ def transact_sync(
     fn: Callable[[Any], Any],
     connection: Any,
     level: IsolationLevel,
+    timeout: float | None = None,
 ) -> JSON:
     """``transact`` for a sync handler, in its thread; ``call`` runs a coroutine on the worker's loop."""
     tries = stale = 0
@@ -455,9 +684,12 @@ def transact_sync(
         try:
             if pool is not None:
                 with pool.connection() as conn:
-                    return _attempt_sync(run, seq, name, fn, conn, level)
+                    return _attempt_sync(run, seq, name, fn, conn, level, timeout, True)
+            pending = _unwinding_sync.get(connection)
+            if pending is not None:
+                pending.result()  # a function that outlived its try on it has settled, rolled back
             _check_sync(run, call, connection)
-            return _attempt_sync(run, seq, name, fn, connection, level)
+            return _attempt_sync(run, seq, name, fn, connection, level, timeout, False)
         except _Refused as refusal:
             return call(refused(run, seq, name, refusal))
         except _InDoubt as doubt:
@@ -481,16 +713,25 @@ def transact_sync(
         run.check()
 
 
-def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any, level: IsolationLevel) -> JSON:
+def _attempt_sync(
+    run: Run,
+    seq: int,
+    name: str,
+    fn: Callable[[Any], Any],
+    conn: Any,
+    level: IsolationLevel,
+    timeout: float | None,
+    owned: bool,
+) -> JSON:
     begun = committing = False
     plain: JSON = None
     try:
-        with _begun_at_sync(conn, level), conn.transaction():  # BEGIN ISOLATION LEVEL <the step's>
+        with _HoldSync(run, name, conn, level, owned) as hold:  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
             xact = _xact(cur.fetchone())
             begun = True
-            value = fn(conn)
+            value = _function_sync(run, name, fn, conn, timeout, hold)
             if inspect.isawaitable(value):
                 raise TypeError("a synchronous handler's transaction must be synchronous; use an async handler")
             plain = encode(value, f"transaction {name!r}")

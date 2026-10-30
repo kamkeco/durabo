@@ -16,7 +16,7 @@ from typing import Any
 
 import psycopg
 import psycopg.errors
-from ripresa import Context, StepError, SyncContext, WrongDatabase
+from ripresa import Context, RetryPolicy, StepError, StepTimeout, SyncContext, WrongDatabase
 
 from tasks import FX_URL, app, fx, ledger
 
@@ -497,3 +497,115 @@ async def tx_crash(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         await _trace(ctx, i, "after")
         await asyncio.sleep(random.uniform(0, hold))
     return {"steps": out}
+
+
+# The step's timeout, a function that outlives it, and a worker connection the step can't get
+# (core contract, "Transactional steps (E08)", rules 8 and 9).
+FIXED_0 = RetryPolicy.fixed(0)
+
+
+async def _late(ctx: Context, conn: psycopg.AsyncConnection[Any]) -> str:
+    """Row 2, written after the step's try has timed out: "ok", or the error that refused it."""
+    try:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 2))
+    except psycopg.Error as exc:
+        return type(exc).__name__
+    return "ok"
+
+
+def _late_sync(ctx: SyncContext, conn: psycopg.Connection[Any]) -> str:
+    try:
+        conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 2))
+    except psycopg.Error as exc:
+        return type(exc).__name__
+    return "ok"
+
+
+@app.task("tx_timeout", queue="tx")
+async def tx_timeout(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """A transactional step with a 0.5 s timeout and two tries, whose function writes row 1 and
+    waits 3 s: each try times out. The function ignores the cancellation and writes row 2 at once,
+    recording whether that write ran (``late<try>/report``; the attempt's end may cancel the last
+    one's write before it reports). With ``app`` it runs
+    on an autocommit connection of the handler's own: a rollback sent before the function settled
+    would let row 2 commit. Then a second step on the same connection writes row 3."""
+    own = await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) if p.get("app") else None
+
+    async def slow(conn: psycopg.AsyncConnection[Any]) -> str:
+        tried = _tried(ctx, "slow")
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        try:
+            await asyncio.sleep(3)
+        except asyncio.CancelledError:
+            fx(ctx, f"late{tried}", "report", await _late(ctx, conn), fenced=False)
+        return "slept"
+
+    async def after(conn: psycopg.AsyncConnection[Any]) -> int:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 3))
+        return 3
+
+    try:
+        caught = None
+        try:
+            await ctx.transaction("slow", slow, connection=own, timeout=0.5, max_attempts=2, retry=FIXED_0)
+        except StepTimeout as exc:
+            caught = type(exc).__name__
+        return {"caught": caught, "after": await ctx.transaction("after", after, connection=own)}
+    finally:
+        if own is not None:
+            await own.close()
+
+
+@app.task("tx_timeout_sync", queue="tx")
+def tx_timeout_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, Any]:
+    """``tx_timeout`` for a sync handler: the function, in a helper thread, can't be interrupted; it
+    writes row 1, sleeps 1.5 s through its 0.5 s timeout, then writes row 2."""
+    own = psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) if p.get("app") else None
+
+    def slow(conn: psycopg.Connection[Any]) -> str:
+        tried = _tried(ctx, "slow")
+        conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        time.sleep(1.5)
+        fx(ctx, f"late{tried}", "report", _late_sync(ctx, conn), fenced=False)
+        return "slept"
+
+    def after(conn: psycopg.Connection[Any]) -> int:
+        conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 3))
+        return 3
+
+    try:
+        caught = None
+        try:
+            ctx.transaction("slow", slow, connection=own, timeout=0.5, max_attempts=2, retry=FIXED_0)
+        except StepTimeout as exc:
+            caught = type(exc).__name__
+        return {"caught": caught, "after": ctx.transaction("after", after, connection=own)}
+    finally:
+        if own is not None:
+            own.close()
+
+
+@app.task("tx_starved", queue="tx")
+async def tx_starved(ctx: Context, p: dict[str, Any]) -> list[Any]:
+    """Two transactional steps at once on a worker whose transaction pool holds one connection
+    (concurrency 1): ``hold`` keeps it 11 s, so ``quick``'s checkout times out after the pool's 10 s:
+    the step's failure, retried with ``tries`` 2 (its second try gets the connection), recorded as
+    the step's failure with ``tries`` 1. Returns each step's result or the class of its failure."""
+
+    async def hold(conn: psycopg.AsyncConnection[Any]) -> str:
+        for _ in range(11):  # busy, never idle in its transaction for long
+            await conn.execute("select pg_sleep(1)")
+        return "held"
+
+    async def quick(conn: psycopg.AsyncConnection[Any]) -> str:
+        _tried(ctx, "quick")
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        return "quick"
+
+    tries = int(p.get("tries", 2))
+    results = await asyncio.gather(
+        ctx.transaction("hold", hold),
+        ctx.transaction("quick", quick, max_attempts=tries, retry=FIXED_0),
+        return_exceptions=True,
+    )
+    return [type(r).__name__ if isinstance(r, BaseException) else r for r in results]

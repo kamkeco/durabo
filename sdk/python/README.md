@@ -126,14 +126,20 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   and the handler gets a retryable `StepError` whose `type_name` is `DatabaseError` and whose
   `sqlstate` is the code (`"23505"`), on the first run as on every replay, without a warning.
 - `await ctx.transaction(name, fn, *, connection=None, max_attempts=1, retry=None, returns=None,
-  isolation="read committed")`: a transactional step. `fn(conn)` runs its SQL on a connection to the
+  isolation="read committed", timeout=None)`: a transactional step. `fn(conn)` runs its SQL on a connection to the
   engine's database inside a transaction, and that SQL commits together with the step's checkpoint,
   or neither commits; a replay returns the stored result without running `fn`. `isolation` is the
   transaction's level, which the SDK puts in its `BEGIN`: `"read committed"` (the default, whatever
   the session's default is), `"repeatable read"` or `"serializable"`. A serialization failure or a
   deadlock runs `fn` again in a new transaction, a few times, so `fn` must not make effects outside
   the database. `connection` is an idle connection of your own to the engine's database (its
-  isolation setting is left as it was). Core contract, "Transactional steps (E08)".
+  isolation setting is left as it was). `timeout` (seconds) bounds each try's `fn`, as a step's
+  does: at its expiry the try fails with `StepTimeout`, retried like any failure, and the
+  transaction rolls back (a sync handler's `fn` then runs in a helper thread). An `fn` that ignores
+  the cancellation runs on, given up, but nothing it does commits: the worker's connection is
+  closed under it; yours is rolled back once `fn` settles, never before, and the next step on it
+  waits for that. Failing to get one of the worker's connections (its pool's 10 s checkout) is the
+  step's failure too, retried and recorded like any other. Core contract, "Transactional steps (E08)".
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
   clock decides when the task wakes, on any worker. A sleep first aborts the attempt's other code
   still running (a step it didn't await, a task it started; see Workers), waits for it to end and

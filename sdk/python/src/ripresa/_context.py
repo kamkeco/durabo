@@ -163,11 +163,15 @@ class _Base:
             raise ValueProfileError("reconcile", "must be a function")
 
     def _transaction_args(
-        self, name: str, max_attempts: int, connection: object, cls: type, isolation: object
+        self, name: str, max_attempts: int, connection: object, cls: type, isolation: object, timeout: object
     ) -> IsolationLevel:
         self._step_args(name, max_attempts, what="transaction")
         if connection is not None and not isinstance(connection, cls):
             raise TypeError(f"ctx.transaction: connection must be a {cls.__module__}.{cls.__qualname__}")
+        if timeout is not None and (
+            isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf")
+        ):
+            raise ValueProfileError("timeout", "must be a positive number of seconds, or None for none")
         return isolation_level(isolation)
 
     async def _started(self, seq: int, name: str) -> bool:
@@ -345,6 +349,7 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
+        timeout: float | None = None,
     ) -> Coroutine[Any, Any, T]: ...
 
     @overload
@@ -358,6 +363,7 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
+        timeout: float | None = None,
     ) -> Coroutine[Any, Any, T]: ...
 
     def transaction(
@@ -370,6 +376,7 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
+        timeout: float | None = None,
     ) -> Coroutine[Any, Any, Any]:
         """A transactional step: runs ``fn(conn)`` once, on a connection to the engine's database
         inside a transaction, and commits its SQL together with the step's checkpoint, or neither.
@@ -384,13 +391,18 @@ class Context(_Base):
         step raises ``WrongDatabase`` before running anything. ``isolation`` is the transaction's
         level, which the SDK puts in its ``BEGIN``: ``"read committed"`` (the default, whatever the
         session's default is), ``"repeatable read"`` or ``"serializable"``; at the last two, a
-        serialization failure is one more reason the transaction runs again. Like every durable
-        call, it takes its sequence number when called; durable calls inside ``fn`` are refused.
+        serialization failure is one more reason the transaction runs again. ``timeout`` (seconds)
+        bounds each try's ``fn``, as a step's does: at its expiry ``fn`` is cancelled and the try
+        fails with ``StepTimeout``, retried like any failure, and the transaction rolls back; an
+        ``fn`` that ignores the cancellation runs on, but nothing it does commits (the worker's
+        connection is closed; the application's is rolled back once ``fn`` settles). Like every
+        durable call, it takes its sequence number when called; durable calls inside ``fn`` are
+        refused.
         """
-        level = self._transaction_args(name, max_attempts, connection, psycopg.AsyncConnection, isolation)
+        level = self._transaction_args(name, max_attempts, connection, psycopg.AsyncConnection, isolation, timeout)
         seq = self._run.reserve()
         return self._run.register(
-            self._transaction(seq, name, fn, connection, max_attempts, retry, returns, level),
+            self._transaction(seq, name, fn, connection, max_attempts, retry, returns, level, timeout),
             seq,
             f"transaction {name!r}",
         )
@@ -405,6 +417,7 @@ class Context(_Base):
         retry: RetryPolicy | None,
         returns: Any,
         level: IsolationLevel,
+        timeout: float | None = None,
     ) -> Any:
         run = self._run
         found = await run.lookup(seq, "transaction", name)
@@ -421,7 +434,7 @@ class Context(_Base):
                 while True:
                     run.check()
                     try:
-                        stored = await guarded(run, seq, name, fn, connection, level)
+                        stored = await guarded(run, seq, name, fn, connection, level, timeout)
                         break
                     except _NOT_RETRIED:
                         raise
@@ -699,11 +712,13 @@ class SyncContext(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
+        timeout: float | None = None,
     ) -> T:
         """A transactional step: ``fn(conn)`` gets a ``psycopg.Connection`` to the engine's database
         in an open transaction, and its SQL commits together with the step's checkpoint, or neither.
-        See ``Context.transaction``; ``fn`` and ``connection`` are synchronous here."""
-        level = self._transaction_args(name, max_attempts, connection, psycopg.Connection, isolation)
+        See ``Context.transaction``; ``fn`` and ``connection`` are synchronous here. With ``timeout``
+        ``fn`` runs in a helper thread, abandoned (not killed) when it times out."""
+        level = self._transaction_args(name, max_attempts, connection, psycopg.Connection, isolation, timeout)
         run = self._run
         seq = run.reserve()
         found = self._call(run.lookup(seq, "transaction", name))
@@ -720,7 +735,7 @@ class SyncContext(_Base):
                 while True:
                     run.check()
                     try:
-                        stored = transact_sync(run, self._call, seq, name, fn, connection, level)
+                        stored = transact_sync(run, self._call, seq, name, fn, connection, level, timeout)
                         break
                     except _NOT_RETRIED:
                         raise
