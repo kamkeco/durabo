@@ -246,3 +246,44 @@ test('a role granted all on both schemas can\'t satisfy a condition with a decoy
     expect((await migrate({ url: db.directUrl, bundle })).schemaVersion).toBe(2);
   });
 });
+
+test('CREATE granted to PUBLIC: the finish refuses, naming PUBLIC, and revokes nothing without a word (review S1)', async ({ db }) => {
+  const open = (schemas: string): string =>
+    "migration: only the owner of Ripresa's schemas (ripresa) may create objects in them, but CREATE is granted on " +
+    `${schemas}: revoke it (configure_grants does), then migrate again`;
+  // The review's probe: PUBLIC is grantee 0, which has no pg_roles row.
+  const s = await db.session();
+  await s.query('begin');
+  await s.query('grant create on schema ripresa to public');
+  const direct = await sqlError(s.query('select ripresa.migration_finish()'));
+  expect([direct?.code, direct?.message]).toEqual(['42501', open('schema ripresa to PUBLIC')]);
+  await s.query('rollback');
+
+  // Through the loop: granted between the migration's steps, before its finish step runs.
+  const noop: Step = { kind: 'tx', statement: 'select 1', locks: 'AccessShareLock', lock_budget_ms: 0, timeout_ms: 5_000 };
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'public', steps: [noop, FINISH] }]));
+  const publicCreate = async (): Promise<boolean[]> =>
+    (await db.query<{ c: boolean }>("select has_schema_privilege('public', n, 'create') as c from unnest(array['ripresa', 'ripresa_v1']) as n")).map((r) => r.c);
+  try {
+    const failed = await sqlError(
+      migrate({
+        url: db.directUrl,
+        bundle,
+        hook: async (point, _client, row) => {
+          if (point === 'statement' && row?.step === 2) await db.query('grant create on schema ripresa, ripresa_v1 to public');
+        },
+      }),
+    );
+    expect([failed?.code, failed?.message]).toEqual([
+      '42501',
+      `migration 2 step 2 (tx, run) failed: 42501: ${open('schema ripresa to PUBLIC, schema ripresa_v1 to PUBLIC')}`,
+    ]);
+    // Refused, not revoked: the operator learns of the grant, and it is still there.
+    expect(await publicCreate()).toEqual([true, true]);
+    expect((await steps(db, 2)).map((x) => x.done)).toEqual([true, false]);
+  } finally {
+    await db.query('revoke create on schema ripresa, ripresa_v1 from public');
+  }
+  expect((await migrate({ url: db.directUrl, bundle })).schemaVersion).toBe(2);
+  expect(await publicCreate()).toEqual([false, false]);
+});
