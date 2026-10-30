@@ -119,6 +119,7 @@ function isfinite             whether a timestamp or interval is finite
 function make_interval        an interval from its fields
 function make_timestamp       a timestamp from its fields
 function statement_timestamp  the time the current statement started
+function transaction_timestamp the time the current transaction started: migrate_done refuses a tx step's report made outside the step's transaction (973_migrate_steps.sql)
 function timezone             a timestamp in a time zone (AT TIME ZONE)
 
 # Settings, identifiers, locks and notifications.

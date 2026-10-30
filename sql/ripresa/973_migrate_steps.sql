@@ -143,7 +143,14 @@ begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
-  if s.kind = 'nontx' and s.started_at is null then
+  -- A tx, batch or check step reports in its own transaction, after its statement, so the two
+  -- commit together; a report in a transaction of its own (the transaction began with this
+  -- statement) would record a step whose statement may never have committed.
+  if s.kind <> 'nontx' and transaction_timestamp() = statement_timestamp() then
+    raise exception using errcode = '55000', message = format(
+      'migrations: migration %s step %s: a %s step reports with migrate_done in its own transaction, after its statement',
+      p_version, p_step, s.kind);
+  elsif s.kind = 'nontx' and s.started_at is null then
     raise exception using errcode = '55000', message = format(
       'migrations: migration %s step %s: call migrate_started before running a nontx step', p_version, p_step);
   elsif s.kind in ('batch', 'check') and (p_rows is null or p_rows < 0) then

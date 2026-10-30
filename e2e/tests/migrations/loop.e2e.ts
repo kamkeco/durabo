@@ -116,6 +116,25 @@ test('a check step killed before or after its query runs again; one whose query 
   await expectMigrated(db);
 });
 
+test('a tx step\'s report outside the step\'s transaction is refused, so a step never commits apart from its statement', async ({ db }) => {
+  const bundle = await demo(db, 10);
+  const s = await db.session();
+  await s.query('select ripresa.migrate_lock()');
+  await s.query('select ripresa.migrate_adopt($1::jsonb)', [bundle]);
+  await s.query('select * from ripresa.migrate_load($1::jsonb)', [bundle]);
+  expect((await s.query('select version, step, kind, phase from ripresa.migrate_next()')).rows).toEqual([{ version: 2, step: 1, kind: 'tx', phase: 'run' }]);
+  // The statement in autocommit, then the report in a transaction of its own.
+  await s.query('alter table ripresa.tasks add column e17_bucket int');
+  const error = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
+  expect([error?.code, error?.message]).toEqual(['55000', 'migrations: migration 2 step 1: a tx step reports with migrate_done in its own transaction, after its statement']);
+  await s.query('alter table ripresa.tasks drop column e17_bucket');
+  // The loop's way: one transaction.
+  await s.query('begin');
+  await s.query('alter table ripresa.tasks add column e17_bucket int');
+  expect((await s.query('select ripresa.migrate_done(2, 1, 0) as status')).rows).toEqual([{ status: 'done' }]);
+  await s.query('commit');
+});
+
 /** A run whose index build waits for an old snapshot and whose client is killed then: the server ends the build. */
 async function killedBuild(db: TestDb, bundle: string): Promise<void> {
   const old = await db.session();
