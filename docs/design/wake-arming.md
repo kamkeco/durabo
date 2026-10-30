@@ -901,3 +901,13 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
    finds until the call returns, and claims skip that row meanwhile. No lock-free read tells a
    locked row from an unlocked one; `FOR SHARE` would conflict with claims all the same. Fine
    unless (9) shows claims skipping rows because of it.
+4. **Assignments at SERIALIZABLE** (open, found in round 5). Two SERIALIZABLE transactions that
+   each give a new name a shard at once (`put_queue`, a first enqueue into a new queue,
+   `queue_channels`) read the latest assignments, where each other's row goes: one of the two
+   fails at commit with `40001`, every time (30 of 30 pairs of `put_queue` on PostgreSQL 17; on
+   `main` before round 4, 0 of 30). The lookup by name and the insert alone don't conflict; the
+   read of the 63 latest does (20 of 20 pairs with that read alone). It costs a retry, which a SERIALIZABLE
+   application makes for any `40001`, and a worker's `queue_channels` is asked again after its
+   reconnect back-off (7, step 0). Options: accept and document it; or assign by the turn alone
+   under SERIALIZABLE (no read, the assignment key still keeping concurrent ones apart), so
+   holes left by rolled-back turns aren't filled there.
