@@ -144,9 +144,10 @@ test.describe('retention', () => {
                    select 'warm-' || lpad(g::text, 4, '0'), 86400000, ripresa.now(), ripresa.now()
                    from generate_series(1, 1000) as g`);
     await e.query(`insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry,
-                     enqueued_at, root_id, epoch, finished_at, result)
+                     enqueued_at, root_id, epoch, finished_at, expire_at, result)
                    select x.id, 'warm-' || lpad(x.g::text, 4, '0'), 'job', 'succeeded', ripresa.now(), '{}', 1,
-                     '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms', '{}'
+                     '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms',
+                     ripresa.now() + x.g * interval '1 ms' + interval '1 day', '{}'
                    from (select gen_random_uuid() as id, g from generate_series(1, 1000) as g) as x`);
     let sweeps = 0;
     let last: { next_due_at: Date | null; report: Record<string, Record<string, unknown>> } | undefined;

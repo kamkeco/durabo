@@ -229,7 +229,7 @@ begin
       if v_got then
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
         update ripresa.tasks as t set
-          state = 'failed', finished_at = v_at,
+          state = 'failed', finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms),
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;

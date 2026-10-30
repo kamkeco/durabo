@@ -59,6 +59,12 @@ create table ripresa.tasks (
   enqueued_at timestamptz not null,
   started_at timestamptz,
   finished_at timestamptz,
+  -- When retention may delete the task (E17): finished_at plus its queue's retention_ms at that
+  -- moment (ripresa.add_ms, so it saturates at the profile's last instant), set in the same
+  -- statement as finished_at by every final transition and cleared by whatever takes the task out
+  -- of its final state (resume). A later change of the queue's retention applies to tasks that
+  -- finish afterwards (contract section 8, Retention).
+  expire_at timestamptz,
   -- Deadlines on the database clock. start_deadline_at is cleared by the first claim.
   start_deadline_at timestamptz,
   total_deadline_at timestamptz,

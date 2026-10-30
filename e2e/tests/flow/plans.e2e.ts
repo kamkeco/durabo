@@ -204,7 +204,7 @@ test('the flow job visits at most 100 removed limits, 100 limits holding tasks a
   // k1500 nor the 101st removed limit, 19 more reach both.
   await s.query(`insert into ripresa.flow_free (key_id) select k.id from ripresa.flow_keys as k, generate_series(1, 2)
                  where k.queue = 'q' and k.key = 'k1500'`);
-  await s.query(`update ripresa.tasks set state = 'succeeded', finished_at = ${AT}, worker_id = null, lease_token = null
+  await s.query(`update ripresa.tasks set state = 'succeeded', finished_at = ${AT}, expire_at = ${AT} + interval '7 days', worker_id = null, lease_token = null
                  where id = any (array(select ${id(11, 'g')} from generate_series(1, 2000) as g))`);
   const left = async () => (await s.query(`select (select count(*)::int from ripresa.flow_removed) as removed,
     (select state from ripresa.tasks where id = ${id(13, '1500')}) as stranded`)).rows[0];
