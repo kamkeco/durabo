@@ -202,6 +202,16 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   query timeout, `statement_timeout`, `idle_in_transaction_session_timeout` and TCP keepalives, all
   below `lease / 3` for workers. node-postgres measures connect and query timeouts in milliseconds,
   with no 2 s floor; Node can set only the keepalive idle time, not the probe count or TCP user timeout.
+- **The password goes in the URL** (or in `PGPASSWORD` or `~/.pgpass`, which node-postgres reads when
+  the URL has none). The URL names the server, database, user and password, and node-postgres takes
+  its values over the same settings in `connect({ pg })`, even ones the URL leaves out, so `connect`
+  refuses `host`, `port`, `database`, `user` and `password` there (`ValueProfileError`; the
+  `PgSettings` type leaves them out). A `password` callback couldn't work in any case: the lease
+  thread renews over its own connection in a worker thread, a function can't cross threads (other
+  function-valued settings, `types` and `stream` are dropped there, with a warning), and without the
+  password the lease thread renews nothing, so every claim would lose its lease. Every connection,
+  the lease thread's included, reconnects with the same password: credentials that expire while the
+  worker runs, such as cloud IAM tokens, aren't supported yet.
 - At most 1,000 handlers and 1,000 task types per worker: the engine's batch limits.
 
 ## Logging
@@ -230,8 +240,8 @@ quote whatever your code put in it.
   (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
   code starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops
   them. Neither is what runs after a listener or the `logger` has returned (a promise it left, a
-  timer), nor node-postgres's own callbacks in the `pg` options (a `password` function, type parsers,
-  TLS callbacks), which run inside the SDK's database calls.
+  timer), nor node-postgres's own callbacks in the `pg` options (type parsers, TLS callbacks), which
+  run inside the SDK's database calls.
 
 ## Development
 

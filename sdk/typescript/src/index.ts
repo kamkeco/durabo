@@ -6,8 +6,8 @@
 //   await app.worker({ concurrency: 16 }).run();               // until SIGTERM or SIGINT
 
 export {
-  App, type AppOptions, type Codec, connect, type Deadlines, type EnqueueItem, type EnqueueOptions, type Handler, type Queryable,
-  type TaskHandle, type TaskOptions, type TaskRef,
+  App, type AppOptions, type Codec, connect, type Deadlines, type EnqueueItem, type EnqueueOptions, type Handler, type PgSettings,
+  type Queryable, type TaskHandle, type TaskOptions, type TaskRef,
 } from './app.ts';
 export { Context, type SleepOptions, type StepCall, type StepOptions, type StepRetry } from './context.ts';
 export { registerError } from './step-errors.ts';

@@ -1,6 +1,6 @@
 // Producer scenarios for the e2e tests; each prints one JSON line last.
 //
-//   node producer.ts rollback|commit|profile|shapes|sqlstates|many|results|migrate
+//   node producer.ts rollback|commit|profile|shapes|sqlstates|many|results|migrate|url-settings
 
 import pg from 'pg';
 
@@ -226,6 +226,28 @@ async function quoted(): Promise<void> {
   }
 }
 
+/**
+ * The URL's own settings in `pg` (README, Connections): connect refuses each, before any connection.
+ * Also prints the password node-postgres itself would use for `pg.password` under a URL without one.
+ */
+async function urlSettings(): Promise<void> {
+  const url = new URL(app.url);
+  url.password = '';
+  const bare = url.toString();
+  const cases: Array<[string, unknown]> = [['password', () => 'secret'], ['password', 'secret'], ['user', 'u'], ['host', 'h'], ['port', 5432], ['database', 'd']];
+  const refused: Array<{ key: string; name: string; message: string }> = [];
+  for (const [key, value] of cases) {
+    try {
+      connect({ url: bare, pg: { [key]: value } as never });
+      refused.push({ key, name: 'accepted', message: '' });
+    } catch (err) {
+      refused.push({ key, ...failure(err) });
+    }
+  }
+  const plain = new pg.Client({ connectionString: bare, password: 'secret' }) as unknown as { connectionParameters: { password: unknown } };
+  out({ refused, nodePostgresPassword: plain.connectionParameters.password ?? null });
+}
+
 const commands: Record<string, () => Promise<void>> = {
   quoted,
   rollback: () => inTransaction('rollback'),
@@ -236,6 +258,7 @@ const commands: Record<string, () => Promise<void>> = {
   many,
   results,
   migrate,
+  'url-settings': urlSettings,
 };
 const run = command === undefined ? undefined : commands[command];
 if (run === undefined) {

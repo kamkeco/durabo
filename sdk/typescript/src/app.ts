@@ -77,15 +77,24 @@ export interface EnqueueItem<R> {
   readonly __result?: R;
 }
 
+/**
+ * What the URL says: node-postgres takes the URL's value over the same setting in `pg`, even one the
+ * URL leaves out (a URL without a password gives none), so the App refuses them in `pg`.
+ */
+const URL_SETTINGS = ['host', 'port', 'database', 'user', 'password'] as const;
+
+/** Extra node-postgres settings for every connection: not the URL's (see URL_SETTINGS). */
+export type PgSettings = Omit<pg.ClientConfig, 'connectionString' | (typeof URL_SETTINGS)[number]>;
+
 export interface AppOptions {
-  /** PostgreSQL URL. Default: RIPRESA_DSN, then DATABASE_URL. */
+  /** PostgreSQL URL, with the server, database, user and password. Default: RIPRESA_DSN, then DATABASE_URL. */
   readonly url?: string;
   /** Where log records go. Default: a ConsoleLogger on stderr. */
   readonly logger?: Logger;
   /** Connections in the producer pool. Default 4. */
   readonly poolSize?: number;
-  /** Extra node-postgres settings for every connection (ssl, password...). */
-  readonly pg?: Omit<pg.ClientConfig, 'connectionString'>;
+  /** Extra node-postgres settings for every connection (ssl, keepAlive...); the URL's own are refused. */
+  readonly pg?: PgSettings;
 }
 
 /** A task type: `enqueue(payload)` is type-checked against the handler's payload type. */
@@ -172,7 +181,7 @@ export class TaskRef<R> {
 export class App {
   readonly url: string;
   readonly logger: Logger;
-  readonly pgConfig: Omit<pg.ClientConfig, 'connectionString'>;
+  readonly pgConfig: PgSettings;
   readonly tasks = new Map<string, TaskHandle<never, unknown>>();
   readonly #poolSize: number;
   /**
@@ -188,6 +197,9 @@ export class App {
     this.url = resolveUrl(opts.url);
     this.logger = opts.logger ?? new ConsoleLogger();
     this.pgConfig = opts.pg ?? {};
+    for (const key of URL_SETTINGS) {
+      if ((this.pgConfig as Record<string, unknown>)[key] !== undefined) throw new ValueProfileError(`pg.${key}`, urlSetting(key));
+    }
     this.#poolSize = checkInt('poolSize', opts.poolSize ?? 4, 1, 100);
     this.#log = userLogger(childLogger(this.logger, 'client'), asUserCode);
   }
@@ -310,6 +322,16 @@ function enqueueOptions(task: TaskHandle<never, unknown> | TaskHandle<any, any>,
   const deadlines = o.deadlines ?? task.options.deadlines;
   if (deadlines !== undefined) out.deadlines = deadlinesJson('options.deadlines', deadlines);
   return out;
+}
+
+/** Why `pg` can't carry one of the URL's settings, and what to do instead. */
+function urlSetting(key: (typeof URL_SETTINGS)[number]): string {
+  const ignored = `node-postgres takes the URL's ${key} over this setting, even when the URL has none`;
+  if (key !== 'password') return `${ignored}: give it in the URL`;
+  return (
+    `${ignored}, and a callback couldn't reach the lease thread's connection (a function can't cross threads): ` +
+    'give the password in the URL, or in PGPASSWORD or ~/.pgpass, which node-postgres reads when the URL has none'
+  );
 }
 
 /** Creates an App: `const app = connect(process.env.DATABASE_URL)`. */
