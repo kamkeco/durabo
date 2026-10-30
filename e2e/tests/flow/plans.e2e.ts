@@ -112,12 +112,25 @@ test("the flow job plans every statement as index probes over grown tables, in e
 
 // Like the hot-path jobs (maintenance/idle.e2e.ts), the flow job plans its statements once per
 // session (plan_cache_mode = force_generic_plan on tick_flow): with custom plans, which tick's
-// planner settings make look cheaper, every call planned them all again.
-test('the flow job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not', { timeout: 120_000 }, async ({ db }) => {
+// planner settings make look cheaper, every call planned them all again. And, like them, an idle
+// call writes nothing, so it takes no transaction id (review round 2, N4): its cursors are read
+// without a lock and written only when they move.
+test('the flow job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not, and takes no transaction id', { timeout: 120_000 }, async ({ db }) => {
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1, "max_outstanding": 100}')`);
   await tasks(s, 1, 2_000, 'q', {});
+  // Limits the idle job visits and can do nothing for: a removed one whose holder is a running
+  // task's (series 2, task 1), and one lowered from 2 to 1 while two tasks ran (tasks 2 and 3),
+  // which owes a slot, has no token and holds a task (series 3).
+  await tasks(s, 2, 3, 'q', { state: "'running'", epoch: '1', worker_id: 'gen_random_uuid()', lease_token: 'gen_random_uuid()', flow_held: 'true' });
+  await s.query(`insert into ripresa.flow_removed (key_id) values (999999)`);
+  await s.query(`insert into ripresa.flow_keys (queue, key, max_running, keep_slots, created_at, updated_at) values ('q', 'full', 1, false, ${AT}, ${AT})`);
+  const full = "(select k.id from ripresa.flow_keys as k where k.key = 'full')";
+  await s.query(`insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
+                 select case when g = 1 then 999999 else ${full} end, g, ${id(2, 'g')}, 1, ${AT} from generate_series(1, 3) as g`);
+  await s.query(`insert into ripresa.flow_owed (key_id) select ${full}`);
+  await tasks(s, 3, 1, 'q', { state: "'held'", flow_key: "'full'", held_by: full });
   await s.query('vacuum analyze ripresa.tasks');
   for (const setting of ['jit = off', 'enable_seqscan = off', 'enable_bitmapscan = off', 'enable_sort = off']) await s.query(`set ${setting}`);
   const sql = `select ripresa.tick_flow(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
@@ -131,6 +144,11 @@ test('the flow job plans its statements once: after warming up, its idle call co
   const generic = await measure();
   record({ test: 'idle flow job, default and generic plans', auto, generic });
   expect(auto).toBe(generic);
+  await s.query('begin');
+  await s.query(sql);
+  const { rows } = await s.query('select txid_current_if_assigned() as xid');
+  await s.query('rollback');
+  expect(rows).toEqual([{ xid: null }]);
 });
 
 // Review round 2, N1 and its follow-up 2: limits that give the job nothing to do, removed limits

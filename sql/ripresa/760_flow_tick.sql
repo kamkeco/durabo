@@ -218,7 +218,10 @@ begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
   end if;
-  select s.after_key into v_after from ripresa.flow_sweep as s where s.one for update;
+  -- Read without a lock: tick_lock(40) serialises the job, and a row lock would take a transaction
+  -- id and write WAL on every call, idle or not (review N4). The cursors are written only when
+  -- they move.
+  select s.after_key into v_after from ripresa.flow_sweep as s where s.one;
   -- Debts first, so the visit doesn't take a token beside one for room.
   v_paid := ripresa.flow_pay_debts(500);
   loop
