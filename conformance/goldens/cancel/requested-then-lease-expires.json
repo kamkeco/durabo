@@ -1,0 +1,33 @@
+{
+  "scenario": "cancel/requested-then-lease-expires",
+  "tasks": {
+    "t1": {
+      "state": "cancelled",
+      "epoch": 1,
+      "cancel_requested": true,
+      "payload": {"order":42},
+      "result": null,
+      "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "cancel requested while running",
+        "running → cancelled"
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"12A"}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"}
+      ]
+    }
+  }
+}

@@ -1,0 +1,56 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/malformed-stored-values",
+  "title": "stored values outside the value profile are quarantined as undecodable, one task at a time, and the healthy task claimed in the same batch finishes",
+  "description": "The suite writes values the engine refuses straight into the rows (corrupt): payloads with an integer beyond 2^53 − 1 and with a fraction beyond it that a double rounds back into range, a step checkpoint holding such an integer, and one with no envelope. One claim takes them all with a healthy task. An SDK decodes a stored value exactly or not at all (contract section 6, item 14; review F10 and F12): each malformed task is quarantined as undecodable_checkpoint, naming no value, and the healthy one completes.",
+  "guarantees": ["codec", "T21"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "worker": { "concurrency": 5 },
+  "handlers": {
+    "echo-payload": [{ "op": "complete", "echo": "payload" }],
+    "echo-steps": [
+      { "op": "step", "name": "reserve", "returns": 1 },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": {
+    "t-big": { "queue": "q", "task": "echo-payload", "payload": { "n": 1 } },
+    "t-frac": { "queue": "q", "task": "echo-payload", "payload": { "n": 1 } },
+    "t-cp": { "queue": "q", "task": "echo-steps", "payload": null },
+    "t-env": { "queue": "q", "task": "echo-steps", "payload": null },
+    "t-ok": { "queue": "q", "task": "echo-payload", "payload": { "n": 9007199254740991, "m": -9007199254740991, "f": 0.5 } }
+  },
+  "script": [
+    { "do": "enqueue", "task": "t-big", "via": "suite" },
+    { "do": "corrupt", "task": "t-big", "payload": "{\"n\": 9007199254740993}" },
+    { "do": "enqueue", "task": "t-frac", "via": "suite" },
+    { "do": "corrupt", "task": "t-frac", "payload": "{\"n\": 9007199254740991.4}" },
+    { "do": "enqueue", "task": "t-cp", "via": "suite" },
+    { "do": "corrupt", "task": "t-cp", "checkpoint": { "seq": 0, "kind": "step", "name": "reserve", "value": "{\"ok\": -9007199254740993}" } },
+    { "do": "enqueue", "task": "t-env", "via": "suite" },
+    { "do": "corrupt", "task": "t-env", "checkpoint": { "seq": 0, "kind": "step", "name": "reserve", "value": "{\"neither\": 1}" } },
+    { "do": "enqueue", "task": "t-ok", "via": "suite" },
+    { "do": "start", "runner": "A" },
+    { "do": "await_state", "task": "t-ok", "state": "succeeded" },
+    { "do": "await_state", "task": "t-big", "state": "quarantined" },
+    { "do": "await_state", "task": "t-frac", "state": "quarantined" },
+    { "do": "await_state", "task": "t-cp", "state": "quarantined" },
+    { "do": "await_state", "task": "t-env", "state": "quarantined" }
+  ],
+  "expect": {
+    "t-big": { "state": "quarantined", "epoch": 1, "attempts": ["quarantined"], "error": { "type": "undecodable_checkpoint" }, "payload": { "n": { "$int": "9007199254740993" } } },
+    "t-frac": { "state": "quarantined", "epoch": 1, "attempts": ["quarantined"], "error": { "type": "undecodable_checkpoint" }, "payload": { "n": { "$float": "9007199254740991.4" } } },
+    "t-cp": {
+      "state": "quarantined", "epoch": 1, "attempts": ["quarantined"], "error": { "type": "undecodable_checkpoint" },
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "$int": "-9007199254740993" } } }],
+      "effects": { "reserve": 0 }
+    },
+    "t-env": {
+      "state": "quarantined", "epoch": 1, "attempts": ["quarantined"], "error": { "type": "undecodable_checkpoint" },
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "reserve", "value": { "neither": 1 } }],
+      "effects": { "reserve": 0 }
+    },
+    "t-ok": { "state": "succeeded", "epoch": 1, "result": { "n": 9007199254740991, "m": -9007199254740991, "f": 0.5 } }
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/unicode",
+  "title": "Unicode text, written literally and as escapes, survives enqueue, checkpoint, replay by another worker and result, byte for byte",
+  "description": "Precomposed and decomposed forms must stay distinct (no normalization), characters outside the Basic Multilingual Plane must survive as one character whether written literally or as a surrogate-pair escape, and JSON escapes must decode the same in every codec. Keys are Unicode too.",
+  "guarantees": ["codec", "T21"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "copy ✓ ñ",
+        "returns": {
+          "precomposed": "caf\u00e9",
+          "decomposed": "cafe\u0301",
+          "emoji": "😀",
+          "emoji_escaped": "\ud83d\ude00",
+          "astral_math": "𝔘𝔫𝔦𝔠𝔬𝔡𝔢",
+          "separators": "a\u2028b\u2029c",
+          "escapes": "\"quoted\" \\ back/slash \b\f\n\r\t",
+          "controls": "\u0001\u001f\u007f",
+          "bidi": "עברית and العربية",
+          "cjk": "日本語のテキスト",
+          "bom_inside": "\ufeffstart",
+          "max_bmp": "\uffff",
+          "max_code_point": "\udbff\udfff",
+          "empty": "",
+          "ключ": "значение"
+        }
+      },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "precomposed": "caf\u00e9",
+        "decomposed": "cafe\u0301",
+        "emoji": "😀",
+        "emoji_escaped": "\ud83d\ude00",
+        "astral_math": "𝔘𝔫𝔦𝔠𝔬𝔡𝔢",
+        "separators": "a\u2028b\u2029c",
+        "escapes": "\"quoted\" \\ back/slash \b\f\n\r\t",
+        "controls": "\u0001\u001f\u007f",
+        "bidi": "עברית and العربية",
+        "cjk": "日本語のテキスト",
+        "bom_inside": "\ufeffstart",
+        "max_bmp": "\uffff",
+        "max_code_point": "\udbff\udfff",
+        "empty": "",
+        "ключ": "значение"
+      }
+    },
+    "t-nul": { "queue": "q", "task": "job", "payload": { "text": "a\u0000b" } },
+    "t-lone-surrogate": { "queue": "q", "task": "job", "payload": { "text": "\ud800" } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-nul", "expect": { "rejected": "value_profile" } },
+    { "do": "enqueue", "task": "t-lone-surrogate", "expect": { "rejected": "value_profile" } },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_checkpoint", "op": 0 },
+    { "do": "kill", "runner": "A" },
+    { "do": "advance_clock", "ms": 30001 },
+    { "do": "tick" },
+    { "do": "advance_clock", "ms": 600000 },
+    { "do": "tick" },
+    { "do": "start", "runner": "B" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "payload": {
+        "precomposed": "caf\u00e9",
+        "decomposed": "cafe\u0301",
+        "emoji": "\ud83d\ude00",
+        "emoji_escaped": "😀",
+        "astral_math": "𝔘𝔫𝔦𝔠𝔬𝔡𝔢",
+        "separators": "a\u2028b\u2029c",
+        "escapes": "\"quoted\" \\ back/slash \b\f\n\r\t",
+        "controls": "\u0001\u001f\u007f",
+        "bidi": "עברית and العربية",
+        "cjk": "日本語のテキスト",
+        "bom_inside": "\ufeffstart",
+        "max_bmp": "\uffff",
+        "max_code_point": "\udbff\udfff",
+        "empty": "",
+        "ключ": "значение"
+      },
+      "attempts": ["lost", "succeeded"],
+      "effects": { "copy ✓ ñ": 1 }
+    },
+    "t-nul": { "state": "never enqueued" },
+    "t-lone-surrogate": { "state": "never enqueued" }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}

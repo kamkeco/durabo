@@ -1,0 +1,56 @@
+{
+  "scenario": "sleep/resumed-before-wake-time",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 3,
+      "failures": 0,
+      "payload": {"order":42},
+      "result": {"charge":4200,"reserve":{"seat":"12A"}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → cancelled, cancel requested",
+        "cancelled → ready",
+        "ready → running (attempt 2)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 3)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"suspended"},
+        {"attempt":3,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"12A"}},"attempt":1},
+        {"seq":1,"kind":"sleep","name":"cool-off","value":{"wake_at":"2030-01-01T00:00:10.000000Z"},"attempt":1},
+        {"seq":2,"kind":"step","name":"charge","value":{"ok":4200},"attempt":3}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1},
+        {"step":"charge","op":2,"attempt":3}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"},
+        {"call":"cancel","args":{"options":{}},"result":"cancelled"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
+        {"call":"sleep","lease":"t1@1","args":{"delay_ms":10000,"name":"cool-off","seq":1},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t1@2","args":{"delay_ms":10000,"name":"cool-off","seq":1},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@3"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@3","args":{"kind":"step","name":"charge","seq":2,"value":{"ok":4200}},"result":"stored"},
+        {"call":"complete","lease":"t1@3","args":{"result":{"charge":4200,"reserve":{"seat":"12A"}}},"result":"ok"}
+      ]
+    }
+  }
+}

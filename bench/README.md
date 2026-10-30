@@ -56,7 +56,7 @@ On the shared dev machine:
 | `enqueue.py` | `enqueue` (with and without an idempotency key) and `enqueue_many` (batches of 10, 100, 1,000) on 1 and 8 connections | 2,000 calls | 1 min |
 | `tick.py` | an idle tick (empty, and over 100k ready, 20k scheduled for tomorrow, 20k finished), and ticks over promote, reap and retention backlogs until each queue is clear | 100k | 2 to 5 min |
 | `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 40 s |
-| `wake.py` | wake-up latency: a stub until the notification branch (E07) merges; its docstring is the plan | | |
+| `wake.py` | wake arming (E07): enqueue-to-claim latency with 1 and 8 idle workers, armed and always-notified; enqueue throughput with wake-ups off, arming and always-notify (one task, `enqueue_many(1000)`); advisory-lock contention on one shard; the deferred decision's cost per task; an idle queue beside a busy one; checks over locked rows and the rollback-to-claim latency | 200 wake-ups per shape, 6 rounds per mode | 20 min |
 | `gate.py` | the CI regression gate (below) | 2k and 100k pending | 20 to 40 s |
 
 The times grow with the machine's load: a run that's cut short (Ctrl-C or SIGTERM) still drops

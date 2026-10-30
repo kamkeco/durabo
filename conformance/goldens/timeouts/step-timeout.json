@@ -1,0 +1,78 @@
+{
+  "scenario": "timeouts/step-timeout",
+  "tasks": {
+    "t-caught": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": {"after":1},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"slow","value":{"error":{"type":"step_timeout"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"after","value":{"ok":1},"attempt":1}
+      ],
+      "effects": [
+        {"step":"slow","op":0,"attempt":1},
+        {"step":"after","op":1,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"caught"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-caught@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"slow","seq":0,"value":{"error":{"type":"step_timeout"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"after","seq":1,"value":{"ok":1}},"result":"stored"},
+        {"call":"complete","lease":"t-caught@1","args":{"result":{"after":1}},"result":"ok"}
+      ]
+    },
+    "t-uncaught": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": null,
+      "result": {"slow":"done"},
+      "error": {"type":"step_timeout"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"type":"step_timeout"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"slow","value":{"ok":"done"},"attempt":2}
+      ],
+      "effects": [
+        {"step":"slow","op":0,"attempt":1},
+        {"step":"slow","op":0,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"uncaught"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-uncaught@1"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t-uncaught@1","args":{"error":{"type":"step_timeout"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-uncaught@2"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t-uncaught@2","args":{"kind":"step","name":"slow","seq":0,"value":{"ok":"done"}},"result":"stored"},
+        {"call":"complete","lease":"t-uncaught@2","args":{"result":{"slow":"done"}},"result":"ok"}
+      ]
+    }
+  }
+}

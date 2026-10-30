@@ -1,0 +1,33 @@
+{
+  "scenario": "codec/integers",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "payload": {"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0},
+      "result": {"copy":{"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0}},
+      "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},
+      "attempts": [
+        {"attempt":1,"outcome":"lost","error":{"message":"the lease expired before the attempt finished","type":"lease_expired"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"copy","value":{"ok":{"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"copy","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"copy","seq":0,"value":{"ok":{"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0}}},"result":"stored"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"copy":{"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0}}},"result":"ok"}
+      ]
+    }
+  }
+}

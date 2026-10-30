@@ -1,0 +1,45 @@
+{
+  "scenario": "retries/caught-step-failure",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": null,
+      "result": {"create":{"customer":7}},
+      "error": {"message":"try again","type":"Flaky"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again","type":"Flaky"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"lookup","value":{"error":{"message":"no such customer","type":"NotFound"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"create","value":{"ok":{"customer":7}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"lookup","op":0,"attempt":1},
+        {"step":"create","op":1,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"retry":{"delay_ms":0,"kind":"fixed"}},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"lookup","seq":0,"value":{"error":{"message":"no such customer","type":"NotFound"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"create","seq":1,"value":{"ok":{"customer":7}}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"create":{"customer":7}}},"result":"ok"}
+      ]
+    }
+  }
+}
