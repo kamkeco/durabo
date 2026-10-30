@@ -385,7 +385,12 @@ class Listener:
         llog.info("owed handovers sent on %s (to covered workers on %s)", ",".join(owed), ",".join(handed) or "none")
 
     def owed_due(self) -> float | None:
-        return self._owed_due if any(s.owed for s in self.shards.values()) else None
+        """When the owed handovers are next tried: None while nothing is owed, or while no session can
+        pay them (the next session does, once connected), as ``ping_due``. A due in the claim loop's
+        wait is one ``pay`` acts on."""
+        if self.conn is None or not any(s.owed for s in self.shards.values()):
+            return None
+        return self._owed_due
 
     def _owed_back_off(self) -> None:
         self._owed_delay = random.uniform(0.005, 0.02) if not self._owed_delay else min(1.0, self._owed_delay * 2)
@@ -461,7 +466,7 @@ class Listener:
             return
         now = time.monotonic()
         if self._ping_sent is not None:
-            if now - self._ping_sent > PING_TIMEOUT:
+            if now - self._ping_sent >= PING_TIMEOUT:
                 self._ping_sent = None
                 await self.lose(ListenerSilent(f"its ping wasn't heard within {PING_TIMEOUT:g} s"), "health ping")
             return

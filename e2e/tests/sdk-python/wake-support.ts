@@ -1,0 +1,71 @@
+// Helpers for the Python worker's wake-up tests (wake.e2e.ts, wake-faults.e2e.ts): queues on
+// distinct shards, the listener's backend from the worker's log, and the wake keys a backend holds,
+// read from pg_locks: shard s's arm is the advisory key (lock_space(), 1000 + s), held exclusively,
+// its cover (lock_space(), 1100 + s), held shared.
+
+import type { FxEntry, TestDb } from '../../fixtures/index.ts';
+import { expect } from '../../fixtures/index.ts';
+import type { ManagedProcess } from '../../support/processes.ts';
+import { waitUntil } from '../../support/wait.ts';
+import { shardOf, wakeChannels } from '../notify/helpers.ts';
+import { taskRow, waitForEffect } from './support.ts';
+
+/** An idle worker that polls every 30 s: a task that starts within a second or two was woken. */
+export const IDLE = ['--poll', '30', '--lease', '10', '--concurrency', '2', '--debug'];
+
+/** Queue names on `count` distinct shards, with their channels. */
+export async function onShards(db: TestDb, count: number): Promise<{ queue: string; channel: string; shard: number }[]> {
+  const names = Array.from({ length: 64 }, (_, i) => `wq-${i}`);
+  const map = await wakeChannels(db, names);
+  const picked: { queue: string; channel: string; shard: number }[] = [];
+  for (const queue of names) {
+    const channel = map.get(queue) ?? '';
+    if (picked.length < count && !picked.some((p) => p.channel === channel)) picked.push({ queue, channel, shard: shardOf(channel) ?? -1 });
+  }
+  expect(picked).toHaveLength(count);
+  return picked;
+}
+
+const LISTENING = /ripresa\.listener: listening for wake-ups on \S+, backend pid (\d+)/;
+
+/** The listener backend's PID, from the worker's latest "listening" line (after `after`). */
+export async function listenerPid(worker: ManagedProcess, after = 0): Promise<number> {
+  const line = await worker.waitForLine(LISTENING, { timeoutMs: 20_000, after });
+  return Number(line.match[1]);
+}
+
+/** The PID of the worker's current listener backend, from its last "listening" line. */
+export function latestPid(worker: ManagedProcess): number {
+  const found = [...worker.output().matchAll(new RegExp(LISTENING.source, 'g'))].at(-1);
+  return Number(found?.[1] ?? 0);
+}
+
+/** How many sessions the worker's listener has opened so far ("listening" lines). */
+export function sessions(worker: ManagedProcess): number {
+  return [...worker.output().matchAll(new RegExp(LISTENING.source, 'g'))].length;
+}
+
+/** The wake keys a backend holds, as "arm <s>" or "cover <s>". */
+export async function keys(db: TestDb, pid: number): Promise<string[]> {
+  const rows = await db.query<{ objid: number; mode: string }>(
+    "select objid::int as objid, mode from pg_locks where locktype = 'advisory' and pid = $1 and classid = ripresa.lock_space()::oid and granted order by objid",
+    [pid],
+  );
+  return rows.map((r) => (r.objid >= 1100 ? `cover ${r.objid - 1100}` : `arm ${r.objid - 1000}`));
+}
+
+export async function holds(db: TestDb, pid: number, key: string, what: string): Promise<void> {
+  await waitUntil(async () => ((await keys(db, pid)).includes(key) ? true : undefined), `${what} holding ${key}`, { timeoutMs: 20_000, intervalMs: 20 });
+}
+
+/** Milliseconds from the task's enqueue to its handler's first line, both by the database's clock. */
+export async function wokenIn(db: TestDb, fx: Parameters<typeof waitForEffect>[0], id: string): Promise<number> {
+  const started = await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+  const row = (await taskRow(db, id)) as unknown as { enqueued_at: string };
+  return started.at.getTime() - new Date(row.enqueued_at).getTime();
+}
+
+/** What `wake_awaits` recorded: how late each of its awaits returned, and the worker's CPU in cores. */
+export function awaitsOf(entry: FxEntry): { late_ms: number[]; cores: number } {
+  return entry.detail as { late_ms: number[]; cores: number };
+}

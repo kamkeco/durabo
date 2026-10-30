@@ -548,9 +548,13 @@ class Worker:
             lst.sleep(channel)
 
     async def _wait_any(self, lst: Listener, timeout: float) -> None:
-        """Waits up to ``timeout`` for a freed slot (or a stop) or the listener's event."""
+        """Waits up to ``timeout`` for a freed slot (or a stop) or the listener's event. It yields to
+        the event loop even when nothing waits, so no pass of the claim loop runs without letting the
+        handlers, the stop request and the SDK's own tasks in; each due in ``timeout`` is one the
+        loop then acts on, so a due in the past is cleared or moved, never waited on again."""
         assert self._wake is not None
         if self._wake.is_set() or lst.event.is_set() or timeout <= 0:
+            await asyncio.sleep(0)
             return
         waits = [asyncio.ensure_future(self._wake.wait()), asyncio.ensure_future(lst.event.wait())]
         try:
