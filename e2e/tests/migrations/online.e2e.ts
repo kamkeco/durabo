@@ -98,17 +98,20 @@ class Workload {
           this.calls.push({ at, kind: 'hello', ms: performance.now() - t });
           t = performance.now();
           at = Date.now();
-          const { rows } = await c.query<{ task_id: string; epoch: string; lease_token: string }>(
+          const { rows } = await c.query<{ task_id: string | null; epoch: string; lease_token: string }>(
             'select task_id, epoch, lease_token from ripresa_v1.claim($1, $2, $3::jsonb, 5, 30000)',
             [id, 'e17', CAPS],
           );
           this.calls.push({ at, kind: 'claim', ms: performance.now() - t });
-          for (const row of rows) {
+          // A row without a task is the give-up row (contract section 5, claim): the claim stopped at
+          // its bound of 100 heads it couldn't take, here rows a batch step holds, with nothing claimed.
+          const claimed = rows.filter((row): row is { task_id: string; epoch: string; lease_token: string } => row.task_id !== null);
+          for (const row of claimed) {
             const { rows: done } = await c.query<{ status: string }>("select ripresa_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
             if (done[0]?.status !== 'ok') this.errors.push(`complete: ${done[0]?.status}`);
             this.completed.push(row.task_id);
           }
-          if (rows.length === 0) await sleep(20);
+          if (claimed.length === 0) await sleep(20);
         } catch (error) {
           this.failed('worker', error);
         }
