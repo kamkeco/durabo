@@ -39,6 +39,8 @@ create table ripresa.flow_establish (
   c_own_done boolean not null default false,
   started_at timestamptz not null
 );
+-- The order the flow job steps the passes in: the oldest first.
+create index flow_establish_started on ripresa.flow_establish (started_at, queue);
 
 -- Marks the tasks p_ids of p_queue counted that are outstanding, not running and not counted yet,
 -- skipping rows another transaction holds, and adds them to the count. Returns how many.
@@ -213,13 +215,15 @@ begin
 end $$;
 
 -- The flow job's part (760_flow_tick.sql): a step of the pass of each queue being established, up
--- to 10 queues a tick, oldest first, each row taken without waiting (put_queue may hold it).
--- Returns the tasks counted, the passes finished, and whether any pass is left.
+-- to 10 queues a tick, oldest first (by started_at, which put_queue setting the limit again moves
+-- to the back), each row taken without waiting (put_queue may hold it). Returns the tasks counted,
+-- the passes finished, and whether any pass is left.
 create function ripresa.flow_establish_run(out o_counted int, out o_established int, out o_more boolean)
 language plpgsql
 as $$
 declare
-  v_queue text;
+  v_queue text := '';
+  v_at timestamptz := '-infinity';
   v_max bigint;
   r record;
 begin
@@ -227,8 +231,9 @@ begin
   o_established := 0;
   o_more := false;
   for i in 1 .. 10 loop
-    select f.queue into v_queue from ripresa.flow_establish as f
-    where f.queue > coalesce(v_queue, '') order by f.queue limit 1 for update skip locked;
+    select f.started_at, f.queue into v_at, v_queue from ripresa.flow_establish as f
+    where (f.started_at, f.queue) > (v_at, v_queue) order by f.started_at, f.queue limit 1
+    for update skip locked;
     exit when not found;
     select q.max_outstanding into v_max from ripresa.queues as q where q.name = v_queue;
     if v_max is null then

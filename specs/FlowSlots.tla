@@ -23,7 +23,7 @@
 (*     (T03). With no token it could lock (none free, or every free one     *)
 (*     locked by another transaction), or with owed rows left that only     *)
 (*     other transactions hold, a free or a claim paying them, which may    *)
-(*     still roll back (review N2), it parks the task as held (T20). A     *)
+(*     still roll back (review N2), it parks the task as held (T20). A      *)
 (*     transaction pays at most 100 debts and then leaves its task ready    *)
 (*     (review N3): this model's few slots never reach that bound, and its  *)
 (*     effect, debts paid and nothing taken, is the flow job's JobPay. A    *)
@@ -47,7 +47,12 @@
 (*     leaves out interleavings the exit has.                               *)
 (*   sleep or wait (T09, T10): ends the attempt. By default the slot goes   *)
 (*     with it, as on exit; a limit configured to keep slots (Retain) lets  *)
-(*     the task keep it until it runs again or ends.                        *)
+(*     the task keep it until it runs again or ends. Once the limit is      *)
+(*     removed, the flow job's sweep deletes a sleeping task's holder but   *)
+(*     leaves a waiting one's, as it leaves a running one's: the calls that *)
+(*     wake a waiting task (a send, a child's end) lock its row and wait,   *)
+(*     and the sweep never makes a worker's call wait for tick. Its next    *)
+(*     claim drops the holder, or its end frees it.                         *)
 (*   reaper pass (tick): visits every running task whose lease had expired  *)
 (*     when the pass began; skips a row that is locked (SKIP LOCKED), and   *)
 (*     reaps the rest. So the recovery promise is the first *eligible*      *)
@@ -58,10 +63,11 @@
 (*     frees, or while a claim it skipped rolls back, commits a held task   *)
 (*     that the freer couldn't see: this job is what admits it              *)
 (*     (NeverStranded shows the race happens). Once the limit is removed,   *)
-(*     the job also sweeps its tokens and the holders of tasks that aren't  *)
-(*     running, each after the task's row, all SKIP LOCKED. And it pays    *)
-(*     the limit's debts with its tokens, a token and an owed row that no   *)
-(*     transaction holds deleted together (JobPay), as a claim does.        *)
+(*     the job also sweeps its tokens and the holders of tasks that are     *)
+(*     neither running nor waiting, each after the task's row, all SKIP     *)
+(*     LOCKED. And it pays the limit's debts with its tokens, a token and   *)
+(*     an owed row that no transaction holds deleted together (JobPay), as  *)
+(*     a claim does.                                                        *)
 (*   put_queue (an administrator, up to MaxChanges times, one at a time:    *)
 (*     the queue's advisory lock): Lower deletes free tokens, waiting for   *)
 (*     claims that hold them, and owes the rest; its owed rows are          *)
@@ -125,7 +131,7 @@ NoAdmin == [op |-> "none", to |-> 0, tokens |-> {}, holders |-> {}]
 Min(a, b) == IF a < b THEN a ELSE b
 
 VARIABLES
-    state,      \* state[t]: "ready", "held", "running", "sleeping" or "done"
+    state,      \* state[t]: "ready", "held", "running", "sleeping", "waiting" or "done"
     epoch,      \* epoch[t]: claims so far
     lost,       \* lost[t]: lost leases so far
     sleeps,     \* sleeps and waits so far, all tasks together
@@ -158,7 +164,7 @@ vars == <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, 
           leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
 TypeOK ==
-    /\ state \in [Tasks -> {"ready", "held", "running", "sleeping", "done"}]
+    /\ state \in [Tasks -> {"ready", "held", "running", "sleeping", "waiting", "done"}]
     /\ epoch \in [Tasks -> 0..MaxEpoch]
     /\ lost \in [Tasks -> 0..MaxLost]
     /\ sleeps \in 0..MaxSleeps
@@ -420,15 +426,17 @@ CallPayAbort(t) ==
                    pass, todo, eligible, limit, owed, adm, changes, skipped, leakAtEnd, overGrant,
                    waited, paid, orphaned>>
 
-\* ... or suspends it (sleep, wait), keeping the slot only if the limit says so.
+\* ... or suspends it, a sleep or a wait (E06's receive, wait_tasks), keeping
+\* the slot only if the limit says so.
 CallSleep(t) ==
     /\ hpc[t] = "call" /\ state[t] = "running"
     /\ sleeps < MaxSleeps
     /\ sleeps' = sleeps + 1
-    /\ IF Retain
-       THEN /\ state' = [state EXCEPT ![t] = "sleeping"]
-            /\ UNCHANGED <<holder, free, owed, admitted, waited>>
-       ELSE Release(SlotsOf(t), [state EXCEPT ![t] = "sleeping"])
+    /\ \E kind \in {"sleeping", "waiting"} :
+         IF Retain
+         THEN /\ state' = [state EXCEPT ![t] = kind]
+              /\ UNCHANGED <<holder, free, owed, admitted, waited>>
+         ELSE Release(SlotsOf(t), [state EXCEPT ![t] = kind])
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
     /\ UNCHANGED <<epoch, lost, aborts, expired, slotLock, cpc, pass, todo, eligible,
@@ -436,7 +444,7 @@ CallSleep(t) ==
 
 \* The sleep is over (tick promotes it) or the wait is resolved.
 Wake(t) ==
-    /\ state[t] = "sleeping" /\ ~rowLocked[t]
+    /\ state[t] \in {"sleeping", "waiting"} /\ ~rowLocked[t]
     /\ state' = [state EXCEPT ![t] = "ready"]
     /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
                    admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes,
@@ -506,11 +514,13 @@ JobPay ==
                    leakAtEnd, overGrant, waited, paid, orphaned>>
 
 \* The flow job's sweep of a removed limit: the tokens and owed rows no claim
-\* holds, and the holders of tasks that aren't running, each after its task's
-\* row, all SKIP LOCKED.
+\* holds, and the holders of tasks that are neither running nor waiting (the
+\* calls that wake a waiting task lock its row, waiting), each after its
+\* task's row, all SKIP LOCKED.
 Sweep ==
     LET T == {s \in free : slotLock[s] = None}
-        H == {s \in HolderSlots : state[holder[s][1]] # "running" /\ ~rowLocked[holder[s][1]]}
+        H == {s \in HolderSlots : state[holder[s][1]] \notin {"running", "waiting"}
+                                  /\ ~rowLocked[holder[s][1]]}
     IN
     /\ limit = 0 /\ (T \union H # {} \/ OwedFree > 0)
     /\ free' = free \ T
@@ -648,7 +658,7 @@ SlotsOwnedByAttempts ==
            LET t == holder[s][1] IN
            /\ holder[s][2] = epoch[t]
            /\ \/ state[t] = "running"
-              \/ Retain /\ state[t] \in {"sleeping", "ready"}
+              \/ Retain /\ state[t] \in {"sleeping", "waiting", "ready"}
 
 \* I7(3): a pass frees the slot of every expired attempt it could lock.
 EligibleSlotFreedInPass == ~leakAtEnd
@@ -696,6 +706,10 @@ NeverOrphanToken == ~orphaned
 \* claim deletes it).
 NeverKeptPastRemoval ==
     ~(limit = 0 /\ \E s \in HolderSlots : state[holder[s][1]] # "running")
+\* A waiting task kept its slot past the removal of its limit, which the sweep
+\* leaves to its next claim or its end.
+NeverWaitedPastRemoval ==
+    ~(limit = 0 /\ \E s \in HolderSlots : state[holder[s][1]] = "waiting")
 \* A claim parked beside a token it could lock, because the owed rows left
 \* were other transactions' to pay (review N2).
 NeverParkedOnHeldDebt == "debtpark" \notin seen

@@ -87,3 +87,44 @@ for (const k of KINDS) {
     expect(await i7Violations(e.client)).toEqual({});
   });
 }
+
+// The contract's warning (review round 2, follow-up 1; epics/STATUS.md, the coordinator's decision on
+// flow control): a parent that keeps its key's slot while it waits for a child of the same key
+// stalls the key, the child held behind it for good. The next slice of E09 checks for it.
+test("a parent that keeps its key's slot while it waits for a child of the same key stalls the key: the child stays held", async ({ db }) => {
+  const e = await Engine.open(db);
+  await e.putQueue('q', { max_running_per_key: 1, keep_slots_per_key: true });
+  const parent = await e.enqueue('q', 'job', 'parent', { concurrency_key: 'k' });
+  const p = await e.claimOne('q');
+  const child = (await spawn(e, lease(p), 0, 'c', 'job', 'child', { concurrency_key: 'k' })).child_id as string;
+  expect((await waitTasks(e, lease(p), 1, 'w', [child])).status).toBe('waiting');
+  expect(await e.claim('q', { limit: 10 })).toEqual([]);
+  await e.tick();
+  expect(await e.claim('q', { limit: 10 })).toEqual([]);
+  expect(await states(e, [parent, child])).toEqual(['waiting', 'held']);
+  expect(await keyUse(e, 'k')).toEqual({ inUse: 1, held: 1, owed: 0, max: 1 });
+});
+
+// Review round 2, follow-up 3 (FlowSlots' Sweep now models it): once a limit is removed, the flow
+// job sweeps the slot a sleeping task kept, but leaves a waiting task's, whose row the calls that
+// wake it lock and wait for; the waiting task's next claim drops it, and the job forgets the limit.
+test("the flow job sweeps the slot a sleeping task kept of a removed limit, and leaves a waiting task's to its next claim", async ({ db }) => {
+  const e = await Engine.open(db);
+  await e.putQueue('q', { max_running_per_key: 2, keep_slots_per_key: true });
+  const sleeper = await e.enqueue('q', 'job', 'sleeper', { concurrency_key: 'k' });
+  const waiter = await e.enqueue('q', 'job', 'waiter', { concurrency_key: 'k' });
+  const claimed = await e.claim('q', { limit: 2 });
+  const of = (id: string) => lease(claimed.find((c) => c.task_id === id) as never);
+  expect((await e.sleep(of(sleeper), 0, 'nap', { delayMs: 600_000 })).status).toBe('suspended');
+  expect((await receive(e, of(waiter), 0, 'r', 'go')).status).toBe('waiting');
+  const [{ id: key }] = await e.query<{ id: string }>("select id from ripresa.flow_keys where key = 'k'") as [{ id: string }];
+  await e.putQueue('q', { max_running_per_key: null });
+  await e.tick();
+  expect(await e.query('select task_id from ripresa.flow_slots where key_id = $1', [key])).toEqual([{ task_id: waiter }]);
+  expect(await e.query('select 1 from ripresa.flow_removed where key_id = $1', [key])).toHaveLength(1);
+  await send(e, waiter, 'go', 1);
+  expect((await e.claimOne('q')).task_id).toBe(waiter);
+  await e.tick();
+  expect(await e.query('select 1 from ripresa.flow_slots where key_id = $1', [key])).toEqual([]);
+  expect(await e.query('select 1 from ripresa.flow_removed where key_id = $1', [key])).toEqual([]);
+});

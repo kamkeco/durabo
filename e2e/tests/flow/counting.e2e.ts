@@ -94,6 +94,23 @@ test.describe('the admission count', () => {
     expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'other' and counted")).toEqual([{ n: 0 }]);
   });
 
+  test('with more than 10 passes to step, the flow job takes the 10 queues that got their limit first (review round 2, follow-up 4)', async ({ db }) => {
+    const e = await Engine.open(db);
+    // Eleven queues get max_outstanding a second apart, in reverse name order: q11 first, q01 last.
+    for (let i = 11; i >= 1; i--) {
+      const queue = `q${String(i).padStart(2, '0')}`;
+      await e.putQueue(queue, {});
+      await enqueueMany(e, 1, queue);
+      await e.putQueue(queue, { max_outstanding: 100 });
+      await e.advance(1_000);
+    }
+    expect((await e.tick()).report.flow).toMatchObject({ established: 10 });
+    expect(await e.query('select queue from ripresa.flow_establish')).toEqual([{ queue: 'q01' }]);
+    expect((await e.tick()).report.flow).toMatchObject({ established: 1 });
+    expect(await outstanding(e, 'q11')).toBe(1);
+    expect(await outstanding(e, 'q01')).toBe(1);
+  });
+
   test("during the pass's ticks the queue's claims keep taking tasks with no give-up row, and renew and complete don't wait", async ({ db }) => {
     const e = await Engine.open(db);
     await enqueueMany(e, 1_000);

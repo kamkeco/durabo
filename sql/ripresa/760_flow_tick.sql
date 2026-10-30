@@ -44,7 +44,10 @@ end $$;
 -- Deletes rows that removed limits left (flow_removed), without waiting: their tokens and owed rows,
 -- SKIP LOCKED, and the holders of tasks that are neither running nor waiting, each after its task's
 -- row (SKIP LOCKED too: a holder row is only ever locked under its task's row, so nothing waits for
--- this). A running or waiting task's holder is its own transactions' to delete. A removed limit is
+-- this). A running or waiting task's holder is its own transactions' to delete: the calls that end
+-- a running attempt and those that wake a waiting task (a send, a child's end) lock the task's row
+-- and wait, so the sweep, which would hold that lock until tick commits, leaves those tasks alone;
+-- a claim drops a kept holder of a removed limit, and an end frees it. A removed limit is
 -- forgotten once none of its rows remain. A call visits at most 100 removed limits, from where the
 -- last one stopped, and reads at most p_max of their rows (the tokens and owed rows it deletes, the
 -- holders it looks at), so removed limits whose holders are live are each visited once a round of

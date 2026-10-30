@@ -123,6 +123,7 @@ checks=(
   "FlowSlotsChanges        FlowSlots    reach:NeverPaidByJob"
   "FlowSlotsChangesRetain  FlowSlots    pass"
   "FlowSlotsChangesRetain  FlowSlots    reach:NeverKeptPastRemoval"
+  "FlowSlotsChangesRetain  FlowSlots    reach:NeverWaitedPastRemoval"
   "FlowSlotsRemoveHolders  FlowSlots    NoWorkerWaitsOnPutQueue"
   "FlowSlotsIgnoreOwed     FlowSlots    NoGrantAtLimit"
   "FlowSlotsFreeAborts     FlowSlots    pass"
