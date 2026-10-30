@@ -1,6 +1,8 @@
 # Upgrades and history (E17): design
 
-**Status:** proposed, for the coordinator's decisions at the end · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), both proposed
+**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"). Sections B to F, protocols P1 to P3, D and the decisions list are the first design round's text: its review asked for changes (four blockers in the history layout's protocols), the decisions are in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), and the second round revising them is on `ws/e17-design`. Read them as superseded until it merges.
+
+**Status of the first round:** proposed, for the coordinator's decisions at the end · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), both proposed
 
 E17 is the last large change to the engine's storage before 1.0. This note settles its design and
 measures it: one section per question of the design round (A to F), the concurrency protocols to
