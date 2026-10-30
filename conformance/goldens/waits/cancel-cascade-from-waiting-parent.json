@@ -1,0 +1,83 @@
+{
+  "scenario": "waits/cancel-cascade-from-waiting-parent",
+  "tasks": {
+    "t1": {
+      "state": "cancelled",
+      "epoch": 1,
+      "failures": 0,
+      "cancel_requested": true,
+      "payload": null,
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → cancelled, cancel requested"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"spawn","name":"child","value":{"created":true,"task_id":"t1/child"},"attempt":1},
+        {"seq":1,"kind":"wait","name":"all","value":{"outcome":"cancelled"},"attempt":1,"written_by":"resolver"}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"parent"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"child","options":{},"payload":null,"seq":0,"task":"middle"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/child"],"mode":"all","name":"all","options":{},"seq":1},"result":"waiting"}
+      ]
+    },
+    "t1/child": {
+      "state": "cancelled",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"type":"cancelled"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → cancelled"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"spawn","name":"grandchild","value":{"created":true,"task_id":"t1/child/grandchild"},"attempt":1},
+        {"seq":1,"kind":"wait","name":"all","value":{"outcome":"cancelled"},"attempt":1,"written_by":"resolver"}
+      ],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1/child@1"},
+        {"call":"checkpoints"},
+        {"call":"spawn","lease":"t1/child@1","args":{"name":"grandchild","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"leaf"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1/child@1","args":{"children":["t1/child/grandchild"],"mode":"all","name":"all","options":{},"seq":1},"result":"waiting"}
+      ]
+    },
+    "t1/child/grandchild": {
+      "state": "cancelled",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"type":"cancelled"},
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → cancelled"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

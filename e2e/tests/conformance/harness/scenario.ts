@@ -155,11 +155,13 @@ export function loadScenario(file: string): Scenario {
   const worker = (raw.worker ?? {}) as JsonObject;
   const queues = [...new Set(Object.values(tasks).map((t) => t.queue))].sort();
   const script = raw.script as JsonObject[];
+  // A child a handler spawned is <parent alias>/<spawn name>: its root must be a task of the scenario.
+  const known = (alias: string): boolean => alias.split('/')[0]! in tasks;
   for (const [k, action] of script.entries()) {
     const task = action.task;
-    if (typeof task === 'string' && !(task in tasks)) problems.push(`$.script[${k}]: unknown task ${task}`);
+    if (typeof task === 'string' && !known(task)) problems.push(`$.script[${k}]: unknown task ${task}`);
   }
-  for (const alias of Object.keys(raw.expect as JsonObject)) if (!(alias in tasks)) problems.push(`$.expect: unknown task ${alias}`);
+  for (const alias of Object.keys(raw.expect as JsonObject)) if (!known(alias)) problems.push(`$.expect: unknown task ${alias}`);
   const errorTypes = (raw.error_types ?? []) as string[];
   for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
     for (const [k, ins] of (list as JsonObject[]).entries()) {

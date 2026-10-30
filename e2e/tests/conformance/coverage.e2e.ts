@@ -15,10 +15,10 @@ import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
  * Guarantees this slice covers: the engine core's rows of the traceability table
  * (docs/spec/traceability.md, whose numbers coverage.md uses), and E14's topics.
  */
-const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
+const IN_SCOPE = ['T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9', 'T10', 'T11', 'T12', 'T13', 'T14', 'T15', 'T16', 'T21', 'T22', 'T23', 'T25', 'T27', 'T28',
   'codec', 'timeouts', 'retries', 'cancellation', 'shutdown', 'recovery'];
-/** Rows that wait for another epic, or have no runner behaviour at all. */
-const LATER = ['T6', 'T7', 'T8', 'T9', 'T10', 'T17', 'T18', 'T19', 'T20', 'T24', 'T26'];
+/** Rows that wait for another epic or round, or have no runner behaviour at all. */
+const LATER = ['T17', 'T18', 'T19', 'T20', 'T24', 'T26'];
 
 interface Row {
   running: string[];
@@ -150,8 +150,7 @@ test('conformance: coverage.md numbers the guarantees as the specification does'
     }
     // A row the specification keeps provisional for a later epic waits for that epic here; every
     // other row is in scope, unless it has no runner behaviour or waits for this suite's next
-    // round (E06's rows: E06 is merged, and its scenarios need E06 in the runner protocol and
-    // both SDKs' E06 API).
+    // round (E06's rows did until round 6, which wrote their scenarios for the SQL runner).
     const later = /^\*\*provisional, (E[0-9]+)\*\*$/.exec(status)?.[1];
     if (later !== undefined && !row.cell.startsWith(`waits for ${later}`)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md doesn't say it waits for ${later}`);
     if (later === undefined && !IN_SCOPE.includes(g) && !/^(no runner behaviour|waits for E14's next round)/.test(row.cell)) {

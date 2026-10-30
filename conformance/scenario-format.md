@@ -41,10 +41,10 @@ A scenario is a JSON file, `scenarios/<area>/<name>.json`, checked against [`sch
 | `pending` | `{"waits_for", "reason"}`: the behaviour is decided but not built yet. The scenario is checked, listed, never run, and has no golden |
 | `requires` | features beyond the core instructions (reserved for later slices) |
 | `clock` | the virtual database clock at the start, default `2030-01-01T00:00:00.000Z` |
-| `queues` | queues the suite creates first, with `put_queue` options |
+| `queues` | queues the suite creates first, with `put_queue` options; `max_task_messages` and `max_task_children`, E06's per-task bounds, the suite sets on the queue's row itself until `put_queue` takes them |
 | `worker` | worker options (runner-protocol.md, `start`); default: the tasks' queues, concurrency 1, lease 30 s, poll 20 ms, no shutdown grace |
 | `handlers` | instruction lists by task name |
-| `tasks` | tasks by alias (`t1`, `t-nan`): `queue`, `task`, `payload`, `options` (the contract's enqueue options) |
+| `tasks` | tasks by alias (`t1`, `t-nan`): `queue`, `task`, `payload`, `options` (the contract's enqueue options). A child a handler spawns is `<parent alias>/<spawn name>` (`t1/c1`, `t1/child/grandchild`), which the script and `expect` can name like any task |
 | `script` | what the suite does, in order |
 | `expect` | hand-written expectations by alias, checked on every run as well as the golden |
 | `compare.ignore` | history fields left out of the golden (`failures`, `transitions`, `attempts`, `trace`), each with the reason, usually a pending decision |
@@ -81,7 +81,14 @@ A handler is a list of instructions run in order; a runner maps each onto the SD
 | `complete` | `result`, or `echo`: `"payload"` or `"steps"` | return `result`; or the payload as the handler received it; or an object of every step's value by name, as returned live or replayed |
 | `fail` | `error`, `retryable`, `on_attempts` | raise `error` outside any step, on those attempts (all when absent; otherwise go on) |
 | `block` | `on_attempts` | wait until the worker stops the handler: a cancellation, a lost lease, shutdown |
-| `wait`, `send`, `receive`, `spawn`, `transaction`, `patch` | reserved | E06, E08 and E11 define them |
+| `spawn` | `name` (default the task's name), `task`, `payload`, `options` (enqueue's, plus `queue`), `rejected`, `bound`, `on_attempts` | a child workflow (E06): its value is the child's handle, `{"task_id", "created"}`; later instructions name the child by the spawn's name |
+| `send` | `name` (default the topic), `to` (`"parent"`, `{"child": "<spawn name>"}` or `{"queue", "idempotency_key"}`), `topic`, `payload`, `rejected`, `bound`, `on_attempts` | a workflow's durable send: its value is `{"task_id", "delivery"}` |
+| `receive` | `name` (default the topic), `topic`, `timeout_ms`, `on_attempts` | wait for a message: its value is the outcome, `{"outcome": "value", "value": <payload>}` or `{"outcome": "timeout"}`; a wait that suspends ends the attempt, and the next one replays it |
+| `wait` | `name` (default `wait`), `children` (spawn names), `mode` (`all`, the default, or `first`), `timeout_ms`, `cancel_on_timeout`, `on_attempts` | a child wait: its value is `{"outcome": "value", "children": [...]}` (`all`, in the order given) or `{"outcome": "value", "index": i, "child": {...}}` (`first`), each child `{"state": "succeeded", "result"}` or `{"state", "error"}` with the error's `type` and `message`; or `{"outcome": "timeout"}` |
+| `continue_as_new` | `payload`, `delay_ms`, `on_attempts` | end the run and start a fresh history with the new payload (the attempt's handler_done is `continued`) |
+| `transaction`, `patch` | reserved | E08 and E11 define them |
+
+E06's instructions follow the contract's "SDK rules" of "Waits, mailboxes and child workflows (E06)" (`spawn`, `send`, `receive` and a child wait each take the next sequence number; `continue_as_new` takes none). With `"rejected": "task_bound"` and `bound` (`children` or `messages`), a `spawn` or `send` must meet RP003, the SDK's bound error: the runner reports it as `op_rejected` with the bound, the handler catches it and goes on, and, as the call took its sequence number and left no record (rule 9), takes no further one. A value `echo: "steps"` returns includes these instructions' values by name.
 
 Attempts are claim numbers, that is epochs. The SDK assigns durable sequence numbers itself; scenarios never name them. An operation refused for its arguments takes no number (runner-protocol.md, "Sequence numbers and refused operations").
 
@@ -104,6 +111,7 @@ Typed API arguments are milliseconds too (coordinator's decision): an instant a 
 | `corrupt` | `task`, `payload` or `checkpoint` (`seq`, `kind`, `name`, `value`) | write a value the engine would refuse straight into the task's stored row (raw JSON text), dropping any CHECK constraint that would stop it, in the test's own database only: a malformed stored row for a runner to meet |
 | `enqueue` | `task`, `via` (a runner, default the first; or `suite`), `rollback` (with `suite`), `transaction` (with a runner: `commit` or `rollback`), `expect` | enqueue a task. With `transaction`, the runner makes the call inside a transaction its caller owns, then commits or rolls it back. `expect`: `{"rejected": "value_profile"}`, or `{"created": false, "same_as": "t1"}` |
 | `cancel` | `task`, `via`, `expect` (the status) | cancel a task |
+| `send` | `task` (or `target`: `{"queue", "idempotency_key"}`), `topic`, `message` (tagged), `via`, `expect` | the producer's send (E06): `expect` is `{"delivery": "queued"}` (the default), another delivery (`delivered`, `finished`, `not_found`), or `{"rejected": "task_bound", "bound": "messages"}` |
 | `resume_task` | `task` | an administrator's `resume` |
 | `await_kill_point` | `runner`, `point`, `task`, `op`, `name`, `attempt`, `timeout_ms` | wait until the runner reports that kill point, and hold it there (`name` tells a group's steps apart) |
 | `continue` | `runner` | let the held kill points go on |

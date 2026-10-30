@@ -81,6 +81,16 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     corrupts: ['I4'], // it completes before the sleep's wake time, which I4's check 3 flags too
   },
   { defect: 'half-size-limit', what: 'refuses payloads the engine accepts', scenario: 'codec/size-bound', reads: /enqueue t-at: \{"event":"rejected"/ },
+  // E06 (T8, T9, T10): one per new guarantee.
+  { defect: 'double-receive', what: 'consumes a message twice', scenario: 'waits/receive-from-mailbox', reads: /t1: result is .*"second":\{"outcome":"value","value":\{"n":1\}\}/ },
+  {
+    defect: 'all-as-first', what: 'resumes a parent before its last child finishes', scenario: 'waits/children-all-with-failure',
+    reads: /task t1 is succeeded, not waiting/, timesOut: true,
+  },
+  {
+    defect: 'cancelled-child-result', what: "lets a cancelled child's result reach the parent", scenario: 'waits/children-all-with-failure',
+    reads: /t1: result is .*\{"result":\{"amount":30\}|t1: result is .*\{"result":null,"state":"succeeded"\}/,
+  },
   // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
   {
     defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable',

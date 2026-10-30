@@ -74,10 +74,20 @@ function textOf(arg: { value: ArgText } | undefined): string | null | undefined 
   return 'raw' in arg.value ? `<sql ${arg.value.raw}>` : arg.value.text;
 }
 
+/** A value with every task id it holds as a string replaced by the task's alias (normalization.md, rule 1). */
+export function aliasIds(value: Json, aliases: ReadonlyMap<string, string>): Json {
+  if (typeof value === 'string') return aliases.get(value) ?? value;
+  if (Array.isArray(value)) return value.map((v) => aliasIds(v, aliases));
+  if (isObject(value)) return obj(Object.entries(value).map(([k, v]) => [k, aliasIds(v, aliases)]));
+  return value;
+}
+
 function typed(type: string, text: string | null, ctx: TraceContext, leases: Map<string, Lease>): Json {
   if (text === null) return null;
   if (text.startsWith('<sql ')) return text;
   switch (type) {
+    case 'uuid[]': // a child wait's children (E06)
+      return text.replace(/^\{|\}$/g, '').split(',').filter((x) => x !== '').map((id) => typed('uuid', id.replace(/"/g, ''), ctx, leases));
     case 'uuid': {
       const alias = ctx.aliases.get(text);
       if (alias !== undefined) return alias;
@@ -90,7 +100,7 @@ function typed(type: string, text: string | null, ctx: TraceContext, leases: Map
       return ['t', 'true', '1', 'on', 'yes'].includes(text.toLowerCase());
     case 'jsonb': case 'json':
       try {
-        return parseJson(text);
+        return aliasIds(parseJson(text), ctx.aliases); // a send's target, a result echoing a spawn
       } catch {
         return `<invalid json ${text.slice(0, 60)}>`;
       }
@@ -151,7 +161,9 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
   const leases = new Map<string, Lease>();
   const push = (alias: string, entry: JsonObject): void => {
     const lists = traces.get(alias) ?? { producer: [], worker: [] };
-    (PRODUCER_CALLS.has(String(entry.call)) ? lists.producer : lists.worker).push(entry);
+    // The producer's send (E06) has no lease; a workflow's durable send has one.
+    const producer = PRODUCER_CALLS.has(String(entry.call)) || (entry.call === 'send' && entry.lease === undefined);
+    (producer ? lists.producer : lists.worker).push(entry);
     traces.set(alias, lists);
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
@@ -189,6 +201,12 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       if (fn === 'enqueue') {
         const k = result?.columns.indexOf('task_id') ?? -1;
         alias = ctx.aliases.get(result?.rows[0]?.[k] ?? '') ?? '<unknown task>';
+      } else if (fn === 'send' && parsed.args.get('p_task_id') === undefined) {
+        // The producer's send belongs to the task it reached: its target's id, or the task the call returned.
+        const target = parseJson(textOf(parsed.args.get('p_target')) ?? 'null');
+        const k = result?.columns.indexOf('task_id') ?? -1;
+        const id = isObject(target) && typeof target.task_id === 'string' ? target.task_id : (result?.rows[0]?.[k] ?? '');
+        alias = ctx.aliases.get(id) ?? '<unknown task>';
       } else {
         const id = textOf(parsed.args.get('p_task_id'));
         alias = (id !== undefined && id !== null && ctx.aliases.get(id)) || '<no task>';
@@ -211,6 +229,14 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         push(alias, obj([['call', 'checkpoints']]));
         continue;
       }
+      if (fn === 'wait_results') {
+        // Rule 4 too: a child wait's rows, read in pages; one entry per run of reads of one wait.
+        const seq = typed('integer', textOf(parsed.args.get('p_seq')) ?? null, ctx, leases);
+        const last = traces.get(alias)?.worker.at(-1);
+        if (isObject(last) && last.call === 'wait_results' && isObject(last.args) && canonical(last.args.seq ?? null) === canonical(seq)) continue;
+        push(alias, obj([['call', 'wait_results'], ['args', obj([['seq', seq]])]]));
+        continue;
+      }
       for (const name of OPTION_ARGS) {
         const short = name.replace(/^p_/, '');
         const sig = ctx.signatures.get(fn)?.[0];
@@ -231,6 +257,9 @@ export const SDK_ERROR_TYPES = ['nondeterminism', 'undecodable_checkpoint', 'val
 const TERMINAL: Record<string, string[]> = {
   complete: ['ok'], fail: ['retry_scheduled', 'failed', 'cancelled'], release: ['ok', 'cancelled'],
   acknowledge_cancel: ['cancelled'], quarantine: ['quarantined'], sleep: ['suspended', 'cancelled', 'quarantined'],
+  // E06: a wait that suspends or cancels, a run that continues as new, a corrupt checkpoint's quarantine.
+  receive: ['waiting', 'cancelled', 'quarantined'], wait_tasks: ['waiting', 'cancelled', 'quarantined'],
+  continue_as_new: ['continued', 'cancelled'], spawn: ['quarantined'], send: ['quarantined'],
 };
 /**
  * A call the runner wrote just before its handler_done line can reach the proxy a moment after the

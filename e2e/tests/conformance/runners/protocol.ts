@@ -35,6 +35,8 @@ export type Command =
   | StartCommand
   | { type: 'enqueue'; id: number; queue: string; task: string; payload?: unknown; options?: Record<string, unknown>; transaction?: 'commit' | 'rollback' }
   | { type: 'cancel'; id: number; task_id: string }
+  /** The producer's send (E06): `target` is {"task_id"} or {"queue", "idempotency_key"}; the payload is tagged. */
+  | { type: 'send'; id: number; target: Record<string, unknown>; topic: string; payload?: unknown }
   | { type: 'continue'; id: number }
   | { type: 'stop'; id: number };
 
@@ -43,7 +45,7 @@ export type KillPoint =
   | 'after_claim' | 'before_step' | 'after_effect' | 'after_checkpoint' | 'before_sleep' | 'after_sleep'
   | 'before_complete' | 'after_complete' | 'before_fail' | 'after_fail';
 
-export type HandlerOutcome = 'completed' | 'failed' | 'suspended' | 'lease_lost' | 'cancelled' | 'released' | 'quarantined' | 'aborted';
+export type HandlerOutcome = 'completed' | 'failed' | 'suspended' | 'lease_lost' | 'cancelled' | 'released' | 'quarantined' | 'continued' | 'aborted';
 
 /** A value the value profile excludes, refused before anything is sent. */
 export class ValueProfileError extends Error {

@@ -1,0 +1,70 @@
+{
+  "scenario": "waits/messages-bound",
+  "tasks": {
+    "t-inbox": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": {"a":{"outcome":"value","value":1},"b":{"outcome":"value","value":2}},
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"receive","name":"a","value":{"outcome":"value","value":1},"attempt":1},
+        {"seq":1,"kind":"receive","name":"b","value":{"outcome":"value","value":2},"attempt":1}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":60000,"idempotency_key":"inbox-1"},"payload":null,"queue":"small","task":"inbox"},"result":"created"},
+        {"call":"send","args":{"payload":4,"target":{"task_id":"t-inbox"},"topic":"jobs"},"result":{"error":"RP003"}}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"small"},"result":"t-inbox@1"},
+        {"call":"checkpoints"},
+        {"call":"receive","lease":"t-inbox@1","args":{"name":"a","seq":0,"topic":"jobs"},"result":"resolved"},
+        {"call":"receive","lease":"t-inbox@1","args":{"name":"b","seq":1,"topic":"jobs"},"result":"resolved"},
+        {"call":"complete","lease":"t-inbox@1","args":{"result":{"a":{"outcome":"value","value":1},"b":{"outcome":"value","value":2}}},"result":"ok"}
+      ]
+    },
+    "t-sender": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": {"m1":{"delivery":"queued","task_id":"t-inbox"},"m2":{"delivery":"queued","task_id":"t-inbox"}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"send","name":"m1","value":{"delivery":"queued","task_id":"t-inbox"},"attempt":1},
+        {"seq":1,"kind":"send","name":"m2","value":{"delivery":"queued","task_id":"t-inbox"},"attempt":1}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"sender"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-sender@1"},
+        {"call":"checkpoints"},
+        {"call":"send","lease":"t-sender@1","args":{"name":"m1","payload":1,"seq":0,"target":{"idempotency_key":"inbox-1","queue":"small"},"topic":"jobs"},"result":"stored"},
+        {"call":"send","lease":"t-sender@1","args":{"name":"m2","payload":2,"seq":1,"target":{"idempotency_key":"inbox-1","queue":"small"},"topic":"jobs"},"result":"stored"},
+        {"call":"send","lease":"t-sender@1","args":{"name":"m3","payload":3,"seq":2,"target":{"idempotency_key":"inbox-1","queue":"small"},"topic":"jobs"},"result":{"error":"RP003"}},
+        {"call":"complete","lease":"t-sender@1","args":{"result":{"m1":{"delivery":"queued","task_id":"t-inbox"},"m2":{"delivery":"queued","task_id":"t-inbox"}}},"result":"ok"}
+      ]
+    }
+  }
+}
