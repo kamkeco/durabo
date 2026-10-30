@@ -6,7 +6,7 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { enqueue, sleep, waitForEffect } from './support.ts';
-import { awaitsOf, holds, IDLE, listenerPid, onShards, wokenIn } from './wake-support.ts';
+import { awaitsOf, failHandovers, holds, IDLE, keys, listenerPid, onShards, sessions, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
@@ -137,5 +137,46 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     } finally {
       proxy.pass();
     }
+  });
+
+  // Interpretation 7, as decided after review 9: wake_handover takes no key, so a refusal on a live
+  // session leaves a known state, and closing the listener only dropped this worker's arms on every
+  // other shard and churned while the refusal lasted (reconnect, pay, fail, close).
+  test('a refused wake_handover backs off and retries on the same session: the listener stays open with its arms, and hands over once it can', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const [one, two] = await onShards(db, 2);
+    // A serves both queues and arms both shards; B serves the first and is covered there.
+    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE], { name: 'worker-a' });
+    const pa = await listenerPid(a);
+    await holds(db, pa, `arm ${one!.shard}`, 'worker A');
+    await holds(db, pa, `arm ${two!.shard}`, 'worker A');
+    const b = await python.worker(['--queues', one!.queue, ...IDLE], { name: 'worker-b' });
+    const pb = await listenerPid(b);
+    await holds(db, pb, `cover ${one!.shard}`, 'worker B');
+    const restore = await failHandovers(db);
+    try {
+      // A task on the second shard: A gives up every key before it runs, and the first shard's
+      // handover fails: it is owed. Once the task is done, A arms both shards again, and every
+      // wake_handover it sends meanwhile is refused (53200), for 3 s.
+      const mark = a.cursor;
+      const id = await enqueue(db, two!.queue, 'wake_job', {});
+      await a.waitForLine(new RegExp(`wake_release failed \\(OutOfMemory: .*\\): its keys are given up; the handovers of ${one!.channel} are owed`), { after: mark, timeoutMs: 20_000 });
+      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await sleep(3_000);
+      expect(a.lines.filter((l) => l.seq >= mark && /the listener is lost/.test(l.text)).map((l) => l.text)).toEqual([]);
+      expect(sessions(a)).toBe(1);
+      expect(await keys(db, pa)).toContain(`arm ${two!.shard}`);
+      const refused = a.lines.filter(
+        (l) => l.seq >= mark && l.text.includes(`wake_handover failed (OutOfMemory: out of shared memory (SQLSTATE 53200)): the handovers of ${one!.channel} stay owed; trying again in`),
+      ).length;
+      console.log(`wake_handover refused ${refused} times in about 3 s, on one session`);
+      expect(refused).toBeGreaterThan(1);
+      expect(b.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\)`));
+    } finally {
+      await restore();
+    }
+    await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 20_000 });
+    await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa}`), { timeoutMs: 20_000 });
+    expect(sessions(a)).toBe(1);
+    expect(await keys(db, pa)).toContain(`arm ${two!.shard}`);
   });
 });

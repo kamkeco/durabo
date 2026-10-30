@@ -368,7 +368,11 @@ class Listener:
 
     async def pay(self) -> None:
         """Step 6: while shards are owed a handover, ``wake_handover`` them, once the old backends
-        they were armed on have ended (step 8), again after each back-off, until a call succeeds."""
+        they were armed on have ended (step 8), again after each back-off, until a call succeeds.
+        ``wake_handover`` takes no key, so a refusal (an SQLSTATE, on a session that goes on) leaves
+        a known state: they stay owed, and are tried again on the same session after the ``retry``
+        back-off (5 to 20 ms, doubling to 1 s). Only no answer (no SQLSTATE, a broken connection, the
+        deadline) loses the listener (step 8)."""
         owed = [c for c, s in self.shards.items() if s.owed]
         if not owed or self.conn is None or time.monotonic() < self._owed_due:
             return
@@ -377,7 +381,17 @@ class Listener:
             return
         try:
             rows = await self._call(WAKE_HANDOVER, (owed,))
-        except Exception as exc:  # noqa: BLE001 - step 8; they stay owed
+        except psycopg.Error as exc:
+            if exc.sqlstate is None or self.conn is None or self.conn.broken:
+                await self.lose(exc, "wake_handover")
+                return
+            self._owed_back_off()
+            llog.warning(
+                "wake_handover failed (%s): the handovers of %s stay owed; trying again in %.3f s",
+                describe(exc), ",".join(owed), self._owed_delay,
+            )  # fmt: skip
+            return
+        except Exception as exc:  # noqa: BLE001 - a timeout: step 8; they stay owed
             await self.lose(exc, "wake_handover")
             return
         for channel in owed:
