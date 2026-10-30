@@ -63,7 +63,8 @@ test('every read function reaches growing tables by index and reads a bounded nu
     `select ripresa_v1.list_workers(true, 30000, '{"all": true, "key": ["2030-01-01T00:00:00.000000Z", "${WORKER_ID}"]}', 50)`,
     'select ripresa_v1.list_schedules(null, 50)',
     "select ripresa_v1.list_schedules('a', 50)",
-    'select * from ripresa_v1.ready_versions(30000, 100)',
+    'select ripresa_v1.ready_versions(30000, 100)',
+    `select ripresa_v1.ready_versions(30000, 1, '{"key": ["q1", "a", 1]}')`,
     'select * from ripresa_v1.maintenance_lag()',
     `select ripresa_v1.task_detail(${lit(some?.id ?? null)})`,
   );

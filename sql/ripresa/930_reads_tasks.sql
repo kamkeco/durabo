@@ -1,12 +1,15 @@
--- Reads for the CLI and the web UI (E19), part 1: tasks. Documented in docs/cli.md.
+-- Reads for the CLI and the web UI (E19), part 1: tasks. The contract's "Operator reads (E19)"
+-- states their rules; docs/cli.md shows them through the CLI.
 --
 -- Every list is a keyset page over an index and every count is bounded, so nothing here reads a
--- whole backlog. A page reads at most ripresa.cli_scan_rows() index entries whatever its filters:
--- when that bound stops it before it has p_limit rows, it returns what it found and a cursor to go
--- on from. A count stops at its cap and says so (capped), until E18's incremental metrics exist.
--- Like tick's (contract section 8), the planner settings keep every statement on its index
--- whatever the statistics say; incremental sorts are off too, or a partial index on fewer columns
--- would be read and sorted. Observers and administrators call these (960_roles.sql).
+-- whole backlog. A call reads at most ripresa.cli_scan_rows() index entries whatever its filters,
+-- one budget shared by everything it lists and counts (plus the entry that tells a count it has
+-- more, and a lookup or two): when the budget stops a page before it has p_limit rows, it returns
+-- what it found, says capped and gives a cursor to go on from; a count stops at its cap or its
+-- share of the budget and says so (capped), until E18's incremental metrics exist. Like tick's
+-- (contract section 8), the planner settings keep every statement on its index whatever the
+-- statistics say; incremental sorts are off too, or a partial index on fewer columns would be read
+-- and sorted. Observers and administrators call these (960_roles.sql).
 
 -- The states operators list by queue that have no queue-led index of their own (tasks_ready,
 -- tasks_finished and the running set serve the others). No ready or running task is in it, so
@@ -15,14 +18,119 @@
 create index tasks_listed on ripresa.tasks (state, queue, id)
   where state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled');
 
--- Index entries one page may read, matching its filters or not.
+-- Index entries one call may read, matching its filters or not: one budget shared by everything
+-- the call lists and counts.
 create function ripresa.cli_scan_rows() returns int
 language sql immutable
 as $$ select 10000 $$;
 
+-- How many tasks are in each state, in one queue or in all, within p_budget index entries. Each
+-- state in turn may read an equal share of what the states before it left (so each gets at least
+-- p_budget / 9, and one behind small states gets what they didn't need), the bounded states first
+-- and ready last, so the backlog gets what's left. A count stops at p_cap or at its share, and
+-- capped says it stopped: one more entry than the count tells. No index leads the running set by
+-- queue, so a queue's running tasks are counted among the running set's first entries, as many as
+-- the share: capped when there are more. read is the entries a count read, that one included.
+-- Without p_running, running isn't counted (list_queues reads the running set once a page) and
+-- has no row. Rows come in the order task_counts documents. The callers' planner settings are
+-- repeated here, since a cached plan doesn't see who calls.
+create function ripresa.cli_counts(p_queue text, p_cap int, p_budget int, p_running boolean default true)
+returns table (state text, count int, capped boolean, read int)
+language plpgsql stable
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+as $$
+#variable_conflict use_column
+declare
+  v_states text[] := array['ready', 'scheduled', 'running', 'waiting', 'held', 'quarantined',
+                           'failed', 'cancelled', 'finished'];
+  -- The counting order, as positions in v_states.
+  v_order int[] := array[3, 6, 5, 4, 7, 8, 2, 9, 1];
+  v_counts int[] := array_fill(0, array[9]);
+  v_capped boolean[] := array_fill(false, array[9]);
+  v_read int[] := array_fill(0, array[9]);
+  v_left int := greatest(p_budget, 0);
+  v_todo int := case when p_running then 9 else 8 end;
+  v_state text;
+  v_limit int;
+  v_n int;
+  v_scan int;
+  i int;
+  j int;
+begin
+  for i in 1 .. 9 loop
+    j := v_order[i];
+    v_state := v_states[j];
+    continue when v_state = 'running' and not p_running;
+    v_limit := least(p_cap, v_left / v_todo) + 1;
+    v_todo := v_todo - 1;
+    v_scan := null;
+    -- No OR on p_queue anywhere: a generic plan of one couldn't use the queue as an index condition.
+    if v_state = 'ready' and p_queue is null then
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t where t.state = 'ready' limit v_limit) as x;
+    elsif v_state = 'ready' then
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t where t.state = 'ready' and t.queue = p_queue limit v_limit) as x;
+    elsif v_state = 'running' and p_queue is null then
+      -- The running set, which worker concurrency bounds.
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t where t.state = 'running' limit v_limit) as x;
+    elsif v_state = 'running' then
+      select count(*) filter (where x.queue = p_queue), count(*) into v_n, v_scan from (
+        select t.queue from ripresa.tasks as t where t.state = 'running' limit least(v_left / (v_todo + 1), 2147483646) + 1) as x;
+    elsif v_state = 'finished' and p_queue is null then
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t
+        where t.state in ('succeeded', 'failed', 'cancelled') limit v_limit) as x;
+    elsif v_state = 'finished' then
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t
+        where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue limit v_limit) as x;
+    elsif p_queue is null then
+      -- The literal list proves tasks_listed's predicate whatever v_state is, so a generic plan
+      -- uses the index too.
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t
+        where t.state = v_state
+          and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
+        limit v_limit) as x;
+    else
+      select count(*) into v_n from (
+        select 1 from ripresa.tasks as t
+        where t.state = v_state and t.queue = p_queue
+          and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
+        limit v_limit) as x;
+    end if;
+    if v_scan is null then
+      v_counts[j] := least(v_n, v_limit - 1);
+      v_capped[j] := v_n >= v_limit;
+      v_read[j] := v_n;
+    else
+      v_counts[j] := least(v_n, p_cap);
+      v_capped[j] := v_n > p_cap or v_scan > v_left / (v_todo + 1);
+      v_read[j] := v_scan;
+    end if;
+    v_left := greatest(v_left - v_read[j], 0);
+  end loop;
+  for j in 1 .. 9 loop
+    continue when j = 3 and not p_running;
+    state := v_states[j];
+    count := v_counts[j];
+    capped := v_capped[j];
+    read := v_read[j];
+    return next;
+  end loop;
+end $$;
+
 -- How many tasks are in each state, in one queue or in all, counting at most p_cap (1 to 10,000)
--- of each; capped is true when there are more. finished counts succeeded, failed and cancelled
--- tasks together, as tasks_finished holds them; failed and cancelled are also counted alone.
+-- of each, within the call's budget (ripresa.cli_counts shares it: every state is counted to at
+-- least 1,111); capped is true when the count stopped and there are more. finished counts
+-- succeeded, failed and cancelled tasks together, as tasks_finished holds them; failed and
+-- cancelled are also counted alone.
 create function ripresa_v1.task_counts(p_queue text default null, p_cap int default 10000)
 returns table (state text, count int, capped boolean)
 language plpgsql stable security definer
@@ -34,58 +142,12 @@ set enable_sort = off
 set enable_incremental_sort = off
 as $$
 #variable_conflict use_column
-declare
-  v_state text;
-  v_n int;
 begin
   perform ripresa.check_int('cap', p_cap, 1, 10000);
   if p_queue is not null then
     perform ripresa.check_name('queue', p_queue);
   end if;
-  -- No OR on p_queue anywhere: a generic plan of one couldn't use the queue as an index condition.
-  foreach v_state in array array['ready', 'scheduled', 'running', 'waiting', 'held', 'quarantined',
-                                 'failed', 'cancelled', 'finished'] loop
-    if v_state = 'ready' and p_queue is null then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t where t.state = 'ready' limit p_cap + 1) as x;
-    elsif v_state = 'ready' then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t where t.state = 'ready' and t.queue = p_queue limit p_cap + 1) as x;
-    elsif v_state = 'running' and p_queue is null then
-      -- The running set, which worker concurrency bounds.
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t where t.state = 'running' limit p_cap + 1) as x;
-    elsif v_state = 'running' then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t where t.state = 'running' and t.queue = p_queue limit p_cap + 1) as x;
-    elsif v_state = 'finished' and p_queue is null then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state in ('succeeded', 'failed', 'cancelled') limit p_cap + 1) as x;
-    elsif v_state = 'finished' then
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = p_queue limit p_cap + 1) as x;
-    elsif p_queue is null then
-      -- The literal list proves tasks_listed's predicate whatever v_state is, so a generic plan
-      -- uses the index too.
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state = v_state
-          and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
-        limit p_cap + 1) as x;
-    else
-      select count(*) into v_n from (
-        select 1 from ripresa.tasks as t
-        where t.state = v_state and t.queue = p_queue
-          and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
-        limit p_cap + 1) as x;
-    end if;
-    state := v_state;
-    count := least(v_n, p_cap);
-    capped := v_n > p_cap;
-    return next;
-  end loop;
+  return query select c.state, c.count, c.capped from ripresa.cli_counts(p_queue, p_cap, ripresa.cli_scan_rows()) as c;
 end $$;
 
 -- A page's cursor, checked: an object naming the listing it continues (state, queue and task, as
