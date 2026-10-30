@@ -369,7 +369,8 @@ export class Worker implements Runtime {
       run.check();
       if (this.#late(run, 'the checkpoint prefetch finished')) return; // never start user code late
       this.logger.debug(`task ${run.taskId} (${claimed.task}) started, epoch ${claimed.epoch}`);
-      const ctx = new Context(run);
+      const codec = handle.options.codec;
+      const ctx = new Context<unknown>(run, codec === undefined ? undefined : (value) => codec.encode(value));
       const work = run.invoke(() => handle.handler(ctx, payload), false);
       const outcome = await settle(work, run.controller.signal, this.abandonAfterMs);
       // The result is encoded at once: a returned object's toJSON and getters are user code, tracked

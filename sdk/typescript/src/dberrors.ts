@@ -9,8 +9,10 @@
 //   migrate is one transaction), it reruns the whole of it with a bounded backoff; a lease-owned call
 //   rerun after it committed gets its recorded response (OI-15). On a caller's client the error is
 //   mapped and raised at once: the caller's transaction is aborted and the caller owns the retry.
+// - RP003 (a per-task bound of E06: unconsumed messages, children that aren't final) becomes a
+//   TaskBoundError, with the engine's message (a task id and the bound, never a value).
 
-import { ValueProfileError } from './errors.ts';
+import { TaskBoundError, ValueProfileError } from './errors.ts';
 import { DECODING, prop, textProp } from './safe.ts';
 
 const INVALID_INPUT = new Set(['22023', '22P02', '22P05', '22021', '22003', '22007', '22008']);
@@ -42,6 +44,7 @@ export function transientDelay(n: number): number {
  */
 export function mapDbError(err: unknown, debugValues = false): unknown {
   const code = sqlstate(err);
+  if (code === 'RP003') return new TaskBoundError(textProp(err, 'message') ?? 'a per-task bound of the engine (RP003)');
   if (code === undefined || !INVALID_INPUT.has(code)) return err;
   const message = textProp(err, 'message') ?? '';
   const at = code === '22023' ? message.indexOf(': ') : -1; // the engine's `<field>: <problem>`

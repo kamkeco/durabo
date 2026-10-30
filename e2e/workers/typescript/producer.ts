@@ -1,10 +1,11 @@
 // Producer scenarios for the e2e tests; each prints one JSON line last.
 //
 //   node producer.ts rollback|commit|profile|shapes|sqlstates|many|results|migrate|url-settings
+//   node producer.ts send <task id> <topic> <payload json> [times]
 
 import pg from 'pg';
 
-import { connect, type EnqueueOptions, RipresaError, ValueProfileError } from '../../../sdk/typescript/src/index.ts';
+import { connect, type EnqueueOptions, RipresaError, TaskBoundError, ValueProfileError } from '../../../sdk/typescript/src/index.ts';
 import { add, app, closeFx, hold } from './tasks.ts';
 
 const command = process.argv[2];
@@ -248,6 +249,25 @@ async function urlSettings(): Promise<void> {
   out({ refused, nodePostgresPassword: plain.connectionParameters.password ?? null });
 }
 
+/**
+ * app.send to a task: first inside a transaction that rolls back, then `times` times (default 1).
+ * Prints each result, or the error's name, message and (a TaskBoundError's) bound.
+ */
+async function send(): Promise<void> {
+  const [target = '', topic = '', body = 'null', times = '1'] = process.argv.slice(3);
+  const payload = JSON.parse(body) as unknown;
+  const failed = (err: unknown): unknown => ({ ...failure(err), bound: err instanceof TaskBoundError ? err.bound : null });
+  const client = new pg.Client(app.url);
+  await client.connect();
+  await client.query('begin');
+  const rolledBack = await app.send(target, topic, payload, { client }).catch(failed);
+  await client.query('rollback');
+  await client.end();
+  const results: unknown[] = [];
+  for (let i = 0; i < Number(times); i += 1) results.push(await app.send({ taskId: target }, topic, payload).catch(failed));
+  out({ rolledBack, results });
+}
+
 const commands: Record<string, () => Promise<void>> = {
   quoted,
   rollback: () => inTransaction('rollback'),
@@ -259,6 +279,7 @@ const commands: Record<string, () => Promise<void>> = {
   results,
   migrate,
   'url-settings': urlSettings,
+  send,
 };
 const run = command === undefined ? undefined : commands[command];
 if (run === undefined) {

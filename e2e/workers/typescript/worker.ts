@@ -13,6 +13,7 @@ import { ConsoleLogger, type LogFields, type Logger, type LogLevel } from '../..
 import { app, closeFx } from './tasks.ts';
 import { spinThenLate } from './spin.ts';
 import './tasks-more.ts';
+import './tasks-waits.ts';
 
 function spinningLogger(spec: { match: string; ms: number; marker: string }): Logger {
   const base = new ConsoleLogger({ name: 'ripresa.worker' });

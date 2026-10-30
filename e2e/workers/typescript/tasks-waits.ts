@@ -1,0 +1,138 @@
+// E06's tasks for the TypeScript SDK's e2e tests (waits, mailboxes and child workflows), on the app
+// and ledger of tasks.ts. Parents run on queue `waits`, children on `kids`, so a test decides when
+// children run by starting a worker for `kids`. worker.ts imports this file.
+
+import { existsSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+
+import { app, fx } from './tasks.ts';
+
+import { type Child, NonRetryableError, rethrowControlFlow, TaskBoundError } from '../../../sdk/typescript/src/index.ts';
+
+interface Kid {
+  readonly n: number;
+  /** Fails for good. */
+  readonly fail?: boolean;
+  /** Runs until this file exists (or its signal aborts). */
+  readonly hold?: string;
+}
+
+/** A child: records `kid/done`, then returns n × 2 (or fails, or holds until `hold` exists). */
+export const kid = app.task<Kid, number>('kid', { queue: 'kids' }, async (ctx, p) => {
+  await fx(ctx, 'kid', 'start', { fenced: false });
+  if (p.hold !== undefined) {
+    while (!existsSync(p.hold)) await delay(20, undefined, { signal: ctx.signal });
+  }
+  if (p.fail === true) throw new NonRetryableError(`kid ${p.n} failed`);
+  await fx(ctx, 'kid', 'done', { fenced: false, detail: p.n });
+  return p.n * 2;
+});
+
+/** A child whose payload can't be decoded: quarantined by every worker that claims it. */
+export const badKid = app.task<{ n: number }, number>('bad_kid', {
+  queue: 'kids',
+  codec: {
+    encode: (value) => value,
+    decode: () => {
+      throw new Error('undecodable on purpose');
+    },
+  },
+}, () => 0);
+
+interface Fanout {
+  readonly kids: readonly Kid[];
+  readonly bad?: number;
+  /** Spawn the undecodable kids before the others. */
+  readonly badFirst?: boolean;
+  /** After a timeout, wait for all of them again, without a timeout: returns `{ first, then }`. */
+  readonly rewait?: boolean;
+  readonly mode?: 'all' | 'first';
+  readonly timeoutMs?: number;
+  readonly cancelOnTimeout?: boolean;
+  /** Return counts instead of every child's outcome. */
+  readonly summary?: boolean;
+}
+
+/**
+ * Records `before` in a step, spawns a kid per item (and `bad` undecodable ones after them), waits
+ * for all or the first, records `after`, and returns the wait's outcome (or a summary of it).
+ */
+export const fanout = app.task<Fanout, unknown>('fanout', { queue: 'waits' }, async (ctx, p) => {
+  await ctx.step('before', () => fx(ctx, 'before'));
+  const children: Array<Child<number>> = [];
+  const spawnBad = async (): Promise<void> => {
+    for (let i = 0; i < (p.bad ?? 0); i += 1) children.push(await ctx.spawn(badKid, { n: i }));
+  };
+  if (p.badFirst === true) await spawnBad();
+  for (const k of p.kids) children.push(await ctx.spawn(kid, k));
+  if (p.badFirst !== true) await spawnBad();
+  const options = { ...(p.cancelOnTimeout === undefined ? {} : { cancelOnTimeout: p.cancelOnTimeout }) };
+  const outcome = p.mode === 'first'
+    ? p.timeoutMs === undefined ? await ctx.waitFirst(children, options) : await ctx.waitFirst(children, { ...options, timeoutMs: p.timeoutMs })
+    : p.timeoutMs === undefined ? await ctx.waitAll(children, options) : await ctx.waitAll(children, { ...options, timeoutMs: p.timeoutMs });
+  if (p.rewait === true && outcome.outcome === 'timeout') return { first: outcome, then: await ctx.waitAll(children, { name: 'rewait' }) };
+  await ctx.step('after', () => fx(ctx, 'after'));
+  if (p.summary !== true || outcome.outcome === 'timeout' || !('children' in outcome)) return outcome;
+  let sum = 0;
+  const states: Record<string, number> = {};
+  outcome.children.forEach((c, i) => {
+    states[c.state] = (states[c.state] ?? 0) + 1;
+    if (c.state === 'succeeded') sum += c.result;
+    if (c.taskId !== children[i]?.taskId) throw new Error(`child ${i} is out of order`);
+  });
+  return { count: outcome.children.length, states, sum };
+});
+
+/**
+ * Records `before`, waits for the file `go` if given (plain handler code: a test requests
+ * cancellation meanwhile), receives on `topic` (with `timeoutMs` if given), records `after`, and
+ * returns what it received.
+ */
+export const inbox = app.task<{ topic: string; timeoutMs?: number; go?: string }, unknown>('inbox', { queue: 'waits' }, async (ctx, p) => {
+  await ctx.step('before', () => fx(ctx, 'before'));
+  if (p.go !== undefined) while (!existsSync(p.go)) await delay(20);
+  const received = p.timeoutMs === undefined ? await ctx.receive(p.topic) : await ctx.receive(p.topic, { timeoutMs: p.timeoutMs });
+  await ctx.step('after', () => fx(ctx, 'after'));
+  return received;
+});
+
+/** Sends `value` to `target` on `topic` as a durable operation, sleeps (a replay follows), returns what the send did. */
+export const sender = app.task<{ target: string; topic: string; value: unknown }, unknown>('sender', { queue: 'waits' }, async (ctx, p) => {
+  const sent = await ctx.send(p.target, p.topic, p.value);
+  await fx(ctx, 'sent', 'done', { fenced: false, detail: sent });
+  await ctx.sleep(10);
+  return sent;
+});
+
+/**
+ * Each run records `run<n>` in a step and takes one message on `inc`; until `upto` runs, it
+ * continues as new with what it has seen so far. Returns every message it took, in order.
+ */
+export const counter = app.task<{ n: number; seen: number[]; upto: number }, unknown>('counter', { queue: 'waits' }, async (ctx, p) => {
+  await ctx.step(`run${p.n}`, () => fx(ctx, `run${p.n}`));
+  const message = await ctx.receive<number>('inc');
+  const seen = [...p.seen, message.value];
+  if (p.n + 1 < p.upto) await ctx.continueAsNew({ n: p.n + 1, seen, upto: p.upto });
+  return { runs: p.n + 1, seen };
+});
+
+/**
+ * Spawns `n` kids; a TaskBoundError (RP003) is recorded as `bound`, and the durable call after it
+ * as `next` (it throws: the spawn left its seq without a record). Returns how many it spawned.
+ */
+export const bounded = app.task<{ n: number }, number>('bounded', { queue: 'waits' }, async (ctx, p) => {
+  let spawned = 0;
+  try {
+    for (; spawned < p.n; spawned += 1) await ctx.spawn(kid, { n: spawned });
+  } catch (err) {
+    rethrowControlFlow(err);
+    await fx(ctx, 'bound', 'done', { fenced: false, detail: { name: (err as Error).name, bound: err instanceof TaskBoundError ? err.bound : null } });
+    try {
+      await ctx.step('next', () => 1);
+    } catch (next) {
+      rethrowControlFlow(next);
+      await fx(ctx, 'next', 'done', { fenced: false, detail: (next as Error).message });
+    }
+  }
+  return spawned;
+});

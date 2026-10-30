@@ -19,6 +19,14 @@ export const QUARANTINE = 'select ripresa_v1.quarantine($1, $2, $3, $4::jsonb) a
 export const CHECKPOINTS = 'select seq, kind, name, value from ripresa_v1.checkpoints($1, $2, $3)';
 export const PUT_CHECKPOINT = 'select status, value from ripresa_v1.put_checkpoint($1, $2, $3, $4, $5, $6, $7::jsonb)';
 export const SLEEP = 'select status, wake_at from ripresa_v1.sleep($1, $2, $3, $4, $5, $6::timestamptz, $7)';
+// E06 (core contract, section "Waits, mailboxes and child workflows (E06)").
+export const SPAWN = 'select status, child_id, created from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
+export const SEND = 'select status, value from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
+export const PRODUCER_SEND = 'select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)';
+export const RECEIVE = 'select status, outcome, deadline_at from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)';
+export const WAIT_TASKS = 'select status, outcome, deadline_at from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
+export const WAIT_RESULTS = 'select idx, task_id, state, result, error from ripresa_v1.wait_results($1, $2, $3, $4)';
+export const CONTINUE_AS_NEW = 'select status, run_at from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)';
 // How long until the next item falls due, on the database clock: next_due_at minus the `now` tick
 // used (its report says), which honours ripresa.fake_now. The worker never compares clocks.
 export const TICK =

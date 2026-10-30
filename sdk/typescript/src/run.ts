@@ -7,11 +7,14 @@
 
 import type { Lease } from './lease.ts';
 import { ABANDONED, IDLE, WORKING } from './lease-shared.ts';
-import { Abandoned, Cancelled, type ControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, SDK_TYPES, Suspended, WorkerStopping } from './errors.ts';
+import {
+  Abandoned, Cancelled, ContinuedAsNew, type ControlFlow, isControlFlow, LeaseLost, Nondeterminism, Quarantined, RipresaError, SDK_TYPES, Suspended,
+  WorkerStopping,
+} from './errors.ts';
 import type { Logger } from './log.ts';
 import { encodeJson, type JsonValue, MAX_ERROR_BYTES, utf8Bytes } from './profile.ts';
 import { cleanText, describeThrown, guard, messageOf, prop, textProp, truncate, typeOf } from './safe.ts';
-import { CHECKPOINTS, type ClaimedTask, fence, PUT_CHECKPOINT, QUARANTINE, SLEEP } from './sql.ts';
+import { CHECKPOINTS, type ClaimedTask, CONTINUE_AS_NEW, fence, PUT_CHECKPOINT, QUARANTINE, SLEEP, WAIT_RESULTS } from './sql.ts';
 
 /** What a run needs from its worker. */
 export interface Runtime {
@@ -27,6 +30,15 @@ export interface Checkpoint {
   readonly kind: string;
   readonly name: string;
   readonly value: unknown;
+}
+
+/** One row a child wait recorded (wait_results): the child's final state as of the resolution. */
+export interface WaitRow {
+  readonly idx: number;
+  readonly taskId: string;
+  readonly state: unknown;
+  readonly result: unknown;
+  readonly error: unknown;
 }
 
 /** A step that failed for good: checkpointed only once the handler survives it (see flushFailures). */
@@ -89,6 +101,12 @@ export class Run {
   #work = new AbortController();
   /** A call that ends the attempt (sleep, quarantine, complete...) is being made: only one at a time. */
   #final = false;
+  /**
+   * A durable call that failed after taking its seq (RP003, a refusal, a connection failure) left no
+   * record there, so a replay would make it again and could take another branch: the attempt makes
+   * no durable call after it (see spend). The handler may still return or throw.
+   */
+  #spent: { readonly seq: number; readonly what: string; readonly err: unknown } | null = null;
 
   constructor(rt: Runtime, claimed: ClaimedTask, lease: Lease, claimedAtMs: number) {
     this.rt = rt;
@@ -312,8 +330,8 @@ export class Run {
   }
 
   #count(kind: CallKind, by: number): void {
-    if (kind === 'step') this.#steps += by;
-    else if (kind === 'sleep') this.#sleeps += by;
+    if (kind === 'step' || kind === 'spawn' || kind === 'send') this.#steps += by;
+    else if (kind === 'sleep' || kind === 'wait') this.#sleeps += by;
     else this.#races += by;
   }
 
@@ -444,6 +462,13 @@ export class Run {
    */
   async begin(kind: string, name: string): Promise<{ seq: number; found: Checkpoint | undefined }> {
     this.check();
+    if (this.#spent !== null) {
+      const { seq, what, err } = this.#spent;
+      throw new RipresaError(
+        `task ${this.taskId}: ${what} at seq ${seq} failed without a record (${describeThrown(err, 300, this.rt.debugValues)}); this attempt can make no durable call after it`,
+        { cause: err },
+      );
+    }
     const seq = this.seq;
     this.seq += 1;
     await this.flushFailures();
@@ -582,6 +607,150 @@ export class Run {
     }
   }
 
+  /** A durable call failed after taking `seq`, without a record: no durable call may follow (#spent). */
+  spend(seq: number, what: string, err: unknown): void {
+    if (this.#spent === null && !isControlFlow(err)) this.#spent = { seq, what, err };
+  }
+
+  /**
+   * A durable call that keeps the lease (spawn, send): its row once the engine stored the operation
+   * or found it stored (`exists`). `conflict` is nondeterminism; `quarantined` (a corrupt checkpoint
+   * at seq) and `lease_lost` stop the run. An error leaves seq without a record (spend).
+   */
+  async op(sql: string, args: unknown[], seq: number, kind: string, name: string): Promise<Record<string, unknown>> {
+    this.checkLease();
+    let row: Record<string, unknown> | undefined;
+    try {
+      row = (await this.rt.fetch<Record<string, unknown>>(sql, [...fence(this.claimed), seq, name, ...args]))[0];
+    } catch (err) {
+      this.spend(seq, `${kind} ${JSON.stringify(name)}`, err);
+      throw err;
+    }
+    switch (row?.status) {
+      case 'stored':
+      case 'exists':
+        return row;
+      case 'conflict':
+        return this.diverged(seq, kind, name, null);
+      case 'quarantined':
+        throw this.#corrupt(seq, kind);
+      case 'lease_lost':
+        return this.lose(kind);
+      default:
+        throw new RipresaError(`${kind} returned ${String(row?.status)}`);
+    }
+  }
+
+  /**
+   * A wait (receive, wait_tasks), made like a sleep once the attempt's other work has settled
+   * (suspending): `waiting` ends the attempt (Suspended); `resolved` (a message queued, children
+   * done, a timeout of 0) and `exists` return the outcome, and the attempt goes on under its lease,
+   * as after a sleep's `elapsed`. `cancelled`: the engine cancelled the task instead.
+   */
+  async wait(sql: string, args: unknown[], seq: number, kind: string, name: string): Promise<unknown> {
+    this.checkLease();
+    this.#takeFinal();
+    const previous = this.lease.finishing();
+    let row: { status: string; outcome: unknown; deadline_at: unknown } | undefined;
+    try {
+      row = (await this.rt.fetch<{ status: string; outcome: unknown; deadline_at: unknown }>(sql, [...fence(this.claimed), seq, name, ...args]))[0];
+    } catch (err) {
+      this.lease.restore(previous);
+      this.#final = false;
+      this.#resume();
+      this.spend(seq, `${kind} ${JSON.stringify(name)}`, err);
+      throw err;
+    }
+    const id = this.taskId;
+    switch (row?.status) {
+      case 'resolved':
+      case 'exists':
+        this.lease.restore(previous);
+        this.#final = false;
+        this.#resume();
+        return row.outcome ?? null;
+      case 'waiting': {
+        const until = row.deadline_at instanceof Date ? `, until ${row.deadline_at.toISOString()} at the latest` : '';
+        throw this.ended(new Suspended(id, `task ${id} waits (${kind} ${JSON.stringify(name)} at seq ${seq}${until})`));
+      }
+      case 'cancelled': {
+        const flow = new Cancelled(id, `task ${id}: cancelled instead of waiting (a cancellation was pending)`);
+        acknowledged.add(flow);
+        throw this.ended(flow);
+      }
+      case 'conflict':
+        this.lease.restore(previous);
+        this.#final = false;
+        return this.diverged(seq, kind, name, null);
+      case 'quarantined':
+        throw this.#corrupt(seq, kind);
+      case 'lease_lost':
+        return this.lose(kind);
+      default:
+        throw new RipresaError(`${kind} returned ${String(row?.status)}`);
+    }
+  }
+
+  /** continue_as_new, once the attempt's other work has settled: it always ends the run. */
+  async continueAsNew(payload: string, options: string): Promise<never> {
+    this.checkLease();
+    this.#takeFinal();
+    const previous = this.lease.finishing();
+    let row: { status: string; run_at: unknown } | undefined;
+    try {
+      row = (await this.rt.fetch<{ status: string; run_at: unknown }>(CONTINUE_AS_NEW, [...fence(this.claimed), payload, options]))[0];
+    } catch (err) {
+      this.lease.restore(previous);
+      this.#final = false;
+      this.#resume();
+      throw err;
+    }
+    const id = this.taskId;
+    switch (row?.status) {
+      case 'continued': {
+        const from = row.run_at instanceof Date ? `, its next run from ${row.run_at.toISOString()}` : '';
+        throw this.ended(new ContinuedAsNew(id, `task ${id} continued as new${from}`));
+      }
+      case 'cancelled': {
+        const flow = new Cancelled(id, `task ${id}: cancelled instead of continuing as new (a cancellation was pending)`);
+        acknowledged.add(flow);
+        throw this.ended(flow);
+      }
+      case 'lease_lost':
+        return this.lose('continue_as_new');
+      default:
+        throw new RipresaError(`continue_as_new returned ${String(row?.status)}`);
+    }
+  }
+
+  /**
+   * The rows the child wait at `seq` recorded, read without the lease in pages of checkpointPage:
+   * `count` rows from idx `from` on, each the next idx. Null when the rows don't match that.
+   */
+  async waitResults(seq: number, from: number, count: number): Promise<WaitRow[] | null> {
+    const out: WaitRow[] = [];
+    let after = from - 1;
+    while (out.length < count) {
+      const limit = Math.min(this.rt.checkpointPage, count - out.length);
+      const rows = await this.rt.fetch<Record<string, unknown>>(WAIT_RESULTS, [this.taskId, seq, after, limit]);
+      this.rt.logger.debug(`task ${this.taskId}: loaded ${rows.length} results of the child wait at seq ${seq} after idx ${after}`);
+      if (rows.length === 0) return null;
+      for (const row of rows) {
+        const idx = Number(row.idx);
+        if (idx !== after + 1 || out.length >= count) return null;
+        out.push({ idx, taskId: String(row.task_id), state: row.state, result: row.result ?? null, error: row.error ?? null });
+        after = idx;
+      }
+    }
+    return out;
+  }
+
+  /** The engine quarantined the task: the checkpoint stored at seq fails its kind's schema. */
+  #corrupt(seq: number, kind: string): ControlFlow {
+    this.rt.logger.error(`task ${this.taskId} quarantined by the engine: the ${kind} checkpoint at seq ${seq} is corrupt`, { taskId: this.taskId, epoch: this.claimed.epoch });
+    return this.ended(new Quarantined(this.taskId, `task ${this.taskId}: the ${kind} checkpoint at seq ${seq} is corrupt`));
+  }
+
   lose(where: string): never {
     this.lease.mark('lost');
     this.rt.logger.warn(`task ${this.taskId}: ${where} found the lease lost (epoch ${this.claimed.epoch})`, { taskId: this.taskId });
@@ -650,8 +819,11 @@ export class Run {
   }
 }
 
-/** What a durable call is: a step, a sleep (which suspends the run instead of settling in it), a race. */
-export type CallKind = 'step' | 'sleep' | 'race';
+/**
+ * What a durable call is: a step, a spawn or a send (which settle in the attempt, counted as steps),
+ * a sleep or a wait (receive, a child wait, continueAsNew: they may suspend the run instead), a race.
+ */
+export type CallKind = 'step' | 'sleep' | 'race' | 'spawn' | 'send' | 'wait';
 
 /** Control flow whose acknowledgement already happened (sleep returned `cancelled`). */
 export const acknowledged = new WeakSet<ControlFlow>();

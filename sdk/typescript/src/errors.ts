@@ -111,6 +111,40 @@ export class NonRetryableError extends Error {
 }
 
 /**
+ * SQLSTATE RP003: a `send` would queue more unconsumed messages than the target's queue allows
+ * (`max_task_messages`), or a `spawn` would give the caller more children that aren't final than
+ * its queue allows (`max_task_children`); both 10,000 by default. Raised by `app.send`, `ctx.send`
+ * and `ctx.spawn`. In a handler it ends what the attempt can do (see README, Waits and children).
+ */
+export class TaskBoundError extends RipresaError {
+  override name = 'TaskBoundError';
+  readonly sqlstate = 'RP003';
+  /** Which bound: unconsumed `messages` of the target, or `children` of the caller. */
+  readonly bound: 'messages' | 'children';
+
+  constructor(message: string) {
+    super(message);
+    this.bound = message.includes('messages') ? 'messages' : 'children';
+  }
+}
+
+/**
+ * A replay met a wait (`ctx.receive`, `ctx.waitAll`, `ctx.waitFirst`) that recorded the outcome
+ * `cancelled`: the task was cancelled while it waited, and an administrator resumed it since. The
+ * outcome can't change on a later attempt, so the task fails at once unless the handler catches it.
+ */
+export class WaitCancelledError extends NonRetryableError {
+  override name = 'WaitCancelledError';
+  /** The wait's sequence number. */
+  readonly seq: number;
+
+  constructor(seq: number, message: string) {
+    super(message);
+    this.seq = seq;
+  }
+}
+
+/**
  * Why a run stopped before its handler finished. Never fail a task with one: rethrow it.
  * `isControlFlow(err)` tells them apart from errors.
  */
@@ -125,9 +159,17 @@ export abstract class ControlFlow extends Error {
   }
 }
 
-/** The run suspended (a durable sleep): the worker gave the task back, nothing more runs now. */
+/** The run suspended (a durable sleep, a wait): the worker gave the task back, nothing more runs now. */
 export class Suspended extends ControlFlow {
   override name = 'Suspended';
+}
+
+/**
+ * `ctx.continueAsNew` ended the run: the task starts again with the new payload and an empty
+ * history (the attempt is recorded as succeeded). A kind of suspension: nothing more runs now.
+ */
+export class ContinuedAsNew extends Suspended {
+  override name = 'ContinuedAsNew';
 }
 
 /** Cancellation was requested: the run stops and the task is cancelled. */
@@ -167,6 +209,8 @@ export class Abandoned extends ControlFlow {
 export const SDK_TYPES: ReadonlyMap<object, string> = new Map<object, string>([
   [ValueProfileError.prototype, 'value_profile'],
   [StepTimeoutError.prototype, 'step_timeout'],
+  [TaskBoundError.prototype, 'task_bound'],
+  [WaitCancelledError.prototype, 'wait_cancelled'],
 ]);
 
 /** True for the signals a handler must let through: suspension, cancellation, a lost lease... */
