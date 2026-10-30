@@ -206,6 +206,11 @@ as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 -- in a subtransaction too): '7342,orders=3,'. A value with any other prefix counts as empty. Any
 -- role may set the placeholder setting, at session level too, so without the prefix a session's
 -- own 'set ripresa.wake_marks = ...' could skip the decisions of every transaction it runs (N-1).
+-- The prefix binds the marks to one transaction, which a session can still name itself: a
+-- transaction that writes marks with its own id (read from pg_current_xact_id(), or predicted for
+-- the next autocommit statement) skips its own decision. That takes a deliberate write, affects
+-- only that transaction, and only the safety poll recovers its wake-up (review 4, F2). A value
+-- left from an earlier transaction, a pooled session's leftover or a mistyped setting skips none.
 
 -- True until this transaction has marked the queue with its shard's decision, and while that
 -- decision's notify is suppressed (the entry is ',<queue>!<shard>,' then). The wake triggers'

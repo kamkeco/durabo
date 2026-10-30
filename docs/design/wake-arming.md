@@ -155,6 +155,11 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
    the transaction's id (`pg_current_xact_id()`, the top-level transaction's), and a value with any
    other prefix counts as none: any role may set the placeholder setting, at session level too,
    and a value it set itself would otherwise skip the decisions of every transaction it runs (N-1).
+   A transaction can still skip its own decision by writing marks with its own id, deliberately
+   (`pg_current_xact_id()` read inside it, or the next id predicted for an autocommit statement),
+   and only the safety poll recovers that wake-up (review 4, F2). It affects only that transaction
+   and takes a deliberate write: a value left from an earlier transaction, a pooled session's
+   leftover or a mistyped session setting skips nothing.
 2. **Decide, as late as possible:** in a deferred constraint trigger, which runs just before
    commit, `pg_try_advisory_xact_lock_shared(ripresa.lock_space(), 1000 + s)`; false:
    `pg_notify('ripresa_wake_<s>', '')`. Deciding in an immediate trigger is equally safe (the model
