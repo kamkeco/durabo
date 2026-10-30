@@ -11,7 +11,9 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   claim_locked10_buffers         buffers of a claim on L past 10 heads another transaction holds
   claim_p50_ratio                claim p50 on L over p50 on S, measured interleaved
   enqueue_buffers                buffers of one enqueue
+  enqueue_delayed_buffers        buffers of one enqueue with delay_ms: a scheduled task
   enqueue_many_buffers_per_task  buffers of enqueue_many(100), per task
+  heartbeat_buffers              buffers of one heartbeat_worker among 500 registered workers
   tick_idle_buffers              buffers of an idle tick on L
   tick_idle_buffers_growth       that over an idle tick on S
   tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
@@ -50,6 +52,7 @@ from common import (
 
 BASELINE = Path(__file__).resolve().parent / "gate-baseline.json"
 SMALL, LARGE = 2_000, 100_000
+WORKERS = 500
 TOLERANCE = 0.10
 # name: (checked against the baseline, ceiling)
 GATES = {
@@ -58,7 +61,9 @@ GATES = {
     "claim_locked10_buffers": (True, None),
     "claim_p50_ratio": (False, 1.5),
     "enqueue_buffers": (True, None),
+    "enqueue_delayed_buffers": (True, None),
     "enqueue_many_buffers_per_task": (True, None),
+    "heartbeat_buffers": (True, None),
     "tick_idle_buffers": (True, None),
     "tick_idle_buffers_growth": (True, 1.5),
     "tick_promote_buffers_per_task": (True, None),
@@ -102,10 +107,21 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     numbers["claim_p50_ratio"] = claim_p50_ratio(s, l_)
 
     numbers["enqueue_buffers"] = call_buffers(s, "select * from ripresa_v1.enqueue('other', 'job', '{}')", None)
+    # A scheduled task: tasks_scheduled and the CLI's tasks_listed (E19) each take an entry.
+    numbers["enqueue_delayed_buffers"] = call_buffers(
+        s, "select * from ripresa_v1.enqueue('other', 'job', '{}', '{\"delay_ms\": 3600000}')", None
+    )
     items = json.dumps([{"queue": "other", "task": "job", "payload": {"i": i}} for i in range(100)])
     numbers["enqueue_many_buffers_per_task"] = (
         call_buffers(s, "select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (items,)) / 100
     )
+    # The CLI's workers_seen (E19) indexes last_seen_at, so a heartbeat is no longer HOT.
+    workers = [str(uuid.uuid4()) for _ in range(WORKERS)]
+    info = json.dumps({"queues": ["other"], "capabilities": [{"task": "job", "version": 1}]})
+    for worker in workers:
+        s.execute("select ripresa_v1.register_worker(%s::uuid, %s::jsonb)", (worker, info))
+    s.execute("vacuum (analyze) ripresa.workers")
+    numbers["heartbeat_buffers"] = call_buffers(s, "select ripresa_v1.heartbeat_worker(%s::uuid)", (workers[WORKERS // 2],))
     numbers["tick_idle_buffers"] = tick_buffers(l_)
     numbers["tick_idle_buffers_growth"] = numbers["tick_idle_buffers"] / tick_buffers(s)
 

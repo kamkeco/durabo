@@ -7,7 +7,9 @@
     "claim_buffers_growth": 1.1429,
     "claim_locked10_buffers": 160,
     "enqueue_buffers": 20,
+    "enqueue_delayed_buffers": 18,
     "enqueue_many_buffers_per_task": 11.19,
+    "heartbeat_buffers": 12,
     "tick_idle_buffers": 41,
     "tick_idle_buffers_growth": 1.0,
     "tick_promote_buffers_per_task": 13.681
