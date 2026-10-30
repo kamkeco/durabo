@@ -418,7 +418,8 @@ on the pool (N1); claiming everything means every queue. After a claim on `s`:
   give-up row: a round on another shard says nothing about it;
 - nothing, right after a `work` answer on `s`: back off as `locked` (the claim lost the row the test
   found, or refused it; 6, N1);
-- nothing otherwise: `wake_check` `s` if it holds a key, else `wake_arm` `s` (step 2).
+- nothing otherwise: after a flag of `s`, its release, then `wake_arm` `s` (step 5); else
+  `wake_check` `s` if it holds a key, or `wake_arm` `s` (step 2).
 
 **Steps.**
 
@@ -439,22 +440,33 @@ on the pool (N1); claiming everything means every queue. After a claim on `s`:
    - `work`: claim the shard (the recheck);
    - `locked`: back off 10 ms, doubling up to 1 s while it stays locked;
    - `retry`: back off 5 to 20 ms with jitter, doubling up to 1 s.
-3. **Take a task.** Before running a task, call `wake_release` with every shard that holds a key,
-   armed shards in `p_armed` and covered ones in `p_covered` (a sentinel's handover happens inside),
-   and record them as holding none. The back-offs and flags stay. Then run it, and claim everything
-   (but the shards on the give-up back-off) while a slot is free. The claimed tasks hold their
-   slots, and their leases are renewed, from the claim on; their handlers start once the release
-   has answered, so a release behind a blackhole delays them by up to its deadline (5 s), the cost
-   of releasing before the handler.
+3. **Take a task.** Before a task's handler starts, give up every key: call `wake_release` with
+   every shard that holds one, armed shards in `p_armed` and covered ones in `p_covered` (a
+   sentinel's handover happens inside), and record them as holding none. A release sent beside
+   the claim (step 5) gives up its shard, and the handler waits for its answer too. The back-offs
+   and flags stay. Then run it, and claim everything (but the shards on the give-up back-off)
+   while a slot is free. The claimed tasks hold their slots, and their leases are renewed, from
+   the claim on; their handlers start once the release has answered, so a release behind a
+   blackhole delays them by up to its deadline (5 s), the cost of releasing before the handler. A
+   handler started before the release answers keeps the arm through its task
+   (`WakeArmingLateRelease`, 8).
 4. **Wait** for a flag that counts (*work* on any shard, *handover* on a shard whose key isn't the
    arm), the earliest back-off, the safety poll, a freed slot, an owed handover's retry (step 6),
    the health ping's due time and a reconnect's. Never wait on a due nothing can act on: while no
    listener is connected, owed handovers aren't due, as pings aren't.
 5. **Act** on what ended the wait:
-   - the flags of shard `s`: clear them; if `s` holds a key, `wake_release` `s` alone (a sentinel
-     unlocks first, then hands over); claim `s`. Every other shard keeps its key: releasing them
-     too would let a handover on one shard release this worker's arm on another, whose handover
-     releases another worker's arm on the first, forever (`WakeArmingShardsReleaseAll`);
+   - the flags of shard `s`: clear them; claim `s`, and give up `s`'s key if it holds one
+     (`wake_release` `s` alone: a sentinel unlocks, then hands over), whatever the claim returns
+     (the give-up row included). The two go in either order
+     or at once: sent together, the release on the listener and the claim on the pool, the
+     wake-up costs the slower round trip instead of both in series, and the claim may answer
+     first. The model checks every order (`WakeArmingParallel`; `WakeArmingClaimFirst`, the claim
+     first). A task the claim took waits for the release (step 3); when the claim went first and
+     took one, step 3's release, with every key, gives up `s`'s too. A claim that took nothing:
+     release `s`, then `wake_arm` `s` (step 2), without claiming again. Every other shard keeps
+     its key: releasing them too would let a handover on one shard release this worker's arm on
+     another, whose handover releases another worker's arm on the first, forever
+     (`WakeArmingShardsReleaseAll`);
    - a `locked` or `retry` back-off of `s`: claim `s`;
    - the safety poll (the SDK's poll interval, or `tick`'s `next_due_at` if sooner): claim
      everything (but the shards on the give-up back-off), and make the listener's round trip:
@@ -507,9 +519,9 @@ stop that pays its debts before it releases, and a listener closed while it was 
 
 ## 8. The model
 
-`specs/WakeArming.tla`, one shard, checked by `scripts/check-tla.sh`: 33 checks, 14 minutes in all
-with 2 TLC workers in round 3's run, on a machine shared with other runs (load average 10 to 20 on
-8 cores; 32 minutes at about 30). Besides workers and producers it has *lockers*, ordinary transactions that UPDATE a ready
+`specs/WakeArming.tla`, one shard, checked by `scripts/check-tla.sh`: 41 checks, 12 minutes in all
+with 2 TLC workers in round 4's run, on a machine shared with other runs (load average 9 to 13 on
+8 cores; round 3's 33 checks took 14 minutes at 10 to 20, 32 at about 30). Besides workers and producers it has *lockers*, ordinary transactions that UPDATE a ready
 row, keep its lock to their end, and commit (the row is no longer claimable) or roll back (it is
 claimable again, and nobody is notified). A claim locks the row it takes until its transaction
 commits or rolls back, and a claim or recheck skips rows other transactions lock.
@@ -534,7 +546,29 @@ one.
 | `WakeArmingSplit` | READ COMMITTED; 2 workers serving two kinds of work; 1 × 2; 1 locker; 1 claim rollback | 78,009 | 24 s | both | a covered worker's recheck takes an item the sentinel can't claim; a covered worker backs off |
 
 Trio has one producer transaction because two took over half an hour on that machine. Split gained
-a claim rollback in round 3, as the round-2 review proposed. Broken variants, each caught. Unless stated otherwise, a variant's config runs READ COMMITTED with one
+a claim rollback in round 3, as the round-2 review proposed.
+
+**The wake-up's order** (round 4, 7 step 5). The configs above release a woken worker's key, then
+claim. Two more orders are correct too: `claimfirst`, where the woken worker claims keeping its key
+and releases once the claim has answered, whatever it took, and `parallel`, where it sends both at
+once, so the claim's statement and commit and the release's unlock and handover interleave in any
+order (the claim first, the release first, or one inside the other). A task's handler starts once
+both have answered; a claim that took nothing is followed by the release, then the arm. The arm
+is then held a few steps longer, through the claim, but never while a handler runs: `ArmedMeansIdle`
+allows the claim-first steps, and `LateRelease`, whose handler starts as its claim commits, before
+its release, breaks it. A woken sentinel still to release counts as one about to wake the covered
+sleepers in `NoLostWakeup`, as one in its claim's transaction did.
+
+| Config | Bounds | Distinct states | Time | Liveness | Witnesses |
+|---|---|---|---|---|---|
+| `WakeArmingClaimFirst` | `claimfirst` on Split's bounds | 109,187 | 33 s | both | a woken sentinel holding its claimed task and the arm |
+| `WakeArmingParallel` | `parallel` on Split's bounds | 131,104 | 34 s | both | the same; a release that unlocked the arm before the claim answered |
+| `WakeArmingParallelPair` | `parallel`; READ COMMITTED; 2 workers serving the same work; 1 × 2; 1 locker; 1 claim rollback | 220,065 | 47 s | both | none |
+| `WakeArmingParallelTrio` | `parallel`; READ COMMITTED; 3 workers; 1 × 1 | 165,347 | 50 s | both | none |
+
+`parallel` allows every order `claimfirst` does, and more, so its configs check claim-first too.
+
+Broken variants, each caught. Unless stated otherwise, a variant's config runs READ COMMITTED with one
 producer, no locker and no claim rollback. The states are those TLC had found when it stopped.
 
 | Variant | What it breaks | Caught by | Bounds | States |
@@ -553,6 +587,7 @@ producer, no locker and no claim rollback. The states are those TLC had found wh
 | `KeepArmed` | a woken sentinel keeps the arm through its task | `ArmedMeansIdle` | 1 worker; 1 × 2 | 115 |
 | `OwnHandover` | a session acts on its own handover, as at a2e5654; the review's loop | `Quiescence` | 2 workers; 1 × 1 | 1,294 |
 | `PidOnly` | the PID filter alone: a handover still wakes a sentinel | `Quiescence` | 3 workers; 1 × 1 | 30,535 |
+| `LateRelease` | a woken sentinel claims first and starts its handler as the claim commits, before its release has run | `ArmedMeansIdle` | 1 worker; 1 × 2 | 191 |
 
 What it abstracts: a claim statement is one step and its transaction's end another (its READ
 COMMITTED snapshot is taken at its start, and it touches no arm state); COMMIT makes rows visible,
@@ -565,12 +600,17 @@ try fail, and every failed try backs off; the row lock of `wake_arm`'s test is a
 back at once, as the configs' claim rollbacks do; a locker's UPDATE
 waiting for a lock is not modelled (it locks only a free ready row); one item per producer
 transaction; one shard (two in `WakeArmingShards`, below); no safety poll, crash or reconnect.
+The claim that follows a recheck (`wake_arm`'s `work`) commits and releases in one step, as
+before; the woken claim of the claim-first orders keeps its statement, its commit and the
+release's unlock and handover as separate steps, since their order is what those configs check.
 
 **Two shards.** `specs/WakeArmingShards.tla` checks the listener's per-shard rule (7) on two shards:
 two workers, each listening on both, with one task slot, and per shard a key (none, the arm or the
 cover), a back-off and the *work* and *handover* flags; one producer per shard with one transaction;
 READ COMMITTED, no lockers and no claim rollbacks (the one-shard model checks those). A
-notification on a shard releases that shard alone and claims it; taking a task releases every
+notification on a shard releases that shard alone and claims it (the release first: the order
+within a shard is the one-shard model's question, and the shards' rule, which keys a wake-up
+releases, is the same in every order); taking a task releases every
 shard, handing over where the worker was the sentinel (the release without a notification that the
 one-shard model lacks); the handover filter is per shard. The listener's calls run one at a time;
 otherwise its shards' steps interleave in any order, and claims (on the pool) at any time. It checks,
@@ -627,6 +667,44 @@ showed no contention; wake-up p99 was above 20 ms, as always-notify's was; and a
 beside a busy one on its shard waited for its `retry` back-off (p99 279 ms against 12.8 ms on
 separate shards), which (11) item 1 must weigh.
 
+**Round 4: the wake-up path** (`bench/wake.py --only latency,mixed`, 18:46 to 19:09 on
+2026-10-30, under the bench lock; load average 19 at the start after a spike, 6 to 15 during the
+cases). The orders of 7 step 5 take turns in 2 s slots, every worker switching at once, so they
+share the machine's load, which separate runs on this machine don't. Each sample is an enqueue's
+commit to the moment its handler could start (the claim has returned it and the release has
+answered); about 200 per order, none missed:
+
+| Idle workers | Wake-up order | p50 | p95 | p99 | max |
+|---|---|---|---|---|---|
+| 1 | release, then claim (until round 4) | 2.71 ms | 12.6 ms | 24.5 ms | 39.9 ms |
+| 1 | claim, then release | 2.69 ms | 10.2 ms | 22.3 ms | 37.2 ms |
+| 1 | both at once | 2.32 ms | 13.3 ms | 18.9 ms | 32.5 ms |
+| 1 | release, then claim, its commit as before (6, no flush) | 2.73 ms | 14.9 ms | 29.5 ms | 91.5 ms |
+| 1 | always-notify (a case of its own) | 1.57 ms | 6.4 ms | 9.0 ms | 24.3 ms |
+| 8 | release, then claim | 2.80 ms | 8.9 ms | 15.5 ms | 27.7 ms |
+| 8 | claim, then release | 2.87 ms | 9.2 ms | 15.2 ms | 31.8 ms |
+| 8 | both at once | 2.96 ms | 9.8 ms | 14.3 ms | 27.2 ms |
+| 8 | release, then claim, its commit as before | 2.83 ms | 9.8 ms | 12.3 ms | 22.2 ms |
+| 8 | always-notify | 2.13 ms | 7.0 ms | 10.1 ms | 21.2 ms |
+
+- Claiming first saves nothing on one shard: the handler still waits for the release, so the path
+  is the same two round trips. Sending both at once takes the release off it: 0.4 ms at the
+  median with one worker. With eight, a covered worker's claim races the sentinel's in every
+  order (every listener hears the producer), and the orders are within noise.
+- The commit without a flush saves nothing, as 6 explains: a commit that wrote no WAL has none to
+  wait for. On :55442, autocommit `pg_notify` takes 0.031 ms with `synchronous_commit` on and
+  0.032 ms off, against 0.065 and 0.031 ms for an INSERT. The Python SDK (`bench/wake_sdk.py` at
+  round 8's listener, release first and the history prefetch, 100 samples per run), alternating
+  this branch's SQL with the SQL before the change: one worker p50 13.0 and 3.4 ms with it (p99
+  73 and 19 ms, load 14 and 9), 4.8 and 9.4 ms without (p99 53 and 52 ms, load 10 and 38); eight
+  workers p50 15.7 and 10.7 ms with it, 15.5 and 28.7 ms without. The load swings the SDK's
+  numbers far more than any setting could.
+- The idle queue beside a busy one (item 7): the two names the old hash put on one shard now have
+  two (10 and 11), the idle worker's `retry` back-offs fell from 1,900 to 0, and its wake-up took
+  p50 1.7 ms, p99 19.4 ms, against 1.6 and 13.0 ms for two names on separate shards (round 3, on
+  one shard: 42 and 392 ms). A first run during a load spike gave 7.5 and 75 ms, against 2.1 and
+  12.2 ms for the separate pair.
+
 ## 10. Decisions
 
 The coordinator's, in `epics/STATUS.md` ("Wake arming"):
@@ -654,6 +732,10 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
    off (latency). And a session that holds the arm, or waits for it, is a sentinel that never
    hands over: once it lets go, the workers it covered wait for their poll (5). No wake-up is lost
    beyond the poll. The threat model has it as T29.
+6. **The wake-up path's latency.** `wake_release` and `wake_handover` commit with
+   `synchronous_commit` off for their transaction (6). A woken worker's claim and release go in
+   either order or at once, its handler after the release (7, step 5), once the model had checked
+   every order (8).
 
 ## 11. Open questions
 
