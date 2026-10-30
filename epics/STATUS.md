@@ -1,6 +1,6 @@
 # Status
 
-Kept by the coordinator on `main`; workstream agents don't edit it. Last update: 2026-10-29.
+Kept by the coordinator on `main`; workstream agents don't edit it. Last update: 2026-10-30.
 
 ## How the team works
 
@@ -190,6 +190,8 @@ Kept by the coordinator on `main`; workstream agents don't edit it. Last update:
 - **2026-10-29, the Cursor lane (07:45–07:58 UTC):** reviews moved to the Cursor subscription failed. Gemini 3.1 Pro ended after two steps with `resource_exhausted`. Claude Opus 4.6 stalled at its first tool call with no progress for five minutes, and two more queued behind it never started. GPT-5.5 isn't available there, and GPT-6.1 Sol shares Astra's exhausted quota. The coordinator stopped them and moved reviews to Claude Opus 5.5.
 
 - **2026-10-29, the rate limit a third time (17:40):** with seven agents running (six builders and a reviewer that had just finished), all six builders stopped within four minutes on "would exceed your account's rate limit", after about seven and a half hours of continuous work. Shell jobs they had started finished on their own; waits' final matrix passed on 15, 16 and 18 after its builder had stopped. Work resumed at about 20:50 with at most five agents: each round restarted from its commits, with a resume note listing what was done, the decisions sent after its brief, and what `main` had gained.
+
+- **2026-10-30, the rate limit a fourth time (00:36):** nine agents had started since 23:53, about 52M tokens in 43 minutes. The four reviews that had finished by 00:24 wrote their reports; the five agents still running (Python round 6, TypeScript round 6, conformance round 5, the CLI and the E17 design review) all stopped within ten minutes on the same message, and nothing ran overnight. `int/round8`'s matrix kept going: PostgreSQL 17 finished with 2 failures in 806 tests (a Python lease-keeper test and a conformance scenario, both timeouts under that load), then PostgreSQL 15 ran for seven hours, with tests overrunning their 90 s timeouts by up to 900 s, which points to the Mac sleeping. The coordinator stopped it at 08:10 and restarted the whole matrix under `caffeinate`, with a separate 12-hour `caffeinate -i` keeping the Mac awake while agents work. Work resumed at 08:12 with five agents, each from its commits and a resume note.
 
 ## Next
 
