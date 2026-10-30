@@ -435,7 +435,7 @@ Nothing else notifies: not a claim, a renewal, a checkpoint, a retry that's sche
 
 | Function | Returns |
 |---|---|
-| `queue_channels(p_queues text[])` | `setof (queue text, channel text, enabled boolean)`, in request order (a name may repeat): the wake channel of each queue, and whether wake-ups are on for it now. Queues needn't exist: a name that has no shard yet gets one now, in request order, and its queue keeps it when it's created. At most 1,000 names |
+| `queue_channels(p_queues text[])` | `setof (queue text, channel text, enabled boolean)`, in request order (a name may repeat): the wake channel of each queue, and whether wake-ups are on for it now. Queues needn't exist: a name that has no shard yet gets one now, and its queue keeps it when it's created. New names are assigned in name order, whatever the request's, so calls at once that name the same new queues never deadlock. At most 1,000 names |
 | `result_channel(p_task_id uuid)` | `(channel text, enabled boolean)`: the task's result channel, and whether result notifications are on for its queue (for an unknown task, for the installation) |
 | `watch_result(p_task_id uuid)` | `text`: the task's state, or `not_found`. Sets the task's `notify_result` flag, under the task's row lock, unless it's already set or the task is final (`succeeded`, `failed`, `cancelled`: then it changes nothing). Idempotent; producers |
 | `ping_listener(p_channel text)` | `(channel text, queue_usage double precision)`. Notifies `p_channel`, which must match `^ripresa_ping_[a-z0-9_]{1,48}$`, when the transaction commits, whatever the switches say. `queue_usage` is the share of PostgreSQL's notification queue in use, 0 to 1 |

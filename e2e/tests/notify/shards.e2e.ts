@@ -83,6 +83,38 @@ test('queues created at once take distinct shards, even once a rolled-back assig
   ).toEqual({ n: 0 });
 });
 
+test('two queue_channels calls at once that name the same new queues in opposite orders never deadlock, and each answers in its request order (review 4, F5)', async ({ db }) => {
+  const [s1, s2] = [await db.session(), await db.session()];
+  const channels = (s: typeof s1, queues: string[]) =>
+    s.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [queues]);
+  // Each call is autocommit, as a worker's first call is. Every assignment's row stays locked to
+  // the end of its call, and the other call's assignment of that name waits for it: in request
+  // order the two calls each held a name the other waited for, and one failed with 40P01 after
+  // deadlock_timeout, once in every round.
+  const deadlocks: string[] = [];
+  for (let round = 0; round < 40; round++) {
+    const queues = Array.from({ length: 50 }, (_, i) => `n${round}_${i}`);
+    const reversed = [...queues].reverse();
+    const [a, b] = await Promise.allSettled([channels(s1, queues), channels(s2, reversed)]);
+    for (const r of [a, b]) {
+      if (r.status === 'rejected') deadlocks.push(`round ${round}: ${(r.reason as { code?: string }).code ?? String(r.reason)}`);
+    }
+    if (a.status === 'fulfilled' && b.status === 'fulfilled') {
+      expect(a.value.rows.map((r) => r.queue)).toEqual(queues);
+      expect(b.value.rows.map((r) => r.queue)).toEqual(reversed);
+      const fromA = new Map(a.value.rows.map((r) => [r.queue, r.channel]));
+      expect(b.value.rows.every((r) => fromA.get(r.queue) === r.channel)).toBe(true);
+    }
+  }
+  expect(deadlocks).toEqual([]);
+  // 2,000 names on 64 shards, still in turn: the 64 latest hold every shard.
+  expect(
+    await db.one<{ n: number }>(
+      'select count(distinct shard)::int as n from (select shard from ripresa.wake_queue_shards order by turn desc limit 64) as l',
+    ),
+  ).toEqual({ n: 64 });
+});
+
 test("a busy queue never holds back an idle queue's arm: two names the old hash put on one shard now have two", async ({ db }) => {
   const e = await Engine.open(db);
   const pair = await db.one<{ busy: string; idle: string }>(
