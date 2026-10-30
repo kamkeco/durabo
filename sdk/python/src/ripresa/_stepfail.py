@@ -71,6 +71,7 @@ class _Seen(NamedTuple):
     cause: _Seen | None
     context: _Seen | None  # the implicit context, unless it is the cause
     context_is_cause: bool
+    db: dict[str, JSON] | None = None  # a database error's record (item 17): its only record
 
 
 def deliver(exc: Exception) -> NoReturn:
@@ -151,7 +152,8 @@ def _see(exc: BaseException, depth: int, met: set[int] | None = None) -> _Seen:
     seen_context = _see(context, depth + 1, met) if context is not None and not same else None
     suppress = bool(exc.__suppress_context__)
     known = cast("tuple[object, ...]", args)
-    return _Seen(cls, message, known, attrs, slots, suppress, seen_cause, seen_context, same)
+    db = database_error(exc) if isinstance(exc, psycopg.Error) else None
+    return _Seen(cls, message, known, attrs, slots, suppress, seen_cause, seen_context, same, db)
 
 
 def _aliased(seen: _Seen) -> bool:
@@ -192,10 +194,15 @@ def _slot_names(cls: type) -> list[str]:
 
 
 def _traceback(exc: BaseException) -> str:
-    return traceback_of(exc, limit=_TRACEBACK_CHARS)
+    return traceback_of(exc, limit=_TRACEBACK_CHARS, durable=True)
 
 
 def _record(seen: _Seen, traceback: str | None) -> dict[str, JSON]:
+    if seen.db is not None:
+        # A database error as a cause or a context: item 17's object, never its str(), whose DETAIL
+        # and LINE quote values. A replay rebuilds it as a StepError, which differs from the
+        # original, so the failure it is part of reaches the handler as a StepError, on both runs.
+        return dict(seen.db)
     err: dict[str, JSON] = {"type": stored_type(seen.cls), "message": clean_text(seen.message)}
     err["module"] = seen.cls.__module__
     if _exact(list(seen.args)):

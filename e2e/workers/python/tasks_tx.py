@@ -201,9 +201,10 @@ def _duplicate() -> None:
 async def tx_unique(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """psycopg's errors are stored as {"type": "DatabaseError", "message", "sqlstate"} (contract
     section 6, item 17): a step and a transactional step whose SQL raises 23505 (the test's
-    public.tx_unique holds id 1), both survived, so both are checkpointed. The handler records what
-    it saw of each (``seen/report``), sleeps (attempt 2 replays both), and with ``raise`` lets a third
-    23505 out of the handler, the task's error."""
+    public.tx_unique holds id 1), both survived, so both are checkpointed, and a step whose SQL raises
+    22P02, stored with its primary message as is. The handler records what it saw of each
+    (``seen/report``), sleeps (attempt 2 replays them), and with ``raise`` lets a 23505 out of the
+    handler, the task's error."""
     seen: dict[str, Any] = {}
     try:
         await ctx.step("step", _duplicate)
@@ -217,6 +218,15 @@ async def tx_unique(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         await ctx.transaction("transaction", insert)
     except Exception as exc:  # noqa: BLE001 - what the handler sees is the test's subject
         seen["transaction"] = _saw(exc)
+
+    def malformed() -> None:  # the step's own SQL: 22P02, whose message quotes the value
+        with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+            conn.execute("select 'abc'::int")
+
+    try:
+        await ctx.step("decode", malformed)
+    except Exception as exc:  # noqa: BLE001 - what the handler sees is the test's subject
+        seen["decode"] = _saw(exc)
     fx(ctx, "seen", "report", seen, fenced=False)
     await ctx.sleep(0.01)
     if p.get("raise"):

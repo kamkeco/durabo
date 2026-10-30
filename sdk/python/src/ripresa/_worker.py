@@ -634,13 +634,13 @@ class Worker:
             except Exception as exc:  # noqa: BLE001 - logged; its lease expires and tick recovers it
                 wlog.warning("task %s: couldn't release it (%s); its lease will expire", task_id, self._describe(exc))
                 continue
-            if status == "ok":
+            if status in ("ok", "cancelled"):  # cancelled: requested meanwhile, and the attempt still ends released
                 wlog.warning(
                     "task %s released: this worker refused the claim that took it (attempt %s ends released, not"
                     " charged)", task_id, epoch,
                 )  # fmt: skip
             else:
-                wlog.warning("task %s: release answered %s", task_id, status)
+                wlog.warning("task %s: release answered %s; its lease will expire", task_id, status)
 
     def _start(self, slots: list[_Slot]) -> None:
         """Starts the handlers of claimed slots."""

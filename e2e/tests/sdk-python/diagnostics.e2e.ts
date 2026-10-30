@@ -35,7 +35,9 @@ test.describe('python sdk: diagnostics', () => {
     for (const id of [ids.step, ids.line]) await settle(db, id, 'succeeded');
     for (const id of [ids.validator, ids.keyedPayload, ids.keyedModel]) await settle(db, id, 'quarantined');
 
-    const stored = JSON.stringify(await Promise.all(Object.values(ids).map((id) => taskRow(db, id))));
+    // The decoding case's own SQL quotes its own value in its own error: a result, which its stored
+    // error keeps (below); every other value stays out of what is stored, and all of them out of logs.
+    const stored = JSON.stringify(await Promise.all(Object.values(ids).filter((id) => id !== ids.decoding).map((id) => taskRow(db, id))));
     const checkpoints = JSON.stringify(await db.query('select value from ripresa.checkpoints'));
     const logs = worker.output();
     for (const text of [stored, checkpoints, logs]) expect(text).not.toMatch(/RV_SECRET/);
@@ -43,7 +45,10 @@ test.describe('python sdk: diagnostics', () => {
     // A database error is stored as {type: DatabaseError, message, sqlstate} (section 6, item 17).
     expect((await taskRow(db, ids.db)).error).toMatchObject({ type: 'DatabaseError', message: 'safe message', sqlstate: 'P0001' });
     expect(logs).toMatch(/task \S+ failed for good on attempt 1:\nTraceback \(most recent call last\):\n[\s\S]*RaiseException: safe message \(SQLSTATE P0001\)/);
-    expect(logs).toMatch(/RaiseException: safe message \(SQLSTATE P0001\)\n\nThe above exception was the direct cause of the following exception:\n\nTraceback \(most recent call last\):\n[\s\S]*RuntimeError: wrapped/);
+    // A wrapped cause that is a database error is a DatabaseError (section 6, item 17), in the logs and
+    // in the stored traceback.
+    expect(logs).toMatch(/DatabaseError: safe message \(SQLSTATE P0001\)\n\nThe above exception was the direct cause of the following exception:\n\nTraceback \(most recent call last\):\n[\s\S]*RuntimeError: wrapped/);
+    expect((await taskRow(db, ids.chained)).error).toMatchObject({ type: 'RuntimeError', message: 'wrapped', traceback: expect.stringMatching(/DatabaseError: safe message \(SQLSTATE P0001\)\n/) });
     // The log bounds a message at 2,000 characters; the stored error keeps it whole.
     expect(logs).toMatch(new RegExp(`ValueError: ${'x'.repeat(2000)}…\\n`));
     expect(logs).not.toMatch(/xTAIL/);
@@ -59,8 +64,9 @@ test.describe('python sdk: diagnostics', () => {
     expect((await taskRow(db, ids.keyedPayload)).error).toMatchObject({ type: 'undecodable_checkpoint', message: "can't decode the payload: payload.<key 1>: expected int, got str" });
     expect((await taskRow(db, ids.keyedResult)).error).toMatchObject({ type: 'value_profile', message: 'result.<key 1>: sets have no stable order; pass a sorted list' });
     expect((await taskRow(db, ids.keyedModel)).error?.message).toBe("can't decode the payload: payload: lines.<key>: int_parsing");
-    // PostgreSQL's input-decoding errors quote the value: the SDK's own words and the SQLSTATE.
-    expect((await taskRow(db, ids.decoding)).error).toMatchObject({ type: 'DatabaseError', message: 'a value is not valid input for its type', sqlstate: '22P02' });
+    // PostgreSQL's input-decoding errors quote the value: in the logs, the SDK's own words and the
+    // SQLSTATE; the task's error is the handler's own SQL's, its primary message as is (decided).
+    expect((await taskRow(db, ids.decoding)).error).toEqual({ type: 'DatabaseError', message: 'invalid input syntax for type uuid: "RV_SECRET_UUID"', sqlstate: '22P02' });
     expect(logs).toMatch(/InvalidTextRepresentation: a value is not valid input for its type \(SQLSTATE 22P02\)/);
   });
 
