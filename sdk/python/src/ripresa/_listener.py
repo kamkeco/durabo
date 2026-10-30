@@ -55,6 +55,7 @@ CALL_TIMEOUT = 5.0  # every call on the listener session, LISTEN and the safety 
 PING_INTERVAL = 10.0  # the listener's health ping, from the pool (core contract, "Listener health")
 PING_TIMEOUT = 10.0  # a ping not heard by then: the listener is lost (step 8)
 DEAD_STARTS = 3  # fresh listeners in a row whose first ping never came: wake-ups don't reach this worker
+STOP_WAIT = 1.0  # step 7: how long the owed handovers wait for their old backends to end
 _WAKE_CHANNEL = re.compile(r"^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$")
 
 Fetch = Callable[..., Awaitable[list[dict[str, Any]]]]
@@ -461,10 +462,46 @@ class Listener:
         self._retry_connect(f"the listener is lost ({what}: {describe(exc)})")
 
     async def stop(self) -> None:
-        """Step 7: ``wake_release`` of every shard that holds a key, then the session closes."""
+        """Step 7: the owed handovers first, then ``wake_release`` of every shard that holds a key,
+        then the session closes."""
+        if any(s.owed for s in self.shards.values()):
+            await self._pay_at_stop()
         if self.conn is not None and self.holding():
             await self.release(self.holding())
         await self._drop()
+
+    async def _pay_at_stop(self) -> None:
+        """Step 7's owed handovers: sent once the old backends they wait for have ended, which is
+        waited for ``STOP_WAIT`` at most, so the shutdown isn't held up (past it they aren't sent,
+        and the covered workers find their work at their poll). On the session if there is one;
+        without one (lost, or wake-ups off), from the pool: ``wake_handover`` takes no key, and the
+        handover is the same NOTIFY from any session. One try: a stopping worker doesn't retry."""
+        owed = [c for c, s in self.shards.items() if s.owed]
+        give_up = time.monotonic() + STOP_WAIT
+        while self._ended and not await self._old_ended():
+            if time.monotonic() >= give_up:
+                llog.warning(
+                    "the owed handovers of %s aren't sent: old listener backend %s still runs after %g s, and the"
+                    " worker is stopping", ",".join(owed), ",".join(str(pid) for pid, _ in self._ended), STOP_WAIT,
+                )  # fmt: skip
+                return
+            await asyncio.sleep(0.05)
+        on = "the listener" if self.conn is not None else "the pool"
+        try:
+            if self.conn is not None:
+                rows = await self._call(WAKE_HANDOVER, (owed,))
+            else:
+                rows = await self.fetch(WAKE_HANDOVER, (owed,), retries=0)
+        except Exception as exc:  # noqa: BLE001 - stopping: logged, and the covered workers poll
+            llog.warning("the owed handovers of %s weren't sent while stopping (%s)", ",".join(owed), describe(exc))
+            return
+        for channel in owed:
+            self.shards[channel].owed = False
+        handed = [str(r["handed_over"]) for r in rows if r.get("handed_over")]
+        llog.info(
+            "owed handovers sent on %s (to covered workers on %s), while stopping, from %s",
+            ",".join(owed), ",".join(handed) or "none", on,
+        )  # fmt: skip
 
     # -- health ------------------------------------------------------------------------------------
 

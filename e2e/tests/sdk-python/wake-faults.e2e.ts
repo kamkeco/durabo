@@ -6,7 +6,7 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { enqueue, sleep, waitForEffect } from './support.ts';
-import { awaitsOf, holds, listenerPid, onShards, wokenIn } from './wake-support.ts';
+import { awaitsOf, holds, IDLE, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
@@ -102,6 +102,40 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       await worker.waitForLine(new RegExp(`notification on ${q!.channel} \\(work\\)`), { after: mark });
     } finally {
       if (renamed) await db.query('alter function ripresa_v1.queue_channels_real(text[]) rename to queue_channels');
+    }
+  });
+
+  // Review 9, L5: step 7 released the keys a stopping worker held but never paid what it owed, so
+  // the covered workers slept on with the arm free until their poll. A's listener goes through a
+  // proxy that resets every connection: it is lost while it is the sentinel, and every reconnect is
+  // refused, so A owes the handover with no session to pay it on when it stops.
+  test('a worker stopped while it owes a handover sends it first: the covered worker gets it, and an enqueue on that shard wakes it within 2 s', { timeout: 90_000 }, async ({ db, fx, network, python }) => {
+    const [q] = await onShards(db, 1);
+    const proxy = await network.proxy({ name: 'listener-a' });
+    const a = await python.worker(['--queues', q!.queue, ...IDLE, '--listener-dsn', proxy.url], { name: 'worker-a' });
+    const pa = await listenerPid(a);
+    await holds(db, pa, `arm ${q!.shard}`, 'worker A');
+    const b = await python.worker(['--queues', q!.queue, ...IDLE], { name: 'worker-b' });
+    const pb = await listenerPid(b);
+    await holds(db, pb, `cover ${q!.shard}`, 'worker B');
+    const mark = a.cursor;
+    proxy.reset();
+    try {
+      await a.waitForLine(/the listener is lost/, { after: mark, timeoutMs: 20_000 });
+      await a.waitForLine(/the listener couldn't connect/, { after: mark, timeoutMs: 20_000 });
+      await expect.poll(async () => (await db.query('select 1 from pg_stat_activity where pid = $1', [pa])).length, { timeout: 20_000 }).toBe(0);
+      const heard = new RegExp(`notification on ${q!.channel} \\(handover\\) from backend \\d+`);
+      expect(b.output()).not.toMatch(heard);
+      const bmark = b.cursor;
+      a.signal('SIGTERM');
+      expect((await a.waitForExit({ timeoutMs: 15_000 })).code).toBe(0);
+      await b.waitForLine(heard, { after: bmark, timeoutMs: 10_000 });
+      expect(a.output()).toMatch(new RegExp(`owed handovers sent on ${q!.channel} \\(to covered workers on ${q!.channel}\\), while stopping, from the pool`));
+      await holds(db, pb, `arm ${q!.shard}`, 'worker B');
+      const id = await enqueue(db, q!.queue, 'wake_job', {});
+      expect(await wokenIn(db, fx, id)).toBeLessThan(2_000);
+    } finally {
+      proxy.pass();
     }
   });
 });
