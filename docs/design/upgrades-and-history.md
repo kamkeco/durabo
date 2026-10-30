@@ -418,10 +418,10 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 
 | | L1 today | L2 by expiry | L3 by creation |
 |---|---|---|---|
-| resume of a finished task | update in place | moves the task and its history back, in one transaction under its row lock; also moves its finished children out of a bucket being retired (P2) | moves the task row back; its history stays in its bucket, which makes it a straggler |
+| resume of a finished task | update in place | moves the task and its history back, in one transaction under its row lock (P1); also moves its finished children out of a bucket being retired (P2) | moves the task row back; its history stays in its bucket, which makes it a straggler |
 | `continue_as_new` | deletes the run's checkpoints and wait results | the same, in the live tables | the same, in its bucket |
-| E06's keeps | asked per row at deletion, under the rows' locks | asked before a bucket goes: every task its parent may still need is moved to a later bucket (P2) | the same, moved to the late bucket |
-| idempotency reservations | expiry set when the task is deleted | the reservation records its task's bucket at the final transition and lives until the bucket is dropped plus the key's retention | the same mechanism; the drop time is less predictable (the bucket goes when its slowest task allows) |
+| E06's keeps | asked per row at deletion, under the rows' locks | asked once a bucket is sealed, by a keep rule that reads both places: every task its parent may still need is moved out, once, to the newest bucket (P2) | the same, moved to the late bucket |
+| idempotency reservations | expiry set when the task is deleted | the reservation records its task's bucket at the final transition, moves with it at a keep-move, and lives until that bucket is dropped plus the key's retention | the same mechanism; the drop time is less predictable (the bucket goes when its slowest task allows) |
 | schedule occurrences | ordinary tasks | ordinary tasks; their own retention is a different `expire_at` | ordinary tasks; no retention of their own without classes |
 | flow control's counted tasks | decremented by the final transition | the same, in the transaction that moves the task; resume counts it again | the same |
 | per-queue retention | exact | exact: `expire_at` per task | the longest retention in the bucket: 1M tasks a day kept 1 day beside 1,000 a day kept 90 days keeps 90M rows |
@@ -433,9 +433,13 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 **L2**, built as follows:
 
 - `ripresa.tasks` and the live history tables hold tasks that aren't final; the final transition,
-  after setting the final state (so E06's and E07's triggers fire as today), moves the task and up
-  to one batch of its history (500 rows) into `expire_at`'s bucket in the same transaction; a larger
-  history is marked pending and moved by a `tick` job (job 72) in bounded batches (P3).
+  after setting the final state (so E06's and E07's triggers fire as today), looks its bucket up in
+  `ripresa.history_buckets` (the one holding `expire_at` while it is open, else the next open one)
+  and moves the task and up to one batch of its history (500 rows) there in the same transaction; a
+  larger history is marked pending and moved by a `tick` job (job 72) in bounded batches (P3). The
+  move passes the retention guard by naming its task in a transaction-local marker, and the six
+  cascading foreign keys on `ripresa.tasks` go, so the delete neither stays undone nor takes
+  pending history with it (P1).
 - Readers use one statement over both places, active first and newest bucket first, so a recently
   finished task is found by its first probes; `checkpoints()` reads the finished task's bucket once
   it knows it.
@@ -481,10 +485,13 @@ Rules that hold whatever the policy:
   a later partition, and asked again there (B, "Keeping"). So children always go before their
   parent, and a parent never loses a child it may still wait for.
 - **Idempotency keys.** A reservation outlives its task: the final transition records the task's
-  bucket in it, and it lives while that bucket exists and for `idempotency_retention_ms` after the
+  bucket in it, every keep-move sets it to the bucket the task moves to, in the move's transaction
+  (P2), and it lives while that bucket exists and for `idempotency_retention_ms` after the
   bucket is dropped (`ripresa.history_buckets` keeps a dropped bucket's row, with its drop time,
-  until then), so a maintainer running late can't free a key whose task still exists. Resume clears
-  the bucket again. The reservations stay one unpartitioned table, because `(queue, key)` must be
+  until then), so a maintainer running late can't free a key whose task still exists. A keep-move
+  that left it behind would start the key's countdown when the old bucket goes, while a child kept
+  for a parent's long wait lives on in the new one, and a producer retrying with that key would get
+  a second task (review F5). Resume clears the bucket again; job 72 moves history, never tasks. The reservations stay one unpartitioned table, because `(queue, key)` must be
   unique across every partition; tick drops expired ones in batches of 500, as today. Only keyed
   tasks have one.
 - **Schedule occurrences** are tasks: their policy is `occurrence_retention_ms`, and their engine
@@ -674,12 +681,38 @@ catch.
 
 Variables: per task, its row's place (`active`, `finished(b)`, gone) and its history rows' places.
 
-- **Finish(T)**, one transaction under T's row lock (`FOR UPDATE` of its active row): set the final
-  state (E06's and E07's triggers fire as today), insert T into `finished(b)`, `b` from `expire_at`;
-  move each history row of T (insert into `b`'s history, delete from the live table, up to the
-  batch bound; the rest is marked pending, P3); delete T from `ripresa.tasks`; commit.
-- **Resume(T)**, the reverse, under T's row lock in `finished(b)`; it also moves T's finished
-  children in a partition being retired (P2) to a later one.
+- **Finish(T)**, one transaction under T's row lock (`FOR UPDATE` of its active row, taken first, so
+  the transaction holds an xid before anything below): set the final state and `expire_at` on the
+  active row (E06's and E07's triggers fire as today); look T's bucket up in
+  `ripresa.history_buckets`: the bucket holding `expire_at` while it is `open`, else the first open
+  bucket after it, with `expire_at` raised to its start (P2), else the overflow table; insert T into
+  `finished(b)`; move T's history rows within the transition's bound (insert into `b`'s history,
+  delete from the live table; the rest is marked pending, P3); set the transaction-local marker
+  `ripresa.moving` to T's id, delete T from `ripresa.tasks`, clear the marker; commit. The lookup
+  never relies on the insert's error, and needs no exception block.
+- **The retention guard** (`tasks_retention_guard`, BEFORE DELETE on `ripresa.tasks`, which skips
+  any delete `retention_keeps` says to keep) lets a delete through when the marker names its row:
+  the final transition's delete is a move, not a removal. Without it, a child finishing while its
+  parent waits, a task with children or one with a cascade pending stays in `ripresa.tasks` beside
+  its copy in `finished(b)`, which a Read then returns twice and a later Resume collides with
+  (review F4; on today's engine, [`protocols.py`](../../research/e17/protocols.py) case G: 0 rows
+  deleted, the child in both places). Every other delete is asked about as today, and only the
+  owner's functions delete these rows, so the marker only names the row the engine is moving. In L2
+  the guard's work moves to where removals happen: the same trigger on the finished tables and the
+  overflow table (the row-delete fallback, `purge`), which every move out of a partition (a
+  keep-move, Resume) passes with the marker too.
+- **No cascading foreign keys.** The six `references ripresa.tasks (id) on delete cascade` (leases,
+  attempts, checkpoints, waits, messages, wait results) go: Finish's delete would cascade to the
+  history rows P3 left pending, and a resumed task would replay without those checkpoints and run
+  their steps again (case G: with the keys, the task's pending checkpoint went with it; without
+  them it stayed for job 72). Nothing needs them: every writer of those tables locks T's active row
+  and finds it first (the lease-owned calls, `send`, a child's resolution of its parent), so no
+  orphan can be written, and retention deletes history explicitly, as 430's job already does before
+  the task row.
+- **Resume(T)**, the reverse: one statement takes T's row lock in `finished(b)`; later statements,
+  which see every batch job 72 committed while Resume waited for that lock (P3), read what to move
+  back and move T and its history to the live tables under the marker. It also moves T's finished
+  children out of a bucket being retired (P2), recording its xid there as keep-moves do.
 - **Read(T)** (`task`, `checkpoints`, `wait_results`, the OI-15 recorded-response lookup): one
   statement, so one snapshot, over both places, or several statements of a `STABLE` function, which
   share the caller's snapshot.
@@ -688,34 +721,74 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   statement, or retries its lookup once when both miss.
 
 Invariants: T is in exactly one place at every snapshot from its enqueue until its partition's
-detach; a Read returns T exactly once if it exists at the Read's snapshot; history is never split
-between a resumed task's live tables and a finished partition. Broken variant: a Read in two
-statements with fresh snapshots (READ COMMITTED, `VOLATILE`), active first: Finish then Resume
-between them makes T vanish.
+detach; a Read returns T exactly once if it exists at the Read's snapshot; every history row of T
+is in exactly one place at every snapshot; history is never split between a resumed task's live
+tables and a finished partition. Broken variants: a Read in two statements with fresh snapshots
+(READ COMMITTED, `VOLATILE`), active first: Finish then Resume between them makes T vanish; a guard
+that skips the move's delete; the cascading keys kept.
 
 ### P2. Retiring a partition while tasks in it may still be needed
 
-A bucket `b` (one partition per table: tasks, attempts, checkpoints, wait results, messages) goes
-`open` → `sealed` (now ≥ `b.hi`: no final transition can choose it, since `expire_at` ≥ now) →
-`retiring` → `detached` → dropped.
+A bucket `b` (one partition per table: tasks, attempts, checkpoints, wait results, messages, and a
+row of `ripresa.history_buckets`) goes `open` → `closing` → `sealed` → `retiring` → `detached` →
+dropped. Two waits make it safe, both "nothing of this database older than a mark is left": no
+backend (autovacuum workers aside) whose `backend_xmin` is at or before the mark, and for sealing
+also none whose `backend_xid` is older and no older prepared transaction (`pg_stat_activity` after
+`pg_stat_clear_snapshot()`, `pg_prepared_xacts`). Every role can read those columns; `xact_start`
+and `state` are hidden from all but `pg_read_all_stats`, so the owner can't rely on them. It is
+`CREATE INDEX CONCURRENTLY`'s wait for older snapshots, which `DETACH ... CONCURRENTLY` doesn't do:
+it waits only for transactions holding a lock on the partitioned table.
 
-1. `tick` (retention job): when `b` is sealed and none of its tasks has history pending (P3), it
-   moves out of `b`, in bounded batches under each task's row lock, every task the keep rule may
-   need now or later: its parent isn't final (whether or not it recorded the task, because
-   `continue_as_new` deletes the records), it has children, or its cascade is pending. Then it
-   marks `b` retiring and reports it.
-2. The owner's loop: `DETACH PARTITION ... CONCURRENTLY` of `b`'s **task** table first, then of each
-   history table, then `DROP TABLE` of each. An interrupted detach is finished with
-   `DETACH ... FINALIZE` by the next run, as a migration's `nontx` cleanup.
+1. **Closing.** `tick`, once `now ≥ b.hi`, marks `b` closing; from that commit a final
+   transition's lookup (P1) passes over `b`.
+2. **Sealing.** A pass of `tick` (or of the maintainer) whose transaction holds no xid yet reads
+   `b` as closing and records a new xid of its own as `b`'s seal mark (`pg_current_xact_id()`,
+   assigned after that read); `b` is sealed once nothing older than the mark is left, xids
+   included. A transition that chose `b` read it as open, before the closing committed: under READ
+   COMMITTED it already held its xid (it locks T first), so that xid is older than the mark; under
+   REPEATABLE READ or SERIALIZABLE its snapshot predates the closing, so its `backend_xmin` stays at
+   or before the mark until it ends. Either way sealing waits for it to commit or roll back, and
+   nothing chooses `b` afterwards. Sealing by the clock alone doesn't hold: with `retention_ms` 0
+   (allowed), or shorter than a transaction's age (an E08 step finishes inside the application's
+   transaction), a transition that fixed `expire_at` before `b.hi` can still be open after it, and
+   then commits into `b` after the keep scan (lost, when kept) or fails with `23514` once the
+   detach has begun (review F2). [`protocols.py`](../../research/e17/protocols.py), cases B and B2:
+   sealing waited for an open transition and for a REPEATABLE READ one whose snapshot predated the
+   closing (on xids alone it would have sealed under it), and the keep scan then found both; case
+   E: with `b`'s detach pending, the review's insert still fails with `23514` and the looked-up one
+   lands in the next bucket.
+3. **Keep-moves.** `tick`, once `b` is sealed and none of its tasks has history pending (P3), moves
+   out of `b` every task the keep rule may need, now or later: its parent isn't final (whether or
+   not it recorded the task, because `continue_as_new` deletes the records), it has children, or
+   its cascade is pending. The rule reads both places, unlike today's `retention_keeps`, which
+   looks only in `ripresa.tasks`, where L2 keeps neither finished children nor a finished parent:
+   the parent's active row (locked `FOR SHARE SKIP LOCKED` as today; a held row keeps), children in
+   `ripresa.tasks` or any `finished(b)` by `parent_id`, the finished row's cascade flag. A kept task
+   moves once, to the newest bucket that exists, under its row lock: its task row and history, its
+   idempotency reservation's bucket (C), the guard passed with the marker (P1), and the move's xid
+   recorded in `b`'s row (`moved_xid`, the greatest). Then `tick` marks `b` retiring.
+4. **Detach.** The owner's loop, once nothing older than `moved_xid` is left (snapshots only):
+   `DETACH PARTITION ... CONCURRENTLY` of `b`'s **task** table first, then of each history table;
+   `tick` then drops each detached table. An interrupted detach is finished as a migration's
+   `nontx` cleanup (`detach_pending`, then `FINALIZE`). The wait is for a reader whose snapshot
+   predates a keep-move: a REPEATABLE READ or SERIALIZABLE transaction (an application reading
+   `task(id)` in its own transaction, an E08 step) that touches the history tables only after the
+   detach plans without `b` and can't see the moved copy, inserted after its snapshot, so it finds
+   a kept task nowhere (review F1; `protocols.py` case A: the detach wasn't due while the reader
+   was open, and the reader found T exactly once, in `b`).
 
 The deletion takes effect when the task table's first detach transaction commits: from then on a
 new snapshot doesn't see `b`'s tasks, so a resume or a lookup answers `not_found` as for a task
-retention deleted, and the detach's second phase waits for every transaction that could still see
-them (a resume that started before). Invariants: no task the keep rule needs at that commit is in
-`b`; no task is visible without its history (hence task table first: a resumed task replaying with
-missing checkpoints would run its steps again). Broken variants: history tables detached first;
-the keep check on the current rule only (not "parent not final"), with a `continue_as_new` of the
-parent between the check and the detach.
+retention deleted, and the detach's second phase waits for every transaction holding the table
+(a resume that started before). Invariants: no task the keep rule needs at that commit is in `b`;
+no task is visible without its history (hence task table first: a resumed task replaying with
+missing checkpoints would run its steps again); a Read finds a kept task exactly once, however old
+its snapshot; no final transition fails, or commits into a bucket after its keep scan; a
+reservation never names a bucket other than its task's, so a key is never freed while its task
+exists. Broken variants: sealing by the clock alone; sealing on xids alone; a detach that doesn't
+wait for older snapshots; a keep-move that leaves the reservation behind; a guard that skips a
+keep-move's delete; history tables detached first; the keep check on the current rule only (not
+"parent not final"), with a `continue_as_new` of the parent between the check and the detach.
 
 ### P3. History that moves after the final transition
 
