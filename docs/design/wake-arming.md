@@ -622,11 +622,11 @@ one-shard model lacks); the handover filter is per shard. The listener's calls r
 otherwise its shards' steps interleave in any order, and claims (on the pool) at any time. It checks,
 per shard, `NoLostWakeup`, `SleeperHoldsKey`, `HandoverSkipsSentinel`, `BusyMeansSilent` and
 `ArmedMeansIdle`, and `ReadyIsClaimed` and `Quiescence`, with fairness per worker, per worker and
-shard, and per producer. 7 checks, 39 minutes, most of them the correct config's.
+shard, and per producer. 7 checks, 11 minutes in round 4's run at load 7 to 10, most of them the correct config's (39 in round 3's).
 
 | Config | Bounds | Distinct states | Time | Liveness | Witnesses |
 |---|---|---|---|---|---|
-| `WakeArmingShards` | 2 shards; 2 workers; 1 producer per shard × 1 | 1,553,960 | 33 min | both | a worker asleep as one shard's sentinel and covered on the other; a release on taking a task that hands over; a handover that reaches the other shard's sentinel |
+| `WakeArmingShards` | 2 shards; 2 workers; 1 producer per shard × 1 | 1,553,960 | 9 min (33 in round 3) | both | a worker asleep as one shard's sentinel and covered on the other; a release on taking a task that hands over; a handover that reaches the other shard's sentinel |
 
 | Variant | What it breaks | Caught by | States |
 |---|---|---|---|

@@ -4,7 +4,7 @@ Model-checked specifications of Ripresa's concurrent protocols (epic E02). Every
 
 ```sh
 scripts/check-tla.sh                # every check (129), one at a time: about 9 minutes with 2 workers,
-                                    # plus about 12 for WakeArming's 41, 39 for WakeArmingShards' 7 and
+                                    # plus about 12 for WakeArming's 41, 11 for WakeArmingShards' 7 and
                                     # 30 for FlowSlots' 25 and 2 for MigrationLoop's 14, on a machine shared with other runs
 scripts/check-tla.sh FlowSlots      # one config, with its witnesses; an unknown name is an error
 scripts/check-tla.sh --module FlowSlots  # every check of one model
