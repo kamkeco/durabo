@@ -466,6 +466,8 @@ export class Context<P = unknown> {
    */
   receive<T = unknown>(topic: string, options?: ReceiveOptions & { readonly timeoutMs?: undefined }): Promise<Received<T>>;
   receive<T = unknown>(topic: string, options: ReceiveOptions & { readonly timeoutMs: number }): Promise<Received<T> | TimedOut>;
+  /** Options typed as `ReceiveOptions` (forwarded by a helper): the timeout may be there, so may its outcome. */
+  receive<T = unknown>(topic: string, options?: ReceiveOptions): Promise<Received<T> | TimedOut>;
   receive(topic: string, options: ReceiveOptions = {}): Promise<Received | TimedOut> {
     return this.#run.durable('wait', () => this.#receive(topic, options));
   }
@@ -484,6 +486,8 @@ export class Context<P = unknown> {
   /** Waits until every child is final; with `timeoutMs`, until then at the latest. */
   waitAll<const T extends readonly Child<unknown>[]>(children: T, options?: WaitOptions & { readonly timeoutMs?: undefined }): Promise<AllDone<T>>;
   waitAll<const T extends readonly Child<unknown>[]>(children: T, options: WaitOptions & { readonly timeoutMs: number }): Promise<AllDone<T> | TimedOut>;
+  /** Options typed as `WaitOptions` (forwarded by a helper): the timeout may be there, so may its outcome. */
+  waitAll<const T extends readonly Child<unknown>[]>(children: T, options?: WaitOptions): Promise<AllDone<T> | TimedOut>;
   waitAll(children: readonly Child<unknown>[], options: WaitOptions = {}): Promise<unknown> {
     return this.#run.durable('wait', () => this.#waitChildren('all', children, options));
   }
@@ -491,6 +495,8 @@ export class Context<P = unknown> {
   /** Waits until the first child is final; with `timeoutMs`, until then at the latest. */
   waitFirst<R>(children: ReadonlyArray<Child<R>>, options?: WaitOptions & { readonly timeoutMs?: undefined }): Promise<FirstDone<R>>;
   waitFirst<R>(children: ReadonlyArray<Child<R>>, options: WaitOptions & { readonly timeoutMs: number }): Promise<FirstDone<R> | TimedOut>;
+  /** Options typed as `WaitOptions` (forwarded by a helper): the timeout may be there, so may its outcome. */
+  waitFirst<R>(children: ReadonlyArray<Child<R>>, options?: WaitOptions): Promise<FirstDone<R> | TimedOut>;
   waitFirst(children: readonly Child<unknown>[], options: WaitOptions = {}): Promise<unknown> {
     return this.#run.durable('wait', () => this.#waitChildren('first', children, options));
   }

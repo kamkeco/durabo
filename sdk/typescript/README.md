@@ -143,7 +143,10 @@ rules this follows):
   once, when the wait resolves: a replay gets the same ones, whatever the children do later. A
   quarantined child isn't final, so it doesn't resolve a wait. 1 to 1,000 children per wait, each
   this task's own and named once; the outcomes are read in pages of `checkpointPage`. A task whose
-  run ends (it returns, fails or continues as new) has its open children cancelled.
+  run ends (it returns, fails or continues as new) has its open children cancelled. The outcome's
+  type includes `{ outcome: 'timeout' }` only when the options may have `timeoutMs`: options typed
+  as the exported `WaitOptions` (or `ReceiveOptions` for `receive`), as a helper forwards them, are
+  accepted and give the outcome with the timeout.
 - `ctx.receive(topic, { name?, timeoutMs? })` takes the oldest message on the topic, or waits for one:
   `{ outcome: 'value', value }`, the engine's envelope, or `{ outcome: 'timeout' }` with `timeoutMs`.
   Messages sent before anyone receives are kept, in order, also across `continueAsNew`.
