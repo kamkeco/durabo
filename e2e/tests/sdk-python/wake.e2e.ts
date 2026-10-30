@@ -168,7 +168,7 @@ test.describe('python sdk: wake-ups', () => {
     // The back-off (10 ms doubling to 1 s) ends, the check finds the row, and the claim takes it.
     const started = await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
     expect(started.at.getTime() - rolledBack.getTime()).toBeLessThan(2_500);
-    expect((await taskRow(db, id)).state).toBe('succeeded');
+    await expect.poll(async () => (await taskRow(db, id)).state, { timeout: 20_000 }).toBe('succeeded');
   });
 
   test('a database whose default isolation the engine refuses (serializable): the listener opens at READ COMMITTED from its startup options, arms and wakes', { timeout: 60_000 }, async ({ db, fx, python }) => {
