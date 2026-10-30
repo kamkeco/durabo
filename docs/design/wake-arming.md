@@ -339,6 +339,13 @@ clear survives a rollback that drops the notification: a lost wake-up.
 - **`ripresa_v1.wake_handover(p_channels text[])`** returns `setof text`: the handover alone, for
   shards whose arm this session gave up without one (after a `wake_release` that failed, or from a
   new listener for the shards an old one was the sentinel of, once it has ended).
+- **No flush.** `wake_release` and `wake_handover` commit with `synchronous_commit` off, set by
+  `set_config(..., true)` in their body for their own transaction (a SET clause would end with the
+  call, before the commit): nothing they do must survive a crash, which ends every session and its
+  keys, and the listener's session runs nothing else. PostgreSQL already commits without a flush a
+  transaction that wrote no WAL (`RecordTransactionCommit`), whatever the setting, and theirs as a
+  rule write none: the NOTIFY takes an XID, but neither it nor the advisory locks write WAL. So the
+  setting changes only a call whose reads pruned a page, and the latency it saves is nil (9).
 - **check-sql.** `scripts/check-sql.allow` lists `pg_try_advisory_xact_lock_shared`,
   `pg_try_advisory_lock`, `pg_try_advisory_lock_shared`, `pg_advisory_unlock` and
   `pg_advisory_unlock_shared`, each with its reason.

@@ -269,3 +269,28 @@ test('wake_arm, wake_check and wake_release validate their input', async ({ db }
     ),
   ).toEqual([]);
 });
+
+test("wake_release and wake_handover commit with synchronous_commit off, for their own transaction only", async ({ db }) => {
+  const { e, ch } = await setup(db);
+  const a = await WakeListener.open(db, Q, [ch]);
+  const b = await WakeListener.open(db, Q, [ch]);
+  const setting = async () => (await a.client.query<{ s: string }>("select current_setting('synchronous_commit') as s")).rows[0]?.s;
+  await a.client.query('set synchronous_commit = on'); // the session's own setting, whatever the server's
+  expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
+  expect(await b.arm([ch])).toEqual([{ channel: ch, key: 'cover', state: 'covered' }]);
+  // Each call in a transaction of its own, to read the setting its commit uses.
+  for (const call of [() => a.release([ch]), () => a.handOver([ch])]) {
+    await a.client.query('begin');
+    expect(await call()).toEqual([ch]);
+    expect(await setting()).toBe('off');
+    await a.client.query('commit');
+    // The handover is delivered at that commit, and the session keeps its setting.
+    await b.settle(e.client);
+    expect(b.heard.at(-1)).toEqual({ channel: ch, payload: 'handover', pid: a.pid });
+    expect(await setting()).toBe('on');
+  }
+  // In autocommit, as the SDK calls them, the setting ends with the call.
+  expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
+  expect(await a.release([ch])).toEqual([ch]);
+  expect(await setting()).toBe('on');
+});
