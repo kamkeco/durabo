@@ -267,14 +267,23 @@ SELECT t.id AS task_id, t.run_at, a.started_at FROM ripresa.tasks t
 JOIN ripresa.attempts a ON a.task_id = t.id AND a.epoch = t.epoch
 WHERE t.state = 'running' AND a.started_at < t.run_at;
 
--- A sleep's stored wake time, or NULL when the value is malformed: jsonpath's datetime() in
--- silent mode yields nothing instead of raising (PostgreSQL 13 and later). Strict mode, so
--- an array isn't unwrapped; only a time with a zone or offset counts.
+-- A sleep's stored wake time, or NULL when the value is malformed. It accepts the engine's
+-- reader's form (ISO 8601 with a T or a space, Z or an offset) and checks each field's range
+-- before the cast, so the cast can't raise; PostgreSQL's 24:00 and leap-second extensions, which
+-- the engine never writes, count as malformed. Not jsonpath's datetime(): before PostgreSQL 17 it
+-- doesn't read the engine's form, so on 15 and 16 every sleep would read as malformed.
 CREATE TEMP VIEW sleeps AS
 SELECT task_id, seq, epoch, value,
-       (jsonb_path_query_first(value,
-          'strict $.wake_at.datetime() ? (@.type() == "timestamp with time zone")', '{}', true)
-        #>> '{}')::timestamptz AS wake_at
+       (SELECT CASE
+            WHEN r.m IS NULL THEN NULL
+            WHEN r.m[1]::int < 1 OR r.m[2]::int NOT BETWEEN 1 AND 12 THEN NULL
+            WHEN r.m[3]::int NOT BETWEEN 1
+                 AND extract(day FROM make_date(r.m[1]::int, r.m[2]::int, 1) + interval '1 month' - interval '1 day') THEN NULL
+            WHEN r.m[4]::int > 23 OR r.m[5]::int > 59 OR coalesce(r.m[6]::int, 0) > 59
+                 OR coalesce(r.m[7]::int, 0) > 15 OR coalesce(r.m[8]::int, 0) > 59 THEN NULL
+            ELSE (value ->> 'wake_at')::timestamptz END
+       FROM regexp_match(CASE WHEN jsonb_typeof(value -> 'wake_at') = 'string' THEN value ->> 'wake_at' END,
+              '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
 FROM ripresa.checkpoints WHERE kind = 'sleep';
 
 -- A checkpoint of a later attempt written before the wake time (check 2), for a task no
