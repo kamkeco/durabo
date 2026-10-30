@@ -132,7 +132,14 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   await recording.setClock(now);
   const signatures = await loadSignatures(session);
   for (const [name, queue] of Object.entries(scenario.queues)) {
-    await session.query('select * from ripresa_v1.put_queue($1, $2::jsonb)', [name, canonical(untag(queue))]);
+    // E06's per-task bounds are ripresa.queues columns until put_queue takes them as options
+    // (contract, "Waits, mailboxes and child workflows (E06)", Bounds): the suite sets them itself.
+    const { max_task_messages: messages, max_task_children: children, ...options } = queue;
+    await session.query('select * from ripresa_v1.put_queue($1, $2::jsonb)', [name, canonical(untag(obj(Object.entries(options))))]);
+    if (messages !== undefined || children !== undefined) {
+      await session.query('update ripresa.queues set max_task_messages = coalesce($2, max_task_messages), max_task_children = coalesce($3, max_task_children) where name = $1',
+        [name, num(messages) ?? null, num(children) ?? null]);
+    }
   }
 
   // Kill points the script waits for, in script order. A reported kill point is held by the first
@@ -168,10 +175,32 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     if (found === undefined) throw new Error(`no runner ${typeof label === 'string' ? label : ''} started`);
     return found.runner;
   };
-  const taskId = (alias: Json | undefined): string => {
-    const id = ids.get(String(alias));
-    if (id === undefined) throw new Error(`task ${String(alias)} was not enqueued`);
-    return id;
+  // A child a runner spawned is `<parent>/<spawn name>` (normalization.md, rule 1), learned from its
+  // parent's spawn checkpoint, grandchildren too; a script can wait `withinMs` for it to exist.
+  const learnChildren = async (): Promise<void> => {
+    for (let more = true; more;) {
+      more = false;
+      const { rows } = await session.query<{ parent: string; name: string; child: string | null }>(
+        "select c.task_id::text as parent, c.name, c.value ->> 'task_id' as child from ripresa.checkpoints as c where c.kind = 'spawn' and c.task_id = any($1::uuid[]) order by c.task_id, c.seq",
+        [[...aliases.keys()]]);
+      for (const r of rows) {
+        if (r.child === null || aliases.has(r.child) || !aliases.has(r.parent)) continue;
+        learn(`${aliases.get(r.parent)}/${r.name}`, r.child);
+        more = true;
+      }
+    }
+  };
+  const taskId = async (alias: Json | undefined, withinMs = 0): Promise<string> => {
+    const deadline = Date.now() + withinMs;
+    for (;;) {
+      const id = ids.get(String(alias));
+      if (id !== undefined) return id;
+      const child = String(alias).includes('/');
+      if (child) await learnChildren();
+      if (ids.has(String(alias))) continue;
+      if (Date.now() >= deadline) throw new Error(`task ${String(alias)} was not enqueued${child ? ', and no spawn checkpoint names it' : ''}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
   };
   const stateOf = async (id: string): Promise<string> => {
     const { rows } = await session.query<{ state: string }>('select state from ripresa.tasks where id = $1', [id]);
@@ -322,14 +351,14 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       else learn(alias, String(reply.task_id));
     },
     cancel: async (a) => {
-      const id = taskId(a.task);
+      const id = await taskId(a.task);
       let status: string;
       if (a.via === 'suite') status = (await session.query<{ s: string }>('select ripresa_v1.cancel($1) as s', [id])).rows[0]!.s;
       else status = String((await runnerFor(a.via).request({ type: 'cancel', task_id: id }, awaitMs)).status);
       if (typeof a.expect === 'string' && status !== a.expect) throw new Error(`cancel ${String(a.task)}: ${status}, expected ${a.expect}`);
     },
     resume_task: async (a) => {
-      const { rows } = await session.query<{ s: string }>('select ripresa_v1.resume($1) as s', [taskId(a.task)]);
+      const { rows } = await session.query<{ s: string }>('select ripresa_v1.resume($1) as s', [await taskId(a.task)]);
       if (rows[0]!.s !== 'resumed') throw new Error(`resume ${String(a.task)}: ${rows[0]!.s}`);
     },
     await_kill_point: async (a) => {
@@ -339,7 +368,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     },
     continue: async (a) => runnerFor(a.runner).continueAll(),
     await_state: async (a) => {
-      const id = taskId(a.task);
+      const id = await taskId(a.task, waitMs(a));
       const deadline = Date.now() + (waitMs(a));
       let state = await stateOf(id);
       while (state !== a.state && Date.now() < deadline) {
@@ -349,10 +378,32 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       if (state !== a.state) throw new Error(`task ${String(a.task)} is ${state}, not ${String(a.state)}, after ${waitMs(a)} ms`);
     },
     await_handler: async (a) => {
-      const id = taskId(a.task);
+      const id = await taskId(a.task, waitMs(a));
       await runnerFor(a.runner).waitFor((e) => e.event === 'handler_done' && e.task_id === id
         && (a.outcome === undefined || e.outcome === a.outcome) && (num(a.attempt) === undefined || e.attempt === num(a.attempt)),
       waitMs(a), `handler of ${String(a.task)} ending ${String(a.outcome ?? '')}`);
+    },
+    // A message to a task (E06): through a runner's producer API, or the suite's own call.
+    send: async (a) => {
+      const target = typeof a.task === 'string' ? { task_id: await taskId(a.task) } : toPlain(a.target ?? null);
+      const payload = a.message ?? null;
+      let reply: RunnerEvent;
+      if (a.via === 'suite') {
+        try {
+          const { rows } = await session.query<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)',
+            [JSON.stringify(target), String(a.topic), canonical(untag(payload))]);
+          reply = { event: 'sent', delivery: rows[0]!.status };
+        } catch (error) {
+          if ((error as { code?: string }).code !== 'RP003') throw error;
+          reply = { event: 'rejected', error: 'task_bound', bound: 'messages' }; // a send meets only the messages bound
+        }
+      } else {
+        reply = await runnerFor(a.via).request({ type: 'send', target, topic: String(a.topic), payload: toPlain(payload) }, awaitMs);
+      }
+      const expect = isObject(a.expect ?? null) ? (a.expect as JsonObject) : {};
+      const said = reply.event === 'rejected' ? `rejected ${String(reply.error)} (${String(reply.bound)})` : `${String(reply.event)} ${String(reply.delivery)}`;
+      const want = expect.rejected !== undefined ? `rejected ${String(expect.rejected)} (${String(expect.bound)})` : `sent ${String(expect.delivery ?? 'queued')}`;
+      if (said !== want) throw new Error(`send to ${String(a.task ?? canonical(a.target ?? null))}: ${said}, expected ${want}`);
     },
     // A clock step returns once every runner connection is on the new time (review F3).
     advance_clock: async (a) => {
@@ -402,7 +453,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     // A stored row the engine would never write (review F10, F12), straight into this test's own
     // database: any CHECK constraint on the column that would refuse it is dropped there first.
     corrupt: async (a) => {
-      const id = taskId(a.task);
+      const id = await taskId(a.task);
       const unchecked = async (table: string, column: string): Promise<void> => {
         const { rows } = await session.query<{ name: string }>(
           "select conname as name from pg_constraint where conrelid = $1::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ $2",
@@ -426,7 +477,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     // until unlock_task commits.
     lock_task: async (a) => {
       if (locker !== undefined) throw new Error('lock_task: a task is locked already');
-      const id = taskId(a.task);
+      const id = await taskId(a.task);
       locker = await clock.session();
       await locker.query('begin');
       await locker.query('select 1 from ripresa.tasks where id = $1 for update', [id]);
@@ -484,6 +535,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   if (recording.clockError !== undefined) problems.push(`the proxy could not set the clock: ${recording.clockError}`);
   for (const what of recording.unsupported) problems.push(`the runner sent traffic the recording proxy can't record: ${what}`);
 
+  await learnChildren();
   const effects: Effect[] = [...runners.values()]
     .flatMap(({ runner }) => runner.events.filter((e) => e.event === 'effect'))
     .map((e) => ({ alias: aliases.get(e.task_id ?? '') ?? '?', attempt: e.attempt ?? 0, op: e.op ?? 0, name: e.name ?? '' }))
@@ -491,13 +543,15 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const knownErrors = new Set([...scenario.errorTypes, ...ENGINE_ERROR_TYPES]);
   const traces = buildTraces(recording.calls, { signatures, aliases, knownErrors });
   const tasks: Array<[string, Json]> = [];
-  for (const alias of Object.keys(scenario.tasks)) {
+  // The script's tasks, then the children their handlers spawned, by alias.
+  const children = [...ids.keys()].filter((alias) => alias.includes('/')).sort();
+  for (const alias of [...Object.keys(scenario.tasks), ...children]) {
     const owner = aliases.get(ids.get(alias) ?? '');
     if (owner !== undefined && owner !== alias) {
       tasks.push([alias, obj([['same_task_as', owner]])]);
       continue;
     }
-    const history = await readHistory(session, ids.get(alias), alias, effects, knownErrors);
+    const history = await readHistory(session, ids.get(alias), alias, effects, knownErrors, aliases);
     if (scenario.ignore.trace === undefined) {
       history.producer_calls = traces.get(alias)?.producer ?? [];
       history.worker_calls = traces.get(alias)?.worker ?? [];
@@ -516,7 +570,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   }
   // Every row is a task the script enqueued: a refused enqueue must leave none.
   const { rows: stray } = await session.query<{ id: string }>('select id from ripresa.tasks');
-  for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it`);
+  for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it, and no spawn checkpoint names it`);
   for (const [label, list] of events) problems.push(...auditEvents(scenario, label, list, aliases));
   // When each attempt's handler_done reached the suite, by task@epoch as the audit names it (review 3 N2).
   const handlerDone = new Map<string, number>();
@@ -563,6 +617,10 @@ function auditEvents(scenario: Scenario, label: string, list: RunnerEvent[], ali
       const rejected = isObject(ins ?? null) ? (ins as JsonObject).rejected : undefined;
       if (rejected === undefined) out.push(`runner ${label} refused ${where(e.op)}, which the scenario doesn't refuse`);
       else if (e.error !== rejected) out.push(`runner ${label} refused ${where(e.op)} as ${String(e.error)}, not ${String(rejected)}`);
+      // RP003 names its bound (E06's SDK rule 8): children or messages.
+      else if (isObject(ins ?? null) && (ins as JsonObject).bound !== undefined && e.bound !== (ins as JsonObject).bound) {
+        out.push(`runner ${label} refused ${where(e.op)} at the ${String(e.bound)} bound, not ${String((ins as JsonObject).bound)}`);
+      }
     }
     // A run that ended early (a lost lease, a kill) or at a replayed sleep doesn't say which operations it passed.
     if (run.end === undefined) continue;

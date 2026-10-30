@@ -1,0 +1,59 @@
+{
+  "scenario": "waits/wait-timeout-cancels-children",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": {"all":{"outcome":"timeout"},"late":{"created":true,"task_id":"t1/late"}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"spawn","name":"late","value":{"created":true,"task_id":"t1/late"},"attempt":1},
+        {"seq":1,"kind":"wait","name":"all","value":{"outcome":"timeout"},"attempt":1,"written_by":"resolver"}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"parent"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"late","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"good"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/late"],"mode":"all","name":"all","options":{},"seq":1,"timeout_ms":60000},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"all":{"outcome":"timeout"},"late":{"created":true,"task_id":"t1/late"}}},"result":"ok"}
+      ]
+    },
+    "t1/late": {
+      "state": "cancelled",
+      "epoch": 0,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": {"type":"cancelled"},
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → cancelled"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

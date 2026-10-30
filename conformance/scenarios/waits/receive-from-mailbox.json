@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/receive-from-mailbox",
+  "title": "messages sent before anyone waits are kept in send order, and each receive takes the oldest on its topic at once, without suspending",
+  "description": "The task is scheduled while three messages arrive, two on its topic and one on another (contract, \"Waits, mailboxes and child workflows (E06)\", Mailboxes). Each receive resolves at once from the mailbox and keeps the lease (SDK rule 5, resolved), the oldest first; the message on the other topic is never received and stays in the mailbox (T8).",
+  "guarantees": ["T6", "T8"],
+  "queues": { "q": {} },
+  "handlers": {
+    "inbox": [
+      { "op": "receive", "name": "first", "topic": "orders" },
+      { "op": "receive", "name": "second", "topic": "orders" },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "inbox", "payload": null, "options": { "delay_ms": 60000 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "send", "task": "t1", "topic": "orders", "message": { "n": 1 } },
+    { "do": "send", "task": "t1", "topic": "orders", "message": { "n": 2 }, "via": "suite" },
+    { "do": "send", "task": "t1", "topic": "other", "message": "never received" },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "attempts": ["succeeded"],
+      "result": { "first": { "outcome": "value", "value": { "n": 1 } }, "second": { "outcome": "value", "value": { "n": 2 } } },
+      "checkpoints": [
+        { "seq": 0, "kind": "receive", "name": "first", "value": { "outcome": "value", "value": { "n": 1 } } },
+        { "seq": 1, "kind": "receive", "name": "second", "value": { "outcome": "value", "value": { "n": 2 } } }
+      ]
+    }
+  }
+}

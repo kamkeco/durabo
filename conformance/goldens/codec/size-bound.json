@@ -17,7 +17,7 @@
         {"attempt":1,"outcome":"succeeded"}
       ],
       "checkpoints": [
-        {"seq":0,"kind":"step","name":"big","value":{"ok":"<long text: 1048566 characters, sha256 fad8bfddeb5d8faa7ff7f08cd2c77fdea60e4b7dce99b023de968af4ee8768d6>"},"attempt":1}
+        {"seq":0,"kind":"step","name":"big","value":{"ok":"<long text: 1048566 characters, sha256 2f42a1ff3d113c31016142e8da1994ad0290a7f5ff350e5c4567f99ec33ccf20>"},"attempt":1}
       ],
       "effects": [
         {"step":"big","op":0,"attempt":1}
@@ -28,7 +28,7 @@
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-at@1"},
         {"call":"checkpoints"},
-        {"call":"put_checkpoint","lease":"t-at@1","args":{"kind":"step","name":"big","seq":0,"value":{"ok":"<long text: 1048566 characters, sha256 fad8bfddeb5d8faa7ff7f08cd2c77fdea60e4b7dce99b023de968af4ee8768d6>"}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t-at@1","args":{"kind":"step","name":"big","seq":0,"value":{"ok":"<long text: 1048566 characters, sha256 2f42a1ff3d113c31016142e8da1994ad0290a7f5ff350e5c4567f99ec33ccf20>"}},"result":"stored"},
         {"call":"complete","lease":"t-at@1","args":{"result":"<long text: 1048574 characters, sha256 53aadcc3a02c7c01d987d627f395fd468e480cca07ce01486c00d79f94018e7f>"},"result":"ok"}
       ]
     },
