@@ -84,7 +84,19 @@ from (values
   ('producer,observer,administrator', 'next_fire_times(text,integer)'),
   -- A definition's fire times: it stores no schedule and reads no task or schedule (only the
   -- cached time-zone names), so every role that connects.
-  ('producer,worker,observer,administrator', 'preview_schedule(jsonb,integer,timestamp with time zone)')
+  ('producer,worker,observer,administrator', 'preview_schedule(jsonb,integer,timestamp with time zone)'),
+  -- The CLI and the web UI (E19, 930-940): keyset pages, bounded counts and doctor's reads, for
+  -- the operators who watch (observer) and act (administrator).
+  ('observer,administrator', 'task_counts(text,integer)'),
+  ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer)'),
+  ('observer,administrator', 'task_detail(uuid)'),
+  ('observer,administrator', 'list_queues(text,integer,integer)'),
+  ('observer,administrator', 'list_workers(boolean,integer,jsonb,integer)'),
+  ('observer,administrator', 'list_schedules(text,integer)'),
+  ('observer,administrator', 'ready_versions(integer,integer)'),
+  ('observer,administrator', 'maintenance_lag()'),
+  -- doctor's check of the caller's own privileges against this map: every role that connects.
+  ('producer,worker,observer,administrator', 'role_map()')
 ) as f (roles, signature)
 cross join lateral unnest(string_to_array(f.roles, ',')) as r (role);
 

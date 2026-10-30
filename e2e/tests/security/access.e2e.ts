@@ -65,6 +65,17 @@ const MATRIX: Record<string, Role[]> = {
   'wait_tasks(uuid,bigint,uuid,integer,text,uuid[],text,bigint,jsonb)': ['worker'],
   'wait_results(uuid,integer,integer,integer)': ['worker', 'producer', 'observer'],
   'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)': ['worker'],
+  // E19 (the CLI and the web UI): pages, bounded counts and doctor's reads are for the operators
+  // who watch and act; doctor's own privilege check is for every role that connects.
+  'task_counts(text,integer)': ['observer', 'administrator'],
+  'list_tasks(text,text,text,jsonb,integer)': ['observer', 'administrator'],
+  'task_detail(uuid)': ['observer', 'administrator'],
+  'list_queues(text,integer,integer)': ['observer', 'administrator'],
+  'list_workers(boolean,integer,jsonb,integer)': ['observer', 'administrator'],
+  'list_schedules(text,integer)': ['observer', 'administrator'],
+  'ready_versions(integer,integer)': ['observer', 'administrator'],
+  'maintenance_lag()': ['observer', 'administrator'],
+  'role_map()': ALL,
 };
 
 interface Fn {
