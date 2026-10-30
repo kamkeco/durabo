@@ -155,7 +155,11 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
      judged as the rows are written (the first row of the shard, and its later rows while the
      notify is suppressed, which lift the suppression once the queue drains).
    - **A lock call that raises** (out of shared lock memory) is caught, and the producer
-     notifies: it can't tell whether a worker is armed.
+     notifies: it can't tell whether a worker is armed. That notification takes a lock of its own
+     at commit from the same shared lock table (`PreCommit_Notify` locks the database object), so
+     if the table is still full then, the commit fails with `53200` (out of shared memory) beside
+     the `54000` of a full notification queue, and the transaction rolls back whole. Round 2's
+     always-notify failed the same way; neither leaves anything half done (N-2).
    - **The session's role.** A deferred trigger runs at commit as the session's role, outside the
      `ripresa_v1` function that wrote the row, and no client role may use the `ripresa` schema.
      So the trigger functions call only `pg_catalog`, with the protocol's constants written out
