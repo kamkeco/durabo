@@ -208,6 +208,17 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     expect(sent.results[1]).toMatchObject({ name: 'TaskBoundError', bound: 'messages', message: expect.stringMatching(/at most 1 unconsumed messages/) });
   });
 
+  test('an attempt whose spawn failed with RP003 may still continue as new (rule 9): the next run starts afresh', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const id = await enqueue(db, 'waits', 'spent_continue', { n: 0 });
+    await db.query("update ripresa.queues set max_task_children = 2 where name = 'waits'");
+    await typescript.worker(PARENTS, { name: 'ts-parents' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toMatch(/^(succeeded|failed|quarantined)$/);
+    expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', result: { run: 2, n: 1 } });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'succeeded' }, { epoch: 2, outcome: 'succeeded' }]);
+    expect(await checkpoints(db, id)).toEqual([]);
+    expect((await children(db, id)).length).toBe(2);
+  });
+
   test('a 1,000-child fan-out: spawned once each, waited for in one wait, its results read in pages', { timeout: 180_000 }, async ({ db, typescript }) => {
     const kids = Array.from({ length: 1000 }, (_, n) => ({ n }));
     const id = await enqueue(db, 'waits', 'fanout', { kids, summary: true });

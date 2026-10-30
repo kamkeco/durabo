@@ -185,6 +185,22 @@ export const twoReceives = app.task<Record<string, never>, unknown>('two_receive
 });
 
 /**
+ * Run 1 spawns kids until a TaskBoundError (RP003), which leaves its seq without a record (no
+ * durable call may follow it), then continues as new (rule 9 allows it); later runs return their
+ * run and payload.
+ */
+export const spentContinue = app.task<{ n: number }, unknown>('spent_continue', { queue: 'waits' }, async (ctx, p) => {
+  if (ctx.run > 1) return { run: ctx.run, n: p.n };
+  try {
+    for (let i = 0; ; i += 1) await ctx.spawn(kid, { n: i });
+  } catch (err) {
+    rethrowControlFlow(err);
+    if (!(err instanceof TaskBoundError)) throw err;
+  }
+  return ctx.continueAsNew({ n: p.n + 1 });
+});
+
+/**
  * Spawns `n` kids; a TaskBoundError (RP003) is recorded as `bound`, and the durable call after it
  * as `next` (it throws: the spawn left its seq without a record). Returns how many it spawned.
  */
