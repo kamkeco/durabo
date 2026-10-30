@@ -25,6 +25,65 @@ export type Step = Readonly<Record<string, unknown>>;
 /** The last step of every migration. */
 export const FINISH: Step = { kind: 'tx', statement: 'select ripresa.migration_finish()', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 60_000 };
 
+/**
+ * The prototype's demo migration (research/e17/migrate/demo_bundle.json), an expand step of each
+ * kind: a column (tx, under a 300 ms lock budget), its index built concurrently (nontx, cleaned up
+ * by dropping it), a backfill in batches of 500, a check that it reached every task, a new public
+ * function placed in the role map with protocol_range() raised to (1, 2), and the end.
+ */
+export const DEMO: readonly Step[] = [
+  {
+    kind: 'tx',
+    statement: 'alter table ripresa.tasks add column e17_bucket int',
+    verify: { column: ['ripresa.tasks', 'e17_bucket'] },
+    locks: 'AccessExclusiveLock',
+    lock_budget_ms: 300,
+    timeout_ms: 5_000,
+    estimate: { fixed_ms: 5 },
+  },
+  {
+    kind: 'nontx',
+    statement: 'create index concurrently e17_tasks_bucket on ripresa.tasks (e17_bucket, id) where e17_bucket is not null',
+    verify: { index_valid: 'ripresa.e17_tasks_bucket' },
+    cleanup: 'drop index concurrently if exists ripresa.e17_tasks_bucket',
+    cleanup_effect: 'undoes',
+    locks: 'ShareUpdateExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 600_000,
+    estimate: { rows_of: 'ripresa.tasks', us_per_row: 3, fixed_ms: 50 },
+  },
+  {
+    kind: 'batch',
+    statement:
+      'update ripresa.tasks as t set e17_bucket = 0 where t.id = any (array(select t2.id from ripresa.tasks as t2 where t2.e17_bucket is null limit 500 for update skip locked))',
+    locks: 'RowExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 10_000,
+    estimate: { rows_of: 'ripresa.tasks', us_per_row: 20 },
+  },
+  {
+    kind: 'check',
+    statement: 'select 1 where not exists (select 1 from ripresa.tasks where e17_bucket is null)',
+    message: 'the backfill left tasks without a bucket',
+    locks: 'AccessShareLock',
+    lock_budget_ms: 0,
+    timeout_ms: 10_000,
+  },
+  {
+    kind: 'tx',
+    statement:
+      "create function ripresa_v1.e17_ping() returns text language sql stable security definer set search_path = pg_catalog, ripresa, pg_temp as $$ select 'pong' $$; " +
+      "insert into ripresa.role_functions (role, signature) values ('producer', 'e17_ping()'), ('worker', 'e17_ping()'); " +
+      'create or replace function ripresa_v1.protocol_range() returns table (min int, max int) language sql stable security definer set search_path = pg_catalog, ripresa, pg_temp as $$ select 1, 2 $$',
+    verify: { function: 'ripresa_v1.e17_ping()' },
+    locks: 'RowExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 5_000,
+    estimate: { fixed_ms: 5 },
+  },
+  FINISH,
+];
+
 export interface Bundle {
   format: number;
   migrations: Record<string, unknown>[];
