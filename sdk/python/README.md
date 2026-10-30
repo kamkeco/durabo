@@ -200,10 +200,14 @@ listener_dsn=None)`:
   listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
   transaction mode, RDS Proxy, Supavisor), LISTEN and the arm's session locks don't work, so give
   `listener_dsn`, a connection string that reaches the server directly or through a session pooler,
-  while the pool uses the app's DSN. A listener that can't connect, or is lost, is reconnected while
-  the worker polls; one whose health ping never arrives three times in a row (a pooler in the way)
-  is given up with a warning, and the worker only polls. `wake_ups=False` only polls: an idle
-  worker finds new work within about the poll interval.
+  while the pool uses the app's DSN. Its role should be the pool's role, or one the pool's role can
+  see and signal: a lost listener's backend may still hold its arm, and the pool ends it (by its PID
+  and start time) before the worker hands over. When the pool can't see it, the worker says so once,
+  and a handover owed after a loss waits for the old backend to go, up to 2 minutes. A listener that
+  can't connect, or is lost, is reconnected while the worker polls; one whose health ping never
+  arrives three times in a row (a pooler in the way) is given up with a warning, and the worker only
+  polls. A stopping worker sends the handovers it owes before it gives up its keys. `wake_ups=False`
+  only polls: an idle worker finds new work within about the poll interval.
 - **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
