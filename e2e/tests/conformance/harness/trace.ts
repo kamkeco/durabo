@@ -3,7 +3,7 @@
 // with its reason, in conformance/normalization.md; keep the two in step.
 
 import { type ArgText, parseCalls, type Signatures } from './calls.ts';
-import { canonical, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
+import { canonical, canonicalNumber, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import type { WireCall } from './wire.ts';
 
 /** Calls about the session or about time, never about one task's progress (rule 3). */
@@ -22,6 +22,22 @@ function withoutNulls(value: Json): Json {
   if (value === null) return obj([]);
   if (!isObject(value)) return value;
   return obj(Object.entries(value).filter(([, v]) => v !== null));
+}
+
+/**
+ * Option members equal to the engine's default count as absent too (rule 6; coordinator's decision
+ * on review 5's S1): a child wait's `cancel_on_timeout: true`, `handler_version: 1` on enqueue and
+ * spawn, and a spawn's `queue` when it is the caller's (`callerQueue`, the queue its claim named). An
+ * SDK may send them or leave them out (E06 SDK rules 4 and 6), and both must give one trace.
+ * `continue_as_new`'s `handler_version` keeps the run's version when absent, so it is never dropped.
+ */
+function withoutDefaults(fn: string, value: Json, callerQueue: string | undefined): Json {
+  if (!isObject(value)) return value;
+  const isDefault = (k: string, v: Json): boolean =>
+    (fn === 'wait_tasks' && k === 'cancel_on_timeout' && v === true)
+    || ((fn === 'enqueue' || fn === 'spawn') && k === 'handler_version' && v instanceof Num && canonicalNumber(v.text) === '1')
+    || (fn === 'spawn' && k === 'queue' && callerQueue !== undefined && v === callerQueue);
+  return obj(Object.entries(value).filter(([k, v]) => !isDefault(k, v)));
 }
 
 /** Arguments that depend on the worker, not the scenario (rule 6). */
@@ -159,6 +175,8 @@ function answer(call: WireCall, fn: string): Json {
 export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<string, { producer: Json[]; worker: Json[] }> {
   const traces = new Map<string, { producer: Json[]; worker: Json[] }>();
   const leases = new Map<string, Lease>();
+  /** Each claimed task's queue, by alias, from its claim's `p_queue`: a spawn's default queue (rule 6). */
+  const queues = new Map<string, string>();
   const push = (alias: string, entry: JsonObject): void => {
     const lists = traces.get(alias) ?? { producer: [], worker: [] };
     // The producer's send (E06) has no lease; a workflow's durable send has one.
@@ -180,11 +198,13 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         for (const row of result.rows) {
           const alias = ctx.aliases.get(row[id!] ?? '') ?? '<unknown task>';
           leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?' });
+          if (queue !== null) queues.set(alias, queue);
           push(alias, obj([['call', 'claim'], ['args', obj([['queue', queue]])], ['result', `${alias}@${row[ep!]}`]]));
         }
         continue;
       }
       const args: Array<[string, Json]> = [];
+      const callerQueue = queues.get(ctx.aliases.get(textOf(parsed.args.get('p_task_id')) ?? '') ?? '');
       for (const [name, arg] of parsed.args) {
         if (LEASE_ARGS.includes(name) || DROPPED_ARGS.has(name)) continue;
         const text = textOf(arg) ?? null;
@@ -192,7 +212,7 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         // the contract stores it as JSON null (and an option object as {}).
         if (text === null && arg.type !== 'jsonb' && arg.type !== 'json') continue;
         let value = typed(arg.type, text, ctx, leases);
-        if (OPTION_ARGS.has(name)) value = withoutNulls(value);
+        if (OPTION_ARGS.has(name)) value = withoutDefaults(fn, withoutNulls(value), callerQueue);
         if (name === 'p_error' || name === 'p_reason') value = normalizeError(value, ctx.knownErrors);
         if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value, ctx.knownErrors);
         args.push([name.replace(/^p_/, ''), value]);

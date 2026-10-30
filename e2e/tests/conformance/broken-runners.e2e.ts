@@ -112,6 +112,15 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
 ];
 
+// Review 5's S1: a runner that sends the option members the engine defaults (TypeScript's SDK sends
+// a child wait's cancel_on_timeout true and a spawn's handler version) gives the traces of the
+// reference runner, which leaves them out: every scenario that spawns or waits for children, and
+// one that only enqueues.
+for (const scenario of [
+  'lifecycle/two-steps', 'waits/cancel-cascade-from-waiting-parent', 'waits/children-all-with-failure', 'waits/children-bound',
+  'waits/children-first-with-failure', 'waits/wait-timeout-cancels-children', 'waits/wait-timeout-keeps-children',
+]) cases.push({ defect: 'sends-defaults', what: `(control) sends the option members the engine defaults, in ${scenario}`, scenario, passes: true });
+
 for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);

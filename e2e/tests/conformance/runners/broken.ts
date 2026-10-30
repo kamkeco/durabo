@@ -65,6 +65,30 @@ const defects: Record<string, new () => SqlRunner> = {
       return out;
     }
   },
+  /**
+   * Not a defect: sends the option members the engine would default anyway, as TypeScript's SDK
+   * does (review 5 S1): a child wait's cancel_on_timeout true, handler version 1 on enqueue and
+   * spawn, and a spawn's queue when it is the caller's. Normalization drops them (rule 6).
+   */
+  'sends-defaults': class extends SqlRunner {
+    readonly #queues = new Map<string, string>();
+    override launch(...args: Parameters<SqlRunner['launch']>): void {
+      this.#queues.set(args[0].task_id, args[0].queue);
+      super.launch(...args);
+    }
+    override enqueue(command: Parameters<SqlRunner['enqueue']>[0]): Promise<void> {
+      return super.enqueue({ ...command, options: { handler_version: 1, ...((command.options ?? {}) as Record<string, unknown>) } });
+    }
+    override call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      // The option object's position: after the lease, seq, name, task and payload (spawn), or
+      // after the lease, seq, name, children, mode and timeout (wait_tasks).
+      const add = (at: number, defaults: Record<string, unknown>): unknown[] =>
+        args.map((a, k) => (k === at ? JSON.stringify({ ...defaults, ...(JSON.parse(String(a)) as Record<string, unknown>) }) : a));
+      if (sql.includes('ripresa_v1.wait_tasks(')) return super.call<R>(sql, add(8, { cancel_on_timeout: true }));
+      if (sql.includes('ripresa_v1.spawn(')) return super.call<R>(sql, add(7, { handler_version: 1, queue: this.#queues.get(String(args[0])) }));
+      return super.call<R>(sql, args);
+    }
+  },
   /** Not a defect: reads only a sleep's status, not its wake_at (the review's status-only-sleep, F4). */
   'status-only-sleep': class extends SqlRunner {
     override call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {

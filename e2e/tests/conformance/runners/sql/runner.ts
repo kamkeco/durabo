@@ -32,6 +32,7 @@ interface Claimed {
   task_id: string;
   epoch: string;
   lease_token: string;
+  queue: string;
   task: string;
   payload: string;
   /** ISO 8601, as jsonb writes it: the post-lock time the lease was computed from, or null from an engine without it. */
@@ -396,7 +397,7 @@ export class SqlRunner {
       // `now` and `lease_expires_at` go through to_jsonb, which writes ISO 8601 whatever the
       // session's DateStyle (an engine without the `now` column gives null there).
       const { rows } = await this.pool.query<Claimed>(
-        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.task, c.payload, c.parent_id, j ->> 'now' as now,
+        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.queue, c.task, c.payload, c.parent_id, j ->> 'now' as now,
                 j ->> 'lease_expires_at' as lease_expires_at, c.more
            from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
