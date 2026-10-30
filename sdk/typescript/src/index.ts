@@ -7,7 +7,7 @@
 
 export {
   App, type AppOptions, type Codec, connect, type Deadlines, type EnqueueItem, type EnqueueOptions, type Handler, type PgSettings,
-  type Queryable, type SendResult, type SendTarget, type SpawnOptions, type TaskHandle, type TaskOptions, type TaskRef,
+  type Queryable, type SendResult, type SendTarget, type SpawnByNameOptions, type SpawnOptions, type TaskHandle, type TaskOptions, type TaskRef,
 } from './app.ts';
 export {
   type AllDone, type Child, type ChildOutcome, Context, type ContinueAsNewOptions, type FirstDone, type Received, type ReceiveOptions, type SendOptions,

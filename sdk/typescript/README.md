@@ -129,8 +129,9 @@ rules this follows):
   idempotencyKey?, headers?, deadlines?, handlerVersion? })` starts a child workflow and returns a
   `Child<R>` (`taskId`, `created`). The child and its checkpoint are made in one transaction, so a
   replay gets the same child and never makes another. `task` is a definition of this app (tsc checks
-  the payload; its codec, queue and version apply, as for `enqueue`) or a task's name (another app's
-  or SDK's: version `handlerVersion` or 1, queue this task's unless `queue` names one). An
+  the payload; its codec, queue and version apply, as for `enqueue`, and tsc refuses
+  `handlerVersion`) or a task's name (another app's or SDK's: version `handlerVersion` or 1, queue
+  this task's unless `queue` names one; its options are a `SpawnByNameOptions`). An
   `idempotencyKey` another task holds returns that task (`created: false`), a child only if this task
   spawned it.
 - `ctx.waitAll(children, { name?, timeoutMs?, cancelOnTimeout? })` resolves once every child is

@@ -7,7 +7,7 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { messageJson, type SendResult, type SendTarget, type SpawnOptions, spawnRequest, type TaskHandle, targetJson } from './app.ts';
+import { messageJson, type SendResult, type SendTarget, type SpawnByNameOptions, type SpawnOptions, spawnRequest, type TaskHandle, targetJson } from './app.ts';
 import { isControlFlow, NonRetryableError, RipresaError, StepTimeoutError, ValueProfileError, WaitCancelledError } from './errors.ts';
 import { checkDuration, checkFactor, checkInt, checkText, checkTimestamp, encodeJson, type JsonValue, MAX_BATCH } from './profile.ts';
 import type { Run, WaitRow } from './run.ts';
@@ -418,12 +418,12 @@ export class Context<P = unknown> {
    * bound of children that aren't final.
    */
   spawn<P2, R>(task: TaskHandle<P2, R>, payload: P2, options?: SpawnOptions): Promise<Child<R>>;
-  spawn<R = unknown>(task: string, payload: unknown, options?: SpawnOptions): Promise<Child<R>>;
-  spawn(task: TaskHandle<unknown, unknown> | string, payload: unknown, options: SpawnOptions = {}): Promise<Child<unknown>> {
+  spawn<R = unknown>(task: string, payload: unknown, options?: SpawnByNameOptions): Promise<Child<R>>;
+  spawn(task: TaskHandle<unknown, unknown> | string, payload: unknown, options: SpawnByNameOptions = {}): Promise<Child<unknown>> {
     return this.#run.durable('spawn', () => this.#spawn(task, payload, options));
   }
 
-  async #spawn(task: TaskHandle<unknown, unknown> | string, payload: unknown, options: SpawnOptions): Promise<Child<unknown>> {
+  async #spawn(task: TaskHandle<unknown, unknown> | string, payload: unknown, options: SpawnByNameOptions): Promise<Child<unknown>> {
     notInStep(this.#run, 'ctx.spawn');
     const request = spawnRequest(task, payload, options);
     const name = checkText('spawn name', options.name ?? request.task, 255);

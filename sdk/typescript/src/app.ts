@@ -71,11 +71,15 @@ export interface EnqueueOptions {
   readonly deadlines?: Deadlines;
 }
 
-/** `ctx.spawn`'s options: enqueue's, plus the operation's name. */
+/** `ctx.spawn`'s options: enqueue's, plus the operation's name. A definition of this app has its version. */
 export interface SpawnOptions extends Omit<EnqueueOptions, 'client'> {
   /** The operation's name in the history. Default: the task's name. */
   readonly name?: string;
-  /** For a task given by its name (another application's or SDK's): its handler version. Default 1. */
+}
+
+/** `ctx.spawn`'s options for a task given by its name (another application's or SDK's). */
+export interface SpawnByNameOptions extends SpawnOptions {
+  /** Its handler version. Default 1. */
   readonly handlerVersion?: number;
 }
 
@@ -476,7 +480,7 @@ function depthOf(value: unknown): number {
  * takes them) or a task's name (another application's or SDK's: no codec, `handlerVersion` or 1,
  * and the engine's default queue, the caller's, unless `queue` names one).
  */
-export function spawnRequest(task: TaskHandle<any, any> | string, payload: unknown, options: SpawnOptions): { task: string; payload: string; options: string } {
+export function spawnRequest(task: TaskHandle<any, any> | string, payload: unknown, options: SpawnByNameOptions): { task: string; payload: string; options: string } {
   let handle: Pick<TaskHandle<any, any>, 'name' | 'version' | 'options'> & { queue: string | undefined };
   let encoded = payload;
   if (typeof task === 'string') {

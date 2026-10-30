@@ -46,6 +46,12 @@ export async function copySchedule(from: string, to: string): Promise<string | n
 export const fanIn = app.task<{ n: number }, number>('types_fan_in', { queue: 'types' }, async (ctx, p) => {
   const children = [await ctx.spawn(double, { n: p.n }), await ctx.spawn(double, { n: p.n + 1 })] as const;
 
+  // Review 7's N1: a definition of this app has its version; only a task given by its name takes one.
+  // @ts-expect-error: handlerVersion is for a task given by its name
+  await ctx.spawn(double, { n: 1 }, { handlerVersion: 2 });
+  await ctx.spawn<number>('elsewhere', { n: 1 }, { queue: 'other', handlerVersion: 2 });
+  await ctx.spawn(double, { n: 1 }, { name: 'again', idempotencyKey: `${ctx.taskId}:again` });
+
   // Literal options keep their precise outcomes.
   const all = await ctx.waitAll(children);
   const [a, b] = all.children;
