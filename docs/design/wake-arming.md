@@ -39,9 +39,10 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   failure tries the next candidate in the same order; with the key it reads again and passes the
   shard by if an assignment that held the key has committed it since (a commit is visible once
   its keys are free). Only when every candidate fails does it take the first. Queue creation
-  isn't serialized: nothing waits on these keys. A REPEATABLE READ transaction chooses from its
-  snapshot, so it can still share a shard with a name assigned after it, which costs latency
-  only.
+  isn't serialized: nothing waits on these keys. A transaction holds at most 64 of them, one per
+  shard it assigned, from PostgreSQL's shared lock table, until it ends. A REPEATABLE READ
+  transaction chooses from its snapshot, so it can still share a shard with a name assigned
+  after it, which costs latency only; at SERIALIZABLE see 11, item 4.
 - **Armed** means a session holds the key in exclusive mode at session level. Workers take it with
   `pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)` on their listener session, so at most one
   worker per shard is armed: the shard's *sentinel*.
