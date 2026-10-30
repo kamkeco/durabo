@@ -9,7 +9,7 @@ import type { Db } from '../db.ts';
 import { CliError, toCliError } from '../errors.ts';
 import { duration, int, time } from '../output.ts';
 import { CLI_FUNCTIONS } from './migrate.ts';
-import { LIVE_MS, maintenanceLag } from './overview.ts';
+import { LIVE_MS, maintenanceLag, overdue } from './overview.ts';
 
 export type Status = 'ok' | 'warn' | 'problem' | 'skip';
 
@@ -193,9 +193,10 @@ export async function checkPooler(db: Db, f: Facts): Promise<CheckResult> {
 export async function checkTick(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.engine) return result('tick', 'skip', SKIP_ENGINE);
   if (!f.reads) return result('tick', 'skip', SKIP_READS);
-  const lag = (await maintenanceLag(db)).filter((l) => l.job !== 'retention');
+  const all = (await maintenanceLag(db)).filter((l) => l.job !== 'retention');
+  const lag = overdue(all);
   const late = lag.filter((l) => l.lag_ms > TICK_LAG_MS);
-  const details = lag.map((l) => `${l.job}: ${l.item}, due ${time(l.due_at)}, ${duration(l.lag_ms)} ago`);
+  const details = all.map((l) => (l.due_at === null || l.lag_ms === null ? `${l.job}: ${l.item}` : `${l.job}: ${l.item}, due ${time(l.due_at)}, ${duration(l.lag_ms)} ago`));
   if (late.length > 0) {
     const worst = late[0] as (typeof late)[number];
     return result('tick', 'problem', `tick isn't being called, or not often enough: its ${worst.job} job is ${duration(worst.lag_ms)} behind`, details,
@@ -228,14 +229,30 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
 export async function checkVersions(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.engine) return result('versions', 'skip', SKIP_ENGINE);
   if (!f.reads) return result('versions', 'skip', SKIP_READS);
-  const rows = await db.query<{ queue: string; task: string; version: number; ready: number; capped: boolean; oldest_run_at: Date; workers: number }>(
-    'select queue, task, version, ready, capped, oldest_run_at, workers from ripresa_v1.ready_versions($1, 1000)', [LIVE_MS]);
+  type Version = { queue: string; task: string; version: number; ready: number; capped: boolean; oldest_run_at: string; workers: number };
+  // Pages of routing keys, each within the call's budget: ten at most.
+  const rows: Version[] = [];
+  let after: unknown = null;
+  let workersCapped = false;
+  for (let page = 0; page < 10; page++) {
+    const p: { versions: Version[]; next: unknown; workers_capped: boolean } = (await db.one<{ page: { versions: Version[]; next: unknown; workers_capped: boolean } }>(
+      'select ripresa_v1.ready_versions($1, 1000, $2::jsonb) as page', [LIVE_MS, after === null ? null : JSON.stringify(after)])).page;
+    rows.push(...p.versions);
+    workersCapped ||= p.workers_capped;
+    after = p.next;
+    if (after === null) break;
+  }
+  const keys = `${int(rows.length)}${after === null ? '' : '+'} routing key(s)`;
+  const unread = after === null ? [] : [`checked the first ${int(rows.length)} routing keys (ten pages); more remain`];
   const stranded = rows.filter((r) => r.workers === 0);
   if (rows.length === 0) return result('versions', 'ok', 'no ready tasks');
-  if (stranded.length === 0) return result('versions', 'ok', `every version with ready tasks has a live worker (${rows.length} routing key(s))`);
-  return result('versions', 'problem', `${stranded.length} version(s) have ready tasks and no live worker to claim them`,
-    stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${int(r.ready)}${r.capped ? '+' : ''} ready since ${time(r.oldest_run_at.toISOString())}`),
-    'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or resume the code that had them');
+  if (stranded.length === 0) return result('versions', 'ok', `every version with ready tasks has a live worker (${keys})`, unread);
+  const details = [...stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${int(r.ready)}${r.capped ? '+' : ''} ready since ${time(r.oldest_run_at)}`), ...unread];
+  const fix = 'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or resume the code that had them';
+  if (workersCapped) {
+    return result('versions', 'warn', `${stranded.length} version(s) have ready tasks and no live worker among the 5,000 one call reads; there are more live workers`, details, fix);
+  }
+  return result('versions', 'problem', `${stranded.length} version(s) have ready tasks and no live worker to claim them`, details, fix);
 }
 
 export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
@@ -250,8 +267,12 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
     after = p.next;
     if (after === null) break;
   }
-  const behind = (await maintenanceLag(db)).filter((l) => l.job === 'retention' && l.lag_ms > RETENTION_LAG_MS);
-  const details = queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`);
+  const retention = (await maintenanceLag(db)).filter((l) => l.job === 'retention');
+  const behind = overdue(retention).filter((l) => l.lag_ms > RETENTION_LAG_MS);
+  const details = [
+    ...retention.filter((l) => l.capped && l.due_at === null).map((l) => `retention's probe: ${l.item}`),
+    ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
+  ];
   if (behind.length > 0) {
     return result('retention', 'problem', `retention is ${duration((behind[0] as (typeof behind)[number]).lag_ms)} behind: finished tasks outlive their queue's retention`,
       [...behind.map((l) => `oldest past retention: ${l.item}, due ${time(l.due_at)}`), ...details],

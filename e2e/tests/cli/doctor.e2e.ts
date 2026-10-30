@@ -58,7 +58,7 @@ test('no engine, a partial one, and one of another protocol are each found, with
     expect(empty.by.engine).toMatchObject({ status: 'problem', summary: 'no Ripresa engine in this database', fix: expect.stringContaining('ripresa migrate') });
     expect(statuses(empty.by)).toMatchObject({ tick: 'skip', quarantine: 'skip', versions: 'skip', retention: 'skip' });
   });
-  await db.query('drop function ripresa_v1.ready_versions(integer, integer)');
+  await db.query('drop function ripresa_v1.ready_versions(integer, integer, jsonb)');
   const partial = await doctor(procs, db.directUrl);
   expect(partial.by.engine).toMatchObject({ status: 'problem', summary: expect.stringContaining('lacks functions this CLI and the SDKs call: ripresa_v1.ready_versions') });
   expect(partial.code).toBe(1);

@@ -78,7 +78,7 @@ const MATRIX: Record<string, Role[]> = {
   'list_queues(text,integer,integer)': ['observer', 'administrator'],
   'list_workers(boolean,integer,jsonb,integer)': ['observer', 'administrator'],
   'list_schedules(text,integer)': ['observer', 'administrator'],
-  'ready_versions(integer,integer)': ['observer', 'administrator'],
+  'ready_versions(integer,integer,jsonb)': ['observer', 'administrator'],
   'maintenance_lag()': ['observer', 'administrator'],
   'role_map()': ALL,
 };

@@ -41,11 +41,13 @@ stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to the se
 
 Lists are pages by keyset over an index. A page ends with `more: ripresa ... --after <cursor>`
 (`"next"` in JSON, `null` on the last page); the cursor is opaque and belongs to the listing that
-printed it (the same state, queue and task filters). A page reads at most 10,000 index entries: a
-filter the index can't apply ends a page early, with fewer rows (perhaps none) and a cursor to go on
-from. Counts are bounded: each state is counted up to a cap (10,000 in `status`, 1,000 per queue in
-`queues`) and shown as `10,000+` beyond it. Exact backlog metrics come with E18; until then nothing
-counts a whole backlog.
+printed it (the same state, queue and task filters). Every call the CLI makes reads at most 10,000
+index entries, one budget for everything it lists and counts (contract, "Operator reads (E19)"):
+a filter the index can't apply, or counts that use the budget up, end a page early, with fewer rows
+(perhaps none), `"capped": true` and a cursor to go on from. Counts are bounded: each state is
+counted up to a cap (10,000 in `status`, 1,000 per queue in `queues`) or its share of the budget,
+and shown as `10,000+` when it stopped there. Exact backlog metrics come with E18; until then
+nothing counts a whole backlog.
 
 ## Exit status
 
@@ -95,14 +97,19 @@ of live workers and of schedules (by state); and how far tick is behind. JSON: `
 "server_version", "protocol": {"cli", "engine_min", "engine_max"}, "source_hash", "test_install",
 "tasks": {"<state>": {"count", "capped"}}, "count_cap", "queues": {"count", "capped"}, "workers":
 {"live", "capped", "live_ms"}, "schedules": {"count", "capped", "by_state"}, "maintenance": [{"job",
-"due_at", "lag_ms", "item"}]}`.
+"due_at", "lag_ms", "item", "capped"}]}` (a maintenance row whose probe the budget stopped before it
+found anything has `due_at` and `lag_ms` null). With every task in a few states, `status` reads the
+budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,925+`,
+`2,962+` and `1,111+`.
 
 ### `queues [--limit <n>] [--after <cursor>]`
 
 Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, and
 when the oldest finished task finished. JSON: `{"queues": [{"queue", "paused", "retention_ms",
 "default_max_attempts", "default_lease_ms", "default_retry", "created_at", "updated_at", "counts":
-{"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next", "count_cap"}`.
+{"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next", "capped", "count_cap"}`. A queue whose
+counts the page's budget can't finish goes to the next page; running tasks are counted among the
+first 1,111 of the running set, read once a page.
 
 ### `workers [--all] [--live-ms <ms>] [--limit <n>] [--after <cursor>]`
 
@@ -111,7 +118,8 @@ default the live ones (seen within 30 s; workers heartbeat every 5 s), with `--a
 registration. Each shows its state (live, draining, gone), when it was last seen, its running tasks,
 host, pid, SDK, queues and task versions. JSON: `{"workers": [{"worker_id", "queues",
 "capabilities", "sdk", "host", "pid", "draining", "registered_at", "last_seen_at", "seen_ms_ago",
-"live", "running"}], "next", "live_ms"}`.
+"live", "running"}], "next", "running_capped", "live_ms"}`: with `running_capped`, the running set
+has more tasks than the call reads, and each `running` is a lower bound (`3+`).
 
 ### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--limit <n>] [--after <cursor>]`
 
@@ -121,14 +129,14 @@ queue, most recently finished first; any other state by queue, newest first. Wit
 queue is an index condition; `--task` is one for ready tasks of a queue; any other filter is checked
 row by row within the page's bound. JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
-"max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned"}`.
+"max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`.
 
 ### `tasks show <task-id>`
 
 One task: state, attempts used, times, idempotency key, its worker and lease, deadlines, its wait,
-parent, payload size (never the payload), result or error, its last 20 attempts and its audit
-entries. Exit 6 when it doesn't exist or retention deleted it. JSON: `{"task": {...}}`, as
-`ripresa_v1.task_detail` returns it.
+parent, payload size (never the payload), result or error, its last 20 attempts, its checkpoints
+(counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
+JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
@@ -196,19 +204,20 @@ database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a dire
 The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
 observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
 search_path, keeps to its indexes whatever the statistics say (sequential scans, bitmap scans, sorts
-and incremental sorts off), and reads a bounded number of rows; e2e/tests/cli/plans.e2e.ts guards
-their plans.
+and incremental sorts off), and reads at most 10,000 index entries a call, as the contract's
+"Operator reads (E19)" states; e2e/tests/cli/plans.e2e.ts guards their plans and
+e2e/tests/cli/budget.e2e.ts counts what each call reads.
 
 | Function | Returns |
 |---|---|
 | `task_counts(p_queue text default null, p_cap int default 10000)` | `(state, count, capped)` per state, `finished` included |
-| `list_tasks(p_queue text, p_state text, p_task text, p_after jsonb, p_limit int default 50)` | `{"tasks", "next", "scanned"}` |
+| `list_tasks(p_queue text, p_state text, p_task text, p_after jsonb, p_limit int default 50)` | `{"tasks", "next", "scanned", "capped"}` |
 | `task_detail(p_task_id uuid)` | the task as one JSON object, or NULL |
-| `list_queues(p_after text, p_limit int default 50, p_cap int default 1000)` | `{"queues", "next"}` |
-| `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next"}` |
+| `list_queues(p_after text, p_limit int default 50, p_cap int default 1000)` | `{"queues", "next", "capped"}` |
+| `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next", "running_capped"}` |
 | `list_schedules(p_after text, p_limit int default 50)` | `{"schedules", "next"}` |
-| `ready_versions(p_live_ms int default 30000, p_limit int default 100)` | `(queue, task, version, ready, capped, oldest_run_at, workers)` per ready routing key |
-| `maintenance_lag()` | `(job, due_at, lag_ms, item)` per tick job with something due |
+| `ready_versions(p_live_ms int default 30000, p_limit int default 100, p_after jsonb default null)` | `{"versions": [{"queue", "task", "version", "ready", "capped", "oldest_run_at", "workers"}], "next", "capped", "workers_capped"}`: a page of ready routing keys |
+| `maintenance_lag()` | `(job, due_at, lag_ms, item, capped)` per tick job with something due, or whose probe the budget stopped |
 | `role_map()` | `(role, signature, installed, mapped)`: the role map as it applies to the caller |
 
 Two indexes back them: `tasks_listed (state, queue, id)` over scheduled, waiting, held,

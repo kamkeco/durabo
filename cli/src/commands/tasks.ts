@@ -28,6 +28,7 @@ interface TaskPage {
   readonly tasks: TaskItem[];
   readonly next: unknown;
   readonly scanned: number;
+  readonly capped: boolean;
 }
 
 const ADMIN_FLAGS: readonly FlagSpec[] = [
@@ -61,7 +62,7 @@ export const tasksList: CommandSpec<Ctx> = {
       ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50),
     ])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
-    if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned });
+    if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned, capped: page.capped });
     if (page.tasks.length > 0) {
       ctx.out(table(page.tasks, [
         { header: 'TASK ID', value: (t) => t.task_id },
@@ -78,7 +79,7 @@ export const tasksList: CommandSpec<Ctx> = {
     }
     if (next !== null) {
       const filters = ['queue', 'state', 'task', 'limit'].flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${String(ctx.invocation.flags.get(f))}`] : []));
-      if (page.tasks.length < ctx.int('limit', 1, 1000, 50)) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
+      if (page.capped) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
       ctx.out(`more: ripresa tasks list ${[...filters, `--after ${next}`].join(' ')}`);
     }
   },
@@ -110,7 +111,7 @@ interface TaskDetail extends TaskItem {
   readonly payload_bytes: number;
   readonly wait: { kind: string; name: string; topic: string | null; children: number | null; mode: string | null; deadline_at: string | null; since: string } | null;
   readonly attempts: Attempt[];
-  readonly checkpoints: number;
+  readonly checkpoints: { count: number; capped: boolean };
   readonly audit: Array<{ at: string; actor: string; on_behalf_of: string | null; action: string; details: unknown }>;
 }
 
@@ -145,7 +146,7 @@ export const tasksShow: CommandSpec<Ctx> = {
       lines.push(['waiting', `for ${what} (${w.name}) since ${time(w.since)}${w.deadline_at ? `, until ${time(w.deadline_at)}` : ''}`]);
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
-    lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', task.checkpoints > 10_000 ? '10,000+' : int(task.checkpoints)]);
+    lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);
     if (task.result !== null) lines.push(['result', excerpt(task.result)]);
     if (task.error !== null) lines.push(['error', excerpt(task.error)]);
     const width = Math.max(...lines.map(([k]) => k.length)) + 2;

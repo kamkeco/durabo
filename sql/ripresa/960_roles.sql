@@ -99,7 +99,7 @@ from (values
   ('observer,administrator', 'list_queues(text,integer,integer)'),
   ('observer,administrator', 'list_workers(boolean,integer,jsonb,integer)'),
   ('observer,administrator', 'list_schedules(text,integer)'),
-  ('observer,administrator', 'ready_versions(integer,integer)'),
+  ('observer,administrator', 'ready_versions(integer,integer,jsonb)'),
   ('observer,administrator', 'maintenance_lag()'),
   -- doctor's check of the caller's own privileges against this map: every role that connects.
   ('producer,worker,observer,administrator', 'role_map()')

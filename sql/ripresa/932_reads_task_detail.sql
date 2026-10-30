@@ -3,8 +3,9 @@
 -- Everything about a task an operator needs to see why it is where it is, as one JSON object, or
 -- NULL when the task is unknown (or retention deleted it): its row without payload or headers
 -- (the payload's size instead), result and error as ripresa_v1.task returns them, its lease, its
--- wait, its last 20 attempts newest first, how many checkpoints it has (at most 10,000 counted),
--- and up to 50 audit entries (in no particular order). Every part is read by its index.
+-- wait, its last 20 attempts newest first, how many checkpoints it has ({"count", "capped"}, at
+-- most 1,000 counted), and up to 50 audit entries (in no particular order). Every part is read by
+-- its index: at most 1,075 entries in all, well within ripresa.cli_scan_rows().
 create function ripresa_v1.task_detail(p_task_id uuid)
 returns jsonb
 language sql stable security definer
@@ -37,7 +38,8 @@ as $$
                                 'ended_at', ripresa.iso(a.ended_at), 'outcome', a.outcome,
                                 'error_type', a.error ->> 'type', 'error_message', left(a.error ->> 'message', 500))
       from ripresa.attempts as a where a.task_id = t.id order by a.epoch desc limit 20)),
-    'checkpoints', (select count(*) from (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 10001) as x),
+    'checkpoints', (select jsonb_build_object('count', least(count(*), 1000), 'capped', count(*) > 1000)
+                    from (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1001) as x),
     'audit', to_jsonb(array(
       select jsonb_build_object('at', ripresa.iso(a.at), 'actor', a.actor, 'on_behalf_of', a.on_behalf_of,
                                 'action', a.action, 'details', a.details)
