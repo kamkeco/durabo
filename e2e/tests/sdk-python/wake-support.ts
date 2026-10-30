@@ -110,6 +110,26 @@ export async function withWorkerRoles<T>(db: TestDb, suffixes: readonly string[]
   });
 }
 
+/** The worker process's CPU time so far, in seconds: worker.py prints it on SIGUSR1. */
+export async function cpuSeconds(worker: ManagedProcess): Promise<number> {
+  const mark = worker.cursor;
+  worker.signal('SIGUSR1');
+  const line = await worker.waitForLine(/cpu seconds (\d+(?:\.\d+)?)/, { after: mark, timeoutMs: 10_000 });
+  return Number(line.match[1]);
+}
+
+/** Renames every overload of `ripresa_v1.<from>` to `<to>`, so calls to `<from>` fail with 42883. */
+export async function renameFunction(db: TestDb, from: string, to: string): Promise<void> {
+  await db.query(
+    `do $$ declare r regprocedure; begin
+       for r in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                where n.nspname = 'ripresa_v1' and p.proname = '${from}' loop
+         execute format('alter function %s rename to ${to}', r);
+       end loop;
+     end $$`,
+  );
+}
+
 /** What `wake_awaits` recorded: how late each of its awaits returned, and the worker's CPU in cores. */
 export function awaitsOf(entry: FxEntry): { late_ms: number[]; cores: number } {
   return entry.detail as { late_ms: number[]; cores: number };

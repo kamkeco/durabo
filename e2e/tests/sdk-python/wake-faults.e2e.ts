@@ -7,7 +7,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { enqueue, sleep, waitForEffect } from './support.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { awaitsOf, failHandovers, holds, IDLE, keys, listenerPid, onShards, sessions, withWorkerRoles, wokenIn } from './wake-support.ts';
+import { awaitsOf, cpuSeconds, failHandovers, holds, IDLE, keys, listenerPid, onShards, renameFunction, sessions, withWorkerRoles, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
@@ -243,5 +243,42 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
         await a.terminate();
       }
     });
+  });
+
+  // Review 10, L6: a failed claim waited out its back-off in the wait that also ends at the
+  // listener's event, which only step 5 clears, after a claim succeeds. With the event set (the
+  // listener's session lost, here), every pass made one failing claim and logged one warning, with
+  // no wait: 4,463 warnings in 3 s at 0.35 cores in the review's probe.
+  test("a claim that keeps failing waits out its back-off while the listener's event is set: a handful of warnings in 3 s, at under 0.1 core", { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const [q] = await onShards(db, 1);
+    const worker = await python.worker(['--queues', q!.queue, '--poll', '30', '--lease', '10', '--concurrency', '1']);
+    await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+    await renameFunction(db, 'claim', 'claim_real');
+    let renamed = true;
+    try {
+      // The enqueue's notification wakes the worker, and every claim fails from now on (42883).
+      const id = await enqueue(db, q!.queue, 'wake_job', {});
+      await worker.waitForLine(/claim failed: .*42883.*; retrying in 0\.4 s/, { timeoutMs: 20_000 });
+      const killed = await db.query<{ ok: boolean }>(
+        "select pg_terminate_backend(pid) as ok from pg_stat_activity where datname = current_database() and application_name = 'ripresa-listener'",
+      );
+      expect(killed.map((k) => k.ok)).toEqual([true]);
+      const mark = worker.cursor;
+      const cpu = await cpuSeconds(worker);
+      const began = Date.now();
+      await sleep(3_000);
+      const used = (await cpuSeconds(worker)) - cpu;
+      const elapsed = (Date.now() - began) / 1000;
+      const warnings = worker.lines.filter((l) => l.seq >= mark && /WARNING ripresa\.worker: claim failed/.test(l.text));
+      console.log(`claims failing, listener lost: ${warnings.length} warnings and ${(used / elapsed).toFixed(3)} cores over ${elapsed.toFixed(1)} s`);
+      expect(warnings.length).toBeLessThanOrEqual(8);
+      expect(used / elapsed).toBeLessThan(0.1);
+      await renameFunction(db, 'claim_real', 'claim');
+      renamed = false;
+      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await stopsPromptly(worker);
+    } finally {
+      if (renamed) await renameFunction(db, 'claim_real', 'claim');
+    }
   });
 });

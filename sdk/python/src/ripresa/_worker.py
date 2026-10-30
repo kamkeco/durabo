@@ -469,7 +469,11 @@ class Worker:
                 except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                     failing = min(max(0.1, failing * 2), 5.0)
                     wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), failing)
-                    await self._wait_any(lst, failing)
+                    # The back-off holds whatever the listener's flags say (review 10, L6): only step
+                    # 5 clears its event, after a claim succeeds, so waiting on it here would make one
+                    # failing claim a pass. A freed slot or a stop still ends the wait; the flags and
+                    # a lost session stay for the next pass.
+                    await self._wait(failing)
                     todo = None
                     continue
                 todo = set()

@@ -9,8 +9,10 @@ from __future__ import annotations
 import argparse
 import logging
 import re
+import signal
 import sys
 import time
+from types import FrameType
 from typing import Any
 
 import ripresa
@@ -65,7 +67,13 @@ class _Slow(logging.Handler):
         pass
 
 
+def _report_cpu(signum: int, frame: FrameType | None) -> None:
+    """SIGUSR1: the process's CPU time so far, for tests that bound what an idle or failing loop costs."""
+    print(f"cpu seconds {time.process_time():.3f}", file=sys.stderr, flush=True)
+
+
 def main() -> None:
+    signal.signal(signal.SIGUSR1, _report_cpu)
     parser = argparse.ArgumentParser()
     parser.add_argument("--queues", default="fencing", help="comma-separated")
     parser.add_argument("--concurrency", type=int, default=1)
