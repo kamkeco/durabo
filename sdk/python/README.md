@@ -164,14 +164,16 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   lost connection, say), the record may be stored without the handler knowing: the attempt ends
   without recording anything, as after a lost lease (`LeaseLost`), and once the lease expires the
   task runs again, while its attempts last, and replays what was recorded. A call one of whose tries
-  got no answer has none, whatever a later try's error: that try may have written the record. A page
-  of history that fails ends the attempt the same way, whatever its error: it didn't return what
-  the history holds, which may be the call's outcome. A write refused with an SQLSTATE wrote
-  nothing: the error reaches the handler, and every later durable call of that attempt raises
-  `RipresaError` at once, so the handler can only return or raise, and the task's retry makes the
-  call again. A cancellation of the handler's own (`asyncio.timeout` or `wait_for` around
-  `ctx.step` or `ctx.transaction`, or a cancelled task running one) never interrupts a record
-  write: once the write has its answer, it is delivered in place of what the call would have given.
+  got no answer has none, whatever a later try's error, unless a later try succeeded: that try may
+  have written the record. A page of history that fails ends the attempt the same way, whatever its
+  error: it didn't return what the history holds, which may be the call's outcome. A write refused
+  with an SQLSTATE wrote nothing: the error reaches the handler, and every later durable call of
+  that attempt raises `RipresaError` at once (a call that has already begun looking its `seq` up
+  runs to its end), so the handler can only return or raise, and the task's retry makes the call
+  again. A cancellation of the handler's own (`asyncio.timeout` or `wait_for` around any durable
+  call, `ctx.step`, `ctx.transaction`, `ctx.sleep`, `ctx.sleep_until` or `ctx.race`, or a cancelled
+  task running one) never interrupts a record write: once the write has its answer, it is delivered
+  in place of what the call would have given (a sleep that answers `elapsed` included).
   Landing anywhere else in the call (in its function, in a page of history), it is delivered at
   once. Wherever it lands, no durable call of that attempt follows it: the handler can only return
   or raise, and the task's retry replays the call. To bound a step's time, give it a `timeout`: its
