@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 import psycopg
+import psycopg.errors
 from ripresa import Context, SyncContext, WrongDatabase
 
 from tasks import FX_URL, app, fx, ledger
@@ -175,6 +176,27 @@ async def tx_ends(ctx: Context, p: dict[str, Any]) -> int:
         return 1
 
     return await ctx.transaction("debit", debit)
+
+
+@app.task("tx_aborted", queue="tx")
+async def tx_aborted(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """The step's function catches an error of its own SQL without a savepoint and returns, leaving
+    its transaction aborted: the checkpoint call then fails with 25P02, which is the step's failure,
+    as raised (core contract, "Transactional steps (E08)", rule 6; review 7, F4)."""
+
+    async def debit(conn: psycopg.AsyncConnection[Any]) -> int:
+        await conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        try:
+            await conn.execute("select 1 / 0")
+        except psycopg.errors.DivisionByZero:
+            pass  # no savepoint: the transaction stays aborted
+        return 1
+
+    try:
+        await ctx.transaction("debit", debit)
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        return {"caught": type(exc).__name__, "type_name": getattr(exc, "type_name", None), "message": str(exc)}
+    return {"caught": None}
 
 
 @app.task("tx_ends_sync", queue="tx")
