@@ -24,6 +24,18 @@ function checkpoints(db: TestDb, id: string): Promise<{ seq: number; kind: strin
   return db.query('select seq, kind, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
 }
 
+/**
+ * Runs the task's lease out in the database. The task row is locked first, as every writer of a
+ * lease row does: a renewal that read the lease before this update can't then write it back over it.
+ */
+async function expireLease(db: TestDb, id: string): Promise<void> {
+  const expire = await db.session();
+  await expire.query('begin');
+  await expire.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
+  await expire.query("update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
+  await expire.query('commit');
+}
+
 test.describe('python sdk: transactional steps', () => {
   for (const task of ['tx_basic', 'tx_basic_sync']) {
     for (const conflict of [false, true]) {
@@ -64,19 +76,40 @@ test.describe('python sdk: transactional steps', () => {
     const worker = await python.worker(WORKER);
     const id = await enqueue(db, 'tx', 'tx_lease', {});
     await waitForEffect(fx, id, 'debit', { phase: 'inside', attempt: 1 });
-    // The lease runs out in the database while the step's function is inside its transaction. The
-    // task row is locked first, as every writer of a lease row does: a renewal that read the lease
-    // before this update can't then write it back over it.
-    const expire = await db.session();
-    await expire.query('begin');
-    await expire.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
-    await expire.query("update ripresa.leases set expires_at = clock_timestamp() - interval '1 second' where task_id = $1", [id]);
-    await expire.query('commit');
+    // The lease runs out in the database while the step's function is inside its transaction.
+    await expireLease(db, id);
     await db.query('insert into public.tx_signal values ($1)', [id]);
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
     expect(await rows(db, id)).toEqual([{ epoch: '2', n: 1 }]);
     expect(worker.output()).toMatch(new RegExp(`task ${id}: (transaction_checkpoint found the lease lost|.*lost the lease)|lost the lease of task ${id}`));
+  });
+
+  // Review 6, R6-5: 40001 and 40P01 run the step's transaction again, its function included, but
+  // only while the attempt may still act. A sync handler can't be interrupted, so for one whose
+  // lease the renewer found lost while its function ran (the test expired it), a check is all that
+  // stops the rerun. Before, the function ran a second time, and only the check before the
+  // checkpoint call stopped the attempt; now the check before the rerun does.
+  test("a serialization failure or a deadlock after the attempt lost its lease doesn't run the step's function again (sync)", { timeout: 90_000 }, async ({ db, fx, python }) => {
+    await ledgerTable(db);
+    await db.query('create table public.tx_signal (task_id uuid primary key)');
+    const worker = await python.worker(WORKER);
+    const ids = [await enqueue(db, 'tx', 'tx_rerun_sync', { code: '40001' }), await enqueue(db, 'tx', 'tx_rerun_sync', { code: '40P01' })];
+    for (const id of ids) {
+      await waitForEffect(fx, id, 'debit', { phase: 'inside', attempt: 1 });
+      await expireLease(db, id);
+    }
+    for (const id of ids) {
+      await waitUntil(() => (worker.output().includes(`lost the lease of task ${id}`) ? true : undefined), `the renewer finds the lease of ${id} lost`, { timeoutMs: 20_000, intervalMs: 50 });
+      await db.query('insert into public.tx_signal values ($1)', [id]);
+    }
+    for (const id of ids) {
+      await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+      expect(await taskRow(db, id)).toMatchObject({ result: 2, epoch: '2' });
+      expect(await rows(db, id)).toEqual([{ epoch: '2', n: 1 }]);
+      // One try in epoch 1, the one the failure ended, and one in epoch 2.
+      expect(await fxSummary(fx, id)).toEqual({ 'debit/try@1': 1, 'debit/inside@1': 1, 'debit/try@2': 1 });
+    }
   });
 
   test("the application's own connection: to the engine's database it commits; to another database the step raises WrongDatabase before running", { timeout: 60_000 }, async ({ db, python }) => {

@@ -18,12 +18,12 @@ the commit leaves neither, and a replay returns the stored result without runnin
   writes nothing, and the step fails with ``TransactionEnded``, never run again. A connection psycopg
   says is out of any transaction is known to be in that case without asking.
 
-When the connection fails during the COMMIT itself, the outcome is unknown: the checkpoint is read
-settled under the task's row lock: the same checkpoint call in a new transaction, rolled back, waits
-for that COMMIT if it is still in flight, and answers ``exists`` if it committed, ``stored`` if it
-didn't (``probe``); if that fails too, the attempt ends without recording anything, as after a lost
-lease. Serialization failures and
-deadlocks roll the transaction back; the SDK owns it, so it runs it again, a few times. A connection
+When the connection fails during the COMMIT itself, the outcome is unknown: it is settled under the
+task's row lock: the same checkpoint call in a new transaction, rolled back, waits for that COMMIT
+if it is still in flight, and answers ``exists`` if it committed, ``stored`` if it didn't
+(``probe``); if that fails too, the attempt ends without recording anything, as after a lost lease.
+Serialization failures and deadlocks roll the transaction back; the SDK owns it, so it runs it
+again, a few times, each time only after ``run.check()`` says the attempt may still act. A connection
 of the worker's pool found broken when the transaction begins (its server process ended while it
 was idle) has run nothing: the pool replaces it, and the try starts again on another one.
 """
@@ -249,11 +249,16 @@ async def transact(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
             if pool is None or stale >= pool.max_size:
                 raise broken.__cause__ or broken from None
             stale += 1
+            continue
         except psycopg.Error as exc:
             if not transient(exc) or tries >= TRANSIENT_RETRIES:
                 raise
             tries += 1
-            await asyncio.sleep(backoff(tries))
+        # 40001 or 40P01 rolled the transaction back. fn, user code, runs again only while the
+        # attempt may still act (review 6, R6-5): checked outside the except block, so the database
+        # error isn't attached to what it raises.
+        await asyncio.sleep(backoff(tries))
+        run.check()
 
 
 async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any) -> JSON:
@@ -349,11 +354,15 @@ def transact_sync(
             if pool is None or stale >= pool.max_size:
                 raise broken.__cause__ or broken from None
             stale += 1
+            continue
         except psycopg.Error as exc:
             if not transient(exc) or tries >= TRANSIENT_RETRIES:
                 raise
             tries += 1
-            time.sleep(backoff(tries))
+        # A sync handler can't be interrupted: this check is all that keeps fn from running again
+        # once the attempt may no longer act (a lost lease, a cancellation, a shutdown).
+        time.sleep(backoff(tries))
+        run.check()
 
 
 def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any) -> JSON:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import os
 import random
+import time
 from typing import Any
 
 import psycopg
@@ -100,6 +101,36 @@ async def tx_lease(ctx: Context, p: dict[str, Any]) -> int:
         return ctx.epoch
 
     return await ctx.transaction("debit", debit)
+
+
+RAISES = {
+    "40001": "do $$ begin raise exception using errcode = '40001', message = 'simulated'; end $$",
+    "40P01": "do $$ begin raise exception using errcode = '40P01', message = 'simulated'; end $$",
+}
+
+
+@app.task("tx_rerun_sync", queue="tx")
+def tx_rerun_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
+    """The step's function writes a row; in its first try it records that it is inside and waits for
+    the test's signal (a row in public.tx_signal), during which the test expires the lease and the
+    renewer finds it lost. Then it raises ``code`` (40001 or 40P01), which the SDK answers by running
+    the transaction again. A sync handler can't be interrupted, so only the SDK's check before that
+    rerun keeps the function from running again in an attempt that lost its lease (review 6, R6-5)."""
+    raises = RAISES[p["code"]]
+
+    def debit(conn: psycopg.Connection[Any]) -> int:
+        tries = _tried(ctx, "debit")
+        conn.execute(LEDGER, (ctx.task_id, ctx.epoch, 1))
+        if ctx.epoch == 1 and tries == 1:
+            fx(ctx, "debit", "inside", fenced=False)
+            for _ in range(400):
+                if conn.execute("select 1 from public.tx_signal where task_id = %s", (ctx.task_id,)).fetchone():
+                    break
+                time.sleep(0.05)
+            conn.execute(raises)
+        return ctx.epoch
+
+    return ctx.transaction("debit", debit)
 
 
 @app.task("tx_connections", queue="tx")
