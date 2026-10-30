@@ -327,6 +327,12 @@ class Run:
             while any(s < seq for s in self._holding):
                 self.check()
                 await asyncio.sleep(_POLL)
+        except asyncio.CancelledError:
+            if self.halt is None:
+                raise
+            # The suspending call ended the attempt and aborted its other code: this call never
+            # started, and raises what ended it, as any later durable call does.
+            raise type(self.halt)(*self.halt.args) from None
         finally:
             self._held.discard(seq)
         self.check()

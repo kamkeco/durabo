@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from collections.abc import Coroutine
 from typing import Any
 
 import ripresa
@@ -184,14 +185,18 @@ async def again(ctx: Context, p: dict[str, Any]) -> Any:
     return {"keys": keys, "run": ctx.run, "received": received.outcome, "created": child.created, "next": after}
 
 
-async def _slow_step(ctx: Context, name: str, secs: float) -> int:
+def _slow_step(ctx: Context, name: str, secs: float) -> Coroutine[Any, Any, int]:
+    """A step of ``secs`` that records ``<name>/start`` and ``<name>/done`` and returns 1. Not a
+    coroutine function: the step takes its seq when this is called, as the durable call itself does
+    (an async helper's body, and the step in it, would only run once scheduled)."""
+
     async def body() -> int:
         fx(ctx, name, "start", fenced=False)
         await asyncio.sleep(secs)
         fx(ctx, name, "done", fenced=False)
         return 1
 
-    return await ctx.step(name, body)
+    return ctx.step(name, body)
 
 
 @app.task("rv_concurrent", queue="waits")
