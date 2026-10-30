@@ -253,9 +253,9 @@ declare
 begin
   if jsonb_typeof(p_migration) is distinct from 'object' or not ripresa.migration_int_ok(p_migration -> 'version', 1, 1000000)
      or (p_previous is not null and (p_migration ->> 'version')::int <> p_previous + 1) then
-    raise exception using errcode = '22023', message = format(
-      'migrations: the migration after version %s: version, an integer from 1, one more than the previous migration''s',
-      coalesce(p_previous::text, 'none'));
+    raise exception using errcode = '22023', message = case
+      when p_previous is null then 'migrations: the bundle''s first migration: an object whose version is an integer from 1'
+      else format('migrations: the migration after version %s: an object whose version is %s', p_previous, p_previous + 1) end;
   elsif jsonb_typeof(p_migration -> 'checksum') is distinct from 'string' or (p_migration ->> 'checksum') !~ '^[0-9a-f]{64}$' then
     raise exception using errcode = '22023', message = format(
       'migration %s: checksum: the SHA-256 its release computed, 64 hex digits; every migration of format 1 has one',
