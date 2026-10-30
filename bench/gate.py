@@ -121,7 +121,9 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     for worker in workers:
         s.execute("select ripresa_v1.register_worker(%s::uuid, %s::jsonb)", (worker, info))
     s.execute("vacuum (analyze) ripresa.workers")
-    numbers["heartbeat_buffers"] = call_buffers(s, "select ripresa_v1.heartbeat_worker(%s::uuid)", (workers[WORKERS // 2],))
+    numbers["heartbeat_buffers"] = call_buffers(
+        s, "select ripresa_v1.heartbeat_worker(%s::uuid)", (workers[WORKERS // 2],)
+    )
     numbers["tick_idle_buffers"] = tick_buffers(l_)
     numbers["tick_idle_buffers_growth"] = numbers["tick_idle_buffers"] / tick_buffers(s)
 
