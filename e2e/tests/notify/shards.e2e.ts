@@ -6,6 +6,7 @@
 // lock_space() and the stored shards), and wake_arm's and wake_check's test.
 
 import { expect, test } from '../../fixtures/index.ts';
+import { callBuffers } from '../claims/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
 import { ALL_WAKE_CHANNELS, Listener, shardOf, wakeChannels } from './helpers.ts';
 import { JOB, WakeListener } from './wake.ts';
@@ -122,4 +123,24 @@ test("the deferred decision's written-out constants agree with lock_space() and 
   await e.putQueue(fifth, { paused: true });
   await e.putQueue(fifth, { paused: false });
   expect(await listener.drain(e.client)).toEqual([{ channel: map.get(fifth), payload: '' }]);
+});
+
+test('an assignment reads the 63 latest, not every name: a queue created beside 3,000 costs what one beside 100 does, and the turns go on', async ({ db }) => {
+  const add = (from: number, to: number) =>
+    db.query(`insert into ripresa.queues (name, created_at, updated_at)
+              select 'bulk-' || g, ripresa.now(), ripresa.now() from generate_series(${from}, ${to}) as g`);
+  await add(1, 100);
+  const s = await db.session();
+  await callBuffers(s, "select ripresa.wake_assign('warm-up')");
+  const few = await callBuffers(s, "select ripresa.wake_assign('probe-a')");
+  await add(101, 3000);
+  const many = await callBuffers(s, "select ripresa.wake_assign('probe-b')");
+  // Deeper indexes add a few buffers (10 here); counting every name read all its pages (44).
+  expect(many - few).toBeLessThanOrEqual(20);
+  // Still in turn: the 64 latest names hold the 64 shards.
+  expect(
+    await db.one<{ n: number }>(
+      'select count(distinct shard)::int as n from (select shard from ripresa.wake_queue_shards order by turn desc limit 64) as l',
+    ),
+  ).toEqual({ n: 64 });
 });

@@ -17,8 +17,8 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
 - **The shard** of a queue is assigned, not hashed (round 4; STATUS, "Wake-up shards are assigned,
   not hashed"). A queue name gets one of the 64 shards when its queue is first created, or when
   `queue_channels` is first asked for it, and keeps it for good, even through a deletion and a new
-  creation (`ripresa.wake_queue_shards`, 6): the least used shard, and among those the next in
-  turn, round-robin. So until there are more than 64 queues no two share a shard, and a busy
+  creation (`ripresa.wake_queue_shards`, 6): the least used shard among the 63 latest
+  assignments, and among those the next in turn, round-robin. So until there are more than 64 queues no two share a shard, and a busy
   queue's producers never hold back an idle queue's arm. Before round 4 the shard was a hash of
   the name modulo 64, and an idle queue that shared its shard with a busy one backed off
   (`retry`) while the busy queue's producers held the key shared (9, item 7). Only the mapping
@@ -270,11 +270,15 @@ clear survives a rollback that drops the notification: a lost wake-up.
 - **The shards** (1). `ripresa.wake_queue_shards` keeps each queue name's shard; an insert into
   `ripresa.queues` assigns one (`wake_assign`, from an `AFTER INSERT` trigger, so an existing
   queue that `put_queue`'s `ON CONFLICT DO NOTHING` skips takes no turn), and so does
-  `queue_channels` for a name that has none. The assignment takes the least used shard, and among
-  those the first from its turn (an identity column) on: names fill the shards in turn, a shard a
-  rolled-back assignment left free is the next taken, and assignments running at once take
-  consecutive turns, so they pick different shards while two are least used. A name's row is
-  never deleted.
+  `queue_channels` for a name that has none. The assignment takes the least used shard among the
+  63 latest assignments (all of them until there are 64 names; an index on the turn reads them),
+  and among those the first from its turn (an identity column) on: names fill the shards in turn,
+  a shard a rolled-back assignment left free is the next taken, and assignments running at once
+  take consecutive turns, so they pick different shards while two are least used. Reading the 63
+  latest keeps the cost of creating a queue flat: counting every name made a bulk insert of 8,000
+  queues beside 2,000 take 12 s, and slowed `maintenance/retention.e2e.ts`'s 8,000-queue insert
+  enough for autovacuum's statistics to change `tick`'s plans under it. A name's row is never
+  deleted.
 - **`ripresa_v1.wake_arm(p_channels text[], p_work jsonb)`** returns
   `setof (channel text, key text, state text)`, in request order. Worker role; the listener
   session only, in autocommit.

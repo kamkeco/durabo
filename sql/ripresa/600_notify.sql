@@ -76,13 +76,18 @@ create table ripresa.wake_queue_shards (
   -- The assignment's turn, round-robin. A turn an assignment rolled back took stays unused.
   turn bigint generated always as identity
 );
+-- The last 63 assignments, which the next one reads (wake_assign).
+create index wake_queue_shards_turn on ripresa.wake_queue_shards (turn);
 
--- The queue's shard, assigned now if it has none: the least used of the 64, and among those the
--- first from the assignment's turn on. So names fill the shards in turn, no two share one until
--- every shard has one, and a shard a rolled-back assignment left free is taken before any shard
--- gets a second name. Assignments running at once take consecutive turns, so they pick different
--- shards while two are least used. The name's row is written first (shard 0 until it's chosen),
--- so an assignment of the same name running at once waits for this one and returns its shard.
+-- The queue's shard, assigned now if it has none: the least used of the 64 among the 63 latest
+-- assignments (every one, until there are 64 names), and among those the first from the
+-- assignment's turn on. So names fill the shards in turn, no two share one until every shard has
+-- one, and a shard a rolled-back assignment left free is taken next. Reading the 63 latest, not
+-- every name, keeps an assignment's cost flat: counting every name made a bulk insert of 8,000
+-- queues beside 2,000 take 12 s. Assignments running at once take consecutive turns, so they pick
+-- different shards while two are least used. The name's row is written first (shard 0 until it's
+-- chosen), so an assignment of the same name running at once waits for this one and returns its
+-- shard.
 create function ripresa.wake_assign(p_queue text) returns int
 language plpgsql
 as $$
@@ -103,8 +108,12 @@ begin
   end if;
   select g.s into v_shard
   from generate_series(0, ripresa.wake_shards() - 1) as g (s)
-  left join (select a.shard, count(*) as n from ripresa.wake_queue_shards as a
-             where a.queue <> p_queue group by a.shard) as c on c.shard = g.s
+  left join (select w.shard, count(*) as n
+             from (select a.shard from ripresa.wake_queue_shards as a
+                   where a.queue <> p_queue
+                   order by a.turn desc
+                   limit ripresa.wake_shards() - 1) as w
+             group by w.shard) as c on c.shard = g.s
   order by coalesce(c.n, 0),
            (g.s - (v_turn - 1) % ripresa.wake_shards() + ripresa.wake_shards()) % ripresa.wake_shards()
   limit 1;
