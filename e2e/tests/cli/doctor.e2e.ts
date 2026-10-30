@@ -6,7 +6,7 @@ import { ADMIN_URL, POOLER_URL } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { Processes, TestDb } from '../../fixtures/index.ts';
 import { T0 } from '../claims/helpers.ts';
-import { withScratch } from '../security/helpers.ts';
+import { quoteIdent, withScratch } from '../security/helpers.ts';
 import { claim, cli, enqueue, json, stackTraceIn, WORKER_ID, withLoginRoles } from './helpers.ts';
 import { startTransactionPooler } from './pooler.ts';
 
@@ -58,7 +58,7 @@ test('no engine, a partial one, and one of another protocol are each found, with
     expect(empty.by.engine).toMatchObject({ status: 'problem', summary: 'no Ripresa engine in this database', fix: expect.stringContaining('ripresa migrate') });
     expect(statuses(empty.by)).toMatchObject({ tick: 'skip', quarantine: 'skip', versions: 'skip', retention: 'skip' });
   });
-  await db.query('drop function ripresa_v1.ready_versions(integer, integer)');
+  await db.query('drop function ripresa_v1.ready_versions(integer, integer, jsonb)');
   const partial = await doctor(procs, db.directUrl);
   expect(partial.by.engine).toMatchObject({ status: 'problem', summary: expect.stringContaining('lacks functions this CLI and the SDKs call: ripresa_v1.ready_versions') });
   expect(partial.code).toBe(1);
@@ -98,6 +98,28 @@ test('the connecting role against the role map: unmapped, drifted, producer only
   });
 });
 
+test('a mapped role dropped before configure_grants forgets it: every caller\'s own answer stays right, and the owner is told to re-run configure_grants', async ({ db, procs }) => {
+  // CLI review 1, F8: the mapping keeps a dropped role's name until configure_grants runs again.
+  await withLoginRoles(db, { watcher: ['observer'], gone: ['observer'] }, async (urls, roles) => {
+    await db.query(`drop owned by ${quoteIdent(roles.gone as string)}`);
+    await db.query(`drop role ${quoteIdent(roles.gone as string)}`);
+    const watcher = await doctor(procs, urls.watcher as string);
+    expect(watcher.by.privileges).toMatchObject({ status: 'ok', details: ['mapped to: observer', expect.stringContaining('need administrator')] });
+    expect(watcher.code).toBe(0);
+
+    // db.directUrl is a superuser's, which can read the mapping as the owner can.
+    const owner = await doctor(procs, db.directUrl);
+    expect(owner.by.privileges).toMatchObject({
+      status: 'problem', summary: `the role mapping names a role that no longer exists: ${roles.gone}`,
+      details: [`observer: ${roles.gone} (dropped)`, expect.stringContaining('which can call everything')],
+      fix: expect.stringContaining("configure_grants('{}'), which forgets dropped roles"),
+    });
+    expect(owner.code).toBe(1);
+    await db.query("select * from ripresa_v1.configure_grants('{}')");
+    expect((await doctor(procs, db.directUrl)).by.privileges?.status).toBe('warn');
+  });
+});
+
 /** A session on the database's virtual clock. */
 async function at(db: TestDb, instant: string) {
   const s = await db.session();
@@ -113,6 +135,13 @@ test('tick not being called: its jobs fall behind, and doctor says by how much',
     status: 'problem', summary: "tick isn't being called, or not often enough: its promote job is 9 min behind",
     details: [expect.stringMatching(/^promote: scheduled task \S+, due 2030-01-01 00:01:00Z, 9 min ago$/)],
     fix: expect.stringContaining('ripresa_v1.tick()'),
+  });
+  // A once-a-minute cron leaves its jobs up to a minute behind: unhealthy, since the contract says to
+  // call tick at least once a second, and the fix says so (decided after CLI review 1).
+  const cron = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:01:45Z' });
+  expect(cron.by.tick).toMatchObject({
+    status: 'problem', summary: expect.stringContaining('its promote job is 45 s behind'),
+    fix: expect.stringContaining("the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn't enough"),
   });
   // On time, the same task is no problem.
   expect((await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:01:10Z' })).by.tick?.status).toBe('ok');
@@ -156,19 +185,26 @@ test('retention falling behind: finished tasks outlive their queue\'s retention'
   expect(r.by.retention?.details[0]).toMatch(/^oldest past retention: task \S+ of queue q, due 2030-01-08 00:00:00Z$/);
 });
 
-test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows', async ({ db, procs }) => {
-  const pooler = await startTransactionPooler(ADMIN_URL);
-  try {
-    const r = await doctor(procs, pooler.url(db.name));
-    expect(r.by.listen).toMatchObject({ status: 'problem', summary: expect.stringContaining('never arrived'), fix: expect.stringContaining('session-mode pool') });
-    expect(r.by.pooler).toMatchObject({ status: 'problem', summary: 'a transaction-pooling pooler sits between this client and PostgreSQL', fix: expect.stringContaining('pool_mode = session') });
-    expect(r.by.pooler?.details).toEqual(expect.arrayContaining([
-      expect.stringMatching(/^how: the server process changed between transactions on one connection/),
-      expect.stringMatching(/^how: a session setting didn't survive into the next transaction/),
-    ]));
-    expect(pooler.stats.transactions).toBeGreaterThan(10);
-  } finally {
-    await pooler.close();
+test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows, whether the pooler hands out server connections in turn or LIFO', async ({ db, procs }) => {
+  // In turn, one connection's transactions move between server processes. LIFO, PgBouncer's
+  // default, gives a client alone on the pooler the server connection it just used, which hides
+  // that (CLI review 1, F1); doctor's two connections then share it.
+  const signs = {
+    turn: [/^how: the server process changed between transactions on one connection/, /^how: a session setting didn't survive into the next transaction/],
+    lifo: [/^how: one server process served both of doctor's connections/, /^how: a session setting made on one of doctor's connections was seen on the other/],
+  };
+  for (const mode of ['turn', 'lifo'] as const) {
+    const pooler = await startTransactionPooler(ADMIN_URL, 2, mode);
+    try {
+      const r = await doctor(procs, pooler.url(db.name));
+      expect(r.by.listen, mode).toMatchObject({ status: 'problem', summary: expect.stringContaining('never arrived'), fix: expect.stringContaining('session-mode pool') });
+      expect(r.by.pooler, mode).toMatchObject({ status: 'problem', summary: 'a transaction-pooling pooler sits between this client and PostgreSQL', fix: expect.stringContaining('pool_mode = session') });
+      expect(r.by.pooler?.details, mode).toEqual(expect.arrayContaining(signs[mode].map((re) => expect.stringMatching(re))));
+      if (mode === 'lifo') expect(r.by.pooler?.details.filter((d) => signs.turn.some((re) => re.test(d))), 'LIFO hides the one-connection signs').toEqual([]);
+      expect(pooler.stats.transactions).toBeGreaterThan(10);
+    } finally {
+      await pooler.close();
+    }
   }
   // A run whose processes go through a real pooler (CI's PgBouncer job): db.url is its URL.
   if (POOLER_URL !== undefined) {

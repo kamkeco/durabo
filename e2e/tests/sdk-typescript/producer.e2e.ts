@@ -7,7 +7,7 @@ import { join } from 'node:path';
 
 import { REPO_ROOT } from '../../fixtures/db.ts';
 import { expect } from '../../fixtures/index.ts';
-import { taskState, test } from './support.ts';
+import { enqueue, taskState, test, waitForEffect } from './support.ts';
 
 const lastJson = (stdout: string): unknown => JSON.parse(stdout.trim().split('\n').at(-1) ?? 'null');
 
@@ -200,5 +200,31 @@ test.describe('typescript sdk: producers', () => {
 
     await db.query('create or replace function ripresa_v1.protocol_range() returns table (min int, max int) language sql as $$ select 2, 2 $$');
     expect(await migrate()).toMatchObject({ error: { name: 'ProtocolMismatchError', message: 'the database speaks protocols 2..2; this SDK speaks 1' } });
+  });
+
+  test("the password goes in the URL: connect refuses the URL's settings in pg, a password callback included, and PGPASSWORD reaches the lease thread", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    // Re-review 6, follow-up 3: a `password` callback in `pg` can't reach the lease thread. Nor does
+    // node-postgres use `pg.password` at all under a URL, which wins even without a password.
+    const run = await typescript.run('producer.ts', ['url-settings'], { env: { PGPASSWORD: undefined } });
+    const out = lastJson(run.stdout) as { refused: Array<{ key: string; name: string; message: string }>; nodePostgresPassword: unknown };
+    expect(out.refused.map((r) => `${r.key}: ${r.name}`)).toEqual(
+      ['password', 'password', 'user', 'host', 'port', 'database'].map((key) => `${key}: ValueProfileError`),
+    );
+    expect(out.refused[0]?.message).toMatch(
+      /^pg\.password: node-postgres takes the URL's password over this setting, even when the URL has none, and a callback couldn't reach the lease thread's connection .*: give the password in the URL, or in PGPASSWORD or ~\/\.pgpass/,
+    );
+    expect(out.refused[2]?.message).toBe("pg.user: node-postgres takes the URL's user over this setting, even when the URL has none: give it in the URL");
+    expect(out.nodePostgresPassword).toBeNull();
+
+    // What to do instead: a worker whose URL has no password, given PGPASSWORD, renews from its lease thread.
+    const url = new URL(db.url);
+    const password = decodeURIComponent(url.password);
+    url.password = '';
+    const id = await enqueue(db, 'slots', 'hold', { ms: 30_000 });
+    await typescript.worker(['--queues', 'slots', '--lease', '4000'], { env: { RIPRESA_DSN: url.toString(), PGPASSWORD: password } });
+    await waitForEffect(fx, id, 'hold', { phase: 'start' });
+    const first = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await expect.poll(async () => (await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id])).expires_at.getTime(), { timeout: 15_000 })
+      .toBeGreaterThan(first.expires_at.getTime());
   });
 });
