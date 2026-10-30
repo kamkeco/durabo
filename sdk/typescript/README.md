@@ -87,18 +87,19 @@ console.log(await ref.result(120_000));
 - `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
   sleep ends the attempt: steps still running (not awaited, or given up on after a timeout) are
   aborted, and the sleep is written once they've settled; a replay runs them again.
-- Durable calls belong to the handler: `ctx.step`, `ctx.sleep` and `ctx.race` inside a step's function
-  throw (a replay returns the step's checkpoint without running its function).
+- Durable calls belong to the handler: `ctx.step`, `ctx.sleep`, `ctx.race` and the calls of the next
+  section inside a step's function throw (a replay returns the step's checkpoint without running its
+  function).
 - Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
 - `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step` or
   `ctx.race` promises of the same context, each once), and records the winner's index as a step
   checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
   calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
   run on and checkpoint as usual, unless the attempt ends first (a sleep, the handler settling)
-  and aborts them. Only calls that settle within the attempt can race: a sleep
-  (`ctx.sleep`, `ctx.sleepUntil`, and the waits to come) suspends the run instead, so the race
-  refuses it at the call (a `ValueProfileError`, before the race takes a number). To bound a step's
-  time, give it `timeoutMs`.
+  and aborts them. Only steps and races can race: a sleep or a wait (`ctx.sleep`, `ctx.sleepUntil`,
+  `ctx.receive`, `ctx.waitAll`, `ctx.waitFirst`) suspends the run instead, so the race refuses it at
+  the call (a `ValueProfileError`, before the race takes a number), and refuses a spawn or a send too.
+  To bound a step's time, give it `timeoutMs`.
 - `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
   fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
@@ -115,9 +116,63 @@ console.log(await ref.result(120_000));
   may pick another winner on replay, where replayed calls resolve at once; use `ctx.race`.
   `Promise.all` and `Promise.allSettled` don't depend on order and are fine.
 
+## Waits, mailboxes and child workflows
+
+The engine's E06 (core contract, section "Waits, mailboxes and child workflows (E06)", whose SDK
+rules this follows):
+
+- `ctx.spawn(task, payload, { name?, queue?, runAt?, delayMs?, priority?, maxAttempts?, retry?,
+  idempotencyKey?, headers?, deadlines?, handlerVersion? })` starts a child workflow and returns a
+  `Child<R>` (`taskId`, `created`). The child and its checkpoint are made in one transaction, so a
+  replay gets the same child and never makes another. `task` is a definition of this app (tsc checks
+  the payload; its codec, queue and version apply, as for `enqueue`) or a task's name (another app's
+  or SDK's: version `handlerVersion` or 1, queue this task's unless `queue` names one). An
+  `idempotencyKey` another task holds returns that task (`created: false`), a child only if this task
+  spawned it.
+- `ctx.waitAll(children, { name?, timeoutMs?, cancelOnTimeout? })` resolves once every child is
+  final, with `{ outcome: 'value', children }`: each child's outcome in the order given, typed per
+  child, `{ taskId, state: 'succeeded', result }`, `{ taskId, state: 'failed', error }` or
+  `{ taskId, state: 'cancelled', error }` (the stored error, or null). `ctx.waitFirst(children, ...)`
+  resolves with the first child to finish, `{ outcome: 'value', index, child }`. With `timeoutMs` (on
+  the database clock, from the call; 0 doesn't wait) either can return `{ outcome: 'timeout' }`, and
+  the children that aren't final are cancelled unless `cancelOnTimeout: false`. Outcomes are recorded
+  once, when the wait resolves: a replay gets the same ones, whatever the children do later. A
+  quarantined child isn't final, so it doesn't resolve a wait. 1 to 1,000 children per wait, each
+  this task's own and named once; the outcomes are read in pages of `checkpointPage`. A task whose
+  run ends (it returns, fails or continues as new) has its open children cancelled.
+- `ctx.receive(topic, { name?, timeoutMs? })` takes the oldest message on the topic, or waits for one:
+  `{ outcome: 'value', value }`, the engine's envelope, or `{ outcome: 'timeout' }` with `timeoutMs`.
+  Messages sent before anyone receives are kept, in order, also across `continueAsNew`.
+- `ctx.send(target, topic, payload, { name? })` sends as a durable operation (a replay doesn't send
+  again), and `app.send(target, topic, payload, { client? })` from outside any task, inside your
+  transaction with `client`. Both return `{ taskId, delivery }`: `delivered` (it woke a receive on the
+  topic), `queued`, `finished` (the task is final: nothing is stored) or `not_found`. `target` is a
+  task id, anything with a `taskId` (a `TaskRef`, a `Child`) or `{ queue, idempotencyKey }`. A
+  payload must fit the value profile wrapped in its outcome: at most 1,048,545 bytes and 63 levels.
+- `ctx.continueAsNew(payload, { handlerVersion?, delayMs? })` ends the run and starts the task again
+  with the payload (through its codec) and an empty history; it keeps its id, mailbox, parent and
+  idempotency key. It never returns: it throws `ContinuedAsNew`.
+- **Suspension:** a wait (`receive`, `waitAll`, `waitFirst`) with no checkpoint yet ends the attempt
+  like a sleep: the attempt's other work is aborted with `Abandoned` and settles, the step failures
+  the handler survived are recorded, then the engine is asked. A message already queued, children
+  already final or a timeout of 0 resolve at once, and the attempt goes on. Otherwise the task
+  waits and the worker lets go of it; once a send, the children, the timeout or a cancellation
+  resolves the wait, any worker resumes it, and the replay reaches the wait, which returns the
+  recorded outcome. A wait called while a cancellation is pending cancels the task instead.
+- Default names in the history: a spawn takes the task's name, a send and a receive the topic, a
+  child wait `wait`. Kinds and names are checked on replay, as for steps.
+- **Errors:** `TaskBoundError` (RP003, with `bound` `children` or `messages`) when a spawn would give
+  this task more children that aren't final than its queue allows, or a send would queue more
+  unconsumed messages than the target's queue allows (10,000 each by default). A durable call that
+  fails after taking its number (RP003, a refusal, a lost connection) leaves no record there, so the
+  attempt makes no durable call after it (each throws, naming it): let the error propagate, and the
+  task's retry makes the call again from a replay. A replay that finds a wait's outcome `cancelled`
+  (the task was cancelled while it waited, then resumed by an administrator) throws
+  `WaitCancelledError`, which isn't retried.
+
 ## Control flow
 
-JavaScript can't make an error uncatchable. `Suspended`, `Cancelled`, `LeaseLost`, `WorkerStopping`,
+JavaScript can't make an error uncatchable. `Suspended` (and `ContinuedAsNew`), `Cancelled`, `LeaseLost`, `WorkerStopping`,
 `Quarantined`, `Nondeterminism` and `Abandoned` extend `ControlFlow`; once one has happened, every further durable
 call throws it again without running anything, and whatever the handler returns or throws afterwards
 is ignored. A `catch` can't run a later step early or turn a suspension into a failure. Rethrow them
@@ -232,9 +287,9 @@ quote whatever your code put in it.
 
 ## Known limits of this slice
 
-- Not yet: transactional steps, send/receive, child workflows, patches, continue as new, push
-  wake-ups, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and Deno, a lint rule
-  for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
+- Not yet: transactional steps, spawn and send inside them (the outbox), patches, push wake-ups,
+  schedules from the SDK, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and
+  Deno, a lint rule for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
 - `result()` polls.
 - The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it
   (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
