@@ -143,11 +143,12 @@ class Listener:
 
     async def resolve(self, queues: list[str]) -> bool:
         """The worker's shards, from the engine (``queue_channels``): never hashed here, since the
-        engine assigns them. False when the call fails: the worker polls, and asks again later."""
+        engine assigns them. False when the call fails: the worker polls, and asks again after the
+        reconnect back-off (0.1 s, doubling to 5 s), which a failure moves, as a failed connect's."""
         try:
             rows = await self.fetch(QUEUE_CHANNELS, (queues,), retries=0)
         except Exception as exc:  # noqa: BLE001 - logged; polling covers it
-            llog.warning("queue_channels failed (%s): polling until the listener connects", describe(exc))
+            self._retry_connect(f"queue_channels failed ({describe(exc)})")
             return False
         shards: dict[str, Shard] = {}
         for row in rows:

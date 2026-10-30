@@ -5,8 +5,8 @@
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
-import { enqueue, waitForEffect } from './support.ts';
-import { awaitsOf, holds, listenerPid, onShards } from './wake-support.ts';
+import { enqueue, sleep, waitForEffect } from './support.ts';
+import { awaitsOf, holds, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
@@ -72,6 +72,36 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       await stopsPromptly(worker);
     } finally {
       proxy.pass();
+    }
+  });
+
+  // Review 9, L2: a failed queue_channels left the reconnect due where it was, in the past, so every
+  // pass of the loop asked again at once and logged a warning (2,334 a second at the pin).
+  test('a queue_channels that fails takes the reconnect back-off: a handful of warnings in 3 s, claims on the poll meanwhile, and wake-ups once it is back', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const [q] = await onShards(db, 1);
+    await db.query('alter function ripresa_v1.queue_channels(text[]) rename to queue_channels_real');
+    let renamed = true;
+    try {
+      const worker = await python.worker(['--queues', q!.queue, '--poll', '2', '--lease', '10', '--concurrency', '2', '--debug']);
+      const ready = Date.now();
+      const id = await enqueue(db, q!.queue, 'wake_job', {});
+      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await sleep(Math.max(0, ready + 3_000 - Date.now()));
+      const warnings = worker.lines.filter((l) => /WARNING ripresa\.listener: queue_channels failed/.test(l.text) && l.at <= ready + 3_000);
+      console.log(`queue_channels failing: ${warnings.length} warnings in the worker's first 3 s`);
+      expect(warnings.length).toBeGreaterThan(0);
+      expect(warnings.length).toBeLessThanOrEqual(8);
+      expect(warnings[0]?.text).toMatch(/queue_channels failed \(UndefinedFunction: .*\(SQLSTATE 42883\)\); polling meanwhile, connecting again in 0\.1 s/);
+      expect(worker.output()).not.toMatch(/listening for wake-ups/);
+      const mark = worker.cursor;
+      await db.query('alter function ripresa_v1.queue_channels_real(text[]) rename to queue_channels');
+      renamed = false;
+      await holds(db, await listenerPid(worker, mark), `arm ${q!.shard}`, 'the worker');
+      const id2 = await enqueue(db, q!.queue, 'wake_job', {});
+      expect(await wokenIn(db, fx, id2)).toBeLessThan(2_000);
+      await worker.waitForLine(new RegExp(`notification on ${q!.channel} \\(work\\)`), { after: mark });
+    } finally {
+      if (renamed) await db.query('alter function ripresa_v1.queue_channels_real(text[]) rename to queue_channels');
     }
   });
 });
