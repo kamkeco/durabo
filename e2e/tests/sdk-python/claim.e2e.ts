@@ -3,7 +3,8 @@
 // the SDK takes as the claim's time, and more, true when the claim stopped early after its bound
 // on locked heads, on which the SDK claims again at once. A wrapper around the engine's
 // ripresa_v1.claim logs every call, and for the first test moves now back an hour, so that which
-// time the SDK reads shows.
+// time the SDK reads shows; others give up (one row without a task) the way a claim held up by
+// locked heads does, on one queue of two in the last test.
 
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
@@ -61,6 +62,68 @@ function calls(db: TestDb): Promise<ClaimCall[]> {
   return db.query<ClaimCall>('select n, at, rows, more from public.claim_calls order by n');
 }
 
+/**
+ * Two queues: `giveup` gives up on every call (one row without a task, with `more` and `now`, as a
+ * claim held up by 100 locked heads does), and `work` claims as the engine does, its rows saying
+ * `more` once public.claim_more has a row (the next call that returns rows takes it). Every call is
+ * logged with its queue.
+ */
+async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
+  await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), queue text not null, rows int not null, more boolean)');
+  await db.query('create table public.claim_more (flag boolean primary key)');
+  await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
+  await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
+    returns table (${COLUMNS}) language plpgsql as $$
+    begin
+      if p_queue = 'giveup' then
+        insert into public.claim_calls (queue, rows, more) values (p_queue, 0, true);
+        return query select null::uuid, null::bigint, null::uuid, null::timestamptz, null::text, null::text, null::int,
+          null::jsonb, null::jsonb, null::int, null::int, null::timestamptz, null::uuid, null::uuid, null::timestamptz,
+          clock_timestamp(), true;
+        return;
+      end if;
+      return query
+        with c as (select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
+        taken as (delete from public.claim_more where exists (select 1 from c) returning 1),
+        logged as (insert into public.claim_calls (queue, rows, more)
+          select p_queue, count(*), bool_or(c.more) or exists (select 1 from taken) from c)
+        select c.task_id, c.epoch, c.lease_token, c.lease_expires_at, c.queue, c.task, c.handler_version, c.payload,
+          c.headers, c.failures, c.max_attempts, c.enqueued_at, c.parent_id, c.root_id, c.deadline_at,
+          c.now, c.more or exists (select 1 from taken)
+        from c;
+    end $$`);
+}
+
+interface QueueCall extends ClaimCall {
+  readonly queue: string;
+}
+
+function queueCalls(db: TestDb): Promise<QueueCall[]> {
+  return db.query<QueueCall>('select n, at, queue, rows, more from public.claim_calls order by n');
+}
+
+/** The first call that matches, once it has been made. */
+function callMade(db: TestDb, what: string, match: (call: QueueCall) => boolean): Promise<QueueCall> {
+  return waitUntil(async () => (await queueCalls(db)).find(match), what, { timeoutMs: 30_000, intervalMs: 50 });
+}
+
+/** The first `count` calls of queue giveup after `after` (from the first call without it), once made. */
+function giveUps(db: TestDb, count: number, after?: QueueCall): Promise<QueueCall[]> {
+  const from = Number(after?.n ?? 0);
+  return waitUntil(
+    async () => {
+      const found = (await queueCalls(db)).filter((c) => c.queue === 'giveup' && Number(c.n) > from);
+      return found.length >= count ? found.slice(0, count) : undefined;
+    },
+    `${count} claims of queue giveup`,
+    { timeoutMs: 30_000, intervalMs: 50 },
+  );
+}
+
+function msBetween(from: ClaimCall | undefined, to: ClaimCall | undefined): number {
+  return (to?.at.getTime() ?? Number.NaN) - (from?.at.getTime() ?? Number.NaN);
+}
+
 test.describe('python sdk: the claim', () => {
   test("the claim's now is the database's time at the claim: a replayed sleep that wakes after it suspends again", { timeout: 60_000 }, async ({ db, python }) => {
     await wrapClaim(db, '1 hour');
@@ -116,6 +179,46 @@ test.describe('python sdk: the claim', () => {
     }
     expect((all[7]?.at.getTime() ?? 0) - (all[0]?.at.getTime() ?? 0)).toBeLessThan(8_000);
     // The row without a task started nothing: no slot, no quarantine, no failed claim.
+    expect(worker.output()).not.toMatch(/quarantined|claim failed|Traceback/);
+  });
+
+  // Review 6, R6-8 (STATUS, "The give-up backoff, in both SDKs"): the wait doubles from 10 ms to 1 s
+  // while every round of claims includes a give-up, whatever the other queues returned in it, and
+  // starts over when the slots fill or a claimed row says more. Queue giveup gives up on every call;
+  // queue work gets tasks that hold their slots (pause 60 s), so no freed slot ends a wait early,
+  // but for the one task that ends after 1 s in step 3. Times are the database's clock at each call.
+  test('with two queues, the backoff doubles while one gives up, even in rounds where the other returned rows, and starts over when the slots fill or a claim says more', { timeout: 90_000 }, async ({ db, python }) => {
+    await wrapClaimTwoQueues(db);
+    const worker = await python.worker(['--queues', 'giveup,work', '--lease', '30', '--concurrency', '4', '--poll', '10']);
+
+    // 1. Nine rounds bring the wait to 1 s. Then queue work returns a row, fewer than the free slots
+    // and without more, in a round where giveup gave up: the wait stays at 1 s.
+    await giveUps(db, 9);
+    await enqueue(db, 'work', 'pause', { secs: 60 });
+    const claimed = await callMade(db, 'the claim of the first task', (c) => c.queue === 'work' && c.rows === 1);
+    const last = (await giveUps(db, 3, claimed))[2];
+    const first = (await queueCalls(db)).filter((c) => c.queue === 'giveup' && Number(c.n) <= Number(last?.n));
+    // Lower bounds (a loaded machine only makes waits longer): 10, 20, 40, ... 1,000 ms; and never
+    // the poll interval (10 s), which a round taken for idle would wait.
+    const gaps = first.slice(1).map((call, i) => ({ round: i + 1, gap: msBetween(first[i], call), min: Math.min(10 * 2 ** i, 1_000) - 2 }));
+    expect(first.length).toBeGreaterThanOrEqual(12);
+    expect(gaps.filter(({ gap, min }) => !(gap >= min && gap < 5_000))).toEqual([]);
+
+    // 2. A claimed row says more: the next round comes at once, and the wait starts over at 10 ms.
+    await db.query('insert into public.claim_more values (true)');
+    await enqueue(db, 'work', 'pause', { secs: 60 });
+    const more = await callMade(db, 'the claim that says more', (c) => c.queue === 'work' && c.more === true);
+    // At once, then after 10, 20, 40 and 80 ms at most, plus the calls' own time; not 1 s apart.
+    expect(msBetween(more, (await giveUps(db, 5, more))[4])).toBeLessThan(2_500);
+
+    // 3. Back at 1 s, the slots fill: one claim takes a task for each of the two free slots, one of
+    // which ends after 1 s. The round after its slot frees gives up again, and the waits after it
+    // start over at 10 ms (10 + 20 + 40 + 80 + 160 ms), not 1 s each.
+    await giveUps(db, 10, more);
+    await db.query(`select ripresa_v1.enqueue('work', 'pause', p, '{}') from (values ('{"secs": 1}'::jsonb), ('{"secs": 60}'::jsonb)) as v(p)`);
+    const filled = await callMade(db, 'the claim that fills the slots', (c) => c.queue === 'work' && c.rows === 2);
+    const after = await giveUps(db, 6, filled);
+    expect(msBetween(after[0], after[5])).toBeLessThan(2_500);
     expect(worker.output()).not.toMatch(/quarantined|claim failed|Traceback/);
   });
 });
