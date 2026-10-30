@@ -157,13 +157,17 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   history, a sleep; core contract, section 6, item 19). With no answer, past the worker's retries (a
   lost connection, say), the record may be stored without the handler knowing: the attempt ends
   without recording anything, as after a lost lease (`LeaseLost`), and once the lease expires the
-  task runs again and replays what was recorded. Refused with an SQLSTATE, nothing was written: the
-  error reaches the handler, and every later durable call of that attempt raises `RipresaError` at
-  once, so the handler can only return or raise, and the task's retry makes the call again. A
-  cancellation of the handler's own (`asyncio.timeout` or `wait_for` around `ctx.step` or
-  `ctx.transaction`) never interrupts a record write: it is delivered once the write has its answer,
-  and no durable call follows it either. To bound a step's time, give it a `timeout`: its failure is
-  recorded, and a replay raises it again.
+  task runs again, while its attempts last, and replays what was recorded. A call one of whose tries
+  got no answer has none, whatever a later try's error: that try may have written the record. A page
+  of history that fails ends the attempt the same way, whatever its error: it didn't return what
+  the history holds, which may be the call's outcome. A write refused with an SQLSTATE wrote
+  nothing: the error reaches the handler, and every later durable call of that attempt raises
+  `RipresaError` at once, so the handler can only return or raise, and the task's retry makes the
+  call again. A cancellation of the handler's own (`asyncio.timeout` or `wait_for` around
+  `ctx.step` or `ctx.transaction`) never interrupts a record write: once the write has its answer,
+  it is delivered in place of what the call would have given, and no durable call follows it
+  either. To bound a step's time, give it a `timeout`: its failure is recorded, and a replay raises
+  it again.
 
 ## Workers
 
@@ -215,7 +219,8 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   attempt's own work:** what starts inside isn't tracked, so it isn't aborted when the attempt ends,
   the outcome doesn't wait for it, and the lease-deadline exit doesn't fence it. It can outlive the
   lease and act beside another worker's attempt of the same task. The code inside the block is
-  still the handler's, and so are its durable calls.
+  still the handler's, and so are the durable calls it makes itself; never make one from a task or
+  job started inside the block.
 - **What runs on is fenced by ending the process.** A lease is renewed only while its attempt may go
   on: not once the attempt is aborted (a lost lease, a cancellation, a shutdown after its grace) or
   ending (see above). A step body its timeout gave up on keeps the deadline the lease had
