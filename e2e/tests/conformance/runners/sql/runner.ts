@@ -42,6 +42,8 @@ interface Claimed {
   parent_id: string | null;
   /** The claim gave up on heads another transaction held: claim again at once. */
   more: boolean;
+  /** The task's run: 1, then one more after each continue_as_new (contract section 6, item 20). */
+  run: string;
 }
 
 export interface Running {
@@ -186,6 +188,15 @@ function retriable(error: unknown): boolean {
   if (!(error instanceof pg.DatabaseError)) return true; // the connection failed, not the statement
   const code = sqlstate(error) ?? '';
   return code.startsWith('08') || code === '57P01' || code === '40001' || code === '40P01';
+}
+
+/**
+ * Which per-task bound an RP003 names, from its CONSTRAINT field only (E06's SDK rule 8): the queue
+ * setting `max_task_children` or `max_task_messages`; null when the engine named neither.
+ */
+function taskBound(error: unknown): 'children' | 'messages' | null {
+  const constraint = (error as { constraint?: unknown }).constraint;
+  return constraint === 'max_task_children' ? 'children' : constraint === 'max_task_messages' ? 'messages' : null;
 }
 
 /** The SQLSTATE of an error the server sent; undefined for anything else (a socket's ECONNRESET). */
@@ -410,7 +421,7 @@ export class SqlRunner {
       // session's DateStyle (an engine without the `now` column gives null there).
       const { rows } = await this.pool.query<Claimed>(
         `select c.task_id, c.epoch::text as epoch, c.lease_token, c.queue, c.task, c.payload, c.parent_id, j ->> 'now' as now,
-                j ->> 'lease_expires_at' as lease_expires_at, c.more
+                j ->> 'lease_expires_at' as lease_expires_at, c.more, c.run::text as run
            from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
       // A claim reply that took more than half the lease to arrive is given back without running
@@ -520,7 +531,14 @@ export class SqlRunner {
       let seq = 0;
       const values: Array<[string, string]> = []; // each step's value, live or replayed, for "echo": "steps"
       const handles = new Map<string, string>(); // each spawn's child id, by the spawn's name
-      let holed: string | undefined; // an E06 operation that failed after taking its seq (SDK rule 9)
+      const run = Number(row.run);
+      // Section 6 item 19 (b), E06's rule 9: once the engine refused a durable call with an SQLSTATE
+      // after it took its seq (RP003), the attempt takes no further seq: every later durable call
+      // fails at once, running nothing, naming the refused call. continue_as_new takes none, and the
+      // handler may still return or raise.
+      let holed: string | undefined;
+      const refused = (op: number): UserError | undefined => (holed === undefined ? undefined
+        : new UserError({ type: 'operation_after_failure', message: `operation ${op}: no durable call after ${holed}` }, false, op));
       let pending: { seq: number; op: number; name: string; error: { type: string; message: string } } | undefined;
       // A step failure the handler survived is checkpointed before the next durable operation or
       // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
@@ -577,10 +595,17 @@ export class SqlRunner {
       };
       for (const [op, ins] of instructions.entries()) {
         const name = typeof ins.name === 'string' ? ins.name : undefined;
+        // An instruction for other runs doesn't exist in this one (a handler that differs by run).
+        if (Array.isArray(ins.on_runs) && !ins.on_runs.includes(run)) continue;
         switch (ins.op) {
           case 'step': {
             const only = ins.on_attempts as number[] | undefined;
             if (only !== undefined && !only.includes(attempt)) break; // a nondeterministic handler
+            const hole = refused(op);
+            if (hole !== undefined) {
+              if (ins.caught === true) continue; // the handler catches the SDK's error and goes on
+              throw hole;
+            }
             checkName(ins, op);
             const s = seq++;
             await flush();
@@ -600,6 +625,8 @@ export class SqlRunner {
             // its seq when the group calls it, in list order, before any of them runs (contract
             // section 6, item 11), so the order they finish in changes nothing a replay meets.
             const members = ins.steps as Instruction[];
+            const hole = refused(op);
+            if (hole !== undefined) throw hole;
             for (const m of members) checkName(m, op);
             const seqs = members.map(() => seq++);
             await flush();
@@ -619,6 +646,8 @@ export class SqlRunner {
             break;
           }
           case 'sleep': {
+            const hole = refused(op);
+            if (hole !== undefined) throw hole;
             await flush();
             // Arguments are checked before the operation takes a sequence number: one the value
             // profile refuses takes none, so a replay meets the same operations at the same numbers.
@@ -674,13 +703,13 @@ export class SqlRunner {
             throw abort.signal.reason as Error;
           case 'spawn': case 'send': case 'receive': case 'wait': {
             if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
-            // E06's SDK rule 9: after an operation that failed past its seq, no further seq is taken.
-            if (holed !== undefined) throw new UserError({ type: 'operation_after_failure', message: `operation ${op} follows ${holed}, which failed after taking its seq` }, false, op);
+            const hole = refused(op);
+            if (hole !== undefined) throw hole;
             await flush();
             const s = seq++;
             const r = await this.durable({ ins, seq: s, op, attempt, lease, parent: row.parent_id ?? null, stored, handles, signal: abort.signal });
             if ('end' in r) return r.end;
-            if ('rejected' in r) holed = `operation ${op}`;
+            if ('rejected' in r) holed = `the ${ins.op} at seq ${s} (operation ${op}), which the engine refused at ${r.rejected === null ? 'a per-task' : `the ${r.rejected}`} bound (RP003)`;
             else values.push([r.name, r.value]);
             break;
           }
@@ -930,7 +959,7 @@ export class SqlRunner {
    * a refusal at a bound (RP003, rule 8), or how the attempt ended.
    */
   async durable(o: { ins: Instruction; seq: number; op: number; attempt: number; lease: Lease; parent: string | null; stored: Map<number, StoredCheckpoint>;
-    handles: Map<string, string>; signal: AbortSignal }): Promise<{ name: string; value: string } | { rejected: true } | { end: HandlerOutcome }> {
+    handles: Map<string, string>; signal: AbortSignal }): Promise<{ name: string; value: string } | { rejected: 'children' | 'messages' | null } | { end: HandlerOutcome }> {
     const { ins, seq, op, attempt, lease, stored, handles, signal } = o;
     const kind = ins.op as 'spawn' | 'send' | 'receive' | 'wait';
     const name = operationName(ins.name ?? (kind === 'spawn' ? ins.task : kind === 'wait' ? 'wait' : ins.topic), 'name');
@@ -972,16 +1001,15 @@ export class SqlRunner {
       try {
         [row] = (await this.call<{ status: string; value: string | null }>(sql, [...this.leaseArgs(lease), ...args])) as [{ status: string; value: string | null }];
       } catch (error) {
-        // RP003 (rule 8): the call took its seq and left no record (rule 9). Its bound is CONSTRAINT's
-        // setting where the engine names it (ws/ts-r6's contract); main's engine doesn't yet, and a
-        // spawn can only meet the children bound, a send the messages one.
+        // RP003 (rule 8): the call took its seq and left no record (rule 9). Its bound is the setting
+        // the engine names in CONSTRAINT, never guessed from the call's kind or the message: none
+        // named, none reported (null), as TypeScript's TaskBoundError has it.
         if (sqlstate(error) !== 'RP003') throw error;
-        const constraint = (error as { constraint?: string }).constraint;
-        const bound = constraint === 'max_task_children' || (constraint === undefined && kind === 'spawn') ? 'children' : 'messages';
-        const message = `the task is at its ${bound} bound`;
+        const bound = taskBound(error);
+        const message = bound === null ? 'the task is at a per-task bound the engine did not name' : `the task is at its ${bound} bound`;
         if (ins.rejected !== 'task_bound') throw new UserError({ type: 'task_bound', message }, false, op);
         this.protocol.emit({ event: 'op_rejected', task_id: lease.taskId, attempt, op, error: 'task_bound', bound, message });
-        return { rejected: true };
+        return { rejected: bound };
       }
       if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
       if (row.status === 'conflict') throw new Conflict(seq, kind, name);
@@ -1096,8 +1124,8 @@ export class SqlRunner {
       this.protocol.emit({ event: 'sent', id: command.id, task_id: rows[0]!.task_id, delivery: rows[0]!.status });
     } catch (error) {
       if (sqlstate(error) !== 'RP003') throw error;
-      const constraint = (error as { constraint?: string }).constraint;
-      this.protocol.emit({ event: 'rejected', id: command.id, error: 'task_bound', bound: constraint === 'max_task_children' ? 'children' : 'messages', message: 'the target is at its messages bound' });
+      const bound = taskBound(error);
+      this.protocol.emit({ event: 'rejected', id: command.id, error: 'task_bound', bound, message: bound === null ? 'the target is at a per-task bound the engine did not name' : `the target is at its ${bound} bound` });
     }
   }
 

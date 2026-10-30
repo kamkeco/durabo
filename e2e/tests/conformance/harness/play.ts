@@ -395,7 +395,9 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
           reply = { event: 'sent', delivery: rows[0]!.status };
         } catch (error) {
           if ((error as { code?: string }).code !== 'RP003') throw error;
-          reply = { event: 'rejected', error: 'task_bound', bound: 'messages' }; // a send meets only the messages bound
+          // The bound the engine names in CONSTRAINT (E06's SDK rule 8), as a runner reads it.
+          const constraint = (error as { constraint?: string }).constraint;
+          reply = { event: 'rejected', error: 'task_bound', bound: constraint === 'max_task_messages' ? 'messages' : constraint === 'max_task_children' ? 'children' : null };
         }
       } else {
         reply = await runnerFor(a.via).request({ type: 'send', target, topic: String(a.topic), payload: toPlain(payload) }, awaitMs);
