@@ -149,6 +149,7 @@ class Run:
         self._seq_lock = threading.Lock()  # a sync handler's own threads may make durable calls
         self.calls: weakref.WeakSet[Any] = weakref.WeakSet()  # what durable calls returned: what ctx.race takes
         self.suspending: weakref.WeakSet[Any] = weakref.WeakSet()  # those that suspend the run: ctx.race refuses them
+        self.operations: weakref.WeakSet[Any] = weakref.WeakSet()  # spawns and sends: not steps, refused too
         self.halt: ControlFlow | None = None
         # Once the attempt is ending: the pieces of its code that may go on (the line of the piece
         # ending it), and what the durable calls of the others raise.
@@ -280,7 +281,7 @@ class Run:
         return seq
 
     def register(
-        self, call: Coroutine[Any, Any, T], seq: int, what: str, *, suspends: bool = False
+        self, call: Coroutine[Any, Any, T], seq: int, what: str, *, suspends: bool = False, operation: bool = False
     ) -> Coroutine[Any, Any, T]:
         """The coroutine a durable call returns: ``call``, the durable call ``what`` at ``seq``, in
         a frame that spends the attempt when the handler's own cancellation reaches it, wherever it
@@ -290,6 +291,8 @@ class Run:
         self.calls.add(wrapped)
         if suspends:
             self.suspending.add(wrapped)
+        if operation:
+            self.operations.add(wrapped)
         return wrapped
 
     async def _spending(self, call: Coroutine[Any, Any, T], seq: int, what: str) -> T:

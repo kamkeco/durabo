@@ -707,8 +707,14 @@ class Context(_Base):
             if coro in run.suspending:
                 raise ValueProfileError(
                     f"ctx.race calls[{i}]",
-                    "suspends the run (ctx.sleep, ctx.sleep_until): a race takes only calls that settle within the"
-                    " attempt (ctx.step, ctx.race); to race a timeout, give the step a timeout instead",
+                    "suspends the run (ctx.sleep, ctx.sleep_until, ctx.receive, ctx.wait_all, ctx.wait_first): a race"
+                    " takes only calls that settle within the attempt (ctx.step, ctx.race); to race a timeout, give the"
+                    " step or the wait a timeout instead",
+                )
+            if coro in run.operations:
+                raise ValueProfileError(
+                    f"ctx.race calls[{i}]",
+                    "is a spawn or a send, not a step: a race takes only ctx.step and ctx.race (E06 rule 13)",
                 )
             if id(coro) in seen:
                 raise ValueProfileError(f"ctx.race calls[{i}]", "is passed twice")
@@ -781,7 +787,7 @@ class Context(_Base):
         request = spawn_request(task, payload, options)
         name = check_text("spawn name", request.task if name is None else name, 255)
         seq = self._run.reserve()
-        return self._run.register(self._spawn(seq, name, request), seq, f"spawn {name!r}")
+        return self._run.register(self._spawn(seq, name, request), seq, f"spawn {name!r}", operation=True)
 
     def send(
         self, target: Any, topic: str, payload: Any, *, name: str | None = None
@@ -798,7 +804,7 @@ class Context(_Base):
         body = message_json("payload", payload)
         name = check_text("send name", topic if name is None else name, 255)
         seq = self._run.reserve()
-        return self._run.register(self._send(seq, name, to, topic, body), seq, f"send {name!r}")
+        return self._run.register(self._send(seq, name, to, topic, body), seq, f"send {name!r}", operation=True)
 
     @overload
     def receive(

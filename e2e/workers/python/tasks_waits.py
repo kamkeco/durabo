@@ -297,3 +297,26 @@ async def bounded(ctx: Context, p: dict[str, Any]) -> int:
         except Exception as nxt:  # noqa: BLE001 - the test's subject
             fx(ctx, "next", "done", str(nxt), fenced=False)
     return spawned
+
+
+@app.task("race_refuses_e06", queue="waits")
+async def race_refuses_e06(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """``ctx.race`` refuses waits, which suspend, and spawns and sends, which aren't steps (E06 rule
+    13), before it takes a number. Each refused call took its own when called, and never runs."""
+    refused: dict[str, Any] = {}
+    calls = {
+        "receive": lambda: ctx.receive("x", timeout=0),
+        "spawn": lambda: ctx.spawn(kid, {"n": 0}),
+        "send": lambda: ctx.send(ctx.task_id, "x", 1),
+    }
+    for what, make in calls.items():
+        call = make()
+        try:
+            ctx.race(call)
+            refused[what] = None
+        except ripresa.ValueProfileError as exc:
+            refused[what] = str(exc)
+        finally:
+            call.close()  # never awaited
+    refused["quick"] = await ctx.step("quick", lambda: "ran")
+    return refused

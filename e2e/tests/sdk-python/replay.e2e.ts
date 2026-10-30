@@ -87,7 +87,7 @@ test.describe('python sdk: ctx.race', () => {
     const id = await enqueue(db, 'flow', 'race_sleeps', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     const refused = (i: number) =>
-      `ctx.race calls[${i}]: suspends the run (ctx.sleep, ctx.sleep_until): a race takes only calls that settle within the attempt (ctx.step, ctx.race); to race a timeout, give the step a timeout instead`;
+      `ctx.race calls[${i}]: suspends the run (ctx.sleep, ctx.sleep_until, ctx.receive, ctx.wait_all, ctx.wait_first): a race takes only calls that settle within the attempt (ctx.step, ctx.race); to race a timeout, give the step or the wait a timeout instead`;
     expect(await taskRow(db, id)).toMatchObject({ epoch: '1', result: { sleeps: refused(0), mixed: refused(1), quick: 'ran', next: 'ran' } });
     // The sleeps took 0, 1 and 3 when called; the refused races took none.
     expect((await checkpoints(db, id)).map((c) => `${c.seq} ${c.kind} ${c.name}`)).toEqual(['2 step quick', '4 step next']);

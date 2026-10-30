@@ -281,6 +281,23 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     expect((await children(db, id)).length).toBe(2);
   });
 
+  test('ctx.race refuses waits, which suspend, and spawns and sends, which aren\'t steps (rule 13), before it takes a number', { timeout: 60_000 }, async ({ db, python }) => {
+    const id = await enqueue(db, 'waits', 'race_refuses_e06', {});
+    await python.worker(PARENTS, { name: 'py-parents' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({
+      epoch: '1',
+      result: {
+        receive: expect.stringMatching(/^ctx\.race calls\[0\]: suspends the run/),
+        spawn: 'ctx.race calls[0]: is a spawn or a send, not a step: a race takes only ctx.step and ctx.race (E06 rule 13)',
+        send: 'ctx.race calls[0]: is a spawn or a send, not a step: a race takes only ctx.step and ctx.race (E06 rule 13)',
+        quick: 'ran',
+      },
+    });
+    // The refused calls took 0, 1 and 2 when called, and never ran; the races took none.
+    expect((await checkpoints(db, id)).map((c) => `${c.seq} ${c.kind} ${c.name}`)).toEqual(['3 step quick']);
+  });
+
   test('a 1,000-child fan-out: spawned once each, waited for in one wait, its results read in pages', { timeout: 180_000 }, async ({ db, python }) => {
     const kids = Array.from({ length: 1000 }, (_, n) => ({ n }));
     const id = await enqueue(db, 'waits', 'fanout', { kids, summary: true });
