@@ -330,15 +330,17 @@ test('the invariants hold under faults', async ({ invariants }) => {
 An invariant is a query returning the rows that violate it. All the invariants of one check judge
 the same snapshot (one repeatable-read transaction). The registered set is the specification's
 catalog, `docs/spec/invariant-catalog.ts` (the SQL form of `docs/spec/invariants.md`), which
-`support/invariant-catalog.ts` re-exports; `requires` skips an invariant while its tables don't
-exist. A watch still running at teardown fails the test if it saw a violation.
+`support/invariant-catalog.ts` re-exports; during a test, `requires` skips an invariant while its
+tables don't exist. A watch still running at teardown fails the test if it saw a violation.
 
 **Every test is checked against the catalog at teardown.** Once every other fixture is torn down
 (processes stopped, sessions closed), the fixture runs the catalog on the test's database, and a
 violation fails the test, naming the invariant, where the spec states it, each query that returned
-rows, and the rows. The test's own invariants (`add`) aren't part of it. A test that leaves such
-data on purpose (it writes corrupt rows to see them refused or quarantined, say) opts out, saying
-why, of the invariants it breaks or, failing that, of the whole catalog:
+rows, and the rows. The test's own invariants (`add`) aren't part of it. An invariant it can't
+check fails it too, as "could not be checked": a relation it reads is missing, say. A test that
+leaves such data on purpose (it writes corrupt rows to see them refused or quarantined, or drops
+engine relations, say) opts out, saying why, of the invariants it breaks or, failing that, of the
+whole catalog:
 
 ```ts
 invariants.optOut('writes a sleep with a malformed wake_at to see it quarantined', ['I4']);

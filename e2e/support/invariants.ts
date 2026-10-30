@@ -56,8 +56,9 @@ export interface Invariant {
    */
   readonly violations: string | readonly string[];
   /**
-   * Relations the query reads (`schema.table`). While one is missing, the check is skipped
-   * instead of failing: the spec names tables before the engine has them.
+   * Relations the query reads (`schema.table`). While one is missing, a check during a test skips
+   * the invariant (the spec names tables before the engine has them), and the teardown check
+   * fails it as "could not be checked" (`unchecked`).
    */
   readonly requires?: readonly string[];
   /** Where the invariant is specified. */
@@ -122,8 +123,10 @@ export interface CheckOptions {
    */
   readonly budgetMs?: number;
   /**
-   * What an invariant the check stopped before is: 'skipped' (the default, for checks during a
-   * test), or 'error', for the teardown check, which must not pass what it didn't check.
+   * What an invariant the check couldn't run is, because a relation it `requires` is missing or the
+   * check stopped before it: 'skipped' (the default, for checks during a test, where the spec may
+   * name tables before the engine has them), or 'error', for the teardown check, which must not pass
+   * what it didn't check.
    */
   readonly unchecked?: 'skipped' | 'error';
   /** Abandons the check: once it aborts no query starts, and the check rejects with no verdict. */
@@ -191,7 +194,7 @@ export async function checkInvariants(
         ).rows.map((row) => row.relation);
       }
       if (missing.length > 0) {
-        results.push({ ...about, status: 'skipped', rows: [], reason: `missing ${missing.join(', ')}` });
+        results.push({ ...about, status: unchecked, rows: [], reason: `missing ${missing.join(', ')}` });
         continue;
       }
       const queries = typeof invariant.violations === 'string' ? [invariant.violations] : invariant.violations;
@@ -262,7 +265,8 @@ export async function checkInvariants(
 /**
  * The teardown check's options, `spentMs` into the fixture's teardown: each query within
  * TEARDOWN_STATEMENT_TIMEOUT_MS and waiting at most TEARDOWN_LOCK_TIMEOUT_MS for a lock, none
- * running past what is left of TEARDOWN_BUDGET_MS, and every invariant left unchecked an error.
+ * running past what is left of TEARDOWN_BUDGET_MS, and every invariant it couldn't check (a
+ * relation it requires is missing, or the check stopped before it) an error.
  */
 export function teardownCheckOptions(spentMs = 0): CheckOptions {
   return {

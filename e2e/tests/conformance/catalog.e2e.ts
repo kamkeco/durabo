@@ -154,4 +154,33 @@ if (process.env[PROBE_ENV] === '1') {
       client.release();
     }
   });
+
+  test("at teardown an invariant whose relation is missing fails the check, as one it couldn't check; during a test it is skipped", async ({ db }) => {
+    const nope: Invariant = { id: 'M', title: 'reads a relation the engine lacks', violations: 'select 1 as x from ripresa.nope', requires: ['ripresa.nope'] };
+    const client = await db.pool.connect();
+    try {
+      const atTeardown = await checkInvariants(client, [nope], teardownCheckOptions());
+      expect(atTeardown.results).toEqual([{ id: 'M', title: nope.title, status: 'error', rows: [], reason: 'missing ripresa.nope' }]);
+      expect(atTeardown.ok).toBe(false);
+      expect(new InvariantViolation([atTeardown], 'at teardown').message).toContain('M could not be checked: reads a relation the engine lacks\n    missing ripresa.nope');
+      // During a test the spec may name tables before the engine has them.
+      const during = await checkInvariants(client, [nope]);
+      expect(during.results).toEqual([{ id: 'M', title: nope.title, status: 'skipped', rows: [], reason: 'missing ripresa.nope' }]);
+      expect(during.ok).toBe(true);
+    } finally {
+      client.release();
+    }
+  });
+
+  test("the teardown check fails on a database without the engine, naming every invariant it couldn't check", async ({ db, invariants }) => {
+    invariants.optOut('the test drops the engine to see the teardown check fail on a database without it');
+    await db.query('drop schema ripresa_v1 cascade');
+    await db.query('drop schema ripresa cascade');
+    const error = await rejection(new InvariantChecks(db).verifyCatalog());
+    expect(error instanceof InvariantViolation, error.message).toBe(true);
+    const report = (error as InvariantViolation).reports[0];
+    expect(report?.failures.map((r) => r.id)).toEqual(INVARIANTS.map((inv) => inv.id));
+    for (const r of report?.failures ?? []) expect(r).toMatchObject({ status: 'error', reason: expect.stringMatching(/^missing ripresa\.[a-z_]+(, ripresa\.[a-z_]+)*$/) });
+    expect(error.message).toContain('could not be checked');
+  });
 }
