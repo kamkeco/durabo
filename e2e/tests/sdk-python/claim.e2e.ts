@@ -148,7 +148,9 @@ test.describe('python sdk: the claim', () => {
     // Heads 4 to 153 in claim order are held; 1 to 3 and 154 on are free (as in claims/locked.e2e.ts).
     await holder.query(`select 1 from ripresa.tasks where id = any (array(
       select id from ripresa.tasks where state = 'ready' order by claim_rank, run_at, id offset 3 limit 150)) for update`);
-    await python.worker(['--queues', 'work', '--lease', '30', '--concurrency', '10', '--poll', '10']);
+    // The poll loop: with wake-ups, the listener's check would see the locked heads and claim again
+    // after each back-off instead of waiting (wake.e2e.ts, the locked row's back-off).
+    await python.worker(['--queues', 'work', '--lease', '30', '--concurrency', '10', '--poll', '10', '--no-wake-ups']);
     await waitUntil(async () => ((await calls(db)).length >= 2 ? true : undefined), 'two claims', { timeoutMs: 15_000, intervalMs: 50 });
     const [first, second] = await calls(db);
     if (first === undefined || second === undefined) throw new Error('two claims expected');

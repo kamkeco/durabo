@@ -2,10 +2,10 @@
 
 Connection use is bounded and fixed: one pool of ``pool_size`` connections (default
 ``min(concurrency, 4) + 1``) on the event loop for claims, ticks, checkpoints and transitions, plus
-one dedicated connection in the renewal thread. Transactional steps (``ctx.transaction``) run on
-pools of their own, opened with the worker and empty until a step needs a connection: up to
-``concurrency`` connections for async handlers, up to ``threads`` for sync ones. Nothing else opens
-connections.
+one dedicated connection in the renewal thread, and with wake-ups on (the default) one listener
+session (``_listener``). Transactional steps (``ctx.transaction``) run on pools of their own,
+opened with the worker and empty until a step needs a connection: up to ``concurrency``
+connections for async handlers, up to ``threads`` for sync ones. Nothing else opens connections.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Coroutine, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
@@ -53,6 +53,7 @@ from ._errors import (
 )
 from ._failure import describe, minimal_error
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
+from ._listener import Listener
 from ._migrate import check_protocol
 from ._profile import MAX_BATCH, check_int, check_name, lease_ms
 from ._run import Returned, Run
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
 
 wlog = log.getChild("worker")
 SETTLED = "its handler has settled"
+_ALL = "*"  # every queue, as one shard, while the engine's shards aren't known
 _RETRYABLE_DB = (psycopg.OperationalError, PoolTimeout)
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -93,6 +95,17 @@ class _Slot:
     warned: bool = False
 
 
+@dataclass
+class _Claimed:
+    """What a round of claims took: its slots, not started yet, whether a claimed row said ``more``,
+    and the queues whose claim gave up (the row without a task) or took a task."""
+
+    slots: list[_Slot] = field(default_factory=list[_Slot])
+    more: bool = False
+    gave_up: set[str] = field(default_factory=set[str])
+    took: set[str] = field(default_factory=set[str])
+
+
 class Worker:
     """Runs an app's handlers. ``await worker.run()`` until SIGTERM/SIGINT or ``stop()``.
 
@@ -100,7 +113,12 @@ class Worker:
     * ``concurrency``: handlers running at once; free slots are filled with one batch claim, and a
       freed slot is refilled at once;
     * ``lease``: seconds (or a timedelta) each claim holds a task; renewed every ``lease / 3``;
-    * ``poll_interval``: the longest idle wait between claims, in seconds;
+    * ``poll_interval``: the longest idle wait between claims, in seconds: with wake-ups, the safety
+      poll that finds what no notification announced;
+    * ``wake_ups``: listen for wake-up notifications (the default), so an idle worker claims a task
+      as soon as it's enqueued; ``False`` only polls. The listener is one session of its own, on
+      ``listener_dsn`` (default: the app's DSN): a direct or session-pooled connection, never through
+      a transaction pooler, where LISTEN and session locks don't work;
     * ``shutdown_grace``: how long running handlers get to finish after SIGTERM before their
       leases are released (a second signal skips it);
     * ``pool_size``: connections on the event loop; ``threads``: threads for sync handlers;
@@ -127,6 +145,8 @@ class Worker:
         checkpoint_page: int = 500,
         stuck_handler: StuckHandler = "exit",
         debug_values: bool = False,
+        wake_ups: bool = True,
+        listener_dsn: str | None = None,
     ) -> None:
         self.app = app
         names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
@@ -146,6 +166,9 @@ class Worker:
             raise ValueError(f"stuck_handler must be 'exit' or 'warn', got {policy!r}")
         self.stuck_handler: StuckHandler = stuck_handler
         self.debug_values = debug_values
+        self.wake_ups = bool(wake_ups)
+        self.listener_dsn = listener_dsn or app.dsn
+        self._listener: Listener | None = None
         self._kwargs = connect_kwargs(app.dsn, Limits.for_lease(self.lease_ms), "ripresa-worker")
         self._caps = [{"task": t.name, "version": t.version} for t in app.tasks.values()]
         if not 1 <= len(self._caps) <= MAX_BATCH:
@@ -224,9 +247,9 @@ class Worker:
                     except (NotImplementedError, RuntimeError):
                         pass
             wlog.info(
-                "worker %s started: queues=%s concurrency=%d lease=%.1fs connections=%d+1 stuck_handler=%s",
+                "worker %s started: queues=%s concurrency=%d lease=%.1fs connections=%d+1%s stuck_handler=%s",
                 self.worker_id, ",".join(self.queues), self.concurrency, self.lease_ms / 1000, self.pool_size,
-                self.stuck_handler,
+                "+1" if self.wake_ups else "", self.stuck_handler,
             )  # fmt: skip
             await self._open_transaction_pools()
             ticker = asyncio.ensure_future(self._tick_loop())
@@ -349,6 +372,18 @@ class Worker:
         return self._engine_db
 
     async def _claim_loop(self) -> None:
+        if self.wake_ups:
+            lst = self._listener = Listener(
+                self.listener_dsn, [{"queue": q, "capabilities": self._caps} for q in self.queues], self.fetch,
+                self.worker_id,
+            )  # fmt: skip
+            await self._wake_loop(lst)
+        else:
+            await self._poll_loop()
+
+    async def _poll_loop(self) -> None:
+        """Claims, and when nothing is left, ticks and waits for a freed slot, the next due time or
+        the poll interval (poll-only mode: core contract, "Notifications (E07)")."""
         assert self._wake is not None
         start, backoff, again = 0, 0.0, 0.0
         while not self._stopping:
@@ -358,18 +393,19 @@ class Worker:
                 continue
             self._wake.clear()
             try:
-                claimed, more, gave_up = await self._claim(free, start)
+                got = await self._claim(free, self._rotated(start))
                 backoff = 0.0
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                 backoff = min(max(0.1, backoff * 2), 5.0)
                 wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), backoff)
                 await self._wait(backoff)
                 continue
+            self._start(got.slots)
             start = (start + 1) % len(self.queues)
-            if claimed >= free or more:
+            if len(got.slots) >= free or got.more:
                 again = 0.0
                 continue  # every slot taken, or a claim that stopped early: more may be waiting
-            if gave_up:
+            if got.gave_up:
                 # A claim stopped at its bound of heads it couldn't take (locked, or parked by flow
                 # control) with nothing taken: work may be waiting behind them. Claim again soon,
                 # 10 ms doubling to 1 s while that repeats, or once a slot frees.
@@ -381,31 +417,184 @@ class Worker:
             # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
 
-    async def _claim(self, free: int, start: int) -> tuple[int, bool, bool]:
-        """Claims up to ``free`` tasks, queue by queue; returns how many, whether a claim said it
-        stopped early (``more``), so the next one comes at once, and whether one gave up with
+    async def _wake_loop(self, lst: Listener) -> None:
+        """The claim loop with wake-ups, docs/design/wake-arming.md section 7's steps, per shard:
+        claims run on the pool, by the shard's queues; the listener's calls, in this task, one at a
+        time. A shard sleeps on its key until a notification, its back-off or the safety poll (the
+        poll interval, or ``tick``'s next due time if sooner) ends the wait. A freed slot, or the
+        safety poll, claims everything. Without a listener (it couldn't connect, or it was lost),
+        the loop polls, and connects again meanwhile (step 8)."""
+        assert self._wake is not None
+        if await lst.resolve(self.queues):
+            await lst.connect()  # step 1
+        todo: set[str] | None = None  # the shards to claim now; None claims everything
+        after_work: set[str] = set()  # claimed right after a 'work' answer: nothing found backs off
+        # The give-up row's back-off (STATUS, "The give-up backoff"): its delay, the shards whose last
+        # claim gave up (the run it doubles in), and those waiting until giveup_at to claim again.
+        giveup, giveup_at = 0.0, None
+        giveup_run: set[str] = set()
+        giveup_wait: set[str] = set()
+        poll_at, start, failing = 0.0, 0, 0.0
+        while not self._stopping:
+            if lst.lost is not None:
+                await lst.lose(lst.lost, "its connection")
+            reconnect = lst.conn is None and not lst.disabled and time.monotonic() >= lst.reconnect_at
+            if reconnect and (lst.shards or await lst.resolve(self.queues)) and await lst.connect():
+                todo = None
+            free = self.concurrency - len(self._running)
+            if free <= 0:
+                await self._wait(None)  # a notification meanwhile only sets its flag
+                todo = None
+                continue
+            to_check: set[str] = set()
+            every = set(lst.shards) or {_ALL}  # without the engine's shards, every queue is one
+            if todo is None or todo:
+                claimed_shards = every if todo is None else set(todo)
+                queues = (
+                    self._rotated(start) if todo is None or _ALL in claimed_shards
+                    else lst.queues_of(sorted(claimed_shards))
+                )  # fmt: skip
+                start = (start + 1) % len(self.queues)
+                self._wake.clear()
+                try:
+                    got = await self._claim(free, queues)
+                    failing = 0.0
+                except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
+                    failing = min(max(0.1, failing * 2), 5.0)
+                    wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), failing)
+                    await self._wait_any(lst, failing)
+                    todo = None
+                    continue
+                todo = set()
+                if got.slots:
+                    try:
+                        await lst.release(lst.holding())  # step 3: before a task runs, every key goes
+                    finally:
+                        self._start(got.slots)
+                if len(got.slots) >= free or got.more:
+                    giveup, todo = 0.0, None
+                    continue  # every slot taken, or a claim that stopped early: more may be waiting
+                gave: set[str] = {lst.shard_of(q) or _ALL for q in got.gave_up}
+                took: set[str] = {lst.shard_of(q) or _ALL for q in got.took}
+                if gave:
+                    # Those shards are claimed again after the back-off, keeping their keys; no wake_arm.
+                    giveup = min(max(0.01, giveup * 2), 1.0)
+                    giveup_at = time.monotonic() + giveup
+                    giveup_wait |= gave
+                elif claimed_shards & giveup_run:
+                    giveup = 0.0  # a round that claimed them again had no give-up
+                giveup_run = (giveup_run - claimed_shards) | gave
+                for channel in claimed_shards - gave - took - {_ALL}:
+                    if channel in after_work:
+                        lst.back_off(channel, "locked")  # the claim lost the row the test found, or refused it
+                    elif lst.shards[channel].key is not None:
+                        to_check.add(channel)
+                after_work -= claimed_shards
+                if got.slots:
+                    todo = every - giveup_wait  # claim everything while a slot is free
+                    if todo:
+                        continue
+            # Nothing left to claim now.
+            polled = time.monotonic() >= poll_at
+            if polled:
+                poll_at = time.monotonic() + await self._idle_tick()
+            if lst.conn is not None:
+                await lst.health()
+                await lst.pay()  # step 6
+            if lst.conn is not None and to_check:
+                for channel, state in (await lst.check(sorted(to_check))).items():
+                    self._wake_state(lst, channel, state, todo, after_work)
+            if lst.conn is not None:
+                idle = lst.idle(exclude=giveup_wait)
+                if idle:
+                    for channel, state in (await lst.arm(idle)).items():  # step 2
+                        self._wake_state(lst, channel, state, todo, after_work)
+                elif polled and not to_check:
+                    await lst.round_trip()
+            if todo:
+                continue
+            # Step 4: wait for a flag that counts, a back-off, the safety poll or a freed slot.
+            dues = [poll_at, lst.next_due(), giveup_at, lst.owed_due(), lst.ping_due()]
+            if lst.conn is None and not lst.disabled:
+                dues.append(lst.reconnect_at)
+            deadline = min(due for due in dues if due is not None)
+            await self._wait_any(lst, max(0.0, deadline - time.monotonic()))
+            if self._stopping:
+                break
+            # Step 5: act on what ended it.
+            now = time.monotonic()
+            for channel in lst.take_flags():
+                if lst.shards[channel].key is not None:
+                    await lst.release([channel])  # a sentinel unlocks first, then hands over
+                todo.add(channel)
+            todo.update(lst.ended_back_offs(now))
+            if giveup_at is not None and now >= giveup_at:
+                todo |= giveup_wait
+                giveup_wait, giveup_at = set[str](), None
+            if self._wake.is_set() or now >= poll_at or _ALL in todo:
+                todo = None  # a freed slot, or the safety poll: claim everything
+
+    @staticmethod
+    def _wake_state(lst: Listener, channel: str, state: str, todo: set[str], after_work: set[str]) -> None:
+        """What a ``wake_arm`` or ``wake_check`` answer means for a shard (step 2, step 5)."""
+        if state == "work":
+            todo.add(channel)  # claim it: the recheck
+            after_work.add(channel)
+        elif state == "locked":
+            lst.back_off(channel, "locked")
+        elif state == "retry":
+            lst.back_off(channel, "retry")
+        else:  # armed, covered, empty: it sleeps on its key
+            lst.sleep(channel)
+
+    async def _wait_any(self, lst: Listener, timeout: float) -> None:
+        """Waits up to ``timeout`` for a freed slot (or a stop) or the listener's event."""
+        assert self._wake is not None
+        if self._wake.is_set() or lst.event.is_set() or timeout <= 0:
+            return
+        waits = [asyncio.ensure_future(self._wake.wait()), asyncio.ensure_future(lst.event.wait())]
+        try:
+            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiting in waits:
+                waiting.cancel()
+
+    def _rotated(self, start: int) -> list[str]:
+        """Every queue, from the ``start``-th on: no queue always goes first."""
+        at = start % len(self.queues)
+        return self.queues[at:] + self.queues[:at]
+
+    async def _claim(self, free: int, queues: Sequence[str]) -> _Claimed:
+        """Claims up to ``free`` tasks from ``queues``, queue by queue. Each claimed task holds a slot
+        and its lease is renewed from now on, but its handler starts only with ``_start``: a
+        listener gives up its keys first (section 7, step 3). Stops at a claim that gave up with
         nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take)."""
         assert self._keeper is not None
-        count, more, gave_up = 0, False, False
-        for i in range(len(self.queues)):
-            queue = self.queues[(start + i) % len(self.queues)]
-            params = (self.worker_id, queue, Jsonb(self._caps), free - count, self.lease_ms)
+        got = _Claimed()
+        for queue in queues:
+            params = (self.worker_id, queue, Jsonb(self._caps), free - len(got.slots), self.lease_ms)
             rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
             if any(row.get("task_id") is None for row in rows):
-                gave_up = True
+                got.gave_up.add(queue)
                 rows = [row for row in rows if row.get("task_id") is not None]
             for row in rows:
                 claimed = ClaimedTask.from_row(row)
-                more = more or claimed.more is True
+                got.more = got.more or claimed.more is True
                 lease = Lease(claimed.task_id, claimed.epoch, claimed.lease_token, self.lease_ms / 1000, sent)
                 slot = _Slot(claimed, lease)
                 self._running[claimed.task_id] = slot
                 self._keeper.add(lease)
-                slot.runner = _create(lease, self._execute(slot))
-            count += len(rows)
-            if count >= free or self._stopping:
+                got.slots.append(slot)
+            if rows:
+                got.took.add(queue)
+            if len(got.slots) >= free or self._stopping:
                 break
-        return count, more, gave_up
+        return got
+
+    def _start(self, slots: list[_Slot]) -> None:
+        """Starts the handlers of claimed slots."""
+        for slot in slots:
+            slot.runner = _create(slot.lease, self._execute(slot))
 
     async def _wait(self, timeout: float | None) -> None:
         assert self._wake is not None
@@ -722,6 +911,13 @@ class Worker:
     async def _shutdown(self, ticker: asyncio.Task[None] | None) -> None:
         self._stopping = True
         loop = asyncio.get_running_loop()
+        if self._listener is not None:
+            # Section 7, step 7, before anything else closes: its keys go, a sentinel's handover
+            # included, so producers stop notifying a worker that takes nothing more.
+            try:
+                await self._listener.stop()
+            except Exception as exc:  # noqa: BLE001 - best effort; its session ends with the process
+                wlog.warning("stopping the listener: %s", self._describe(exc))
         runners: list[asyncio.Future[Any]] = [s.runner for s in self._running.values() if s.runner is not None]
         if runners and self._force is not None:
             force: asyncio.Future[Any] = asyncio.ensure_future(self._force.wait())

@@ -180,11 +180,28 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 ## Workers
 
 `app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
-pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
+pool_size=None, threads=None, stuck_handler="exit", debug_values=False, wake_ups=True,
+listener_dsn=None)`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
-  until the next due time or the poll interval. It also ticks at least once a second when busy.
+  for a wake-up, the next due time or the poll interval. It also ticks at least once a second when
+  busy.
+- **Wake-ups** (`wake_ups=True`, the default; core contract, "Notifications (E07)"): an idle worker
+  is woken by the enqueue that gives it work, instead of finding it at its next poll. Its listener,
+  one connection of its own, LISTENs on the wake channels of the worker's queues (the engine's
+  `queue_channels` says which) and, once claims return nothing, arms: the first idle worker of a
+  shard holds its arm and producers notify it at their commit; others rely on it, and it hands over
+  to them when it leaves. A worker gives up every key before it runs a task, so producers of a busy
+  shard notify nobody. The poll interval stays as the safety poll, and what no notification
+  announces (a crashed worker's covered peers, a suppressed notification) waits for it. The
+  listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
+  transaction mode, RDS Proxy, Supavisor), LISTEN and the arm's session locks don't work, so give
+  `listener_dsn`, a connection string that reaches the server directly or through a session pooler,
+  while the pool uses the app's DSN. A listener that can't connect, or is lost, is reconnected while
+  the worker polls; one whose health ping never arrives three times in a row (a pooler in the way)
+  is given up with a warning, and the worker only polls. `wake_ups=False` only polls: an idle
+  worker finds new work within about the poll interval.
 - **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
@@ -277,16 +294,21 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   or with `stuck_handler="warn"`, `run()` returns then.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
   `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
-  one dedicated connection in the renewal thread. The producer API has its own small pool (4),
-  opened on first use and kept by the process, even when a handler's enqueue opens it.
+  one dedicated connection in the renewal thread, and with wake-ups the listener (on `listener_dsn`
+  if given). The producer API has its own small pool (4), opened on first use and kept by the
+  process, even when a handler's enqueue opens it.
 - **Timeouts on every connection:** connect timeout, TCP keepalives, TCP user timeout and a
   statement timeout, all derived from the lease and shorter than `lease / 3` where libpq allows it
   (its connect timeout can't go below 2 s and keepalive settings are whole seconds; TCP user timeout
-  only exists on Linux). The renewal connection is also bounded client-side by the watchdog.
+  only exists on Linux). The renewal connection is also bounded client-side by the watchdog. The
+  listener has no statement timeout (it sits idle between calls) but TCP keepalives (10 s, then
+  every 5 s, 3 probes), a 30 s TCP user timeout, a 5 s client-side timeout on each call, and its
+  health ping every 10 s; it runs READ COMMITTED whatever the role's or database's default.
 
 ## Logging
 
-Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`). Lost
+Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`,
+`ripresa.listener`). Lost
 leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
 so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
 a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
@@ -324,7 +346,8 @@ What the logs say, by default:
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
 - Not in this slice yet: send/receive, child workflows, patches, continue as
-  new, push wake-ups, liveness endpoints, OpenTelemetry, the testing kit and packaged SQL files.
+  new, liveness endpoints (the listener's state and last ping aren't reported yet), OpenTelemetry,
+  the testing kit and packaged SQL files.
 
 ## Development
 
