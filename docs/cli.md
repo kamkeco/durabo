@@ -138,6 +138,11 @@ parent, payload size (never the payload), result or error, its last 20 attempts,
 (counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
 JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 
+The result is shown to a role mapped to observer or producer, the roles that read it through
+`task`; a role mapped to administrator alone sees its size (`result_bytes`, like `payload_bytes`)
+and `result` is absent from its JSON. Errors and audit entries are shown to both operator roles
+(contract, "Operator reads (E19)").
+
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
 Cancels at once, or for a running task requests it (the worker stops at its next renewal, or tick

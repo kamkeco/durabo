@@ -6,6 +6,13 @@
 -- wait, its last 20 attempts newest first, how many checkpoints it has ({"count", "capped"}, at
 -- most 1,000 counted), and up to 50 audit entries (in no particular order). Every part is read by
 -- its index: at most 1,075 entries in all, well within ripresa.cli_scan_rows().
+--
+-- Who sees what (contract, "Operator reads (E19)"): the result goes only to a caller that may
+-- already read it through ripresa_v1.task, which the role map gives to producers and observers
+-- (and the owner holds); a caller with only the administrator role gets its size, result_bytes, as
+-- payload_bytes, since operators act on tasks without reading the data in them. The error goes to
+-- both roles that may call this function, because SDK errors carry no values; so do the audit
+-- entries. The caller is the session's user, as the audit's actor is.
 create function ripresa_v1.task_detail(p_task_id uuid)
 returns jsonb
 language sql stable security definer
@@ -27,7 +34,7 @@ as $$
     'start_deadline_at', ripresa.iso(t.start_deadline_at), 'total_deadline_at', ripresa.iso(t.total_deadline_at),
     'attempt_deadline_at', ripresa.iso(t.attempt_deadline_at), 'progress_at', ripresa.iso(t.progress_at),
     'run_ms', t.run_ms, 'progress_ms', t.progress_ms, 'parent_id', t.parent_id, 'root_id', t.root_id,
-    'result', t.result, 'error', t.error, 'payload_bytes', octet_length(t.payload::text),
+    'error', t.error, 'payload_bytes', octet_length(t.payload::text), 'result_bytes', octet_length(t.result::text),
     'lease_expires_at', (select ripresa.iso(l.expires_at) from ripresa.leases as l where l.task_id = t.id),
     'wait', (select jsonb_build_object('kind', w.kind, 'name', w.name, 'seq', w.seq, 'topic', w.topic,
                                        'children', cardinality(w.children), 'mode', w.mode,
@@ -44,6 +51,8 @@ as $$
       select jsonb_build_object('at', ripresa.iso(a.at), 'actor', a.actor, 'on_behalf_of', a.on_behalf_of,
                                 'action', a.action, 'details', a.details)
       from ripresa.audit as a where a.task_id = t.id limit 50)))
+    || case when has_function_privilege(session_user, 'ripresa_v1.task(uuid)', 'execute')
+            then jsonb_build_object('result', t.result) else '{}'::jsonb end
   from ripresa.tasks as t
   where t.id = p_task_id
 $$;

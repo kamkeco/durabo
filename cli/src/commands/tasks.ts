@@ -106,7 +106,9 @@ interface TaskDetail extends TaskItem {
   readonly total_deadline_at: string | null;
   readonly parent_id: string | null;
   readonly root_id: string | null;
-  readonly result: unknown;
+  /** Absent for a caller that can't read results through `task`: an administrator alone. */
+  readonly result?: unknown;
+  readonly result_bytes: number | null;
   readonly error: unknown;
   readonly payload_bytes: number;
   readonly wait: { kind: string; name: string; topic: string | null; children: number | null; mode: string | null; deadline_at: string | null; since: string } | null;
@@ -119,7 +121,11 @@ export const tasksShow: CommandSpec<Ctx> = {
   path: ['tasks', 'show'],
   summary: 'one task in detail: state, timing, lease, wait, attempts, result or error, audit',
   args: [{ name: 'task-id', help: 'the task\'s id' }],
-  details: 'The payload isn\'t shown, only its size. Exit 6 when the task doesn\'t exist (or retention deleted it).',
+  details: [
+    'The payload isn\'t shown, only its size. The result is shown to a role mapped to observer or producer, the roles',
+    'that read it through `task`; an administrator alone sees its size. Errors and audit entries are shown to both.',
+    'Exit 6 when the task doesn\'t exist (or retention deleted it).',
+  ].join('\n'),
   async run(ctx) {
     const id = ctx.uuid(0);
     const db = await ctx.db();
@@ -147,7 +153,11 @@ export const tasksShow: CommandSpec<Ctx> = {
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
     lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);
-    if (task.result !== null) lines.push(['result', excerpt(task.result)]);
+    if (!('result' in task)) {
+      if (task.result_bytes !== null) lines.push(['result', `${int(task.result_bytes)} bytes (not shown: the observer or producer role shows results)`]);
+    } else if (task.result !== null) {
+      lines.push(['result', excerpt(task.result)]);
+    }
     if (task.error !== null) lines.push(['error', excerpt(task.error)]);
     const width = Math.max(...lines.map(([k]) => k.length)) + 2;
     ctx.out(lines.map(([k, v]) => `${`${k}:`.padEnd(width)}${v}`).join('\n'));
