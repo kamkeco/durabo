@@ -594,10 +594,10 @@ flags, like a lost session, wait for the pass after it.
 6. **Owed handovers.** While any shard is owed one, and once the old backends have ended (step 8),
    call `wake_handover` with those shards, on the listener, while every slot is busy too: a
    covered worker may be idle beside the shard's work meanwhile. When it answers, clear them and
-   reset the back-off. When it's refused (an SQLSTATE, on a session that goes on: it takes no key,
-   so the state is known), back off as `retry` (5 to 20 ms with jitter, doubling to 1 s) and call
-   again on the same session; only no answer (step 8, second bullet) closes the listener. While an
-   old backend hasn't ended, back off the same way, and look again at the next try (step 8).
+   reset the back-off. When it's refused (step 8: it takes no key, so the state is known), back
+   off as `retry` (5 to 20 ms with jitter, doubling to 1 s) and call again on the same session;
+   only no answer (step 8, second bullet) closes the listener. While an old backend hasn't ended,
+   back off the same way, and look again at the next try (step 8).
    Taking the arm of a shard doesn't settle its debt: its covered workers may serve work this
    worker can't claim (2). With no listener connected the debts wait for the next session. In
    poll-only mode (step 9) there is none: the debts are paid from the pool, once the old backends
@@ -611,19 +611,22 @@ flags, like a lost session, wait for the pass after it.
    - then `wake_release` every shard that holds a key (a failure is only logged: the session ends
      next);
    - then close the listener.
-8. **Errors.**
-   - `wake_release` refused, with an SQLSTATE other than `22023`, on a session that goes on (the
-     connection isn't broken): every key it was passed is given up all the same, and no handover
-     was sent. Record those shards as holding none, and owe a handover on each one passed in
-     `p_armed` (step 6).
+8. **Errors.** A call is *refused* when its error carries an SQLSTATE outside classes `58` (system
+   error) and `XX` (internal error), which count as no answer whatever their severity (STATUS,
+   "Session-ending errors by class": node-postgres keeps only the localized severity), on a
+   session that goes on: the driver still has the connection (psycopg: not `conn.broken`;
+   node-postgres: no `'error'` or `'end'` event since the call began).
+   - `wake_release` refused, with an SQLSTATE other than `22023`: every key it was passed is given
+     up all the same, and no handover was sent. Record those shards as holding none, and owe a
+     handover on each one passed in `p_armed` (step 6).
    - Every other failure of a `wake_*` call but a refused `wake_handover` (step 6): a `22023` (the
-     SDK passed what `wake_arm` didn't give it), no SQLSTATE, a broken connection, the deadline:
-     the server's state is unknown. Close the listener (drop the socket). Owe a handover on every
-     shard this session may have been the sentinel of: those holding `arm`, and those passed to a
-     `wake_arm` or a `wake_release` that didn't answer. A lost connection (the driver's report, or
-     a call's) or a health ping not heard (step 9) counts the same. Reconnect after a back-off
-     (0.1 s, doubling to 5 s, reset when a health ping comes back) and start again at 1, claiming
-     on the poll meanwhile.
+     SDK passed what `wake_arm` didn't give it), no SQLSTATE, one of class `58` or `XX`, a broken
+     connection, the deadline: the server's state is unknown. Close the listener (drop the
+     socket). Owe a handover on every shard this session may have been the sentinel of: those
+     holding `arm`, and those passed to a `wake_arm` or a `wake_release` that didn't answer. A
+     lost connection (the driver's report, or a call's) or a health ping not heard (step 9) counts
+     the same. Reconnect after a back-off (0.1 s, doubling to 5 s, reset when a health ping comes
+     back) and start again at 1, claiming on the poll meanwhile.
    - **The old backend.** Send the owed handovers only once the old backend has ended, or one could
      come before its arm is free. A loss that leaves handovers owed records the old backend, with
      the PID and start time step 1 read and the time of the loss. At each try (step 6), the pool
