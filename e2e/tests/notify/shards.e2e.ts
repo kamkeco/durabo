@@ -35,6 +35,54 @@ test('each new queue takes the next of the 64 shards: 64 queues on 64 distinct s
   expect((await wakeChannels(db, [last])).get(last)).toBe(map.get(queues[0] ?? ''));
 });
 
+test('queues created at once take distinct shards, even once a rolled-back assignment has run the turns past the names (review 4, F1)', async ({ db }) => {
+  const shard = async (name: string) =>
+    (await db.one<{ shard: number }>('select shard from ripresa.wake_queue_shards where queue = $1', [name])).shard;
+  const [s1, s2] = [await db.session(), await db.session()];
+  // Two sessions each create a queue in an open transaction, then both commit: neither reads the
+  // other's assignment, which isn't committed when it chooses.
+  const atOnce = async (a: string, b: string) => {
+    await s1.query('begin');
+    await s2.query('begin');
+    await s1.query('select * from ripresa_v1.put_queue($1)', [a]);
+    await s2.query('select * from ripresa_v1.put_queue($1)', [b]);
+    await s1.query('commit');
+    await s2.query('commit');
+    return [await shard(a), await shard(b)];
+  };
+  const rolledBack = async (names: string[]) => {
+    await s1.query('begin');
+    const rows = (await s1.query<{ channel: string }>('select channel from ripresa_v1.queue_channels($1)', [names])).rows;
+    await s1.query('rollback');
+    return rows.map((r) => shardOf(r.channel));
+  };
+
+  // P1: on a fresh install, two at once take shards 0 and 1.
+  expect(await atOnce('a1', 'b1')).toEqual([0, 1]);
+  // P3: a name asked of queue_channels in a transaction that rolled back had shard 2 and leaves it
+  // free, but the next name takes the shard at its own turn, past the hole.
+  expect(await rolledBack(['r1'])).toEqual([2]);
+  await db.query(`select * from ripresa_v1.put_queue('e1')`);
+  expect(await shard('e1')).toBe(3);
+  // P2: 63 names rolled back run the turns round to e1's shard, which is taken. The first of two
+  // queues created at once passes it for the next free shard, 4, which is the second's own turn's:
+  // without the assignment key both took 4. Now the second finds 4's key held and takes 5.
+  expect(await rolledBack(names(63, 'gone'))).toHaveLength(63);
+  expect(await atOnce('c1', 'c2')).toEqual([4, 5]);
+  // P2b: one after the other, the next two take the next free shards.
+  await db.query(`select * from ripresa_v1.put_queue('c3')`);
+  await db.query(`select * from ripresa_v1.put_queue('c4')`);
+  expect([await shard('c3'), await shard('c4')]).toEqual([6, 7]);
+  // Nothing holds an assignment key once its transaction has ended.
+  expect(
+    await db.one<{ n: number }>(
+      `select count(*)::int as n from pg_locks
+        where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())
+          and classid::bigint = ripresa.lock_space() and objid::bigint between 1200 and 1263`,
+    ),
+  ).toEqual({ n: 0 });
+});
+
 test("a busy queue never holds back an idle queue's arm: two names the old hash put on one shard now have two", async ({ db }) => {
   const e = await Engine.open(db);
   const pair = await db.one<{ busy: string; idle: string }>(

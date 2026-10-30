@@ -375,6 +375,7 @@ Every lock the engine takes is the two-key form `(1380536402, n)` (`ripresa.lock
 | 5–9 | reserved | E05 |
 | 1000–1063 | wake arming: shard `s`'s arm, `1000 + s`, held exclusively by its sentinel and tried shared by producers (section "Notifications (E07)") | E07 |
 | 1100–1163 | wake arming: shard `s`'s cover, `1100 + s`, held shared by covered workers | E07 |
+| 1200–1263 | wake arming: shard `s`'s assignment, `1200 + s`, tried exclusively for its transaction by a shard assignment that chose `s`, so assignments running at once pick different shards; nothing waits on it | E07 |
 | 10–19 | 10 `waits` (wait timeouts), 11 `cascade` (the cancellation cascade) | E06 |
 | 20–29 | | E07 |
 | 30–39 | | E08 |
@@ -421,7 +422,7 @@ Push wake-ups (E07), in `sql/ripresa/600_notify.sql`, `610_notify_api.sql` and `
 | `ripresa_result_<task>` | the task finished (`succeeded`, `failed` or `cancelled`) and its result is watched: result notifications are opt-in per task (below). `<task>` is its id as 32 lowercase hex digits |
 | `ripresa_ping_<suffix>` | `ping_listener` asked for it; `<suffix>` is 1–48 of `[a-z0-9_]`, chosen by the SDK |
 
-A queue's shard is assigned, not computed: a queue name gets one of the 64 shards (a constant of protocol 1) when its queue is first created, or when `queue_channels` is first asked for it, the least used among the 63 latest assignments and among those the next in turn, round-robin, and keeps it for good, even through a deletion and a new creation. So until there are more than 64 queues no two share a shard, and a busy queue never holds back an idle queue's wake-ups. SDKs never compute it: they ask `queue_channels`. Beyond 64 queues several share a shard, so a worker may wake for a queue it doesn't serve; it claims nothing and sleeps again.
+A queue's shard is assigned, not computed: a queue name gets one of the 64 shards (a constant of protocol 1) when its queue is first created, or when `queue_channels` is first asked for it, the least used among the 63 latest assignments and among those the next in turn, round-robin, and keeps it for good, even through a deletion and a new creation. Assignments running at once pick different shards: each tries its choice's assignment key (section 8) and, when another holds it, takes the next candidate; nothing waits. So until more than 64 names have a shard no two share one, and a busy queue never holds back an idle queue's wake-ups. Names, not queues: a name asked of `queue_channels` that never becomes a queue keeps its shard too, and a shard a rolled-back assignment left free isn't taken next: it's filled once the turns come round to it, or once it's the only least-used one. (A REPEATABLE READ transaction assigns from its snapshot, so it may share a shard with a name assigned after it: latency only.) SDKs never compute it: they ask `queue_channels`. Beyond 64 names several share a shard, so a worker may wake for a queue it doesn't serve; it claims nothing and sleeps again.
 
 **What sends one.** Triggers on `ripresa.tasks`, so every function that makes the transition notifies, including functions added later:
 

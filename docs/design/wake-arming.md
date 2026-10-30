@@ -18,14 +18,28 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   not hashed"). A queue name gets one of the 64 shards when its queue is first created, or when
   `queue_channels` is first asked for it, and keeps it for good, even through a deletion and a new
   creation (`ripresa.wake_queue_shards`, 6): the least used shard among the 63 latest
-  assignments, and among those the next in turn, round-robin. So until there are more than 64 queues no two share a shard, and a busy
-  queue's producers never hold back an idle queue's arm. Before round 4 the shard was a hash of
-  the name modulo 64, and an idle queue that shared its shard with a busy one backed off
-  (`retry`) while the busy queue's producers held the key shared (9, item 7). Only the mapping
-  changed: the protocol and the models stay per shard, and every place that maps a queue to a
-  shard reads the stored one (`queue_channels`, the producer's decision through its marks (3),
-  `wake_arm`'s and `wake_check`'s test). Beyond 64 queues, or with several handler versions on a
-  queue, a shard still serves several claimable sets (11, item 1).
+  assignments, and among those the next in turn, round-robin. So until more than 64 names have a
+  shard no two share one, and a busy queue's producers never hold back an idle queue's arm.
+  Names, not queues: a name asked of `queue_channels` that never becomes a queue keeps its shard
+  too, and counts. A turn an assignment rolled back took leaves its shard free, but the next name
+  takes the shard at its own turn, past it; the hole is filled once the turns come round to it,
+  or once it's the only least-used shard. Before round 4 the shard was a hash of the name modulo
+  64, and an idle queue that shared its shard with a busy one backed off (`retry`) while the busy
+  queue's producers held the key shared (9, item 7). Only the mapping changed: the protocol and
+  the models stay per shard, and every place that maps a queue to a shard reads the stored one
+  (`queue_channels`, the producer's decision through its marks (3), `wake_arm`'s and
+  `wake_check`'s test). Beyond 64 queues, or with several handler versions on a queue, a shard
+  still serves several claimable sets (11, item 1).
+- **Assignments at once** (round 5, review 4's F1) read only committed assignments, so two could
+  choose one shard: the second's turn is the next, and its shard is the first's choice whenever
+  the first's own is taken, as after a rolled-back assignment. So the choice takes the shard's
+  assignment key, `(ripresa.lock_space(), 1200 + s)`, for its transaction, with a try, and on
+  failure tries the next candidate in the same order; with the key it reads again and passes the
+  shard by if an assignment that held the key has committed it since (a commit is visible once
+  its keys are free). Only when every candidate fails does it take the first. Queue creation
+  isn't serialized: nothing waits on these keys. A REPEATABLE READ transaction chooses from its
+  snapshot, so it can still share a shard with a name assigned after it, which costs latency
+  only.
 - **Armed** means a session holds the key in exclusive mode at session level. Workers take it with
   `pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)` on their listener session, so at most one
   worker per shard is armed: the shard's *sentinel*.
@@ -353,8 +367,8 @@ clear survives a rollback that drops the notification: a lost wake-up.
 - **check-sql.** `scripts/check-sql.allow` lists `pg_try_advisory_xact_lock_shared`,
   `pg_try_advisory_lock`, `pg_try_advisory_lock_shared`, `pg_advisory_unlock` and
   `pg_advisory_unlock_shared`, each with its reason.
-- **The contract** reserves objids 1000–1063 (arm) and 1100–1163 (cover) of `lock_space()` in
-  section 8's lock table.
+- **The contract** reserves objids 1000–1063 (arm), 1100–1163 (cover) and 1200–1263 (a shard's
+  assignment, 1) of `lock_space()` in section 8's lock table.
 
 ## 7. The SDK listener
 
