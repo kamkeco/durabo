@@ -13,8 +13,10 @@ ripresa <command> [arguments] [flags]
 
 The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQL variables
 (`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGOPTIONS`) and
-`~/.pgpass`, with node-postgres's defaults for the rest. Every message about a connection names
-the host, port, database and user, and where those settings came from; passwords are never shown.
+`~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `RIPRESA_URL` must be URLs
+(`postgresql://` or `postgres://`): a keyword=value string is refused with exit 2, unshown, since it
+may hold a password. Every message about a connection names the host, port, database and user,
+and where those settings came from; passwords are never shown.
 
 The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
 for a password and neither the URL nor `PGPASSWORD` gives one. A file that isn't a plain file, or
@@ -66,8 +68,8 @@ nothing counts a whole backlog.
 |---|---|
 | 0 | done; `doctor` found no problem (warnings allowed) |
 | 1 | `doctor` found at least one problem |
-| 2 | usage: unknown command or flag, missing or invalid argument, a value the engine rejected (22023) |
-| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a read-only server |
+| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704) |
+| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command, a read-only server |
 | 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing |
 | 5 | permission denied (42501): the role's Ripresa mapping |
 | 6 | the task or schedule doesn't exist |
@@ -207,7 +209,10 @@ as the default runner and the partition maintainer's sidecar.
 
 The commands, a group's (`ripresa tasks --help`) or one command's arguments, flags, output and exit
 codes (`ripresa tasks list --help`, `ripresa help tasks list`); exit 0. `ripresa` alone prints the
-command list and exits 2.
+command list and exits 2; with `--json` it's a usage error like any other. With `--json`, help is
+`{"commands": [...], "global_flags": [...]}`, or `{"command": {...}}` for one command, each command
+`{"command", "usage", "summary", "args": [{"name", "help", "optional"}], "flags": [{"name", "type",
+"value", "help"}], "details"}`.
 
 ### `version`
 

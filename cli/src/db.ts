@@ -57,7 +57,7 @@ export class Db {
     try {
       return (await owned(() => this.client.query<R>(text, params))).rows;
     } catch (err) {
-      throw toCliError(err, this.target);
+      throw toCliError(err, this.target, 'command');
     }
   }
 
@@ -88,6 +88,13 @@ export interface ConnectOptions {
 
 /** A pg.Client for the settings, not yet connected; a URL node-postgres can't read is a usage error. */
 export function newClient(settings: Settings, options: ConnectOptions = {}): { client: pg.Client; target: Target } {
+  // node-postgres reads any other string as a path on host "base" (a keyword=value string becomes a
+  // database name, password and all), so only URLs reach it. The value isn't shown: it may hold a
+  // password.
+  if (settings.url !== undefined && !/^postgres(?:ql)?:\/\//i.test(settings.url)) {
+    throw usage(`${settings.source} isn't a PostgreSQL URL: it must start with postgresql:// or postgres://`,
+      'write it as postgresql://user:password@host:5432/database (keyword=value connection strings aren\'t accepted)');
+  }
   let client: pg.Client;
   try {
     client = new pg.Client(clientConfig(settings.url ?? '', options.limits ?? producerLimits(), options.applicationName ?? 'ripresa-cli'));
@@ -117,7 +124,7 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
     await client.connect();
   } catch (err) {
     await client.end().catch(() => undefined);
-    throw toCliError(err, target);
+    throw toCliError(err, target, 'connect');
   }
   return new Db(client, target);
 }

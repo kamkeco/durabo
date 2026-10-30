@@ -4,6 +4,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { type AddressInfo, connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -97,7 +98,7 @@ test('a statement cut short, by a lock it waits for or a terminated backend: exi
   await waiting.settle(5_000);
   const out = waiting.output();
   expect({ code: exit.code, stack: stackTraceIn(out) }, out).toEqual({ code: 3, stack: null });
-  expect(waiting.output('err')).toMatch(/^ripresa: (PostgreSQL .* is unavailable|cannot connect to PostgreSQL).*\n {2}fix: /);
+  expect(waiting.output('err')).toMatch(/^ripresa: (PostgreSQL .* is unavailable|lost the connection to PostgreSQL).*\n {2}fix: /);
   await holder.query('rollback');
 });
 
@@ -187,6 +188,107 @@ test('warnings and the password file\'s problems go through the CLI\'s output: w
   const sslText = await cli(procs, null, ['status'], { url: tls.toString() });
   expect(warningLines(sslText.stderr)).toEqual([expect.stringContaining('SECURITY WARNING')]);
   expect(sslText.stderr).not.toMatch(/\(node:\d+\)|^\s*- If you want/m);
+});
+
+test('with --json, a missing command is a usage error on stderr, and help is JSON', async ({ procs }) => {
+  // CLI review 1, F5.
+  const none = await cli(procs, null, ['--json'], { url: null });
+  expect({ code: none.code, stdout: none.stdout, error: JSON.parse(none.stderr) }).toEqual({
+    code: 2, stdout: '', error: { error: { kind: 'usage', message: 'no command given', fix: expect.stringContaining('ripresa help'), exit: 2 } },
+  });
+  const all = await cli(procs, null, ['help', '--json'], { url: null });
+  const doc = JSON.parse(all.stdout) as { commands: Array<{ command: string }>; global_flags: Array<{ name: string }> };
+  expect({ code: all.code, stderr: all.stderr, global: doc.global_flags.map((f) => f.name) }).toEqual({ code: 0, stderr: '', global: ['url', 'json', 'help'] });
+  expect(doc.commands.map((c) => c.command)).toEqual(expect.arrayContaining(['doctor', 'status', 'tasks list', 'tasks show', 'schedules preview', 'migrate', 'version', 'help']));
+  for (const argv of [['help', 'tasks', 'list', '--json'], ['tasks', 'list', '--help', '--json']]) {
+    const one = await cli(procs, null, argv, { url: null });
+    expect({ code: one.code, doc: JSON.parse(one.stdout) }, argv.join(' ')).toMatchObject({
+      code: 0, doc: { command: { command: 'tasks list', usage: expect.stringMatching(/^ripresa tasks list /), flags: [{ name: 'queue' }, { name: 'state' }, { name: 'task' }, { name: 'limit' }, { name: 'after' }] } },
+    });
+  }
+  const group = JSON.parse((await cli(procs, null, ['tasks', '--help', '--json'], { url: null })).stdout) as { commands: Array<{ command: string }> };
+  expect(group.commands.map((c) => c.command)).toEqual(['tasks list', 'tasks show', 'tasks cancel', 'tasks resume']);
+});
+
+test('a --url or RIPRESA_URL that isn\'t a postgres:// URL is refused before node-postgres reads it, and isn\'t shown: exit 2', async ({ db, procs }) => {
+  // CLI review 1, F6: node-postgres read a keyword/value string as a database on host "base".
+  const words = `host=127.0.0.1 port=${new URL(db.directUrl).port} user=ripresa password = hunter2 dbname=${db.name}`;
+  const cases: Array<[CliOptions, string]> = [[{ url: words }, '--url'], [{ url: null, env: { RIPRESA_URL: words } }, 'RIPRESA_URL']];
+  for (const [options, source] of cases) {
+    const stderr = await fails(procs, null, ['status'], 2, new RegExp(`^ripresa: ${source} isn't a PostgreSQL URL: it must start with postgresql:// or postgres://`), options);
+    expect(stderr).not.toMatch(/hunter2|at base:/);
+  }
+});
+
+test('a setting in the URL\'s options that PostgreSQL refuses at connect is a usage error naming the options: exit 2', async ({ db, procs }) => {
+  // CLI review 1, F7: 22023 at connect was exit 70, "this is unexpected".
+  const cases: Array<[string, RegExp]> = [
+    ['-c statement_timeout=bogus', /invalid value for parameter "statement_timeout"/],
+    ['-c ripresanosuchsetting=1', /unrecognized configuration parameter "ripresanosuchsetting"/],
+  ];
+  for (const [option, message] of cases) {
+    const url = new URL(db.directUrl);
+    url.searchParams.set('options', option);
+    const stderr = await fails(procs, null, ['status'], 2, message, { url: url.toString() });
+    expect(stderr).toMatch(/^ripresa: PostgreSQL refused a setting at \S+, database \S+, user \S+ \(settings from --url\): /);
+    expect(stderr).toContain('fix: check the options parameter of the URL (options=-c name=value) and PGOPTIONS');
+  }
+});
+
+/** A TCP proxy to the test server that cuts a connection, both ways, when its client sends `trigger`. */
+async function cuttingProxy(directUrl: string, trigger: string): Promise<{ url: string; cuts(): number; close(): Promise<void> }> {
+  const upstream = new URL(directUrl);
+  const sockets = new Set<Socket>();
+  let cuts = 0;
+  const server = createServer((client) => {
+    const pg = connect(Number(upstream.port), upstream.hostname);
+    for (const s of [client, pg]) {
+      sockets.add(s);
+      s.on('error', () => undefined);
+      s.on('close', () => sockets.delete(s));
+    }
+    let tail = Buffer.alloc(0);
+    client.on('data', (chunk: Buffer) => {
+      const seen = Buffer.concat([tail, chunk]);
+      if (seen.includes(trigger)) {
+        cuts += 1;
+        client.destroy();
+        pg.destroy();
+        return;
+      }
+      tail = seen.subarray(Math.max(0, seen.length - trigger.length));
+      pg.write(chunk);
+    });
+    client.on('end', () => pg.end());
+    pg.pipe(client);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = new URL(directUrl);
+  url.port = String((server.address() as AddressInfo).port);
+  return {
+    url: url.toString(),
+    cuts: () => cuts,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+test('a connection cut during a command says the connection was lost, not that the CLI can\'t connect', async ({ db, procs }) => {
+  const [id] = (await enqueue(db, 'q', 'job', 1)) as [string];
+  const proxy = await cuttingProxy(db.directUrl, 'ripresa_v1.cancel(');
+  try {
+    const text = await fails(procs, null, ['tasks', 'cancel', id], 3, /^ripresa: lost the connection to PostgreSQL at 127\.0\.0\.1:\d+, database \S+, user \S+ during the command: /, { url: proxy.url });
+    expect(text).not.toContain('cannot connect');
+    const json = await cli(procs, null, ['tasks', 'cancel', id, '--json'], { url: proxy.url });
+    expect({ code: json.code, error: JSON.parse(json.stderr) }).toMatchObject({ code: 3, error: { error: { kind: 'connection', message: expect.stringMatching(/^lost the connection to PostgreSQL/) } } });
+    expect(proxy.cuts()).toBe(2);
+  } finally {
+    await proxy.close();
+  }
+  // The call never reached the engine.
+  expect((await db.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state).toBe('ready');
 });
 
 test('a reader that closes the pipe early stops the CLI quietly', async ({ db, procs }) => {

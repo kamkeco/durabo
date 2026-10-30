@@ -107,13 +107,21 @@ const GRANT_FIX = (role: string) =>
   `map the role to a Ripresa role, as the engine's owner: select * from ripresa_v1.configure_grants('{"observer": ["${role}"]}') ` +
   `for reads, or "administrator" to cancel, resume and pause too; \`ripresa doctor\` lists what the role holds`;
 
+/** When an error happened: while connecting, or during a command on a connection already made. */
+export type Phase = 'connect' | 'command';
+
 /** Any error, as a CliError with a message and a fix. */
-export function toCliError(err: unknown, target?: Target): CliError {
+export function toCliError(err: unknown, target?: Target, phase?: Phase): CliError {
   if (err instanceof CliError) return err;
   const where = target === undefined ? '' : ` at ${target.description}`;
   const state = sqlstate(err);
   const text = messageOf(err);
   if (err instanceof ValueProfileError) return usage(`${err.field}: ${err.problem}`, 'correct the value and run the command again');
+  // At connect, these come from the settings the URL's options (or PGOPTIONS) pass with -c.
+  if (phase === 'connect' && (state === '22023' || state === '22P02' || state === '42704')) {
+    return usage(`PostgreSQL refused a setting${where} (settings from ${target?.source ?? 'the defaults'}): ${text}`,
+      'check the options parameter of the URL (options=-c name=value) and PGOPTIONS: each must name a setting PostgreSQL knows, with a value it accepts');
+  }
   if (err instanceof ProtocolMismatchError || state === 'RP002') {
     return new CliError('schema', `incompatible Ripresa engine${where}: ${text}`, 'use a CLI of the same release as the engine; `ripresa doctor` shows both versions');
   }
@@ -152,6 +160,10 @@ export function toCliError(err: unknown, target?: Target): CliError {
     return new CliError('connection', `TLS failed${where}: ${text}`, 'match sslmode in the URL to the server: sslmode=require needs a server with TLS, sslmode=disable turns it off');
   }
   if (networkCode(err) !== undefined || isConnectionError(err)) {
+    if (phase === 'command') {
+      return new CliError('connection', `lost the connection to PostgreSQL${where} during the command: ${text}`,
+        'check the server and the network in between (a proxy, pooler or firewall may cut connections), then run the command again; an action in flight may have taken effect, which `ripresa tasks show` or `schedules show` tells');
+    }
     const source = target === undefined ? '' : ` (settings from ${target.source})`;
     return new CliError('connection', `cannot connect to PostgreSQL${where}${source}: ${text}`,
       'check that PostgreSQL runs there, then pass --url or set RIPRESA_URL (or PGHOST, PGPORT, PGDATABASE, PGUSER)');
