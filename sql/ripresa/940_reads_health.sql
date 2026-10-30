@@ -3,8 +3,8 @@
 -- What tick's jobs (contract section 8) have waiting for them on the database clock: for each job
 -- with something due, the earliest item that fell due and isn't done, how long ago (lag_ms) and
 -- which. Workers call tick about once a second, so a lag of more than a few seconds means nothing
--- calls it, or not often enough. Each probe reads an index head, retention one per queue (at most
--- 1,000 queues) past the tasks retention set aside (tick_deferrals, job 4).
+-- calls it, or not often enough. Each probe reads an index head, retention's past the tasks it set
+-- aside (tick_deferrals, job 4), at most 20, in the order of their expire_at (E17).
 create function ripresa_v1.maintenance_lag()
 returns table (job text, due_at timestamptz, lag_ms bigint, item text)
 language plpgsql stable security definer
@@ -19,8 +19,6 @@ as $$
 declare
   v_now timestamptz := ripresa.now();
   r record;
-  q record;
-  v_due timestamptz;
   v_best timestamptz;
   v_item text;
 begin
@@ -85,20 +83,18 @@ begin
     lag_ms := ripresa.ms_between(due_at, v_now);
     return next;
   end if;
-  -- retention: per queue, its oldest finished task that retention hasn't set aside.
+  -- retention: the finished task whose expire_at passed first, of those retention hasn't set aside
+  -- (an expire_at at the profile's last instant never passes).
   v_best := null;
-  for q in select x.name, x.retention_ms from ripresa.queues as x order by x.name limit 1000 loop
-    for r in select t.id, t.finished_at as at from ripresa.tasks as t
-             where t.state in ('succeeded', 'failed', 'cancelled') and t.queue = q.name
-             order by t.queue, t.finished_at, t.id limit 20 loop
-      continue when exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = r.id);
-      v_due := ripresa.add_ms_saturating(r.at, q.retention_ms);
-      if v_due <= v_now and (v_best is null or v_due < v_best) then
-        v_best := v_due;
-        v_item := format('task %s of queue %s', r.id, q.name);
-      end if;
-      exit;
-    end loop;
+  for r in select t.id, t.queue, t.expire_at as at from ripresa.tasks as t
+           where t.state in ('succeeded', 'failed', 'cancelled') and t.expire_at < ripresa.max_ts()
+           order by t.expire_at, t.id limit 20 loop
+    continue when exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = r.id);
+    if r.at <= v_now then
+      v_best := r.at;
+      v_item := format('task %s of queue %s', r.id, r.queue);
+    end if;
+    exit;
   end loop;
   if v_best is not null then
     job := 'retention'; due_at := v_best; item := v_item;

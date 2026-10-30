@@ -1,17 +1,24 @@
--- Job 4, retention (T22): finished tasks are deleted, with their history, once their queue's
--- retention_ms has passed since finished_at; their idempotency key stays reserved for one more
--- retention period. Then reservations that have run out are dropped. 405_tick_promote.sql is the
--- template; retention differs in three ways:
--- - The sweep visits only queues with finished tasks, skipping along tasks_finished (one probe per
---   such queue, none for a queue without), resumes where the previous tick's budget stopped it, and
---   reports due now until it has visited every queue; then the earliest due time it saw.
+-- Job 4, retention (T22): finished tasks are deleted, with their history, once their expire_at has
+-- passed: finished_at plus their queue's retention_ms when they finished, which every final
+-- transition stores (E17), so a change of a queue's retention applies to tasks that finish
+-- afterwards. An expire_at at the value profile's last instant, where a retention running past
+-- the profile saturates, never passes: such a task stays. Their idempotency key stays reserved for
+-- one more retention period, the one fixed into the task (expire_at - finished_at), from its
+-- deletion, stored when the task goes, so a later change of the queue's retention doesn't move it
+-- either. Then reservations that have run out are dropped. 405_tick_promote.sql is the template;
+-- retention differs in three ways:
+-- - The sweep reads tasks_expire (400_tick.sql) in expiry order, every queue at once, from a cursor
+--   past what it deleted or set aside, and resumes where the previous tick's budget stopped it. One
+--   probe of the first expiry past the cursor says whether anything is due, so an idle pass reads
+--   that alone; it is also the next due time.
 -- - History first: a task's checkpoints and attempts are deleted in bounded chunks, without waiting,
 --   before the task row, every row counted against the batch's bound, so a long history spans
 --   several batches or ticks and the foreign-key cascades of the task row find nothing to lock.
 -- - The keep rule, ripresa.retention_keeps, asked for each candidate after its row is taken. A
---   kept task is deferred and asked again later; a per-queue cursor passes over what the job set
---   aside, so kept tasks don't cost a rescan every tick. A cursor restarts from the queue's start
---   every retention_recheck_ms(), so nothing is passed over for good.
+--   kept task is deferred and asked again later; the cursor passes over what the job set aside, so
+--   kept tasks don't cost a rescan every tick. It restarts from the start every
+--   retention_recheck_ms(), so nothing is passed over for good (a task whose transaction committed
+--   its final transition after a pass moved the cursor past its expire_at, say).
 
 -- Whether retention must keep a finished task for now. VOLATILE: E06's implementation, which its
 -- 500 file puts in place of this one, takes the rows it reads without waiting and keeps the task
@@ -24,29 +31,23 @@ create function ripresa.retention_recheck_ms() returns int
 language sql immutable
 as $$ select 60000 $$;
 
--- Per queue, the position past which this pass hasn't looked: every task before it is deleted or
--- deferred. recheck_at is when the pass restarts from the queue's start.
-create table ripresa.retention_cursors (
-  queue text primary key,
-  after_at timestamptz not null,
-  after_id uuid not null,
-  recheck_at timestamptz not null
-);
-
--- An unfinished sweep: the queue it resumes at, and the earliest due time of the queues it has
--- visited so far. One row.
+-- The sweep's cursor, one row: the position in expiry order (expire_at, id) past which it hasn't
+-- looked, every task before it deleted or deferred, and when it restarts from the start.
 create table ripresa.retention_sweep (
   one boolean primary key default true check (one),
-  next_queue text,
-  next_due timestamptz
+  after_at timestamptz not null default '-infinity',
+  after_id uuid not null default '00000000-0000-0000-0000-000000000000',
+  recheck_at timestamptz not null default '-infinity'
 );
 insert into ripresa.retention_sweep (one) values (true);
 
 -- retention's set-based statement for one slice of finished tasks the caller holds, reservations
 -- included: deletes at most p_room rows of their history, without waiting, then the tasks whose
--- history is all gone, keeping their key reserved. A row another transaction holds keeps its task
--- for a later pass. Counts what a guard trigger lets it delete, never more. Whether a task has
--- history left is a probe by its id (rule g).
+-- history is all gone, keeping their key reserved for the retention fixed into the task
+-- (expire_at - finished_at) past now, or past expire_at for a task gone before it, so a later
+-- change of the queue's retention doesn't move it either. A row another transaction holds keeps
+-- its task for a later pass. Counts what a guard trigger lets it delete, never more. Whether a
+-- task has history left is a probe by its id (rule g).
 create function ripresa.retention_rows(p_ids uuid[], p_now timestamptz, p_room int) returns jsonb
 language plpgsql
 as $$
@@ -65,14 +66,16 @@ begin
   get diagnostics v_n = row_count;
   v_history := v_history + v_n;
   with gone as (
-    select t.id, t.queue, t.idempotency_key from ripresa.tasks as t
+    select t.id, t.queue, t.idempotency_key, t.finished_at, t.expire_at from ripresa.tasks as t
     where t.id = any (p_ids) and t.state in ('succeeded', 'failed', 'cancelled')
       and (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1) is null
       and (select 1 from ripresa.attempts as a where a.task_id = t.id limit 1) is null
       and (select 1 from ripresa.leases as l where l.task_id = t.id) is null
   ), reserved as (
-    update ripresa.idempotency_keys as k set expires_at = ripresa.add_ms(p_now, q.retention_ms)
-    from gone join ripresa.queues as q on q.name = gone.queue
+    update ripresa.idempotency_keys as k
+    set expires_at = coalesce(ripresa.add_ms_saturating(greatest(p_now, gone.expire_at),
+                                ripresa.ms_between(gone.finished_at, gone.expire_at)), p_now)
+    from gone
     where gone.idempotency_key is not null
       and k.queue = gone.queue and k.key = gone.idempotency_key and k.task_id = gone.id
   )
@@ -151,48 +154,45 @@ begin
   return p_run;
 end $$;
 
--- When a queue's next item falls due, past the position p_after and the rows deferred: its next
--- finished task's finished_at plus retention, or the cursor's recheck time.
-create function ripresa.retention_queue_next_due(
-  p_queue text, p_retention_ms bigint, p_after_at timestamptz, p_after_id uuid, p_now timestamptz,
-  p_clear boolean default false)
+-- The first expiry past the position (p_after_at, p_after_id), skipping the rows the job deferred
+-- unless p_clear says it has none, and the profile's last instant, which never passes: one probe
+-- of tasks_expire, whose deferral checks are probes by id (rule g).
+create function ripresa.retention_next_from(p_after_at timestamptz, p_after_id uuid, p_clear boolean)
 returns timestamptz
 language plpgsql stable
 as $$
 begin
-  return least(
-    (select ripresa.add_ms_saturating(t.finished_at, p_retention_ms) from ripresa.tasks as t
-     where t.queue = p_queue and t.state in ('succeeded', 'failed', 'cancelled')
-       and (t.finished_at, t.id) > (p_after_at, p_after_id)
-       and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id) is null)
-     order by t.finished_at, t.id limit 1),
-    (select c.recheck_at from ripresa.retention_cursors as c where c.queue = p_queue));
+  return (select t.expire_at from ripresa.tasks as t
+          where t.state in ('succeeded', 'failed', 'cancelled')
+            and t.expire_at < ripresa.max_ts()
+            and (t.expire_at, t.id) > (p_after_at, p_after_id)
+            and (p_clear or (select d.task_id from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id) is null)
+          order by t.expire_at, t.id limit 1);
 end $$;
 
--- When retention's next item falls due, for a skipped job: the queues with finished tasks, at most
--- 125 of them (now when there are more), the oldest reservation and the deferred rows.
+-- When retention's next item falls due, for a skipped job: the first expiry past the cursor (from
+-- the start once the cursor is due to restart) and the cursor's restart, the deferred rows, and the
+-- oldest reservation.
 create function ripresa.retention_next_due(p_now timestamptz) returns timestamptz
 language plpgsql stable
 as $$
 declare
-  v_queue text := '';
-  v_next timestamptz;
-  v_c ripresa.retention_cursors;
+  v_c ripresa.retention_sweep;
+  v_first timestamptz;
 begin
-  for i in 1 .. 126 loop
-    select t.queue into v_queue from ripresa.tasks as t
-    where t.state in ('succeeded', 'failed', 'cancelled') and t.queue > v_queue
-    order by t.queue limit 1;
-    exit when not found;
-    if i = 126 then
-      return p_now;
+  select * into v_c from ripresa.retention_sweep as c where c.one;
+  if v_c.recheck_at > p_now then
+    v_first := ripresa.retention_next_from(v_c.after_at, v_c.after_id, false);
+    if v_first is not null
+       or (select t.id from ripresa.tasks as t where t.state in ('succeeded', 'failed', 'cancelled') limit 1) is not null then
+      v_first := least(v_first, v_c.recheck_at);
     end if;
-    select * into v_c from ripresa.retention_cursors as c where c.queue = v_queue and c.recheck_at > p_now;
-    v_next := least(v_next, ripresa.retention_queue_next_due(v_queue,
-      (select q.retention_ms from ripresa.queues as q where q.name = v_queue),
-      coalesce(v_c.after_at, '-infinity'), coalesce(v_c.after_id, '00000000-0000-0000-0000-000000000000'), p_now));
-  end loop;
-  return least(v_next, ripresa.tick_deferred_next(4),
+  else
+    v_first := ripresa.retention_next_from('-infinity', '00000000-0000-0000-0000-000000000000', false);
+  end if;
+  return least(
+    v_first,
+    ripresa.tick_deferred_next(4),
     (select k.expires_at from ripresa.idempotency_keys as k
      where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1));
 end $$;
@@ -205,24 +205,18 @@ as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(4, 'retention', p_subxacts, false, p_now, '{"deleted": 0, "history": 0}');
   v_clear boolean := ripresa.tick_deferred_next(4) is null;
-  -- Rows touched this call (rule f): each queue visited counts twenty (its half-dozen probes and
-  -- statements, so one batch's worth is 25 queues), each candidate two (the task and its
-  -- reservation), each row of history one.
+  -- Rows touched this call (rule f): each candidate counts two (the task and its reservation),
+  -- each row of history one.
   v_units int := 0;
   v_history int;
   v_ids uuid[];
   v_items ripresa.tick_item[];
-  v_from text;
-  v_from_due timestamptz;
-  v_stop text;
-  v_queue text;
-  v_retention bigint;
-  v_cutoff timestamptz;
-  v_c ripresa.retention_cursors;
+  v_c ripresa.retention_sweep;
   v_recheck timestamptz;
   v_after_at timestamptz;
   v_after_id uuid;
-  v_moved boolean;
+  v_active boolean;
+  v_moved boolean := false;
   v_next timestamptz;
   v_keys int := 0;
 begin
@@ -233,7 +227,7 @@ begin
   -- done with; one another transaction holds waits another second.
   v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(4, p_now, 100) end;
   if cardinality(v_ids) > 0 then
-    v_items := array(select row(t.finished_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
+    v_items := array(select row(t.expire_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
                      where t.id = any (v_ids) and t.state in ('succeeded', 'failed', 'cancelled')
                      order by t.id for update skip locked);
     delete from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = any (v_ids)
@@ -248,55 +242,33 @@ begin
     v_units := v_units + 2 * cardinality(v_items) + (v_run.counts ->> 'history')::int - v_history;
   end if;
 
-  -- Then the sweep, from where the last one stopped.
-  select s.next_queue, s.next_due into v_from, v_from_due from ripresa.retention_sweep as s;
-  v_stop := v_from;
-  <<queues>>
-  loop
-    exit when v_run.more;
-    -- The next queue with finished tasks: one probe of tasks_finished, past every queue without.
-    if v_queue is null then
-      select t.queue into v_queue from ripresa.tasks as t
-      where t.state in ('succeeded', 'failed', 'cancelled') and t.queue >= coalesce(v_from, '')
-      order by t.queue limit 1;
-    else
-      select t.queue into v_queue from ripresa.tasks as t
-      where t.state in ('succeeded', 'failed', 'cancelled') and t.queue > v_queue
-      order by t.queue limit 1;
-    end if;
-    if not found then
-      -- The sweep is done: the queues earlier ticks visited count with their due times then.
-      v_stop := null;
-      v_next := least(v_next, v_from_due);
-      exit;
-    end if;
-    v_stop := v_queue;
-    v_units := v_units + 20;
-    select q.retention_ms into v_retention from ripresa.queues as q where q.name = v_queue;
-    -- A scalar cutoff, so it bounds the index scan.
-    v_cutoff := ripresa.add_ms(p_now, -v_retention);
-    select * into v_c from ripresa.retention_cursors as c where c.queue = v_queue;
-    if found and v_c.recheck_at > p_now then
-      v_after_at := v_c.after_at;
-      v_after_id := v_c.after_id;
-      v_recheck := v_c.recheck_at;
-    else
-      v_after_at := '-infinity';
-      v_after_id := '00000000-0000-0000-0000-000000000000';
-      v_recheck := ripresa.add_ms_saturating(p_now, ripresa.retention_recheck_ms());
-    end if;
-    v_moved := false;
+  -- Then the sweep, in expiry order from the cursor, or from the start once it is due to restart.
+  select * into v_c from ripresa.retention_sweep as c where c.one;
+  v_active := v_c.recheck_at > p_now;
+  if v_active then
+    v_after_at := v_c.after_at;
+    v_after_id := v_c.after_id;
+    v_recheck := v_c.recheck_at;
+  else
+    v_after_at := '-infinity';
+    v_after_id := '00000000-0000-0000-0000-000000000000';
+    v_recheck := ripresa.add_ms_saturating(p_now, ripresa.retention_recheck_ms());
+  end if;
+  -- One probe: when nothing past the cursor has expired, an idle pass is done.
+  v_next := ripresa.retention_next_from(v_after_at, v_after_id, v_clear);
+  if v_next <= p_now then
     loop
-      -- The next candidates past the cursor and the deferred rows, read without locking, then
-      -- taken without waiting: a task another transaction holds waits a second.
+      -- The next candidates past the cursor and the deferred rows, read without locking (the
+      -- scalar p_now bounds the index scan), then taken without waiting: a task another
+      -- transaction holds waits a second.
       v_items := array(
-        select row(t.finished_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
-        where t.queue = v_queue and t.state in ('succeeded', 'failed', 'cancelled')
-          and t.finished_at <= v_cutoff
-          and (t.finished_at, t.id) > (v_after_at, v_after_id)
+        select row(t.expire_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
+        where t.state in ('succeeded', 'failed', 'cancelled')
+          and t.expire_at <= p_now and t.expire_at < ripresa.max_ts()
+          and (t.expire_at, t.id) > (v_after_at, v_after_id)
           and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
                            where d.job = 4 and d.task_id = t.id) is null)
-        order by t.finished_at, t.id
+        order by t.expire_at, t.id
         limit 100);
       exit when cardinality(v_items) = 0;
       v_after_at := (v_items[cardinality(v_items)]).due;
@@ -311,36 +283,28 @@ begin
           where t.id = any (array(select i.id from unnest(v_items) as i)) and t.id <> all (v_ids)),
         p_now, 1000, false, 'locked', null, 'task held');
       v_history := (v_run.counts ->> 'history')::int;
-      v_run := ripresa.retention_batch(v_run, v_ids,
-        ripresa.add_ms_saturating((v_items[1]).due, v_retention),
+      v_run := ripresa.retention_batch(v_run, v_ids, (v_items[1]).due,
         ripresa.tick_batch_size() - 2 * cardinality(v_items));
       v_units := v_units + 2 * cardinality(v_items) + (v_run.counts ->> 'history')::int - v_history;
       exit when v_run.more or cardinality(v_items) < 100;
+      -- One batch's worth always runs.
       if v_units >= ripresa.tick_batch_size() and clock_timestamp() >= p_budget_end then
         v_run.more := true;
         exit;
       end if;
     end loop;
     if v_moved then
-      insert into ripresa.retention_cursors as c (queue, after_at, after_id, recheck_at)
-      values (v_queue, v_after_at, v_after_id, v_recheck)
-      on conflict (queue) do update set after_at = excluded.after_at, after_id = excluded.after_id,
-        recheck_at = excluded.recheck_at;
+      update ripresa.retention_sweep as c set after_at = v_after_at, after_id = v_after_id, recheck_at = v_recheck
+      where c.one;
     end if;
-    exit when v_run.more;
-    v_next := least(v_next, ripresa.retention_queue_next_due(v_queue, v_retention, v_after_at, v_after_id,
-      p_now, v_clear and v_run.deferred + v_run.locked = 0));
-    -- The budget is checked after every queue, one with nothing due included (F13); one batch's
-    -- worth always runs.
-    if v_units >= ripresa.tick_batch_size() and clock_timestamp() >= p_budget_end then
-      v_run.more := true;
-      exit;
-    end if;
-  end loop;
-  if v_stop is not null then
-    update ripresa.retention_sweep set next_queue = v_stop, next_due = least(v_from_due, v_next);
-  elsif v_from is not null then
-    update ripresa.retention_sweep set next_queue = null, next_due = null;
+    v_next := case when not v_run.more then ripresa.retention_next_from(v_after_at, v_after_id,
+                                              v_clear and v_run.deferred + v_run.locked = 0) end;
+  end if;
+  -- A cursor in use restarts at its recheck time, while there is a finished task to find.
+  if (v_active or v_moved)
+     and (v_next is not null
+          or (select t.id from ripresa.tasks as t where t.state in ('succeeded', 'failed', 'cancelled') limit 1) is not null) then
+    v_next := least(v_next, v_recheck);
   end if;
 
   -- Reservations whose task is gone and whose time ran out, at most one batch a call, in expiry

@@ -20,8 +20,12 @@
 --     hash over the whole table (one under an OR, or an anti-join).
 -- 405_tick_promote.sql is the template for new jobs.
 
--- Finished tasks keep their history this long per queue: index for the retention job.
+-- Finished tasks per queue, by finish time: the reads of finished tasks (930-940).
 create index tasks_finished on ripresa.tasks (queue, finished_at, id)
+  where state in ('succeeded', 'failed', 'cancelled');
+-- Finished tasks in the order retention may delete them (E17): the retention job's sweep. Only a
+-- final transition puts a row in it, so it costs nothing on the hot path before the finish.
+create index tasks_expire on ripresa.tasks (expire_at, id)
   where state in ('succeeded', 'failed', 'cancelled');
 -- Reservations whose task is gone, for the retention job.
 create index idempotency_keys_expiry on ripresa.idempotency_keys (expires_at, queue, key)
