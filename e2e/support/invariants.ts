@@ -531,7 +531,9 @@ export class InvariantChecks implements EvidenceSource {
     const log = process.env['RIPRESA_E2E_CATALOG_LOG'];
     if (log !== undefined && log !== '') {
       const ms = Math.round(performance.now() - started);
-      appendFileSync(log, `${JSON.stringify({ db: this.#db.name, ms, invariants: invariants.length, ok: report.ok })}\n`);
+      // `at`, when the check ended, finds its test in the run's report (each attempt's start and duration).
+      const unchecked = report.results.filter((r) => r.status === 'error' && r.reason?.startsWith('not checked') === true).map((r) => r.id);
+      appendFileSync(log, `${JSON.stringify({ db: this.#db.name, at: new Date().toISOString(), ms, invariants: invariants.length, ok: report.ok, ...(unchecked.length > 0 ? { unchecked } : {}) })}\n`);
     }
     if (!report.ok) throw new InvariantViolation([report], "at teardown, on the test's database", OPT_OUT_HINT);
     return report;
