@@ -94,8 +94,8 @@ begin
       elsif p_takeover and h.usename = session_user then
         status := 'held by your login role';
         advice := format(
-          'session %s of %s, the role this session logged in as, holds Ripresa''s %s lock (advisory key (%s, %s)) with its '
-          'role set to the owner: take over as %s, which may end its own sessions: SET ROLE NONE, '
+          'session %s of %s, the role this session logged in as, holds Ripresa''s %s lock (advisory key (%s, %s)), likely a '
+          'migration client that set its role to the owner: take over as %s, which may end its own sessions: SET ROLE NONE, '
           'select pg_terminate_backend(%s), wait until it is gone, set the role to the owner again and call migrate_lock again',
           h.pid, h.usename, v_lock, ripresa.lock_space(), v_key, h.usename, h.pid);
       elsif coalesce(pg_has_role(h.usename, v_owner, 'MEMBER'), false) then
