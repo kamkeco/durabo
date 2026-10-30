@@ -301,7 +301,7 @@ test('wake_arm, wake_check and wake_release validate their input', async ({ db }
   ).toEqual([]);
 });
 
-test("wake_release and wake_handover commit with synchronous_commit off, for their own transaction only", async ({ db }) => {
+test("wake_release and wake_handover commit with the session's synchronous_commit, and write no WAL before their commit record", async ({ db }) => {
   const { e, ch } = await setup(db);
   const a = await WakeListener.open(db, Q, [ch]);
   const b = await WakeListener.open(db, Q, [ch]);
@@ -309,19 +309,30 @@ test("wake_release and wake_handover commit with synchronous_commit off, for the
   await a.client.query('set synchronous_commit = on'); // the session's own setting, whatever the server's
   expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
   expect(await b.arm([ch])).toEqual([{ channel: ch, key: 'cover', state: 'covered' }]);
-  // Each call in a transaction of its own, to read the setting its commit uses.
+  // Each call in a transaction of its own, to read the setting its commit uses: round 4 set it off
+  // for their transaction, which changed nothing (review 4), and round 5 took it out.
   for (const call of [() => a.release([ch]), () => a.handOver([ch])]) {
     await a.client.query('begin');
     expect(await call()).toEqual([ch]);
-    expect(await setting()).toBe('off');
+    expect(await setting()).toBe('on');
     await a.client.query('commit');
-    // The handover is delivered at that commit, and the session keeps its setting.
+    // The handover is delivered at that commit.
     await b.settle(e.client);
     expect(b.heard.at(-1)).toEqual({ channel: ch, payload: 'handover', pid: a.pid });
-    expect(await setting()).toBe('on');
   }
-  // In autocommit, as the SDK calls them, the setting ends with the call.
+  // Why: neither writes WAL before its commit record (the NOTIFY takes an XID at commit, but
+  // neither it nor the advisory locks write WAL), and PostgreSQL flushes only a commit that did
+  // (wake-arming.md, section 3). The calls above warmed the session, whose first reads may prune.
+  const wal = async (sql: string) => {
+    const [plan] = (await a.client.query<{ 'QUERY PLAN': { Plan: { 'WAL Records': number } }[] }>(`explain (analyze, wal, format json) ${sql}`)).rows[0]?.['QUERY PLAN'] ?? [];
+    return plan?.Plan['WAL Records'];
+  };
   expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
-  expect(await a.release([ch])).toEqual([ch]);
-  expect(await setting()).toBe('on');
+  expect(await wal(`select * from ripresa_v1.wake_release(array['${ch}'], '{}')`)).toBe(0);
+  expect(await wal(`select * from ripresa_v1.wake_handover(array['${ch}'])`)).toBe(0);
+  await b.settle(e.client);
+  expect(b.heard.slice(-2)).toEqual([
+    { channel: ch, payload: 'handover', pid: a.pid },
+    { channel: ch, payload: 'handover', pid: a.pid },
+  ]);
 });

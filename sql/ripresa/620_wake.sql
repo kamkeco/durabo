@@ -325,13 +325,11 @@ begin
   end;
 end $$;
 
--- wake_release and wake_handover commit with synchronous_commit off, set for their own transaction
--- (STATUS, "The wake-up path's latency"): nothing they do must survive a crash, which ends every
--- session and its keys. set_config in the body, not a SET clause, which would end with the call,
--- before the commit. PostgreSQL already skips the flush for a commit that wrote no WAL
--- (RecordTransactionCommit), which is theirs as a rule: the NOTIFY takes an XID, but neither it
--- nor the advisory locks write WAL; the setting covers a call whose reads pruned a page. The
--- listener's session runs nothing else, in autocommit, so the setting reaches no other write.
+-- wake_release and wake_handover commit with the session's synchronous_commit. Their commit isn't
+-- flushed all the same: it writes no WAL before its commit record (the NOTIFY takes an XID at
+-- commit, but neither it nor the advisory locks write WAL), and RecordTransactionCommit flushes
+-- only a commit that did (docs/design/wake-arming.md, section 3). Round 4 set synchronous_commit
+-- off for their own transaction; review 4 found it changed nothing, so it's gone (round 5).
 
 -- Gives up the keys wake_arm gave this session: the arm of each of p_armed, then its handover;
 -- the cover of each of p_covered. Returns the channels it handed over; in autocommit they're
@@ -343,7 +341,6 @@ language plpgsql volatile security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 begin
-  perform set_config('synchronous_commit', 'off', true);
   return query select * from ripresa.wake_give_up(
     ripresa.wake_shards_of('armed', p_armed), ripresa.wake_shards_of('covered', p_covered), true);
 end $$;
@@ -357,6 +354,5 @@ language plpgsql volatile security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 begin
-  perform set_config('synchronous_commit', 'off', true);
   return query select * from ripresa.wake_give_up(ripresa.wake_shards_of('channels', p_channels), '{}', false);
 end $$;

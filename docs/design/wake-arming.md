@@ -185,6 +185,20 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
    committed earlier, then the key is released. A rollback drops the rows and the notification
    together: there is nothing to wake for.
 
+**A NOTIFY-only transaction never waits for a flush** (round 5, review 4's F4). A transaction whose
+only effect is to notify (`wake_release`, `wake_handover`, `ping_listener`) gets an XID at commit
+(`PreCommit_Notify`), so it writes a commit record; but its commit writes no WAL before its commit
+record, since neither the notification queue nor advisory locks are WAL-logged, so it isn't
+flushed. `RecordTransactionCommit` flushes, and waits for synchronous replicas, only a commit that
+wrote WAL before its commit record (or forces a sync commit, or drops relations), whatever
+`synchronous_commit` says. The exceptions, which flush under `on`: a read that prunes a page, as
+on a first call after the install, and, with data checksums (initdb's default from PostgreSQL 18)
+or `wal_log_hints`, the full-page image of a hint bit's first change to a page after a checkpoint.
+Round 4 set `synchronous_commit` off in `wake_release` and `wake_handover` for their own
+transaction; review 4 found that it changed nothing but those exceptions, and round 5 took it out
+(10, decision 6). A producer's commit writes its rows first, so it is flushed as any write is; its
+notification adds no flush of its own.
+
 The decision must hold the key from the decision to the commit. A producer that only looks (a
 momentary probe, or a read of any arm flag) and keeps nothing can decide "not armed", then a worker
 arms, rechecks before the commit and sleeps through it (variant `NoLock`).
@@ -357,13 +371,10 @@ clear survives a rollback that drops the notification: a lost wake-up.
 - **`ripresa_v1.wake_handover(p_channels text[])`** returns `setof text`: the handover alone, for
   shards whose arm this session gave up without one (after a `wake_release` that failed, or from a
   new listener for the shards an old one was the sentinel of, once it has ended).
-- **No flush.** `wake_release` and `wake_handover` commit with `synchronous_commit` off, set by
-  `set_config(..., true)` in their body for their own transaction (a SET clause would end with the
-  call, before the commit): nothing they do must survive a crash, which ends every session and its
-  keys, and the listener's session runs nothing else. PostgreSQL already commits without a flush a
-  transaction that wrote no WAL (`RecordTransactionCommit`), whatever the setting, and theirs as a
-  rule write none: the NOTIFY takes an XID, but neither it nor the advisory locks write WAL. So the
-  setting changes only a call whose reads pruned a page, and the latency it saves is nil (9).
+- **No flush.** `wake_release` and `wake_handover` commit with the session's
+  `synchronous_commit`, and their commit isn't flushed all the same: it writes no WAL before its
+  commit record (3, "A NOTIFY-only transaction never waits for a flush"). Round 4 set the setting
+  off for their own transaction; it changed nothing (9), and round 5 took it out.
 - **check-sql.** `scripts/check-sql.allow` lists `pg_try_advisory_xact_lock_shared`,
   `pg_try_advisory_lock`, `pg_try_advisory_lock_shared`, `pg_advisory_unlock` and
   `pg_advisory_unlock_shared`, each with its reason.
@@ -699,7 +710,7 @@ answered); about 200 per order, none missed:
 | 1 | release, then claim (until round 4) | 2.71 ms | 12.6 ms | 24.5 ms | 39.9 ms |
 | 1 | claim, then release | 2.69 ms | 10.2 ms | 22.3 ms | 37.2 ms |
 | 1 | both at once | 2.32 ms | 13.3 ms | 18.9 ms | 32.5 ms |
-| 1 | release, then claim, its commit as before (6, no flush) | 2.73 ms | 14.9 ms | 29.5 ms | 91.5 ms |
+| 1 | release, then claim, its commit with the session's setting (3) | 2.73 ms | 14.9 ms | 29.5 ms | 91.5 ms |
 | 1 | always-notify (a case of its own) | 1.57 ms | 6.4 ms | 9.0 ms | 24.3 ms |
 | 8 | release, then claim | 2.80 ms | 8.9 ms | 15.5 ms | 27.7 ms |
 | 8 | claim, then release | 2.87 ms | 9.2 ms | 15.2 ms | 31.8 ms |
@@ -711,8 +722,8 @@ answered); about 200 per order, none missed:
   is the same two round trips. Sending both at once takes the release off it: 0.4 ms at the
   median with one worker. With eight, a covered worker's claim races the sentinel's in every
   order (every listener hears the producer), and the orders are within noise.
-- The commit without a flush saves nothing, as 6 explains: a commit that wrote no WAL has none to
-  wait for. On :55442, autocommit `pg_notify` takes 0.031 ms with `synchronous_commit` on and
+- The commit with `synchronous_commit` off saves nothing, as 3 explains: a commit that wrote no WAL
+  before its commit record isn't flushed anyway. On :55442, autocommit `pg_notify` takes 0.031 ms with `synchronous_commit` on and
   0.032 ms off, against 0.065 and 0.031 ms for an INSERT. The Python SDK (`bench/wake_sdk.py` at
   round 8's listener, release first and the history prefetch, 100 samples per run), alternating
   this branch's SQL with the SQL before the change: one worker p50 13.0 and 3.4 ms with it (p99
@@ -752,8 +763,10 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
    off (latency). And a session that holds the arm, or waits for it, is a sentinel that never
    hands over: once it lets go, the workers it covered wait for their poll (5). No wake-up is lost
    beyond the poll. The threat model has it as T29.
-6. **The wake-up path's latency.** `wake_release` and `wake_handover` commit with
-   `synchronous_commit` off for their transaction (6). A woken worker's claim and release go in
+6. **The wake-up path's latency.** `wake_release` and `wake_handover` commit with the session's
+   `synchronous_commit`: a commit that wrote no WAL before its commit record isn't flushed (3).
+   Round 4 set it off for their transaction, which changed nothing, and round 5 took it out
+   (review 4, F4). A woken worker's claim and release go in
    either order or at once, its handler after the release (7, step 5), once the model had checked
    every order (8).
 
