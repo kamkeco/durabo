@@ -8,6 +8,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers } from '../claims/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
+import { sqlError } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, Listener, shardOf, wakeChannels } from './helpers.ts';
 import { JOB, WakeListener } from './wake.ts';
 
@@ -113,6 +114,21 @@ test('two queue_channels calls at once that name the same new queues in opposite
       'select count(distinct shard)::int as n from (select shard from ripresa.wake_queue_shards order by turn desc limit 64) as l',
     ),
   ).toEqual({ n: 64 });
+});
+
+test('T30: names asked of queue_channels keep their rows and shards for good, at most 1,000 a call, and a refused call adds none', async ({ db }) => {
+  const rows = async () => (await db.one<{ n: number }>('select count(*)::int as n from ripresa.wake_queue_shards')).n;
+  const asked = names(1000, 'never');
+  const first = await wakeChannels(db, asked);
+  expect(await rows()).toBe(1000);
+  expect(await sqlError(db.query('select * from ripresa_v1.queue_channels($1)', [names(1001, 'more')]))).toMatchObject({
+    code: '22023',
+  });
+  expect(await rows()).toBe(1000);
+  // None became a queue, and nothing prunes their names: asked again, each answers its shard.
+  expect(await db.one<{ n: number }>('select count(*)::int as n from ripresa.queues')).toEqual({ n: 0 });
+  expect(await wakeChannels(db, asked)).toEqual(first);
+  expect(await rows()).toBe(1000);
 });
 
 test("a busy queue never holds back an idle queue's arm: two names the old hash put on one shard now have two", async ({ db }) => {

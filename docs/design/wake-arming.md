@@ -21,9 +21,11 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   assignments, and among those the next in turn, round-robin. So until more than 64 names have a
   shard no two share one, and a busy queue's producers never hold back an idle queue's arm.
   Names, not queues: a name asked of `queue_channels` that never becomes a queue keeps its shard
-  too, and counts. A turn an assignment rolled back took leaves its shard free, but the next name
-  takes the shard at its own turn, past it; the hole is filled once the turns come round to it,
-  or once it's the only least-used shard. Before round 4 the shard was a hash of the name modulo
+  too, and counts, and the table only grows: nothing prunes it in 1.0, since a name's shard must
+  not move while a worker arms it, and moving one after 0.1 needs a protocol bump (threat model,
+  T30; the contract's "Notifications (E07)"). A turn an assignment rolled back took leaves its
+  shard free, but the next name takes the shard at its own turn, past it; the hole is filled once
+  the turns come round to it, or once it's the only least-used shard. Before round 4 the shard was a hash of the name modulo
   64, and an idle queue that shared its shard with a busy one backed off (`retry`) while the busy
   queue's producers held the key shared (9, item 7). Only the mapping changed: the protocol and
   the models stay per shard, and every place that maps a queue to a shard reads the stored one
