@@ -92,9 +92,34 @@ function safeJson(fields: LogFields): string {
   }
 }
 
+/** The running workers' hooks (Worker.asUserCode), each counting a call as running for its attempts. */
+const userCodeHooks = new Set<(log: () => void) => void>();
+
+/** Registers a running worker's hook for asUserCode; returns its removal. */
+export function addUserCodeHook(hook: (log: () => void) => void): () => void {
+  userCodeHooks.add(hook);
+  return () => {
+    userCodeHooks.delete(hook);
+  };
+}
+
 /**
- * A worker's logger, run as user code (STATUS: user callbacks are user code): each record goes
- * through `around`, which counts it as running while it's logged (Worker.asUserCode). A logger that
+ * Runs a call of the application's logger as user code of every worker running in this process: it
+ * holds up all their attempts while it runs, whichever App or worker made the record (a worker's
+ * logger, an App's producer pool and migrate). With no worker running, it just runs.
+ */
+export function asUserCode(log: () => void): void {
+  let call = log;
+  for (const hook of userCodeHooks) {
+    const inner = call;
+    call = () => hook(inner);
+  }
+  call();
+}
+
+/**
+ * The application's logger, run as user code (STATUS: user callbacks are user code): each record
+ * goes through `around` (asUserCode), which counts it as running while it's logged. A logger that
  * throws loses that record, and can't break the worker: what it threw is never read, and stderr
  * says so once.
  */

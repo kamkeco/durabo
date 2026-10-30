@@ -50,6 +50,10 @@ create table ripresa.tasks (
   epoch bigint not null default 0 check (epoch >= 0),
   -- Failed attempts and lost leases: the only things that use up attempts.
   failures int not null default 0 check (failures >= 0),
+  -- The run: 1 for a new task, one more at each continue_as_new, which starts a fresh history.
+  -- Nothing else changes it (retries, lost leases and resume keep it). The claim returns it, so an
+  -- SDK's idempotency keys tell the runs apart (contract section 6).
+  run int not null default 1 check (run >= 1),
   -- The lease holder and token, set by the claim. The expiry lives in ripresa.leases.
   worker_id uuid,
   lease_token uuid,

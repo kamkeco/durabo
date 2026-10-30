@@ -104,16 +104,15 @@ class Workload {
             [id, 'e17', CAPS],
           );
           this.calls.push({ at, kind: 'claim', ms: performance.now() - t });
-          // A give-up row (task_id null: flow control's claim stopped at its bound of heads it
-          // couldn't take, here the rows the batch step holds) is no task (contract section 5,
-          // claim); a call that claimed nothing backs off, as the SDKs do.
-          const tasks = rows.filter((row) => row.task_id !== null);
-          for (const row of tasks) {
+          // A row without a task is the give-up row (contract section 5, claim): the claim stopped at
+          // its bound of 100 heads it couldn't take, here rows a batch step holds, with nothing claimed.
+          const claimed = rows.filter((row): row is { task_id: string; epoch: string; lease_token: string } => row.task_id !== null);
+          for (const row of claimed) {
             const { rows: done } = await c.query<{ status: string }>("select ripresa_v1.complete($1, $2, $3, '{}') as status", [row.task_id, row.epoch, row.lease_token]);
             if (done[0]?.status !== 'ok') this.errors.push(`complete: ${done[0]?.status}`);
-            this.completed.push(row.task_id!);
+            this.completed.push(row.task_id);
           }
-          if (tasks.length === 0) await sleep(20);
+          if (claimed.length === 0) await sleep(20);
         } catch (error) {
           this.failed('worker', error);
         }

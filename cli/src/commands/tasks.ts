@@ -28,6 +28,7 @@ interface TaskPage {
   readonly tasks: TaskItem[];
   readonly next: unknown;
   readonly scanned: number;
+  readonly capped: boolean;
 }
 
 const ADMIN_FLAGS: readonly FlagSpec[] = [
@@ -61,7 +62,7 @@ export const tasksList: CommandSpec<Ctx> = {
       ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50),
     ])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
-    if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned });
+    if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned, capped: page.capped });
     if (page.tasks.length > 0) {
       ctx.out(table(page.tasks, [
         { header: 'TASK ID', value: (t) => t.task_id },
@@ -78,7 +79,7 @@ export const tasksList: CommandSpec<Ctx> = {
     }
     if (next !== null) {
       const filters = ['queue', 'state', 'task', 'limit'].flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${String(ctx.invocation.flags.get(f))}`] : []));
-      if (page.tasks.length < ctx.int('limit', 1, 1000, 50)) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
+      if (page.capped) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
       ctx.out(`more: ripresa tasks list ${[...filters, `--after ${next}`].join(' ')}`);
     }
   },
@@ -105,12 +106,14 @@ interface TaskDetail extends TaskItem {
   readonly total_deadline_at: string | null;
   readonly parent_id: string | null;
   readonly root_id: string | null;
-  readonly result: unknown;
+  /** Absent for a caller that can't read results through `task`: an administrator alone. */
+  readonly result?: unknown;
+  readonly result_bytes: number | null;
   readonly error: unknown;
   readonly payload_bytes: number;
   readonly wait: { kind: string; name: string; topic: string | null; children: number | null; mode: string | null; deadline_at: string | null; since: string } | null;
   readonly attempts: Attempt[];
-  readonly checkpoints: number;
+  readonly checkpoints: { count: number; capped: boolean };
   readonly audit: Array<{ at: string; actor: string; on_behalf_of: string | null; action: string; details: unknown }>;
 }
 
@@ -118,7 +121,11 @@ export const tasksShow: CommandSpec<Ctx> = {
   path: ['tasks', 'show'],
   summary: 'one task in detail: state, timing, lease, wait, attempts, result or error, audit',
   args: [{ name: 'task-id', help: 'the task\'s id' }],
-  details: 'The payload isn\'t shown, only its size. Exit 6 when the task doesn\'t exist (or retention deleted it).',
+  details: [
+    'The payload isn\'t shown, only its size. The result is shown to a role mapped to observer or producer, the roles',
+    'that read it through `task`; an administrator alone sees its size. Errors and audit entries are shown to both.',
+    'Exit 6 when the task doesn\'t exist (or retention deleted it).',
+  ].join('\n'),
   async run(ctx) {
     const id = ctx.uuid(0);
     const db = await ctx.db();
@@ -145,8 +152,12 @@ export const tasksShow: CommandSpec<Ctx> = {
       lines.push(['waiting', `for ${what} (${w.name}) since ${time(w.since)}${w.deadline_at ? `, until ${time(w.deadline_at)}` : ''}`]);
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
-    lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', task.checkpoints > 10_000 ? '10,000+' : int(task.checkpoints)]);
-    if (task.result !== null) lines.push(['result', excerpt(task.result)]);
+    lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);
+    if (!('result' in task)) {
+      if (task.result_bytes !== null) lines.push(['result', `${int(task.result_bytes)} bytes (not shown: the observer or producer role shows results)`]);
+    } else if (task.result !== null) {
+      lines.push(['result', excerpt(task.result)]);
+    }
     if (task.error !== null) lines.push(['error', excerpt(task.error)]);
     const width = Math.max(...lines.map(([k]) => k.length)) + 2;
     ctx.out(lines.map(([k, v]) => `${`${k}:`.padEnd(width)}${v}`).join('\n'));

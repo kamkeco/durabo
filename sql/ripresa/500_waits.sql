@@ -430,7 +430,8 @@ begin
 end $$;
 
 -- Per-task bounds (contract section "Waits, mailboxes and child workflows (E06)"), checked at
--- send and spawn: RP003 once p_count, counted up to the bound, has reached p_max. Per queue:
+-- send and spawn: RP003 once p_count, counted up to the bound, has reached p_max, naming the bound
+-- (the queue setting) in the error's CONSTRAINT field, where SDKs read it. Per queue:
 -- max_task_messages, unconsumed messages per task, and max_task_children, children per task that
 -- aren't final; continue_as_new bounds a long-lived workflow.
 alter table ripresa.queues
@@ -447,7 +448,7 @@ begin
   if p_count >= p_max then
     raise exception 'task %: at most % % per task', p_task_id, p_max,
       case p_what when 'messages' then 'unconsumed messages' else 'children that aren''t final' end
-      using errcode = 'RP003',
+      using errcode = 'RP003', constraint = 'max_task_' || p_what,
             hint = 'Raise the queue''s max_task_' || p_what || ', or bound the workflow with continue_as_new.';
   end if;
 end $$;

@@ -1,6 +1,6 @@
 # ADR 0010 · Finished tasks partitioned by expiry, dropped by the owner's maintenance loop
 
-**Status:** proposed (E17 design round) · **Date:** 2026-10-29 · **Epic:** E17 · **Supersedes:** the
+**Status:** proposed (E17 design round), changes required by its review: being revised on `ws/e17-design` (epics/STATUS.md, "E17's design, decided after its review") · **Date:** 2026-10-29 · **Epic:** E17 · **Supersedes:** the
 retention part of [ADR 0006](0006-history-layout.md) (its last decision bullet); the rest of 0006
 stands
 

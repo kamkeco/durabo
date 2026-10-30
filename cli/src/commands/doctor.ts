@@ -28,7 +28,7 @@ export const doctor: CommandSpec<Ctx> = {
     const checks: CheckResult[] = [checkVersion(facts), await checkEngine(db, facts), await checkPrivileges(db, facts)];
     const other = await ctx.open({ applicationName: 'ripresa-cli-doctor' });
     checks.push(await checkListen(db, other));
-    checks.push(await checkPooler(db, facts));
+    checks.push(await checkPooler(db, other, facts));
     checks.push(await checkTick(db, facts));
     checks.push(await checkQuarantine(db, facts));
     checks.push(await checkVersions(db, facts));
