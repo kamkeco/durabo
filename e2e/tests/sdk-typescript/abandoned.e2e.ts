@@ -197,6 +197,35 @@ test.describe('typescript sdk: aborted and abandoned work', () => {
     expect(existsSync(`${marker}.late`)).toBe(false);
   });
 
+  test("the App's logger is user code too: one spinning on an idle producer connection's failure while an outcome is written ends the process before a takeover", { timeout: 120_000 }, async ({ db, fx, network, typescript }) => {
+    // Re-review 6, S1: the app's producer pool logged that failure untracked, so the lease thread
+    // saw no user code: it kept the process up while the logger ran on past the lease.
+    const proxy = await network.proxy();
+    const dir = mkdtempSync(join(tmpdir(), 'ripresa-app-logger-'));
+    const [marker, go] = [join(dir, 'started'), join(dir, 'go')];
+    const spin = JSON.stringify({ match: 'an idle producer connection failed', ms: 12_000, marker });
+    // The worker has no logger of its own: it uses the app's (connect's `logger`), as the producer pool does.
+    const a = await typescript.worker(stuck(4000), { name: 'ts-app-logger', env: { RIPRESA_DSN: proxy.url, E2E_APP_SPIN_LOG: spin } });
+    const id = await enqueue(db, 'stuck', 'producer_then_wait', { go });
+    await waitForEffect(fx, id, 'handler', { phase: 'start', attempt: 1 });
+    // The handler returns once its outcome can't be written (blackholed), then every connection is
+    // reset: the producer pool's idle one fails, and the app's logger spins on its record.
+    proxy.blackhole();
+    writeFileSync(go, 'go');
+    await waitForEffect(fx, id, 'handler', { phase: 'returning', attempt: 1 });
+    await sleep(200);
+    proxy.reset();
+    await expect.poll(() => existsSync(marker), { timeout: 10_000, interval: 20 }).toBe(true);
+
+    await expectStuckExit(a, /lease not renewed for \S+ s and its handler still runs after the abort; exiting the process with status 70/);
+    expect(existsSync(`${marker}.late`)).toBe(false);
+    proxy.pass();
+    await typescript.worker(stuck(HEALTHY_LEASE), { name: 'ts-healthy' });
+    await expect.poll(() => taskState(db, id), { timeout: 40_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 'handler/start@1': 1, 'handler/returning@1': 1, 'handler/start@2': 1 });
+    expect(await attempts(db, id)).toEqual([{ epoch: 1, outcome: 'lost' }, { epoch: 2, outcome: 'succeeded' }]);
+  });
+
   test("with stuckHandler 'warn', a handler running on after its suspension is only logged", { timeout: 120_000 }, async ({ db, fx, typescript }) => {
     const a = await typescript.worker(stuck(20_000, '--stuck', 'warn'), { name: 'ts-warned' });
     const id = await enqueue(db, 'stuck', 'sleepless', { ms: 1_800 });

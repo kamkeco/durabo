@@ -9,9 +9,15 @@ import { types } from 'node:util';
 
 import pg from 'pg';
 
-import { connect, type Context, NonRetryableError, registerError, rethrowControlFlow, StepError } from '../../../sdk/typescript/src/index.ts';
+import { connect, ConsoleLogger, type Context, NonRetryableError, registerError, rethrowControlFlow, StepError } from '../../../sdk/typescript/src/index.ts';
+import { type SpinSpec, spinningWrite } from './spin.ts';
 
-export const app = connect();
+// E2E_APP_SPIN_LOG={"match": text, "ms": n, "marker": path} gives the app (connect's `logger`, which
+// a worker without a logger of its own uses too) a ConsoleLogger whose write runs spinThenLate on the
+// first record containing `match`.
+const appSpin = process.env.E2E_APP_SPIN_LOG;
+
+export const app = connect(appSpin ? { logger: new ConsoleLogger({ write: spinningWrite(JSON.parse(appSpin) as SpinSpec) }) } : {});
 
 const FX_URL = process.env.FX_URL ?? app.url;
 const fxPool = new pg.Pool({ connectionString: FX_URL, max: 4, application_name: 'ripresa-ts-fx' });

@@ -17,7 +17,7 @@ import {
 } from './errors.ts';
 import { Leases } from './lease.ts';
 import { exitMarginMs, monoUs, type Reason, type StuckHandler } from './lease-shared.ts';
-import { childLogger, describe, type Logger, userLogger } from './log.ts';
+import { addUserCodeHook, asUserCode, childLogger, describe, type Logger, userLogger } from './log.ts';
 import { checkProtocol } from './migrate.ts';
 import { checkInt, checkLease, checkName, encodeJson, MAX_BATCH, MAX_ERROR_BYTES } from './profile.ts';
 import { acknowledged, errorObject, Run, type Runtime, storedType } from './run.ts';
@@ -116,7 +116,7 @@ export class Worker implements Runtime {
     this.stuckHandler = options.stuckHandler ?? 'exit';
     if (this.stuckHandler !== 'exit' && this.stuckHandler !== 'warn') throw new ValueProfileError('stuckHandler', 'must be exit or warn');
     this.debugValues = options.debugValues === true;
-    this.logger = userLogger(childLogger(options.logger ?? app.logger, 'worker'), (log) => this.#asUserCode(log));
+    this.logger = userLogger(childLogger(options.logger ?? app.logger, 'worker'), asUserCode);
     this.#handleSignals = options.handleSignals ?? true;
     this.#caps = [...app.tasks.values()].map((t) => ({ task: t.name, version: t.version }));
     if (this.#caps.length < 1 || this.#caps.length > MAX_BATCH) {
@@ -150,6 +150,7 @@ export class Worker implements Runtime {
     const onSignal = (): void => this.stop();
     let ticker: Promise<void> | undefined;
     const poller = setInterval(() => this.#pollLeases(), 100);
+    const unhook = addUserCodeHook((log) => this.#asUserCode(log)); // every logger of the process is user code
     try {
       checkProtocol((await this.fetch<{ min: number; max: number }>(PROTOCOL_RANGE, []))[0]);
       const info = { queues: this.queues, capabilities: this.#caps, sdk: `${SDK_NAME}/${SDK_VERSION}`, host: truncate(hostname() || 'unknown', 255), pid: process.pid };
@@ -175,7 +176,11 @@ export class Worker implements Runtime {
       await this.#claimLoop();
     } finally {
       clearInterval(poller);
-      await this.#shutdown(ticker);
+      try {
+        await this.#shutdown(ticker);
+      } finally {
+        unhook();
+      }
       process.off('SIGTERM', onSignal);
       process.off('SIGINT', onSignal);
     }
@@ -591,11 +596,13 @@ export class Worker implements Runtime {
   }
 
   /**
-   * Runs the logger (user code: STATUS, user callbacks are user code). It holds up every run while
-   * it runs, so it counts as running for each attempt whose lease this worker still holds by its
-   * local deadline, like a step function: one still running at that deadline ends the process (70),
-   * and none of those attempts' outcomes is written meanwhile. A record made once an attempt's lease
-   * is lost, let go or past that deadline only reports the past: it isn't counted for that attempt.
+   * Runs a call of the application's logger, from this worker or from anything else in the process
+   * (log.ts asUserCode: an App's producer pool, migrate, another worker), as user code (STATUS, user
+   * callbacks are user code). It holds up every run while it runs, so it counts as running for each
+   * attempt whose lease this worker still holds by its local deadline, like a step function: one
+   * still running at that deadline ends the process (70), and none of those attempts' outcomes is
+   * written meanwhile. A record made once an attempt's lease is lost, let go or past that deadline
+   * only reports the past: it isn't counted for that attempt.
    */
   #asUserCode(log: () => void): void {
     const runs: Run[] = [];

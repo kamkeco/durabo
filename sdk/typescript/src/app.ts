@@ -6,7 +6,7 @@ import { clientConfig, producerLimits, resolveUrl } from './conn.ts';
 import type { Context } from './context.ts';
 import { RipresaError, ResultTimeoutError, TaskCancelledError, TaskFailedError, ValueProfileError } from './errors.ts';
 import { borrowed, owned } from './dberrors.ts';
-import { childLogger, ConsoleLogger, describe, type Logger } from './log.ts';
+import { asUserCode, childLogger, ConsoleLogger, describe, type Logger, userLogger } from './log.ts';
 import { migrate, type MigrateOptions } from './migrate.ts';
 import {
   checkDuration, checkHeaders, checkInt, checkName, checkText, checkTimestamp, encodeJson, type JsonValue, MAX_BATCH,
@@ -175,6 +175,12 @@ export class App {
   readonly pgConfig: Omit<pg.ClientConfig, 'connectionString'>;
   readonly tasks = new Map<string, TaskHandle<never, unknown>>();
   readonly #poolSize: number;
+  /**
+   * The logger as the App calls it (the producer pool, migrate): user code, like a worker's (STATUS,
+   * user callbacks are user code). In a worker process it counts as running work for every attempt
+   * the workers hold, so a blocking one can't hold a task past its lease (log.ts asUserCode).
+   */
+  readonly #log: Logger;
   #pool: pg.Pool | undefined;
 
   constructor(options: AppOptions | string = {}) {
@@ -183,12 +189,13 @@ export class App {
     this.logger = opts.logger ?? new ConsoleLogger();
     this.pgConfig = opts.pg ?? {};
     this.#poolSize = checkInt('poolSize', opts.poolSize ?? 4, 1, 100);
+    this.#log = userLogger(childLogger(this.logger, 'client'), asUserCode);
   }
 
   /** The producer pool, opened on first use. */
   get pool(): pg.Pool {
     if (this.#pool === undefined) {
-      const log = childLogger(this.logger, 'client');
+      const log = this.#log;
       const pool = new pg.Pool({ ...clientConfig(this.url, producerLimits(), 'ripresa-client'), ...this.pgConfig, max: this.#poolSize });
       pool.on('error', (err) => log.warn(`an idle producer connection failed; it will be replaced: ${describe(err)}`));
       this.#pool = pool;
@@ -215,7 +222,7 @@ export class App {
     await client.connect();
     try {
       const installed = await owned(() => migrate(client, options)); // one transaction, rerun whole
-      childLogger(this.logger, 'client').info(installed ? 'installed the Ripresa engine' : 'the Ripresa engine is installed and compatible');
+      this.#log.info(installed ? 'installed the Ripresa engine' : 'the Ripresa engine is installed and compatible');
       return installed;
     } finally {
       await client.end().catch(() => undefined);

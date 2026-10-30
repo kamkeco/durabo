@@ -152,11 +152,13 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   quarantine reason, and of a registered error class while a replay rebuilds it. Each counts as
   running until it returns or its promise settles. So do the listeners you add to the handler's or a
   step's `AbortSignal` while the SDK fires them (whenever it aborts, even once nothing else of the
-  attempt runs), and the worker's `logger` while it's called: it holds up every attempt, so it counts
-  for each one whose lease the worker still holds by its local deadline (a record made after that
-  only reports the past). A logger that throws loses that record and can't break the worker. The
-  task isn't completed, failed or handed back while any of these runs, and its lease slot isn't
-  reused.
+  attempt runs), and the application's logger while the SDK calls it: the worker's `logger`, and the
+  App's (`connect({ logger })`) when its producer pool reports an idle connection's failure or
+  `migrate` reports the install. A call holds up every attempt in the process, so it counts for each
+  one whose lease a running worker of the process still holds by its local deadline (a record made
+  after that only reports the past). A logger that throws loses that record and can't break the
+  worker. The task isn't completed, failed or handed back while any of these runs, and its lease slot
+  isn't reused.
 - **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
   abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
   calls and new step attempts throw it), stop renewing the lease for it, and are written once it
