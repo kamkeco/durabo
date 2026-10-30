@@ -1,0 +1,35 @@
+{
+  "scenario": "codec/integers-out-of-range",
+  "tasks": {
+    "t-plus": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-minus": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-huge": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-exponent": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-overflow": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-nested": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

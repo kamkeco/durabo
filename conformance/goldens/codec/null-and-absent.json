@@ -1,0 +1,36 @@
+{
+  "scenario": "codec/null-and-absent",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "payload": {"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0},
+      "result": {"copy":{"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0},"nothing":null},
+      "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},
+      "attempts": [
+        {"attempt":1,"outcome":"lost","error":{"message":"the lease expired before the attempt finished","type":"lease_expired"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"nothing","value":{"ok":null},"attempt":1},
+        {"seq":1,"kind":"step","name":"copy","value":{"ok":{"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0}},"attempt":2}
+      ],
+      "effects": [
+        {"step":"nothing","op":0,"attempt":1},
+        {"step":"copy","op":1,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"nothing","seq":0,"value":{"ok":null}},"result":"stored"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"copy","seq":1,"value":{"ok":{"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0}}},"result":"stored"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"copy":{"empty_array":[],"empty_object":{},"empty_string":"","false":false,"list":[null,{"x":null}],"present_null":null,"zero":0},"nothing":null}},"result":"ok"}
+      ]
+    }
+  }
+}

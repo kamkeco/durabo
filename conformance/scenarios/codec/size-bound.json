@@ -1,0 +1,50 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/size-bound",
+  "title": "a payload, a step value and a result exactly at the profile's 1 MiB go through and come back unchanged; a byte more is refused",
+  "description": "The bound is on jsonb's own text rendering (contract section 4): a string of N ASCII characters is N + 2 bytes, and a step's envelope {\"ok\": ...} adds 8 more. At the bound, the payload, the step's value and the result (the payload echoed) are accepted and round-trip exactly through the SDK's codec, so an SDK may not refuse a value the engine accepts. A byte over, the payload is refused at enqueue (value_profile, and no task exists), and a step value or a result fails its task as non-retryable with value_profile (OI-12).",
+  "guarantees": ["codec", "T21"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "echo": [
+      { "op": "step", "name": "big", "returns": { "$repeat": { "text": "y", "times": 1048566 } } },
+      { "op": "complete", "echo": "payload" }
+    ],
+    "big-step": [
+      { "op": "step", "name": "too-big", "returns": { "$repeat": { "text": "y", "times": 1048567 } } },
+      { "op": "complete", "result": "unreached" }
+    ],
+    "big-result": [
+      { "op": "complete", "result": { "$repeat": { "text": "z", "times": 1048575 } } }
+    ]
+  },
+  "tasks": {
+    "t-at": { "queue": "q", "task": "echo", "payload": { "$repeat": { "text": "x", "times": 1048574 } } },
+    "t-over": { "queue": "q", "task": "echo", "payload": { "$repeat": { "text": "x", "times": 1048575 } } },
+    "t-step-over": { "queue": "q", "task": "big-step", "payload": null },
+    "t-result-over": { "queue": "q", "task": "big-result", "payload": null }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-at" },
+    { "do": "enqueue", "task": "t-over", "expect": { "rejected": "value_profile" } },
+    { "do": "enqueue", "task": "t-step-over" },
+    { "do": "enqueue", "task": "t-result-over" },
+    { "do": "await_state", "task": "t-at", "state": "succeeded" },
+    { "do": "await_state", "task": "t-step-over", "state": "failed" },
+    { "do": "await_state", "task": "t-result-over", "state": "failed" }
+  ],
+  "expect": {
+    "t-at": {
+      "state": "succeeded",
+      "payload": { "$repeat": { "text": "x", "times": 1048574 } },
+      "result": { "$repeat": { "text": "x", "times": 1048574 } },
+      "attempts": ["succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "step", "name": "big", "value": { "ok": { "$repeat": { "text": "y", "times": 1048566 } } } }]
+    },
+    "t-over": { "state": "never enqueued" },
+    "t-step-over": { "state": "failed", "error": { "type": "value_profile" }, "attempts": ["failed"], "checkpoints": [] },
+    "t-result-over": { "state": "failed", "error": { "type": "value_profile" }, "attempts": ["failed"] }
+  }
+}

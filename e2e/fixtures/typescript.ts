@@ -1,10 +1,8 @@
-// The `typescript` fixture: what's specific to the TypeScript SDK on top of `procs`. It makes sure the
-// SDK's dependencies are installed (`npm ci` in sdk/typescript on first use), and builds the command
+// The `typescript` fixture: what's specific to the TypeScript SDK on top of `procs`. It checks that the
+// SDK's dependencies are installed (scripts/e2e.sh installs them in sdk/typescript), and builds the command
 // (this Node, which runs the TypeScript sources directly through type stripping) and the environment
 // (RIPRESA_DSN for the SDK, FX_URL for the side-effect ledger) for the scripts in
 // e2e/workers/typescript. Process control, logs and cleanup are the `procs` fixture's.
-
-import { execFileSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -20,13 +18,24 @@ const SCRIPTS_DIR = join(REPO_ROOT, 'e2e', 'workers', 'typescript');
 
 let depsReady = false;
 
-/** Installs sdk/typescript's dependencies once per run, when they're missing or stale. */
+/**
+ * Checks once per run that sdk/typescript's dependencies are a complete, current install. scripts/e2e.sh
+ * installs them before the test workers start: workers installing them at the same time corrupt
+ * node_modules. npm writes node_modules/.package-lock.json only once an install completes, so a
+ * partial or interrupted install has none, or lacks `pg`.
+ */
 function ensureDeps(): void {
   if (depsReady) return;
   const modules = join(SDK_DIR, 'node_modules');
-  const lock = join(SDK_DIR, 'package-lock.json');
-  if (!existsSync(modules) || statSync(lock).mtimeMs > statSync(modules).mtimeMs) {
-    execFileSync('npm', ['ci', '--no-audit', '--no-fund', '--silent'], { cwd: SDK_DIR, stdio: 'pipe' });
+  const installed = join(modules, '.package-lock.json');
+  if (
+    !existsSync(installed) ||
+    !existsSync(join(modules, 'pg', 'package.json')) ||
+    statSync(join(SDK_DIR, 'package-lock.json')).mtimeMs > statSync(installed).mtimeMs
+  ) {
+    throw new Error(
+      "sdk/typescript's dependencies are missing, incomplete or stale: run the suite with scripts/e2e.sh, which installs them before the test workers start (or run `npm ci` in sdk/typescript)",
+    );
   }
   depsReady = true;
 }

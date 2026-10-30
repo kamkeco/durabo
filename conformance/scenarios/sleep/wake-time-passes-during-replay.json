@@ -1,0 +1,143 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "sleep/wake-time-passes-during-replay",
+  "title": "a replayed sleep whose wake time passes between the claim and the repeated sleep call is answered elapsed, and the attempt goes on",
+  "description": "Claimed before its stored wake time, the replay calls sleep again; by then the database clock is at that time, so the engine answers elapsed and keeps the lease, and the steps after the sleep run in the same attempt instead of a suspension and another claim.",
+  "guarantees": [
+    "T11",
+    "T13"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": {
+          "seat": "12A"
+        }
+      },
+      {
+        "op": "sleep",
+        "name": "cool-off",
+        "delay_ms": 10000
+      },
+      {
+        "op": "step",
+        "name": "charge",
+        "returns": 4200
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t1",
+      "attempt": 1,
+      "outcome": "suspended"
+    },
+    {
+      "do": "cancel",
+      "task": "t1",
+      "expect": "cancelled"
+    },
+    {
+      "do": "resume_task",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "after_claim",
+      "attempt": 2
+    },
+    {
+      "do": "advance_clock",
+      "ms": 10000
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "result": {
+        "reserve": {
+          "seat": "12A"
+        },
+        "charge": 4200
+      },
+      "attempts": [
+        "suspended",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "step",
+          "name": "reserve",
+          "attempt": 1
+        },
+        {
+          "seq": 1,
+          "kind": "sleep",
+          "name": "cool-off",
+          "value": {
+            "wake_at": "2030-01-01T00:00:10.000000Z"
+          },
+          "attempt": 1
+        },
+        {
+          "seq": 2,
+          "kind": "step",
+          "name": "charge",
+          "attempt": 2
+        }
+      ],
+      "effects": {
+        "reserve": 1,
+        "charge": 1
+      }
+    }
+  }
+}

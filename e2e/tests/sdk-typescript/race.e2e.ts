@@ -1,10 +1,10 @@
 // ctx.race in the TypeScript SDK: the winner is decided once and checkpointed as `ripresa:race`, so
 // a replay, where every recorded call resolves at once, waits for the same winner.
 
-import { expect, type TestDb, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState } from './support.ts';
+import { expect, type TestDb } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, test } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '2000', '--concurrency', '4', '--poll', '100'];
+const WORKER = ['--queues', 'flow', '--lease', '10000', '--concurrency', '4', '--poll', '100'];
 
 async function history(db: TestDb, id: string): Promise<unknown[]> {
   const rows = await db.query<{ seq: number; kind: string; name: string; value: unknown }>(
