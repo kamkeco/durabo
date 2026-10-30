@@ -49,6 +49,14 @@ SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
 # Transactional steps (E08): on the connection that runs the step's SQL, inside its transaction:
 # its id first, before the step's code runs, then the checkpoint, after it.
 CURRENT_XACT: Final = "select pg_current_xact_id()::text as xact_id"
+# Waits, mailboxes and child workflows (E06): lease-owned, fenced as (task, epoch, token, seq, name, ...).
+SPAWN: Final = "select * from ripresa_v1.spawn(%s, %s, %s, %s, %s, %s, %s, %s)"
+SEND_DURABLE: Final = "select * from ripresa_v1.send(%s, %s, %s, %s, %s, %s, %s, %s)"
+RECEIVE: Final = "select * from ripresa_v1.receive(%s, %s, %s, %s, %s, %s, %s)"
+WAIT_TASKS: Final = "select * from ripresa_v1.wait_tasks(%s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s)"
+WAIT_RESULTS: Final = "select * from ripresa_v1.wait_results(%s, %s, %s, %s)"
+CONTINUE_AS_NEW: Final = "select * from ripresa_v1.continue_as_new(%s, %s, %s, %s, %s)"
+SEND: Final = "select * from ripresa_v1.send(%s, %s, %s)"  # the producer's, from outside any workflow
 TRANSACTION_CHECKPOINT: Final = "select * from ripresa_v1.transaction_checkpoint(%s, %s, %s, %s, %s, %s, %s::xid8)"
 ENGINE_DATABASE: Final = "select id, database from ripresa_v1.engine_database()"
 # Wake-ups (E07): the shards come from the engine, on the pool; the wake_* calls run on the listener

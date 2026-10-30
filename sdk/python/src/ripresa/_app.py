@@ -30,9 +30,10 @@ from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
-from ._profile import MAX_BATCH, RetryPolicy
-from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
+from ._profile import MAX_BATCH, RetryPolicy, check_text
+from ._sql import CANCEL, ENQUEUE_MANY, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._waits import SendResult, message_json, target_json
 from ._work import untracked
 
 if TYPE_CHECKING:
@@ -186,6 +187,20 @@ class App:
             TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
         ]
 
+    async def send(
+        self, target: Any, topic: str, payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None
+    ) -> SendResult:
+        """Sends a message on ``topic`` to a task's mailbox from outside any workflow (a webhook, an
+        API handler, another service). ``target`` is a task id, a task reference or a ``Child``, or
+        ``{"queue": ..., "idempotency_key": ...}``, the task holding that key. Returns what the send
+        did, ``delivered`` (it woke the task's waiting receive), ``queued``, ``finished`` (the task is
+        final: nothing is stored) or ``not_found``, and the task it reached. The payload must fit the
+        value profile inside its outcome envelope (1,048,545 bytes, 63 levels). With ``conn`` it runs
+        inside your open transaction: rolling it back unsends the message. ``TaskBound`` (RP003) when
+        the task holds its queue's bound of unconsumed messages."""
+        args = _send_args(target, topic, payload)
+        return _sent(await self._rows(SEND, args, conn))
+
     async def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         """Cancels a task: at once unless it's running, when its handler is asked to stop."""
         return cast("CancelOutcome", first((await self._rows(CANCEL, (_uuid(task_id),)))[0]))
@@ -299,6 +314,10 @@ class SyncApp:
             for i, row in enumerate(rows)
         ]
 
+    def send(self, target: Any, topic: str, payload: Any, *, conn: psycopg.Connection[Any] | None = None) -> SendResult:
+        """Sends a message to a task's mailbox; see ``App.send``."""
+        return _sent(self._rows(SEND, _send_args(target, topic, payload), conn))
+
     def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         return cast("CancelOutcome", first(self._rows(CANCEL, (_uuid(task_id),))[0]))
 
@@ -331,6 +350,19 @@ class SyncApp:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _send_args(target: Any, topic: str, payload: Any) -> tuple[Any, ...]:
+    """The producer's send's target, topic and payload, checked as the engine would (E06 rule 2)."""
+    to = target_json(target)
+    check_text("topic", topic, 255)
+    return (Jsonb(to), topic, Jsonb(message_json("payload", payload)))
+
+
+def _sent(rows: list[dict[str, Any]]) -> SendResult:
+    row = rows[0] if rows else {}
+    task_id = row.get("task_id")
+    return SendResult(task_id if isinstance(task_id, uuid.UUID) else None, row.get("status", "not_found"))
 
 
 def _found_ended(conn: psycopg.Connection[Any] | psycopg.AsyncConnection[Any]) -> bool:

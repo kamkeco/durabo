@@ -705,13 +705,16 @@ class Worker:
                 if task.is_async:
                     entry = _enter_async(run, task, Context(run), claimed.payload)
                     handler: asyncio.Future[Returned] = _create(lease, entry)
+                    handler.add_done_callback(run.settled)
                     slot.handler = handler
                     returned = await handler
                 else:
                     sync_ctx = SyncContext(run, loop)
                     entry_sync = functools.partial(_enter_sync, run, task, sync_ctx, claimed.payload)
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
-                    returned = await loop.run_in_executor(self._executor, call)
+                    job = loop.run_in_executor(self._executor, call)
+                    job.add_done_callback(run.settled)
+                    returned = await job
                 run.check()
                 # The handler has settled. What it started and still runs is aborted: it ends
                 # before the history is checked and the outcome written.

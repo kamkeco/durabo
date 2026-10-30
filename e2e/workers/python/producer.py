@@ -9,6 +9,8 @@ producer.py decoding_debug   the same with debug_values: PostgreSQL's messages
 producer.py versions    timestamps from other SDKs, a step, a sleep and a typed result (any Python)
 producer.py hooks       a worker on the application's loop gives its executor and SIGTERM handler back
 producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
+producer.py send TASK TOPIC PAYLOAD...   app.send: one in a transaction rolled back, then each
+                        payload (the first with the async API, the others with app.sync)
 """
 
 from __future__ import annotations
@@ -418,10 +420,43 @@ def migrate_retry(dsn: str, mode: str) -> int:
     return 0
 
 
+def _send_result(sent: ripresa.SendResult) -> dict[str, Any]:
+    return {"task_id": None if sent.task_id is None else str(sent.task_id), "delivery": sent.delivery}
+
+
+def _send_error(exc: Exception) -> dict[str, Any]:
+    return {"name": type(exc).__name__, "bound": getattr(exc, "bound", None), "message": str(exc)}
+
+
+async def send(task: str, topic: str, payloads: list[str]) -> dict[str, Any]:
+    """E06's producer send (rule 12): inside the caller's transaction, rolled back (the message is
+    unsent), then each payload for real, the first with the async API, the others with app.sync."""
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+        rolled_back = _send_result(await app.send(task, topic, json.loads(payloads[0]), conn=conn))
+        await conn.rollback()
+    results: list[dict[str, Any]] = []
+    for i, payload in enumerate(payloads):
+        try:
+            if i == 0:
+                sent = await app.send({"task_id": task}, topic, json.loads(payload))
+            else:
+                sent = await asyncio.to_thread(app.sync.send, task, topic, json.loads(payload))
+            results.append(_send_result(sent))
+        except ripresa.RipresaError as exc:
+            results.append(_send_error(exc))
+    await app.close()
+    if len(payloads) > 1:
+        app.sync.close()
+    return {"rolled_back": rolled_back, "results": results}
+
+
 def main() -> int:
     command = sys.argv[1]
     if command == "migrate":
         return migrate(sys.argv[2])
+    if command == "send":
+        print(json.dumps(asyncio.run(send(sys.argv[2], sys.argv[3], sys.argv[4:]))))
+        return 0
     if command == "migrate_retry":
         return migrate_retry(sys.argv[2], sys.argv[3])
     scenarios = {

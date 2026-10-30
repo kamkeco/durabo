@@ -17,25 +17,58 @@ import logging
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Any, NamedTuple, NoReturn, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import psycopg
 from psycopg import IsolationLevel
+from psycopg.types.json import Jsonb
 
 from ._codec import JSON, callable_result_type, decode, encode
 from ._conn import log
-from ._errors import CodecError, NonRetryable, RipresaError, StepTimeout, ValueProfileError, WorkerStopping
+from ._errors import (
+    CodecError,
+    NonRetryable,
+    RipresaError,
+    StepTimeout,
+    ValueProfileError,
+    WaitCancelled,
+    WorkerStopping,
+)
 from ._failure import describe
 from ._lease import Work
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
+from ._sql import RECEIVE, SEND_DURABLE, SPAWN, WAIT_TASKS
 from ._stepfail import deliver, rebuild
 from ._transaction import Isolation, guarded, isolation_level, transact_sync
+from ._waits import (
+    AllDone,
+    Child,
+    ChildOutcome,
+    FirstDone,
+    Received,
+    SendResult,
+    SpawnRequest,
+    TimedOut,
+    child_ids,
+    child_outcome,
+    child_wait,
+    message_json,
+    spawn_request,
+    stored_child,
+    stored_send,
+    target_json,
+    wait_outcome,
+)
 from ._work import adopt, current, enter
 
+if TYPE_CHECKING:
+    from ._task import Task
+
 T = TypeVar("T")
+R = TypeVar("R")
 wlog = log.getChild("worker")
 _NOT_RETRIED = (NonRetryable, ValueProfileError, CodecError)
 # The step whose function runs in this context: its run, number and name.
@@ -109,6 +142,12 @@ class _Base:
         return self._run.claimed.failures
 
     @property
+    def run(self) -> int:
+        """The task's run: 1, and one more each time it continues as new (``continue_as_new``).
+        Retries, lost leases and ``resume`` keep it."""
+        return self._run.claimed.run
+
+    @property
     def headers(self) -> dict[str, str]:
         headers = self._run.claimed.headers
         return dict(cast("dict[str, str]", headers)) if isinstance(headers, dict) else {}
@@ -127,8 +166,11 @@ class _Base:
 
     def idempotency_key(self, step: str) -> str:
         """The key to pass to a payment, email or any other external API that deduplicates by key,
-        for the side effect of step ``step``: ``{task_id}:{seq}:{step}``, where ``seq`` is the step's
-        sequence number. It is the same in every attempt of the task (the step's sequence number
+        for the side effect of step ``step``: ``{task_id}:{seq}:{step}`` in the task's first run and
+        ``{task_id}:r{run}:{seq}:{step}`` from its second (core contract, section 6, item 20), where
+        ``seq`` is the step's sequence number and ``run`` the task's (``ctx.run``): a run after
+        ``continue_as_new`` numbers its calls from 0 again, and never gets an earlier run's key. It
+        is the same in every attempt of the task (the step's sequence number
         follows program order) and in the step's function and its ``reconcile`` function alike,
         and differs between repeated steps of the same name, so a retried attempt asks the API for
         the effect it may already have made instead of making it twice. Inside the step's function
@@ -141,7 +183,8 @@ class _Base:
         current = _current_step.get()
         inside = current is not None and current[0] is self._run and current[2] == step
         seq = current[1] if current is not None and inside else self._run.seq
-        return f"{self.task_id}:{seq}:{step}"
+        run = self._run.claimed.run
+        return f"{self.task_id}:r{run}:{seq}:{step}" if run > 1 else f"{self.task_id}:{seq}:{step}"
 
     def _outside_step(self, what: str) -> None:
         """Durable calls belong to the handler: one made inside a step's function is refused before
@@ -198,6 +241,156 @@ class _Base:
             self.task_id, name, attempt, max_attempts, describe(exc), delay,
         )  # fmt: skip
         return delay
+
+    # -- waits, mailboxes and child workflows (E06): the calls' bodies, on the worker's loop -------
+
+    def _wait_args(self, timeout: float | timedelta | None) -> int | None:
+        return None if timeout is None else duration_ms("timeout", timeout)
+
+    async def _spawn(self, seq: int, name: str, request: SpawnRequest) -> Child[Any]:
+        run = self._run
+        found = await run.lookup(seq, "spawn", name)
+        if found is None:
+            args = (request.task, Jsonb(request.payload), Jsonb(request.options))
+            row = await run.op(SPAWN, args, seq, "spawn", name)
+            return Child(row["child_id"], bool(row["created"]), request.result_type)
+        stored = stored_child(found.value)
+        if stored is None:
+            not_spawn = CodecError('not {"task_id": a task id, "created": a boolean}')
+            await run.undecodable(f"checkpoint {seq} (spawn {name!r})", not_spawn)
+        return Child(stored[0], stored[1], request.result_type)
+
+    async def _send(self, seq: int, name: str, target: JSON, topic: str, body: JSON) -> SendResult:
+        run = self._run
+        found = await run.lookup(seq, "send", name)
+        if found is not None:
+            value = found.value
+        else:
+            value = (await run.op(SEND_DURABLE, (Jsonb(target), topic, Jsonb(body)), seq, "send", name)).get("value")
+        result = stored_send(value)
+        if result is None:
+            not_send = CodecError('not {"task_id": a task id or null, "delivery": a delivery status}')
+            await run.undecodable(f"checkpoint {seq} (send {name!r})", not_send)
+        return result
+
+    async def _receive(
+        self, seq: int, name: str, topic: str, timeout_ms: int | None, returns: Any, line: frozenset[Work] | None
+    ) -> Received[Any] | TimedOut:
+        run = self._run
+        found = await run.lookup(seq, "receive", name)
+        if found is not None:
+            stored = found.value
+        else:
+            stored = await run.wait(
+                RECEIVE, (topic, timeout_ms), seq, "receive", name, _line() if line is None else line
+            )
+        got, value = await self._outcome(seq, "receive", name, stored, timeout_ms)
+        if not got:
+            return TimedOut()
+        if returns is not None:
+            try:
+                value = decode(value, returns, f"receive {name!r}")
+            except CodecError as exc:
+                await run.undecodable(f"checkpoint {seq} (receive {name!r})", exc)
+        return Received(value)
+
+    async def _wait_children(
+        self,
+        seq: int,
+        mode: str,
+        name: str,
+        children: Sequence[Child[Any]],
+        ids: list[uuid.UUID],
+        timeout_ms: int | None,
+        cancel: bool,
+        line: frozenset[Work] | None,
+    ) -> AllDone[Any] | FirstDone[Any] | TimedOut:
+        run = self._run
+        found = await run.lookup(seq, "wait", name)
+        if found is not None:
+            stored = found.value
+        else:
+            args = (ids, mode, timeout_ms, Jsonb({"cancel_on_timeout": cancel}))
+            stored = await run.wait(WAIT_TASKS, args, seq, "wait", name, _line() if line is None else line)
+        got, value = await self._outcome(seq, "wait", name, stored, timeout_ms)
+        if not got:
+            return TimedOut()
+        where = f"checkpoint {seq} (wait {name!r})"
+        what = child_wait(value)
+        if what is None:
+            not_wait = CodecError(
+                'not a child wait\'s value: {"mode": "all", "count"} or {"mode": "first", "count": 1, "index"}'
+            )
+            await run.undecodable(where, not_wait)
+        recorded, count, index = what
+
+        def differs(note: str) -> dict[str, Any]:
+            return {"kind": "wait", "name": name, "note": note}
+
+        if recorded != mode:
+            await run.diverged(
+                seq, "wait", name, differs(f"the history waited for {recorded} of its children, the code for {mode}")
+            )
+        if (mode == "all" and count != len(ids)) or (mode == "first" and index >= len(ids)):
+            recorded_as = f"{count} children" if mode == "all" else f"child {index} as the first"
+            await run.diverged(
+                seq, "wait", name, differs(f"the history recorded {recorded_as}, the code waits for {len(ids)}")
+            )
+        results = f"results of the child wait at seq {seq}"
+        rows = await run.wait_rows(seq, index - 1, count, f"wait {name!r}")
+        positions = [row.get("idx") for row in rows]
+        if positions != (list(range(count)) if mode == "all" else [index]):
+            await run.undecodable(results, CodecError(f"not {count} rows from position {index} on"))
+        outcomes: list[ChildOutcome[Any]] = []
+        for row in rows:
+            at = int(row["idx"])
+            if row.get("task_id") != ids[at]:
+                note = f"the history recorded task {row.get('task_id')} at position {at}, the code passes {ids[at]}"
+                await run.diverged(seq, "wait", name, differs(note))
+            try:
+                child = child_outcome(row, children[at].result_type)
+            except CodecError as exc:
+                await run.undecodable(results, exc)
+            if child is None:
+                await run.undecodable(
+                    results, CodecError(f"position {at} isn't a final state with its result or error")
+                )
+            outcomes.append(child)
+        return AllDone(outcomes) if mode == "all" else FirstDone(index, outcomes[0])
+
+    async def _outcome(self, seq: int, kind: str, name: str, stored: JSON, timeout_ms: int | None) -> tuple[bool, JSON]:
+        """A wait's outcome, from the engine or the history: ``(True, value)``, or ``(False, None)``
+        for a timeout; a recorded cancellation raises ``WaitCancelled`` (E06 rule 10). A timeout the
+        call didn't ask for is nondeterminism; anything else, undecodable (rule 3)."""
+        run = self._run
+        outcome = wait_outcome(stored)
+        if outcome is None:
+            not_outcome = CodecError(
+                'not a wait outcome: {"outcome": "value", "value"}, {"outcome": "timeout"} or {"outcome": "cancelled"}'
+            )
+            await run.undecodable(f"checkpoint {seq} ({kind} {name!r})", not_outcome)
+        state, value = outcome
+        if state == "cancelled":
+            raise WaitCancelled(
+                f"task {self.task_id}: {kind} {name!r} (seq {seq}) recorded the outcome cancelled: the task was"
+                " cancelled while it waited"
+            )
+        if state == "timeout" and timeout_ms is None:
+            note = "the history recorded a timeout, the code waits without one"
+            await run.diverged(seq, kind, name, {"kind": kind, "name": name, "note": note})
+        return state == "value", value
+
+    def _continue_args(
+        self, payload: object, handler_version: int | None, delay: float | timedelta | None
+    ) -> tuple[JSON, dict[str, JSON]]:
+        self._outside_step("ctx.continue_as_new")
+        plain = encode(payload, "payload")
+        options: dict[str, JSON] = {}
+        if handler_version is not None:
+            options["handler_version"] = check_int("handler_version", handler_version, 1, 2_147_483_647)
+        if delay is not None:
+            options["delay_ms"] = duration_ms("delay", delay)
+        return plain, options
 
 
 class Context(_Base):
@@ -560,6 +753,168 @@ class Context(_Base):
             await run.diverged(seq, "step", RACE, {"kind": "step", "name": RACE, "note": note})
         return await futures[index]
 
+    # -- waits, mailboxes and child workflows (E06) ---------------------------------------------
+
+    @overload
+    def spawn(
+        self, task: Task[Any, R], payload: Any, *, name: str | None = None, **options: Any
+    ) -> Coroutine[Any, Any, Child[R]]: ...
+
+    @overload
+    def spawn(
+        self, task: str, payload: Any, *, name: str | None = None, **options: Any
+    ) -> Coroutine[Any, Any, Child[Any]]: ...
+
+    def spawn(
+        self, task: Task[Any, Any] | str, payload: Any, *, name: str | None = None, **options: Any
+    ) -> Coroutine[Any, Any, Child[Any]]:
+        """Starts a child workflow: the engine creates it with this call's checkpoint in one
+        transaction, so a replay returns the same child and never makes another. ``task`` is a task
+        this application defines (its queue and handler version, its payload encoded as ``enqueue``
+        encodes it, its result type for the child's outcome) or a task's name (another application's
+        or SDK's: queue by default this task's, handler version 1 unless ``handler_version`` says).
+        ``options`` are ``enqueue``'s (``queue``, ``run_at``, ``delay``, ``priority``,
+        ``max_attempts``, ``retry``, ``idempotency_key``, ``headers``). ``name`` is the operation's
+        name in the history: the task's name by default. ``TaskBound`` (RP003) when this task already
+        has its queue's bound of children that aren't final; no durable call may follow it."""
+        self._outside_step("ctx.spawn")
+        request = spawn_request(task, payload, options)
+        name = check_text("spawn name", request.task if name is None else name, 255)
+        seq = self._run.reserve()
+        return self._run.register(self._spawn(seq, name, request), seq, f"spawn {name!r}")
+
+    def send(
+        self, target: Any, topic: str, payload: Any, *, name: str | None = None
+    ) -> Coroutine[Any, Any, SendResult]:
+        """Sends a message on ``topic`` as a durable operation: a replay doesn't send it again, and
+        returns what the first run's send did. ``target`` is a task id, a ``Child`` or a task
+        reference, or ``{"queue": ..., "idempotency_key": ...}``, the task holding that key. The
+        payload must fit the value profile inside its outcome envelope (1,048,545 bytes, 63 levels).
+        ``name``: the topic by default. ``TaskBound`` (RP003) when the target holds its queue's bound
+        of unconsumed messages; no durable call may follow it."""
+        self._outside_step("ctx.send")
+        to = target_json(target)
+        check_text("topic", topic, 255)
+        body = message_json("payload", payload)
+        name = check_text("send name", topic if name is None else name, 255)
+        seq = self._run.reserve()
+        return self._run.register(self._send(seq, name, to, topic, body), seq, f"send {name!r}")
+
+    @overload
+    def receive(
+        self, topic: str, *, name: str | None = None, timeout: None = None, returns: Any = None
+    ) -> Coroutine[Any, Any, Received[Any]]: ...
+
+    @overload
+    def receive(
+        self, topic: str, *, name: str | None = None, timeout: float | timedelta, returns: Any = None
+    ) -> Coroutine[Any, Any, Received[Any] | TimedOut]: ...
+
+    def receive(
+        self, topic: str, *, name: str | None = None, timeout: float | timedelta | None = None, returns: Any = None
+    ) -> Coroutine[Any, Any, Received[Any] | TimedOut]:
+        """Takes the oldest message on ``topic`` from this task's mailbox, or suspends the run
+        until one is sent (a suspending call, like a sleep: it aborts nothing, and the durable calls
+        made after it wait for its answer). ``timeout`` (seconds, on the database's clock from the
+        call; 0 doesn't wait) returns ``TimedOut`` when it passes first. ``returns`` decodes the
+        message's value. ``name``: the topic by default. A replay of a receive that recorded a
+        cancellation (the task was cancelled while it waited, then resumed) raises ``WaitCancelled``."""
+        self._outside_step("ctx.receive")
+        check_text("topic", topic, 255)
+        timeout_ms = self._wait_args(timeout)
+        name = check_text("receive name", topic if name is None else name, 255)
+        seq = self._run.reserve()
+        return self._run.register(
+            self._receive(seq, name, topic, timeout_ms, returns, None), seq, f"receive {name!r}", suspends=True
+        )
+
+    @overload
+    def wait_all(
+        self, children: Sequence[Child[R]], *, name: str = "wait", timeout: None = None, cancel_on_timeout: bool = True
+    ) -> Coroutine[Any, Any, AllDone[R]]: ...
+
+    @overload
+    def wait_all(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta,
+        cancel_on_timeout: bool = True,
+    ) -> Coroutine[Any, Any, AllDone[R] | TimedOut]: ...
+
+    def wait_all(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta | None = None,
+        cancel_on_timeout: bool = True,
+    ) -> Coroutine[Any, Any, AllDone[R] | TimedOut]:
+        """Waits until every child (1 to 1,000 of this task's, as ``ctx.spawn`` returned them) is
+        final, suspending the run meanwhile, like a sleep: their outcomes in the order given, each
+        recorded once, as of then. ``timeout`` returns ``TimedOut`` when it passes first, and the
+        children that aren't final are cancelled unless ``cancel_on_timeout`` is False."""
+        return self._waiting("all", "ctx.wait_all", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+
+    @overload
+    def wait_first(
+        self, children: Sequence[Child[R]], *, name: str = "wait", timeout: None = None, cancel_on_timeout: bool = True
+    ) -> Coroutine[Any, Any, FirstDone[R]]: ...
+
+    @overload
+    def wait_first(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta,
+        cancel_on_timeout: bool = True,
+    ) -> Coroutine[Any, Any, FirstDone[R] | TimedOut]: ...
+
+    def wait_first(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta | None = None,
+        cancel_on_timeout: bool = True,
+    ) -> Coroutine[Any, Any, FirstDone[R] | TimedOut]:
+        """Waits until the first of the children is final: its outcome and its index in
+        ``children``, recorded once, so a replay gets the same winner whatever the others do later.
+        See ``wait_all``."""
+        return self._waiting("first", "ctx.wait_first", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+
+    def _waiting(
+        self,
+        mode: str,
+        what: str,
+        children: Sequence[Child[Any]],
+        name: str,
+        timeout: float | timedelta | None,
+        cancel: bool,
+    ) -> Coroutine[Any, Any, AllDone[Any] | FirstDone[Any] | TimedOut]:
+        self._outside_step(what)
+        ids = child_ids(children)
+        timeout_ms = self._wait_args(timeout)
+        if not isinstance(cancel, bool):
+            raise ValueProfileError("cancel_on_timeout", "must be True or False")
+        name = check_text("wait name", name, 255)
+        seq = self._run.reserve()
+        call = self._wait_children(seq, mode, name, list(children), ids, timeout_ms, cancel, None)
+        return self._run.register(call, seq, f"wait {name!r}", suspends=True)
+
+    async def continue_as_new(
+        self, payload: Any, *, handler_version: int | None = None, delay: float | timedelta | None = None
+    ) -> NoReturn:
+        """Ends this run and starts the task again with ``payload`` and an empty history: the way to
+        bound a long-lived workflow. The attempt counts as succeeded; the task keeps its id, mailbox,
+        parent and idempotency key; the old run's open children are cancelled; ``ctx.run`` goes up by
+        one. Like an outcome, it aborts the attempt's other work and waits for it first. It takes no
+        sequence number, so it may follow a durable call that failed. Never returns."""
+        plain, options = self._continue_args(payload, handler_version, delay)
+        await self._run.continue_as_new(plain, options, _line())
+
 
 def _started(call: object) -> bool:
     return inspect.getcoroutinestate(cast("Coroutine[Any, Any, Any]", call)) != inspect.CORO_CREATED
@@ -774,6 +1129,130 @@ class SyncContext(_Base):
             self._call(self._run.suspend(seq, name, wake_at, delay_ms, _line()))
         else:
             self._call(self._run.resleep(seq, name, found, _line()))
+
+    # -- waits, mailboxes and child workflows (E06): see Context ----------------------------------
+
+    def spawn(self, task: Task[Any, R] | str, payload: Any, *, name: str | None = None, **options: Any) -> Child[R]:
+        """Starts a child workflow; see ``Context.spawn``."""
+        self._outside_step("ctx.spawn")
+        request = spawn_request(task, payload, options)
+        name = check_text("spawn name", request.task if name is None else name, 255)
+        seq = self._run.reserve()
+        with self._run.opened(seq):
+            return cast("Child[R]", self._call(self._spawn(seq, name, request)))
+
+    def send(self, target: Any, topic: str, payload: Any, *, name: str | None = None) -> SendResult:
+        """Sends a message as a durable operation; see ``Context.send``."""
+        self._outside_step("ctx.send")
+        to = target_json(target)
+        check_text("topic", topic, 255)
+        body = message_json("payload", payload)
+        name = check_text("send name", topic if name is None else name, 255)
+        seq = self._run.reserve()
+        with self._run.opened(seq):
+            return self._call(self._send(seq, name, to, topic, body))
+
+    @overload
+    def receive(
+        self, topic: str, *, name: str | None = None, timeout: None = None, returns: Any = None
+    ) -> Received[Any]: ...
+
+    @overload
+    def receive(
+        self, topic: str, *, name: str | None = None, timeout: float | timedelta, returns: Any = None
+    ) -> Received[Any] | TimedOut: ...
+
+    def receive(
+        self, topic: str, *, name: str | None = None, timeout: float | timedelta | None = None, returns: Any = None
+    ) -> Received[Any] | TimedOut:
+        """Takes the oldest message on ``topic``, or suspends the run until one comes; see
+        ``Context.receive``."""
+        self._outside_step("ctx.receive")
+        check_text("topic", topic, 255)
+        timeout_ms = self._wait_args(timeout)
+        name = check_text("receive name", topic if name is None else name, 255)
+        seq = self._run.reserve()
+        with self._run.opened(seq):
+            return self._call(self._receive(seq, name, topic, timeout_ms, returns, _line()))
+
+    @overload
+    def wait_all(
+        self, children: Sequence[Child[R]], *, name: str = "wait", timeout: None = None, cancel_on_timeout: bool = True
+    ) -> AllDone[R]: ...
+
+    @overload
+    def wait_all(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta,
+        cancel_on_timeout: bool = True,
+    ) -> AllDone[R] | TimedOut: ...
+
+    def wait_all(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta | None = None,
+        cancel_on_timeout: bool = True,
+    ) -> AllDone[R] | TimedOut:
+        """Waits until every child is final; see ``Context.wait_all``."""
+        return self._waiting("all", "ctx.wait_all", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+
+    @overload
+    def wait_first(
+        self, children: Sequence[Child[R]], *, name: str = "wait", timeout: None = None, cancel_on_timeout: bool = True
+    ) -> FirstDone[R]: ...
+
+    @overload
+    def wait_first(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta,
+        cancel_on_timeout: bool = True,
+    ) -> FirstDone[R] | TimedOut: ...
+
+    def wait_first(
+        self,
+        children: Sequence[Child[R]],
+        *,
+        name: str = "wait",
+        timeout: float | timedelta | None = None,
+        cancel_on_timeout: bool = True,
+    ) -> FirstDone[R] | TimedOut:
+        """Waits until the first child is final; see ``Context.wait_first``."""
+        return self._waiting("first", "ctx.wait_first", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+
+    def _waiting(
+        self,
+        mode: str,
+        what: str,
+        children: Sequence[Child[Any]],
+        name: str,
+        timeout: float | timedelta | None,
+        cancel: bool,
+    ) -> AllDone[Any] | FirstDone[Any] | TimedOut:
+        self._outside_step(what)
+        ids = child_ids(children)
+        timeout_ms = self._wait_args(timeout)
+        if not isinstance(cancel, bool):
+            raise ValueProfileError("cancel_on_timeout", "must be True or False")
+        name = check_text("wait name", name, 255)
+        seq = self._run.reserve()
+        with self._run.opened(seq):
+            return self._call(self._wait_children(seq, mode, name, list(children), ids, timeout_ms, cancel, _line()))
+
+    def continue_as_new(
+        self, payload: Any, *, handler_version: int | None = None, delay: float | timedelta | None = None
+    ) -> NoReturn:
+        """Ends this run and starts the task again; see ``Context.continue_as_new``."""
+        plain, options = self._continue_args(payload, handler_version, delay)
+        self._call(self._run.continue_as_new(plain, options, _line()))
+        raise AssertionError("unreachable")
 
     def undecodable_payload(self, exc: CodecError) -> NoReturn:
         """The payload doesn't decode into the handler's type: quarantine this task alone."""

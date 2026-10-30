@@ -121,6 +121,29 @@ class TransactionEnded(RipresaError, NonRetryable):
     again."""
 
 
+class TaskBound(RipresaError):
+    """A per-task bound of the engine (RP003): a spawn beyond its queue's ``max_task_children``
+    children that aren't final (``bound`` is ``"children"``), or a send beyond the target's
+    ``max_task_messages`` unconsumed messages (``"messages"``). The engine names the bound in the
+    error's CONSTRAINT field, which is what ``bound`` reads; None when it names neither. Stored with
+    the type ``task_bound``. A spawn or a durable send that raises it leaves its sequence number
+    without a record, so the attempt makes no durable call after it (it may continue as new)."""
+
+    def __init__(self, message: str, bound: str | None = None) -> None:
+        super().__init__(message, bound)  # both: a replay builds it again from its args
+        self.bound = bound
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
+class WaitCancelled(RipresaError, NonRetryable):
+    """A replayed wait (``ctx.receive``, ``ctx.wait_all``, ``ctx.wait_first``) recorded the outcome
+    cancelled: the task was cancelled while it waited, and an administrator has resumed it since. The
+    handler may catch it; the task fails without retrying otherwise. Stored with the type
+    ``wait_cancelled``."""
+
+
 class ControlFlow(BaseException):
     """Base of the exceptions the worker uses to unwind a handler. Never catch these."""
 
@@ -152,6 +175,11 @@ class Nondeterminism(Quarantined):
     """The code diverged from the checkpoints it is replaying; the task is quarantined."""
 
 
+class ContinuedAsNew(Suspended):
+    """``ctx.continue_as_new`` ended the run: the attempt succeeded, the history is gone, and the
+    task runs again from the new payload, as its next run. Never catch it."""
+
+
 class WorkerStopping(ControlFlow):
     """The worker is shutting down and released the task; it will run again elsewhere."""
 
@@ -173,11 +201,15 @@ STEP_TIMEOUT = "step_timeout"
 WRONG_DATABASE = "wrong_database"  # a transactional step on a connection to another database
 TRANSACTION_ENDED = "transaction_ended"  # a transactional step's code ended its transaction
 DATABASE_ERROR = "DatabaseError"  # a database error the server sent: {"type", "message", "sqlstate"}
+TASK_BOUND = "task_bound"  # RP003, a per-task bound (E06)
+WAIT_CANCELLED = "wait_cancelled"  # a replayed wait that recorded a cancellation (E06)
 SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     ValueProfileError: VALUE_PROFILE,
     StepTimeout: STEP_TIMEOUT,
     WrongDatabase: WRONG_DATABASE,
     TransactionEnded: TRANSACTION_ENDED,
+    TaskBound: TASK_BOUND,
+    WaitCancelled: WAIT_CANCELLED,
 }
 """The stored type of each SDK exception class a task error or a step failure record can hold."""
 SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
@@ -185,6 +217,8 @@ SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
     STEP_TIMEOUT: StepTimeout,
     WRONG_DATABASE: WrongDatabase,
     TRANSACTION_ENDED: TransactionEnded,
+    TASK_BOUND: TaskBound,
+    WAIT_CANCELLED: WaitCancelled,
 }
 """The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
 

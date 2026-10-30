@@ -8,6 +8,8 @@
   PostgreSQL's messages for those quote the offending value: the SDK raises and logs them as the
   SQLSTATE with a description of its own (``DECODING``), PostgreSQL's message only with the
   worker's ``debug_values``.
+* A per-task bound (``RP003``, E06) raises ``TaskBound``, naming the bound its CONSTRAINT field
+  names.
 * A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
   SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
@@ -29,7 +31,7 @@ import psycopg
 from psycopg_pool import PoolTimeout
 
 from ._conn import log
-from ._errors import ValueProfileError
+from ._errors import RipresaError, TaskBound, ValueProfileError
 from ._profile import debug_values
 
 T = TypeVar("T")
@@ -64,6 +66,27 @@ def value_profile_error(exc: BaseException) -> ValueProfileError | None:
     if not sep or not field or " " in field:
         field, problem = "value", message
     return ValueProfileError(field, f"{problem} (SQLSTATE {exc.sqlstate})")
+
+
+BOUNDS = {"max_task_children": "children", "max_task_messages": "messages"}
+"""RP003's CONSTRAINT field: the queue setting that bounds, and the bound ``TaskBound`` names."""
+
+
+def task_bound(exc: BaseException) -> TaskBound | None:
+    """The ``TaskBound`` an RP003 means (core contract, E06 SDK rule 8): the bound read from the
+    error's CONSTRAINT field, never from its message, which may change. None for any other error."""
+    if not isinstance(exc, psycopg.Error) or exc.sqlstate != "RP003":
+        return None
+    try:
+        constraint = exc.diag.constraint_name
+    except Exception:  # noqa: BLE001 - an error object that can't say names no bound
+        constraint = None
+    return TaskBound(db_message(exc), BOUNDS.get(constraint or ""))
+
+
+def mapped_error(exc: psycopg.Error) -> RipresaError | None:
+    """The SDK's error for a database error, if it has one: ``ValueProfileError`` or ``TaskBound``."""
+    return value_profile_error(exc) or task_bound(exc)
 
 
 def transient(exc: BaseException) -> bool:
@@ -144,7 +167,7 @@ async def call_async(op: Callable[[], Awaitable[T]], *, retry: bool = True) -> T
         try:
             return await op()
         except psycopg.Error as exc:
-            mapped = value_profile_error(exc)
+            mapped = mapped_error(exc)
             if mapped is None:
                 if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
                     raise
@@ -164,7 +187,7 @@ def call_sync(op: Callable[[], T], *, retry: bool = True) -> T:
         try:
             return op()
         except psycopg.Error as exc:
-            mapped = value_profile_error(exc)
+            mapped = mapped_error(exc)
             if mapped is None:
                 if not retry or not transient(exc) or attempt >= TRANSIENT_RETRIES:
                     raise
