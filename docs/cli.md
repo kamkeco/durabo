@@ -1,0 +1,223 @@
+# The Ripresa CLI
+
+`ripresa` installs, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
+the web UI comes later). It's written in TypeScript on the TypeScript SDK's client (connection
+limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
+an npm package and as a container image.
+
+```
+ripresa <command> [arguments] [flags]
+```
+
+## Connecting
+
+The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQL variables
+(`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGOPTIONS`) and
+`~/.pgpass`, with node-postgres's defaults for the rest. Every message about a connection names
+the host, port, database and user, and where those settings came from; passwords are never shown.
+
+Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
+client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
+its own transaction, rerun after a serialization failure or deadlock (40001, 40P01).
+
+Reads need a role mapped to **observer** or **administrator**; `tasks cancel`, `tasks resume`,
+`schedules pause` and `schedules resume` need **administrator** (contract, "Roles, privileges and
+audit (E20)"). Map a login role, as the engine's owner:
+
+```sql
+select * from ripresa_v1.configure_grants('{"observer": ["ops_viewer"], "administrator": ["ops_admin"]}');
+```
+
+Administrative actions go through the engine's audited functions (`cancel`, `resume`,
+`pause_schedule`, `resume_schedule`), which record the connecting role (`session_user`) and who it
+says it acts for: `--on-behalf-of`, else `RIPRESA_ON_BEHALF_OF`, else the operating system's user
+name, with `--reason` if given. Nothing writes to a table directly.
+
+## Output
+
+Human tables by default. With `--json`, every command prints one JSON document on stdout (the shapes
+below); an error is one JSON object on stderr, `{"error": {"kind", "message", "fix", "exit"}}`, and
+stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to the second in tables.
+
+Lists are pages by keyset over an index. A page ends with `more: ripresa ... --after <cursor>`
+(`"next"` in JSON, `null` on the last page); the cursor is opaque and belongs to the listing that
+printed it (the same state, queue and task filters). A page reads at most 10,000 index entries: a
+filter the index can't apply ends a page early, with fewer rows (perhaps none) and a cursor to go on
+from. Counts are bounded: each state is counted up to a cap (10,000 in `status`, 1,000 per queue in
+`queues`) and shown as `10,000+` beyond it. Exact backlog metrics come with E18; until then nothing
+counts a whole backlog.
+
+## Exit status
+
+| Code | Meaning |
+|---|---|
+| 0 | done; `doctor` found no problem (warnings allowed) |
+| 1 | `doctor` found at least one problem |
+| 2 | usage: unknown command or flag, missing or invalid argument, a value the engine rejected (22023) |
+| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a read-only server |
+| 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing |
+| 5 | permission denied (42501): the role's Ripresa mapping |
+| 6 | the task or schedule doesn't exist |
+| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled |
+| 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
+| 130 | interrupted |
+
+Every error prints `ripresa: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
+ever printed: a top-level handler maps every error, rejected promise and uncaught exception.
+
+## Commands
+
+### `doctor`
+
+Checks the database, the engine and the deployment around them; each problem comes with a specific
+fix. Exit 1 when a check found a problem.
+
+| Check | Problem it finds | Seeded in e2e/tests/cli/doctor.e2e.ts |
+|---|---|---|
+| `postgres` | a server outside PostgreSQL 15 to 18 | not seeded: the suite runs on 15 to 18 only, where it must say ok |
+| `engine` | no engine, one schema of two, no `hello()`, missing functions (the SDKs' and the CLI's), a protocol range without 1 | yes: empty database, dropped function, dropped schema, `protocol_range` 2..2 |
+| `privileges` | a role mapped to nothing (no USAGE on ripresa_v1), grants that drifted from the role map (re-run `configure_grants('{}')`), a role without observer or administrator (warning); superuser or owner connections are a warning | yes: unmapped, revoked function, producer only, observer |
+| `listen` | LISTEN that never delivers a notification sent from another session within 3 s, or that fails (a standby) | yes, through a stand-in transaction-mode pooler; through PgBouncer in CI's pooler job |
+| `pooler` | transaction pooling, which breaks LISTEN and session advisory locks. How: the server process (`pg_backend_pid()`) changes between transactions on one connection; a session setting is lost by the next transaction. Weaker signs, a warning alone: the server listens on another port than the one connected to; port 6432 | yes, as for `listen` |
+| `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation | yes: a scheduled task 9 min overdue on the virtual clock |
+| `quarantine` | quarantined tasks (up to 5 listed) and schedules | yes |
+| `versions` | ready tasks whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered | yes: version 2 ready, worker of version 1; the worker going quiet |
+| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings) | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0 |
+
+Checks that need the engine or the observer role say `skip` when they can't run. JSON:
+`{"target", "checks": [{"check", "status": "ok"|"warn"|"problem"|"skip", "summary", "details": [...], "fix"?}], "problems", "warnings"}`.
+
+### `status`
+
+Tasks per state (ready, scheduled, running, waiting, held, quarantined, failed, cancelled, and
+finished: succeeded, failed and cancelled together), counted up to 10,000 each; the number of queues,
+of live workers and of schedules (by state); and how far tick is behind. JSON: `{"target",
+"server_version", "protocol": {"cli", "engine_min", "engine_max"}, "source_hash", "test_install",
+"tasks": {"<state>": {"count", "capped"}}, "count_cap", "queues": {"count", "capped"}, "workers":
+{"live", "capped", "live_ms"}, "schedules": {"count", "capped", "by_state"}, "maintenance": [{"job",
+"due_at", "lag_ms", "item"}]}`.
+
+### `queues [--limit <n>] [--after <cursor>]`
+
+Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, and
+when the oldest finished task finished. JSON: `{"queues": [{"queue", "paused", "retention_ms",
+"default_max_attempts", "default_lease_ms", "default_retry", "created_at", "updated_at", "counts":
+{"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next", "count_cap"}`.
+
+### `workers [--all] [--live-ms <ms>] [--limit <n>] [--after <cursor>]`
+
+Workers as `register_worker` and `heartbeat_worker` recorded them, most recently seen first: by
+default the live ones (seen within 30 s; workers heartbeat every 5 s), with `--all` every
+registration. Each shows its state (live, draining, gone), when it was last seen, its running tasks,
+host, pid, SDK, queues and task versions. JSON: `{"workers": [{"worker_id", "queues",
+"capabilities", "sdk", "host", "pid", "draining", "registered_at", "last_seen_at", "seen_ms_ago",
+"live", "running"}], "next", "live_ms"}`.
+
+### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--limit <n>] [--after <cursor>]`
+
+A page of tasks, 50 by default (at most 1,000). Without `--state`, newest first (ids are UUIDv7);
+ready tasks in claim order (queue, task, version, claim rank); running ones by id; succeeded ones by
+queue, most recently finished first; any other state by queue, newest first. With a state, the
+queue is an index condition; `--task` is one for ready tasks of a queue; any other filter is checked
+row by row within the page's bound. JSON: `{"tasks": [{"task_id", "queue", "task", "state",
+"version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
+"max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned"}`.
+
+### `tasks show <task-id>`
+
+One task: state, attempts used, times, idempotency key, its worker and lease, deadlines, its wait,
+parent, payload size (never the payload), result or error, its last 20 attempts and its audit
+entries. Exit 6 when it doesn't exist or retention deleted it. JSON: `{"task": {...}}`, as
+`ripresa_v1.task_detail` returns it.
+
+### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
+
+Cancels at once, or for a running task requests it (the worker stops at its next renewal, or tick
+cancels the task a lease later). Exit 0 cancelled or requested, 7 already finished, 6 not found.
+JSON: `{"task_id", "status": "cancelled"|"cancel_requested"|"already_finished"}`.
+
+### `tasks resume <task-id> [--reason <text>] [--on-behalf-of <who>]`
+
+Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a fresh
+attempt budget. Exit 0 resumed, 7 not resumable (its state is shown), 6 not found. JSON:
+`{"task_id", "status": "resumed"|"not_resumable", "state"?}`.
+
+### `schedules [list] [--limit <n>] [--after <cursor>]`
+
+Schedules by name: state, when (cron or interval and time zone), the task it enqueues, next and last
+fire, how many fired, owner. JSON: `{"schedules": [{"name", "owner", "state", "spec",
+"next_fire_at", "pending_fire_at", "last_fire_at", "last_task_id", "fired", "overlapped", "dropped",
+"missed_through", "handled_through", "error", "created_at", "updated_at"}], "next"}`.
+
+### `schedules show <name>`
+
+One schedule with its policies, counters, error and next five fire times (UTC and local). Exit 6
+when it doesn't exist. JSON: `{"schedule": {...}, "next_fire_times": [{"fire_at", "local_time"}]}`.
+
+### `schedules pause <name>` and `schedules resume <name>` `[--reason <text>] [--on-behalf-of <who>]`
+
+Pause (nothing fires until resumed; a waiting occurrence is dropped) or resume (a paused schedule
+from now, a quarantined one from where it stopped). Exit 0 done or already so, 6 not found. JSON:
+`{"schedule", "status": "paused"|"already_paused"|"resumed"|"already_active"}`.
+
+### `schedules preview <name> | --spec <json> [--count <n>]`
+
+The next fire times (10 by default, at most 1,000) of a stored schedule, or of a definition as
+`put_schedule` takes it, storing nothing. JSON: `{"fire_times": [{"fire_at", "local_time"}]}`.
+
+### `migrate [--dry-run]`
+
+Installs the engine the CLI carries (the SQL files are in the executable), the way the SDKs'
+`migrate` does: every file of sql/ripresa in one transaction under the SDKs' advisory lock, recording
+the source hash. Before 0.1 there are no upgrades: a compatible engine is left alone (a different
+source hash is noted), and a partial, foreign or incompatible one is refused with exit 4. `--dry-run`
+lists the steps it would run and changes nothing. The role that runs it owns the engine. JSON:
+`{"dry_run", "plan": {"action": "install"|"none"|"refuse", "summary", "steps": [{"id",
+"description"}], "installed", "sources", "notes", "fix"?}, "result": {"action", "summary"} | null}`.
+
+`migrate` sits behind a `Migrator` interface (`plan`, then `apply`), so E17's engine-driven migration
+loop can replace today's installer: the engine plans and records each step, and the CLI runs them,
+as the default runner and the partition maintainer's sidecar.
+
+### `version`
+
+The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it
+installs; with `--url` or `RIPRESA_URL`, the server's version and installed protocols too. Needs no
+database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's.
+
+## The read functions
+
+The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
+observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
+search_path, keeps to its indexes whatever the statistics say (sequential scans, bitmap scans, sorts
+and incremental sorts off), and reads a bounded number of rows; e2e/tests/cli/plans.e2e.ts guards
+their plans.
+
+| Function | Returns |
+|---|---|
+| `task_counts(p_queue text default null, p_cap int default 10000)` | `(state, count, capped)` per state, `finished` included |
+| `list_tasks(p_queue text, p_state text, p_task text, p_after jsonb, p_limit int default 50)` | `{"tasks", "next", "scanned"}` |
+| `task_detail(p_task_id uuid)` | the task as one JSON object, or NULL |
+| `list_queues(p_after text, p_limit int default 50, p_cap int default 1000)` | `{"queues", "next"}` |
+| `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next"}` |
+| `list_schedules(p_after text, p_limit int default 50)` | `{"schedules", "next"}` |
+| `ready_versions(p_live_ms int default 30000, p_limit int default 100)` | `(queue, task, version, ready, capped, oldest_run_at, workers)` per ready routing key |
+| `maintenance_lag()` | `(job, due_at, lag_ms, item)` per tick job with something due |
+| `role_map()` | `(role, signature, installed, mapped)`: the role map as it applies to the caller |
+
+Two indexes back them: `tasks_listed (state, queue, id)` over scheduled, waiting, held,
+quarantined, failed and cancelled tasks (claims, renewals and immediate enqueues never touch it), and
+`workers_seen (last_seen_at, id)`, which makes heartbeats non-HOT.
+
+## Building and packaging
+
+- `cd cli && npm ci && npm run build`: typechecks the CLI with the SDK's sources (the `ripresa/admin`
+  subpath, mapped by cli/tsconfig.json) and bundles it, the SDK's client parts, node-postgres and the
+  engine's SQL into `cli/dist/ripresa.cjs` (Node 22 or later). That file is the npm package's `bin`.
+  The SDK's dependencies must be installed (`npm ci` in sdk/typescript) for the typecheck.
+- `scripts/build-cli.sh [--smoke]`: the single executable `cli/dist/ripresa`, Node 24 with the bundle
+  injected (Linux and macOS), and its smoke test. CI runs the CLI's e2e tests against it.
+- `docker build -f cli/Dockerfile -t ripresa-cli .` from the repository root: the container image,
+  `docker run --rm -e RIPRESA_URL=... ripresa-cli doctor`.
+- Tests: `scripts/e2e.sh tests/cli` builds the bundle when it's older than its sources and runs it;
+  `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say.
