@@ -83,7 +83,14 @@ Step kinds:
   refuses where the mark doesn't name the step, so a report never commits apart from its
   statement, whatever messages the client splits the transaction into (review R3: the first
   build compared the transaction's and the statement's start times, which caught a report in
-  autocommit only).
+  autocommit only). The statement itself must not end the transaction (review S2: a `COMMIT` in
+  it committed what ran before it without the report): format 1 refuses a statement in which a
+  statement starts with a transaction-control command, found after removing comments, strings,
+  quoted identifiers and dollar-quoted bodies, and `migrate_begin` arms an exact backstop, a
+  deferred constraint trigger on a one-row table it updates, which fails a `COMMIT` or `PREPARE
+  TRANSACTION` while the mark is unused. The backstop costs `migrate_begin` 5 more shared buffer
+  hits (15 instead of 10, warm) and one 78-byte WAL record, a HOT update; only the parser stops a
+  `ROLLBACK` followed by more statements, which would run them outside the step.
 - **`batch`**: the same, repeated until a run changes no row (a backfill of 500 rows at a time,
   taking rows `FOR UPDATE SKIP LOCKED` so it never waits for a worker). Each run commits its
   progress with its record, so a crash loses at most one batch's work.

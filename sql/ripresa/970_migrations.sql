@@ -92,6 +92,17 @@ create table ripresa.migration_replacements (
   primary key (version, new_checksum)
 );
 
+-- One row, which every migrate_begin updates (review S2): its deferred constraint trigger
+-- (973_migrate_steps.sql) runs at the COMMIT or PREPARE TRANSACTION that ends the step's
+-- transaction, and fails it while the step's marker is still unused, so a statement that ends its
+-- transaction early takes its own effect with it. version and step name the last step begun.
+create table ripresa.migration_begun (
+  one boolean primary key default true check (one),
+  version int,
+  step int
+);
+insert into ripresa.migration_begun default values;
+
 -- Lock modes as pg_locks names them, weakest first.
 create function ripresa.migration_lock_modes() returns text[]
 language sql immutable parallel safe
