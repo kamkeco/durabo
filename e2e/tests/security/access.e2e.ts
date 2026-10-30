@@ -61,6 +61,8 @@ const MATRIX: Record<string, Role[]> = {
   'next_fire_times(text,integer)': ['producer', 'observer', 'administrator'],
   // A definition's fire times: stores no schedule and reads no task or schedule, so every role.
   'preview_schedule(jsonb,integer,timestamp with time zone)': ALL,
+  // E09 (flow control): a queue's limits and what they hold, a read.
+  'flow_status(text,text)': ['producer', 'observer', 'administrator'],
   // E06 (ws/waits), placed ahead of its merge. The producer's send and the durable,
   // lease-owned send are different functions with different callers.
   'send(jsonb,text,jsonb)': ['producer'],

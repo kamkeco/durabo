@@ -8,7 +8,7 @@
 # Each line is "function <name> <why>" or "operator <name> <why>": why the entry runs no SQL and
 # reads nothing a value names beyond its own arguments. An entry allows every pg_catalog overload of
 # its name, so a name with an overload that runs SQL or reads what a value names can't be listed.
-# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules,
+# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules, ws/flow-control,
 # ws/notify-security and ws/python-r5 (E08); add an entry only with the code that needs it, never
 # an evaluator (NEVER in check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath,
 # the cursor and dblink families, large objects and file readers). set_config is checked further: a
@@ -124,15 +124,17 @@ function timezone             a timestamp in a time zone (AT TIME ZONE)
 # Settings, identifiers, locks and notifications.
 function current_setting      reads a setting; check-sql takes only a literal setting name
 function gen_random_uuid      a random uuid
+function hashtext             a 32-bit hash of text, for the two-key advisory locks of flow control (750_flow.sql)
 function hashtextextended     a 64-bit hash of text, for advisory lock keys
 function pg_notification_queue_usage how full the notification queue is
 function pg_notify            sends a notification; LISTEN carries its payload, nothing runs it
+function pg_advisory_xact_lock takes an advisory lock for the transaction, waiting for it: put_queue's, which waits for claims making a key's limit
 function pg_try_advisory_xact_lock takes an advisory lock for the transaction, if free
 function pg_advisory_unlock   releases a session-level advisory lock this session holds: a worker's wake keys (620_wake.sql)
 function pg_advisory_unlock_shared releases a shared session-level advisory lock this session holds: a worker's wake keys
 function pg_try_advisory_lock takes a session-level advisory lock, if free: a worker's wake arm, and the momentary cover check of a handover (620_wake.sql); it never waits
 function pg_try_advisory_lock_shared takes a session-level advisory lock in shared mode, if no session holds it exclusively: a worker's cover key and its probe of the arm (620_wake.sql); it never waits
-function pg_try_advisory_xact_lock_shared takes an advisory lock in shared mode for the transaction, if no session holds it exclusively: a producer's wake decision (600_notify.sql); it never waits
+function pg_try_advisory_xact_lock_shared takes an advisory lock in shared mode for the transaction, if no session holds it exclusively: a producer's wake decision (600_notify.sql) and a claim making a key's limit (755_flow_claim.sql); it never waits
 function set_config           changes a setting; check-sql takes only a literal setting name, never search_path
 
 # Privileges, read from the catalogs by OID or by a name the catalogs resolve (960_roles.sql,

@@ -15,9 +15,13 @@ declare
 begin
   v_opts := ripresa.check_options('options', p_options, array[
     'queue', 'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines']);
+    'idempotency_key', 'headers', 'deadlines', 'concurrency_key']);
   if ripresa.opt(v_opts, 'queue') is not null then
     perform ripresa.json_name('options.queue', v_opts -> 'queue');
+  end if;
+  -- The child's concurrency key (contract: "Flow control (E09)").
+  if ripresa.opt(v_opts, 'concurrency_key') is not null then
+    perform ripresa.json_text('options.concurrency_key', v_opts -> 'concurrency_key', 255);
   end if;
   if ripresa.opt(v_opts, 'run_at') is not null and ripresa.opt(v_opts, 'delay_ms') is not null then
     perform ripresa.invalid('options', 'set run_at or delay_ms, not both');

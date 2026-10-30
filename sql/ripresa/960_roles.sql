@@ -91,6 +91,8 @@ from (values
   ('producer,observer,administrator', 'schedule(text)'),
   ('producer,observer,administrator', 'schedules(text)'),
   ('producer,observer,administrator', 'next_fire_times(text,integer)'),
+  -- Flow control (E09): a queue's limits and what they hold, a read.
+  ('producer,observer,administrator', 'flow_status(text,text)'),
   -- A definition's fire times: it stores no schedule and reads no task or schedule (only the
   -- cached time-zone names), so every role that connects.
   ('producer,worker,observer,administrator', 'preview_schedule(jsonb,integer,timestamp with time zone)'),
