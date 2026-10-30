@@ -338,6 +338,24 @@ const defects: Record<string, new () => SqlRunner> = {
       return outcome;
     }
   },
+  /**
+   * Deletes a finished attempt and, in a later transaction, inserts it again with another outcome,
+   * its times kept: an update would be logged and caught, a delete and insert only by the insert
+   * coming after the first (review 3 N4).
+   */
+  'reinsert-attempt-outcome': class extends SqlRunner {
+    override async finish(...args: Parameters<SqlRunner['finish']>): Promise<HandlerOutcome> {
+      const outcome = await super.finish(...args);
+      if (outcome === 'completed') {
+        const [lease] = args;
+        const [row] = await this.call<{ worker_id: string; started_at: string; ended_at: string }>(
+          'delete from ripresa.attempts where task_id = $1 and epoch = $2 returning worker_id, started_at::text, ended_at::text', [lease.taskId, lease.epoch]);
+        await this.call("insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome) values ($1, $2, $3, $4, $5, 'lost')",
+          [lease.taskId, lease.epoch, row?.worker_id, row?.started_at, row?.ended_at]);
+      }
+      return outcome;
+    }
+  },
   /** Refuses payloads over 512 KiB itself, half the engine's bound: a value the engine accepts that this SDK can't take (T21). */
   'half-size-limit': class extends SqlRunner {
     override enqueue(command: Parameters<SqlRunner['enqueue']>[0]): Promise<void> {

@@ -83,6 +83,11 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     reads: /attempt outcome written more than once \(T12\): t1 attempt 1 went created → running → succeeded → lost → succeeded/,
   },
   {
+    defect: 'reinsert-attempt-outcome', what: 'deletes a finished attempt and inserts it again with another outcome', scenario: 'lifecycle/two-steps',
+    reads: /attempt created more than once \(T12\): t1 attempt 1 went created → running → succeeded → created → lost/,
+    corrupts: ['I5'], // a lost attempt of a task that never counted a failure for it
+  },
+  {
     defect: 'flag-scheduled-cancel', what: 'marks a scheduled task cancel-requested', scenario: 'timeouts/enqueue-delay',
     reads: /state predicate broken \(T22\): no cancellation is pending on a task that can still be promoted, claimed or woken, task t-century/,
     corrupts: ['S'],
