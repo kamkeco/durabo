@@ -170,6 +170,11 @@ export class Context<P = unknown> {
     return this.#run.claimed.failures;
   }
 
+  /** The run: 1, then one more after each `continueAsNew` (which starts a fresh history). */
+  get run(): number {
+    return this.#run.claimed.run;
+  }
+
   get headers(): Readonly<Record<string, string>> {
     return this.#run.claimed.headers;
   }
@@ -203,13 +208,14 @@ export class Context<P = unknown> {
 
   /**
    * A key for an external call, stable across retries and replays of the same step and distinct
-   * between repeated steps of the same name: `<task id>:<seq>:<step>`. Inside the step's function
-   * it uses the step's own sequence number; outside, the next one.
+   * between repeated steps of the same name and between runs (contract section 6):
+   * `<task id>:<seq>:<step>` in run 1, `<task id>:r<run>:<seq>:<step>` once the task continued as
+   * new. Inside the step's function it uses the step's own sequence number; outside, the next one.
    */
   idempotencyKey(step: string): string {
     const current = currentStep.getStore();
     const seq = current !== undefined && current.run === this.#run && current.name === step ? current.seq : this.#run.seq;
-    return `${this.taskId}:${seq}:${step}`;
+    return stepKey(this.#run, seq, step);
   }
 
   /**
@@ -231,7 +237,7 @@ export class Context<P = unknown> {
     const run = this.#run;
     const { seq, found } = await run.begin('step', name);
     if (found !== undefined) return unwrap<T>(run, seq, name, found.value);
-    const key = `${this.taskId}:${seq}:${name}`;
+    const key = stepKey(run, seq, name);
     let attempt = 1;
     let value: T;
     for (;;) {
@@ -580,6 +586,16 @@ export class Context<P = unknown> {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The idempotency key of the durable call at `seq` (contract section 6): `<task id>:<seq>:<name>`
+ * in run 1, `<task id>:r<run>:<seq>:<name>` from run 2, so a task that continued as new never
+ * repeats an earlier run's key. The `r` keeps the forms apart whatever the name.
+ */
+function stepKey(run: Run, seq: number, name: string): string {
+  const n = run.claimed.run;
+  return n > 1 ? `${run.taskId}:r${n}:${seq}:${name}` : `${run.taskId}:${seq}:${name}`;
+}
 
 /** A plain object with exactly these own keys. */
 function exactly(value: unknown, keys: readonly string[]): value is Record<string, unknown> {

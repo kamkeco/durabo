@@ -300,8 +300,9 @@ begin
 end $$;
 
 -- Ends the current run and starts a fresh history for the same logical workflow: the same task
--- (id, mailbox, idempotency key, parent), the new payload, no checkpoints and a fresh attempt
--- budget. The attempt ends succeeded; the old run's open children are queued for cancellation.
+-- (id, mailbox, idempotency key, parent), the new payload, no checkpoints, a fresh attempt budget
+-- and the next run number (tasks.run, which the claim returns). The attempt ends succeeded; the old
+-- run's open children are queued for cancellation.
 -- Options: handler_version (default: unchanged) and delay_ms (default 0: ready now). Status:
 -- continued (with the new run_at), cancelled (cancellation was requested: the task is cancelled
 -- instead) or lease_lost.
@@ -367,7 +368,7 @@ begin
     case when v_run_at <= v_now then 'ready' else 'scheduled' end, v_run_at, v_now);
   update ripresa.tasks as t set
     payload = v_payload, handler_version = coalesce(v_version, t.handler_version), failures = 0,
-    result = null, error = null, started_at = null, progress_at = null
+    run = t.run + 1, result = null, error = null, started_at = null, progress_at = null
   where t.id = p_task_id;
   status := 'continued';
   run_at := v_run_at;

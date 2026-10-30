@@ -100,8 +100,10 @@ console.log(await ref.result(120_000));
   `ctx.receive`, `ctx.waitAll`, `ctx.waitFirst`) suspends the run instead, so the race refuses it at
   the call (a `ValueProfileError`, before the race takes a number), and refuses a spawn or a send too.
   To bound a step's time, give it `timeoutMs`.
-- `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
-  fencing token for external systems.
+- `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>` in the task's first run, and
+  `<task id>:r<run>:<seq>:<step>` once it continued as new (`ctx.run`: 1, then one more per
+  `continueAsNew`), so a later run never repeats an earlier run's key. The same holds for a step's
+  `idempotencyKey`. `ctx.taskId` and `ctx.epoch` together are a fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
   holds by the local deadline: call it right before an external effect.
 - Durable operations are numbered in program order, at the call (calls started together with
@@ -151,7 +153,8 @@ rules this follows):
   payload must fit the value profile wrapped in its outcome: at most 1,048,545 bytes and 63 levels.
 - `ctx.continueAsNew(payload, { handlerVersion?, delayMs? })` ends the run and starts the task again
   with the payload (through its codec) and an empty history; it keeps its id, mailbox, parent and
-  idempotency key. It never returns: it throws `ContinuedAsNew`.
+  idempotency key, and the next run's steps get keys of their own (`ctx.idempotencyKey`). It never
+  returns: it throws `ContinuedAsNew`.
 - **Suspension:** a wait (`receive`, `waitAll`, `waitFirst`) with no checkpoint yet ends the attempt
   like a sleep: the attempt's other work is aborted with `Abandoned` and settles, the step failures
   the handler survived are recorded, then the engine is asked. A message already queued, children

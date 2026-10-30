@@ -95,6 +95,8 @@ export interface ClaimedTask {
   readonly parentId: string | null;
   readonly rootId: string | null;
   readonly deadlineAt: Date | null;
+  /** The run: 1, then one more after each continue_as_new (`tasks.run`). */
+  readonly run: number;
 }
 
 export function claimedTask(row: Record<string, unknown>): ClaimedTask {
@@ -114,6 +116,7 @@ export function claimedTask(row: Record<string, unknown>): ClaimedTask {
     parentId: row.parent_id == null ? null : String(row.parent_id),
     rootId: row.root_id == null ? null : String(row.root_id),
     deadlineAt: (row.deadline_at as Date | null) ?? null,
+    run: Number(row.run ?? 1),
   };
 }
 

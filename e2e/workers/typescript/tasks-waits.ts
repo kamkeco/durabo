@@ -116,6 +116,32 @@ export const counter = app.task<{ n: number; seen: number[]; upto: number }, unk
   return { runs: p.n + 1, seen };
 });
 
+interface Again {
+  readonly n: number;
+  readonly keys: readonly string[];
+  /** Runs in all. Default 3. */
+  readonly upto?: number;
+  /** Run 2's step waits for this file (a test kills the worker meanwhile). */
+  readonly hold?: string;
+}
+
+/**
+ * Review 7's `rv_again`: each run takes the step `charge`, which records its idempotency key (and
+ * ctx.idempotencyKey's, and the run) as `charge/start` and returns it, receives with a timeout of 0
+ * and spawns a kid, then continues as new until `upto` runs. Returns every run's key.
+ */
+export const again = app.task<Again, unknown>('again', { queue: 'waits' }, async (ctx, p) => {
+  const key = await ctx.step('charge', async ({ idempotencyKey, signal }) => {
+    await fx(ctx, 'charge', 'start', { fenced: false, detail: { run: ctx.run, key: idempotencyKey, ctx: ctx.idempotencyKey('charge') } });
+    if (p.hold !== undefined && ctx.run === 2) while (!existsSync(p.hold)) await delay(20, undefined, { signal });
+    return idempotencyKey;
+  });
+  const received = await ctx.receive('t', { timeoutMs: 0 });
+  const child = await ctx.spawn(kid, { n: p.n });
+  if (p.n + 1 < (p.upto ?? 3)) await ctx.continueAsNew({ ...p, n: p.n + 1, keys: [...p.keys, key] });
+  return { keys: [...p.keys, key], run: ctx.run, received: received.outcome, created: child.created };
+});
+
 /**
  * Spawns `n` kids; a TaskBoundError (RP003) is recorded as `bound`, and the durable call after it
  * as `next` (it throws: the spawn left its seq without a record). Returns how many it spawned.
