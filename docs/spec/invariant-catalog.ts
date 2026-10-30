@@ -185,9 +185,16 @@ export const INVARIANTS: readonly Invariant[] = [
       // (exact when the task has no continue_as_new or no resume). Planned (revised OI-14, when
       // tasks has reset_epoch, which continue_as_new must set too): failures and losses each count
       // their own outcome above reset_epoch.
+      // The planned columns are read through to_jsonb(x), which runs on an engine without them,
+      // only when tasks has one: the uncorrelated EXISTS on pg_attribute is an InitPlan, evaluated
+      // once, so today's engine pays nothing per row for them (round 6's report, decided).
       `SELECT t.id AS task_id, t.failures, k.counted, k.sure, k.maybe, k.malformed,
               t.r ->> 'losses' AS losses, t.r ->> 'reset_epoch' AS reset_epoch
-         FROM (SELECT x.*, to_jsonb(x) AS r,
+         FROM (SELECT x.*,
+                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                         WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'reset_epoch')
+                                           AND attnum > 0 AND NOT attisdropped)
+                           THEN to_jsonb(x) END AS r,
                       (SELECT max(s.epoch) FROM ripresa.attempts s
                         WHERE s.task_id = x.id AND s.outcome = 'succeeded'
                           AND to_jsonb(s) ->> 'operation' = 'continue_as_new') AS cut
@@ -215,7 +222,12 @@ export const INVARIANTS: readonly Invariant[] = [
               ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
               END`,
       `SELECT id AS task_id, state, failures, max_attempts
-         FROM (SELECT x.*, to_jsonb(x) AS r FROM ripresa.tasks x) t
+         FROM (SELECT x.*,
+                      CASE WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                                         WHERE attrelid = 'ripresa.tasks'::regclass AND attname IN ('losses', 'max_losses')
+                                           AND attnum > 0 AND NOT attisdropped)
+                           THEN to_jsonb(x) END AS r
+                 FROM ripresa.tasks x) t
         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting')
           AND (failures >= max_attempts
                OR coalesce((r ->> 'losses')::bigint >= (r ->> 'max_losses')::bigint, false))`,
