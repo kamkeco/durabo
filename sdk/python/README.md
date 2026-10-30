@@ -52,6 +52,12 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 - `await app.enqueue_many([handle.item(payload, ...), ...], conn=None)`: all or nothing.
 - `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
   `TaskFailed`, `TaskCancelled` or `ResultTimeout`).
+- Without `conn`, calls run on the app's pool (`app.sync` has its own), in autocommit. A pooled
+  connection the server ended while it was idle (`pg_terminate_backend`, `idle_session_timeout`, a
+  restart) is found so before the call is sent on it, without a round trip (its socket already
+  holds the server's goodbye), and the call is made on another connection. A call that fails once
+  sent raises: its outcome is unknown (an enqueue may have committed), so whether to make it again,
+  with an `idempotency_key` say, is yours.
 - Payloads, results and step values go through a JSON codec: JSON types, dataclasses, pydantic
   models (pydantic is optional), enums, datetimes (aware ones in UTC), dates and UUIDs. The
   engine's value profile is checked before any round trip and raises `ValueProfileError` naming
