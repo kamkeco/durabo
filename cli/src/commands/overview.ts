@@ -18,20 +18,29 @@ export const STATES = ['ready', 'scheduled', 'running', 'waiting', 'held', 'quar
 export const STATUS_CAP = 10_000;
 export const QUEUE_CAP = 1_000;
 export const LIVE_MS = 30_000;
-const COUNTS_NOTE = 'counts stop at their cap ("10,000+"): exact backlog metrics come with E18';
+const COUNTS_NOTE = 'counts stop at their cap ("10,000+") or their share of the call\'s 10,000 index entries: exact backlog metrics come with E18';
 
 export interface Lag {
   readonly job: string;
-  readonly due_at: string;
-  readonly lag_ms: number;
+  /** null on a row that only says the call's budget stopped the job's probe (capped). */
+  readonly due_at: string | null;
+  readonly lag_ms: number | null;
   readonly item: string;
+  readonly capped: boolean;
 }
 
 /** What tick's jobs have overdue (ripresa_v1.maintenance_lag), most overdue first. */
 export async function maintenanceLag(db: Db): Promise<Lag[]> {
-  const rows = await db.query<{ job: string; due_at: Date; lag_ms: number; item: string }>(
-    'select job, due_at, lag_ms::float8 as lag_ms, item from ripresa_v1.maintenance_lag()');
-  return rows.map((r) => ({ job: r.job, due_at: r.due_at.toISOString(), lag_ms: r.lag_ms, item: r.item })).sort((a, b) => b.lag_ms - a.lag_ms);
+  const rows = await db.query<{ job: string; due_at: Date | null; lag_ms: number | null; item: string; capped: boolean }>(
+    'select job, due_at, lag_ms::float8 as lag_ms, item, capped from ripresa_v1.maintenance_lag()');
+  return rows
+    .map((r) => ({ job: r.job, due_at: r.due_at === null ? null : r.due_at.toISOString(), lag_ms: r.lag_ms, item: r.item, capped: r.capped }))
+    .sort((a, b) => (b.lag_ms ?? -1) - (a.lag_ms ?? -1));
+}
+
+/** The rows of maintenanceLag that found something due. */
+export function overdue(lag: readonly Lag[]): Array<Lag & { due_at: string; lag_ms: number }> {
+  return lag.filter((l): l is Lag & { due_at: string; lag_ms: number } => l.due_at !== null && l.lag_ms !== null);
 }
 
 export const status: CommandSpec<Ctx> = {
@@ -65,7 +74,7 @@ export const status: CommandSpec<Ctx> = {
       maintenance: lag,
     };
     if (ctx.json) return ctx.emit(doc);
-    const worst = lag.reduce<Lag | undefined>((a, b) => (a === undefined || b.lag_ms > a.lag_ms ? b : a), undefined);
+    const worst = overdue(lag)[0];
     ctx.out([
       `Ripresa at ${db.target.description}`,
       `PostgreSQL ${server.version}, protocol ${PROTOCOL} (the engine speaks ${hello.min} to ${hello.max}), engine sources ${hello.source_hash ?? 'unrecorded'}${hello.test_install ? ', test install' : ''}`,
@@ -103,10 +112,10 @@ export const queues: CommandSpec<Ctx> = {
     const db = await ctx.db();
     const after = ctx.cursor('queues');
     if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `ripresa queues`', 'pass the cursor the previous page printed, unchanged');
-    const page = (await db.one<{ page: { queues: QueueItem[]; next: string | null } }>(
+    const page = (await db.one<{ page: { queues: QueueItem[]; next: string | null; capped: boolean } }>(
       'select ripresa_v1.list_queues($1, $2, $3) as page', [after, ctx.int('limit', 1, 100, 50), QUEUE_CAP])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
-    if (ctx.json) return ctx.emit({ queues: page.queues, next, count_cap: QUEUE_CAP });
+    if (ctx.json) return ctx.emit({ queues: page.queues, next, capped: page.capped, count_cap: QUEUE_CAP });
     if (page.queues.length === 0) return ctx.out(after === null ? 'no queues yet: a queue is created by its first enqueue or put_queue' : 'no more queues');
     const c = (s: string) => (q: QueueItem) => bounded(q.counts[s]);
     ctx.out(table(page.queues, [
@@ -117,6 +126,7 @@ export const queues: CommandSpec<Ctx> = {
       { header: 'OLDEST FINISHED', value: (q) => time(q.oldest_finished_at) },
     ]));
     ctx.out(`\ncounts stop at ${int(QUEUE_CAP)} ("${int(QUEUE_CAP)}+") per state until E18's metrics`);
+    if (page.capped) ctx.out('(this page read 10,000 index entries, its budget, and stopped early: the next page counts the rest)');
     if (next !== null) ctx.out(`more: ripresa queues --after ${next}`);
   },
 };
@@ -147,11 +157,11 @@ export const workers: CommandSpec<Ctx> = {
   async run(ctx) {
     const db = await ctx.db();
     const liveMs = ctx.int('live-ms', 1000, 3_600_000, LIVE_MS);
-    const page = (await db.one<{ page: { workers: WorkerItem[]; next: unknown } }>(
+    const page = (await db.one<{ page: { workers: WorkerItem[]; next: unknown; running_capped: boolean } }>(
       'select ripresa_v1.list_workers($1, $2, $3::jsonb, $4) as page',
       [ctx.bool('all'), liveMs, ctx.cursorJson('workers'), ctx.int('limit', 1, 1000, 50)])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
-    if (ctx.json) return ctx.emit({ workers: page.workers, next, live_ms: liveMs });
+    if (ctx.json) return ctx.emit({ workers: page.workers, next, running_capped: page.running_capped, live_ms: liveMs });
     if (page.workers.length === 0) {
       return ctx.out(ctx.bool('all') ? 'no worker has ever registered' : `no live worker (none seen within ${duration(liveMs)}); --all shows every registration`);
     }
@@ -159,13 +169,14 @@ export const workers: CommandSpec<Ctx> = {
       { header: 'WORKER', value: (w) => w.worker_id },
       { header: 'STATE', value: (w) => (!w.live ? 'gone' : w.draining ? 'draining' : 'live') },
       { header: 'SEEN', value: (w) => `${duration(w.seen_ms_ago)} ago`, right: true },
-      { header: 'RUNNING', value: (w) => int(w.running), right: true },
+      { header: 'RUNNING', value: (w) => `${int(w.running)}${page.running_capped ? '+' : ''}`, right: true },
       { header: 'HOST', value: (w) => text(w.host) },
       { header: 'PID', value: (w) => text(w.pid), right: true },
       { header: 'SDK', value: (w) => text(w.sdk) },
       { header: 'QUEUES', value: (w) => (w.queues.length ? w.queues.join(',') : '-') },
       { header: 'TASKS', value: (w) => (w.capabilities.length ? w.capabilities.map((c) => `${c.task}@${c.version}`).join(',') : '-') },
     ]));
+    if (page.running_capped) ctx.out('(running counts read the first 10,000 or so tasks of the running set, the call\'s budget: "+" marks them)');
     if (next !== null) ctx.out(`more: ripresa workers${ctx.bool('all') ? ' --all' : ''} --after ${next}`);
   },
 };

@@ -180,6 +180,27 @@ export function commandHelp<C>(command: CommandSpec<C>): string {
   return lines.join('\n');
 }
 
+function flagDoc(f: FlagSpec): Record<string, unknown> {
+  return { name: f.name, type: f.type, value: f.value ?? null, help: f.help };
+}
+
+/** `ripresa <command> --help --json`: what commandHelp prints, as data. */
+export function commandDoc<C>(command: CommandSpec<C>): Record<string, unknown> {
+  return {
+    command: command.path.join(' '),
+    usage: synopsis(command),
+    summary: command.summary,
+    args: (command.args ?? []).map((a) => ({ name: a.name, help: a.help, optional: a.optional === true })),
+    flags: (command.flags ?? []).map(flagDoc),
+    details: command.details ?? null,
+  };
+}
+
+/** `ripresa help --json`: the commands and the global flags, as data. */
+export function helpDoc<C>(commands: ReadonlyArray<CommandSpec<C>>): Record<string, unknown> {
+  return { commands: commands.map(commandDoc), global_flags: GLOBAL_FLAGS.map(flagDoc) };
+}
+
 /** `ripresa help`. */
 export function overviewHelp<C>(commands: ReadonlyArray<CommandSpec<C>>, exits: string): string {
   const names = commands.map((c) => c.path.join(' '));

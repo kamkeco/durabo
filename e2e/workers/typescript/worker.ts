@@ -11,7 +11,9 @@ import { parseArgs } from 'node:util';
 
 import { ConsoleLogger, type LogFields, type Logger, type LogLevel } from '../../../sdk/typescript/src/index.ts';
 import { app, closeFx } from './tasks.ts';
-import { spinThenLate } from './tasks-more.ts';
+import { spinThenLate } from './spin.ts';
+import './tasks-more.ts';
+import './tasks-waits.ts';
 
 function spinningLogger(spec: { match: string; ms: number; marker: string }): Logger {
   const base = new ConsoleLogger({ name: 'ripresa.worker' });

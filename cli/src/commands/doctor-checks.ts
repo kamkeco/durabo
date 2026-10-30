@@ -9,7 +9,7 @@ import type { Db } from '../db.ts';
 import { CliError, toCliError } from '../errors.ts';
 import { duration, int, time } from '../output.ts';
 import { CLI_FUNCTIONS } from './migrate.ts';
-import { LIVE_MS, maintenanceLag } from './overview.ts';
+import { LIVE_MS, maintenanceLag, overdue } from './overview.ts';
 
 export type Status = 'ok' | 'warn' | 'problem' | 'skip';
 
@@ -96,7 +96,30 @@ export async function checkEngine(db: Db, f: Facts): Promise<CheckResult> {
   return result('engine', 'ok', `installed, protocols ${hello.min} to ${hello.max} (this CLI speaks ${PROTOCOL}), sources ${hello.source_hash ?? 'unrecorded'}${hello.test_install ? ', a test install' : ''}`);
 }
 
+/**
+ * Names configure_grants's mapping still holds for roles dropped since, for a caller that can read
+ * the mapping (the owner, a superuser); none for anyone else, whose role_map() skips them.
+ */
+async function droppedGrantees(db: Db, f: Facts): Promise<Array<{ role: string; grantee: string }>> {
+  if (!f.hasRipresa) return [];
+  const { readable } = await db.one<{ readable: boolean }>(`select case when has_schema_privilege('ripresa', 'usage')
+    then coalesce(has_table_privilege(to_regclass('ripresa.role_grantees'), 'select'), false) else false end as readable`);
+  if (!readable) return [];
+  return db.query(`select g.role, g.grantee from ripresa.role_grantees as g
+                    where not exists (select 1 from pg_roles as r where r.rolname = g.grantee) order by 1, 2`);
+}
+
 export async function checkPrivileges(db: Db, f: Facts): Promise<CheckResult> {
+  const own = await callerPrivileges(db, f);
+  const dropped = own.status === 'skip' ? [] : await droppedGrantees(db, f);
+  if (dropped.length === 0) return own;
+  return result('privileges', 'problem',
+    `the role mapping names ${dropped.length === 1 ? 'a role that no longer exists' : `${dropped.length} roles that no longer exist`}: ${[...new Set(dropped.map((g) => g.grantee))].join(', ')}`,
+    [...dropped.map((g) => `${g.role}: ${g.grantee} (dropped)`), `also: ${own.summary}`, ...own.details],
+    `as the engine's owner, re-run select * from ripresa_v1.configure_grants('{}'), which forgets dropped roles; until then a role created under one of these names gets their Ripresa roles at the next configure_grants or install${own.fix === undefined ? '' : `. Also: ${own.fix}`}`);
+}
+
+async function callerPrivileges(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.hasV1) return result('privileges', 'skip', SKIP_ENGINE);
   if (f.superuser || f.role === f.owner) {
     f.reads = f.engine;
@@ -167,16 +190,25 @@ export async function checkListen(db: Db, other: Db): Promise<CheckResult> {
   }
 }
 
-export async function checkPooler(db: Db, f: Facts): Promise<CheckResult> {
+// Two kinds of probe. On one connection, transaction after transaction: the server process
+// changing, or a session setting lost, is a pooler handing out its server connections in turn.
+// Across doctor's two connections: one server process serving both, or a setting made on one seen
+// on the other, is a pooler reusing the server connection released last (PgBouncer's default),
+// which keeps the first kind quiet for a client alone on it.
+export async function checkPooler(db: Db, other: Db, f: Facts): Promise<CheckResult> {
   const strong: string[] = [];
   const weak: string[] = [];
+  const pid = async (c: Db) => (await c.one<{ pid: number }>('select pg_backend_pid() as pid')).pid;
   const pids = new Set<number>();
-  for (let i = 0; i < 4; i++) pids.add((await db.one<{ pid: number }>('select pg_backend_pid() as pid')).pid);
+  for (let i = 0; i < 4; i++) pids.add(await pid(db));
   if (pids.size > 1) strong.push(`the server process changed between transactions on one connection (pg_backend_pid ${[...pids].join(', ')})`);
+  const mine = await pid(db);
+  if ((await pid(other)) === mine) strong.push(`one server process served both of doctor's connections (pg_backend_pid ${mine}): clients share server sessions`);
   const probe = randomBytes(6).toString('hex');
+  const setting = "select current_setting('ripresa_doctor.probe', true) as v";
   await db.query("select set_config('ripresa_doctor.probe', $1, false)", [probe]);
-  const kept = (await db.one<{ v: string | null }>("select current_setting('ripresa_doctor.probe', true) as v")).v;
-  if (kept !== probe) strong.push('a session setting didn\'t survive into the next transaction (SET is lost between transactions)');
+  if ((await db.one<{ v: string | null }>(setting)).v !== probe) strong.push('a session setting didn\'t survive into the next transaction (SET is lost between transactions)');
+  if ((await other.one<{ v: string | null }>(setting)).v === probe) strong.push('a session setting made on one of doctor\'s connections was seen on the other (session state leaks between clients)');
   if (f.serverPort !== null && f.serverPort !== f.clientPort) {
     weak.push(`the CLI connected to port ${f.clientPort} but the server listens on ${f.serverPort}: something forwards connections`);
   }
@@ -193,13 +225,14 @@ export async function checkPooler(db: Db, f: Facts): Promise<CheckResult> {
 export async function checkTick(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.engine) return result('tick', 'skip', SKIP_ENGINE);
   if (!f.reads) return result('tick', 'skip', SKIP_READS);
-  const lag = (await maintenanceLag(db)).filter((l) => l.job !== 'retention');
+  const all = (await maintenanceLag(db)).filter((l) => l.job !== 'retention');
+  const lag = overdue(all);
   const late = lag.filter((l) => l.lag_ms > TICK_LAG_MS);
-  const details = lag.map((l) => `${l.job}: ${l.item}, due ${time(l.due_at)}, ${duration(l.lag_ms)} ago`);
+  const details = all.map((l) => (l.due_at === null || l.lag_ms === null ? `${l.job}: ${l.item}` : `${l.job}: ${l.item}, due ${time(l.due_at)}, ${duration(l.lag_ms)} ago`));
   if (late.length > 0) {
     const worst = late[0] as (typeof late)[number];
     return result('tick', 'problem', `tick isn't being called, or not often enough: its ${worst.job} job is ${duration(worst.lag_ms)} behind`, details,
-      'run at least one worker (workers call tick about once a second), or call select * from ripresa_v1.tick() every second from a scheduler');
+      'the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn\'t enough: run at least one worker (workers call tick about once a second), or call select * from ripresa_v1.tick() every second from a scheduler');
   }
   if (lag.length === 0) return result('tick', 'ok', 'nothing is overdue (with nothing due, whether tick runs can\'t be told)');
   return result('tick', 'ok', `tick keeps up: nothing overdue by more than ${duration(TICK_LAG_MS)}`, details);
@@ -228,14 +261,30 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
 export async function checkVersions(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.engine) return result('versions', 'skip', SKIP_ENGINE);
   if (!f.reads) return result('versions', 'skip', SKIP_READS);
-  const rows = await db.query<{ queue: string; task: string; version: number; ready: number; capped: boolean; oldest_run_at: Date; workers: number }>(
-    'select queue, task, version, ready, capped, oldest_run_at, workers from ripresa_v1.ready_versions($1, 1000)', [LIVE_MS]);
+  type Version = { queue: string; task: string; version: number; ready: number; capped: boolean; oldest_run_at: string; workers: number };
+  // Pages of routing keys, each within the call's budget: ten at most.
+  const rows: Version[] = [];
+  let after: unknown = null;
+  let workersCapped = false;
+  for (let page = 0; page < 10; page++) {
+    const p: { versions: Version[]; next: unknown; workers_capped: boolean } = (await db.one<{ page: { versions: Version[]; next: unknown; workers_capped: boolean } }>(
+      'select ripresa_v1.ready_versions($1, 1000, $2::jsonb) as page', [LIVE_MS, after === null ? null : JSON.stringify(after)])).page;
+    rows.push(...p.versions);
+    workersCapped ||= p.workers_capped;
+    after = p.next;
+    if (after === null) break;
+  }
+  const keys = `${int(rows.length)}${after === null ? '' : '+'} routing key(s)`;
+  const unread = after === null ? [] : [`checked the first ${int(rows.length)} routing keys (ten pages); more remain`];
   const stranded = rows.filter((r) => r.workers === 0);
   if (rows.length === 0) return result('versions', 'ok', 'no ready tasks');
-  if (stranded.length === 0) return result('versions', 'ok', `every version with ready tasks has a live worker (${rows.length} routing key(s))`);
-  return result('versions', 'problem', `${stranded.length} version(s) have ready tasks and no live worker to claim them`,
-    stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${int(r.ready)}${r.capped ? '+' : ''} ready since ${time(r.oldest_run_at.toISOString())}`),
-    'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or resume the code that had them');
+  if (stranded.length === 0) return result('versions', 'ok', `every version with ready tasks has a live worker (${keys})`, unread);
+  const details = [...stranded.slice(0, 10).map((r) => `queue ${r.queue}: ${r.task}@${r.version}, ${int(r.ready)}${r.capped ? '+' : ''} ready since ${time(r.oldest_run_at)}`), ...unread];
+  const fix = 'start workers that register these tasks at these versions on these queues (`ripresa workers` shows what each live worker serves), or resume the code that had them';
+  if (workersCapped) {
+    return result('versions', 'warn', `${stranded.length} version(s) have ready tasks and no live worker among the 5,000 one call reads; there are more live workers`, details, fix);
+  }
+  return result('versions', 'problem', `${stranded.length} version(s) have ready tasks and no live worker to claim them`, details, fix);
 }
 
 export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
@@ -250,8 +299,12 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
     after = p.next;
     if (after === null) break;
   }
-  const behind = (await maintenanceLag(db)).filter((l) => l.job === 'retention' && l.lag_ms > RETENTION_LAG_MS);
-  const details = queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`);
+  const retention = (await maintenanceLag(db)).filter((l) => l.job === 'retention');
+  const behind = overdue(retention).filter((l) => l.lag_ms > RETENTION_LAG_MS);
+  const details = [
+    ...retention.filter((l) => l.capped && l.due_at === null).map((l) => `retention's probe: ${l.item}`),
+    ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
+  ];
   if (behind.length > 0) {
     return result('retention', 'problem', `retention is ${duration((behind[0] as (typeof behind)[number]).lag_ms)} behind: finished tasks outlive their queue's retention`,
       [...behind.map((l) => `oldest past retention: ${l.item}, due ${time(l.due_at)}`), ...details],

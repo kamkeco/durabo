@@ -12,7 +12,7 @@ import { waitUntil } from '../../support/wait.ts';
 import { dbNow, enqueue, taskRow, taskState } from './support.ts';
 
 const COLUMNS =
-  'task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text, task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int, enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz, more boolean';
+  'task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text, task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int, enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz, more boolean, run int';
 
 interface ClaimCall {
   readonly n: string;
@@ -31,7 +31,7 @@ async function wrapClaim(db: TestDb, nowShift = '0'): Promise<void> {
       logged as (insert into public.claim_calls (rows, more) select count(c.task_id), bool_or(c.more) from c)
       select c.task_id, c.epoch, c.lease_token, c.lease_expires_at, c.queue, c.task, c.handler_version, c.payload,
         c.headers, c.failures, c.max_attempts, c.enqueued_at, c.parent_id, c.root_id, c.deadline_at,
-        c.now - interval '${nowShift}', c.more
+        c.now - interval '${nowShift}', c.more, c.run
       from c
     $$`);
 }
@@ -51,7 +51,7 @@ async function wrapClaimGivingUp(db: TestDb, times: number): Promise<void> {
         insert into public.claim_calls (rows, more) values (1, true);
         return query select null::uuid, null::bigint, null::uuid, null::timestamptz, null::text, null::text, null::int,
           null::jsonb, null::jsonb, null::int, null::int, null::timestamptz, null::uuid, null::uuid, null::timestamptz,
-          clock_timestamp(), true;
+          clock_timestamp(), true, null::int;
       else
         insert into public.claim_calls (rows, more) values (-1, null);
         return query select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms);
@@ -80,7 +80,7 @@ async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
         insert into public.claim_calls (queue, rows, more) values (p_queue, 0, true);
         return query select null::uuid, null::bigint, null::uuid, null::timestamptz, null::text, null::text, null::int,
           null::jsonb, null::jsonb, null::int, null::int, null::timestamptz, null::uuid, null::uuid, null::timestamptz,
-          clock_timestamp(), true;
+          clock_timestamp(), true, null::int;
         return;
       end if;
       return query
@@ -90,7 +90,7 @@ async function wrapClaimTwoQueues(db: TestDb): Promise<void> {
           select p_queue, count(*), bool_or(c.more) or exists (select 1 from taken) from c)
         select c.task_id, c.epoch, c.lease_token, c.lease_expires_at, c.queue, c.task, c.handler_version, c.payload,
           c.headers, c.failures, c.max_attempts, c.enqueued_at, c.parent_id, c.root_id, c.deadline_at,
-          c.now, c.more or exists (select 1 from taken)
+          c.now, c.more or exists (select 1 from taken), c.run
         from c;
     end $$`);
 }

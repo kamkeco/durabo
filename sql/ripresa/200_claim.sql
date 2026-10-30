@@ -83,7 +83,7 @@ returns table (
   task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text,
   task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int,
   enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz,
-  more boolean)
+  more boolean, run int)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -344,6 +344,7 @@ begin
     -- The database time the lease runs from: lease_expires_at = now + the lease.
     now := v_out_at[i];
     more := v_more;
+    run := v_task.run;
     return next;
   end loop;
   if v_claimed = 0 and v_more then

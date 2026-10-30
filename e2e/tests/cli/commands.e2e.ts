@@ -123,6 +123,47 @@ test('tasks cancel and resume act through the audited functions, as an administr
   });
 });
 
+test('tasks show gives a result to the observer and producer roles and its size to an administrator alone; errors and audit entries to both', async ({ db, procs }) => {
+  // Decided (contract, "Operator reads (E19)"): operators act on tasks without reading the data in
+  // them; SDK errors carry no values.
+  await db.query(`select ripresa_v1.register_worker($1, '{"queues": ["qa"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
+  const [done, broken, dropped] = (await enqueue(db, 'qa', 'job', 3)) as [string, string, string];
+  await db.query(`select ripresa_v1.cancel($1, '{"reason": "a duplicate", "on_behalf_of": "alice"}')`, [dropped]);
+  const leases = new Map((await claim(db, 'qa', 'job', 2)).map((l) => [l.task_id, l]));
+  const d = leases.get(done);
+  const b = leases.get(broken);
+  await db.query(`select ripresa_v1.complete($1, $2, $3, '{"answer": 42}')`, [d?.task_id, d?.epoch, d?.lease_token]);
+  await db.query(`select ripresa_v1.fail($1, $2, $3, '{"type": "Boom", "message": "it broke"}', false)`, [b?.task_id, b?.epoch, b?.lease_token]);
+  await withLoginRoles(db, { watcher: ['observer'], admin: ['administrator'], both: ['observer', 'administrator'], maker: ['producer', 'administrator'] }, async (urls) => {
+    const show = async (who: string, id: string): Promise<Record<string, unknown>> => {
+      const run = await cli(procs, null, ['tasks', 'show', id, '--json'], { url: urls[who] as string });
+      expect(run.code, run.stderr).toBe(0);
+      return json<{ task: Record<string, unknown> }>(run).task;
+    };
+    const seen: Record<string, unknown> = {};
+    for (const who of ['watcher', 'admin', 'both', 'maker']) {
+      const task = await show(who, done);
+      seen[who] = { result: 'result' in task ? task.result : '(absent)', result_bytes: task.result_bytes };
+    }
+    expect(seen).toEqual({
+      watcher: { result: { answer: 42 }, result_bytes: 14 },
+      admin: { result: '(absent)', result_bytes: 14 },
+      both: { result: { answer: 42 }, result_bytes: 14 },
+      maker: { result: { answer: 42 }, result_bytes: 14 },
+    });
+    for (const who of ['watcher', 'admin']) {
+      expect((await show(who, broken)).error, who).toEqual({ type: 'Boom', message: 'it broke' });
+      expect((await show(who, dropped)).audit, who).toEqual([
+        expect.objectContaining({ action: 'cancel', on_behalf_of: 'alice', details: expect.objectContaining({ reason: 'a duplicate' }) }),
+      ]);
+    }
+    const asAdmin = await cli(procs, null, ['tasks', 'show', done], { url: urls.admin as string });
+    expect(asAdmin.stdout).toMatch(/result:\s+14 bytes \(not shown: the observer or producer role shows results\)/);
+    expect(asAdmin.stdout).not.toContain('answer');
+    expect((await cli(procs, null, ['tasks', 'show', done], { url: urls.watcher as string })).stdout).toMatch(/result:\s+\{"answer":42\}/);
+  });
+});
+
 test('schedules: list, show, preview, and pause and resume as an audited administrator', async ({ db, procs }) => {
   await db.query(`select * from ripresa_v1.put_schedule('nightly', '{"cron": "0 3 * * *", "time_zone": "Europe/Rome", "queue": "qa", "task": "report"}')`);
   await db.query(`select * from ripresa_v1.put_schedule('pulse', '{"every_ms": 60000, "queue": "qa", "task": "ping"}')`);
