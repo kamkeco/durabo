@@ -65,6 +65,29 @@ export async function wokenIn(db: TestDb, fx: Parameters<typeof waitForEffect>[0
   return started.at.getTime() - new Date(row.enqueued_at).getTime();
 }
 
+/**
+ * Makes every handover fail: `notify_enabled(null, 'wake')`, which only a handover asks (inside
+ * `wake_release` and `wake_handover`), raises as a full lock table would (53200). Returns the
+ * function that puts the real one back; calling it again does nothing.
+ */
+export async function failHandovers(db: TestDb): Promise<() => Promise<void>> {
+  await db.query('alter function ripresa.notify_enabled(text, text) rename to notify_enabled_real');
+  await db.query(
+    `create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean language plpgsql as $$
+     begin
+       if p_queue is null then raise exception 'out of shared memory' using errcode = '53200'; end if;
+       return ripresa.notify_enabled_real(p_queue, p_kind);
+     end $$`,
+  );
+  let restored = false;
+  return async () => {
+    if (restored) return;
+    restored = true;
+    await db.query('drop function ripresa.notify_enabled(text, text)');
+    await db.query('alter function ripresa.notify_enabled_real(text, text) rename to notify_enabled');
+  };
+}
+
 /** What `wake_awaits` recorded: how late each of its awaits returned, and the worker's CPU in cores. */
 export function awaitsOf(entry: FxEntry): { late_ms: number[]; cores: number } {
   return entry.detail as { late_ms: number[]; cores: number };

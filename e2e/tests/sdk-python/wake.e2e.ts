@@ -6,8 +6,8 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { enqueue, taskRow, waitForEffect } from './support.ts';
-import { holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
+import { enqueue, taskRow, taskState, waitForEffect } from './support.ts';
+import { failHandovers, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 test.describe('python sdk: wake-ups', () => {
   test('an idle worker wakes on an enqueue well before its poll interval (30 s): the handler starts within 2 s', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -140,52 +140,45 @@ test.describe('python sdk: wake-ups', () => {
 
   // The handover fails inside wake_release: notify_enabled(null, 'wake'), which only a handover
   // asks, raises as a full lock table would (53200). The release gives up its keys all the same and
-  // sends nothing, so the worker owes the handover, and sends it alone once the failure is gone.
-  test('a wake_release that fails gives up its keys and sends no handover; the worker owes it, and sends it alone once it can', { timeout: 90_000 }, async ({ db, fx, python }) => {
+  // sends nothing, so the worker owes the handover, and sends it alone once the failure is gone,
+  // while its one slot is still busy (review 9, L1): B, covered, is idle beside new work meanwhile.
+  test('a wake_release that fails gives up its keys and sends no handover; the worker owes it, and sends it alone once it can, while its every slot is busy', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const [one, two] = await onShards(db, 2);
-    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE], { name: 'worker-a' });
+    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE, '--concurrency', '1'], { name: 'worker-a' });
     const pa = await listenerPid(a);
     await holds(db, pa, `arm ${one!.shard}`, 'worker A');
     await holds(db, pa, `arm ${two!.shard}`, 'worker A');
     const b = await python.worker(['--queues', one!.queue, ...IDLE], { name: 'worker-b' });
     const pb = await listenerPid(b);
     await holds(db, pb, `cover ${one!.shard}`, 'worker B');
-    await db.query('alter function ripresa.notify_enabled(text, text) rename to notify_enabled_real');
-    await db.query(
-      `create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean language plpgsql as $$
-       begin
-         if p_queue is null then raise exception 'out of shared memory' using errcode = '53200'; end if;
-         return ripresa.notify_enabled_real(p_queue, p_kind);
-       end $$`,
-    );
-    let restored = false;
-    const restore = async () => {
-      if (restored) return;
-      restored = true;
-      await db.query('drop function ripresa.notify_enabled(text, text)');
-      await db.query('alter function ripresa.notify_enabled_real(text, text) rename to notify_enabled');
-    };
+    const restore = await failHandovers(db);
+    let long = '';
     try {
-      // A task on the second shard: A gives up every key before it runs, and the first shard's
-      // handover, B being covered there, fails.
-      const id = await enqueue(db, two!.queue, 'wake_job', {});
+      // A long task on the second shard: A gives up every key before it runs, and the first shard's
+      // handover, B being covered there, fails. A's one slot stays busy for 20 s.
+      long = await enqueue(db, two!.queue, 'wake_job', { sleep: 20 });
       await a.waitForLine(new RegExp(`wake_release failed \\(OutOfMemory: out of shared memory \\(SQLSTATE 53200\\)\\): its keys are given up; the handovers of ${one!.channel} are owed`), { timeoutMs: 20_000 });
-      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await waitForEffect(fx, long, 'start', { timeoutMs: 20_000 });
       expect(await keys(db, pa)).not.toContain(`arm ${one!.shard}`);
       expect(b.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\)`));
     } finally {
       await restore();
     }
+    // A task on the first shard, while the long one runs: B, handed over to, wakes within 2 s.
+    const id2 = await enqueue(db, one!.queue, 'wake_job', {});
+    expect(await wokenIn(db, fx, id2)).toBeLessThan(2_000);
+    expect(await taskState(db, long)).toBe('running');
     await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 30_000 });
     await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend \\d+`), { timeoutMs: 20_000 });
-    // The first shard has a sentinel again (B, or A's listener), and an enqueue there wakes it.
+    // The first shard has a sentinel again (B, or A's listener once its slot is free), and an
+    // enqueue there wakes it.
     await waitUntil(
       async () => ([...(await keys(db, pb)), ...(await keys(db, latestPid(a)))].includes(`arm ${one!.shard}`) ? true : undefined),
       'a sentinel on the first shard again',
       { timeoutMs: 20_000, intervalMs: 20 },
     );
-    const id2 = await enqueue(db, one!.queue, 'wake_job', {});
-    expect(await wokenIn(db, fx, id2)).toBeLessThan(2_000);
+    const id3 = await enqueue(db, one!.queue, 'wake_job', {});
+    expect(await wokenIn(db, fx, id3)).toBeLessThan(2_000);
   });
 
   // The old listener goes through a proxy that the test blackholes, so its backend lives on, holding

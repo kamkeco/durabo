@@ -392,6 +392,15 @@ class Listener:
             return None
         return self._owed_due
 
+    def debt_due(self) -> float | None:
+        """When the owed handovers can next be acted on while every slot is busy: their next try on
+        the session, or, without one, the reconnect that brings one (none once wake-ups are off)."""
+        if not any(s.owed for s in self.shards.values()):
+            return None
+        if self.conn is not None:
+            return self._owed_due
+        return None if self.disabled else self.reconnect_at
+
     def _owed_back_off(self) -> None:
         self._owed_delay = random.uniform(0.005, 0.02) if not self._owed_delay else min(1.0, self._owed_delay * 2)
         self._owed_due = time.monotonic() + self._owed_delay

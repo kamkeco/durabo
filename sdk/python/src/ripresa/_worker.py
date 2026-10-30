@@ -443,7 +443,14 @@ class Worker:
                 todo = None
             free = self.concurrency - len(self._running)
             if free <= 0:
-                await self._wait(None)  # a notification meanwhile only sets its flag
+                # Every slot busy: a notification meanwhile only sets its flag. The owed handovers
+                # are still paid (step 6): this worker holds no key now, and a covered worker may be
+                # idle beside new work. So the wait ends at a freed slot or at the debt's next try,
+                # or at the reconnect that brings a session to pay it on, whichever comes first.
+                due = lst.debt_due()
+                await self._wait(None if due is None else max(0.0, due - time.monotonic()))
+                if lst.conn is not None:
+                    await lst.pay()
                 todo = None
                 continue
             to_check: set[str] = set()
