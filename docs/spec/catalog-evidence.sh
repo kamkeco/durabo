@@ -7,7 +7,8 @@
 #   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref]
 #
 # Defaults: main (the engine core with the hot path, whose claim samples its times after each row
-# lock), ws/waits (E06), and a870110, the engine core before the hot path merged, whose claim used
+# lock), main again for E06's workload (merged in 7e510b7; name another ref to try an E06 change), and
+# a870110, the engine core before the hot path merged, whose claim used
 # the statement's start: the negative control of the claim race (invariants.md I4). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
 # transaction, into a fresh database of its own, dropped at the end. Server: PGHOST, PGPORT, PGUSER,
 # PGPASSWORD (default 127.0.0.1:55440, ripresa). Needs psql, node (to read the catalog) and git.
@@ -18,7 +19,7 @@ set -uo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 core_ref=${1:-main}
-e06_ref=${2:-ws/waits}
+e06_ref=${2:-main}
 control_ref=${3:-a870110}
 export PGHOST=${PGHOST:-127.0.0.1} PGPORT=${PGPORT:-55440} PGUSER=${PGUSER:-ripresa}
 export PGPASSWORD=${PGPASSWORD:-ripresa}
@@ -132,7 +133,6 @@ core_workload() {
   legal 'fail, resume, reclaim'
   inject 'failures after resume' I5.2 "update ripresa.tasks set failures = 2 where id = '$t'"
   inject 'resume audit without its count' I5.2 "update ripresa.audit set details = details - 'failures' where task_id = '$t'"
-}
   # A lease reaped after a cancellation request, before tick enforces it (one lease after the
   # request): the task ends cancelled and the loss isn't charged (contract section 2, expire), so
   # I5's check 2 doesn't count that lost attempt (found by the e2e suite's teardown check).
@@ -152,6 +152,7 @@ core_workload() {
   fi
   legal 'lease reaped after a cancel request'
   inject 'a reap after a cancel request charged' I5.2 "update ripresa.tasks set failures = 1 where id = '$t'"
+}
 
 # Polls a query until it returns the expected value, for up to 10 s.
 until_sql() { # query expected

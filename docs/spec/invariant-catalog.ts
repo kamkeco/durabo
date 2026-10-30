@@ -11,9 +11,9 @@
 //   - checks that compare with the checking session's clock (a `ready` task's run_at), which give
 //     false alarms when the scenario runs on virtual time (ripresa.fake_now) and the checker doesn't;
 //   - I7, whose tables E09 hasn't designed yet.
-// I2r, I3 and I8w are E06's, provisional: written against ws/waits (2dbd74f), skipped (requires) on
-// an engine without its tables. Columns that only a later engine has (written_by, reset_epoch) are
-// read through to_jsonb, so every query also runs on the core engine.
+// I2r, I3 and I8w are E06's, checked against main's E06 (merged in 7e510b7), and skipped (requires)
+// on an engine without its tables. Columns that only a later engine has (written_by, reset_epoch)
+// are read through to_jsonb, so every query also runs on the core engine.
 // Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
 // lock, so they hold on a database clock that doesn't run backwards, with every session of a
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
@@ -67,7 +67,7 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
-    // E06, provisional: needs ripresa.waits, which holds a wait exactly while it is open. A partial
+    // E06: needs ripresa.waits, which holds a wait exactly while it is open. A partial
     // check: once a wait resolves, its registration's seq and name are kept nowhere but the row
     // itself, so this can't confirm the row sits at the registered seq under the registered name.
     // What it checks: a wait kind, written for the attempt of its epoch, which ended waiting on the
@@ -198,7 +198,7 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i5--epochs-only-increase-suspensions-are-free`,
   },
   {
-    // E06, provisional: ripresa.waits holds a wait exactly while it is open; ripresa.messages the
+    // E06: ripresa.waits holds a wait exactly while it is open; ripresa.messages the
     // messages not yet received; ripresa.wait_results what each child wait recorded per child.
     // Message cardinality is a history check (docs/spec/invariants.md I3).
     id: 'I3',
@@ -291,7 +291,7 @@ export const INVARIANTS: readonly Invariant[] = [
     ],
     requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.checkpoints', 'ripresa.audit', 'ripresa.waits',
                'ripresa.messages', 'ripresa.wait_results'],
-    source: `${spec}#i3--waits-resolve-at-most-once-e06-provisional`,
+    source: `${spec}#i3--waits-resolve-at-most-once-e06`,
   },
   {
     // The JSON rules are common to every JSON value: depth <= 64 containers; every number, integer
@@ -365,7 +365,7 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i8--whatever-the-engine-accepts-every-sdk-can-process`,
   },
   {
-    // E06, provisional: the values E06 stores outside checkpoints. A queued message must fit the
+    // E06: the values E06 stores outside checkpoints. A queued message must fit the
     // profile in the form a receive stores it, {"outcome": "value", "value": <payload>}: 31 bytes
     // and one level more, so at most 1,048,545 bytes and 63 levels. A recorded child's result and
     // error follow the task's own rules.
