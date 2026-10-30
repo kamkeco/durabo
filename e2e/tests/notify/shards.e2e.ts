@@ -225,12 +225,20 @@ test('an assignment reads the 63 latest, not every name: a queue created beside 
   const add = (from: number, to: number) =>
     db.query(`insert into ripresa.queues (name, created_at, updated_at)
               select 'bulk-' || g, ripresa.now(), ripresa.now() from generate_series(${from}, ${to}) as g`);
-  await add(1, 100);
   const s = await db.session();
-  await callBuffers(s, "select ripresa.wake_assign('warm-up')");
-  const few = await callBuffers(s, "select ripresa.wake_assign('probe-a')");
+  // An assignment's steady cost: the least of three calls, each rolled back, once the statistics
+  // are fresh. A call that plans again (after an autoanalyze, or a cache flush under load) pays
+  // catalog reads once: 57 more buffers after an ANALYZE, and once 805 in the full suite.
+  const cost = async (name: string) => {
+    await db.query('analyze ripresa.wake_queue_shards');
+    const runs: number[] = [];
+    for (let i = 0; i < 3; i++) runs.push(await callBuffers(s, `select ripresa.wake_assign('${name}-${i}')`));
+    return Math.min(...runs);
+  };
+  await add(1, 100);
+  const few = await cost('probe-a');
   await add(101, 3000);
-  const many = await callBuffers(s, "select ripresa.wake_assign('probe-b')");
+  const many = await cost('probe-b');
   // Deeper indexes add a few buffers (10 here); counting every name read all its pages (44).
   expect(many - few).toBeLessThanOrEqual(20);
   // Still in turn: the 64 latest names hold the 64 shards.
