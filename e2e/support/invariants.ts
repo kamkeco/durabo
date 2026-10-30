@@ -4,7 +4,11 @@
 // An invariant is a query returning the rows that violate it: no rows, it holds. Every check of a
 // set runs in one REPEATABLE READ, read-only transaction, so all of them judge the same snapshot,
 // each under its own savepoint so a broken query doesn't hide the others. The registered set is
-// support/invariant-catalog.ts; a test can add its own.
+// the specification's catalog (support/invariant-catalog.ts re-exports docs/spec/invariant-catalog.ts);
+// a test can add its own. At teardown the fixture checks every test's database against the catalog,
+// less what the test opted out of, saying why (optOut).
+
+import { appendFileSync } from 'node:fs';
 
 import pg from 'pg';
 
@@ -16,6 +20,17 @@ import { settlesWithin, sleep, within } from './wait.ts';
 
 /** Each query's deadline in the fixture's checks and watches, unless `statementTimeoutMs` says otherwise. */
 export const STATEMENT_TIMEOUT_MS = 30_000;
+/**
+ * How long each query of the teardown check waits for a lock: a db.session() the test left holding
+ * one (a failed interleaving) is closed only after this fixture, so the check doesn't wait for it.
+ */
+export const TEARDOWN_LOCK_TIMEOUT_MS = 5_000;
+/** Each query's deadline in the teardown check. */
+export const TEARDOWN_STATEMENT_TIMEOUT_MS = 10_000;
+/** No query of the teardown check starts after this long, so it ends within the framework's 30 s cleanup budget. */
+export const TEARDOWN_BUDGET_MS = 15_000;
+const OPT_OUT_HINT =
+  "A test that leaves such data on purpose opts out of the teardown check, saying why: invariants.optOut('<why>', ['<id>']) (e2e/README.md, invariants).";
 const CONNECT_TIMEOUT_MS = 10_000;
 /** How long stop() gives a cancelled check, then a terminated backend, to wind down. */
 const STOP_GRACE_MS = 1_000;
@@ -45,6 +60,13 @@ export interface Invariant {
 
 export type InvariantStatus = 'holds' | 'violated' | 'skipped' | 'error';
 
+/** One of an invariant's queries: the `check`th of `of`, counted from 1. */
+export interface InvariantQuery {
+  readonly check: number;
+  readonly of: number;
+  readonly sql: string;
+}
+
 export interface InvariantResult {
   readonly id: string;
   readonly title: string;
@@ -53,6 +75,10 @@ export interface InvariantResult {
   readonly rows: readonly Record<string, unknown>[];
   /** Why it was skipped, or the query's error. */
   readonly reason?: string;
+  /** The queries that returned rows, or the one that failed. */
+  readonly queries?: readonly InvariantQuery[];
+  /** The invariant's `source`. */
+  readonly source?: string;
 }
 
 export interface InvariantReport {
@@ -75,6 +101,14 @@ export interface CheckOptions {
    * checkInvariants on its own sets none.
    */
   readonly statementTimeoutMs?: number;
+  /**
+   * How long each query may wait for a lock (lock_timeout). The first that waits longer makes its
+   * invariant 'error', and those after it are 'skipped', unchecked: they would wait on the same
+   * lock. Default: no limit but the deadline.
+   */
+  readonly lockTimeoutMs?: number;
+  /** No invariant starts once the check has run this long: the first left is 'error', the rest 'skipped'. Default: none. */
+  readonly budgetMs?: number;
   /** Abandons the check: once it aborts no query starts, and the check rejects with no verdict. */
   readonly signal?: AbortSignal;
 }
@@ -86,7 +120,8 @@ export async function checkInvariants(
   options: CheckOptions = {},
 ): Promise<InvariantReport> {
   const sampleRows = options.sampleRows ?? 5;
-  const { signal, statementTimeoutMs } = options;
+  const { signal, statementTimeoutMs, lockTimeoutMs, budgetMs } = options;
+  const startedAt = Date.now();
   const selected = options.only === undefined ? invariants : invariants.filter((inv) => options.only?.includes(inv.id));
   const results: InvariantResult[] = [];
   signal?.throwIfAborted();
@@ -95,23 +130,45 @@ export async function checkInvariants(
     if (statementTimeoutMs !== undefined) {
       await client.query(`set local statement_timeout = ${Math.max(1, Math.ceil(statementTimeoutMs))}`);
     }
+    if (lockTimeoutMs !== undefined) {
+      await client.query(`set local lock_timeout = ${Math.max(1, Math.ceil(lockTimeoutMs))}`);
+    }
     const at = (await client.query<{ at: Date }>('select statement_timestamp() as at')).rows[0]?.at ?? new Date();
+    // Why the invariants left aren't checked, once a query waited on a lock or the budget ran out.
+    let halted: string | undefined;
     for (const invariant of selected) {
       signal?.throwIfAborted();
-      const missing: string[] = [];
-      for (const relation of invariant.requires ?? []) {
-        const { rows } = await client.query<{ ok: boolean }>('select to_regclass($1) is not null as ok', [relation]);
-        if (rows[0]?.ok !== true) missing.push(relation);
+      const about = { id: invariant.id, title: invariant.title, ...(invariant.source === undefined ? {} : { source: invariant.source }) };
+      if (halted !== undefined) {
+        results.push({ ...about, status: 'skipped', rows: [], reason: `not checked: ${halted}` });
+        continue;
       }
+      if (budgetMs !== undefined && Date.now() - startedAt > budgetMs) {
+        halted = `the check ran out of its ${budgetMs} ms budget`;
+        results.push({ ...about, status: 'error', rows: [], reason: `not checked: ${halted}` });
+        continue;
+      }
+      const required = invariant.requires ?? [];
+      const missing =
+        required.length === 0
+          ? []
+          : (
+              await client.query<{ relation: string }>(
+                'select relation from unnest($1::text[]) with ordinality as r(relation, n) where to_regclass(relation) is null order by n',
+                [required],
+              )
+            ).rows.map((row) => row.relation);
       if (missing.length > 0) {
-        results.push({ id: invariant.id, title: invariant.title, status: 'skipped', rows: [], reason: `missing ${missing.join(', ')}` });
+        results.push({ ...about, status: 'skipped', rows: [], reason: `missing ${missing.join(', ')}` });
         continue;
       }
       const queries = typeof invariant.violations === 'string' ? [invariant.violations] : invariant.violations;
       const rows: Record<string, unknown>[] = [];
-      let failure: string | undefined;
+      const violated: InvariantQuery[] = [];
+      let failure: { reason: string; query: InvariantQuery } | undefined;
       for (const [index, violations] of queries.entries()) {
         signal?.throwIfAborted();
+        const named: InvariantQuery = { check: index + 1, of: queries.length, sql: violations };
         // Newlines around the query, so a comment on its last line can't swallow the closing parenthesis.
         const query = violations.trim().replace(/;+\s*$/, '');
         await client.query('savepoint invariant');
@@ -119,26 +176,33 @@ export async function checkInvariants(
           const result = await client.query(`select * from (\n${query}\n) as violations limit ${sampleRows + 1}`);
           await client.query('release savepoint invariant');
           rows.push(...result.rows.map((row) => (queries.length > 1 ? { check: index + 1, ...row } : row)));
+          if (result.rows.length > 0) violated.push(named);
         } catch (error) {
           // Cancelled because the check was abandoned: no verdict on this invariant.
           if (signal?.aborted) throw error;
           await client.query('rollback to savepoint invariant');
           const err = error as Error & { code?: string };
           const timedOut = err.code === '57014' && statementTimeoutMs !== undefined && /statement timeout/.test(err.message);
-          const reason = timedOut ? `did not finish within ${statementTimeoutMs} ms (${err.message})` : err.message;
-          failure = `${queries.length > 1 ? `check ${index + 1}: ` : ''}${reason}`;
+          const lockWait = err.code === '55P03' && lockTimeoutMs !== undefined && /lock timeout/.test(err.message);
+          const reason = timedOut
+            ? `did not finish within ${statementTimeoutMs} ms (${err.message})`
+            : lockWait
+              ? `waited more than ${lockTimeoutMs} ms for a lock that a session still holds (${err.message})`
+              : err.message;
+          failure = { reason: `${queries.length > 1 ? `check ${index + 1}: ` : ''}${reason}`, query: named };
+          if (lockWait) halted = `${invariant.id} waited on a lock`;
           break;
         }
       }
       if (failure !== undefined) {
-        results.push({ id: invariant.id, title: invariant.title, status: 'error', rows: [], reason: failure });
+        results.push({ ...about, status: 'error', rows: [], reason: failure.reason, queries: [failure.query] });
       } else {
         results.push({
-          id: invariant.id,
-          title: invariant.title,
+          ...about,
           status: rows.length === 0 ? 'holds' : 'violated',
           rows: rows.slice(0, sampleRows),
           ...(rows.length > sampleRows ? { reason: `more than ${sampleRows} violating rows` } : {}),
+          ...(violated.length > 0 ? { queries: violated } : {}),
         });
       }
     }
@@ -150,13 +214,20 @@ export async function checkInvariants(
   }
 }
 
-/** A report's failures, readable. */
+/** A query on one line, cut to `max` characters: enough to find it where it's written. */
+function oneLine(sql: string, max = 320): string {
+  const line = sql.replace(/\s+/g, ' ').trim();
+  return line.length > max ? `${line.slice(0, max - 1)}…` : line;
+}
+
+/** A report's failures, readable: each invariant, the queries that returned rows (or failed), and the rows. */
 export function formatFailures(report: InvariantReport): string {
   return report.failures
     .map((r) => {
-      const head = `${r.id} ${r.status === 'error' ? 'could not be checked' : 'violated'}: ${r.title}`;
+      const head = `${r.id} ${r.status === 'error' ? 'could not be checked' : 'violated'}: ${r.title}${r.source === undefined ? '' : ` (${r.source})`}`;
+      const queries = (r.queries ?? []).map((q) => `    ${q.of > 1 ? `check ${q.check} of ${q.of}` : 'query'}: ${oneLine(q.sql)}`);
       const rows = r.rows.map((row) => `    ${JSON.stringify(row)}`);
-      return [head, ...(r.reason === undefined ? [] : [`    ${r.reason}`]), ...rows].join('\n');
+      return [head, ...queries, ...(r.reason === undefined ? [] : [`    ${r.reason}`]), ...rows].join('\n');
     })
     .join('\n');
 }
@@ -164,14 +235,20 @@ export function formatFailures(report: InvariantReport): string {
 export class InvariantViolation extends Error {
   readonly reports: readonly InvariantReport[];
 
-  constructor(reports: readonly InvariantReport[], when: string) {
+  constructor(reports: readonly InvariantReport[], when: string, hint?: string) {
     const failing = reports.filter((report) => !report.ok);
     const first = failing[0];
     const text = first === undefined ? '' : formatFailures(first);
-    super(`invariants failed ${when} (${failing.length} failing check(s); first at ${first?.at.toISOString()}):\n${text}`);
+    super(`invariants failed ${when} (${failing.length} failing check(s); first at ${first?.at.toISOString()}):\n${text}${hint === undefined ? '' : `\n${hint}`}`);
     this.name = 'InvariantViolation';
     this.reports = reports;
   }
+}
+
+/** A test's opt-out of the catalog check at teardown: of the whole catalog, or of the invariants `ids` names. */
+export interface OptOut {
+  readonly reason: string;
+  readonly ids?: readonly string[];
 }
 
 /**
@@ -270,11 +347,15 @@ export class InvariantWatch {
   }
 }
 
-/** The `invariants` fixture: the registered invariants plus the test's own, checked against the test database. */
+/**
+ * The `invariants` fixture: the registered invariants plus the test's own, checked against the test
+ * database on demand, and the catalog checked once more at teardown, less the test's opt-outs.
+ */
 export class InvariantChecks implements EvidenceSource {
   readonly #db: TestDb;
   readonly #own: Invariant[] = [];
   readonly #watches: InvariantWatch[] = [];
+  readonly #optOuts: OptOut[] = [];
   #last: InvariantReport | undefined;
 
   constructor(db: TestDb) {
@@ -338,6 +419,81 @@ export class InvariantChecks implements EvidenceSource {
       ),
     );
     if (errors.length > 0) throw new Error(errors.join('\n'));
+  }
+
+  /**
+   * Opts this test out of the catalog check at teardown, saying why: of the catalog invariants `ids`
+   * names, or of the whole catalog when it names none. For a test that leaves such data on purpose
+   * (it writes corrupt rows to see them caught, say), never for one that merely fails the check.
+   */
+  optOut(reason: string, ids?: readonly string[]): void {
+    if (reason.trim() === '') throw new Error('an opt-out of the teardown check says why');
+    if (ids !== undefined) {
+      const unknown = ids.filter((id) => !INVARIANTS.some((invariant) => invariant.id === id));
+      if (ids.length === 0 || unknown.length > 0) throw new Error(`no catalog invariant ${unknown.join(', ') || '(none named)'} to opt out of`);
+    }
+    this.#optOuts.push(ids === undefined ? { reason } : { reason, ids: [...ids] });
+  }
+
+  /** The test's opt-outs of the teardown check, in order. */
+  get optOuts(): readonly OptOut[] {
+    return this.#optOuts;
+  }
+
+  /** What the teardown check runs: the catalog, less the invariants the test opted out of. */
+  get atTeardown(): readonly Invariant[] {
+    if (this.#optOuts.some((optOut) => optOut.ids === undefined)) return [];
+    const out = new Set(this.#optOuts.flatMap((optOut) => optOut.ids ?? []));
+    return INVARIANTS.filter((invariant) => !out.has(invariant.id));
+  }
+
+  /**
+   * Checks the test's database against the catalog, less the opt-outs, on one snapshot: each query
+   * within TEARDOWN_STATEMENT_TIMEOUT_MS, never waiting on a lock longer than
+   * TEARDOWN_LOCK_TIMEOUT_MS, none started after TEARDOWN_BUDGET_MS. Throws InvariantViolation,
+   * naming each failing invariant, its queries and their rows, unless all hold. With
+   * RIPRESA_E2E_CATALOG_LOG set to a file, appends a JSON line with the check's time to it.
+   */
+  async verifyCatalog(): Promise<InvariantReport | undefined> {
+    const invariants = this.atTeardown;
+    if (invariants.length === 0) return undefined;
+    const started = performance.now();
+    const client = await this.#db.pool.connect();
+    let report: InvariantReport;
+    try {
+      report = await checkInvariants(client, invariants, {
+        statementTimeoutMs: TEARDOWN_STATEMENT_TIMEOUT_MS,
+        lockTimeoutMs: TEARDOWN_LOCK_TIMEOUT_MS,
+        budgetMs: TEARDOWN_BUDGET_MS,
+      });
+    } finally {
+      client.release();
+    }
+    const log = process.env['RIPRESA_E2E_CATALOG_LOG'];
+    if (log !== undefined && log !== '') {
+      const ms = Math.round(performance.now() - started);
+      appendFileSync(log, `${JSON.stringify({ db: this.#db.name, ms, invariants: invariants.length, ok: report.ok })}\n`);
+    }
+    if (!report.ok) throw new InvariantViolation([report], "at teardown, on the test's database", OPT_OUT_HINT);
+    return report;
+  }
+
+  /**
+   * The fixture's teardown: dispose(), then verifyCatalog(), even when a watch failed. Runs after
+   * every fixture above it in fixtures/index.ts is torn down (processes stopped, sessions closed),
+   * so it judges what the test left, not a scenario in flight.
+   */
+  async teardown(): Promise<void> {
+    const watches = await this.dispose().then(
+      () => undefined,
+      (error: Error) => error,
+    );
+    const catalog = await this.verifyCatalog().then(
+      () => undefined,
+      (error: Error) => error,
+    );
+    if (watches !== undefined && catalog !== undefined) throw new Error(`${watches.message}\n${catalog.message}`);
+    if (watches !== undefined || catalog !== undefined) throw watches ?? catalog;
   }
 
   [EVIDENCE](): string {

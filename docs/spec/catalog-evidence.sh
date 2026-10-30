@@ -7,7 +7,8 @@
 #   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref]
 #
 # Defaults: main (the engine core with the hot path, whose claim samples its times after each row
-# lock), ws/waits (E06), and a870110, the engine core before the hot path merged, whose claim used
+# lock), main again for E06's workload (merged in 7e510b7; name another ref to try an E06 change), and
+# a870110, the engine core before the hot path merged, whose claim used
 # the statement's start: the negative control of the claim race (invariants.md I4). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
 # transaction, into a fresh database of its own, dropped at the end. Server: PGHOST, PGPORT, PGUSER,
 # PGPASSWORD (default 127.0.0.1:55440, ripresa). Needs psql, node (to read the catalog) and git.
@@ -18,7 +19,7 @@ set -uo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 core_ref=${1:-main}
-e06_ref=${2:-ws/waits}
+e06_ref=${2:-main}
 control_ref=${3:-a870110}
 export PGHOST=${PGHOST:-127.0.0.1} PGPORT=${PGPORT:-55440} PGUSER=${PGUSER:-ripresa}
 export PGPASSWORD=${PGPASSWORD:-ripresa}
@@ -50,15 +51,20 @@ JS
 db=
 sql() { "$PSQL" -X -q -At -v ON_ERROR_STOP=1 -d "$db" -c "$1"; }
 
-# A database with ref's engine, and countall.sql: one count per query whose tables exist.
+# A database with ref's engine, and countall.sql: one count per query whose tables exist. Installed
+# as a test install (ripresa.install_test, as the e2e harness does), so ripresa.fake_now is honoured
+# (OI-8): the workloads that set it run on that clock reading.
 install() { # name ref
   db=bspec_ev_${1}_$$
   dbs+=("$db")
   "$PSQL" -X -q -d postgres -c "create database $db" >/dev/null || exit 2
   local f
-  for f in $(git -C "$root" ls-tree --name-only "$2" sql/ripresa/ | grep '\.sql$' | sort); do
-    git -C "$root" show "$2:$f"
-  done >"$work/$1.sql"
+  {
+    echo "select set_config('ripresa.install_test', 'on', true);"
+    for f in $(git -C "$root" ls-tree --name-only "$2" sql/ripresa/ | grep '\.sql$' | sort); do
+      git -C "$root" show "$2:$f"
+    done
+  } >"$work/$1.sql"
   "$PSQL" -X -q -v ON_ERROR_STOP=1 -1 -d "$db" -f "$work/$1.sql" >/dev/null 2>"$work/$1.err" \
     || { echo "install of $2 failed:"; cat "$work/$1.err"; exit 2; }
   : >"$work/$1.count.sql"
@@ -127,6 +133,25 @@ core_workload() {
   legal 'fail, resume, reclaim'
   inject 'failures after resume' I5.2 "update ripresa.tasks set failures = 2 where id = '$t'"
   inject 'resume audit without its count' I5.2 "update ripresa.audit set details = details - 'failures' where task_id = '$t'"
+  # A lease reaped after a cancellation request, before tick enforces it (one lease after the
+  # request): the task ends cancelled and the loss isn't charged (contract section 2, expire), so
+  # I5's check 2 doesn't count that lost attempt (found by the e2e suite's teardown check).
+  local t0 t20 t31
+  t0=$(sql "select ripresa.iso(clock_timestamp() + interval '2 days')")
+  t20=$(sql "select ripresa.iso('$t0'::timestamptz + interval '20 seconds')")
+  t31=$(sql "select ripresa.iso('$t0'::timestamptz + interval '31 seconds')")
+  export PGOPTIONS="-c ripresa.fake_now=$t0"
+  enq reap >/dev/null; read -r t e k <<<"$(claim reap)"
+  export PGOPTIONS="-c ripresa.fake_now=$t20"
+  sql "select ripresa_v1.cancel('$t')" >/dev/null
+  export PGOPTIONS="-c ripresa.fake_now=$t31"
+  sql "select next_due_at from ripresa_v1.tick()" >/dev/null
+  unset PGOPTIONS
+  if [[ $(sql "select t.state || ' ' || t.failures || ' ' || a.outcome from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id where t.id = '$t'") != 'cancelled 0 lost' ]]; then
+    bad=$((bad + 1)); echo "  FAIL lease reaped after a cancel request: the task isn't cancelled, uncharged, its attempt lost"
+  fi
+  legal 'lease reaped after a cancel request'
+  inject 'a reap after a cancel request charged' I5.2 "update ripresa.tasks set failures = 1 where id = '$t'"
 }
 
 # Polls a query until it returns the expected value, for up to 10 s.

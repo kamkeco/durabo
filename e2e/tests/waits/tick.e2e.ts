@@ -116,7 +116,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(after.next_due_at).toEqual(at(5_000));
   });
 
-  test('next_due_at folds the work another transaction holds and the work a job set aside', async ({ db, sessions }) => {
+  test('next_due_at folds the work another transaction holds and the work a job set aside', async ({ db, sessions, invariants }) => {
+    invariants.optOut('inserts a checkpoint at a wait\'s seq directly, so its timeout fails and is set aside', ['I2', 'I3']);
     const e = await Engine.open(db);
     // A wait due at 1 s, and a child abandoned by a wait that timed out at once.
     await e.enqueue('q', 'job', {});
@@ -159,7 +160,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(again.next_due_at).toEqual(at(5_000));
   });
 
-  test('waits and the cascade get their share of the 48 scopes when promote takes most of them', { timeout: 120_000 }, async ({ db }) => {
+  test('waits and the cascade get their share of the 48 scopes when promote takes most of them', { timeout: 120_000 }, async ({ db, invariants }) => {
+    invariants.optOut('inserts a checkpoint at each wait\'s seq directly, so its timeout fails', ['I2']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     // 1,000 scheduled tasks due, one in 50 of which can't be promoted: promote splits its batches
@@ -238,7 +240,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     ).toEqual({ promoted: 980, bad: 20, timeouts: 20 });
   });
 
-  test("a tick that times out waits and runs the cascade over 10,000 other tasks plans every statement as index probes, with no sort", async ({ db }) => {
+  test("a tick that times out waits and runs the cascade over 10,000 other tasks plans every statement as index probes, with no sort", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -320,7 +323,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(planProblems(plans)).toEqual([]);
   });
 
-  test('a tick that times out 2,000 due waits among 10,000 tasks probes each wait by its task, never the range of due waits', async ({ db }) => {
+  test('a tick that times out 2,000 due waits among 10,000 tasks probes each wait by its task, never the range of due waits', async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (g: string) => `('00000000-0000-7000-0017-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -378,7 +382,9 @@ test.describe("tick's E06 jobs on the runner", () => {
   test('held queue entries and abandoned rows whose owners are held starve nothing, and no statement reads more than its bound', { timeout: 180_000 }, async ({
     db,
     sessions,
+    invariants,
   }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const N = 2_000;
