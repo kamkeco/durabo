@@ -54,6 +54,12 @@ export class Ctx {
     return value.toLowerCase();
   }
 
+  /** --after, as the JSON text a read function takes, or null for the first page. */
+  cursorJson(command: string): string | null {
+    const cursor = this.cursor(command);
+    return cursor === null ? null : JSON.stringify(cursor);
+  }
+
   /** --after, decoded: the cursor a previous page printed. */
   cursor(command: string): unknown {
     const word = this.str('after');

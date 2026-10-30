@@ -86,6 +86,8 @@ declare
   v_items jsonb[] := '{}';
   v_n int := 0;
   v_last ripresa.workers;
+  -- JSON null, a last page's next, is no cursor.
+  v_after jsonb := nullif(p_after, 'null'::jsonb);
 begin
   perform ripresa.check_int('live_ms', p_live_ms, 1000, 3600000);
   perform ripresa.check_int('limit', p_limit, 1, 1000);
@@ -93,15 +95,15 @@ begin
     perform ripresa.invalid('all', 'must not be null');
   end if;
   v_since := case when p_all then '-infinity'::timestamptz else v_now - p_live_ms * interval '1 millisecond' end;
-  if p_after is not null then
-    v_key := ripresa.cli_after(p_after, jsonb_build_object('all', p_all), 2);
+  if v_after is not null then
+    v_key := ripresa.cli_after(v_after, jsonb_build_object('all', p_all), 2);
     k_at := ripresa.json_timestamp('after', v_key -> 0);
     k_id := ripresa.json_uuid('after', v_key -> 1);
   end if;
   -- Running tasks per worker, from the running set: once for the page.
   select coalesce(jsonb_object_agg(x.worker_id, x.n), '{}') into v_running from (
     select t.worker_id, count(*) as n from ripresa.tasks as t where t.state = 'running' group by t.worker_id) as x;
-  if p_after is null then
+  if v_after is null then
     for w in select * from ripresa.workers as x where x.last_seen_at >= v_since
              order by x.last_seen_at desc, x.id desc limit p_limit + 1 loop
       v_n := v_n + 1;

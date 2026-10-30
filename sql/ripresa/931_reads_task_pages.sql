@@ -88,65 +88,65 @@ begin
   -- One static statement per listing, page and filter: every condition here is an index
   -- condition (no OR, no filter the scan would apply unseen); the rest is checked below.
   if v_kind = 'all' and v_after is null then
-    open c for select * from ripresa.cli_task_rows as t order by t.id desc;
+    open c for select * from ripresa.cli_task_rows as t order by t.id desc limit v_scan + 1;
   elsif v_kind = 'all' then
-    open c for select * from ripresa.cli_task_rows as t where t.id < k_id order by t.id desc;
+    open c for select * from ripresa.cli_task_rows as t where t.id < k_id order by t.id desc limit v_scan + 1;
   elsif v_kind = 'running' and v_after is null then
-    open c for select * from ripresa.cli_task_rows as t where t.state = 'running' order by t.id;
+    open c for select * from ripresa.cli_task_rows as t where t.state = 'running' order by t.id limit v_scan + 1;
   elsif v_kind = 'running' then
-    open c for select * from ripresa.cli_task_rows as t where t.state = 'running' and t.id > k_id order by t.id;
+    open c for select * from ripresa.cli_task_rows as t where t.state = 'running' and t.id > k_id order by t.id limit v_scan + 1;
   elsif v_kind = 'ready' and p_queue is null and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready'
-      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id;
+      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
   elsif v_kind = 'ready' and p_queue is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready'
       and (t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id) > (k_queue, k_task, k_version, k_rank, k_run, k_id)
-      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id;
+      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
   elsif v_kind = 'ready' and p_task is null and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready' and t.queue = p_queue
-      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id;
+      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
   elsif v_kind = 'ready' and p_task is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready' and t.queue = p_queue
       and (t.task, t.handler_version, t.claim_rank, t.run_at, t.id) > (k_task, k_version, k_rank, k_run, k_id)
-      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id;
+      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
   elsif v_kind = 'ready' and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready' and t.queue = p_queue and t.task = p_task
-      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id;
+      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
   elsif v_kind = 'ready' then
     open c for select * from ripresa.cli_task_rows as t where t.state = 'ready' and t.queue = p_queue and t.task = p_task
       and (t.handler_version, t.claim_rank, t.run_at, t.id) > (k_version, k_rank, k_run, k_id)
-      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id;
+      order by t.queue, t.task, t.handler_version, t.claim_rank, t.run_at, t.id limit v_scan + 1;
   elsif v_kind = 'succeeded' and p_queue is null and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
-      order by t.queue desc, t.finished_at desc, t.id desc;
+      order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
   elsif v_kind = 'succeeded' and p_queue is null then
     open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
       and (t.queue, t.finished_at, t.id) < (k_queue, k_at, k_id)
-      order by t.queue desc, t.finished_at desc, t.id desc;
+      order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
   elsif v_kind = 'succeeded' and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
-      and t.queue = p_queue order by t.queue desc, t.finished_at desc, t.id desc;
+      and t.queue = p_queue order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
   elsif v_kind = 'succeeded' then
     open c for select * from ripresa.cli_task_rows as t where t.state in ('succeeded', 'failed', 'cancelled')
       and t.queue = p_queue and (t.finished_at, t.id) < (k_at, k_id)
-      order by t.queue desc, t.finished_at desc, t.id desc;
+      order by t.queue desc, t.finished_at desc, t.id desc limit v_scan + 1;
   -- The other states are tasks_listed's; its literal list proves the index's predicate.
   elsif p_queue is null and v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = p_state
       and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
-      order by t.state desc, t.queue desc, t.id desc;
+      order by t.state desc, t.queue desc, t.id desc limit v_scan + 1;
   elsif p_queue is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = p_state
       and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
-      and (t.queue, t.id) < (k_queue, k_id) order by t.state desc, t.queue desc, t.id desc;
+      and (t.queue, t.id) < (k_queue, k_id) order by t.state desc, t.queue desc, t.id desc limit v_scan + 1;
   elsif v_after is null then
     open c for select * from ripresa.cli_task_rows as t where t.state = p_state and t.queue = p_queue
       and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
-      order by t.state desc, t.queue desc, t.id desc;
+      order by t.state desc, t.queue desc, t.id desc limit v_scan + 1;
   else
     open c for select * from ripresa.cli_task_rows as t where t.state = p_state and t.queue = p_queue
       and t.state in ('scheduled', 'waiting', 'held', 'quarantined', 'failed', 'cancelled')
-      and t.id < k_id order by t.state desc, t.queue desc, t.id desc;
+      and t.id < k_id order by t.state desc, t.queue desc, t.id desc limit v_scan + 1;
   end if;
 
   loop

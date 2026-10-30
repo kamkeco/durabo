@@ -149,7 +149,7 @@ export const workers: CommandSpec<Ctx> = {
     const liveMs = ctx.int('live-ms', 1000, 3_600_000, LIVE_MS);
     const page = (await db.one<{ page: { workers: WorkerItem[]; next: unknown } }>(
       'select ripresa_v1.list_workers($1, $2, $3::jsonb, $4) as page',
-      [ctx.bool('all'), liveMs, JSON.stringify(ctx.cursor('workers')), ctx.int('limit', 1, 1000, 50)])).page;
+      [ctx.bool('all'), liveMs, ctx.cursorJson('workers'), ctx.int('limit', 1, 1000, 50)])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
     if (ctx.json) return ctx.emit({ workers: page.workers, next, live_ms: liveMs });
     if (page.workers.length === 0) {

@@ -58,7 +58,7 @@ export const tasksList: CommandSpec<Ctx> = {
     if (state !== undefined && !STATES.includes(state)) throw usage(`--state ${JSON.stringify(state)} is not a task state`, `states: ${STATES.join(', ')}`);
     const db = await ctx.db();
     const page = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5) as page', [
-      ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, JSON.stringify(ctx.cursor('tasks list')), ctx.int('limit', 1, 1000, 50),
+      ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50),
     ])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
     if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned });
@@ -203,14 +203,16 @@ export const tasksResume: CommandSpec<Ctx> = {
     const id = ctx.uuid(0);
     const db = await ctx.db();
     const { status } = await db.one<{ status: string }>('select ripresa_v1.resume($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
-    return report(ctx, id, status, RESUME);
+    if (status !== 'not_resumable') return report(ctx, id, status, RESUME);
+    const { state } = await db.one<{ state: string | null }>("select ripresa_v1.task_detail($1) ->> 'state' as state", [id]);
+    return report(ctx, id, status, { not_resumable: { message: `not resumable: it is ${state ?? 'gone'}; only quarantined, failed and cancelled tasks resume`, exit: EXIT.refused } }, { state });
   },
 };
 
-function report(ctx: Ctx, id: string, status: string, outcomes: Record<string, { readonly message: string; readonly exit: number }>): number {
+function report(ctx: Ctx, id: string, status: string, outcomes: Record<string, { readonly message: string; readonly exit: number }>, extra: Record<string, unknown> = {}): number {
   if (status === 'not_found') throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
   const outcome = outcomes[status] ?? { message: status, exit: EXIT.internal };
-  if (ctx.json) ctx.emit({ task_id: id, status });
+  if (ctx.json) ctx.emit({ task_id: id, status, ...extra });
   else ctx.out(`task ${id}: ${outcome.message}`);
   return outcome.exit;
 }
