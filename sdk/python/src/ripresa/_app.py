@@ -3,6 +3,8 @@
 Connections: the async API uses a small pool (``pool_size``, default 4), opened on first use; the
 synchronous facade has its own pool of the same size. Both are autocommit, so every call commits
 on its own, unless you pass ``conn=``: then the call runs on your connection, in your transaction.
+The async pool belongs to the process, whichever code opens it: a handler's first enqueue opens it
+outside its attempt (``untracked``).
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
 from ._profile import MAX_BATCH, RetryPolicy
 from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._work import untracked
 
 if TYPE_CHECKING:
     if sys.version_info >= (3, 11):
@@ -104,13 +107,18 @@ class App:
     # -- async producer API --------------------------------------------------------------------
 
     async def _get_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
+        """The producer pool, opened on first use. Its own tasks (its workers and its scheduler, which
+        add connections and replace lost and expired ones) live as long as the pool, so they are
+        started untracked: opened by a handler's first enqueue, they would otherwise be pieces of
+        that attempt, cancelled when it ends (review 7, F1)."""
         if self._pool is None:
             kwargs = {"autocommit": True, **connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-client")}
-            pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
-                self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
-            )
-            self._pool = pool
-            await pool.open(wait=True, timeout=30)
+            with untracked():
+                pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
+                    self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
+                )
+                self._pool = pool
+                await pool.open(wait=True, timeout=30)
         return self._pool
 
     async def _rows(

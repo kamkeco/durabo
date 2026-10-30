@@ -45,6 +45,11 @@ TICK: Final = (
 CHECKPOINTS: Final = "select seq, kind, name, value, created_at from ripresa_v1.checkpoints(%s, %s, %s)"
 PUT_CHECKPOINT: Final = "select * from ripresa_v1.put_checkpoint(%s, %s, %s, %s, %s, %s, %s)"
 SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
+# Transactional steps (E08): on the connection that runs the step's SQL, inside its transaction:
+# its id first, before the step's code runs, then the checkpoint, after it.
+CURRENT_XACT: Final = "select pg_current_xact_id()::text as xact_id"
+TRANSACTION_CHECKPOINT: Final = "select * from ripresa_v1.transaction_checkpoint(%s, %s, %s, %s, %s, %s, %s::xid8)"
+ENGINE_DATABASE: Final = "select id, database from ripresa_v1.engine_database()"
 
 CancelOutcome = Literal["cancelled", "cancel_requested", "already_finished", "not_found"]
 TaskState = Literal[

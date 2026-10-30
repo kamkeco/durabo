@@ -11,6 +11,9 @@
 * A serialization failure (``40001``) or a deadlock (``40P01``) rolls the transaction back: the
   SDK runs its own transactions again, a few times with a growing, jittered delay. On a caller's
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
+* An engine call that fails with no answer (``answerless``) may still have done what it was asked;
+  one refused with an SQLSTATE on a session that goes on did nothing (core contract, section 6,
+  item 19).
 """
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
 import psycopg
+from psycopg_pool import PoolTimeout
 
 from ._conn import log
 from ._errors import ValueProfileError
@@ -63,6 +67,27 @@ def value_profile_error(exc: BaseException) -> ValueProfileError | None:
 
 def transient(exc: BaseException) -> bool:
     return isinstance(exc, psycopg.Error) and exc.sqlstate in TRANSIENT_SQLSTATES
+
+
+def answerless(exc: BaseException) -> bool:
+    """Whether an engine call that failed with ``exc``, past the SDK's retries, failed without an
+    answer, so it may still have done what it was asked (core contract, section 6, item 19 (a)): no
+    connection to send it on (``PoolTimeout``), an error without an SQLSTATE (a lost connection,
+    psycopg's own), or one that ended the session (severity ``FATAL`` or ``PANIC``: a server process
+    can be ended after its statement committed, before the answer is sent). Any other error with an
+    SQLSTATE rolled the call back on a session that goes on: a definite refusal, which wrote
+    nothing."""
+    if isinstance(exc, PoolTimeout):
+        return True
+    if not isinstance(exc, psycopg.Error):
+        return False
+    if exc.sqlstate is None:
+        return True
+    try:
+        severity = exc.diag.severity_nonlocalized or exc.diag.severity
+    except Exception:  # noqa: BLE001 - an error object that can't say is taken as the worse case
+        return True
+    return severity in ("FATAL", "PANIC")
 
 
 def db_message(exc: psycopg.Error, limit: int = 2_000) -> str:

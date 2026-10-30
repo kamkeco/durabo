@@ -8,7 +8,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { enqueue, taskRow, taskState } from './support.ts';
 
-const WORKER = ['--queues', 'diag', '--lease', '5', '--concurrency', '4', '--poll', '0.1'];
+const WORKER = ['--queues', 'diag', '--lease', '10', '--concurrency', '4', '--poll', '0.1'];
 const ONCE = { max_attempts: 1 };
 
 async function settle(db: TestDb, id: string, state: string): Promise<void> {

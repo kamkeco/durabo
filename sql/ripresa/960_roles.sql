@@ -33,6 +33,8 @@ from (values
   -- Every role that connects.
   ('producer,worker,observer,administrator', 'hello(integer,jsonb)'),
   ('producer,worker,observer,administrator', 'protocol_range()'),
+  -- Which database a connection reaches, so an SDK refuses a transactional step on another one.
+  ('producer,worker,observer,administrator', 'engine_database()'),                       -- E08
   -- Producers, and observers for the reads.
   ('producer', 'enqueue(text,text,jsonb,jsonb)'),
   ('producer', 'enqueue_many(jsonb)'),
@@ -57,6 +59,7 @@ from (values
   ('worker', 'quarantine(uuid,bigint,uuid,jsonb)'),
   ('worker,observer', 'checkpoints(uuid,integer,integer)'),
   ('worker', 'put_checkpoint(uuid,bigint,uuid,integer,text,text,jsonb)'),
+  ('worker', 'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb,xid8)'),        -- E08
   ('worker', 'sleep(uuid,bigint,uuid,integer,text,timestamp with time zone,bigint)'),
   ('worker', 'tick(uuid,integer)'),
   ('worker', 'queue_channels(text[])'),

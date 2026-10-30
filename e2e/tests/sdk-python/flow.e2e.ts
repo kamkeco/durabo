@@ -5,7 +5,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, fxSummary, seconds, taskEffects, taskRow, taskState } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
+const WORKER = ['--queues', 'flow', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
 
 test.describe('python sdk: control flow', () => {
   for (const task of ['swallow', 'swallow_sync']) {

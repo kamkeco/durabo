@@ -8,11 +8,11 @@
 # Each line is "function <name> <why>" or "operator <name> <why>": why the entry runs no SQL and
 # reads nothing a value names beyond its own arguments. An entry allows every pg_catalog overload of
 # its name, so a name with an overload that runs SQL or reads what a value names can't be listed.
-# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules and
-# ws/notify-security; add an entry only with the code that needs it, never an evaluator (NEVER in
-# check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath, the cursor and dblink
-# families, large objects and file readers). set_config is checked further: a literal setting name,
-# never search_path.
+# The list holds what the engine calls on main, ws/hot-path, ws/waits, ws/schedules,
+# ws/notify-security and ws/python-r5 (E08); add an entry only with the code that needs it, never
+# an evaluator (NEVER in check-sql.mjs refuses query_to_xml and its kin, ts_stat, ts_rewrite, xpath,
+# the cursor and dblink families, large objects and file readers). set_config is checked further: a
+# literal setting name, never search_path.
 
 # Comparisons, arithmetic and the text, array and jsonb operators: each overload a built-in
 # function of its operand types, which only computes a value.
@@ -146,3 +146,13 @@ function has_sequence_privilege whether a role holds a privilege on a sequence
 function has_table_privilege  whether a role holds a privilege on a table
 function has_type_privilege   whether a role may use a type
 function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped)
+
+# Which cluster, database and installation a connection reaches (700_transactions.sql's
+# engine_database, E08), so an SDK refuses a transactional step on a connection to another database.
+function concat_ws            concatenates its arguments' text forms with a separator, skipping nulls
+function current_database     the name of the session's database
+function pg_control_system    the cluster's identity from its control file (system identifier, versions, init time); it takes no argument
+
+# The id of the session's transaction (700_transactions.sql's transaction_checkpoint, E08): a step's
+# checkpoint is written only in the transaction the SDK began for the step's SQL.
+function pg_current_xact_id   the id of the session's top-level transaction, assigned if it has none yet; it takes no argument
