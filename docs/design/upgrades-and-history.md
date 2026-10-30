@@ -217,9 +217,13 @@ breaks other users of advisory locks; the locks a privilege does guard last a tr
 `nontx` step can't run in; and any role that can connect can stop a migration anyway with an old
 snapshot, which `CREATE INDEX CONCURRENTLY` waits for. So `migrate_lock()` never waits and, when a
 key is held, names the session holding it and says what to do: for a session of the owner, wait,
-end it, or take over (`migrate_lock(true)`: the owner may end its own sessions); for another role's,
-that it isn't a migrator and a superuser or a member of `pg_signal_backend` can end it (ADR 0009,
-"Who may hold the lock").
+end it, or take over (`migrate_lock(true)`: the owner may end its own sessions); for one whose login
+role is a member of the owner, that it is likely a migration client that set its role to the owner,
+which its login role itself, a superuser or a member of `pg_signal_backend` can end, and a client
+logged in as that same role takes over on the client, as its login role (`held by your login
+role`: `SET ROLE NONE`, `pg_terminate_backend`, `SET ROLE` again; review R1); for another role's,
+that it isn't a migrator and its own role, a superuser or a member of `pg_signal_backend` can end
+it (ADR 0009, "Who may hold the lock").
 
 Grants survive because every migration ends with `migration_finish()`, the same lock-down every
 install ends with: revoke everything from PUBLIC on both schemas, run the convergence of

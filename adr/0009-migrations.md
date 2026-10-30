@@ -68,7 +68,20 @@ by `migrate_lock()`, which never waits, the answer names the holder's pid, role,
 statement as far as `pg_stat_activity` shows them; for a session of the owner (a lingering client,
 another migration, a maintenance pass) it advises waiting, ending it, or taking over (the owner may
 end its own sessions, and `migrate_lock(true)` does); for any other role's session, that it isn't a
-migrator and that a superuser or a member of `pg_signal_backend` can end it.
+migrator and that its own role, a superuser or a member of `pg_signal_backend` can end it.
+
+`pg_stat_activity` names a session by its login role, never the role it set, and
+`pg_terminate_backend` checks the caller's current role against that login role. So a client that
+logs in as a member of the owner and sets its role to the owner (where the owner can't log in) is
+named by its login role, and after `SET ROLE` it can't end its own stuck predecessor (the design
+review of the machinery, R1). `migrate_lock` calls such a holder, whose login role is a member of
+the owner, likely a migration client, and says that its login role itself (connected without `SET
+ROLE`), a superuser or a member of `pg_signal_backend` can end it. Takeover of it runs on the
+client: when the holder logged in as the same role as the caller, `migrate_lock(true)` answers
+`held by your login role`, and the client goes back to its login role (`SET ROLE NONE`), ends that
+session, waits until it is gone, sets its role to the owner again and asks again. The engine never
+changes role and stays free of `SECURITY DEFINER`, and takeover never ends another login role's
+session: a deployment whose migrators log in as different roles ends a stuck one by hand.
 
 Why not prevent it: PostgreSQL has no session-level lock a privilege guards. Advisory locks need
 none, and revoking `pg_advisory_lock` and its kin from PUBLIC takes a superuser and breaks every

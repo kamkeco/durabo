@@ -163,10 +163,10 @@ export async function gone(db: TestDb, pid: number, timeoutMs = 30_000): Promise
 
 /**
  * Login roles named `<database>_<suffix>` (security/helpers.ts's withRoles, made LOGIN), with a
- * URL to the test database for each; dropped when `fn` ends, pass or fail.
+ * URL to the database (a test's, or a scratch one) for each; dropped when `fn` ends, pass or fail.
  */
 export async function withLoginRoles<T>(
-  db: TestDb,
+  db: { readonly name: string; readonly directUrl: string },
   suffixes: readonly string[],
   fn: (roles: Record<string, { name: string; url: string }>) => Promise<T>,
 ): Promise<T> {

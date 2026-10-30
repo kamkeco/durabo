@@ -42,7 +42,12 @@ end $$;
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
 -- privilege, so the holder may not be a migrator at all (ADR 0009, "Who may hold the lock").
 -- p_takeover ends a holder that is a session of the owner (a stuck client, say) and takes its
--- place; another role's session can only be ended by a role allowed to signal it.
+-- place: taken over. pg_stat_activity names a session by its login role, never the role it set,
+-- and only a role with the privileges of that login role may end it (review R1). So a stuck
+-- client that logged in as a member of the owner and set its role to the owner is answered
+-- held by your login role when this session logged in as that same role: the client itself
+-- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
+-- calls again. The engine never changes role, and never ends another login role's session.
 create function ripresa.migrate_lock(p_takeover boolean default false)
 returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
 language plpgsql volatile
@@ -54,6 +59,7 @@ declare
   v_try int;
   v_took int;
   v_owner name := ripresa.migration_owner();
+  v_lock text;
   h record;
 begin
   perform ripresa.migration_owner_check();
@@ -78,19 +84,34 @@ begin
       end if;
       status := 'held'; pid := h.pid; holder := h.usename; application := h.application_name;
       since := h.backend_start; state := h.state; query := h.query;
-      advice := case
-        when h.usename = v_owner then format(
+      v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
+      if h.usename = v_owner then
+        advice := format(
           'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)): another migration, a maintenance pass, '
           'or a client that lost its connection. Wait for it, or end it with select pg_terminate_backend(%s), '
           'or take over (the owner may end its own sessions)',
-          h.pid, case v_key when 70 then 'migration' else 'maintenance' end, ripresa.lock_space(), v_key, h.pid)
-        else format(
-          'session %s of role %s, which isn''t Ripresa''s owner, holds Ripresa''s %s lock (advisory key (%s, %s)): '
-          'it isn''t a migrator. A superuser, or a member of pg_signal_backend, can end it with '
+          h.pid, v_lock, ripresa.lock_space(), v_key, h.pid);
+      elsif p_takeover and h.usename = session_user then
+        status := 'held by your login role';
+        advice := format(
+          'session %s of %s, the role this session logged in as, holds Ripresa''s %s lock (advisory key (%s, %s)) with its '
+          'role set to the owner: take over as %s, which may end its own sessions: SET ROLE NONE, '
+          'select pg_terminate_backend(%s), wait until it is gone, set the role to the owner again and call migrate_lock again',
+          h.pid, h.usename, v_lock, ripresa.lock_space(), v_key, h.usename, h.pid);
+      elsif coalesce(pg_has_role(h.usename, v_owner, 'MEMBER'), false) then
+        advice := format(
+          'session %s of role %s, a member of the owner, likely a migration client that set its role to the owner, holds '
+          'Ripresa''s %s lock (advisory key (%s, %s)). Wait for it, or end it with select pg_terminate_backend(%s): %s itself '
+          '(connected without SET ROLE), a superuser or a member of pg_signal_backend can; a client that logs in as %s '
+          'takes over on request',
+          h.pid, h.usename, v_lock, ripresa.lock_space(), v_key, h.pid, h.usename, h.usename);
+      else
+        advice := format(
+          'session %s of role %s, which isn''t Ripresa''s owner or a member of it, holds Ripresa''s %s lock (advisory key (%s, %s)): '
+          'it isn''t a migrator. Its own role, a superuser or a member of pg_signal_backend can end it with '
           'select pg_terminate_backend(%s); find who runs it from its application name and address in pg_stat_activity',
-          h.pid, coalesce(h.usename::text, '?'), case v_key when 70 then 'migration' else 'maintenance' end,
-          ripresa.lock_space(), v_key, h.pid)
-      end;
+          h.pid, coalesce(h.usename::text, '?'), v_lock, ripresa.lock_space(), v_key, h.pid);
+      end if;
       return next;
       return;
     end loop;

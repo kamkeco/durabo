@@ -31,7 +31,7 @@ export interface LoadRow {
 
 /** A row of ripresa.migrate_lock(). */
 export interface LockRow {
-  readonly status: 'acquired' | 'held' | 'taken over';
+  readonly status: 'acquired' | 'held' | 'taken over' | 'held by your login role';
   readonly pid: number | null;
   readonly holder: string | null;
   readonly application: string | null;
@@ -79,7 +79,10 @@ export interface MigrateOptions {
   readonly dryRun?: boolean;
   /** How long to wait for the migration lock. Default 60 s. */
   readonly lockWaitMs?: number;
-  /** End a session of the owner that holds the lock (a stuck client), and take its place. */
+  /**
+   * End a session of the owner that holds the lock (a stuck client), or one of this client's own
+   * login role that set its role to the owner, and take its place.
+   */
   readonly takeover?: boolean;
   /** Retryable errors (55P03, 40001, 40P01) in a row before giving up. Default 20. */
   readonly maxRetries?: number;
@@ -143,13 +146,40 @@ async function machinery(client: pg.Client): Promise<number> {
   }
 }
 
+/**
+ * Ends a session of this client's own login role that holds the lock with its role set to the
+ * owner: only a role with the login role's privileges may end it, so as the login role (SET ROLE
+ * NONE), and only while that pid is still a session of it; then sets the role back.
+ */
+async function endOwnSession(client: pg.Client, pid: number, deadline: number): Promise<void> {
+  const role = (await client.query<{ role: string }>('select current_user as role')).rows[0]!.role;
+  await client.query('set role none');
+  try {
+    await client.query('select pg_terminate_backend(a.pid, 5000) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]);
+    while ((await client.query('select 1 from pg_stat_activity where pid = $1', [pid])).rows.length > 0) {
+      if (Date.now() >= deadline) throw new MigrationError(`session ${pid}, which holds the migration lock, didn't end`, '55P03');
+      await sleep(50);
+    }
+  } finally {
+    await client.query("select set_config('role', $1, false)", [role]);
+  }
+}
+
 async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: string) => void): Promise<LockRow> {
   const deadline = Date.now() + (options.lockWaitMs ?? 60_000);
   let said = '';
+  let ended: number | null = null;
   for (;;) {
     const lock = (await client.query<LockRow>('select * from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!;
+    if (lock.status === 'held by your login role') {
+      log(`ending session ${lock.pid} of this client's login role, which holds the migration lock with its role set to the owner`);
+      await endOwnSession(client, lock.pid!, deadline);
+      ended = lock.pid;
+      continue;
+    }
     if (lock.status !== 'held') {
-      if (lock.status === 'taken over') log(`took the migration lock over from session ${lock.pid}`);
+      const from = lock.status === 'taken over' ? lock.pid : ended;
+      if (from !== null) log(`took the migration lock over from session ${from}`);
       return lock;
     }
     if (lock.advice !== said) log(`waiting for the migration lock: ${(said = lock.advice ?? '')}`);

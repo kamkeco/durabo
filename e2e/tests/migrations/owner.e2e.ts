@@ -11,7 +11,7 @@ import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
-import { sqlError } from '../security/helpers.ts';
+import { sqlError, withScratch } from '../security/helpers.ts';
 import { FINISH, bundleWith, gone, indexState, releaseBundle, steps, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
@@ -88,8 +88,8 @@ test('a role that isn\'t the owner can take the migration lock\'s key: the clien
         holder: squatter!.name,
         application: 'e17-squatter',
         advice:
-          `session ${pid} of role ${squatter!.name}, which isn't Ripresa's owner, holds Ripresa's migration lock (advisory key (1380536402, 70)): ` +
-          "it isn't a migrator. A superuser, or a member of pg_signal_backend, can end it with " +
+          `session ${pid} of role ${squatter!.name}, which isn't Ripresa's owner or a member of it, holds Ripresa's migration lock (advisory key (1380536402, 70)): ` +
+          "it isn't a migrator. Its own role, a superuser or a member of pg_signal_backend can end it with " +
           `select pg_terminate_backend(${pid}); find who runs it from its application name and address in pg_stat_activity`,
       });
       await s.query('select ripresa.migrate_unlock()');
@@ -127,6 +127,55 @@ test('a session of the owner left holding the lock is waited for, and taken over
   expect(run.schemaVersion).toBe(2);
   expect(lines).toContain(`took the migration lock over from session ${pid}`);
   await gone(db, pid);
+});
+
+test('a stuck client that logged in as a member of the owner and set its role to it is named as a migrator, and a client of that login takes it over as the login role, never another login\'s session (review R1)', async () => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const migration = { version: 2, name: 'noop', steps: [FINISH] };
+    const sum = (await admin.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+    const bundle = releaseBundle();
+    bundle.migrations.push({ ...migration, checksum: sum });
+    const text = JSON.stringify(bundle);
+    await withLoginRoles(scratch, ['member'], async ({ member }) => {
+      await admin.query(`grant "${scratch.owner}" to "${member!.name}"`);
+      // The review's P2 a: a client logged in as the member, its role set to the owner (the
+      // client's role option), holds the lock and is stuck.
+      const stuck = new pg.Client({ connectionString: member!.url, application_name: 'e17-stuck' });
+      stuck.on('error', () => {});
+      await stuck.connect();
+      try {
+        await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
+        const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
+        expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+
+        // A client of another login (the test's role, its role set to the owner) is told what the
+        // session is and who can end it, and its takeover doesn't end it.
+        const advice =
+          `session ${pid} of role ${member!.name}, a member of the owner, likely a migration client that set its role to the owner, holds ` +
+          `Ripresa's migration lock (advisory key (1380536402, 70)). Wait for it, or end it with select pg_terminate_backend(${pid}): ${member!.name} itself ` +
+          `(connected without SET ROLE), a superuser or a member of pg_signal_backend can; a client that logs in as ${member!.name} takes over on request`;
+        const other = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle: text, takeover: true, lockWaitMs: 1_500 }));
+        expect([other?.code, other?.message]).toEqual(['55P03', `the migration lock is held: ${advice}`]);
+        expect((await admin.query('select 1 from pg_stat_activity where pid = $1', [pid])).rows.length).toBe(1);
+
+        // P2 a2: a client of the same login, its role set to the owner, takes over: it ends the
+        // stuck session as its login role, sets its role again, and migrates.
+        const lines: string[] = [];
+        const run = await migrate({ url: member!.url, role: scratch.owner, bundle: text, takeover: true, log: (line) => lines.push(line) });
+        expect(run.schemaVersion).toBe(2);
+        expect(lines).toContain(`took the migration lock over from session ${pid}`);
+        expect((await admin.query('select 1 from pg_stat_activity where pid = $1', [pid])).rows.length).toBe(0);
+        expect((await admin.query('select version, applied_at is not null as applied from ripresa.migrations order by version')).rows).toEqual([
+          { version: 1, applied: true },
+          { version: 2, applied: true },
+        ]);
+      } finally {
+        await stuck.end().catch(() => {});
+      }
+    });
+  });
 });
 
 test('a role granted all on both schemas can\'t satisfy a condition with a decoy of its own, so its index doesn\'t get a nontx step recorded done, and the migration doesn\'t finish while it holds CREATE (review R2)', async ({ db }) => {
