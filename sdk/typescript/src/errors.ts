@@ -119,12 +119,17 @@ export class NonRetryableError extends Error {
 export class TaskBoundError extends RipresaError {
   override name = 'TaskBoundError';
   readonly sqlstate = 'RP003';
-  /** Which bound: unconsumed `messages` of the target, or `children` of the caller. */
-  readonly bound: 'messages' | 'children';
+  /**
+   * Which bound, from the error's CONSTRAINT field (never its message): unconsumed `messages` of the
+   * target (`max_task_messages`), or `children` of the caller (`max_task_children`); null when the
+   * engine named neither.
+   */
+  readonly bound: 'messages' | 'children' | null;
 
-  constructor(message: string) {
+  /** `constraint`: the engine error's CONSTRAINT field, the queue setting that bounds. */
+  constructor(message: string, constraint?: string) {
     super(message);
-    this.bound = message.includes('messages') ? 'messages' : 'children';
+    this.bound = constraint === 'max_task_messages' ? 'messages' : constraint === 'max_task_children' ? 'children' : null;
   }
 }
 

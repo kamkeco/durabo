@@ -3,6 +3,7 @@
 // the real engine. Parents run on queue `waits` and children on `kids` (tasks-waits.ts): a test
 // starts the children's worker once the parent waits, so the parent suspends and replays.
 
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -206,6 +207,31 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     const sent = lastJson((await typescript.run('producer.ts', ['send', target, 'x', '1', '2'])).stdout) as { results: Array<Record<string, unknown>> };
     expect(sent.results[0]).toEqual({ taskId: target, delivery: 'queued' });
     expect(sent.results[1]).toMatchObject({ name: 'TaskBoundError', bound: 'messages', message: expect.stringMatching(/at most 1 unconsumed messages/) });
+  });
+
+  test("RP003 names its bound in the error's CONSTRAINT field (max_task_children, max_task_messages), and the SDK reads the bound there, never in the message", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    const raised = (what: string): Promise<unknown> => db.query('select ripresa.check_task_bound($1, $2, 2, 2)', [what, randomUUID()])
+      .then(() => null, (err: { code?: string; constraint?: string }) => ({ code: err.code, constraint: err.constraint }));
+    expect(await raised('children')).toEqual({ code: 'RP003', constraint: 'max_task_children' });
+    expect(await raised('messages')).toEqual({ code: 'RP003', constraint: 'max_task_messages' });
+
+    // The same CONSTRAINT under a message that names neither bound: the SDK still tells them apart.
+    await db.query(`create or replace function ripresa.check_task_bound(p_what text, p_task_id uuid, p_count bigint, p_max int)
+      returns void language plpgsql as $f$
+      begin
+        if p_count >= p_max then
+          raise exception 'task %: a bound of the engine', p_task_id using errcode = 'RP003', constraint = 'max_task_' || p_what;
+        end if;
+      end $f$`);
+    const id = await enqueue(db, 'waits', 'bounded', { n: 3 });
+    await db.query("update ripresa.queues set max_task_children = 2, max_task_messages = 1 where name = 'waits'");
+    await typescript.worker(PARENTS, { name: 'ts-parents' });
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect((await fx.entries(`${id}/bound`, { phase: 'done' }))[0]?.detail).toEqual({ name: 'TaskBoundError', bound: 'children' });
+    const target = await enqueue(db, 'waits', 'inbox', { topic: 'x' }, { delay_ms: 3_600_000 }); // never runs here
+    const sent = lastJson((await typescript.run('producer.ts', ['send', target, 'x', '1', '2'])).stdout) as { results: Array<Record<string, unknown>> };
+    expect(sent.results[0]).toEqual({ taskId: target, delivery: 'queued' });
+    expect(sent.results[1]).toMatchObject({ name: 'TaskBoundError', bound: 'messages', message: expect.stringMatching(/a bound of the engine/) });
   });
 
   test('an attempt whose spawn failed with RP003 may still continue as new (rule 9): the next run starts afresh', { timeout: 60_000 }, async ({ db, typescript }) => {

@@ -174,7 +174,8 @@ rules this follows):
   completion, aborts the attempt's other work first.
 - Default names in the history: a spawn takes the task's name, a send and a receive the topic, a
   child wait `wait`. Kinds and names are checked on replay, as for steps.
-- **Errors:** `TaskBoundError` (RP003, with `bound` `children` or `messages`) when a spawn would give
+- **Errors:** `TaskBoundError` (RP003, with `bound` `children` or `messages`, from the error's CONSTRAINT
+  field, `max_task_children` or `max_task_messages`) when a spawn would give
   this task more children that aren't final than its queue allows, or a send would queue more
   unconsumed messages than the target's queue allows (10,000 each by default). A durable call that
   fails after taking its number (RP003, a refusal, a lost connection) leaves no record there, so the
