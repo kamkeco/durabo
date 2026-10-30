@@ -39,7 +39,8 @@ const KINDS: Record<string, Samples> = {
 type Which = 'valid' | 'invalid' | 'outside';
 
 test.describe('checkpoint kinds', () => {
-  test("every kind the checkpoints table allows is held to its schema by corrupt_checkpoint: a valid sample passes, one in the value profile but outside the kind's schema is corrupt", async ({ db }) => {
+  test("every kind the checkpoints table allows is held to its schema by corrupt_checkpoint: a valid sample passes, one in the value profile but outside the kind's schema is corrupt", async ({ db, invariants }) => {
+    invariants.optOut('stores a valid and a corrupt sample of every checkpoint kind directly, on tasks without the attempts or waits the engine would write behind them', ['I2', 'I3', 'I4', 'I8']);
     const constraints = await db.query<{ def: string }>(
       "select pg_get_constraintdef(oid) as def from pg_constraint where conrelid = 'ripresa.checkpoints'::regclass and contype = 'c' and pg_get_constraintdef(oid) ~ '\\mkind\\M'",
     );

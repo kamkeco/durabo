@@ -25,7 +25,8 @@ async function tasks(s: pg.Client, series: number, to: number, queue: string, co
                  select ${Object.values(all).join(', ')} from generate_series(${from + 1}, ${to}) as g`);
 }
 
-test("the flow job plans every statement as index probes over grown tables, in every region of the establishing pass", { timeout: 180_000 }, async ({ db }) => {
+test("the flow job plans every statement as index probes over grown tables, in every region of the establishing pass", { timeout: 180_000 }, async ({ db, invariants }) => {
+  invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5', 'S']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);
@@ -115,7 +116,8 @@ test("the flow job plans every statement as index probes over grown tables, in e
 // planner settings make look cheaper, every call planned them all again. And, like them, an idle
 // call writes nothing, so it takes no transaction id (review round 2, N4): its cursors are read
 // without a lock and written only when they move.
-test('the flow job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not, and takes no transaction id', { timeout: 120_000 }, async ({ db }) => {
+test('the flow job plans its statements once: after warming up, its idle call costs the same whether the session forces generic plans or not, and takes no transaction id', { timeout: 120_000 }, async ({ db, invariants }) => {
+  invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I1', 'I5', 'S']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1, "max_outstanding": 100}')`);
@@ -156,7 +158,8 @@ test('the flow job plans its statements once: after warming up, its idle call co
 // a token (N3's payment), cost it a bounded call. It visits at most 100 of each kind a call, from
 // where the last call stopped, so its idle call costs as much over 2,000 of each as over 200, and a
 // round of calls reaches every one of them.
-test('the flow job visits at most 100 removed limits, 100 limits holding tasks and 100 owing limits a call: its idle call costs as much over 2,000 of each as over 200, and a round of calls reaches them all (review N1)', { timeout: 180_000 }, async ({ db }) => {
+test('the flow job visits at most 100 removed limits, 100 limits holding tasks and 100 owing limits a call: its idle call costs as much over 2,000 of each as over 200, and a round of calls reaches them all (review N1)', { timeout: 180_000 }, async ({ db, invariants }) => {
+  invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I1', 'I5', 'S']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);

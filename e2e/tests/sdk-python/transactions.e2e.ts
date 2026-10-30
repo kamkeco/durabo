@@ -382,7 +382,8 @@ test.describe('python sdk: idempotency keys and started markers', () => {
   // a JSON number, and readers check only its step. The SDK writes a number; a marker that another
   // SDK wrote with a string epoch (node-postgres returns bigint as text) is still the step's marker,
   // so the reconcile function runs instead of the step's function.
-  test("a started marker's epoch is a JSON number, and readers check only its step: a marker with a string epoch still runs the reconcile function", { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test("a started marker's epoch is a JSON number, and readers check only its step: a marker with a string epoch still runs the reconcile function", { timeout: 60_000 }, async ({ db, fx, python, invariants }) => {
+    invariants.optOut('inserts the string-epoch marker directly, as another SDK would have written it, before the attempt that finds it starts', ['I2']);
     const written = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
     const foreign = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
     await db.query(

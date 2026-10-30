@@ -70,7 +70,8 @@ test.describe('the admission count', () => {
     expect(await outstanding(e)).toBe(2);
   });
 
-  test('the pass counts ready, held, scheduled, waiting and quarantined tasks, and leaves other queues alone', async ({ db }) => {
+  test('the pass counts ready, held, scheduled, waiting and quarantined tasks, and leaves other queues alone', async ({ db, invariants }) => {
+    invariants.optOut('quarantines a task by UPDATE, without the error the engine would record', ['S']);
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 1 });
     // A waiting task: it receives on a topic nobody sends to.
