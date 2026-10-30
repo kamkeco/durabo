@@ -1,0 +1,145 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/integers-out-of-range",
+  "title": "integers beyond ±(2^53 − 1), anywhere in a payload, are refused at enqueue and create nothing",
+  "guarantees": [
+    "codec",
+    "T21"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": null
+      }
+    ]
+  },
+  "tasks": {
+    "t-plus": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "$int": "9007199254740992"
+      }
+    },
+    "t-minus": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "$int": "-9007199254740992"
+      }
+    },
+    "t-huge": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "$int": "100000000000000000000"
+      }
+    },
+    "t-exponent": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "$float": "1e20"
+      }
+    },
+    "t-overflow": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "$float": "1e400"
+      }
+    },
+    "t-nested": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "a": [
+          1,
+          {
+            "b": {
+              "$int": "9007199254740993"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-plus",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-minus",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-huge",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-exponent",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-overflow",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-nested",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    }
+  ],
+  "expect": {
+    "t-plus": {
+      "state": "never enqueued"
+    },
+    "t-minus": {
+      "state": "never enqueued"
+    },
+    "t-huge": {
+      "state": "never enqueued"
+    },
+    "t-exponent": {
+      "state": "never enqueued"
+    },
+    "t-overflow": {
+      "state": "never enqueued"
+    },
+    "t-nested": {
+      "state": "never enqueued"
+    }
+  }
+}

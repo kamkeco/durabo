@@ -1,0 +1,259 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/lost-reply-replayed",
+  "title": "a call that ended an attempt, repeated after its reply was lost, gets its original answer again (OI-15)",
+  "description": "complete, sleep and fail each run and commit, but their replies never reach the runner; the runner repeats each call on a new connection and gets the recorded answer (ok; suspended with the same wake_at; retry_scheduled with the same retry_at) instead of lease_lost, so it reports the outcome that really happened and nothing runs twice.",
+  "guarantees": [
+    "T1",
+    "T12",
+    "T14",
+    "T28"
+  ],
+  "error_types": [
+    "card_declined"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": {
+          "seat": "12A"
+        }
+      },
+      {
+        "op": "step",
+        "name": "charge",
+        "returns": 4200
+      },
+      {
+        "op": "complete",
+        "result": {
+          "booked": true
+        }
+      }
+    ],
+    "nap": [
+      {
+        "op": "sleep",
+        "name": "cool-off",
+        "delay_ms": 60000
+      },
+      {
+        "op": "step",
+        "name": "wake",
+        "returns": "awake"
+      },
+      {
+        "op": "complete",
+        "result": "rested"
+      }
+    ],
+    "flaky": [
+      {
+        "op": "fail",
+        "error": {
+          "type": "card_declined",
+          "message": "insufficient funds"
+        },
+        "on_attempts": [
+          1
+        ]
+      },
+      {
+        "op": "complete",
+        "result": "paid"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    },
+    "t2": {
+      "queue": "q",
+      "task": "nap",
+      "payload": null
+    },
+    "t3": {
+      "queue": "q",
+      "task": "flaky",
+      "payload": null
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t1",
+      "point": "before_complete"
+    },
+    {
+      "do": "lose_reply",
+      "runner": "A",
+      "call": "complete"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t1",
+      "outcome": "completed"
+    },
+    {
+      "do": "enqueue",
+      "task": "t2"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t2",
+      "point": "before_sleep"
+    },
+    {
+      "do": "lose_reply",
+      "runner": "A",
+      "call": "sleep"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t2",
+      "attempt": 1,
+      "outcome": "suspended"
+    },
+    {
+      "do": "enqueue",
+      "task": "t3"
+    },
+    {
+      "do": "await_kill_point",
+      "runner": "A",
+      "task": "t3",
+      "point": "before_fail"
+    },
+    {
+      "do": "lose_reply",
+      "runner": "A",
+      "call": "fail"
+    },
+    {
+      "do": "continue",
+      "runner": "A"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t3",
+      "attempt": 1,
+      "outcome": "failed"
+    },
+    {
+      "do": "await_state",
+      "task": "t3",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 60000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t2",
+      "state": "succeeded"
+    },
+    {
+      "do": "await_state",
+      "task": "t3",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "result": {
+        "booked": true
+      },
+      "attempts": [
+        "succeeded"
+      ],
+      "effects": {
+        "reserve": 1,
+        "charge": 1
+      }
+    },
+    "t2": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "result": "rested",
+      "attempts": [
+        "suspended",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "sleep",
+          "name": "cool-off",
+          "value": {
+            "wake_at": "2030-01-01T00:01:00.000000Z"
+          },
+          "attempt": 1
+        },
+        {
+          "seq": 1,
+          "kind": "step",
+          "name": "wake",
+          "attempt": 2
+        }
+      ],
+      "effects": {
+        "wake": 1
+      }
+    },
+    "t3": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "result": "paid",
+      "attempts": [
+        "failed",
+        "succeeded"
+      ]
+    }
+  }
+}

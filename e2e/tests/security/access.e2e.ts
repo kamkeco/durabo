@@ -39,6 +39,11 @@ const MATRIX: Record<string, Role[]> = {
   'sleep(uuid,bigint,uuid,integer,text,timestamp with time zone,bigint)': ['worker'],
   'tick(uuid,integer)': ['worker'],
   'queue_channels(text[])': ['worker'],
+  // Wake arming (E07): the listener session's calls.
+  'wake_arm(text[],jsonb)': ['worker'],
+  'wake_check(text[],jsonb)': ['worker'],
+  'wake_release(text[],text[])': ['worker'],
+  'wake_handover(text[])': ['worker'],
   'resume(uuid,jsonb)': ['administrator'],
   'put_queue(text,jsonb)': ['administrator'],
   'configure_notifications(text,jsonb)': ['administrator'],

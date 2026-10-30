@@ -63,6 +63,12 @@ from (values
   ('worker', 'sleep(uuid,bigint,uuid,integer,text,timestamp with time zone,bigint)'),
   ('worker', 'tick(uuid,integer)'),
   ('worker', 'queue_channels(text[])'),
+  -- Wake arming (E07): the listener session's calls. Advisory keys need no privilege, so this
+  -- grants the protocol, not the keys (docs/security/threat-model.md, T29).
+  ('worker', 'wake_arm(text[],jsonb)'),
+  ('worker', 'wake_check(text[],jsonb)'),
+  ('worker', 'wake_release(text[],text[])'),
+  ('worker', 'wake_handover(text[])'),
   -- E06's durable operations, lease-owned: the durable send is a worker's, not a producer's.
   ('worker', 'send(uuid,bigint,uuid,integer,text,jsonb,text,jsonb)'),                   -- E06
   ('worker', 'receive(uuid,bigint,uuid,integer,text,text,bigint)'),                      -- E06

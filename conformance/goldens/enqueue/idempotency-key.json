@@ -1,0 +1,39 @@
+{
+  "scenario": "enqueue/idempotency-key",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"n":1},
+      "result": "once",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"n":1},"queue":"q","task":"job"},"result":"created"},
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"n":2},"queue":"q","task":"job"},"result":"exists"},
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"n":3},"queue":"q","task":"job"},"result":"exists"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@1","args":{"result":"once"},"result":"ok"}
+      ]
+    },
+    "t2": {
+      "same_task_as": "t1"
+    },
+    "t3": {
+      "same_task_as": "t1"
+    }
+  }
+}

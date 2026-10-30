@@ -1,0 +1,15 @@
+{
+  "scenario": "codec/fractions-beyond-safe-range",
+  "tasks": {
+    "t-plus": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-minus": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

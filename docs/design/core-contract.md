@@ -361,6 +361,8 @@ Every lock the engine takes is the two-key form `(1380536402, n)` (`ripresa.lock
 | 3 | `deadlines` | E05 |
 | 4 | `retention` | E05, E17 |
 | 5–9 | reserved | E05 |
+| 1000–1063 | wake arming: shard `s`'s arm, `1000 + s`, held exclusively by its sentinel and tried shared by producers (section "Notifications (E07)") | E07 |
+| 1100–1163 | wake arming: shard `s`'s cover, `1100 + s`, held shared by covered workers | E07 |
 | 10–19 | 10 `waits` (wait timeouts), 11 `cascade` (the cancellation cascade) | E06 |
 | 20–29 | | E07 |
 | 30–39 | | E08 |
@@ -380,7 +382,7 @@ It scans the running set, which worker concurrency bounds, for expired leases (`
 
 - Retention of attempts and checkpoints for long-running workflows, decided with E17. `tick` already deletes finished tasks after their queue's `retention_ms`.
 - The exact `tick` report format, decided with E05 and E18.
-- Wake-ups cost more than E07's 10% with single-task enqueue transactions (section "Notifications (E07)", "Cost": 12.5–27% median at 8 producers on a shared machine). The options, for the coordinator to choose (E07, E16):
+- Wake-ups cost more than E07's 10% with single-task enqueue transactions (section "Notifications (E07)", "Cost": 12.5–27% median at 8 producers on a shared machine). The coordinator chose the first option below, an idle flag per shard, as wake arming with a shared advisory key (`docs/design/wake-arming.md`), built and measured ("Cost"); E16 certifies it on the reference environment. The options were (E07, E16):
   - *An idle flag per shard.* Producers notify only while a shard's workers are idle, so a busy system sends nothing. A worker arms the flag (after its LISTEN is committed) and then claims once more before it sleeps; a producer that sees the flag notifies and clears it. Without more, a producer that read the flag before a worker armed it and commits after the worker's last claim is a new lost wake-up: closing that needs the producer to hold a shared per-shard lock (an advisory lock) from its read to its commit, which the arming worker takes exclusively, plus a fresh read of the flag under every isolation level, a model of the protocol (E02) and a measurement. Cost: a lock-manager acquisition and a flag read per enqueue, a write per idle period, and the proof.
   - *Notifying from `tick` or a notifier.* Enqueue transactions only mark their shard (or nothing: the notifier finds ready work itself), and a separate transaction sends the NOTIFY. Removes the commit lock from producers; adds the notifier's cadence to latency (a 1 s `tick` can't meet E07's 20 ms p99; a dedicated loop every few milliseconds costs a query each time) and needs a durable dirty-shard state that survives a crash between the mark and the notify.
   - *Batching.* `enqueue_many` and applications that enqueue several tasks per transaction already pay once per shard; an SDK that coalesced independent enqueues into shared transactions would change their transactional meaning. Doesn't help single-task transactions.
@@ -395,13 +397,13 @@ It scans the running set, which worker concurrency bounds, for expired leases (`
 
 ## Notifications (E07)
 
-Push wake-ups (E07), in `sql/ripresa/600_notify.sql` and `610_notify_api.sql`. A notification is only a hint: a worker that misses one still finds the work through `claim` and `tick`'s `next_due_at`, and nothing depends on one arriving. Every notification has an empty payload; the channel says everything.
+Push wake-ups (E07), in `sql/ripresa/600_notify.sql`, `610_notify_api.sql` and `620_wake.sql`. A notification is only a hint: a worker that misses one still finds the work through `claim` and `tick`'s `next_due_at`, and nothing depends on one arriving. Every notification has an empty payload, except a worker's handover (payload `handover`, below); the channel says everything else.
 
 **Channels.** Lowercase, so `LISTEN` needs no quoting:
 
 | Channel | Sent when |
 |---|---|
-| `ripresa_wake_<shard>` | work became claimable on a queue of this shard, `<shard>` from 0 to 63 |
+| `ripresa_wake_<shard>` | work became claimable on a queue of this shard while a worker of the shard was armed (wake arming, below), `<shard>` from 0 to 63; or, with payload `handover`, a worker gave up the shard's arm while others relied on it |
 | `ripresa_result_<task>` | the task finished (`succeeded`, `failed` or `cancelled`) and its result is watched: result notifications are opt-in per task (below). `<task>` is its id as 32 lowercase hex digits |
 | `ripresa_ping_<suffix>` | `ping_listener` asked for it; `<suffix>` is 1–48 of `[a-z0-9_]`, chosen by the SDK |
 
@@ -409,7 +411,7 @@ A queue's shard is a 64-bit hash of its name (`hashtextextended`, the hash Postg
 
 **What sends one.** Triggers on `ripresa.tasks`, so every function that makes the transition notifies, including functions added later:
 
-- a wake-up on every transition into `ready`: an enqueue due now, `tick` promoting a due task (a delayed enqueue, a retry backoff, a sleep), an immediate retry (`fail`, or `tick` reaping a lost lease), `release`, `resume`, a sleep whose `wake_at` has passed, a wait that resolves (E06: `waiting` → `ready`), a flow-control slot freeing (E09: `held` → `ready`); and on a queue's unpause, which makes its ready tasks claimable again;
+- a wake-up on every transition into `ready`, while a worker of the shard is armed (wake arming, below): an enqueue due now, `tick` promoting a due task (a delayed enqueue, a retry backoff, a sleep), an immediate retry (`fail`, or `tick` reaping a lost lease), `release`, `resume`, a sleep whose `wake_at` has passed, a wait that resolves (E06: `waiting` → `ready`), a flow-control slot freeing (E09: `held` → `ready`); and on a queue's unpause, which makes its ready tasks claimable again;
 - a result notification on every transition into `succeeded`, `failed` or `cancelled` of a task whose result is watched, whoever makes it: `complete`, `fail`, `cancel`, `acknowledge_cancel`, `tick`'s deadlines and reaping, the E06 cascade. A task is watched once the enqueue option `notify_result` is `true` or `watch_result` was called for it; the flag (`notify_result` on the task's row, without an index) is read by the trigger's `WHEN` clause from the row the finishing update already has, so finishing an unwatched task costs nothing. Result notifications are opt-in because NOTIFY serializes every notifying commit in the cluster, and most results have no one waiting.
 
 Nothing else notifies: not a claim, a renewal, a checkpoint, a retry that's scheduled for later, a sleep, a quarantine, a cancel request, or anything rolled back.
@@ -424,7 +426,21 @@ Nothing else notifies: not a claim, a renewal, a checkpoint, a retry that's sche
 | `ping_listener(p_channel text)` | `(channel text, queue_usage double precision)`. Notifies `p_channel`, which must match `^ripresa_ping_[a-z0-9_]{1,48}$`, when the transaction commits, whatever the switches say. `queue_usage` is the share of PostgreSQL's notification queue in use, 0 to 1 |
 | `configure_notifications(p_queue text, p_options jsonb default '{}')` | `(queue text, wake boolean, results boolean)`: the scope's own switches after the call. `p_queue` `NULL` is the installation; a queue needn't exist. Options: `wake` and `results` (booleans; absent keeps the current value), `on_behalf_of` (1–255 bytes) and `reason` (1–1,000 bytes). Audited when it sets a switch |
 
-**Waiting for work.** A worker LISTENs on its queues' channels before its first claim, on a connection of its own (a direct or session-pooled connection; never a transaction pooler). On a wake-up it claims; when a claim returns nothing it sleeps until the next wake-up, `tick`'s `next_due_at`, or its poll interval (the safety poll), whichever comes first.
+**Waiting for work: wake arming.** Producers notify a shard only while one of its workers is idle and listening, *armed*; a busy shard's producers notify nobody and never take NOTIFY's commit lock. The protocol is model-checked (`specs/WakeArming.tla`, `specs/WakeArmingShards.tla`) and specified in [wake-arming.md](wake-arming.md); this is its contract.
+
+- **Keys.** Shard `s`'s arm is the advisory key `(lock_space(), 1000 + s)`, its cover `(lock_space(), 1100 + s)` (section 8). At most one worker per shard holds the arm, exclusively, at session level: the shard's *sentinel*. Workers that find a sentinel hold the cover shared: *covered*. Every lock call on these keys is a try; nothing ever waits on them.
+- **The producer's decision.** Every transition into `ready`, and an unpause, queues a decision for the queue's shard, once per shard and transaction, taken by a deferred constraint trigger just before commit: the arm key, tried shared. It fails only while a sentinel holds the arm: then the transaction notifies the shard. It succeeds otherwise, and the transaction keeps the key to its end, so no worker arms before its rows are visible. Above the notification queue's limit the key is taken all the same and only the notify is skipped. A switched-off queue (or installation) decides nothing. `SET CONSTRAINTS ALL IMMEDIATE` makes the decision earlier, which is as safe.
+- **Only a transition into `ready` makes work claimable.** No update may move a ready row to another queue, task or handler version without leaving `ready` and entering it again in the same transaction: nothing would wake the workers that can claim it. Every claim-time refusal of a ready row must be transient (another transaction ends, or `tick` fails the task), since workers back off on such rows until they're claimed or gone.
+- **The listener.** A worker LISTENs on its queues' channels before its first claim, on a session of its own: a direct or session-pooled connection, never a transaction pooler, in autocommit and READ COMMITTED, on which nothing else runs. When its claims return nothing it calls `wake_arm`, and per shard sleeps (`armed`, `covered`), claims (`work`) or backs off (`locked`: 10 ms doubling to 1 s; `retry`: 5–20 ms with jitter, doubling to 1 s). A producer's notification on a shard makes a sentinel give up the arm first (`wake_release`, which hands over to the covered workers) and claim; a covered worker drops its cover and claims. A worker drops notifications its own backend sent (the sender's PID) and handovers on a shard whose arm it holds. Before running a task it gives up every key. The full listener, its back-offs, timeouts and error handling are [wake-arming.md](wake-arming.md), section 7; both SDKs implement it, and poll-only mode (below) skips it.
+
+| Function | Returns |
+|---|---|
+| `wake_arm(p_channels text[], p_work jsonb)` | `setof (channel text, key text, state text)`, in request order. Per channel (1 to 64 distinct wake channels the session holds no key on): `key` `arm`, `cover` or null; `state` `armed` or `covered` (nothing claimable: sleep), `work` (claim now), `locked` (ready rows other transactions hold: back off and `wake_check`), or `retry` (no key: back off and claim). `p_work` is the worker's claimable set, a JSON array of at most 1,000 `{"queue", "capabilities"}`, exactly what its claims pass. Raises `25000` unless the session runs READ COMMITTED. An error gives back every key the call took. Workers |
+| `wake_check(p_channels text[], p_work jsonb)` | `setof (channel text, state text)`: `work`, `locked` or `empty`, for shards on which the session holds a key. Raises `25000` unless READ COMMITTED. Workers |
+| `wake_release(p_armed text[], p_covered text[])` | `setof text`, the channels it handed over: unlocks the arms and covers `wake_arm` gave, then hands over each armed shard whose cover key covered workers hold (`NOTIFY ripresa_wake_<s>, 'handover'`, unless the installation's wake-ups are off or the notification queue is above its limit). On an error every key passed is given up all the same, and no handover is sent. Workers |
+| `wake_handover(p_channels text[])` | `setof text`: the handover alone, for shards whose arm the session gave up without one (a `wake_release` that failed; a lost listener, once its backend has ended). Workers |
+
+The switches and the queue limit apply to wake-ups and handovers alike. Work behind a crashed sentinel, a half-open listener connection, or a suppressed notification is found by the safety poll; everything else wakes within a back-off ([wake-arming.md](wake-arming.md), section 5).
 
 **Waiting for a result.** Subscribe, then watch, then read, so no completion can slip between them:
 
@@ -444,7 +460,7 @@ The flag stays on the task: through retries, `resume` (a resumed task notifies a
 - *Suppressed hints.* Above half full (`ripresa.notify_queue_limit()`), the triggers send nothing; work waits for the safety poll. Latency only. The e2e suite checks this path by lowering the limit: filling the real queue takes gigabytes in a queue every database on the server shares, which a shared test server can't spare.
 - *Commit failure.* The check isn't atomic with the commit: a transaction that notified below half can still find the queue full when it commits, if it stays open long enough or other applications fill the queue meanwhile (8 GB by default; `max_notify_queue_pages` on PostgreSQL 17). Its commit then fails with SQLSTATE `54000` and the whole transaction rolls back, the task transitions included: nothing is half done, and the caller retries it like any failed commit. To rule it out for a queue, turn its notifications off.
 
-**Switches.** For deployments where notifications cost more than their latency is worth: `configure_notifications` turns wake-ups and result notifications off (or on again) for the installation or one queue. A queue's notifications go out only while both its switch and the installation's are on; both default to on. The work is then found by polling: the claim loop and `tick`'s `next_due_at`. Transactions that will be PREPAREd (two-phase commit) can't NOTIFY at all, so queues they enqueue into, or finish tasks of, need their switches off.
+**Switches.** For deployments where notifications cost more than their latency is worth: `configure_notifications` turns wake-ups and result notifications off (or on again) for the installation or one queue. A queue's notifications go out only while both its switch and the installation's are on; both default to on. The work is then found by polling: the claim loop and `tick`'s `next_due_at`. Transactions that will be PREPAREd (two-phase commit) can't NOTIFY at all, so queues they enqueue into, or finish tasks of, need their switches off: with wake arming such a transaction notifies only while a worker of the shard is armed, so it would fail now and then.
 
 **Cost.** A notifying transaction takes a cluster-wide lock at commit and holds it until its commit ends, so notifying commits in the whole cluster are serialised. Wake-ups coalesce per transaction and shard, so a batch pays once; a single-task transaction pays every time. Result notifications are opt-in per task, so completions nobody watches pay nothing. Measured on 2026-10-28 on the durable server (PostgreSQL 17.11, `fsync` and `synchronous_commit` on, `wal_sync_method = open_datasync` on macOS, under the bench lock), one enqueue per transaction, wake-ups on against the switch off, six rounds in alternating order, rates from actual elapsed time (`RIPRESA_E2E_HEAVY=1 scripts/e2e.sh tests/notify/throughput.e2e.ts`). Three runs, with every other suite on the 8-core machine competing for CPU (load average 16 to 55):
 
@@ -457,7 +473,16 @@ The flag stays on the task: through retries, `resume` (a resumed task notifies a
 | 32 | 2 | 7427, 7983, 7886, 3068, 5258, 4755 | 7053, 7862, 7336, 4424, 5464, 4477 | 1.3% | −44.2% to 7.0% |
 | 32 | 3 | 9884, 8276, 6658, 12305, 9552, 10274 | 3206, 5708, 7809, 7275, 7359, 6340 | 29.9% | −17.3% to 67.6% |
 
-Every median at 8 producers is above E07's 10% target, and the negative paired costs show how much of the spread is the shared machine; the reference environment (E16) must confirm it on isolated hardware. Section 7 lists the options.
+Every median at 8 producers is above E07's 10% target, and the negative paired costs show how much of the spread is the shared machine; the reference environment (E16) must confirm it on isolated hardware. The coordinator chose wake arming (section 9), measured below.
+
+With wake arming (round 3, 2026-10-29, `bench/wake.py` on the same server under the bench lock, load average 10 to 45 on the shared 8-core machine), a busy shard's producers take the arm key shared at commit instead of notifying:
+
+- *One producer,* one task per transaction, 2,000 calls per mode in alternating blocks: 0.580 ms per enqueue (p50) with wake-ups off, 0.622 ms arming (+7%), 0.616 ms always notifying.
+- *Eight producers:* the paired per-round costs against off spread from −48% to +71% for arming and from −129% to +63% for always-notify over 12 rounds, so this machine can neither confirm nor refute E07's 10%; the medians were 16% and 11%. E16's reference environment decides.
+- *`enqueue_many(1000)`:* about 200 µs per task in every mode, one decision per call.
+- *The shared key:* eight producers on one shard spent 0.3% of their samples waiting on the lock manager and none on the advisory lock (eight shards: none).
+- *Latency,* enqueue to claim, 200 wake-ups: one armed worker p50 6.5 ms, p99 56 ms (always-notify 5.9 and 42 ms); eight workers p50 8.3 and 59 ms (always-notify 4.4 and 25 ms). Above E07's 20 ms p99 on this machine in both modes; arming adds the release's round trip before the claim, and with eight workers the handovers.
+- *An idle queue beside a busy one* on the same shard waits for its `retry` back-off while the busy queue's producers hold the key: p50 36 ms, p99 279 ms (on two shards: 1.8 and 12.8 ms).
 
 **Poll-only mode.** Through a transaction pooler (PgBouncer in transaction mode, RDS Proxy, Supavisor), LISTEN doesn't work: the server connection goes back to the pool after each transaction, and its notifications reach whichever client holds it next. There an SDK listens to nothing: it claims; when nothing was claimed it calls `tick` and sleeps until `next_due_at` or its poll interval, with jitter; and a client waiting for a result polls `task` with a backoff. Expect a mean enqueue-to-start latency of about half the poll interval. An SDK enters this mode by configuration; when the startup ping on a fresh listener never arrives, it falls back to it and says so in its log.
 
