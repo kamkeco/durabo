@@ -35,13 +35,16 @@ from ._errors import (
     TaskCancelled,
     TaskFailed,
     TaskNotFound,
+    TransactionEnded,
     ValueProfileError,
     WorkerStopping,
+    WrongDatabase,
 )
 from ._lease import EXIT_KEEPER_FAILED, EXIT_STUCK_HANDLER
 from ._profile import RetryPolicy
 from ._sql import CancelOutcome, TaskInfo, TaskState
 from ._task import EnqueueItem, EnqueueOptions, SyncTask, SyncTaskRef, Task, TaskRef
+from ._work import untracked
 from ._worker import Worker
 
 __version__ = SDK_VERSION
@@ -82,9 +85,12 @@ __all__ = [
     "TaskNotFound",
     "TaskRef",
     "TaskState",
+    "TransactionEnded",
     "ValueProfileError",
     "Worker",
     "WorkerStopping",
+    "WrongDatabase",
     "__version__",
     "enable_logging",
+    "untracked",
 ]

@@ -11,7 +11,7 @@ function parse(stdout: string): Record<string, unknown> {
 
 test.describe('python sdk: python versions', () => {
   test('python 3.10: a worker and a producer, with timestamps from other SDKs', { timeout: 240_000 }, async ({ python }) => {
-    const worker = await python.worker(['--queues', 'basic,flow', '--lease', '5', '--poll', '0.1'], { python: '3.10' });
+    const worker = await python.worker(['--queues', 'basic,flow', '--lease', '10', '--poll', '0.1'], { python: '3.10' });
     const run = await python.run('producer.py', ['versions'], { python: '3.10', timeoutMs: 120_000 });
     expect(run.code).toBe(0);
     const on310 = (at: string) => ({ at, python: [3, 10] });

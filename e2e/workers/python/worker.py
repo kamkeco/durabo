@@ -9,11 +9,16 @@ from __future__ import annotations
 import argparse
 import logging
 import re
+import sys
+import time
+from typing import Any
 
 import ripresa
 
 import tasks_diag  # noqa: F401 - registers its tasks on the app
+import tasks_faults
 import tasks_replay  # noqa: F401 - registers its tasks on the app
+import tasks_tx  # noqa: F401 - registers its tasks on the app
 import tasks_work  # noqa: F401 - registers its tasks on the app
 from tasks import app
 
@@ -30,11 +35,40 @@ class _Hostile(logging.Handler):
             raise RuntimeError(f"hostile log handler: {self.pattern.pattern}")
 
 
+class _Slow(logging.Handler):
+    """A log handler that blocks on the first message it is told to, as one writing to a stalled
+    destination would. It blocks before it takes its own lock, so only the thread that logged that
+    message waits: the worker's other records, from its logging thread say, still pass through it,
+    so none of them holds the process up in this handler's lock instead (as an attempt's event that
+    the worker tracks would, which would end the process whether the blocked one is tracked or not)."""
+
+    def __init__(self, pattern: str, secs: float) -> None:
+        super().__init__()
+        self.pattern = re.compile(pattern)
+        self.secs = secs
+        self.done = False
+
+    def handle(self, record: logging.LogRecord) -> Any:
+        if not self.done and self.pattern.search(record.getMessage()):
+            self.done = True
+            print(
+                f"slow log handler: blocking {self.secs:g} s on a record of {record.funcName}",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(self.secs)
+            print("slow log handler: returned", file=sys.stderr, flush=True)
+        return super().handle(record)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        pass
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--queues", default="fencing", help="comma-separated")
     parser.add_argument("--concurrency", type=int, default=1)
-    parser.add_argument("--lease", type=float, default=2.0)
+    parser.add_argument("--lease", type=float, default=10.0, help="tests about lease timing pass a shorter one")
     parser.add_argument("--poll", type=float, default=0.2)
     parser.add_argument("--grace", type=float, default=5.0)
     parser.add_argument("--pool", type=int, default=None)
@@ -43,10 +77,17 @@ def main() -> None:
     parser.add_argument("--debug-values", action="store_true", help="the worker's debug_values option")
     parser.add_argument("--stuck-handler", default="exit", choices=["exit", "warn"])
     parser.add_argument("--hostile-log", default=None, help="a log handler raises on messages matching this")
+    parser.add_argument("--slow-log", default=None, help="a log handler blocks on the first message matching this")
+    parser.add_argument("--slow-log-secs", type=float, default=30.0)
+    parser.add_argument("--faults", action="store_true", help="the faults tasks_faults.py's tasks arm")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.faults:
+        tasks_faults.install()
     if args.hostile_log:
         logging.getLogger("ripresa").addHandler(_Hostile(args.hostile_log))
+    if args.slow_log:
+        logging.getLogger("ripresa").addHandler(_Slow(args.slow_log, args.slow_log_secs))
     worker = app.worker(
         queues=args.queues.split(","),
         concurrency=args.concurrency,

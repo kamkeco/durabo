@@ -33,8 +33,8 @@ test.describe('locked heads', () => {
     await growBacklog(s, { queue: 'q', series: 1, state: 'ready', version: 1, runAt: `${lit(T0)}::timestamptz - g * interval '1 ms'` }, 1_000, BIG);
     await s.query('vacuum analyze ripresa.tasks');
     const big = await measure(BIG);
-    expect(small.claimed).toEqual([]);
-    expect(big.claimed).toEqual([]);
+    // Nothing claimed: the give-up row (contract section 5).
+    for (const c of [small.claimed, big.claimed]) expect(c.map((r) => [r.task_id, r.more])).toEqual([[null, true]]);
     // 100 heads at about 17 buffers each (the lock attempt and the next head's probe): the walk
     // past all 1,000 would cost about 17,000.
     expect(small.buffers).toBeLessThanOrEqual(2_500);
