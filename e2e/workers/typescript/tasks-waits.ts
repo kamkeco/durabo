@@ -184,6 +184,11 @@ export const twoReceives = app.task<Record<string, never>, unknown>('two_receive
   return [a.value, b.value];
 });
 
+/** Spawns kids until a TaskBoundError (RP003), which it lets propagate: the task fails with it. */
+export const boundFails = app.task<Record<string, never>, never>('bound_fails', { queue: 'waits' }, async (ctx) => {
+  for (let i = 0; ; i += 1) await ctx.spawn(kid, { n: i });
+});
+
 /**
  * Run 1 spawns kids until a TaskBoundError (RP003), which leaves its seq without a record (no
  * durable call may follow it), then continues as new (rule 9 allows it); later runs return their

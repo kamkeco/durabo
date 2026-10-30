@@ -234,6 +234,22 @@ test.describe('typescript sdk: waits, mailboxes and child workflows (E06)', () =
     expect(sent.results[1]).toMatchObject({ name: 'TaskBoundError', bound: 'messages', message: expect.stringMatching(/a bound of the engine/) });
   });
 
+  test('the stored types of section 6 item 17: task_bound for an RP003 the handler lets through, wait_cancelled (not retried) for a replayed recorded cancellation', { timeout: 60_000 }, async ({ db, typescript }) => {
+    const bound = await enqueue(db, 'waits', 'bound_fails', {}, { max_attempts: 1 });
+    const waiting = await enqueue(db, 'waits', 'inbox', { topic: 'never' });
+    await db.query("update ripresa.queues set max_task_children = 2 where name = 'waits'");
+    await typescript.worker(PARENTS, { name: 'ts-parents' });
+    await expect.poll(() => taskState(db, bound), { timeout: 20_000 }).toBe('failed');
+    expect((await taskRow(db, bound)).error).toMatchObject({ type: 'task_bound', message: expect.stringMatching(/at most 2 children/) });
+
+    await expect.poll(() => taskState(db, waiting), { timeout: 20_000 }).toBe('waiting');
+    expect(await db.one('select ripresa_v1.cancel($1) as status', [waiting])).toEqual({ status: 'cancelled' });
+    expect(await db.one('select ripresa_v1.resume($1) as status', [waiting])).toEqual({ status: 'resumed' });
+    await expect.poll(() => taskState(db, waiting), { timeout: 20_000 }).toBe('failed');
+    expect((await taskRow(db, waiting)).error).toMatchObject({ type: 'wait_cancelled', message: expect.stringMatching(/receive "never" \(seq 1\) recorded the outcome cancelled/) });
+    expect(await attempts(db, waiting)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'failed' }]);
+  });
+
   test('an attempt whose spawn failed with RP003 may still continue as new (rule 9): the next run starts afresh', { timeout: 60_000 }, async ({ db, typescript }) => {
     const id = await enqueue(db, 'waits', 'spent_continue', { n: 0 });
     await db.query("update ripresa.queues set max_task_children = 2 where name = 'waits'");
