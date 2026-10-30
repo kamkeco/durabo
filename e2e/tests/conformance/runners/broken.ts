@@ -94,6 +94,18 @@ const defects: Record<string, new () => SqlRunner> = {
       return rows;
     }
   },
+  /**
+   * Sends every complete again 1,000 ms after the first was answered ok, without waiting for it, so
+   * the handler ends and the runner reports handler_done first: seen only by a suite that keeps a
+   * runner up a while after its last handler_done (review 3 N2).
+   */
+  'complete-after-done': class extends SqlRunner {
+    override async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      const rows = await super.call<R>(sql, args);
+      if (sql.includes('ripresa_v1.complete')) setTimeout(() => void super.call<R>(sql, args).catch(() => {}), 1000);
+      return rows;
+    }
+  },
   /** Never reports handler_done, so the suite can't tell when an attempt will send nothing more (review N1). */
   'no-handler-done': class extends SqlRunner {
     constructor() {

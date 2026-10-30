@@ -31,6 +31,10 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     defect: 'late-double-complete', what: 'completes an attempt again a second after the task succeeded', scenario: 'lifecycle/two-steps',
     reads: /complete sent for t1@1 after the runner was told the attempt had ended/,
   },
+  {
+    defect: 'complete-after-done', what: 'completes an attempt again a second after it reported handler_done', scenario: 'lifecycle/two-steps',
+    reads: /complete sent for t1@1 \d+ ms after the runner reported handler_done for it/,
+  },
   { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/, timesOut: true },
   { defect: 'stale-checkpoint', what: 'writes after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended/ },
   { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },

@@ -52,6 +52,8 @@ export interface WireCall {
   txStatus?: string;
   /** When it was sent and when its ReadyForQuery arrived, on one clock shared by every connection. */
   sent?: number;
+  /** When the proxy read it from the client, `Date.now()`: compared with the runner's events (review 3 N2). */
+  sentAt?: number;
   answered?: number;
   /** The lose_reply fault withheld its answer from the client. */
   replyLost?: boolean;
@@ -770,7 +772,7 @@ export class RecordingProxy {
   }
 
   record(conn: number, app: string, sql: string, params: Array<string | null>): WireCall {
-    const call: WireCall = { n: this.calls.length, conn, app, sql, params, results: [], done: false, sent: this.tick() };
+    const call: WireCall = { n: this.calls.length, conn, app, sql, params, results: [], done: false, sent: this.tick(), sentAt: Date.now() };
     this.calls.push(call);
     return call;
   }

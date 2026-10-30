@@ -232,6 +232,11 @@ const TERMINAL: Record<string, string[]> = {
   complete: ['ok'], fail: ['retry_scheduled', 'failed', 'cancelled'], release: ['ok', 'cancelled'],
   acknowledge_cancel: ['cancelled'], quarantine: ['quarantined'], sleep: ['suspended', 'cancelled', 'quarantined'],
 };
+/**
+ * A call the runner wrote just before its handler_done line can reach the proxy a moment after the
+ * suite reads the line: two pipes, read in either order. Later than this, it was sent after.
+ */
+const HANDLER_DONE_GRACE_MS = 100;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
 
@@ -240,10 +245,17 @@ const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|ro
  * tuple a runner sent, renewals included, is one a claim returned; it sends no SQL outside
  * ripresa_v1 but session statements; after an answer it received saying the attempt ended (a
  * terminal answer, lease_lost, or a renewal's lost) it sends nothing more for that attempt but renewals, except calls
- * already in flight and repeats of a call whose reply was lost; an error object's own retryable
- * agrees with the fail call's; and the SDK's own diagnostics carry operation names, never values.
+ * already in flight and repeats of a call whose reply was lost; once it reported an attempt's
+ * handler_done (`handlerDone`: when the suite read it, by task@epoch), it sends nothing more for
+ * that attempt but renewals (review 3 N2); an error object's own retryable agrees with the fail
+ * call's; and the SDK's own diagnostics carry operation names, never values.
  */
-export function auditCalls(calls: readonly WireCall[], signatures: Signatures, aliases: Map<string, string>): string[] {
+export function auditCalls(
+  calls: readonly WireCall[],
+  signatures: Signatures,
+  aliases: Map<string, string>,
+  handlerDone: ReadonlyMap<string, number> = new Map(),
+): string[] {
   const out: string[] = [];
   const tokens = new Map<string, string>(); // token -> task@epoch
   const ended = new Map<string, WireCall>(); // task@epoch -> the call whose answer ended it
@@ -291,6 +303,10 @@ export function auditCalls(calls: readonly WireCall[], signatures: Signatures, a
       if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost) {
         const endFn = parseCalls(end, signatures)[0]?.fn ?? '';
         out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${endFn} answered ${endFn === 'renew' ? 'lost' : canonical(answer(end, endFn))})`);
+      }
+      const doneAt = handlerDone.get(lease);
+      if (doneAt !== undefined && call.sentAt !== undefined && call.sentAt > doneAt + HANDLER_DONE_GRACE_MS) {
+        out.push(`${fn} sent for ${lease} ${call.sentAt - doneAt} ms after the runner reported handler_done for it, which says it sends nothing more for the attempt (runner-protocol.md, "Events")`);
       }
       const reply = answer(call, fn);
       const status = isObject(reply) ? reply.status : reply;
