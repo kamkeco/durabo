@@ -16,6 +16,11 @@ The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQ
 `~/.pgpass`, with node-postgres's defaults for the rest. Every message about a connection names
 the host, port, database and user, and where those settings came from; passwords are never shown.
 
+The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
+for a password and neither the URL nor `PGPASSWORD` gives one. A file that isn't a plain file, or
+that has group or world access, is ignored; one that can't be read gives no password. Each is a
+warning, and part of the fix when authentication then fails.
+
 Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
 client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
 its own transaction, rerun after a serialization failure or deadlock (40001, 40P01).
@@ -36,8 +41,14 @@ name, with `--reason` if given. Nothing writes to a table directly.
 ## Output
 
 Human tables by default. With `--json`, every command prints one JSON document on stdout (the shapes
-below); an error is one JSON object on stderr, `{"error": {"kind", "message", "fix", "exit"}}`, and
-stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to the second in tables.
+below); an error is one JSON object on stderr, `{"error": {"kind", "message", "fix", "exit"},
+"warnings"?: [...]}`, and stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to
+the second in tables.
+
+Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use,
+`sslmode=require`'s security notice), are printed once, at the end: a `ripresa: warning: ...` line
+each, or with `--json` the `"warnings"` of the one object on stderr (`{"warnings": [...]}` after a
+command that succeeded). With `--json`, stderr is empty or exactly one JSON object.
 
 Lists are pages by keyset over an index. A page ends with `more: ripresa ... --after <cursor>`
 (`"next"` in JSON, `null` on the last page); the cursor is opaque and belongs to the listing that

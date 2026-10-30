@@ -3,6 +3,9 @@
 // stderr.
 
 import { randomUUID } from 'node:crypto';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { Processes, TestDb } from '../../fixtures/index.ts';
@@ -135,6 +138,55 @@ test('with --json, errors are one JSON object on stderr, and stdout stays empty'
   const conn = await cli(procs, null, ['--json', 'status'], { url: refused.toString() });
   expect({ code: conn.code, error: JSON.parse(conn.stderr) }).toMatchObject({ code: 3, error: { error: { kind: 'connection', exit: 3 } } });
   expect(conn.stderr).not.toContain('ripresa:ripresa@');
+});
+
+test('warnings and the password file\'s problems go through the CLI\'s output: with --json, stderr is one JSON object', async ({ db, procs }) => {
+  // CLI review 1, F3: node-postgres and its pgpass module wrote to stderr past the CLI's handler.
+  const warningLines = (stderr: string) => stderr.split('\n').filter((l) => l.startsWith('ripresa: warning: '));
+  const dir = mkdtempSync(join(tmpdir(), 'ripresa-cli-pgpass-'));
+  try {
+    await withLoginRoles(db, { watcher: ['observer'] }, async (urls, roles) => {
+      const url = new URL(urls.watcher as string);
+      url.password = '';
+      const file = join(dir, 'pgpass');
+      writeFileSync(file, `# the watcher\n127.0.0.1:${url.port}:${db.name}:${roles.watcher}:secret\n`, { mode: 0o600 });
+      const run = (args: string[]) => cli(procs, null, args, { url: url.toString(), env: { PGPASSFILE: file } });
+      // Private and readable: its password is used, and nothing is said.
+      const used = await run(['status', '--json']);
+      expect({ code: used.code, stderr: used.stderr }).toEqual({ code: 0, stderr: '' });
+
+      chmodSync(file, 0o000);
+      const unreadable = await run(['status', '--json']);
+      const problem = `password file ${file} can't be read (EACCES), so its passwords aren't used`;
+      expect({ code: unreadable.code, stdout: unreadable.stdout, stderr: JSON.parse(unreadable.stderr) }).toEqual({
+        code: 3, stdout: '',
+        stderr: { error: expect.objectContaining({ kind: 'connection', message: expect.stringContaining('authentication failed'), fix: expect.stringContaining(problem) }), warnings: [problem] },
+      });
+
+      chmodSync(file, 0o644);
+      const open = await run(['status', '--json']);
+      const tooOpen = `password file ${file} has group or world access (mode 0644), so its passwords aren't used`;
+      expect({ code: open.code, stderr: JSON.parse(open.stderr) }).toEqual({
+        code: 3, stderr: { error: expect.objectContaining({ kind: 'connection', fix: expect.stringContaining(`${tooOpen}: chmod 0600 ${file}`) }), warnings: [tooOpen] },
+      });
+      const text = await run(['status']);
+      expect({ code: text.code, warnings: warningLines(text.stderr) }).toEqual({ code: 3, warnings: [`ripresa: warning: ${tooOpen}`] });
+      expect(text.stderr).toMatch(/\nripresa: authentication failed[^\n]*\n {2}fix: [^\n]*chmod 0600/);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // node-postgres's warning for sslmode=require, seven lines from Node before: one warning now. The
+  // test server may or may not have TLS.
+  const tls = new URL(db.directUrl);
+  tls.searchParams.set('sslmode', 'require');
+  const ssl = await cli(procs, null, ['status', '--json'], { url: tls.toString() });
+  expect([0, 3]).toContain(ssl.code);
+  expect(JSON.parse(ssl.stderr).warnings).toEqual([expect.stringMatching(/^SECURITY WARNING: The SSL modes 'prefer', 'require', and 'verify-ca' are treated as aliases for 'verify-full'\. .*verify-full/)]);
+  const sslText = await cli(procs, null, ['status'], { url: tls.toString() });
+  expect(warningLines(sslText.stderr)).toEqual([expect.stringContaining('SECURITY WARNING')]);
+  expect(sslText.stderr).not.toMatch(/\(node:\d+\)|^\s*- If you want/m);
 });
 
 test('a reader that closes the pipe early stops the CLI quietly', async ({ db, procs }) => {

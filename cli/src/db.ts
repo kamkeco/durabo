@@ -9,6 +9,7 @@ import pg from 'pg';
 import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripresa/admin';
 
 import { CliError, type Target, toCliError, usage } from './errors.ts';
+import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
 
 declare const __RIPRESA_CLI_VERSION__: string | undefined;
 
@@ -96,6 +97,10 @@ export function newClient(settings: Settings, options: ConnectOptions = {}): { c
   }
   // A connection that fails later must not crash the process: the pending query reports it.
   client.on('error', () => undefined);
+  // No password of its own (the URL's, or PGPASSWORD): the password file, read by pgpass.ts, which
+  // reports its problems through the CLI's output, rather than by node-postgres's pgpass module.
+  const auth = client as unknown as { password: unknown };
+  if (auth.password === null || auth.password === undefined) auth.password = (params: PassFileQuery) => passwordFromFile(params);
   const host = String(client.host ?? 'localhost');
   const where = host.startsWith('/') ? `socket ${host}/.s.PGSQL.${client.port}` : `${host}:${client.port}`;
   const target: Target = {

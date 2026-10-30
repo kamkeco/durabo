@@ -1,6 +1,8 @@
 // The entry point, and the top-level handler: every error, expected or not, becomes a message, a
 // fix and a documented exit code (errors.ts), as text or as JSON on stderr. No stack trace is ever
-// printed, from a command, a rejected promise or an uncaught exception.
+// printed, from a command, a rejected promise or an uncaught exception. Warnings, the CLI's and
+// those of Node and node-postgres, are printed once at the end (warnings.ts): with --json, stderr
+// is empty or one JSON object.
 
 import { type CommandSpec, checkArgs, commandHelp, overviewHelp, resolve } from './args.ts';
 import { doctor } from './commands/doctor.ts';
@@ -11,6 +13,9 @@ import { tasksCancel, tasksList, tasksResume, tasksShow } from './commands/tasks
 import { Ctx } from './context.ts';
 import { redact } from './db.ts';
 import { type CliError, EXIT, toCliError, usage } from './errors.ts';
+import { captureProcessWarnings, takeWarnings } from './warnings.ts';
+
+captureProcessWarnings();
 
 const help: CommandSpec<Ctx> = {
   path: ['help'],
@@ -34,14 +39,27 @@ const EXITS = [
 
 let json = process.argv.includes('--json');
 
-/** Writes the error; `done` runs once stderr has taken it (a pipe on macOS writes asynchronously). */
+/** The warnings not yet printed: a `ripresa: warning:` line each, or the "warnings" of stderr's JSON object. */
+function pendingWarnings(): { lines: string; list: string[] } {
+  const list = takeWarnings().map(redact);
+  return { lines: list.map((w) => `ripresa: warning: ${w}\n`).join(''), list };
+}
+
+/** Writes the error and the warnings; `done` runs once stderr has taken them (a pipe on macOS writes asynchronously). */
 function report(err: CliError, done?: () => void): void {
   const message = redact(err.message);
   const fix = err.fix === undefined ? undefined : redact(err.fix);
+  const warnings = pendingWarnings();
   const text = json
-    ? `${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit } })}\n`
-    : `ripresa: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`;
+    ? `${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit }, ...(warnings.list.length > 0 ? { warnings: warnings.list } : {}) })}\n`
+    : `${warnings.lines}ripresa: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`;
   process.stderr.write(text, () => done?.());
+}
+
+/** After a command that succeeded: its warnings, if any. */
+function reportWarnings(): void {
+  const warnings = pendingWarnings();
+  if (warnings.list.length > 0) process.stderr.write(json ? `${JSON.stringify({ warnings: warnings.list })}\n` : warnings.lines);
 }
 
 async function main(argv: readonly string[]): Promise<number> {
@@ -105,6 +123,7 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
 
 main(process.argv.slice(2)).then(
   (code) => {
+    reportWarnings();
     process.exitCode = code;
     // Every connection is closed by now; this only bounds a stuck socket's teardown.
     setTimeout(() => process.exit(), 5000).unref();

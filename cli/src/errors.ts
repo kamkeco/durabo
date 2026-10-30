@@ -4,6 +4,8 @@
 
 import { isConnectionError, ProtocolMismatchError, sqlstate, ValueProfileError } from 'ripresa/admin';
 
+import { passFileTrouble } from './pgpass.ts';
+
 export const EXIT = {
   /** Done; `doctor` found no problem. */
   ok: 0,
@@ -123,8 +125,9 @@ export function toCliError(err: unknown, target?: Target): CliError {
     return new CliError('permission', `permission denied${where}: ${text}`, GRANT_FIX(target?.role ?? '<role>'));
   }
   if (state === '28P01' || /password authentication failed|SASL|client password must be a string/i.test(text)) {
+    const file = passFileTrouble();
     return new CliError('connection', `authentication failed${where} for role ${target?.role ?? '?'}: ${text}`,
-      'check the user and password in --url or RIPRESA_URL, or PGUSER, PGPASSWORD and ~/.pgpass');
+      `check the user and password in --url or RIPRESA_URL, or PGUSER, PGPASSWORD and ~/.pgpass${file === undefined ? '' : `; the ${file.problem}: ${file.fix}`}`);
   }
   if (state === '28000') {
     return new CliError('connection', `PostgreSQL refused the role${where}: ${text}`, 'check the user name, and that pg_hba.conf lets it connect from this host');
