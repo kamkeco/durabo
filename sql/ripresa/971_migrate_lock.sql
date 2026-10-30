@@ -206,7 +206,9 @@ begin
 end $$;
 
 -- What is wrong with a migration of a bundle, its checksum aside, or null. p_first: whether it is
--- the bundle's first, the only one that may be a base (adopt, no steps).
+-- the bundle's first, the only one that may be a base (adopt, no steps). replaces lists the
+-- checksums of the earlier releases of this migration it may replace where one is recorded and
+-- can't complete (review R5; migrate_load decides).
 create function ripresa.migration_problem(p_migration jsonb, p_first boolean) returns text
 language plpgsql immutable
 set search_path = pg_catalog, pg_temp
@@ -217,13 +219,21 @@ declare
   i int;
 begin
   select string_agg(k, ', ' order by k) into v_unknown from jsonb_object_keys(p_migration) as k
-  where k <> all (array['version', 'name', 'checksum', 'adopt', 'steps']);
+  where k <> all (array['version', 'name', 'checksum', 'adopt', 'replaces', 'steps']);
   if v_unknown is not null then
     return format('unknown members %s (bundle format 1)', v_unknown);
   elsif jsonb_typeof(p_migration -> 'name') is distinct from 'string' or octet_length(p_migration ->> 'name') not between 1 and 200 then
     return 'name: a string of 1 to 200 bytes';
   elsif jsonb_typeof(p_migration -> 'steps') is distinct from 'array' then
     return 'steps: an array';
+  elsif p_migration ? 'replaces'
+        and (jsonb_typeof(p_migration -> 'replaces') is distinct from 'array'
+             or jsonb_array_length(p_migration -> 'replaces') not between 1 and 100
+             or exists (select 1 from jsonb_array_elements(p_migration -> 'replaces') as r
+                        where jsonb_typeof(r) is distinct from 'string' or (r #>> '{}') !~ '^[0-9a-f]{64}$')) then
+    return 'replaces: the checksums of 1 to 100 earlier releases of this migration, 64 hex digits each';
+  elsif p_migration ? 'replaces' and p_migration ? 'adopt' then
+    return 'replaces: not on a base, which a database always records applied';
   end if;
   v_count := jsonb_array_length(p_migration -> 'steps');
   if p_migration ? 'adopt' then

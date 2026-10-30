@@ -104,5 +104,11 @@ the same, to find the session and end it, so the client's job is to make that qu
 - Migrations need owner credentials, as installs do. Workers never get them.
 - A migration a newer bundle registered and didn't finish can only be finished by that release's
   client; an older client stops rather than run steps it doesn't ship.
-- A migration's checksum can't change once a database records it, so a step shipped broken can only
-  be repaired by hand (or by a later repair command, not designed yet).
+- A migration's checksum changes on a database that records it only through a release that vouches
+  for the change: its corrected migration lists the recorded checksum in `replaces`, which its own
+  checksum covers, and `migrate_load` accepts it only while the recorded migration isn't applied
+  and every step done or started there is the same in the replacement; each replacement leaves a
+  row in `ripresa.migration_replacements`. This ships in format 1 and the 1.0 machinery because a
+  repair path added later couldn't reach a database stuck behind a broken migration (the machinery
+  is upgraded only by migrations, which run in order). An applied migration is never replaced: a
+  release fixes it forward with a new migration. No operator edits the records by hand.

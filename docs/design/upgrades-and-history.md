@@ -161,6 +161,18 @@ its highest (a gap), and, while a migration a newer bundle registered is unfinis
 bundle: only the newer release's client may run steps it ships. A database ahead of the bundle is
 fine: an older SDK has nothing to run, and works if the protocol range allows it.
 
+A recorded migration that can never complete (a gate on data that never clears, a unique index
+meeting duplicates, a `DETACH` of a table an operator renamed) stops every later one, since steps
+run in order, and a repair path added to a later machinery couldn't reach it, since the machinery is
+upgraded only by migrations. So format 1 has it (review R5, decided by the coordinator): a release
+replaces such a migration with a corrected one whose optional `replaces` member lists the recorded
+checksum, and which its own checksum covers. `migrate_load` accepts it only while the recorded
+migration isn't applied and every step done or started is the same, member for member, at the same
+position in the replacement; it takes the replacement's steps for the rest, and its checksum and
+name, and keeps a row in `ripresa.migration_replacements`. An applied migration is never replaced:
+a release fixes it forward with a new migration. Only a release, which vouches for the replacement
+by naming the old checksum, repairs: no operator edits the records, and no call is added.
+
 A bundle's first migration may be a **base**: no steps, and an `adopt` member describing the install
 it stands for (its protocol, and conditions that must hold). A fresh install runs `sql/ripresa` as
 today and records itself as the base (`migration_base()`, which `bundle.json` repeats, checksum
@@ -200,9 +212,13 @@ Measured ([`results/migrate_probe.json`](../../research/e17/results/migrate_prob
 in 92 ms. The slowest enqueue of the whole run took 292 ms, the slowest claim 297 ms: within the
 budget. Lowering the budget lowers both and raises the retries. The e2e suite holds it
 (`e2e/tests/migrations/online.e2e.ts`): with the reader holding the table until the ALTER has timed
-out twice, the slowest enqueue, timed on the server, must stay within the budget plus 50 ms; it took
-292 to 302 ms in three runs. A lock that blocks writes needs a budget of at least 1 ms, since a
-`lock_timeout` of 0 would wait for ever.
+out twice, each enqueue first takes its lock on `ripresa.tasks`, timed on the server apart from its
+work, and that wait must stay within the budget plus the ALTER's hold (its successful attempt, from
+its start to its `COMMIT`, read on the migrator's side) plus 50 ms for the timers. In five runs on
+the shared machine the slowest lock wait was 299.8, 302.1, 293.0, 298.8 and 299.9 ms, the hold
+14.2, 8.8, 7.3, 3.0 and 6.7 ms, and the enqueue's own work at most 4.6 ms. A second test checks
+that the client holds no lock that blocks writes at any point between its messages. A lock that
+blocks writes needs a budget of at least 1 ms, since a `lock_timeout` of 0 would wait for ever.
 
 ### Who may migrate, and how grants and the role map survive
 

@@ -1,13 +1,80 @@
 -- Migrations (E17): registering a bundle. Contract: docs/design/core-contract.md, "Upgrades and
 -- history (E17)". ADR 0009.
 
+-- Replaces p_old, a migration recorded here, by p_migration, a bundle's migration of the same
+-- version with another checksum, or refuses (review R5). Steps run in order, so a recorded
+-- migration that can never complete (a gate on data that never clears, a unique index meeting
+-- duplicates) stops every later one, and the machinery itself is upgraded only by migrations: so a
+-- release repairs it, in format 1 as 1.0 ships it, by listing the recorded checksum in its
+-- corrected migration's replaces. Accepted only while p_old isn't applied (an applied migration is
+-- fixed forward, with a new one) and when every step done or started here is the same, member for
+-- member, at the same position in p_migration: nothing done is reinterpreted, and an interrupted
+-- nontx step keeps its cleanup. Then the steps neither done nor started are p_migration's, the
+-- checksum and name are its, and migration_replacements keeps a row. migrate_load's own owner and
+-- lock checks hold; this checks them too.
+create function ripresa.migration_replace(p_old ripresa.migrations, p_migration jsonb) returns void
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_sum text := p_migration ->> 'checksum';
+  v_step int;
+  v_state text;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  if not coalesce((p_migration -> 'replaces') ? p_old.checksum, false) then
+    raise exception using errcode = '22023', message = format(
+      'migration %s (%s) is recorded here with checksum %s; this bundle''s is %s%s: this database was installed or migrated '
+      'from a different bundle', p_old.version, p_old.name, p_old.checksum, v_sum,
+      case when p_migration ? 'replaces' then ', whose replaces doesn''t list it' else '' end);
+  elsif p_old.applied_at is not null then
+    raise exception using errcode = '55000', message = format(
+      'migration %s (%s) is applied here with checksum %s, which this bundle''s (%s) replaces: an applied migration is never '
+      'replaced; a release fixes it forward with a new migration', p_old.version, p_old.name, p_old.checksum, v_sum);
+  end if;
+  select s.step, case when s.done_at is not null then 'done' else 'started' end into v_step, v_state
+  from ripresa.migration_steps as s
+  left join jsonb_array_elements(p_migration -> 'steps') with ordinality as e (value, n) on e.n = s.step
+  where s.version = p_old.version and (s.done_at is not null or s.started_at is not null)
+    and (e.value is null
+         or (s.kind, s.statement, s.verify, s.cleanup, s.cleanup_effect, s.cleanup_if, s.message, s.locks,
+             s.lock_budget_ms, s.timeout_ms, s.estimate)
+            is distinct from
+            (e.value ->> 'kind', e.value ->> 'statement', e.value -> 'verify', e.value ->> 'cleanup',
+             e.value ->> 'cleanup_effect', e.value -> 'cleanup_if', e.value ->> 'message', e.value ->> 'locks',
+             (e.value ->> 'lock_budget_ms')::int, (e.value ->> 'timeout_ms')::int, e.value -> 'estimate'))
+  order by s.step limit 1;
+  if found then
+    raise exception using errcode = '55000', message = format(
+      'migration %s (%s): this bundle''s replacement (checksum %s) changes step %s, which is %s here: a replacement keeps '
+      'every step done or started as it is', p_old.version, p_old.name, v_sum, v_step, v_state);
+  end if;
+  delete from ripresa.migration_steps as s
+  where s.version = p_old.version and s.done_at is null and s.started_at is null;
+  insert into ripresa.migration_steps (version, step, kind, statement, verify, cleanup, cleanup_effect, cleanup_if,
+                                       message, locks, lock_budget_ms, timeout_ms, estimate)
+  select p_old.version, e.n, e.value ->> 'kind', e.value ->> 'statement', e.value -> 'verify', e.value ->> 'cleanup',
+         e.value ->> 'cleanup_effect', e.value -> 'cleanup_if', e.value ->> 'message', e.value ->> 'locks',
+         (e.value ->> 'lock_budget_ms')::int, (e.value ->> 'timeout_ms')::int, e.value -> 'estimate'
+  from jsonb_array_elements(p_migration -> 'steps') with ordinality as e (value, n)
+  where not exists (select 1 from ripresa.migration_steps as s where s.version = p_old.version and s.step = e.n);
+  update ripresa.migrations as x
+  set checksum = v_sum, name = p_migration ->> 'name', steps = jsonb_array_length(p_migration -> 'steps')
+  where x.version = p_old.version;
+  insert into ripresa.migration_replacements (version, old_checksum, new_checksum, replaced_at)
+  values (p_old.version, p_old.checksum, v_sum, clock_timestamp());
+end $$;
+
 -- Registers a bundle, {"format": 1, "migrations": [...]} (contract, "The bundle"), and returns each
--- of its migrations with its state here: installed, adopted, applied, in progress, or registered
--- (new now), then every migration this database has beyond the bundle (newer). Refuses (22023) a
--- bundle that isn't format 1, a migration whose stated checksum isn't its content's (damaged; the
--- checksum is mandatory, review F11), a migration recorded here with another checksum (this
--- database was migrated by a different bundle), and a gap; refuses (55000) a bundle older than a
--- migration a newer bundle registered and didn't finish, which only that bundle's client may run.
+-- of its migrations with its state here: installed, adopted, applied, in progress, replaced (a
+-- recorded migration replaced by this one, migration_replace), or registered (new now), then every
+-- migration this database has beyond the bundle (newer). Refuses (22023) a bundle that isn't
+-- format 1, a migration whose stated checksum isn't its content's (damaged; the checksum is
+-- mandatory, review F11), a migration recorded here with another checksum that it doesn't replace
+-- (this database was migrated by a different bundle), and a gap; refuses (55000) a replacement of
+-- an applied migration or of a step done or started, and a bundle older than a migration a newer
+-- bundle registered and didn't finish, which only that bundle's client may run.
 create function ripresa.migrate_load(p_bundle jsonb)
 returns table (version int, name text, status text)
 language plpgsql volatile
@@ -35,9 +102,10 @@ begin
     select * into v_old from ripresa.migrations as x where x.version = v_version;
     if found then
       if v_old.checksum <> v_sum then
-        raise exception using errcode = '22023', message = format(
-          'migration %s (%s) is recorded here with checksum %s; this bundle''s is %s: this database was installed or migrated from a different bundle',
-          v_old.version, v_old.name, v_old.checksum, v_sum);
+        perform ripresa.migration_replace(v_old, m);
+        version := v_old.version; name := m ->> 'name'; status := 'replaced';
+        return next;
+        continue;
       end if;
       version := v_old.version; name := v_old.name;
       status := case when v_old.recorded_by = 'install' then 'installed'

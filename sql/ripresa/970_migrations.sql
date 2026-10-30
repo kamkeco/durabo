@@ -79,6 +79,19 @@ create table ripresa.migration_steps (
   check (kind = 'check' or message is null)
 );
 
+-- Every replacement of a recorded migration by a release's corrected one (review R5): a migration
+-- whose replaces member lists the checksum recorded here, which migrate_load accepts only while
+-- that migration isn't applied and keeps every step done or started as it is. A checksum covers
+-- its replaces, so a replacement never lists itself and no chain comes back to a checksum: each
+-- new checksum appears once per version.
+create table ripresa.migration_replacements (
+  version int not null references ripresa.migrations (version),
+  old_checksum text not null check (old_checksum ~ '^[0-9a-f]{64}$'),
+  new_checksum text not null check (new_checksum ~ '^[0-9a-f]{64}$'),
+  replaced_at timestamptz not null,
+  primary key (version, new_checksum)
+);
+
 -- Lock modes as pg_locks names them, weakest first.
 create function ripresa.migration_lock_modes() returns text[]
 language sql immutable parallel safe
