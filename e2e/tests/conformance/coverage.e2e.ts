@@ -101,10 +101,14 @@ test('conformance: coverage.md numbers the guarantees as the specification does'
       continue;
     }
     // A row the specification keeps provisional for a later epic waits for that epic here; every
-    // other row is in scope, unless it has no runner behaviour.
+    // other row is in scope, unless it has no runner behaviour or waits for this suite's next
+    // round (E06's rows: E06 is merged, and its scenarios need E06 in the runner protocol and
+    // both SDKs' E06 API).
     const later = /^\*\*provisional, (E[0-9]+)\*\*$/.exec(status)?.[1];
     if (later !== undefined && !row.cell.startsWith(`waits for ${later}`)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md doesn't say it waits for ${later}`);
-    if (later === undefined && !IN_SCOPE.includes(g) && !row.cell.startsWith('no runner behaviour')) problems.push(`the specification's ${g} is core, but coverage.md leaves it out of scope`);
+    if (later === undefined && !IN_SCOPE.includes(g) && !/^(no runner behaviour|waits for E14's next round)/.test(row.cell)) {
+      problems.push(`the specification's ${g} is core, but coverage.md leaves it out of scope`);
+    }
     if (later !== undefined && IN_SCOPE.includes(g)) problems.push(`the specification's ${g} is provisional for ${later}, but coverage.md has it in scope`);
   }
   for (const g of table.keys()) if (/^T[0-9]+$/.test(g) && !spec.has(g)) problems.push(`coverage.md has ${g}, which the specification's traceability table doesn't`);

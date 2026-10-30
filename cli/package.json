@@ -1,0 +1,30 @@
+{
+  "name": "ripresa-cli",
+  "version": "0.0.1",
+  "description": "The Ripresa command line: install, diagnose, inspect and administer Ripresa on PostgreSQL",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ripresa": "dist/ripresa.cjs"
+  },
+  "files": [
+    "dist/ripresa.cjs"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node build.mjs",
+    "bundle": "node build.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "@types/pg": "^8.15.5",
+    "esbuild": "^0.28.2",
+    "pg": "^8.16.3",
+    "postject": "1.0.0-alpha.6",
+    "typescript": "^5.9.2"
+  }
+}

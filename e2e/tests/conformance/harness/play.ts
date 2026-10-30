@@ -71,6 +71,15 @@ function num(value: Json | undefined): number | undefined {
 }
 
 /**
+ * How long each live runner must send nothing but its polling, after its last attempt ended, before
+ * the script's end stops it (review 3 N2): longer than the review's complete sent 1,000 ms after
+ * handler_done, so such a call reaches the record instead of dying with the runner.
+ */
+export const QUIET_MS = 1_500;
+/** A runner's polling: claims, lease renewals and ticks, which it sends however idle it is. */
+const POLLING_CALL = /ripresa_v1"?\s*\.\s*"?(claim|renew|tick)\b/i;
+
+/**
  * T22: each state has its predicate (the specification's S1 to S6, docs/spec/invariants.md, and the
  * attempts of state-machine section 7). Rows returned are violations.
  */
@@ -195,11 +204,28 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     return [...started];
   };
   /**
+   * The latest sign of life from `live` runners that isn't polling: an attempt's handler_done
+   * reaching the suite, or a call other than a claim or a renewal reaching the proxy.
+   */
+  const lastActivity = (live: readonly RunnerProcess[]): number => {
+    let at = 0;
+    for (const runner of live) {
+      runner.events.forEach((e, i) => {
+        if (e.event === 'handler_done') at = Math.max(at, runner.arrivals[i] ?? 0);
+      });
+      const app = `conformance-${runner.label}`;
+      for (const call of recording.calls) if (call.app === app && !POLLING_CALL.test(call.sql)) at = Math.max(at, call.sentAt ?? 0);
+    }
+    return at;
+  };
+  /**
    * The script is over (review N1): the suite lets go of everything it held (a paused runner, held
    * calls, kill points) and waits, as long as an await, until each live runner has reported
-   * handler_done for every attempt it started, then stops it gracefully and waits for it to exit.
-   * Whatever a runner sends late, such as a second complete after the task already shows
-   * succeeded, is then in the record the audit reads. Returns what went wrong.
+   * handler_done for every attempt it started and then kept QUIET_MS without a call but its
+   * polling (review 3 N2), then stops it gracefully and waits for it to exit. Whatever a runner
+   * sends late, such as a second complete a second after it reported handler_done, is then in the
+   * record the audit reads, instead of lost because the stop made the runner exit first. Returns
+   * what went wrong.
    */
   const settle = async (): Promise<string[]> => {
     over = true;
@@ -211,7 +237,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       runner.continueAll();
     }
     const deadline = Date.now() + awaitMs;
-    while (live.some((runner) => unended(runner).length > 0) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    while (Date.now() < deadline) {
+      const open = live.some((runner) => unended(runner).length > 0);
+      if (!open && Date.now() - lastActivity(live) >= QUIET_MS) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
     const out: string[] = [];
     for (const runner of live) {
       const open = unended(runner);
@@ -488,7 +518,17 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const { rows: stray } = await session.query<{ id: string }>('select id from ripresa.tasks');
   for (const { id } of stray) if (!aliases.has(id)) problems.push(`task ${id} exists, but no enqueue the script made returned it`);
   for (const [label, list] of events) problems.push(...auditEvents(scenario, label, list, aliases));
-  problems.push(...auditCalls(recording.calls, signatures, aliases));
+  // When each attempt's handler_done reached the suite, by task@epoch as the audit names it (review 3 N2).
+  const handlerDone = new Map<string, number>();
+  for (const { runner } of runners.values()) {
+    runner.events.forEach((e, i) => {
+      if (e.event !== 'handler_done' || e.task_id === undefined || e.attempt === undefined) return;
+      const key = `${aliases.get(e.task_id) ?? e.task_id}@${e.attempt}`;
+      const at = runner.arrivals[i] ?? 0;
+      if (at < (handlerDone.get(key) ?? Number.POSITIVE_INFINITY)) handlerDone.set(key, at);
+    });
+  }
+  problems.push(...auditCalls(recording.calls, signatures, aliases, handlerDone));
   return { problems, actual, events };
 }
 

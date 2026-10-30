@@ -171,7 +171,8 @@ test.describe("tick's wait and cascade jobs", () => {
     ]);
   });
 
-  test('failing timeouts never take a tick past 48 subtransactions, and later ticks quarantine them all', async ({ db }) => {
+  test('failing timeouts never take a tick past 48 subtransactions, and later ticks quarantine them all', async ({ db, invariants }) => {
+    invariants.optOut('inserts a checkpoint at each wait\'s seq directly, so its timeout fails', ['I2']);
     const e = await Engine.open(db);
     // 40 due waits whose timeouts fail: their seq already holds a checkpoint (23505).
     for (let i = 0; i < 40; i++) await e.enqueue('q', 'job', { i });
@@ -209,7 +210,8 @@ test.describe("tick's wait and cascade jobs", () => {
     expect((await e.query("select count(*)::int as n from ripresa.tasks where state = 'quarantined'"))[0]).toEqual({ n: 40 });
   });
 
-  test("a timed-out wait's abandoned children don't count in its batch, and the queue's head is indexed", async ({ db }) => {
+  test("a timed-out wait's abandoned children don't count in its batch, and the queue's head is indexed", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     // Two parents, each waiting on 200 children with a deadline: four rows each (the wait, the

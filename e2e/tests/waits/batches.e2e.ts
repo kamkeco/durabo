@@ -161,7 +161,8 @@ test.describe("a held prefix never starves tick's E06 jobs", () => {
 });
 
 test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
-  test('a batch admits work by the rows it will write: 100 timeouts of three rows, 75 of four, the open children of an abandoned row', async ({ db }) => {
+  test('a batch admits work by the rows it will write: 100 timeouts of three rows, 75 of four, the open children of an abandoned row', async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -215,7 +216,8 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     }
   });
 
-  test("a batch of the waits job's deferred rows counts each deferral's delete: 75 timeouts and their deferrals, then the rest", async ({ db }) => {
+  test("a batch of the waits job's deferred rows counts each deferral's delete: 75 timeouts and their deferrals, then the rest", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (g: string) => `('00000000-0000-7000-0001-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -249,7 +251,8 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(await e.query('select 1 from ripresa.tick_deferrals')).toEqual([]);
   });
 
-  test("a full batch of the cascade keeps its cursor's row within 300: 200 rows of cancellations, 50 parents' flags, 49 rows of abandoned children", async ({ db }) => {
+  test("a full batch of the cascade keeps its cursor's row within 300: 200 rows of cancellations, 50 parents' flags, 49 rows of abandoned children", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;

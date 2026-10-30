@@ -111,7 +111,8 @@ test('a retry that becomes ready wakes its shard: at once, when tick promotes it
   expect(await listener.drain(e.client)).toEqual(one(ch.get('now')));
 });
 
-test('a release, a resume, an elapsed sleep, an unpause and a resolved wait each wake the shard once', async ({ db }) => {
+test('a release, a resume, an elapsed sleep, an unpause and a resolved wait each wake the shard once', async ({ db, invariants }) => {
+  invariants.optOut('moves a claimed task to waiting and back to ready by hand, standing in for E06, which leaves its attempt running', ['I1']);
   const e = await Engine.open(db);
   const q = (await wakeChannels(db, ['q'])).get('q');
   for (let i = 0; i < 4; i++) await e.enqueue('q', 'job', { i });

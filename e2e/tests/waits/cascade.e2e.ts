@@ -65,7 +65,8 @@ async function states(e: Engine): Promise<Record<string, number>> {
 }
 
 test.describe('the cancellation cascade', () => {
-  test('cancelling the root of a 10,000-level chain cancels every level, iteratively', { timeout: 300_000 }, async ({ db }) => {
+  test('cancelling the root of a 10,000-level chain cancels every level, iteratively', { timeout: 300_000 }, async ({ db, invariants }) => {
+    invariants.optOut('builds its chain with direct inserts, without the attempts behind its waits', ['I2r', 'I5']);
     const e = await Engine.open(db);
     const ids = await chain(e, false);
     const root = ids[0] as string;
@@ -86,7 +87,8 @@ test.describe('the cancellation cascade', () => {
     console.log(`cascade of ${DEPTH} levels: ${passes} tick passes`);
   });
 
-  test('a root that completes has its unfinished descendants cancelled', { timeout: 300_000 }, async ({ db }) => {
+  test('a root that completes has its unfinished descendants cancelled', { timeout: 300_000 }, async ({ db, invariants }) => {
+    invariants.optOut('builds its chain with direct inserts, without the attempts behind its waits', ['I2r', 'I5']);
     const e = await Engine.open(db);
     const ids = await chain(e, true);
     const root = await e.claimOne('q', { caps: NODE_CAPS });
@@ -96,7 +98,8 @@ test.describe('the cancellation cascade', () => {
     expect(await states(e)).toEqual({ succeeded: 1, cancelled: DEPTH - 1 });
   });
 
-  test('an expired lease on the root of a 10,000-level chain is still recovered, then cascades', { timeout: 300_000 }, async ({ db }) => {
+  test('an expired lease on the root of a 10,000-level chain is still recovered, then cascades', { timeout: 300_000 }, async ({ db, invariants }) => {
+    invariants.optOut('builds its chain with direct inserts, without the attempts behind its waits', ['I2r', 'I5']);
     const e = await Engine.open(db);
     const ids = await chain(e, true);
     const root = ids[0] as string;

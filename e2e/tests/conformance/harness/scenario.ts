@@ -11,6 +11,21 @@ import { checkPlainNumbers, expandRepeats, isObject, type Json, type JsonObject,
 export const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 export const CONFORMANCE = join(ROOT, 'conformance');
 
+/** The clock-step limitation of I2's time comparisons (docs/spec/invariant-catalog.ts, header). */
+const CLOCK_BACK = "the scenario steps the database clock back, and I2's time comparisons assume a clock that doesn't run backwards";
+/**
+ * Scenarios that leave data the specification's invariant catalog flags, on purpose: the invariants
+ * each opts out of at the test's teardown, and why (e2e/README.md, invariants).
+ */
+export const CATALOG_OPT_OUTS: Readonly<Record<string, { readonly ids: readonly string[]; readonly why: string }>> = {
+  'codec/malformed-stored-values': {
+    ids: ['I2', 'I8'],
+    why: 'the scenario stores values outside the profile behind the engine, with no attempt behind them, to see each runner quarantine them',
+  },
+  'fencing/clock-back-after-takeover': { ids: ['I2'], why: CLOCK_BACK },
+  'fencing/clock-jumps-back': { ids: ['I2'], why: CLOCK_BACK },
+};
+
 export interface Worker {
   queues: string[];
   concurrency: number;

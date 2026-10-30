@@ -74,6 +74,17 @@ const MATRIX: Record<string, Role[]> = {
   // is every connecting role's, so an SDK can refuse a transactional step on another database.
   'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb,xid8)': ['worker'],
   'engine_database()': ALL,
+  // E19 (the CLI and the web UI): pages, bounded counts and doctor's reads are for the operators
+  // who watch and act; doctor's own privilege check is for every role that connects.
+  'task_counts(text,integer)': ['observer', 'administrator'],
+  'list_tasks(text,text,text,jsonb,integer)': ['observer', 'administrator'],
+  'task_detail(uuid)': ['observer', 'administrator'],
+  'list_queues(text,integer,integer)': ['observer', 'administrator'],
+  'list_workers(boolean,integer,jsonb,integer)': ['observer', 'administrator'],
+  'list_schedules(text,integer)': ['observer', 'administrator'],
+  'ready_versions(integer,integer)': ['observer', 'administrator'],
+  'maintenance_lag()': ['observer', 'administrator'],
+  'role_map()': ALL,
 };
 
 interface Fn {

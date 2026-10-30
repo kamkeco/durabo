@@ -78,9 +78,10 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
 }
 
 /**
- * T12: every attempt is created `running`, and its outcome then changes once, to how it ended, and
- * never again (state-machine section 7). One transaction's changes count as one, as for task states.
- * Returns a line for each attempt that broke it.
+ * T12: every attempt is created `running`, once, and its outcome then changes once, to how it ended,
+ * and never again (state-machine section 7). One transaction's changes count as one, as for task
+ * states. An attempt row inserted again, after a delete the log doesn't see, is created more than
+ * once (review 3 N4). Returns a line for each attempt that broke it.
  */
 export async function attemptRewrites(sql: Sql, aliases: ReadonlyMap<string, string>): Promise<string[]> {
   const { rows } = await sql.query<{ task_id: string; epoch: string; from_outcome: string | null; to_outcome: string; xact: string }>(
@@ -96,8 +97,9 @@ export async function attemptRewrites(sql: Sql, aliases: ReadonlyMap<string, str
   }
   const out: string[] = [];
   for (const [key, list] of changes) {
-    const path = [list[0]!.from ?? 'created', ...list.map((c) => c.to)].join(' → ');
+    const path = [list[0]!.from ?? 'created', ...list.flatMap((c, i) => (i > 0 && c.from === null ? ['created', c.to] : [c.to]))].join(' → ');
     if (list[0]!.from === null && list[0]!.to !== 'running') out.push(`attempt created ${list[0]!.to}, not running (T12): ${key} went ${path}`);
+    else if (list.slice(1).some((c) => c.from === null)) out.push(`attempt created more than once (T12): ${key} went ${path}`);
     else if (list.some((c) => c.from !== null && c.from !== 'running' && c.from !== c.to)) out.push(`attempt outcome written more than once (T12): ${key} went ${path}`);
   }
   return out;

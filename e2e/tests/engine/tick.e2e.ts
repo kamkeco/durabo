@@ -40,7 +40,9 @@ test.describe('tick', () => {
 
   test('a running row with a corrupt retry policy is quarantined while the other leases are reaped', async ({
     db,
+    invariants,
   }) => {
+    invariants.optOut('writes a corrupt retry policy directly, to see the reaper quarantine its row', ['I8']);
     const e = await Engine.open(db);
     for (let i = 0; i < 20; i++) await e.enqueue('q', 'job', i, { retry: { kind: 'fixed', delay_ms: 0 } });
     const claimed = await e.claim('q', { limit: 20, leaseMs: 1000 });
