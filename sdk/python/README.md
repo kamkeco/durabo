@@ -141,16 +141,53 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   waits for that. Failing to get one of the worker's connections (its pool's 10 s checkout) is the
   step's failure too, retried and recorded like any other. Core contract, "Transactional steps (E08)".
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
-  clock decides when the task wakes, on any worker. A sleep first aborts the attempt's other code
-  still running (a step it didn't await, a task it started; see Workers), waits for it to end and
-  checkpoints the failures survived meanwhile, then hands the task back. Its `Suspended` unwinds the
-  handler; one
+  clock decides when the task wakes, on any worker. A sleep is a suspending call, and suspending
+  calls (sleeps, `ctx.receive`, `ctx.wait_all`, `ctx.wait_first`) abort nothing (contract section 6,
+  item 9): before it asks the engine, a sleep waits until every durable call that started before it
+  has settled and been recorded (a step it didn't await included, and a step function its timeout
+  gave up on), and checkpoints the failures survived meanwhile; durable calls made while it is in
+  flight wait for its answer, so when it suspends the attempt they never start (they raise the
+  suspension). Only then is the attempt's other code (a task the handler started that isn't a
+  durable call) aborted. Its `Suspended` unwinds the handler; one
   that catches it and runs on gets a second before the process ends (exit status 70), and
   unguarded external effects made in that second may overlap the next attempt. Nothing after a sleep runs before its wake
   time: a replay that meets the sleep earlier (a task cancelled while asleep and resumed, say),
   judged by the database's time at the claim, suspends again until that same time, unless the
   engine's clock says that time has come, when the sleep is over and the handler goes on.
-- `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}`, for calls to external systems.
+- Waits, mailboxes and child workflows (contract, "Waits, mailboxes and child workflows (E06)"),
+  each a durable call that takes its sequence number when called, and the same in a sync handler
+  without `await`:
+  - `await ctx.spawn(task, payload, *, name=None, **options)` starts a child workflow and returns a
+    `Child` (`task_id`, `created`); `task` is a task you define (its queue, version and result type)
+    or a task's name (another app's: the queue is this task's unless `queue=` says, version 1 unless
+    `handler_version=`). `options` are `enqueue`'s. A replay returns the same child.
+  - `await ctx.wait_all(children, *, name="wait", timeout=None, cancel_on_timeout=True)` and
+    `await ctx.wait_first(...)` suspend the run, like a sleep, until every child (or the first) is
+    final: `AllDone(children=[ChildSucceeded | ChildFailed | ChildCancelled, ...])` in the order
+    given, or `FirstDone(index, child)`, each child's result decoded into its task's result type and
+    recorded once. With `timeout` (seconds) they may return `TimedOut()`; the children not final
+    then are cancelled unless `cancel_on_timeout=False`.
+  - `await ctx.receive(topic, *, name=None, timeout=None, returns=None)` takes the oldest message on
+    `topic` from the task's mailbox, or suspends until one comes: `Received(value)`, or `TimedOut()`
+    with a `timeout` (0 doesn't wait).
+  - `await ctx.send(target, topic, payload, *, name=None)` sends as a durable operation (a replay
+    doesn't send again) and returns `SendResult(task_id, delivery)`, the delivery being `delivered`,
+    `queued`, `finished` or `not_found`. `target` is a task id, a `Child` or a task reference, or
+    `{"queue": ..., "idempotency_key": ...}`. A message must fit the value profile inside its outcome
+    envelope: 1,048,545 bytes and 63 levels.
+  - `await ctx.continue_as_new(payload, *, handler_version=None, delay=None)` ends the run (the
+    attempt succeeds; the old run's open children are cancelled) and starts the task again with the
+    payload and an empty history, `ctx.run` one higher. Like a completion, it aborts the attempt's
+    other code first. It takes no sequence number, so it may follow a call that failed.
+  - `await app.send(target, topic, payload, *, conn=None)` (and `app.sync.send`) is the producer's
+    send, from outside any workflow; with `conn=` it runs in your transaction.
+  - `TaskBound` (stored type `task_bound`): a spawn beyond its queue's `max_task_children`, or a send
+    beyond the target's `max_task_messages` (`bound` says which, read from the error's CONSTRAINT
+    field); no durable call may follow it in that attempt. `WaitCancelled` (`wait_cancelled`, not
+    retried): a replayed wait that recorded a cancellation (the task was cancelled while it waited,
+    then resumed).
+- `ctx.idempotency_key(step)`: `{task_id}:{seq}:{step}` in the task's first run,
+  `{task_id}:r{run}:{seq}:{step}` from its second (`ctx.run`), for calls to external systems.
 - `ctx.fencing_token`: `FencingToken(task_id, epoch)` (`str()` gives `"<task_id>:<epoch>"`). An
   external system that keeps the highest epoch it has seen per task id and refuses older ones
   fences out an attempt that outlived its lease, which nothing on the worker's side can do.

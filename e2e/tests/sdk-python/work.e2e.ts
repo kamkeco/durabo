@@ -1,7 +1,8 @@
 // The user code a Python worker tracks, from the re-reviews: an outcome that ends an attempt
-// (complete, fail, sleep, release, quarantine) aborts the work its handler started and is written
-// once that work has ended (STATUS, SDK round 3); a step body its timeout gave up on can't keep the
-// task renewed forever; a handler that runs on after its suspension ends the process a second later.
+// (complete, fail, release, quarantine) aborts the work its handler started and is written once that
+// work has ended (STATUS, SDK round 3), while a sleep aborts nothing: it waits for the durable calls
+// before it (section 6, item 9); a step body its timeout gave up on can't keep the task renewed
+// forever; a handler that runs on after its suspension ends the process a second later.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
@@ -16,16 +17,19 @@ const SHORT_LEASE = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '
 const EXIT_STUCK_HANDLER = 70;
 
 test.describe('python sdk: tracked work', () => {
-  test('a short sleep aborts a task its handler started and never awaited, and is written once it has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  // Section 6 item 9 (decided: suspending calls drain, they don't abort): the sleep waits for no
+  // task that isn't a durable call, and aborts nothing before it is written; once it has suspended
+  // the attempt, the attempt's other code is aborted, and has its second to end.
+  test('a short sleep is written without aborting a task its handler started and never awaited, which is aborted once the attempt has suspended', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'escape_sleep', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    // Aborted while the attempt still ran: the sleep was written after, and the task never got to
-    // its late effect.
-    expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1, 'after/done@2': 1 });
-    const late = await waitForEffect(fx, id, 'late', { phase: 'aborted while running' });
+    // Aborted after the sleep was written, and the task never got to its late effect.
+    const summary = await fxSummary(fx, id);
+    expect(Object.keys(summary).sort()).toEqual(['after/done@2', expect.stringMatching(/^late\/aborted while (scheduled|ready|running)@1$/)]);
+    const late = (await taskEffects(fx, id)).find((e) => e.effect === `${id}/late`);
     const sleep = await db.one<{ created_at: Date }>("select created_at from ripresa.checkpoints where task_id = $1 and kind = 'sleep'", [id]);
-    expect(late.at.getTime()).toBeLessThanOrEqual(sleep.created_at.getTime());
+    expect(late?.at.getTime()).toBeGreaterThanOrEqual(sleep.created_at.getTime());
     expect(await taskRow(db, id)).toMatchObject({ result: 2, failures: 0 });
   });
 
@@ -42,14 +46,14 @@ test.describe('python sdk: tracked work', () => {
     });
   }
 
-  test('a sleep aborts a step running in a task its handler started; the replay runs it again', { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test('a sleep waits for a step running in a task its handler started: its failure, survived, is recorded first, and the replay raises it without running the step', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'failure_while_waiting', {});
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     expect(await taskRow(db, id)).toMatchObject({ result: 'caught background step failed', epoch: '2' });
-    // Aborted in epoch 1 before it failed, the step ran again in epoch 2, which checkpointed the
-    // failure it survived before completing.
-    expect(await fxSummary(fx, id)).toEqual({ 'bg/done@2': 1 });
+    // Not aborted by the sleep (section 6, item 9): the step failed in epoch 1, its failure, which the
+    // handler survived, was checkpointed before the sleep, and epoch 2 replayed it.
+    expect(await fxSummary(fx, id)).toEqual({ 'bg/done@1': 1 });
     const rows = await db.query<{ seq: number; name: string; value: unknown }>(
       'select seq, name, value from ripresa_v1.checkpoints($1) order by seq',
       [id],
@@ -73,8 +77,10 @@ test.describe('python sdk: tracked work', () => {
       const rows = await db.query<{ seq: number; name: string }>('select seq, name from ripresa_v1.checkpoints($1) order by seq', [id]);
       expect(rows.map((r) => `${r.seq} ${r.name}`)).toEqual(end === 'complete' ? ['0 slow_checkpoint'] : ['0 slow_checkpoint', '1 sleep']);
       expect(await taskRow(db, id)).toMatchObject({ result: end === 'complete' ? 1 : 2 });
-      // The step's effect ran once, never again on replay; the step after it never ran.
-      expect(await fxSummary(fx, id)).toEqual({ 'effect/done@1': 1, 'next/abandoned@1': 1 });
+      // The step's effect ran once, never again on replay; the step after it never ran: aborted by
+      // the completion, or, made while the sleep was in flight, held until the sleep suspended the
+      // attempt, and then refused with the suspension (section 6, item 9).
+      expect(await fxSummary(fx, id)).toEqual({ 'effect/done@1': 1, [end === 'complete' ? 'next/abandoned@1' : 'next/held@1']: 1 });
     });
   }
 
