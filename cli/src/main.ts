@@ -34,14 +34,14 @@ const EXITS = [
 
 let json = process.argv.includes('--json');
 
-function report(err: CliError): void {
+/** Writes the error; `done` runs once stderr has taken it (a pipe on macOS writes asynchronously). */
+function report(err: CliError, done?: () => void): void {
   const message = redact(err.message);
   const fix = err.fix === undefined ? undefined : redact(err.fix);
-  if (json) {
-    process.stderr.write(`${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit } })}\n`);
-  } else {
-    process.stderr.write(`ripresa: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`);
-  }
+  const text = json
+    ? `${JSON.stringify({ error: { kind: err.kind, message, fix: fix ?? null, exit: err.exit } })}\n`
+    : `ripresa: ${message}\n${fix === undefined ? '' : `  fix: ${fix}\n`}`;
+  process.stderr.write(text, () => done?.());
 }
 
 async function main(argv: readonly string[]): Promise<number> {
@@ -56,7 +56,12 @@ async function main(argv: readonly string[]): Promise<number> {
       return EXIT.ok;
     }
     if (command === undefined && invocation.words.length > 0) {
-      const group = COMMANDS.filter((c) => c.path[0] === invocation.words[0] && c.path.length > 1).map((c) => c.path.join(' '));
+      const members = COMMANDS.filter((c) => c.path[0] === invocation.words[0] && c.path.length > 1);
+      if (invocation.help && members.length > 0) {
+        process.stdout.write(`${overviewHelp(members, EXITS)}\n`);
+        return EXIT.ok;
+      }
+      const group = members.map((c) => c.path.join(' '));
       throw usage(group.length > 0 ? `\`ripresa ${invocation.words[0]}\` needs a subcommand: ${group.join(', ')}` : `unknown command \`${invocation.words[0]}\``);
     }
     process.stdout.write(`${overviewHelp(COMMANDS.filter((c) => c !== schedulesListAlias), EXITS)}\n`);
@@ -75,20 +80,19 @@ async function main(argv: readonly string[]): Promise<number> {
   }
 }
 
-function fail(err: unknown): void {
+function fail(err: unknown, done?: () => void): void {
   const e = toCliError(err);
-  report(e);
   process.exitCode = e.exit;
+  report(e, done);
 }
 
-process.on('uncaughtException', (err) => {
-  fail(err);
-  process.exit();
-});
-process.on('unhandledRejection', (err) => {
-  fail(err);
-  process.exit();
-});
+// Exits once the message is written, or after a second if stderr is stuck.
+const failNow = (err: unknown): void => {
+  setTimeout(() => process.exit(), 1000).unref();
+  fail(err, () => process.exit());
+};
+process.on('uncaughtException', failNow);
+process.on('unhandledRejection', failNow);
 process.on('SIGINT', () => {
   process.exitCode = EXIT.interrupted;
   process.exit();

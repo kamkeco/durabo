@@ -5,7 +5,7 @@
 //
 //   node build.mjs        (npm run build runs tsc first)
 
-import { chmodSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readdirSync, readFileSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,6 +22,8 @@ const { version } = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'))
 
 mkdirSync(join(here, 'dist'), { recursive: true });
 const outfile = join(here, 'dist', 'ripresa.cjs');
+// Written beside it and renamed over it, so a process starting the CLI never reads half a file.
+const partial = `${outfile}.${process.pid}.tmp`;
 await build({
   absWorkingDir: here,
   entryPoints: ['src/main.ts'],
@@ -29,7 +31,7 @@ await build({
   platform: 'node',
   target: 'node22',
   format: 'cjs',
-  outfile,
+  outfile: partial,
   banner: { js: '#!/usr/bin/env node' },
   // node-postgres's optional native binding and its Cloudflare socket: never used here.
   external: ['pg-native', 'pg-cloudflare'],
@@ -43,5 +45,6 @@ await build({
   legalComments: 'eof',
   logLevel: 'warning',
 });
-chmodSync(outfile, 0o755);
+chmodSync(partial, 0o755);
+renameSync(partial, outfile);
 console.log(`built ${outfile} (${files.length} engine files)`);

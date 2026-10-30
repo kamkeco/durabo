@@ -109,7 +109,15 @@ export class SdkInstaller implements Migrator {
         ? { action: 'installed', summary: `installed the Ripresa engine (protocol ${PROTOCOL}, sources ${plan.sources.hash})` }
         : { action: 'none', summary: 'another session installed the engine meanwhile; it is compatible' };
     } catch (err) {
-      throw toCliError(err, db.target);
+      // The SDK's migrate names the file that failed and keeps PostgreSQL's error as the cause.
+      const cause = err instanceof Error && err.cause !== undefined ? err.cause : err;
+      const mapped = toCliError(cause, db.target);
+      const what = cause === err ? mapped.message : `${(err as Error).message} (rolled back)`;
+      if (mapped.kind === 'permission') {
+        throw new CliError('permission', `can't install into ${db.target.description}: ${what}`,
+          'run migrate as a role that may create schemas in this database (its owner, or one granted CREATE on it): that role becomes the engine\'s owner');
+      }
+      throw cause === err || mapped.kind !== 'internal' ? mapped : new CliError('internal', `the install failed: ${what}`, mapped.fix);
     } finally {
       await db.close();
     }

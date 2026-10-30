@@ -179,6 +179,12 @@ lists the steps it would run and changes nothing. The role that runs it owns the
 loop can replace today's installer: the engine plans and records each step, and the CLI runs them,
 as the default runner and the partition maintainer's sidecar.
 
+### `help [<command>]`, `--help`
+
+The commands, a group's (`ripresa tasks --help`) or one command's arguments, flags, output and exit
+codes (`ripresa tasks list --help`, `ripresa help tasks list`); exit 0. `ripresa` alone prints the
+command list and exits 2.
+
 ### `version`
 
 The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it

@@ -4,7 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
-import { withScratch } from '../security/helpers.ts';
+import { withRoles, withScratch } from '../security/helpers.ts';
 import { claim, cli, enqueue, json, stackTraceIn, WORKER_ID, withLoginRoles } from './helpers.ts';
 
 /** Tasks in most states: 3 ready and 1 running in qa, 2 scheduled in qb, 1 failed, 1 quarantined. */
@@ -169,6 +169,17 @@ test('migrate installs into an empty database, lists what it would run with --dr
     expect(human.stdout).toContain('  run sql/ripresa/930_reads_tasks.sql');
     expect(human.stdout).toContain('nothing was changed (--dry-run)');
 
+    // A role that may not create schemas here can't install: exit 5, and who can.
+    await withRoles(scratch, ['installer'], async (roles) => {
+      await s.query(`alter role "${roles.installer}" login password 'secret'`);
+      const as = new URL(url);
+      as.username = roles.installer as string;
+      as.password = 'secret';
+      const denied = await cli(procs, null, ['migrate'], { url: as.toString() });
+      expect({ code: denied.code, stack: stackTraceIn(denied.stderr) }).toEqual({ code: 5, stack: null });
+      expect(denied.stderr).toMatch(/^ripresa: can't install into .*: sql\/ripresa\/000_schemas\.sql: permission denied for database .* \(rolled back\)\n {2}fix: run migrate as a role that may create schemas/);
+    });
+
     const installed = await cli(procs, null, ['migrate'], { url });
     expect(installed.code, installed.stderr).toBe(0);
     expect(installed.stdout).toMatch(/^installed the Ripresa engine/);
@@ -186,6 +197,24 @@ test('migrate installs into an empty database, lists what it would run with --dr
       expect(refused.stderr).toContain('fix: ');
     }
   });
+});
+
+test('help: the commands, a group\'s, and one command\'s flags and exit codes', async ({ procs }) => {
+  const all = await cli(procs, null, ['help'], { url: null });
+  expect(all.code).toBe(0);
+  for (const name of ['doctor', 'status', 'queues', 'workers', 'tasks list', 'tasks show', 'tasks cancel', 'tasks resume', 'schedules', 'schedules show',
+    'schedules pause', 'schedules resume', 'schedules preview', 'migrate', 'version']) {
+    expect(all.stdout).toMatch(new RegExp(`^  ${name}\\s{2,}\\S`, 'm'));
+  }
+  expect(all.stdout).toContain('exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection');
+  const group = await cli(procs, null, ['tasks', '--help'], { url: null });
+  expect({ code: group.code, lines: group.stdout.split('\n').filter((l) => /^ {2}tasks /.test(l)).length }).toEqual({ code: 0, lines: 4 });
+  const one = await cli(procs, null, ['tasks', 'list', '--help'], { url: null });
+  expect(one.code).toBe(0);
+  expect(one.stdout).toMatch(/^usage: ripresa tasks list \[--queue <queue>\] \[--state <state>\] \[--task <name>\] \[--limit <n>\] \[--after <cursor>\]/);
+  expect(one.stdout).toContain('Order: without --state, newest first');
+  const bare = await cli(procs, null, [], { url: null });
+  expect({ code: bare.code, usage: bare.stdout.startsWith('usage: ripresa <command>') }).toEqual({ code: 2, usage: true });
 });
 
 test('version works without a database, and names the server with one', async ({ db, procs }) => {
