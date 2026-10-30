@@ -25,10 +25,16 @@ export const STATEMENT_TIMEOUT_MS = 30_000;
  * one (a failed interleaving) is closed only after this fixture, so the check doesn't wait for it.
  */
 export const TEARDOWN_LOCK_TIMEOUT_MS = 5_000;
-/** Each query's deadline in the teardown check. */
+/** Each query's deadline in the teardown check, cut to what is left of TEARDOWN_BUDGET_MS. */
 export const TEARDOWN_STATEMENT_TIMEOUT_MS = 10_000;
-/** No query of the teardown check starts after this long, so it ends within the framework's 30 s cleanup budget. */
-export const TEARDOWN_BUDGET_MS = 15_000;
+/**
+ * The teardown check's hard end, counted from the start of the fixture's teardown: no query runs
+ * past it, so the check ends inside the framework's 30 s cleanup budget (one per teardown hook),
+ * naming each invariant it couldn't check.
+ */
+export const TEARDOWN_BUDGET_MS = 25_000;
+/** No query starts with less than this left of the check's budget. */
+const MIN_QUERY_MS = 100;
 const OPT_OUT_HINT =
   "A test that leaves such data on purpose opts out of the teardown check, saying why: invariants.optOut('<why>', ['<id>']) (e2e/README.md, invariants).";
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -103,12 +109,23 @@ export interface CheckOptions {
   readonly statementTimeoutMs?: number;
   /**
    * How long each query may wait for a lock (lock_timeout). The first that waits longer makes its
-   * invariant 'error', and those after it are 'skipped', unchecked: they would wait on the same
+   * invariant 'error', and those after it go unchecked (`unchecked`): they would wait on the same
    * lock. Default: no limit but the deadline.
    */
   readonly lockTimeoutMs?: number;
-  /** No invariant starts once the check has run this long: the first left is 'error', the rest 'skipped'. Default: none. */
+  /**
+   * The check's hard end, counted from its start. Before each query the check tests it: no query
+   * starts with less than MIN_QUERY_MS (100 ms) of it left, and each query's deadline is
+   * `statementTimeoutMs` cut to what is left, so the check ends within about this long whatever
+   * its queries do. The invariant in progress then is 'error' (or 'violated', if a query of it
+   * already returned rows), and those after it go unchecked (`unchecked`). Default: none.
+   */
   readonly budgetMs?: number;
+  /**
+   * What an invariant the check stopped before is: 'skipped' (the default, for checks during a
+   * test), or 'error', for the teardown check, which must not pass what it didn't check.
+   */
+  readonly unchecked?: 'skipped' | 'error';
   /** Abandons the check: once it aborts no query starts, and the check rejects with no verdict. */
   readonly signal?: AbortSignal;
 }
@@ -120,44 +137,59 @@ export async function checkInvariants(
   options: CheckOptions = {},
 ): Promise<InvariantReport> {
   const sampleRows = options.sampleRows ?? 5;
-  const { signal, statementTimeoutMs, lockTimeoutMs, budgetMs } = options;
-  const startedAt = Date.now();
+  const { signal, lockTimeoutMs, budgetMs } = options;
+  const unchecked = options.unchecked ?? 'skipped';
+  const timeoutMs = options.statementTimeoutMs === undefined ? undefined : Math.max(1, Math.ceil(options.statementTimeoutMs));
+  const hardEnd = budgetMs === undefined ? undefined : Date.now() + budgetMs;
+  const outOfBudget = `the check ran out of its ${budgetMs} ms budget`;
   const selected = options.only === undefined ? invariants : invariants.filter((inv) => options.only?.includes(inv.id));
   const results: InvariantResult[] = [];
   signal?.throwIfAborted();
   await client.query('begin isolation level repeatable read read only');
   try {
-    if (statementTimeoutMs !== undefined) {
-      await client.query(`set local statement_timeout = ${Math.max(1, Math.ceil(statementTimeoutMs))}`);
-    }
     if (lockTimeoutMs !== undefined) {
       await client.query(`set local lock_timeout = ${Math.max(1, Math.ceil(lockTimeoutMs))}`);
     }
+    // The statement_timeout in force, and a query's deadline: `statementTimeoutMs`, cut to what is
+    // left of the budget. Undefined once less than MIN_QUERY_MS is left: no query starts then.
+    let inForce: number | undefined;
+    const deadline = (): { ms: number | undefined; cut: boolean } | undefined => {
+      const left = hardEnd === undefined ? undefined : Math.floor(hardEnd - Date.now());
+      if (left === undefined) return { ms: timeoutMs, cut: false };
+      if (left < MIN_QUERY_MS) return undefined;
+      return timeoutMs !== undefined && timeoutMs <= left ? { ms: timeoutMs, cut: false } : { ms: left, cut: true };
+    };
+    const arm = async (ms: number | undefined): Promise<void> => {
+      if (ms === undefined || ms === inForce) return;
+      await client.query(`set local statement_timeout = ${ms}`);
+      inForce = ms;
+    };
+    await arm(deadline()?.ms);
     const at = (await client.query<{ at: Date }>('select statement_timestamp() as at')).rows[0]?.at ?? new Date();
     // Why the invariants left aren't checked, once a query waited on a lock or the budget ran out.
     let halted: string | undefined;
+    // The first invariant left unchecked is 'error' whatever `unchecked` says, so the check fails.
+    let failed = false;
     for (const invariant of selected) {
       signal?.throwIfAborted();
       const about = { id: invariant.id, title: invariant.title, ...(invariant.source === undefined ? {} : { source: invariant.source }) };
+      if (halted === undefined && deadline() === undefined) halted = outOfBudget;
       if (halted !== undefined) {
-        results.push({ ...about, status: 'skipped', rows: [], reason: `not checked: ${halted}` });
-        continue;
-      }
-      if (budgetMs !== undefined && Date.now() - startedAt > budgetMs) {
-        halted = `the check ran out of its ${budgetMs} ms budget`;
-        results.push({ ...about, status: 'error', rows: [], reason: `not checked: ${halted}` });
+        results.push({ ...about, status: failed ? unchecked : 'error', rows: [], reason: `not checked: ${halted}` });
+        failed = true;
         continue;
       }
       const required = invariant.requires ?? [];
-      const missing =
-        required.length === 0
-          ? []
-          : (
-              await client.query<{ relation: string }>(
-                'select relation from unnest($1::text[]) with ordinality as r(relation, n) where to_regclass(relation) is null order by n',
-                [required],
-              )
-            ).rows.map((row) => row.relation);
+      let missing: string[] = [];
+      if (required.length > 0) {
+        await arm(deadline()?.ms);
+        missing = (
+          await client.query<{ relation: string }>(
+            'select relation from unnest($1::text[]) with ordinality as r(relation, n) where to_regclass(relation) is null order by n',
+            [required],
+          )
+        ).rows.map((row) => row.relation);
+      }
       if (missing.length > 0) {
         results.push({ ...about, status: 'skipped', rows: [], reason: `missing ${missing.join(', ')}` });
         continue;
@@ -165,10 +197,17 @@ export async function checkInvariants(
       const queries = typeof invariant.violations === 'string' ? [invariant.violations] : invariant.violations;
       const rows: Record<string, unknown>[] = [];
       const violated: InvariantQuery[] = [];
-      let failure: { reason: string; query: InvariantQuery } | undefined;
+      let failure: { reason: string; query?: InvariantQuery } | undefined;
       for (const [index, violations] of queries.entries()) {
         signal?.throwIfAborted();
         const named: InvariantQuery = { check: index + 1, of: queries.length, sql: violations };
+        const due = deadline();
+        if (due === undefined) {
+          halted = outOfBudget;
+          failure = { reason: `not checked${index > 0 ? ` past check ${index} of ${queries.length}` : ''}: ${halted}` };
+          break;
+        }
+        await arm(due.ms);
         // Newlines around the query, so a comment on its last line can't swallow the closing parenthesis.
         const query = violations.trim().replace(/;+\s*$/, '');
         await client.query('savepoint invariant');
@@ -182,26 +221,32 @@ export async function checkInvariants(
           if (signal?.aborted) throw error;
           await client.query('rollback to savepoint invariant');
           const err = error as Error & { code?: string };
-          const timedOut = err.code === '57014' && statementTimeoutMs !== undefined && /statement timeout/.test(err.message);
+          const timedOut = err.code === '57014' && due.ms !== undefined && /statement timeout/.test(err.message);
           const lockWait = err.code === '55P03' && lockTimeoutMs !== undefined && /lock timeout/.test(err.message);
           const reason = timedOut
-            ? `did not finish within ${statementTimeoutMs} ms (${err.message})`
+            ? due.cut
+              ? `did not finish within the ${due.ms} ms left of the check's ${budgetMs} ms budget (${err.message})`
+              : `did not finish within ${due.ms} ms (${err.message})`
             : lockWait
               ? `waited more than ${lockTimeoutMs} ms for a lock that a session still holds (${err.message})`
               : err.message;
           failure = { reason: `${queries.length > 1 ? `check ${index + 1}: ` : ''}${reason}`, query: named };
           if (lockWait) halted = `${invariant.id} waited on a lock`;
+          if (timedOut && due.cut) halted = outOfBudget;
           break;
         }
       }
-      if (failure !== undefined) {
-        results.push({ ...about, status: 'error', rows: [], reason: failure.reason, queries: [failure.query] });
+      if (halted !== undefined) failed = true;
+      if (failure !== undefined && rows.length === 0) {
+        results.push({ ...about, status: 'error', rows: [], reason: failure.reason, ...(failure.query === undefined ? {} : { queries: [failure.query] }) });
       } else {
+        // A violation found before the budget ran out still counts, with what went unchecked.
+        const reasons = [...(rows.length > sampleRows ? [`more than ${sampleRows} violating rows`] : []), ...(failure === undefined ? [] : [failure.reason])];
         results.push({
           ...about,
           status: rows.length === 0 ? 'holds' : 'violated',
           rows: rows.slice(0, sampleRows),
-          ...(rows.length > sampleRows ? { reason: `more than ${sampleRows} violating rows` } : {}),
+          ...(reasons.length > 0 ? { reason: reasons.join('; ') } : {}),
           ...(violated.length > 0 ? { queries: violated } : {}),
         });
       }
@@ -212,6 +257,20 @@ export async function checkInvariants(
   } finally {
     await client.query('rollback');
   }
+}
+
+/**
+ * The teardown check's options, `spentMs` into the fixture's teardown: each query within
+ * TEARDOWN_STATEMENT_TIMEOUT_MS and waiting at most TEARDOWN_LOCK_TIMEOUT_MS for a lock, none
+ * running past what is left of TEARDOWN_BUDGET_MS, and every invariant left unchecked an error.
+ */
+export function teardownCheckOptions(spentMs = 0): CheckOptions {
+  return {
+    statementTimeoutMs: TEARDOWN_STATEMENT_TIMEOUT_MS,
+    lockTimeoutMs: TEARDOWN_LOCK_TIMEOUT_MS,
+    budgetMs: Math.max(0, TEARDOWN_BUDGET_MS - spentMs),
+    unchecked: 'error',
+  };
 }
 
 /** A query on one line, cut to `max` characters: enough to find it where it's written. */
@@ -448,24 +507,20 @@ export class InvariantChecks implements EvidenceSource {
   }
 
   /**
-   * Checks the test's database against the catalog, less the opt-outs, on one snapshot: each query
-   * within TEARDOWN_STATEMENT_TIMEOUT_MS, never waiting on a lock longer than
-   * TEARDOWN_LOCK_TIMEOUT_MS, none started after TEARDOWN_BUDGET_MS. Throws InvariantViolation,
-   * naming each failing invariant, its queries and their rows, unless all hold. With
-   * RIPRESA_E2E_CATALOG_LOG set to a file, appends a JSON line with the check's time to it.
+   * Checks the test's database against the catalog, less the opt-outs, on one snapshot, with
+   * teardownCheckOptions(): no query runs past TEARDOWN_BUDGET_MS from `since` (the start of the
+   * fixture's teardown; by default now), and an invariant it couldn't check fails it. Throws
+   * InvariantViolation, naming each failing invariant, its queries and their rows, unless all
+   * hold. With RIPRESA_E2E_CATALOG_LOG set to a file, appends a JSON line with the check's time to it.
    */
-  async verifyCatalog(): Promise<InvariantReport | undefined> {
+  async verifyCatalog(since = Date.now()): Promise<InvariantReport | undefined> {
     const invariants = this.atTeardown;
     if (invariants.length === 0) return undefined;
     const started = performance.now();
     const client = await this.#db.pool.connect();
     let report: InvariantReport;
     try {
-      report = await checkInvariants(client, invariants, {
-        statementTimeoutMs: TEARDOWN_STATEMENT_TIMEOUT_MS,
-        lockTimeoutMs: TEARDOWN_LOCK_TIMEOUT_MS,
-        budgetMs: TEARDOWN_BUDGET_MS,
-      });
+      report = await checkInvariants(client, invariants, teardownCheckOptions(Date.now() - since));
     } finally {
       client.release();
     }
@@ -484,11 +539,12 @@ export class InvariantChecks implements EvidenceSource {
    * so it judges what the test left, not a scenario in flight.
    */
   async teardown(): Promise<void> {
+    const since = Date.now();
     const watches = await this.dispose().then(
       () => undefined,
       (error: Error) => error,
     );
-    const catalog = await this.verifyCatalog().then(
+    const catalog = await this.verifyCatalog(since).then(
       () => undefined,
       (error: Error) => error,
     );

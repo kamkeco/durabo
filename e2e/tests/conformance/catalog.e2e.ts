@@ -11,7 +11,15 @@ import { join } from 'node:path';
 
 import { expect, test, type TestDb } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
-import { InvariantChecks, InvariantViolation, TEARDOWN_LOCK_TIMEOUT_MS } from '../../support/invariants.ts';
+import {
+  checkInvariants,
+  type Invariant,
+  InvariantChecks,
+  InvariantViolation,
+  TEARDOWN_BUDGET_MS,
+  TEARDOWN_LOCK_TIMEOUT_MS,
+  teardownCheckOptions,
+} from '../../support/invariants.ts';
 import { E2E_DIR } from '../../support/paths.ts';
 import { rejection, within } from '../../support/wait.ts';
 
@@ -106,14 +114,44 @@ if (process.env[PROBE_ENV] === '1') {
     await holder.query('lock table ripresa.tasks in access exclusive mode');
     const started = Date.now();
     const error = await rejection(within(new InvariantChecks(db).verifyCatalog(), 4 * TEARDOWN_LOCK_TIMEOUT_MS, 'the teardown check'));
-    // The first query that waits fails its invariant; the rest are skipped, not waited for one by one.
+    // The first query that waits fails its invariant; the rest aren't waited for one by one, and
+    // each is named as not checked.
     expect(Date.now() - started).toBeLessThan(3 * TEARDOWN_LOCK_TIMEOUT_MS);
     const report = (error as InvariantViolation).reports[0];
-    expect(report?.failures).toHaveLength(1);
-    expect(report?.failures[0]?.reason).toContain(`waited more than ${TEARDOWN_LOCK_TIMEOUT_MS} ms for a lock that a session still holds`);
-    const skipped = report?.results.filter((r) => r.status === 'skipped') ?? [];
-    expect(skipped.length).toBeGreaterThan(0);
-    for (const r of skipped) expect(r.reason).toBe(`not checked: ${report?.failures[0]?.id} waited on a lock`);
+    const [first, ...rest] = report?.failures ?? [];
+    expect(first?.reason).toContain(`waited more than ${TEARDOWN_LOCK_TIMEOUT_MS} ms for a lock that a session still holds`);
+    expect(rest.length).toBeGreaterThan(0);
+    expect(report?.results.filter((r) => r.status !== 'holds')).toEqual(report?.failures);
+    for (const r of rest) expect(r.reason).toBe(`not checked: ${first?.id} waited on a lock`);
+    for (const r of rest) expect(error.message).toContain(`${r.id} could not be checked: ${r.title}`);
     await holder.query('rollback');
+  });
+
+  test("the teardown check ends inside the cleanup budget whatever its queries take, naming each invariant it couldn't check", async ({ db }) => {
+    // Review 4's probe: an invariant of one 9 s query, then one of three 8 s queries, then a quick one.
+    const slow = (s: number): string => `select 1 as x from (select pg_sleep(${s})::text as v) s where s.v = 'never'`;
+    const probes: Invariant[] = [
+      { id: 'B1', title: 'one 9 s query', violations: slow(9) },
+      { id: 'B2', title: 'three 8 s queries', violations: [slow(8), slow(8), slow(8)] },
+      { id: 'B3', title: 'a quick query', violations: 'select 1 as x where false' },
+    ];
+    const client = await db.pool.connect();
+    try {
+      const started = Date.now();
+      const report = await checkInvariants(client, probes, teardownCheckOptions());
+      const ms = Date.now() - started;
+      // Inside the framework's 30 s cleanup budget, with room for the fixture's own steps.
+      expect(ms).toBeLessThan(26_000);
+      expect(report.results.map((r) => `${r.id}:${r.status}`)).toEqual(['B1:holds', 'B2:error', 'B3:error']);
+      expect(report.ok).toBe(false);
+      // B2's second query had what was left of the budget, not 10 s, and its third never started.
+      expect(report.results[1]?.reason).toMatch(/^(check 2: did not finish within the \d+ ms left of the check's 25000 ms budget|not checked past check 2 of 3: the check ran out of its 25000 ms budget)/);
+      expect(report.results[2]?.reason).toBe(`not checked: the check ran out of its ${TEARDOWN_BUDGET_MS} ms budget`);
+      const message = new InvariantViolation([report], 'at teardown').message;
+      expect(message).toContain('B2 could not be checked: three 8 s queries');
+      expect(message).toContain('B3 could not be checked: a quick query');
+    } finally {
+      client.release();
+    }
   });
 }

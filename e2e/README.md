@@ -345,10 +345,12 @@ invariants.optOut('writes a sleep with a malformed wake_at to see it quarantined
 invariants.optOut('installs a hand-edited engine whose tables the catalog does not know');
 ```
 
-Each query of that check has 10 s, waits at most 5 s for a lock (a `db.session()` the test left
-holding one is closed only later, by the db fixture: the first query that waits fails, and the rest
-are skipped), and none starts after 15 s. `RIPRESA_E2E_CATALOG_LOG=<file>` appends each check's
-time to the file, one JSON line per test.
+Each query of that check has 10 s, cut to what is left of a 25 s budget counted from the start of
+the fixture's teardown, and waits at most 5 s for a lock (a `db.session()` the test left holding one
+is closed only later, by the db fixture: the first query that waits fails, and the rest aren't
+run). So the check ends inside the framework's 30 s cleanup budget, and fails naming each invariant
+it couldn't check. `RIPRESA_E2E_CATALOG_LOG=<file>` appends each check's time to the file, one JSON
+line per test.
 
 Every query of a check has a deadline (`{ statementTimeoutMs }`, default 30 s): one still running
 after it, blocked on a lock say, makes its invariant fail as "could not be checked" instead of
