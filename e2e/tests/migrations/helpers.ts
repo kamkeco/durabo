@@ -7,10 +7,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { REPO_ROOT } from '../../fixtures/db.ts';
+import pg from 'pg';
+
+import { ADMIN_URL, REPO_ROOT } from '../../fixtures/db.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { SCRIPTS_DIR } from '../../support/paths.ts';
 import { waitUntil } from '../../support/wait.ts';
+import { quoteIdent, withRoles } from '../security/helpers.ts';
 
 /** The release bundle every SDK and the CLI ship: today, the base every install records. */
 export const BUNDLE_FILE = join(REPO_ROOT, 'sql', 'migrations', 'bundle.json');
@@ -97,6 +100,35 @@ export async function gone(db: TestDb, pid: number, timeoutMs = 30_000): Promise
     `backend ${pid} is still there`,
     { timeoutMs, intervalMs: 50 },
   );
+}
+
+/**
+ * Login roles named `<database>_<suffix>` (security/helpers.ts's withRoles, made LOGIN), with a
+ * URL to the test database for each; dropped when `fn` ends, pass or fail.
+ */
+export async function withLoginRoles<T>(
+  db: TestDb,
+  suffixes: readonly string[],
+  fn: (roles: Record<string, { name: string; url: string }>) => Promise<T>,
+): Promise<T> {
+  return withRoles(db, suffixes, async (names) => {
+    const admin = new pg.Client({ connectionString: ADMIN_URL });
+    admin.on('error', () => {});
+    await admin.connect();
+    const roles: Record<string, { name: string; url: string }> = {};
+    try {
+      for (const [suffix, name] of Object.entries(names)) {
+        await admin.query(`alter role ${quoteIdent(name)} login password 'e17'`);
+        const url = new URL(db.directUrl);
+        url.username = name;
+        url.password = 'e17';
+        roles[suffix] = { name, url: url.toString() };
+      }
+    } finally {
+      await admin.end().catch(() => {});
+    }
+    return fn(roles);
+  });
 }
 
 /** Whether an index exists, and whether it is valid. */

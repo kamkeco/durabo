@@ -69,8 +69,10 @@ export interface StepEvent {
 export type HookPoint = 'lock' | 'adopt' | 'load' | 'next' | 'started' | 'statement' | 'report' | 'failed';
 
 export interface MigrateOptions {
-  /** The owner's connection URL. */
+  /** The owner's connection URL, or a member's with `role`. */
   readonly url: string;
+  /** SET ROLE to this role (the owner) after connecting, for an owner that can't log in. */
+  readonly role?: string;
   /** The bundle file's text, passed to the engine as is. */
   readonly bundle: string;
   /** Load the bundle and list the plan in a transaction that is rolled back. */
@@ -217,6 +219,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
   client.on('error', () => {}); // a connection lost between queries fails the next query instead
   const events: StepEvent[] = [];
   try {
+    if (options.role !== undefined) await client.query("select set_config('role', $1, false)", [options.role]);
     // The server aborts a statement whose client has gone, so a killed client leaves no orphan.
     await client.query("set client_connection_check_interval = '1s'");
     log(`machinery ${await machinery(client)}`);

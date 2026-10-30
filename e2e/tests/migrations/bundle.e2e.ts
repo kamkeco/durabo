@@ -1,0 +1,159 @@
+// Bundles and checksums (E17, review F11 and F12): the release bundle is the base every install
+// records; a checksum is mandatory and covers the whole migration; a bundle that doesn't match
+// the database, skips a migration or carries an unqualified name is refused; an older client
+// leaves a newer bundle's unfinished migration alone; and the machinery itself is upgraded by a
+// migration's steps. Contract: "Upgrades and history (E17)", "The bundle".
+
+import { expect, test } from '../../fixtures/index.ts';
+import type { TestDb } from '../../fixtures/index.ts';
+import { MigrationError, migrate } from '../../support/migrate.ts';
+import { sqlError } from '../security/helpers.ts';
+import { BUNDLE_FILE, FINISH, bundleWith, checksum, releaseBundle } from './helpers.ts';
+import type { Bundle, Step } from './helpers.ts';
+import { readFileSync } from 'node:fs';
+
+const COLUMN: Step = {
+  kind: 'tx',
+  statement: 'alter table ripresa.tasks add column e17_bucket int',
+  verify: { column: ['ripresa.tasks', 'e17_bucket'] },
+  locks: 'AccessExclusiveLock',
+  lock_budget_ms: 300,
+  timeout_ms: 5_000,
+};
+
+async function failure(db: TestDb, bundle: Bundle | string, dryRun = false): Promise<{ code?: string; message?: string } | null> {
+  const text = typeof bundle === 'string' ? bundle : JSON.stringify(bundle);
+  return sqlError(migrate({ url: db.directUrl, bundle: text, dryRun }));
+}
+
+test('the release bundle is the base every install records: the same migration, with the engine\'s checksum', async ({ db }) => {
+  const release = releaseBundle();
+  expect(release.format).toBe(1);
+  const base = (await db.one<{ base: unknown }>('select ripresa.migration_base() as base')).base;
+  expect(release.migrations).toEqual([base]);
+  expect(await db.query('select version, name, checksum, steps, recorded_by, applied_at is not null as applied from ripresa.migrations')).toEqual([
+    { version: 1, name: release.migrations[0]?.name, checksum: release.migrations[0]?.checksum, steps: 0, recorded_by: 'install', applied: true },
+  ]);
+  const run = await migrate({ url: db.directUrl, bundle: readFileSync(BUNDLE_FILE, 'utf8') });
+  expect(run).toEqual({ adopt: 'not needed', loaded: [{ version: 1, name: release.migrations[0]?.name, status: 'installed' }], plan: [], events: [], schemaVersion: 1 });
+});
+
+test('a checksum is mandatory and covers the whole migration: a bundle edited without it, or edited under it, is refused, dry run included (review F11)', async ({ db }) => {
+  const good = await bundleWith(db, [{ name: 'bucket column', steps: [COLUMN, FINISH] }]);
+  // The review's case: an edited step and no checksum, which the prototype's dry run accepted.
+  const unsummed = structuredClone(good);
+  delete unsummed.migrations[1]?.checksum;
+  (unsummed.migrations[1]?.steps as Record<string, unknown>[])[0]!.statement = 'alter table ripresa.tasks add column pwned int';
+  for (const dryRun of [true, false]) {
+    const error = await failure(db, unsummed, dryRun);
+    expect([error?.code, error?.message]).toEqual(['22023', 'migration 2: checksum: the SHA-256 its release computed, 64 hex digits; every migration of format 1 has one']);
+  }
+  // Edited under its checksum: any member, the name and the version included.
+  for (const edit of [
+    (m: Record<string, unknown>) => ((m.steps as Record<string, unknown>[])[0]!.lock_budget_ms = 60_000),
+    (m: Record<string, unknown>) => (m.name = 'something else'),
+  ]) {
+    const tampered = structuredClone(good);
+    edit(tampered.migrations[1]!);
+    const error = await failure(db, tampered, true);
+    expect(error?.code).toBe('22023');
+    expect(error?.message).toMatch(/^migration 2: the bundle says checksum [0-9a-f]{64}, its content hashes to [0-9a-f]{64}: the bundle is damaged$/);
+  }
+  expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
+
+  // Applied, then offered again with other steps under a checksum that matches them: this database
+  // was migrated by a different bundle.
+  expect((await migrate({ url: db.directUrl, bundle: JSON.stringify(good) })).schemaVersion).toBe(2);
+  const other = await bundleWith(db, [{ name: 'bucket column', steps: [{ ...COLUMN, lock_budget_ms: 200 }, FINISH] }]);
+  const error = await failure(db, other);
+  expect(error?.code).toBe('22023');
+  expect(error?.message).toMatch(/^migration 2 \(bucket column\) is recorded here with checksum [0-9a-f]{64}; this bundle's is [0-9a-f]{64}: this database was installed or migrated from a different bundle$/);
+});
+
+test('a bundle that isn\'t format 1, a step with members format 1 doesn\'t have, and a nontx step without its cleanup are refused', async ({ db }) => {
+  const cases: [string, (b: Bundle) => void, string][] = [
+    ['format 2', (b) => (b.format = 2), 'migrations: bundle format 2; this engine reads format 1'],
+    ['unknown step member', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.retries = 3), 'migration 2: step 1: unknown members retries (bundle format 1)'],
+    ['nontx without cleanup', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.kind = 'nontx'), 'migration 2: step 1: a nontx step needs cleanup'],
+    ['no finish', (b) => (b.migrations[1]!.steps as unknown[]).pop(), 'migration 2: step 1: the last step of every migration is a tx step running exactly select ripresa.migration_finish()'],
+    ['a blocking lock without a budget', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.lock_budget_ms = 0), 'migration 2: step 1: lock_budget_ms: an integer from 0 to 60000, at least 1 for a lock that blocks writes'],
+  ];
+  for (const [label, edit, message] of cases) {
+    const bundle = releaseBundle();
+    const migration: Record<string, unknown> = { version: 2, name: 'bucket column', steps: [{ ...COLUMN }, FINISH] };
+    bundle.migrations.push(migration);
+    edit(bundle);
+    if (bundle.migrations[1] !== undefined) bundle.migrations[1].checksum = await checksum(db, bundle.migrations[1]);
+    const error = await failure(db, bundle, true);
+    expect({ label, code: error?.code, message: error?.message?.slice(0, message.length) }).toEqual({ label, code: '22023', message });
+  }
+});
+
+test('conditions and estimates name Ripresa\'s objects schema-qualified, never through search_path (review F12)', async ({ db }) => {
+  for (const verify of [
+    { index_valid: 'e17_tasks_bucket' },
+    { relation: 'public.e17_table' },
+    { column: ['tasks', 'e17_bucket'] },
+    { function: 'machinery_version()' },
+    { detached: ['ripresa.e17_fin', 'e17_fin_b1'] },
+  ]) {
+    const bundle = await bundleWith(db, [{ name: 'unqualified', steps: [{ ...COLUMN, verify }, FINISH] }]);
+    const error = await failure(db, bundle, true);
+    expect({ verify, code: error?.code }).toEqual({ verify, code: '22023' });
+    expect(error?.message ?? '').toMatch(/^migration 2: step 1: verify: [a-z_]+: .*in ripresa or ripresa_v1$/);
+  }
+  const estimate = await bundleWith(db, [{ name: 'unqualified', steps: [{ ...COLUMN, estimate: { rows_of: 'tasks', us_per_row: 1 } }, FINISH] }]);
+  expect((await failure(db, estimate, true))?.message).toBe('migration 2: step 1: estimate: rows_of names a table as schema.name, in ripresa or ripresa_v1');
+});
+
+test('a bundle must reach the database\'s next migration, and an older client leaves a newer bundle\'s unfinished migration alone', async ({ db }) => {
+  // A bundle that starts past the database's next migration.
+  const ahead: Bundle = { format: 1, migrations: [] };
+  const three = { version: 3, name: 'three', steps: [COLUMN, FINISH] };
+  ahead.migrations.push({ ...three, checksum: await checksum(db, three) });
+  expect((await failure(db, ahead))?.message).toBe(
+    'this database is at version 1 and the bundle\'s next migration is 3: migrate it with an older release first',
+  );
+
+  // A newer bundle's migration that stopped half way (its check fails), then the release bundle.
+  const check: Step = { kind: 'check', statement: 'select 1 where false', message: 'the backfill isn\'t done', locks: 'AccessShareLock', lock_budget_ms: 0, timeout_ms: 5_000 };
+  const newer = await bundleWith(db, [{ name: 'gated', steps: [COLUMN, check, FINISH] }]);
+  const stopped = await migrate({ url: db.directUrl, bundle: JSON.stringify(newer) }).then(
+    () => null,
+    (error: unknown) => error as MigrationError,
+  );
+  expect([stopped?.code, stopped?.message]).toEqual(['55000', 'migration 2 step 2 (check, run) failed: 55000: migration 2 step 2: the backfill isn\'t done']);
+  const older = await failure(db, releaseBundle());
+  expect([older?.code, older?.message]).toEqual([
+    '55000',
+    'migration 2 (gated) was registered by a newer bundle and isn\'t finished: finish it with the client of the release that ships it',
+  ]);
+
+  // Finished, the newer migration is just newer: the older client has nothing to run.
+  await db.query("update ripresa.migration_steps set statement = 'select 1' where version = 2 and step = 2");
+  expect((await migrate({ url: db.directUrl, bundle: JSON.stringify(newer) })).schemaVersion).toBe(2);
+  const run = await migrate({ url: db.directUrl, bundle: JSON.stringify(releaseBundle()) });
+  expect(run.loaded.map((m) => `${m.version} ${m.status}`)).toEqual(['1 installed', '2 newer']);
+  expect(run.events).toEqual([]);
+});
+
+test('the machinery is upgraded by a migration\'s steps, under their checksum and lock budget, never by the client (review F11)', async ({ db }) => {
+  const upgrade: Step = {
+    kind: 'tx',
+    statement: 'create or replace function ripresa.machinery_version() returns int language sql immutable parallel safe as $$ select 2 $$',
+    verify: { function: 'ripresa.machinery_version()' },
+    locks: 'RowExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 5_000,
+  };
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'machinery 2', steps: [upgrade, FINISH] }]));
+  const dry = await migrate({ url: db.directUrl, bundle, dryRun: true });
+  expect(dry.plan.map((s) => [s.version, s.step, s.kind, s.locks, s.lock_budget_ms])).toEqual([
+    [2, 1, 'tx', 'RowExclusiveLock', null],
+    [2, 2, 'tx', 'RowExclusiveLock', null],
+  ]);
+  expect((await db.one<{ v: number }>('select ripresa.machinery_version() as v')).v).toBe(1);
+  const run = await migrate({ url: db.directUrl, bundle });
+  expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['1 done', '2 applied']);
+  expect((await db.one<{ v: number }>('select ripresa.machinery_version() as v')).v).toBe(2);
+});
