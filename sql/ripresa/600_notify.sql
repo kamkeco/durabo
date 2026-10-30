@@ -26,7 +26,7 @@
 -- producers notify nobody and never take NOTIFY's cluster-wide commit lock.
 --
 -- Each queue has a shard of its own, assigned when it's created and kept (wake_assign, below), so
--- until there are more than 64 queues no two share one. The first ready row of a shard, of a queue
+-- until more than 64 names have one no two share one. The first ready row of a shard, of a queue
 -- whose wake-ups are on, queues the decision (a deferred constraint trigger) and marks its queue
 -- with the shard (a transaction-local setting); the wake triggers' WHEN clauses skip the queue's
 -- later rows, and another queue of the shard joins the decision already queued, so
