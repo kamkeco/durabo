@@ -1,0 +1,52 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/cancel-cascade-from-waiting-parent",
+  "title": "cancelling a waiting parent cancels it at once, and tick's cascade then cancels its open descendants level by level: a waiting child, then its scheduled grandchild",
+  "description": "cancel resolves the parent's wait as cancelled and ends the task (contract, the wait primitive). The cascade cancels the open children of a final parent one level per batch, following the level it has just cancelled, never by recursion (T10): the child, itself waiting on its own child, is cancelled (its wait resolved as cancelled), then the grandchild.",
+  "guarantees": ["T6", "T10"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "child", "task": "middle", "payload": null },
+      { "op": "wait", "name": "all", "children": ["child"] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "middle": [
+      { "op": "spawn", "name": "grandchild", "task": "leaf", "payload": null, "options": { "delay_ms": 3600000 } },
+      { "op": "wait", "name": "all", "children": ["grandchild"] },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "leaf": [{ "op": "complete", "result": "unreached" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "waiting" },
+    { "do": "await_state", "task": "t1/child", "state": "waiting" },
+    { "do": "cancel", "task": "t1", "via": "suite", "expect": "cancelled" },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1/child", "state": "cancelled" },
+    { "do": "await_state", "task": "t1/child/grandchild", "state": "cancelled" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "cancelled",
+      "attempts": ["waiting"],
+      "checkpoints": [
+        { "seq": 0, "kind": "spawn", "name": "child", "value": { "task_id": "t1/child", "created": true } },
+        { "seq": 1, "kind": "wait", "name": "all", "value": { "outcome": "cancelled" } }
+      ]
+    },
+    "t1/child": {
+      "state": "cancelled",
+      "attempts": ["waiting"],
+      "checkpoints": [
+        { "seq": 0, "kind": "spawn", "name": "grandchild", "value": { "task_id": "t1/child/grandchild", "created": true } },
+        { "seq": 1, "kind": "wait", "name": "all", "value": { "outcome": "cancelled" } }
+      ]
+    },
+    "t1/child/grandchild": { "state": "cancelled", "attempts": [] }
+  }
+}

@@ -15,6 +15,7 @@ import {
   claimSql,
   growBacklog,
   HEAVY,
+  HEAVY_I5,
   lit,
   p50,
   planProblems,
@@ -83,6 +84,7 @@ export function backlogTests(names: readonly string[]): void {
     test(`a claim costs the same over ${sizes} tasks ${shape.name}`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({ db, invariants }) => {
       const out = CATALOG_OPT_OUTS[shape.name];
       if (out !== undefined) invariants.optOut('grows its backlog with generate_series inserts, without the attempts or waits the engine would write', out);
+      if (HEAVY && !(out ?? []).includes('I5')) invariants.optOut(HEAVY_I5, ['I5']);
       const s = await db.session();
       await s.query(`set ripresa.fake_now = ${lit(T0)}`);
       await s.query("select ripresa_v1.put_queue('cp', '{}')");

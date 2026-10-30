@@ -42,11 +42,7 @@ test.describe('forced interleavings of the wait lock protocol', () => {
   for (const first of OPS) {
     for (const second of OPS) {
       if (first === second) continue;
-      test(`${first}, then ${second} while the ${first} is uncommitted`, async ({ db, sessions, invariants }) => {
-        const expected = EXPECTED[`${first}>${second}`];
-        if (expected?.state === 'ready' && expected.outcome === TIMEOUT) {
-          invariants.optOut("its tick runs 5 s ahead of the worker on the virtual clock, so the worker's reclaim starts before the run_at the timeout wrote", ['I4']);
-        }
+      test(`${first}, then ${second} while the ${first} is uncommitted`, async ({ db, sessions }) => {
         const e = await Engine.open(db);
         const id = await e.enqueue('q', 'job', {});
         const lease = await e.claimOne();
@@ -98,8 +94,10 @@ test.describe('forced interleavings of the wait lock protocol', () => {
           const places = (want.outcome === VALUE ? 1 : 0) + want.queued.length;
           expect(places).toBe(sendRow.status === 'finished' ? 0 : 1);
         }
-        // Once woken, the task replays the recorded outcome.
+        // Once woken, the task replays the recorded outcome, claimed at tick's time: one database
+        // clock, so the claim never starts before the run_at a timeout wrote (review 4 N1).
         if (t.state === 'ready') {
+          await e.setNow(LATER);
           const c = await e.claimOne();
           expect(await receive(e, c, 0, 'w', 'topic', 1_000)).toMatchObject({ status: 'exists', outcome: want.outcome });
         }

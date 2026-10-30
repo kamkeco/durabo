@@ -1,0 +1,79 @@
+{
+  "scenario": "waits/wait-timeout-keeps-children",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 3,
+      "failures": 0,
+      "payload": null,
+      "result": {"again":{"children":[{"result":{"done":true},"state":"succeeded"}],"outcome":"value"},"late":{"created":true,"task_id":"t1/late"},"short":{"outcome":"timeout"}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 2)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 3)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"},
+        {"attempt":2,"outcome":"waiting"},
+        {"attempt":3,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"spawn","name":"late","value":{"created":true,"task_id":"t1/late"},"attempt":1},
+        {"seq":1,"kind":"wait","name":"short","value":{"outcome":"timeout"},"attempt":1,"written_by":"resolver"},
+        {"seq":2,"kind":"wait","name":"again","value":{"outcome":"value","value":{"count":1,"mode":"all"}},"attempt":2,"written_by":"resolver"}
+      ],
+      "wait_results": [
+        {"seq":2,"idx":0,"child":"t1/late","state":"succeeded","result":{"done":true}}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"parent"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"late","options":{"delay_ms":120000},"payload":null,"seq":0,"task":"good"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/late"],"mode":"all","name":"short","options":{"cancel_on_timeout":false},"seq":1,"timeout_ms":60000},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"wait_tasks","lease":"t1@2","args":{"children":["t1/late"],"mode":"all","name":"again","options":{},"seq":2},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@3"},
+        {"call":"checkpoints"},
+        {"call":"wait_results","args":{"seq":2}},
+        {"call":"complete","lease":"t1@3","args":{"result":{"again":{"children":[{"result":{"done":true},"state":"succeeded"}],"outcome":"value"},"late":{"created":true,"task_id":"t1/late"},"short":{"outcome":"timeout"}}},"result":"ok"}
+      ]
+    },
+    "t1/late": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": {"done":true},
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1/late@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1/late@1","args":{"result":{"done":true}},"result":"ok"}
+      ]
+    }
+  }
+}

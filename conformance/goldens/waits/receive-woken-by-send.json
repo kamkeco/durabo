@@ -1,0 +1,41 @@
+{
+  "scenario": "waits/receive-woken-by-send",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": {"order":{"outcome":"value","value":{"sku":"A-7"}}},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"receive","name":"order","value":{"outcome":"value","value":{"sku":"A-7"}},"attempt":1,"written_by":"resolver"}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"inbox"},"result":"created"},
+        {"call":"send","args":{"payload":{"sku":"A-7"},"target":{"task_id":"t1"},"topic":"orders"},"result":"delivered"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"receive","lease":"t1@1","args":{"name":"order","seq":0,"topic":"orders"},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"order":{"outcome":"value","value":{"sku":"A-7"}}}},"result":"ok"}
+      ]
+    }
+  }
+}
