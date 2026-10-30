@@ -115,8 +115,9 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
     LISTENs and claims on every notification; or one or more of these, '/'-separated, which take
     turns by slots of wall-clock time (mode_at), so that they share the machine's load: 'arm'
     releases the woken shard's key, then claims; 'claimfirst' claims first, keeping the key, then
-    releases; 'parallel' sends the release and the claim at once, on the listener and the pool. Records when each claimed task's handler could start (its
-    claim has returned it and no release is pending), and the mode of the wake-up that claimed it."""
+    releases; 'parallel' sends the release and the claim at once, on the listener and the pool.
+    Records when each claimed task's handler could start (its claim has returned it and no release
+    is pending), and the mode of the wake-up that claimed it."""
     lconn = connect(url, options=RC, application_name="ripresa-bench-listener")
     pool = connect(url, application_name="ripresa-bench-worker")
     me = lconn.info.backend_pid
@@ -487,7 +488,6 @@ def locked(run, url: str, trials: int) -> None:
 
 LABELS = {
     "arm": "arming",
-
     "claimfirst": "claim-first",
     "parallel": "parallel",
     "listen": "always-notify",
