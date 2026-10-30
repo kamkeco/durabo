@@ -518,8 +518,10 @@ The conformance tests of both SDKs drive a sentinel, a covered worker, a handove
 copy dropped, a sentinel dropping another's handover, a back-off on a row an open transaction
 locks and then rolls back, a refused isolation level, a `wake_release` that fails (and its owed
 handover paid while every slot is busy), a refused `wake_handover` retried on the same session, a
-stop that pays its debts before it releases, and a listener closed while it was a sentinel;
-`e2e/tests/notify/listener.e2e.ts` drives the same steps on the SQL with real sessions.
+stop that pays its debts before it releases, a woken sentinel whose handler waits for a release
+sent beside its claim, and a listener closed while it was a sentinel;
+`e2e/tests/notify/listener.e2e.ts` drives the same steps on the SQL with real sessions, the claim
+before the release included.
 
 ## 8. The model
 
