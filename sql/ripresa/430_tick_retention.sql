@@ -32,7 +32,8 @@ language sql immutable
 as $$ select 60000 $$;
 
 -- The sweep's cursor, one row: the position in expiry order (expire_at, id) past which it hasn't
--- looked, every task before it deleted or deferred, and when it restarts from the start.
+-- looked, every task before it deleted or deferred, and when it restarts from the start. Read
+-- without a WHERE clause, as its one heap page, not through its key.
 create table ripresa.retention_sweep (
   one boolean primary key default true check (one),
   after_at timestamptz not null default '-infinity',
@@ -180,7 +181,7 @@ declare
   v_c ripresa.retention_sweep;
   v_first timestamptz;
 begin
-  select * into v_c from ripresa.retention_sweep as c where c.one;
+  select * into v_c from ripresa.retention_sweep as c;
   if v_c.recheck_at > p_now then
     v_first := ripresa.retention_next_from(v_c.after_at, v_c.after_id, false);
     if v_first is not null
@@ -243,7 +244,7 @@ begin
   end if;
 
   -- Then the sweep, in expiry order from the cursor, or from the start once it is due to restart.
-  select * into v_c from ripresa.retention_sweep as c where c.one;
+  select * into v_c from ripresa.retention_sweep as c;
   v_active := v_c.recheck_at > p_now;
   if v_active then
     v_after_at := v_c.after_at;
