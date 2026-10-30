@@ -30,7 +30,8 @@ test.describe('typescript sdk: unexpected histories', () => {
     expect(seen).toEqual([[1, expected], [2, expected]]);
   });
 
-  test("a claimed row's `now`, when the engine reports one, is the claim's database time a replayed sleep is compared with", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+  test("a claimed row's `now`, when the engine reports one, is the claim's database time a replayed sleep is compared with", { timeout: 60_000 }, async ({ db, fx, typescript, invariants }) => {
+    invariants.optOut('wraps claim to report a `now` an hour late, so the replay counts the sleep as over and the task completes before its wake time', ['I4']);
     // The engine reports `now` since the hot path (before it, lease_expires_at minus the lease was
     // used). Wrap claim to make it an hour late: a replayed sleep then counts as over at once.
     await wrapClaim(db, { now: "clock_timestamp() + interval '1 hour'" });
@@ -76,7 +77,8 @@ test.describe('typescript sdk: unexpected histories', () => {
     expect(await fxSummary(fx, id)).toEqual({ 's/start@1': 1 });
   });
 
-  test('a sleep checkpoint without a valid wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript }) => {
+  test('a sleep checkpoint without a valid wake time quarantines the task instead of counting as elapsed', { timeout: 60_000 }, async ({ db, typescript, invariants }) => {
+    invariants.optOut('stores sleep checkpoints with malformed wake times directly, to see them quarantined', ['I4']);
     // Missing, unparsable, and (re-review R3-3) parseable by Date.parse without being the engine's
     // form: "0" reads as the year 2000, a day February lacks rolls over, no offset reads as local time.
     const values = [

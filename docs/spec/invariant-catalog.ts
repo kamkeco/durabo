@@ -1,7 +1,7 @@
 // The invariants of docs/spec/invariants.md that a SQL query can check on one snapshot, written for
-// the workbench's `invariants` fixture (e2e/support/invariants.ts). This file is a drop-in
-// replacement for e2e/support/invariant-catalog.ts, which on main still exports an empty list:
-// copying it there, with every branch's suite passing, is an integration step not yet taken.
+// the workbench's `invariants` fixture (e2e/support/invariants.ts). This file is the one source of
+// truth: e2e/support/invariant-catalog.ts re-exports it, and the fixture checks every test's
+// database against it at teardown (a test that corrupts data on purpose opts out, saying why).
 //
 // Each query returns the violating rows, so no rows means the invariant holds, and none raises on
 // stored data, however corrupt: a malformed value is a violation row. Table and column names are
@@ -22,7 +22,7 @@
 //
 // Keep this file and the SQL in docs/spec/invariants.md in step: the ids and queries are the same.
 
-import type { Invariant } from './invariants.ts';
+import type { Invariant } from '../../e2e/support/invariants.ts';
 
 const spec = 'docs/spec/invariants.md';
 
@@ -150,6 +150,9 @@ export const INVARIANTS: readonly Invariant[] = [
       // Today: failures = the failed and lost attempts since the last continue_as_new (E06: its
       // attempt ends succeeded, records the operation continue_as_new, and resets failures), less
       // the counts that the resumes since then cleared (each resume's audit row records its count).
+      // A lease reaped after a cancellation request isn't charged (contract section 2, expire: the
+      // reaper ends the task cancelled), so a cancelled task's last attempt, lost with its request
+      // still set, isn't counted.
       // Audit rows carry the statement's time, not a post-lock sample, so which resumes came after
       // the continue_as_new isn't derived from time: a resume row that records the task's epoch is
       // placed by it; without one, the count is checked against the range every placement allows
@@ -165,7 +168,9 @@ export const INVARIANTS: readonly Invariant[] = [
                  FROM ripresa.tasks x) t
         CROSS JOIN LATERAL (
           SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                    AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)) AS counted,
+                    AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)
+                    AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
+                             AND t.cancel_requested)) AS counted,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
                  coalesce(bool_or(z.cleared IS NULL), false) AS malformed
@@ -179,7 +184,8 @@ export const INVARIANTS: readonly Invariant[] = [
                 t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
                                 AND a.outcome = 'failed' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
                 OR (t.r ->> 'losses')::bigint <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                                AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
+                                AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint
+                                AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.cancel_requested))
               ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
               END`,
       `SELECT id AS task_id, state, failures, max_attempts

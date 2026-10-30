@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import pg from 'pg';
 
+import { INVARIANTS as SPEC_CATALOG } from '../../../docs/spec/invariant-catalog.ts';
 import { ADMIN_URL } from '../../fixtures/db.ts';
 import { expect, test, type Invariant, type TestDb } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
@@ -53,19 +54,21 @@ async function blockedWatch(db: TestDb): Promise<number> {
   return row.pid;
 }
 
-test('the catalog starts empty, and a test adds its own invariants', async ({ db, invariants }) => {
-  expect(INVARIANTS).toEqual([]);
+test("the catalog is the specification's, and a test adds its own invariants", async ({ db, invariants }) => {
+  // One source of truth: the harness registers the spec's catalog itself, not a copy.
+  expect(INVARIANTS).toBe(SPEC_CATALOG);
+  const catalog = INVARIANTS.map((inv) => inv.id);
+  for (const id of ['I1', 'I2', 'I2r', 'I3', 'I4', 'I5', 'I8', 'S']) expect(catalog).toContain(id);
   await openBank(db);
   invariants.add(NOT_OVERDRAWN, CONSERVED);
-  expect(invariants.all.map((inv) => inv.id)).toEqual(['BANK-1', 'BANK-2']);
+  expect(invariants.all.map((inv) => inv.id)).toEqual([...catalog, 'BANK-1', 'BANK-2']);
   const duplicate = await rejection(Promise.resolve().then(() => invariants.add(NOT_OVERDRAWN)));
   expect(duplicate.message).toContain('BANK-1 is already registered');
+  const clash = await rejection(Promise.resolve().then(() => invariants.add({ ...NOT_OVERDRAWN, id: 'I1' })));
+  expect(clash.message).toContain('I1 is already registered');
 
   const report = await invariants.expectHold();
-  expect(report.results.map((r) => [r.id, r.status])).toEqual([
-    ['BANK-1', 'holds'],
-    ['BANK-2', 'holds'],
-  ]);
+  expect(report.results.map((r) => [r.id, r.status])).toEqual([...catalog.map((id) => [id, 'holds']), ['BANK-1', 'holds'], ['BANK-2', 'holds']]);
 });
 
 test('a violation is reported with the offending rows', async ({ db, invariants }) => {
@@ -113,7 +116,7 @@ test('an invariant over missing tables is skipped, and a broken one fails', asyn
     { id: 'FINE-1', title: 'checked after the broken one', violations: 'select 1 where false' },
   );
   const report = await invariants.check();
-  expect(report.results.map((r) => [r.id, r.status, r.reason])).toEqual([
+  expect(report.results.filter((r) => r.id.includes('-')).map((r) => [r.id, r.status, r.reason])).toEqual([
     ['LATER-1', 'skipped', 'missing ripresa_spec_later.tasks'],
     ['BROKEN-1', 'error', 'relation "nowhere" does not exist'],
     ['FINE-1', 'holds', undefined],
@@ -131,7 +134,7 @@ test('every check in a set judges the same snapshot', async ({ db, invariants })
     NOT_OVERDRAWN,
   );
   const started = Date.now();
-  const checking = invariants.check();
+  const checking = invariants.check({ only: ['SLOW-1', 'BANK-1'] });
   await sleep(150); // SLOW-1 is running: the snapshot is already taken
   await db.query('update public.accounts set balance = -1 where id = 1');
   const report = await checking;
@@ -205,7 +208,8 @@ test('a watch check stuck past its statement deadline is reported, not waited fo
   await openBank(db);
   invariants.add(NOT_OVERDRAWN);
   const lock = await lockAccounts(db);
-  const watch = invariants.watch({ intervalMs: 10, statementTimeoutMs: 200 });
+  // Only BANK-1: on a loaded machine a catalog query could take 200 ms too.
+  const watch = invariants.watch({ intervalMs: 10, statementTimeoutMs: 200, only: ['BANK-1'] });
   await waitUntil(() => (watch.failures.length > 0 ? true : undefined), 'the stuck check should time out', { timeoutMs: 5_000 });
   await lock.release();
   const error = await rejection(watch.stop());

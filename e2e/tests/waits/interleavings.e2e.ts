@@ -42,7 +42,11 @@ test.describe('forced interleavings of the wait lock protocol', () => {
   for (const first of OPS) {
     for (const second of OPS) {
       if (first === second) continue;
-      test(`${first}, then ${second} while the ${first} is uncommitted`, async ({ db, sessions }) => {
+      test(`${first}, then ${second} while the ${first} is uncommitted`, async ({ db, sessions, invariants }) => {
+        const expected = EXPECTED[`${first}>${second}`];
+        if (expected?.state === 'ready' && expected.outcome === TIMEOUT) {
+          invariants.optOut("its tick runs 5 s ahead of the worker on the virtual clock, so the worker's reclaim starts before the run_at the timeout wrote", ['I4']);
+        }
         const e = await Engine.open(db);
         const id = await e.enqueue('q', 'job', {});
         const lease = await e.claimOne();

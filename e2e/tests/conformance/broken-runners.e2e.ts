@@ -5,7 +5,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { loadScenarios, type RunnerSpec } from './harness/scenario.ts';
+import { CATALOG_OPT_OUTS, loadScenarios, type RunnerSpec } from './harness/scenario.ts';
 
 const BROKEN: RunnerSpec = {
   name: 'broken',
@@ -18,7 +18,9 @@ const BROKEN: RunnerSpec = {
 // saw rerun-step miss a 10 s one). A case marked `timesOut` fails on a wait for something the broken
 // runner never does, which a longer deadline wouldn't change: its waits take 10 s at most, the
 // scenario's own longer ones (60 s for a cancellation a renewal delivers) included.
-const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true }> = [
+// A case marked `corrupts` leaves rows the specification's catalog flags, by its defect: those
+// invariants are opted out of at teardown (its scenario's own opt-outs apply too).
+const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true; corrupts?: string[] }> = [
   { defect: 'no-lease-token', what: 'writes checkpoints without its lease token', scenario: 'lifecycle/two-steps', reads: /with a token no claim returned/ },
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
@@ -64,10 +66,14 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   {
     defect: 'sleep-always-over', what: 'replays a stored sleep as over before its wake time', scenario: 'sleep/resumed-before-wake-time',
     reads: /t1: attempts is \["suspended","succeeded"\], expected \["suspended","suspended","succeeded"\]/,
+    corrupts: ['I4'], // it completes before the sleep's wake time, which I4's check 3 flags too
   },
   { defect: 'half-size-limit', what: 'refuses payloads the engine accepts', scenario: 'codec/size-bound', reads: /enqueue t-at: \{"event":"rejected"/ },
   // Writes behind the engine's back, as an engine bug would make them: each check must see its own.
-  { defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable', reads: /state predicate broken \(T22\): a failed or quarantined task has an error, task t1/ },
+  {
+    defect: 'drop-failure-error', what: "erases a failed task's error", scenario: 'retries/non-retryable',
+    reads: /state predicate broken \(T22\): a failed or quarantined task has an error, task t1/, corrupts: ['S'],
+  },
   {
     defect: 'rewrite-attempt-outcome', what: "rewrites a finished attempt's outcome and puts it back", scenario: 'lifecycle/two-steps',
     reads: /attempt outcome written more than once \(T12\): t1 attempt 1 went created → running → succeeded → lost → succeeded/,
@@ -75,13 +81,17 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   {
     defect: 'flag-scheduled-cancel', what: 'marks a scheduled task cancel-requested', scenario: 'timeouts/enqueue-delay',
     reads: /state predicate broken \(T22\): no cancellation is pending on a task that can still be promoted, claimed or woken, task t-century/,
+    corrupts: ['S'],
   },
 ];
 
 for (const c of cases) {
-  test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
+  test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
+    const out = CATALOG_OPT_OUTS[scenario.id];
+    if (out !== undefined) invariants.optOut(out.why, out.ids);
+    if (c.corrupts !== undefined) invariants.optOut(`the broken runner ${c.what}, which the catalog flags too`, c.corrupts);
     const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
     if (c.passes) expect(problems).toBe('');

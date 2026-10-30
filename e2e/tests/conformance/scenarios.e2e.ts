@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden, UPDATE } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { loadRunners, loadScenarios, ROOT } from './harness/scenario.ts';
+import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT } from './harness/scenario.ts';
 
 const scenarios = loadScenarios();
 const PENDING = process.env.RIPRESA_CONFORMANCE_PENDING === '1';
@@ -24,7 +24,9 @@ for (const runner of runners) {
   for (const scenario of scenarios) {
     if (scenario.pending !== undefined && !PENDING) continue;
     const suffix = scenario.pending === undefined ? '' : ` (pending: ${scenario.pending.waits_for})`;
-    test(`conformance ${runner.name}: ${scenario.id}${suffix}`, { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
+    test(`conformance ${runner.name}: ${scenario.id}${suffix}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
+      const out = CATALOG_OPT_OUTS[scenario.id];
+      if (out !== undefined) invariants.optOut(out.why, out.ids);
       const result = await play(scenario, { db, procs, network, clock }, { runner });
       const update = UPDATE && runner.reference && result.problems.length === 0;
       const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update })];
