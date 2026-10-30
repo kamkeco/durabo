@@ -128,6 +128,11 @@ function hashtextextended     a 64-bit hash of text, for advisory lock keys
 function pg_notification_queue_usage how full the notification queue is
 function pg_notify            sends a notification; LISTEN carries its payload, nothing runs it
 function pg_try_advisory_xact_lock takes an advisory lock for the transaction, if free
+function pg_advisory_unlock   releases a session-level advisory lock this session holds: a worker's wake keys (620_wake.sql)
+function pg_advisory_unlock_shared releases a shared session-level advisory lock this session holds: a worker's wake keys
+function pg_try_advisory_lock takes a session-level advisory lock, if free: a worker's wake arm, and the momentary cover check of a handover (620_wake.sql); it never waits
+function pg_try_advisory_lock_shared takes a session-level advisory lock in shared mode, if no session holds it exclusively: a worker's cover key and its probe of the arm (620_wake.sql); it never waits
+function pg_try_advisory_xact_lock_shared takes an advisory lock in shared mode for the transaction, if no session holds it exclusively: a producer's wake decision (600_notify.sql); it never waits
 function set_config           changes a setting; check-sql takes only a literal setting name, never search_path
 
 # Privileges, read from the catalogs by OID or by a name the catalogs resolve (960_roles.sql,

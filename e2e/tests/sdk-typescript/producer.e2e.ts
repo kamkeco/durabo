@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { REPO_ROOT } from '../../fixtures/db.ts';
-import { expect, test } from '../../fixtures/index.ts';
-import { taskState } from './support.ts';
+import { expect } from '../../fixtures/index.ts';
+import { taskState, test } from './support.ts';
 
 const lastJson = (stdout: string): unknown => JSON.parse(stdout.trim().split('\n').at(-1) ?? 'null');
 

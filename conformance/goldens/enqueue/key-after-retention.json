@@ -1,0 +1,59 @@
+{
+  "scenario": "enqueue/key-after-retention",
+  "tasks": {
+    "t1": {
+      "state": "absent",
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded",
+        "deleted from succeeded"
+      ],
+      "attempts": [],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":1},"queue":"q","task":"job"},"result":"created"},
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":2},"queue":"q","task":"job"},"result":"exists"},
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":3},"queue":"q","task":"job"},"result":"exists"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"try":1}},"result":"ok"}
+      ]
+    },
+    "t2": {
+      "same_task_as": "t1"
+    },
+    "t3": {
+      "same_task_as": "t1"
+    },
+    "t4": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"try":4},
+      "result": {"try":4},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"idempotency_key":"order-42"},"payload":{"try":4},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t4@1"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t4@1","args":{"result":{"try":4}},"result":"ok"}
+      ]
+    }
+  }
+}

@@ -1,10 +1,12 @@
 // What an attempt's outcome waits for: the step failures the handler survived are checkpointed
 // before any outcome is written (a failure, a release), and no outcome is written without them.
 
-import { expect, type TestDb, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+import { expect, type TestDb } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, taskEffects, taskRow, taskState, test, waitForEffect } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '2000', '--poll', '100'];
+const WORKER = ['--queues', 'flow', '--lease', '10000', '--poll', '100'];
+/** A worker whose lease is meant to run out: as short as the shared machine allows (STATUS, lease lengths in tests). */
+const EXPIRING = ['--queues', 'flow', '--lease', '4000', '--poll', '100'];
 
 async function history(db: TestDb, id: string): Promise<unknown[]> {
   const rows = await db.query<{ seq: number; name: string; value: Record<string, unknown> }>('select seq, name, value from ripresa_v1.checkpoints($1) order by seq', [id]);
@@ -38,7 +40,7 @@ test.describe('typescript sdk: outcomes', () => {
         end if;
         return query select * from ripresa_v1.put_checkpoint_unwrapped(p_task_id, p_epoch, p_lease_token, p_seq, p_kind, p_name, p_value);
       end $$`);
-    const a = await typescript.worker([...WORKER, '--grace', '0'], { name: 'ts-stopping' });
+    const a = await typescript.worker([...EXPIRING, '--grace', '0'], { name: 'ts-stopping' });
     const id = await enqueue(db, 'flow', 'survive_then_fail', { wait: true });
     await waitForEffect(fx, id, 'survived', { attempt: 1 });
     a.signal('SIGTERM');

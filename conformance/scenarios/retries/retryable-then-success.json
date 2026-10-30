@@ -1,0 +1,116 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "retries/retryable-then-success",
+  "title": "a retryable step failure retries after the policy's delay; the retry succeeds",
+  "guarantees": [
+    "retries",
+    "T12",
+    "T13"
+  ],
+  "error_types": [
+    "PaymentDeclined"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "step",
+        "name": "reserve",
+        "returns": "ok"
+      },
+      {
+        "op": "step",
+        "name": "charge",
+        "returns": 4200,
+        "raises": {
+          "error": {
+            "type": "PaymentDeclined",
+            "message": "card declined"
+          },
+          "retryable": true,
+          "on_attempts": [
+            1
+          ]
+        }
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": {
+        "order": 42
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 999
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "failures": 1,
+      "result": {
+        "reserve": "ok",
+        "charge": 4200
+      },
+      "attempts": [
+        "failed",
+        "succeeded"
+      ],
+      "effects": {
+        "reserve": 1,
+        "charge": 2
+      }
+    }
+  }
+}

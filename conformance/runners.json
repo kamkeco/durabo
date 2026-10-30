@@ -1,0 +1,10 @@
+{
+  "runners": [
+    {
+      "name": "sql",
+      "description": "The SQL reference runner: a worker calling the ripresa_v1 functions directly, with no SDK",
+      "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
+      "reference": true
+    }
+  ]
+}

@@ -1,0 +1,149 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/sleep-durations",
+  "title": "a sleep of 0 wakes at once and one of 100 years is kept; refused durations take no sequence number",
+  "guarantees": [
+    "timeouts",
+    "T11",
+    "T13"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "sleep",
+        "name": "negative",
+        "delay_ms": -1,
+        "rejected": "value_profile"
+      },
+      {
+        "op": "sleep",
+        "name": "nan",
+        "delay_ms": {
+          "$float": "NaN"
+        },
+        "rejected": "value_profile"
+      },
+      {
+        "op": "sleep",
+        "name": "infinite",
+        "delay_ms": {
+          "$float": "Infinity"
+        },
+        "rejected": "value_profile"
+      },
+      {
+        "op": "sleep",
+        "name": "fraction",
+        "delay_ms": 1.5,
+        "rejected": "value_profile"
+      },
+      {
+        "op": "sleep",
+        "name": "too-long",
+        "delay_ms": 3153600000001,
+        "rejected": "value_profile"
+      },
+      {
+        "op": "sleep",
+        "name": "zero",
+        "delay_ms": 0
+      },
+      {
+        "op": "complete",
+        "result": "awake"
+      }
+    ],
+    "century": [
+      {
+        "op": "sleep",
+        "name": "century",
+        "delay_ms": 3153600000000
+      },
+      {
+        "op": "complete",
+        "result": "too late"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job"
+    },
+    "t2": {
+      "queue": "q",
+      "task": "century"
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "enqueue",
+      "task": "t2"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t2",
+      "outcome": "suspended"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": "awake",
+      "failures": 0,
+      "attempts": [
+        "suspended",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "sleep",
+          "name": "zero",
+          "value": {
+            "wake_at": "2030-01-01T00:00:00.000000Z"
+          }
+        }
+      ]
+    },
+    "t2": {
+      "state": "scheduled",
+      "attempts": [
+        "suspended"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "sleep",
+          "name": "century",
+          "value": {
+            "wake_at": "2129-12-08T00:00:00.000000Z"
+          }
+        }
+      ]
+    }
+  }
+}

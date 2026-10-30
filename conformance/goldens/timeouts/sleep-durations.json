@@ -1,0 +1,67 @@
+{
+  "scenario": "timeouts/sleep-durations",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": "awake",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"zero","value":{"wake_at":"2030-01-01T00:00:00.000000Z"},"attempt":1}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t1@1","args":{"delay_ms":0,"name":"zero","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":"awake"},"result":"ok"}
+      ]
+    },
+    "t2": {
+      "state": "scheduled",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"century","value":{"wake_at":"2129-12-08T00:00:00.000000Z"},"attempt":1}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"century"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t2@1","args":{"delay_ms":3153600000000,"name":"century","seq":0},"result":"suspended"}
+      ]
+    }
+  }
+}

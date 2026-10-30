@@ -92,6 +92,30 @@ function safeJson(fields: LogFields): string {
   }
 }
 
+/**
+ * A worker's logger, run as user code (STATUS: user callbacks are user code): each record goes
+ * through `around`, which counts it as running while it's logged (Worker.asUserCode). A logger that
+ * throws loses that record, and can't break the worker: what it threw is never read, and stderr
+ * says so once.
+ */
+export function userLogger(logger: Logger, around: (log: () => void) => void): Logger {
+  let failed = false;
+  const at = (level: LogLevel) => (message: string, fields?: LogFields): void => {
+    try {
+      around(() => logger[level](message, fields));
+    } catch {
+      if (failed) return;
+      failed = true;
+      try {
+        process.stderr.write(`${new Date().toISOString()} ERROR ripresa: the logger threw; the records it throws on are lost\n`);
+      } catch {
+        // stderr is gone too
+      }
+    }
+  };
+  return { debug: at('debug'), info: at('info'), warn: at('warn'), error: at('error') };
+}
+
 /** Names a logger's records (`ripresa.worker`) when it's the console default; others are kept. */
 export function childLogger(logger: Logger, name: string): Logger {
   return logger instanceof ConsoleLogger ? logger.child(name) : logger;
