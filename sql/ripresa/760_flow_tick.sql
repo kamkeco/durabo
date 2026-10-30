@@ -4,18 +4,21 @@
 -- A held task waits for a slot of the limit that holds it. The transaction that frees a slot admits
 -- one (T21), but a claim that parked a task while a slot was freeing commits after the freer looked
 -- (FlowSlots!NeverStranded), and so does a claim that found no token because another claim had it
--- locked and then rolled back. So the job visits the limits that hold tasks, from where it stopped,
--- and admits as many as each has free tokens beyond the tasks it admitted that no claim has taken
--- yet; the tasks of a limit that no longer exists are all admitted. A visit costs two index probes
--- for a limit without room. Then it sweeps the rows of removed limits (flow_sweep_removed), takes a
--- step of each establishing pass of an admission count (765_flow_count.sql), and folds each queue's
--- outstanding-count rows into one.
+-- locked and then rolled back. So the job visits the limits that hold tasks, at most 100 a call,
+-- from where it stopped, and admits as many as each has free tokens beyond the tasks it admitted
+-- that no claim has taken yet; the tasks of a limit that no longer exists are all admitted. A visit
+-- costs two index probes for a limit without room, and limits without room cost a call no more
+-- however many there are: a round of the visit takes a call per 100 of them. Then it sweeps the
+-- rows of removed limits (flow_sweep_removed), takes a step of each establishing pass of an
+-- admission count (765_flow_count.sql), and folds each queue's outstanding-count rows into one.
 
--- Where the visit of the limits stopped: the last limit id done, -1 to start over; and where the
--- fold of the count rows stopped: the last queue done, '' to start over.
+-- Where the visit of the limits stopped: the last limit id done, -1 to start over; where the sweep
+-- of removed limits stopped, likewise; and where the fold of the count rows stopped: the last queue
+-- done, '' to start over.
 create table ripresa.flow_sweep (
   one boolean primary key default true check (one),
   after_key bigint not null default -1,
+  swept_after bigint not null default -1,
   fold_after text not null default ''
 );
 insert into ripresa.flow_sweep default values;
@@ -36,54 +39,76 @@ begin
   return v_n;
 end $$;
 
--- Deletes up to p_max rows that removed limits left (flow_removed), without waiting: their tokens
--- and owed rows, SKIP LOCKED, and the holders of tasks that are neither running nor waiting, each
--- after its task's row (SKIP LOCKED too: a holder row is only ever locked under its task's row,
--- so nothing waits for this). A running or waiting task's holder is its own transactions' to
--- delete. A removed limit is forgotten once none of its rows remain. Returns the rows deleted.
+-- Deletes rows that removed limits left (flow_removed), without waiting: their tokens and owed rows,
+-- SKIP LOCKED, and the holders of tasks that are neither running nor waiting, each after its task's
+-- row (SKIP LOCKED too: a holder row is only ever locked under its task's row, so nothing waits for
+-- this). A running or waiting task's holder is its own transactions' to delete. A removed limit is
+-- forgotten once none of its rows remain. A call visits at most 100 removed limits, from where the
+-- last one stopped, and reads at most p_max of their rows (the tokens and owed rows it deletes, the
+-- holders it looks at), so removed limits whose holders are live are each visited once a round of
+-- calls, not every call (review N1); a limit the budget ran out in after deleting some of its rows
+-- is visited first next time. Returns the rows deleted.
 create function ripresa.flow_sweep_removed(p_max int) returns int
 language plpgsql
 as $$
 declare
-  v_key bigint := -1;
+  v_after bigint := (select s.swept_after from ripresa.flow_sweep as s where s.one);
+  v_key bigint;
+  v_left int := p_max;
   v_n int := 0;
   v_k int;
+  v_d int;
+  v_tasks uuid[];
 begin
-  loop
-    select r.key_id into v_key from ripresa.flow_removed as r where r.key_id > v_key
+  for i in 1 .. 100 loop
+    select r.key_id into v_key from ripresa.flow_removed as r where r.key_id > v_after
     order by r.key_id limit 1;
-    exit when not found or v_n >= p_max;
+    if not found then
+      v_after := -1;
+      exit;
+    end if;
     with d as (
       delete from ripresa.flow_free as f
       where f.ctid = any (array(select f2.ctid from ripresa.flow_free as f2 where f2.key_id = v_key
-                                limit p_max - v_n for update skip locked))
+                                limit v_left for update skip locked))
       returning 1)
-    select count(*) into v_k from d;
-    v_n := v_n + v_k;
+    select count(*) into v_d from d;
+    v_left := v_left - v_d;
     with d as (
       delete from ripresa.flow_owed as o
       where o.ctid = any (array(select o2.ctid from ripresa.flow_owed as o2 where o2.key_id = v_key
-                                limit greatest(p_max - v_n, 0) for update skip locked))
+                                limit v_left for update skip locked))
       returning 1)
     select count(*) into v_k from d;
-    v_n := v_n + v_k;
+    v_left := v_left - v_k;
+    v_d := v_d + v_k;
+    v_tasks := array(select h.task_id from ripresa.flow_slots as h where h.key_id = v_key limit v_left);
+    v_left := v_left - cardinality(v_tasks);
     with d as (
       delete from ripresa.flow_slots as s
       where s.key_id = v_key and s.task_id = any (array(
         select t.id from ripresa.tasks as t
-        where t.id = any (array(select h.task_id from ripresa.flow_slots as h where h.key_id = v_key
-                                limit greatest(p_max - v_n, 0)))
-          and t.state not in ('running', 'waiting')
+        where t.id = any (v_tasks) and t.state not in ('running', 'waiting')
         for no key update skip locked))
       returning 1)
     select count(*) into v_k from d;
-    v_n := v_n + v_k;
+    v_d := v_d + v_k;
+    v_n := v_n + v_d;
     if not exists (select 1 from ripresa.flow_free as f where f.key_id = v_key)
        and not exists (select 1 from ripresa.flow_owed as o where o.key_id = v_key)
        and not exists (select 1 from ripresa.flow_slots as s where s.key_id = v_key) then
       delete from ripresa.flow_removed as r where r.key_id = v_key;
     end if;
+    if v_left <= 0 then
+      if v_d = 0 then
+        v_after := v_key;
+      end if;
+      exit;
+    end if;
+    v_after := v_key;
   end loop;
+  -- Written only when it moved, so an idle tick writes nothing here.
+  update ripresa.flow_sweep as s set swept_after = v_after where s.one and s.swept_after <> v_after;
   return v_n;
 end $$;
 
@@ -140,6 +165,7 @@ declare
   v_done boolean := false;
   v_swept int;
   v_count record;
+  v_visits int := 0;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
@@ -163,6 +189,7 @@ begin
         select t.held_by into v_key from ripresa.tasks as t
         where t.state = 'held' and t.held_by > v_after order by t.held_by limit 1;
         if not found then
+          v_after := -1;
           v_done := true;
           exit;
         end if;
@@ -187,10 +214,14 @@ begin
         end if;
         exit when cardinality(v_items) >= 500;
         v_after := v_key;
+        -- At most 100 limits a call besides those that fill a batch, which the budget bounds: the
+        -- next call goes on from here (review N1).
+        v_visits := v_visits + 1;
+        if v_visits >= 100 then
+          v_done := true;
+          exit;
+        end if;
       end loop;
-      if v_done then
-        v_after := -1;
-      end if;
     end if;
     v_pass := v_pass + 1;
     continue when cardinality(v_items) = 0;
