@@ -310,6 +310,58 @@ async def timeout_write(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return seen
 
 
+@app.task("timeout_body", queue="faults")
+async def timeout_body(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """The handler's own timeout around a step lands in the step's function, which the first attempt
+    keeps waiting; the handler catches it and makes another durable call."""
+    seen: dict[str, Any] = {}
+
+    async def slow() -> str:
+        fx(ctx, "slow", "ran", fenced=False)
+        if ctx.epoch == 1:
+            await asyncio.sleep(30.0)  # the timeout lands here
+        return "slow"
+
+    try:
+        async with asyncio.timeout(0.5):
+            seen["slow"] = await ctx.step("slow", slow)
+    except TimeoutError:
+        seen["slow"] = "TimeoutError"
+    try:
+        seen["after"] = await ctx.step("after", functools.partial(_ran, ctx, "after", "ran"))
+    except Exception as exc:
+        seen["after"] = f"{type(exc).__name__}: {exc}"
+        report(ctx, seen)
+        raise
+    report(ctx, seen)
+    return seen
+
+
+@app.task("timeout_read", queue="faults")
+async def timeout_read(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Epoch 1 records steps a and b (``"charged"``) and raises; epoch 2 replays them, and the page of
+    the history step b's call loads (worker.py --page 1) is slow: the handler's own timeout around b
+    lands in that read. The handler catches it and makes another durable call."""
+    arm(ctx, p)
+    seen: dict[str, Any] = {}
+    await ctx.step("a", lambda: 1)
+    try:
+        async with asyncio.timeout(1.0):
+            seen["b"] = await ctx.step("b", functools.partial(_ran, ctx, "b", "charged"))
+    except TimeoutError:
+        seen["b"] = "TimeoutError"
+    if ctx.epoch == 1:
+        raise RuntimeError("epoch 1 fails after b, so epoch 2 replays")
+    try:
+        seen["after"] = await ctx.step("after", functools.partial(_ran, ctx, "after", "ran"))
+    except Exception as exc:
+        seen["after"] = f"{type(exc).__name__}: {exc}"
+        report(ctx, seen)
+        raise
+    report(ctx, seen)
+    return seen
+
+
 @app.task("timeout_commit", queue="faults")
 async def timeout_commit(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     """The handler's own timeout around a transactional step lands while its COMMIT is in flight,

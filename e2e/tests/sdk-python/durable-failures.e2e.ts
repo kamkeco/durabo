@@ -168,6 +168,38 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     expect((await checkpoints(db, id)).map((c) => [c.name, c.value])).toEqual([['charge', { ok: 42 }], ['after', { ok: 'ran' }]]);
   });
 
+  // Round 8 (decided after review 7): a handler's own cancellation of any durable call spends the
+  // attempt, wherever it lands. Before, a timeout landing in a step's function or in a history read
+  // reached the handler, which carried on: the first completed in epoch 1 with the step's effect half
+  // done, and the second completed in epoch 2 with "TimeoutError" at a step whose result is recorded.
+  test("the handler's own timeout landing in a step's function is delivered, and every later durable call of the attempt fails at once; the retry runs the step", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'faults', 'timeout_body', {});
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: { slow: 'slow', after: 'ran' }, epoch: '2' });
+    const [first] = reports(worker.output('out'), id);
+    expect(first).toMatchObject({ epoch: 1, seen: { slow: 'TimeoutError' } });
+    expect(first?.seen.after).toMatch(
+      new RegExp(`^RipresaError: task ${id}: step 'slow' at seq 0: the handler's own code cancelled it while its function ran, ${escaped(SPENT)}$`),
+    );
+    expect(await fxSummary(fx, id)).toEqual({ 'slow/ran@1': 1, 'slow/ran@2': 1, 'after/ran@2': 1 });
+    expect((await checkpoints(db, id)).map((c) => [c.name, c.value])).toEqual([['slow', { ok: 'slow' }], ['after', { ok: 'ran' }]]);
+  });
+
+  test("the handler's own timeout landing in a page of the history a durable call loads is delivered, and every later durable call of the attempt fails at once; the retry replays the stored result", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker([...WORKER, '--page', '1']);
+    const id = await enqueue(db, 'faults', 'timeout_read', { fault: { how: 'slow', call: 'checkpoints', epoch: 2 } });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: { b: 'charged', after: 'ran' }, epoch: '3' });
+    const [second] = reports(worker.output('out'), id);
+    expect(second).toMatchObject({ epoch: 2, seen: { b: 'TimeoutError' } });
+    expect(second?.seen.after).toMatch(
+      new RegExp(`^RipresaError: task ${id}: step 'b' at seq 1: the handler's own code cancelled it while it read the history, ${escaped(SPENT)}$`),
+    );
+    expect(await fxSummary(fx, id)).toEqual({ 'b/ran@1': 1, 'after/ran@3': 1 });
+    expect((await checkpoints(db, id)).map((c) => [c.name, c.value])).toEqual([['a', { ok: 1 }], ['b', { ok: 'charged' }], ['after', { ok: 'ran' }]]);
+  });
+
   // The COMMIT runs on the application's connection through the test's proxy, held in flight by a
   // deferred trigger (3 s). The proxy holds everything once the COMMIT is in flight, so the
   // cancellation psycopg sends when its task is cancelled can't reach the server: the COMMIT

@@ -164,10 +164,12 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   nothing: the error reaches the handler, and every later durable call of that attempt raises
   `RipresaError` at once, so the handler can only return or raise, and the task's retry makes the
   call again. A cancellation of the handler's own (`asyncio.timeout` or `wait_for` around
-  `ctx.step` or `ctx.transaction`) never interrupts a record write: once the write has its answer,
-  it is delivered in place of what the call would have given, and no durable call follows it
-  either. To bound a step's time, give it a `timeout`: its failure is recorded, and a replay raises
-  it again.
+  `ctx.step` or `ctx.transaction`, or a cancelled task running one) never interrupts a record
+  write: once the write has its answer, it is delivered in place of what the call would have given.
+  Landing anywhere else in the call (in its function, in a page of history), it is delivered at
+  once. Wherever it lands, no durable call of that attempt follows it: the handler can only return
+  or raise, and the task's retry replays the call. To bound a step's time, give it a `timeout`: its
+  failure is recorded, and a replay raises it again.
 
 ## Workers
 

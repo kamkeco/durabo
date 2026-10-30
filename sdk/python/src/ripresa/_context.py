@@ -256,7 +256,9 @@ class Context(_Base):
         """
         self._step_args(name, max_attempts, reconcile)
         seq = self._run.reserve(1 if reconcile is None else 2)
-        return self._run.register(self._step(seq, name, fn, max_attempts, retry, timeout, returns, reconcile))
+        return self._run.register(
+            self._step(seq, name, fn, max_attempts, retry, timeout, returns, reconcile), seq, f"step {name!r}"
+        )
 
     async def _step(
         self,
@@ -301,6 +303,9 @@ class Context(_Base):
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
                 plain = encode(value, f"step {name!r}")
+            except asyncio.CancelledError:
+                run.cancelled(seq, f"step {name!r}", " while its function ran")
+                raise
             except Exception as exc:
                 delivered = run.step_failed(seq, name, exc)
                 if delivered is exc:
@@ -384,7 +389,11 @@ class Context(_Base):
         """
         level = self._transaction_args(name, max_attempts, connection, psycopg.AsyncConnection, isolation)
         seq = self._run.reserve()
-        return self._run.register(self._transaction(seq, name, fn, connection, max_attempts, retry, returns, level))
+        return self._run.register(
+            self._transaction(seq, name, fn, connection, max_attempts, retry, returns, level),
+            seq,
+            f"transaction {name!r}",
+        )
 
     async def _transaction(
         self,
@@ -442,7 +451,8 @@ class Context(_Base):
         self._outside_step("ctx.sleep")
         delay_ms = duration_ms("duration", duration)
         check_text("sleep name", name, 255)
-        return self._run.register(self._sleep(self._run.reserve(), name, None, delay_ms), suspends=True)
+        seq = self._run.reserve()
+        return self._run.register(self._sleep(seq, name, None, delay_ms), seq, f"sleep {name!r}", suspends=True)
 
     def sleep_until(self, when: datetime, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
         """Suspends the run until ``when``, an aware datetime."""
@@ -450,7 +460,8 @@ class Context(_Base):
         check_timestamp("when", when)
         check_text("sleep name", name, 255)
         wake_at = when.astimezone(timezone.utc)
-        return self._run.register(self._sleep(self._run.reserve(), name, wake_at, None), suspends=True)
+        seq = self._run.reserve()
+        return self._run.register(self._sleep(seq, name, wake_at, None), seq, f"sleep {name!r}", suspends=True)
 
     async def _sleep(self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         found = await self._run.lookup(seq, "sleep", name)
@@ -498,7 +509,8 @@ class Context(_Base):
             seen.add(id(coro))
             if not isinstance(call, asyncio.Task) and _started(call):
                 raise ValueProfileError(f"ctx.race calls[{i}]", "has started already: pass the task running it")
-        return run.register(self._race(run.reserve(), calls))
+        seq = run.reserve()
+        return run.register(self._race(seq, calls), seq, f"step {RACE!r}")
 
     async def _race(self, seq: int, calls: tuple[Awaitable[T], ...]) -> T:
         run = self._run
