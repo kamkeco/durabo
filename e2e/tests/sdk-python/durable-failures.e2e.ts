@@ -60,6 +60,26 @@ test.describe('python sdk: durable calls whose engine call fails', () => {
     });
   }
 
+  // Review 8, N1: the worker's retry loop runs for real. Try 1 commits and loses its reply; tries 2
+  // to 4 each end with a real 57014. Before, the last try's refusal made the call "wrote nothing": the
+  // handler caught QueryCanceled and returned, and the task succeeded in epoch 1 on a branch its
+  // history contradicts.
+  test("a step's record whose first try committed without an answer, and whose later tries the server refused (57014), has no answer: the attempt ends without recording anything, and the next attempt replays the stored result", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'faults', 'doubt_return', { fault: { how: 'lost_reply_refused', call: 'put_checkpoint', name: 'charge' } });
+    await worker.waitForLine(
+      new RegExp(`task ${id}: put_checkpoint for step 'charge' at seq 0 failed with no answer \\(an earlier try had none: .*; the last try: QueryCanceled: .*SQLSTATE 57014.*; the attempt ends without recording anything`),
+      { timeoutMs: 20_000 },
+    );
+    expect(worker.output()).toMatch(new RegExp(`fault: try 4 of put_checkpoint for task ${id} ends with a real 57014`));
+    await expireLease(db, id);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({ result: 'ok 42', epoch: '2' });
+    expect(await checkpoints(db, id)).toEqual([{ seq: 0, kind: 'step', name: 'charge', value: { ok: 42 } }]);
+    expect(await fxSummary(fx, id)).toEqual({ 'charge/ran@1': 1 });
+    expect(worker.output()).not.toMatch(/leaving no record/);
+  });
+
   test('a page of the history that fails to load inside a durable call ends the attempt without recording anything; the next attempt replays the history', { timeout: 60_000 }, async ({ db, python }) => {
     const worker = await python.worker([...WORKER, '--page', '1']);
     const id = await enqueue(db, 'faults', 'history', { fault: { how: 'lost', call: 'checkpoints', epoch: 2 } });

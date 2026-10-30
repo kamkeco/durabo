@@ -36,7 +36,7 @@ from ._codec import debug_values as codec_debug
 from ._codec import decode
 from ._conn import SDK_NAME, SDK_VERSION, Limits, connect_kwargs, log
 from ._context import Context, SyncContext
-from ._dberrors import call_async
+from ._dberrors import answerless, call_async, unanswered
 from ._errors import (
     UNKNOWN_TASK,
     Cancelled,
@@ -263,10 +263,13 @@ class Worker:
         self, sql: Any, params: tuple[Any, ...], retries: int, lease: Lease | None = None
     ) -> tuple[list[dict[str, Any]], float]:
         """Also returns the monotonic time just before the statement was sent: nothing can run
-        between that moment and the send, so a lease measured from it is never overestimated."""
+        between that moment and the send, so a lease measured from it is never overestimated. A
+        call one of whose tries failed without an answer has no answer, whatever error a later try
+        ends with: that try may have done what it was asked (``unanswered``; review 8, N1)."""
         assert self._pool is not None
         pool = self._pool
         attempt = 0
+        lost: BaseException | None = None  # a try that failed without an answer
 
         async def once() -> tuple[list[dict[str, Any]], float]:
             async with pool.connection() as conn:
@@ -282,7 +285,11 @@ class Worker:
                 return await call_async(once)
             except _RETRYABLE_DB as exc:
                 if attempt >= retries:
+                    if lost is not None:
+                        unanswered(exc, lost)
                     raise
+                if lost is None and answerless(exc):
+                    lost = exc
                 attempt += 1
                 why = self._describe(exc)
                 if lease is None:
@@ -293,6 +300,10 @@ class Worker:
                         lease.task_id, why, attempt, retries,
                     )  # fmt: skip
                 await asyncio.sleep(0.2 * attempt)
+            except Exception as exc:  # not retried here (the value profile's, or another SQLSTATE)
+                if lost is not None:
+                    unanswered(exc, lost)
+                raise
 
     # -- claiming ------------------------------------------------------------------------------
 

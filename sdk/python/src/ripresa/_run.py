@@ -35,7 +35,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from ._codec import JSON, debug_values, encode, parse_datetime
 from ._conn import log
-from ._dberrors import answerless
+from ._dberrors import answerless, earlier_unanswered
 from ._errors import (
     NONDETERMINISM,
     UNDECODABLE_CHECKPOINT,
@@ -583,9 +583,13 @@ class Run:
         cancellation that came meanwhile), and no durable call may follow (``spend``)."""
         at = f" at seq {seq}" if seq is not None else ""
         if answerless(failure):
+            how = describe(failure, limit=300)
+            earlier = earlier_unanswered(failure)
+            if earlier is not None:  # a refusal after a try with no answer (review 8, N1)
+                how = f"an earlier try had none: {describe(earlier, limit=300)}; the last try: {how}"
             self.abandon(
-                f"{call} for {what}{at} failed with no answer ({describe(failure, limit=300)}), so the history may"
-                " hold an outcome the handler would never see"
+                f"{call} for {what}{at} failed with no answer ({how}), so the history may hold an outcome the handler"
+                " would never see"
             )
         self.spend(seq, what, f"{call} failed ({describe(failure, limit=300)}), leaving no record")
         raise cancelled if cancelled is not None else failure

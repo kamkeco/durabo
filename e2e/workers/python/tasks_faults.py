@@ -13,6 +13,14 @@ makes that call fail once, past the worker's own retries, as the review's reprod
   that goes on: a definite refusal, which wrote nothing;
 * ``slow``: the call is made, and its reply comes 2 s later.
 
+One fault hits the tries the worker's own retry loop makes, at ``psycopg.AsyncCursor.execute``, so
+that loop runs for real (review 8, N1):
+
+* ``lost_reply_refused`` (``put_checkpoint`` only): try 1 is made and commits, then its connection is
+  closed and it raises ``OperationalError`` with no SQLSTATE, a reply lost after the commit; every
+  later try of that call ends with a real ``57014`` from the server (a statement timeout on the try's
+  own connection), as a retry that waits on the row lock try 1's backend still holds would.
+
 ``call`` is ``put_checkpoint`` (with the step's ``name``) or ``checkpoints`` (a page of the history
 after the first); ``epoch``, the attempt it hits, is 1 unless given. Handlers print what they saw
 as one JSON line on stdout: ``{"report": task id, "epoch": n, "seen": {...}}``.
@@ -38,6 +46,7 @@ from tasks_tx import LEDGER
 
 FAULTS: dict[uuid.UUID, dict[str, Any]] = {}
 REPLIED: set[uuid.UUID] = set()  # tasks whose slow call has had its reply
+PER_TRY = frozenset({"lost_reply_refused"})  # the faults that hit each try, not the worker's fetch
 
 
 def arm(ctx: Context | SyncContext, p: dict[str, Any]) -> None:
@@ -50,7 +59,7 @@ def report(ctx: Context | SyncContext, seen: dict[str, Any]) -> None:
 
 
 def _hits(fault: dict[str, Any], sql: Any, params: tuple[Any, ...], lease: Any) -> bool:
-    if lease is None or lease.epoch != fault.get("epoch", 1):
+    if lease is None or lease.epoch != fault.get("epoch", 1) or fault["how"] in PER_TRY:
         return False
     if fault["call"] == "put_checkpoint":
         return sql is PUT_CHECKPOINT and params[5] == fault["name"]
@@ -83,6 +92,59 @@ def install() -> None:
         return rows
 
     Worker.fetch = fetch  # type: ignore[method-assign]
+    _install_per_try()
+
+
+def _per_try(query: Any, params: Any) -> dict[str, Any] | None:
+    """The per-try fault this statement hits, if any: ``put_checkpoint`` (``task_id``, ``epoch``,
+    token, seq, kind, ``name``, value) of the armed task, step and epoch."""
+    if query is not PUT_CHECKPOINT or not isinstance(params, tuple) or len(params) < 6:
+        return None
+    fault = FAULTS.get(params[0]) if isinstance(params[0], uuid.UUID) else None
+    if fault is None or fault["how"] not in PER_TRY or params[5] != fault["name"]:
+        return None
+    return fault if params[1] == fault.get("epoch", 1) else None
+
+
+async def _statement_timeout(conn: psycopg.AsyncConnection[Any]) -> psycopg.Error:
+    """A real 57014 from the server, on ``conn``, which goes on: a statement timeout."""
+    try:
+        await conn.execute("set statement_timeout = 1")
+        await conn.execute("select pg_sleep(1)")
+    except psycopg.errors.QueryCanceled as exc:
+        return exc
+    finally:
+        await conn.execute("reset statement_timeout")
+    raise AssertionError("pg_sleep(1) outlived a 1 ms statement timeout")
+
+
+def _install_per_try() -> None:
+    original = psycopg.AsyncCursor.execute
+
+    async def execute(self: psycopg.AsyncCursor[Any], query: Any, params: Any = None, **kwargs: Any) -> Any:
+        fault = _per_try(query, params)
+        if fault is None:
+            return await original(self, query, params, **kwargs)
+        fault["tries"] = tries = fault.get("tries", 0) + 1
+        task_id = params[0]
+        if tries == 1:
+            await original(self, query, params, **kwargs)  # autocommit: committed
+            print(
+                f"fault: try 1 of put_checkpoint for task {task_id} committed; its reply is lost",
+                file=sys.stderr,
+                flush=True,
+            )
+            await self.connection.close()
+            raise psycopg.OperationalError("simulated: the reply was lost after the server committed the call")
+        refusal = await _statement_timeout(self.connection)
+        print(
+            f"fault: try {tries} of put_checkpoint for task {task_id} ends with a real 57014",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise refusal
+
+    psycopg.AsyncCursor.execute = execute  # type: ignore[method-assign]
 
 
 def _ran(ctx: Context | SyncContext, step: str, value: Any) -> Any:
@@ -100,6 +162,16 @@ async def doubt(ctx: Context, p: dict[str, Any]) -> str:
         path = f"caught {type(exc).__name__}"
     await ctx.step("after", lambda: path)
     return path
+
+
+@app.task("doubt_return", queue="faults")
+async def doubt_return(ctx: Context, p: dict[str, Any]) -> str:
+    """Review 8's scenario (A): a handler that catches whatever the step raises, and returns."""
+    arm(ctx, p)
+    try:
+        return f"ok {await ctx.step('charge', functools.partial(_ran, ctx, 'charge', 42))}"
+    except Exception as exc:  # noqa: BLE001 - the reproduction's broad catch
+        return f"caught {type(exc).__name__}"
 
 
 @app.task("doubt_sync", queue="faults")
