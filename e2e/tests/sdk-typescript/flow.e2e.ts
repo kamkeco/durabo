@@ -1,10 +1,10 @@
 // Control flow and replay in the TypeScript SDK: a suspension user code catches, sequence numbers in
 // program order, nondeterminism, step failures, retries and timeouts, paged prefetch, absolute sleeps.
 
-import { expect, test } from '../../fixtures/index.ts';
-import { attempts, enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+import { expect } from '../../fixtures/index.ts';
+import { attempts, enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, test, waitForEffect } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '2000', '--concurrency', '4', '--poll', '100', '--page', '7'];
+const WORKER = ['--queues', 'flow', '--lease', '10000', '--concurrency', '4', '--poll', '100', '--page', '7'];
 
 test.describe('typescript sdk: control flow', () => {
   for (const mode of ['swallow', 'convert', 'return'] as const) {
@@ -186,7 +186,7 @@ test.describe('typescript sdk: control flow', () => {
   });
 
   test('a step failure that propagates is not checkpointed: the retry runs the step again', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
-    await typescript.worker(['--queues', 'basic', '--lease', '2000', '--poll', '100']);
+    await typescript.worker(['--queues', 'basic', '--lease', '10000', '--poll', '100']);
     const id = await enqueue(db, 'basic', 'fails', {}, { max_attempts: 2, retry: { kind: 'fixed', delay_ms: 0 } });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('failed');
     expect(await fxSummary(fx, id)).toEqual({ 'fails/done@1': 1, 'fails/done@2': 1 });
@@ -251,8 +251,8 @@ test.describe('typescript sdk: control flow', () => {
 
   test('a handler that fails while a step still runs aborts it, and writes the failure only once it has settled', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
     // The lease isn't renewed for b once the handler has failed (abandoned.e2e.ts): b has the rest
-    // of the current lease, at least 2/3 of 4 s minus a renewal interval, and needs 600 ms.
-    await typescript.worker(WORKER.map((arg, i) => (WORKER[i - 1] === '--lease' ? '4000' : arg)));
+    // of the current lease, at least 2/3 of 10 s minus a renewal interval, and needs 600 ms.
+    await typescript.worker(WORKER);
     const id = await enqueue(db, 'flow', 'straggler', { ms: 600 });
     await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
 

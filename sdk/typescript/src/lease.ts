@@ -67,6 +67,19 @@ export class Lease {
     Atomics.compareExchange(words, this.slot, word(this.gen, FINISHING), word(this.gen, previous));
   }
 
+  /**
+   * The worker still holds the lease by its local deadline: not lost, let go or done, and less than
+   * the lease minus the exit margin since the last renewal was sent. Reads the shared words only.
+   */
+  held(): boolean {
+    const leases = this.#leases;
+    const w = Atomics.load(leases.words, this.slot);
+    if (genOf(w) !== this.gen) return false;
+    const state = stateOf(w);
+    if (state === FREE || state === LOST || state === DONE) return false;
+    return monoUs() - Atomics.load(leases.renewed, this.slot) < stuckAfterUs(leases.leaseMs);
+  }
+
   /** Milliseconds since the last successful renewal (or the claim) was sent. */
   sinceRenewedMs(): number {
     return Number(monoUs() - Atomics.load(this.#leases.renewed, this.slot)) / 1000;
