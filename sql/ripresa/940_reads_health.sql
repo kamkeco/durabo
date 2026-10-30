@@ -159,7 +159,9 @@ end $$;
 -- signature, whether that function is installed, and whether the session's user holds the role
 -- through configure_grants's mapping (member, with inherited privileges, of a mapped role).
 -- `ripresa doctor` compares it with what the caller can execute. Every role that connects may call
--- it. PL/pgSQL, so it may refer to the role map defined after it.
+-- it. PL/pgSQL, so it may refer to the role map defined after it. A name the mapping still holds
+-- for a role dropped since (configure_grants forgets it when next run) is skipped: it can't be the
+-- caller's, and asking pg_has_role about it would fail every caller's call.
 create function ripresa_v1.role_map()
 returns table (role text, signature text, installed boolean, mapped boolean)
 language plpgsql stable security definer
@@ -170,7 +172,7 @@ begin
     select f.role, f.signature,
            exists (select 1 from pg_proc as p
                    where p.pronamespace = 'ripresa_v1'::regnamespace and ripresa.signature_of(p.oid) = f.signature),
-           exists (select 1 from ripresa.role_grantees as g
-                   where g.role = f.role and pg_has_role(session_user, g.grantee, 'USAGE'))
+           exists (select 1 from ripresa.role_grantees as g join pg_roles as r on r.rolname = g.grantee
+                   where g.role = f.role and pg_has_role(session_user, r.oid, 'USAGE'))
     from ripresa.role_functions as f;
 end $$;

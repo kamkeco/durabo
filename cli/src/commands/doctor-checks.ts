@@ -96,7 +96,30 @@ export async function checkEngine(db: Db, f: Facts): Promise<CheckResult> {
   return result('engine', 'ok', `installed, protocols ${hello.min} to ${hello.max} (this CLI speaks ${PROTOCOL}), sources ${hello.source_hash ?? 'unrecorded'}${hello.test_install ? ', a test install' : ''}`);
 }
 
+/**
+ * Names configure_grants's mapping still holds for roles dropped since, for a caller that can read
+ * the mapping (the owner, a superuser); none for anyone else, whose role_map() skips them.
+ */
+async function droppedGrantees(db: Db, f: Facts): Promise<Array<{ role: string; grantee: string }>> {
+  if (!f.hasRipresa) return [];
+  const { readable } = await db.one<{ readable: boolean }>(`select case when has_schema_privilege('ripresa', 'usage')
+    then coalesce(has_table_privilege(to_regclass('ripresa.role_grantees'), 'select'), false) else false end as readable`);
+  if (!readable) return [];
+  return db.query(`select g.role, g.grantee from ripresa.role_grantees as g
+                    where not exists (select 1 from pg_roles as r where r.rolname = g.grantee) order by 1, 2`);
+}
+
 export async function checkPrivileges(db: Db, f: Facts): Promise<CheckResult> {
+  const own = await callerPrivileges(db, f);
+  const dropped = own.status === 'skip' ? [] : await droppedGrantees(db, f);
+  if (dropped.length === 0) return own;
+  return result('privileges', 'problem',
+    `the role mapping names ${dropped.length === 1 ? 'a role that no longer exists' : `${dropped.length} roles that no longer exist`}: ${[...new Set(dropped.map((g) => g.grantee))].join(', ')}`,
+    [...dropped.map((g) => `${g.role}: ${g.grantee} (dropped)`), `also: ${own.summary}`, ...own.details],
+    `as the engine's owner, re-run select * from ripresa_v1.configure_grants('{}'), which forgets dropped roles; until then a role created under one of these names gets their Ripresa roles at the next configure_grants or install${own.fix === undefined ? '' : `. Also: ${own.fix}`}`);
+}
+
+async function callerPrivileges(db: Db, f: Facts): Promise<CheckResult> {
   if (!f.hasV1) return result('privileges', 'skip', SKIP_ENGINE);
   if (f.superuser || f.role === f.owner) {
     f.reads = f.engine;

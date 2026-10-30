@@ -6,7 +6,7 @@ import { ADMIN_URL, POOLER_URL } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { Processes, TestDb } from '../../fixtures/index.ts';
 import { T0 } from '../claims/helpers.ts';
-import { withScratch } from '../security/helpers.ts';
+import { quoteIdent, withScratch } from '../security/helpers.ts';
 import { claim, cli, enqueue, json, stackTraceIn, WORKER_ID, withLoginRoles } from './helpers.ts';
 import { startTransactionPooler } from './pooler.ts';
 
@@ -95,6 +95,28 @@ test('the connecting role against the role map: unmapped, drifted, producer only
     expect(watcher.by.privileges).toMatchObject({ status: 'ok', details: ['mapped to: observer', expect.stringContaining('need administrator')] });
     expect(statuses(watcher.by)).toMatchObject({ engine: 'ok', tick: 'ok', quarantine: 'ok', versions: 'ok', retention: 'ok' });
     expect(watcher.code).toBe(0);
+  });
+});
+
+test('a mapped role dropped before configure_grants forgets it: every caller\'s own answer stays right, and the owner is told to re-run configure_grants', async ({ db, procs }) => {
+  // CLI review 1, F8: the mapping keeps a dropped role's name until configure_grants runs again.
+  await withLoginRoles(db, { watcher: ['observer'], gone: ['observer'] }, async (urls, roles) => {
+    await db.query(`drop owned by ${quoteIdent(roles.gone as string)}`);
+    await db.query(`drop role ${quoteIdent(roles.gone as string)}`);
+    const watcher = await doctor(procs, urls.watcher as string);
+    expect(watcher.by.privileges).toMatchObject({ status: 'ok', details: ['mapped to: observer', expect.stringContaining('need administrator')] });
+    expect(watcher.code).toBe(0);
+
+    // db.directUrl is a superuser's, which can read the mapping as the owner can.
+    const owner = await doctor(procs, db.directUrl);
+    expect(owner.by.privileges).toMatchObject({
+      status: 'problem', summary: `the role mapping names a role that no longer exists: ${roles.gone}`,
+      details: [`observer: ${roles.gone} (dropped)`, expect.stringContaining('which can call everything')],
+      fix: expect.stringContaining("configure_grants('{}'), which forgets dropped roles"),
+    });
+    expect(owner.code).toBe(1);
+    await db.query("select * from ripresa_v1.configure_grants('{}')");
+    expect((await doctor(procs, db.directUrl)).by.privileges?.status).toBe('warn');
   });
 });
 
