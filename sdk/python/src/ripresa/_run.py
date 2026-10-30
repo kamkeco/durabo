@@ -145,7 +145,13 @@ class Run:
         self._failed: dict[int, tuple[str, str, dict[str, JSON], BaseException]] = {}
         self._flushing = asyncio.Lock()
         self._loaded_through = -1
-        self._more = True
+        # No checkpoint can exist before a task's first attempt: every holder checkpoint is written
+        # by a running attempt of its task (catalog I2), every resolver row resolves a wait an
+        # attempt registered (I2r), and only a claim raises the epoch. So an attempt at epoch 1
+        # starts with an empty history and loads nothing: no prefetch, no page (section 6, item 10).
+        # A run after continue_as_new starts empty too, but at a later epoch, and nothing in the
+        # claim says so: it loads.
+        self._more = claimed.epoch != 1
         self._report: tuple[BaseException, dict[str, JSON], str] | None = None
         # A durable call reached the handler with no record of what the handler saw: why. No
         # durable call may follow (``spend``).
