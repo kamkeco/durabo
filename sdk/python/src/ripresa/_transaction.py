@@ -41,7 +41,7 @@ import logging
 import time
 import weakref
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
-from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NoReturn, TypeVar, cast
 
 import psycopg
 from psycopg import IsolationLevel
@@ -52,7 +52,7 @@ from psycopg_pool import PoolTimeout
 
 from ._codec import JSON, encode
 from ._dberrors import TRANSIENT_RETRIES, backoff, db_message, transient, value_profile_error
-from ._errors import Quarantined, RipresaError, TransactionEnded, WrongDatabase
+from ._errors import Quarantined, RipresaError, TransactionEnded, ValueProfileError, WrongDatabase
 from ._failure import describe
 from ._sql import CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
 from ._work import adopt, current
@@ -90,6 +90,25 @@ def _begun_at_sync(conn: Any, level: IsolationLevel) -> Generator[None, None, No
 
 T = TypeVar("T")
 _MISSING = frozenset({"3F000", "42883", "42501"})  # no ripresa_v1, no such function, no access
+
+Isolation = Literal["read committed", "repeatable read", "serializable"]
+"""A transactional step's isolation level, as PostgreSQL spells it (``transaction_isolation``)."""
+_LEVELS: dict[str, IsolationLevel] = {
+    "read committed": IsolationLevel.READ_COMMITTED,
+    "repeatable read": IsolationLevel.REPEATABLE_READ,
+    "serializable": IsolationLevel.SERIALIZABLE,
+}
+
+
+def isolation_level(isolation: object) -> IsolationLevel:
+    """The level of ``ctx.transaction``'s ``isolation`` option, which the step's ``BEGIN`` states
+    (core contract, "Transactional steps (E08)", rule 3); ``ValueProfileError`` for anything else."""
+    level = _LEVELS.get(isolation) if isinstance(isolation, str) else None
+    if level is None:
+        raise ValueProfileError(
+            "isolation", "must be 'read committed' (the default), 'repeatable read' or 'serializable'"
+        )
+    return level
 
 
 class EngineDatabase(NamedTuple):
@@ -273,14 +292,16 @@ async def _probe(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[
 # -- async handlers --------------------------------------------------------------------------------
 
 
-async def guarded(run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any) -> JSON:
+async def guarded(
+    run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any, level: IsolationLevel
+) -> JSON:
     """``transact`` in a task of its own, a piece of the attempt (the step's function runs in it).
     A cancellation of the calling code (the handler's own ``asyncio.timeout``, say) reaches it at
     once while the step's function runs or before, as it would in the calling task; once the try's
     checkpoint call is sent, it waits until the transaction's outcome is known, then is delivered
     in place of the step's result or failure (core contract, section 6, item 19 (c))."""
     phase = _Phase()
-    inner = asyncio.ensure_future(transact(run, seq, name, fn, connection, phase))
+    inner = asyncio.ensure_future(transact(run, seq, name, fn, connection, level, phase))
     adopt(inner, run.lease, current())  # a piece of the attempt, whatever the task factory is
     cancelled: asyncio.CancelledError | None = None
     stored: JSON = None
@@ -303,7 +324,13 @@ async def guarded(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conne
 
 
 async def transact(
-    run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any, phase: _Phase | None = None
+    run: Run,
+    seq: int,
+    name: str,
+    fn: Callable[[Any], Any],
+    connection: Any,
+    level: IsolationLevel,
+    phase: _Phase | None = None,
 ) -> JSON:
     """One try of transactional step ``seq``: its stored envelope once committed, or found committed."""
     tries = stale = 0
@@ -314,9 +341,9 @@ async def transact(
         try:
             if pool is not None:
                 async with pool.connection() as conn:
-                    return await _attempt(run, seq, name, fn, conn, phase)
+                    return await _attempt(run, seq, name, fn, conn, level, phase)
             await _check(run, connection)
-            return await _attempt(run, seq, name, fn, connection, phase)
+            return await _attempt(run, seq, name, fn, connection, level, phase)
         except _Refused as refusal:
             return await refused(run, seq, name, refusal)
         except _InDoubt as doubt:
@@ -343,11 +370,13 @@ async def transact(
         run.check()
 
 
-async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any, phase: _Phase) -> JSON:
+async def _attempt(
+    run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any, level: IsolationLevel, phase: _Phase
+) -> JSON:
     begun = committing = False
     plain: JSON = None
     try:
-        async with conn.transaction():
+        async with _begun_at(conn, level), conn.transaction():  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
             xact = _xact(await cur.fetchone())
@@ -414,6 +443,7 @@ def transact_sync(
     name: str,
     fn: Callable[[Any], Any],
     connection: Any,
+    level: IsolationLevel,
 ) -> JSON:
     """``transact`` for a sync handler, in its thread; ``call`` runs a coroutine on the worker's loop."""
     tries = stale = 0
@@ -422,9 +452,9 @@ def transact_sync(
         try:
             if pool is not None:
                 with pool.connection() as conn:
-                    return _attempt_sync(run, seq, name, fn, conn)
+                    return _attempt_sync(run, seq, name, fn, conn, level)
             _check_sync(run, call, connection)
-            return _attempt_sync(run, seq, name, fn, connection)
+            return _attempt_sync(run, seq, name, fn, connection, level)
         except _Refused as refusal:
             return call(refused(run, seq, name, refusal))
         except _InDoubt as doubt:
@@ -448,11 +478,11 @@ def transact_sync(
         run.check()
 
 
-def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any) -> JSON:
+def _attempt_sync(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any, level: IsolationLevel) -> JSON:
     begun = committing = False
     plain: JSON = None
     try:
-        with conn.transaction():
+        with _begun_at_sync(conn, level), conn.transaction():  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
             xact = _xact(cur.fetchone())

@@ -199,6 +199,71 @@ async def tx_aborted(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"caught": None}
 
 
+async def _signalled(ctx: Context) -> None:
+    """Waits for the test's row in public.tx_signal, on a connection of its own: a step's snapshot
+    wouldn't see it."""
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        for _ in range(400):
+            cur = await conn.execute("select 1 from public.tx_signal where task_id = %s", (ctx.task_id,))
+            if await cur.fetchone():
+                return
+            await asyncio.sleep(0.05)
+
+
+ISOLATIONS = ("read committed", "repeatable read", "serializable")
+LEVEL = "select current_setting('transaction_isolation')"
+
+
+@app.task("tx_isolation", queue="tx")
+async def tx_isolation(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """The level each ``isolation`` option gives the step's SQL (none: read committed, whatever the
+    session's default), then a real serialization failure: a serializable step reads a row, the test
+    updates it meanwhile, and the step's update fails with 40001, so the transaction runs again."""
+
+    async def level(conn: psycopg.AsyncConnection[Any]) -> str:
+        row = await (await conn.execute(LEVEL)).fetchone()
+        return str(row[0]) if row else ""
+
+    levels = {"default": await ctx.transaction("default", level)}
+    for option in ISOLATIONS:
+        levels[option] = await ctx.transaction(option, level, isolation=option)
+
+    async def bump(conn: psycopg.AsyncConnection[Any]) -> dict[str, int]:
+        tried = _tried(ctx, "bump")
+        row = await (await conn.execute("select v from public.tx_counter where id = 1")).fetchone()
+        seen = int(row[0]) if row else -1
+        if tried == 1:
+            fx(ctx, "bump", "read", fenced=False)
+            await _signalled(ctx)
+        await conn.execute("update public.tx_counter set v = %s where id = 1", (seen + 1,))
+        return {"seen": seen, "tries": tried}
+
+    return {"levels": levels, "bump": await ctx.transaction("bump", bump, isolation="serializable")}
+
+
+@app.task("tx_isolation_sync", queue="tx")
+def tx_isolation_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, str]:
+    def level(conn: psycopg.Connection[Any]) -> str:
+        row = conn.execute(LEVEL).fetchone()
+        return str(row[0]) if row else ""
+
+    levels = {"default": ctx.transaction("default", level)}
+    for option in ISOLATIONS:
+        levels[option] = ctx.transaction(option, level, isolation=option)
+    return levels
+
+
+@app.task("tx_isolation_refused", queue="tx")
+async def tx_isolation_refused(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """An isolation option the SDK doesn't know is refused at the call, before it takes a number."""
+    try:
+        ctx.transaction("odd", lambda conn: 1, isolation="read uncommitted")  # type: ignore[arg-type]
+        refused = "took a number"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        refused = f"{type(exc).__name__}: {exc}"
+    return {"refused": refused, "next": int(ctx.idempotency_key("next").split(":")[1])}
+
+
 @app.task("tx_ends_sync", queue="tx")
 def tx_ends_sync(ctx: SyncContext, p: dict[str, Any]) -> int:
     how = p["how"]

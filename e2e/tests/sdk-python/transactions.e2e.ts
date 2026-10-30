@@ -285,6 +285,39 @@ test.describe('python sdk: transactional steps', () => {
     expect(await rows(db, id)).toEqual([]);
   });
 
+  // The isolation option (STATUS: a transactional step's isolation level): the step's BEGIN states
+  // the level, read committed unless the option says repeatable read or serializable, whatever the
+  // session's default (serializable here). At serializable a real concurrent update makes the step's
+  // own update fail with 40001, and the SDK runs the transaction again (rule 6), in a new snapshot.
+  test("a transactional step runs at its isolation option's level, read committed by default whatever the session's default; a serializable step that meets a concurrent update runs again", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await db.query('create table public.tx_counter (id int primary key, v int not null)');
+    await db.query('insert into public.tx_counter values (1, 0)');
+    await db.query('create table public.tx_signal (task_id uuid primary key)');
+    await db.query(`alter database "${db.name}" set default_transaction_isolation = 'serializable'`);
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_isolation', {});
+    const sync = await enqueue(db, 'tx', 'tx_isolation_sync', {});
+    await waitForEffect(fx, id, 'bump', { phase: 'read', attempt: 1 });
+    await db.query('update public.tx_counter set v = 100 where id = 1');
+    await db.query('insert into public.tx_signal values ($1)', [id]);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    await expect.poll(() => taskState(db, sync), { timeout: 20_000 }).toBe('succeeded');
+    const levels = { default: 'read committed', 'read committed': 'read committed', 'repeatable read': 'repeatable read', serializable: 'serializable' };
+    expect(await taskRow(db, id)).toMatchObject({ result: { levels, bump: { seen: 100, tries: 2 } }, epoch: '1' });
+    expect(await taskRow(db, sync)).toMatchObject({ result: levels, epoch: '1' });
+    expect(await db.query('select v from public.tx_counter where id = 1')).toEqual([{ v: 101 }]);
+    expect(await fxSummary(fx, id)).toEqual({ 'bump/try@1': 2, 'bump/read@1': 1 });
+  });
+
+  test('an isolation option other than the three levels is refused before the step takes a number', { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(WORKER);
+    const id = await enqueue(db, 'tx', 'tx_isolation_refused', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    expect(await taskRow(db, id)).toMatchObject({
+      result: { refused: "ValueProfileError: isolation: must be 'read committed' (the default), 'repeatable read' or 'serializable'", next: 0 },
+    });
+  });
+
   test('durable calls inside the function are refused, and so is a connection already in a transaction', { timeout: 60_000 }, async ({ db, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'tx', 'tx_refused', {});

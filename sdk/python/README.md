@@ -115,6 +115,15 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `context`, `suppress_context`,
   `traceback`) are
   this SDK's own encoding; conformance compares type, message and retryability only.
+- `await ctx.transaction(name, fn, *, connection=None, max_attempts=1, retry=None, returns=None,
+  isolation="read committed")`: a transactional step. `fn(conn)` runs its SQL on a connection to the
+  engine's database inside a transaction, and that SQL commits together with the step's checkpoint,
+  or neither commits; a replay returns the stored result without running `fn`. `isolation` is the
+  transaction's level, which the SDK puts in its `BEGIN`: `"read committed"` (the default, whatever
+  the session's default is), `"repeatable read"` or `"serializable"`. A serialization failure or a
+  deadlock runs `fn` again in a new transaction, a few times, so `fn` must not make effects outside
+  the database. `connection` is an idle connection of your own to the engine's database (its
+  isolation setting is left as it was). Core contract, "Transactional steps (E08)".
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
   clock decides when the task wakes, on any worker. A sleep first aborts the attempt's other code
   still running (a step it didn't await, a task it started; see Workers), waits for it to end and
@@ -298,7 +307,7 @@ What the logs say, by default:
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
-- Not in this slice yet: transactional steps, send/receive, child workflows, patches, continue as
+- Not in this slice yet: send/receive, child workflows, patches, continue as
   new, push wake-ups, liveness endpoints, OpenTelemetry, the testing kit and packaged SQL files.
 
 ## Development
