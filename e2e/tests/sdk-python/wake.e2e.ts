@@ -106,9 +106,16 @@ test.describe('python sdk: wake-ups', () => {
     expect(await wokenIn(db, fx, id)).toBeLessThan(2_000);
     await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa}`));
     await a.waitForLine(new RegExp(`own notification on ${one!.channel} \\(handover\\) dropped`));
-    // B took the arm; A, done, is covered on the first shard and the sentinel of the second.
-    await holds(db, pb, `arm ${one!.shard}`, 'worker B');
-    await holds(db, pa, `cover ${one!.shard}`, 'worker A');
+    // B, woken, and A, done with its task, both arm the first shard again: whichever comes first is
+    // its sentinel, the other covered. A is the second shard's sentinel again.
+    await waitUntil(
+      async () => {
+        const first = [...(await keys(db, pa)), ...(await keys(db, pb))].filter((k) => k.endsWith(` ${one!.shard}`)).sort();
+        return first.join('|') === [`arm ${one!.shard}`, `cover ${one!.shard}`].join('|') ? first : undefined;
+      },
+      'one sentinel and one covered worker on the first shard',
+      { timeoutMs: 20_000, intervalMs: 20 },
+    );
     await holds(db, pa, `arm ${two!.shard}`, 'worker A');
     // Nobody hands over again: the handovers stop (no handover wakes a sentinel).
     const handovers = (text: string) => text.split('\n').filter((l) => l.includes('(handover) from backend')).length;
