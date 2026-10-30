@@ -1,0 +1,38 @@
+{
+  "scenario": "cancel/running-acknowledged",
+  "tasks": {
+    "t1": {
+      "state": "cancelled",
+      "epoch": 1,
+      "failures": 0,
+      "cancel_requested": true,
+      "payload": {"order":42},
+      "result": null,
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "cancel requested while running",
+        "running → cancelled"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"cancelled"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":1},"attempt":1}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":1}},"result":"stored"},
+        {"call":"acknowledge_cancel","lease":"t1@1","args":{},"result":"cancelled"}
+      ]
+    }
+  }
+}

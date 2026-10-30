@@ -1,0 +1,220 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/enqueue-delay",
+  "title": "an enqueue delay of 0 runs now and one of 100 years is accepted; negative, NaN, infinite, fractional and longer ones are refused",
+  "guarantees": [
+    "timeouts",
+    "T11",
+    "T21"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": "ran"
+      }
+    ]
+  },
+  "tasks": {
+    "t-zero": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": 0
+      }
+    },
+    "t-century": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": 3153600000000
+      }
+    },
+    "t-negative": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": -1
+      }
+    },
+    "t-nan": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": {
+          "$float": "NaN"
+        }
+      }
+    },
+    "t-infinite": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": {
+          "$float": "Infinity"
+        }
+      }
+    },
+    "t-minus-infinite": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": {
+          "$float": "-Infinity"
+        }
+      }
+    },
+    "t-fraction": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": 1.5
+      }
+    },
+    "t-too-long": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": 3153600000001
+      }
+    },
+    "t-huge": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": {
+          "$float": "1e300"
+        }
+      }
+    },
+    "t-both": {
+      "queue": "q",
+      "task": "job",
+      "options": {
+        "delay_ms": 1,
+        "run_at": "2030-01-01T00:00:00Z"
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-zero"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-century"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-negative",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-nan",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-infinite",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-minus-infinite",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-fraction",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-too-long",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-huge",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-both",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "await_state",
+      "task": "t-zero",
+      "state": "succeeded"
+    },
+    {
+      "do": "await_state",
+      "task": "t-century",
+      "state": "scheduled"
+    }
+  ],
+  "expect": {
+    "t-zero": {
+      "state": "succeeded"
+    },
+    "t-century": {
+      "state": "scheduled"
+    },
+    "t-negative": {
+      "state": "never enqueued"
+    },
+    "t-nan": {
+      "state": "never enqueued"
+    },
+    "t-infinite": {
+      "state": "never enqueued"
+    },
+    "t-minus-infinite": {
+      "state": "never enqueued"
+    },
+    "t-fraction": {
+      "state": "never enqueued"
+    },
+    "t-too-long": {
+      "state": "never enqueued"
+    },
+    "t-huge": {
+      "state": "never enqueued"
+    },
+    "t-both": {
+      "state": "never enqueued"
+    }
+  }
+}

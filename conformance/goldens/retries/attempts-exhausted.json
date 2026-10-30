@@ -1,0 +1,43 @@
+{
+  "scenario": "retries/attempts-exhausted",
+  "tasks": {
+    "t1": {
+      "state": "failed",
+      "epoch": 3,
+      "failures": 3,
+      "payload": null,
+      "result": null,
+      "error": {"message":"card declined","type":"PaymentDeclined"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → ready",
+        "ready → running (attempt 3)",
+        "running → failed"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"card declined","type":"PaymentDeclined"}},
+        {"attempt":2,"outcome":"failed","error":{"message":"card declined","type":"PaymentDeclined"}},
+        {"attempt":3,"outcome":"failed","error":{"message":"card declined","type":"PaymentDeclined"}}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"max_attempts":3,"retry":{"delay_ms":0,"kind":"fixed"}},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"card declined","type":"PaymentDeclined"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t1@2","args":{"error":{"message":"card declined","type":"PaymentDeclined"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@3"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t1@3","args":{"error":{"message":"card declined","type":"PaymentDeclined"},"retryable":true},"result":"failed"}
+      ]
+    }
+  }
+}
