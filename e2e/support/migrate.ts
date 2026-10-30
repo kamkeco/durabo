@@ -188,6 +188,11 @@ async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: 
   }
 }
 
+function int(n: number): string {
+  if (!Number.isSafeInteger(n)) throw new Error(`not an integer: ${n}`);
+  return String(n);
+}
+
 function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
   const last = Array.isArray(result) ? result[result.length - 1] : result;
   return last?.rowCount ?? 0;
@@ -206,6 +211,15 @@ async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['ho
         await client.query(`set local lock_timeout = ${ms(row.lock_timeout_ms)}`);
         await client.query(`set local statement_timeout = ${ms(row.statement_timeout_ms)}`);
         await hook('statement', client, row);
+        if (row.lock_timeout_ms > 0) {
+          // Its lock blocks writes (such a step is a tx step, a catalog-only change): the
+          // statement, its report and COMMIT in one message, so the step holds its lock across no
+          // round trip. The newline ends a trailing line comment; version and step are integers.
+          const results = (await client.query(
+            `${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
+          )) as unknown as pg.QueryResult<{ status: string }>[];
+          return results.at(-2)!.rows[0]!.status;
+        }
         const rows = rowCount((await client.query(row.statement)) as pg.QueryResult | pg.QueryResult[]);
         await hook('report', client, row);
         const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);

@@ -180,12 +180,17 @@ protocol and `protocol_range()` against `adopt.protocol`, and every condition of
 ### Locks and budgets
 
 Every step declares the strongest lock it takes on a table the workload uses, as `pg_locks` names
-it, and its lock budget: the longest it may make the workload wait. When that lock conflicts with
-`RowExclusiveLock`, which every enqueue, claim and transition takes (`ShareLock` and stronger),
-the step runs with `lock_timeout` = its budget, so a statement queued behind a long reader gives
-up before the workload queued behind it has waited longer than the budget, and the client retries
-after a back-off. A step whose lock lets writes through (`ShareUpdateExclusiveLock`: building or
-dropping an index concurrently, `VALIDATE CONSTRAINT`, `DETACH ... CONCURRENTLY`) gets no
+it, and its lock budget. When that lock conflicts with `RowExclusiveLock`, which every enqueue,
+claim and transition takes (`ShareLock` and stronger), the step runs with `lock_timeout` = its
+budget, so a statement queued behind a long reader gives up before the workload queued behind it
+has waited longer than the budget, and the client retries after a back-off. What `lock_timeout`
+bounds is the wait for the lock; once the step has it, the workload also waits out its hold. So a
+step that blocks writes is a `tx` step and a catalog-only change (no table rewrite, no scan; the
+engine refuses a batch, check or nontx step whose lock blocks writes), and the client sends its
+statement, `migrate_done` and `COMMIT` in one message, so the lock is held across no round trip
+(review R4). The workload then waits at most the budget plus the step's hold, which such a step
+keeps to milliseconds. A step whose lock lets writes through (`ShareUpdateExclusiveLock`: building
+or dropping an index concurrently, `VALIDATE CONSTRAINT`, `DETACH ... CONCURRENTLY`) gets no
 `lock_timeout`: those statements wait for older transactions by design and must not give up
 because of it. Its `statement_timeout` bounds it.
 

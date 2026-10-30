@@ -193,6 +193,12 @@ begin
     return 'cleanup, cleanup_effect and cleanup_if belong to nontx steps';
   elsif p_step ? 'message' and (v_kind <> 'check' or jsonb_typeof(p_step -> 'message') is distinct from 'string') then
     return 'message: a string, on a check step';
+  elsif v_kind <> 'tx' and ripresa.migration_blocks_writes(p_step ->> 'locks') then
+    -- lock_timeout bounds only the wait for the lock; the workload also waits out the hold, so a
+    -- step that blocks writes is a catalog-only change, whose statement, migrate_done and COMMIT
+    -- the client sends in one message (review R4). A batch or check needs its row count first.
+    return 'locks: a step whose lock blocks writes (ShareLock and stronger) is a tx step, a catalog-only change '
+           'whose statement, migrate_done and COMMIT the client sends in one message';
   elsif p_last and (v_kind <> 'tx' or (p_step ->> 'statement') <> 'select ripresa.migration_finish()') then
     return 'the last step of every migration is a tx step running exactly select ripresa.migration_finish()';
   end if;

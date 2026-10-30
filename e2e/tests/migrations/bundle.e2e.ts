@@ -89,13 +89,20 @@ test('a checksum is mandatory and covers the whole migration: a bundle edited wi
   expect(error?.message).toMatch(/^migration 2 \(bucket column\) is recorded here with checksum [0-9a-f]{64}; this bundle's is [0-9a-f]{64}: this database was installed or migrated from a different bundle$/);
 });
 
-test('a bundle that isn\'t format 1, a step with members format 1 doesn\'t have, and a nontx step without its cleanup are refused', async ({ db }) => {
+test('a bundle that isn\'t format 1, a step with members format 1 doesn\'t have, a nontx step without its cleanup, and a step that blocks writes but isn\'t a tx step are refused', async ({ db }) => {
   const cases: [string, (b: Bundle) => void, string][] = [
     ['format 2', (b) => (b.format = 2), 'migrations: bundle format 2; this engine reads format 1'],
     ['unknown step member', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.retries = 3), 'migration 2: step 1: unknown members retries (bundle format 1)'],
     ['nontx without cleanup', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.kind = 'nontx'), 'migration 2: step 1: a nontx step needs cleanup'],
     ['no finish', (b) => (b.migrations[1]!.steps as unknown[]).pop(), 'migration 2: step 1: the last step of every migration is a tx step running exactly select ripresa.migration_finish()'],
     ['a blocking lock without a budget', (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.lock_budget_ms = 0), 'migration 2: step 1: lock_budget_ms: an integer from 0 to 60000, at least 1 for a lock that blocks writes'],
+    // Review R4: lock_timeout bounds the wait for the lock, not the hold, and a batch's report
+    // needs its row count, so it can't go in one message with its statement.
+    [
+      'a batch that blocks writes',
+      (b) => ((b.migrations[1]!.steps as Record<string, unknown>[])[0]!.kind = 'batch'),
+      'migration 2: step 1: locks: a step whose lock blocks writes (ShareLock and stronger) is a tx step, a catalog-only change whose statement, migrate_done and COMMIT the client sends in one message',
+    ],
   ];
   for (const [label, edit, message] of cases) {
     const bundle = releaseBundle();

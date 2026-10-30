@@ -2,29 +2,37 @@
 // as an e2e test. Producers and workers mapped by configure_grants keep calling hello(1), enqueue,
 // claim and complete while the demo migration's expand steps run; an analytics reader holds the
 // tasks table, so the ALTER waits its 300 ms lock budget, gives up and retries. No call fails, no
-// task runs twice, the slowest enqueue stays within the budget plus 50 ms, the dry run lists every
-// step's lock and lock budget, the new function reaches the mapped roles, and protocol_range()
-// moves to (1, 2): hello(2) answers, hello(3) gets RP002. Contract: "Upgrades and history (E17)".
+// task runs twice, the dry run lists every step's lock and lock budget, the new function reaches
+// the mapped roles, and protocol_range() moves to (1, 2): hello(2) answers, hello(3) gets RP002.
+// What the budget bounds (review R4): an enqueue's wait for its lock on the tasks table, timed
+// apart from its work, stays within the budget plus the ALTER's hold (its successful attempt, read
+// on the migrator's side) plus timer slack; and a step that blocks writes holds its lock across
+// no round trip of the client's. Contract: "Upgrades and history (E17)", the lock_budget_ms row.
 
 import { randomUUID } from 'node:crypto';
 
 import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
+import { backendPidOf } from '../../support/backends.ts';
 import { migrate } from '../../support/migrate.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { sqlError } from '../security/helpers.ts';
-import { DEMO, bundleWith, withLoginRoles } from './helpers.ts';
+import { DEMO, FINISH, bundleWith, withLoginRoles } from './helpers.ts';
 
 const CAPS = JSON.stringify([{ task: 'job', version: 1 }]);
 /** The ALTER's lock budget in DEMO. */
 const BUDGET_MS = 300;
+/** lock_timeout's timer firing in the ALTER's backend, and the queued enqueue waking, on a shared machine. */
+const TIMER_SLACK_MS = 50;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 interface Call {
   at: number;
   kind: 'enqueue' | 'claim' | 'hello';
   ms: number;
+  /** An enqueue's wait for its lock on the tasks table, apart from its work. */
+  lockMs?: number;
 }
 
 /** The previous release's calls, on their own connections, until stopped. */
@@ -67,8 +75,8 @@ class Workload {
       while (!this.stopped) {
         const at = Date.now();
         // Timed on the server, where the lock wait is: e17_probe.enqueue wraps ripresa_v1.enqueue.
-        await c.query<{ ms: number }>("select e17_probe.enqueue('e17') as ms").then(
-          ({ rows }) => this.calls.push({ at, kind: 'enqueue', ms: rows[0]!.ms }),
+        await c.query<{ lock_ms: number; ms: number }>("select lock_ms, ms from e17_probe.enqueue('e17')").then(
+          ({ rows }) => this.calls.push({ at, kind: 'enqueue', ms: rows[0]!.ms, lockMs: rows[0]!.lock_ms }),
           (error: unknown) => this.failed('enqueue', error),
         );
         await sleep(10);
@@ -111,20 +119,30 @@ class Workload {
   }
 }
 
-test('the previous release\'s workers and producers run through every expand step: no call fails, no task runs twice, enqueues wait at most the lock budget, and protocol_range moves to (1, 2)', async ({ db }) => {
+test('the previous release\'s workers and producers run through every expand step: no call fails, no task runs twice, an enqueue waits for its lock at most the lock budget plus the step\'s hold, and protocol_range moves to (1, 2)', async ({ db }) => {
   await withLoginRoles(db, ['producer', 'worker'], async ({ producer, worker }) => {
     await db.query('select * from ripresa_v1.configure_grants($1::jsonb)', [JSON.stringify({ producer: [producer!.name], worker: [worker!.name] })]);
     await db.query("select ripresa_v1.put_queue('e17')");
     await db.query(
       "select count(*) from ripresa_v1.enqueue_many((select jsonb_agg(jsonb_build_object('queue', 'e17', 'task', 'job', 'payload', jsonb_build_object('i', g))) from generate_series(1, 1000) as g))",
     );
-    // The producer's enqueue, timed on the server (a test schema, outside Ripresa's).
-    await db.query(`create schema e17_probe;
-      create function e17_probe.enqueue(p_queue text) returns double precision language plpgsql as $$
-      declare t0 timestamptz := clock_timestamp();
-      begin perform ripresa_v1.enqueue(p_queue, 'job', '{}'); return 1000 * extract(epoch from clock_timestamp() - t0); end $$;
+    // The producer's enqueue, timed on the server (a test schema, outside Ripresa's): first its
+    // lock on the tasks table, the one the ALTER takes, alone (lock_tasks is the owner's, since
+      // the producer has no privilege on the table); then the enqueue, as the producer.
+      await db.query(`create schema e17_probe;
+      create function e17_probe.lock_tasks() returns void language plpgsql security definer
+          set search_path = pg_catalog, pg_temp as $$ begin lock table ripresa.tasks in row exclusive mode; end $$;
+      create function e17_probe.enqueue(p_queue text, out lock_ms double precision, out ms double precision) language plpgsql as $$
+      declare t0 timestamptz := clock_timestamp(); t1 timestamptz;
+      begin
+        perform e17_probe.lock_tasks();
+        t1 := clock_timestamp();
+        perform ripresa_v1.enqueue(p_queue, 'job', '{}');
+        lock_ms := 1000 * extract(epoch from t1 - t0);
+        ms := 1000 * extract(epoch from clock_timestamp() - t0);
+      end $$;
       grant usage on schema e17_probe to "${producer!.name}";
-      grant execute on function e17_probe.enqueue(text) to "${producer!.name}"`);
+      grant execute on function e17_probe.enqueue(text), e17_probe.lock_tasks() to "${producer!.name}"`);
     const asWorker = async <R extends pg.QueryResultRow>(sql: string): Promise<R[]> => {
       const c = new pg.Client({ connectionString: worker!.url });
       c.on('error', () => {});
@@ -186,10 +204,16 @@ test('the previous release\'s workers and producers run through every expand ste
       expect(during('claim').length).toBeGreaterThan(0);
       const enqueues = during('enqueue');
       expect(enqueues.length).toBeGreaterThan(0);
-      // Some enqueue queued behind the ALTER's lock request, and none waited past its budget.
-      const slowest = Math.max(...enqueues.map((c) => c.ms));
+      // Some enqueue queued behind the ALTER's lock request, and none waited for its lock longer
+      // than lock_timeout gives: the budget, while the ALTER waits for its lock, plus the ALTER's
+      // hold once it has it, read on the migrator's side (its successful attempt, from its start
+      // to its COMMIT), plus timer slack.
+      const hold = result.events.find((e) => e.step === 1 && e.status === 'done')!.ms;
+      const slowest = Math.max(...enqueues.map((c) => c.lockMs ?? 0));
+      const busiest = Math.max(...enqueues.map((c) => c.ms - (c.lockMs ?? 0)));
+      console.log(`online: slowest lock wait ${slowest.toFixed(1)} ms; ALTER hold ${hold.toFixed(1)} ms; budget ${BUDGET_MS} ms; slowest enqueue work ${busiest.toFixed(1)} ms`);
       expect(slowest).toBeGreaterThanOrEqual(100);
-      expect(slowest).toBeLessThanOrEqual(BUDGET_MS + 50);
+      expect(slowest).toBeLessThanOrEqual(BUDGET_MS + hold + TIMER_SLACK_MS);
     } finally {
       await work.stop();
     }
@@ -205,4 +229,24 @@ test('the previous release\'s workers and producers run through every expand ste
                         and has_function_privilege('public', oid, 'execute')`),
     ).toEqual([{ n: 0 }]);
   });
+});
+
+test('a step whose lock blocks writes holds it across no round trip: its statement, report and COMMIT go in one message, so wherever the client stops between messages its session holds no lock that blocks writes (review R4)', async ({ db }) => {
+const bundle = JSON.stringify(await bundleWith(db, [{ name: 'bucket column', steps: [DEMO[0]!, FINISH] }]));
+const held: string[] = [];
+const run = await migrate({
+  url: db.directUrl,
+  bundle,
+  hook: async (point, client, row) => {
+    const locks = await db.query<{ mode: string; relation: string }>(
+      `select l.mode, l.relation::regclass::text as relation from pg_locks as l join pg_class as c on c.oid = l.relation
+        where l.pid = $1 and l.granted and c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+          and l.mode in ('ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock')`,
+      [backendPidOf(client)],
+    );
+    held.push(...locks.map((l) => `${point} ${row?.step ?? '-'}: ${l.mode} on ${l.relation}`));
+  },
+});
+expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['1 done', '2 applied']);
+expect(held).toEqual([]);
 });

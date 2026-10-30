@@ -75,16 +75,21 @@ async function demo(db: TestDb, tasks = 1_200): Promise<string> {
 
 test('a tx step killed inside its transaction, before or after its statement, rolls back with its record and runs again', async ({ db }) => {
   const bundle = await demo(db);
-  for (const point of ['statement', 'report'] as const) {
-    await killedRun(db, bundle, at(point, 1));
-    expect(await column(db)).toBe(false);
-    expect((await steps(db, 2))[0]).toEqual({ step: 1, started: false, done: false, attempts: 0, cleanups: 0 });
-  }
+  // Before its statement: step 1, whose lock blocks writes, so its statement, report and COMMIT
+  // then go in one message (review R4).
+  await killedRun(db, bundle, at('statement', 1));
+  expect(await column(db)).toBe(false);
+  expect((await steps(db, 2))[0]).toEqual({ step: 1, started: false, done: false, attempts: 0, cleanups: 0 });
   // Killed between steps (before migrate_next), after the step committed: nothing to redo.
   await killedRun(db, bundle, (point, _row, seen) => point === 'next' && seen === 2);
   expect(await column(db)).toBe(true);
+  // After its statement, before its report: step 5, a tx step whose lock lets writes through.
+  await killedRun(db, bundle, at('report', 5));
+  expect(await db.query("select count(*)::int as n from pg_proc where proname = 'e17_ping'")).toEqual([{ n: 0 }]);
+  expect((await steps(db, 2)).map((s) => s.done)).toEqual([true, true, true, true, false, false]);
+  expect((await steps(db, 2))[4]).toEqual({ step: 5, started: false, done: false, attempts: 0, cleanups: 0 });
   const run = await migrate({ url: db.directUrl, bundle });
-  expect(outcome(run)[0]).toBe('2 run done');
+  expect(outcome(run)).toEqual(['5 run done', '6 run applied']);
   await expectMigrated(db);
 });
 
