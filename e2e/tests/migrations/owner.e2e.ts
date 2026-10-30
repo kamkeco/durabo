@@ -224,7 +224,16 @@ test('a role granted all on both schemas can\'t satisfy a condition with a decoy
       no_function: await holds({ no_function: 'ripresa.e17_decoy_fn(integer)' }),
     }).toEqual({ relation: false, index_valid: false, column: false, function: false, no_relation: true, no_index: true, no_column: true, no_function: true });
 
-    // The step isn't done before it runs: it runs, and its statement meets the decoy's name.
+    // While the role holds CREATE, no step runs: migrate_lock refuses with the finish's message
+    // (review follow-up 1).
+    const open = `migration: only the owner of Ripresa's schemas (ripresa) may create objects in them, but CREATE is granted on schema ripresa to ${decoy!.name}, schema ripresa_v1 to ${decoy!.name}: revoke it (configure_grants does), then migrate again`;
+    const locked = await sqlError(migrate({ url: db.directUrl, bundle }));
+    expect([locked?.code, locked?.message]).toEqual(['42501', `migrate_lock failed: 42501: ${open}`]);
+    expect(await steps(db, 2)).toEqual([]);
+
+    // CREATE revoked, the decoys stay. The step isn't done before it runs: it runs, and its
+    // statement meets the decoy's name.
+    await db.query(`revoke create on schema ripresa, ripresa_v1 from "${decoy!.name}"`);
     const first = await sqlError(migrate({ url: db.directUrl, bundle }));
     expect(first?.code).toBe('42P07');
     expect(await steps(db, 2)).toEqual([
@@ -232,17 +241,47 @@ test('a role granted all on both schemas can\'t satisfy a condition with a decoy
       { step: 2, started: false, done: false, attempts: 0, cleanups: 0 },
     ]);
 
-    // Without the decoy the index is built, and the finish refuses while the role holds CREATE.
+    // Without the decoy the index is built; CREATE granted again during the run, the finish refuses.
     await asDecoy('drop table ripresa.e17_decoy; drop function ripresa.e17_decoy_fn(integer)');
-    const second = await sqlError(migrate({ url: db.directUrl, bundle }));
-    expect([second?.code, second?.message]).toEqual([
-      '42501',
-      'migration 2 step 2 (tx, run) failed: 42501: migration: only the owner of Ripresa\'s schemas (ripresa) may create objects in them, ' +
-        `but CREATE is granted on schema ripresa to ${decoy!.name}, schema ripresa_v1 to ${decoy!.name}: revoke it (configure_grants does), then migrate again`,
-    ]);
+    const second = await sqlError(
+      migrate({
+        url: db.directUrl,
+        bundle,
+        hook: async (point, _client, row) => {
+          if (point === 'statement' && row?.step === 2) await db.query(`grant create on schema ripresa, ripresa_v1 to "${decoy!.name}"`);
+        },
+      }),
+    );
+    expect([second?.code, second?.message]).toEqual(['42501', `migration 2 step 2 (tx, run) failed: 42501: ${open}`]);
     expect(await indexState(db, 'ripresa.e17_decoy_idx')).toBe('valid');
     expect((await steps(db, 2)).map((s) => s.done)).toEqual([true, false]);
     await db.query(`revoke create on schema ripresa, ripresa_v1 from "${decoy!.name}"`);
+    expect((await migrate({ url: db.directUrl, bundle })).schemaVersion).toBe(2);
+  });
+});
+
+test('migrate_lock refuses while a role other than the owner holds CREATE on either schema, PUBLIC included, with the finish\'s message, before it takes the lock (review follow-up 1)', async ({ db }) => {
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
+  const message = (grants: string): string =>
+    `migration: only the owner of Ripresa's schemas (ripresa) may create objects in them, but CREATE is granted on ${grants}: revoke it (configure_grants does), then migrate again`;
+  const s = await db.session();
+  const mine = async (): Promise<number> => (await s.query<{ n: number }>('select ripresa.migration_locks_mine() as n')).rows[0]!.n;
+  await withLoginRoles(db, ['creator'], async ({ creator }) => {
+    for (const [grantee, named] of [[`"${creator!.name}"`, creator!.name], ['public', 'PUBLIC']] as const) {
+      await db.query(`grant create on schema ripresa_v1 to ${grantee}`);
+      try {
+        const direct = await sqlError(s.query('select * from ripresa.migrate_lock()'));
+        expect([direct?.code, direct?.message, await mine()]).toEqual(['42501', message(`schema ripresa_v1 to ${named}`), 0]);
+        const run = await sqlError(migrate({ url: db.directUrl, bundle }));
+        expect([run?.code, run?.message]).toEqual(['42501', `migrate_lock failed: 42501: ${message(`schema ripresa_v1 to ${named}`)}`]);
+      } finally {
+        await db.query(`revoke create on schema ripresa_v1 from ${grantee}`);
+      }
+    }
+    // USAGE alone is no CREATE.
+    await db.query(`grant usage on schema ripresa, ripresa_v1 to "${creator!.name}"`);
+    expect((await s.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    await s.query('select ripresa.migrate_unlock()');
     expect((await migrate({ url: db.directUrl, bundle })).schemaVersion).toBe(2);
   });
 });

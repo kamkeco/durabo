@@ -48,7 +48,9 @@ upgrade path at all.
   `ripresa`, and every one that changes something checks that its session holds the lock. Every
   migration ends with `migration_finish()`, the install's lock-down, as its last step, which the
   engine requires: PUBLIC revoked, the stored role mapping converged onto the role map, the result
-  asserted.
+  asserted. Only the owner creates objects in the schemas while a migration runs: `migrate_lock`
+  and `migration_finish` refuse while another role, PUBLIC included, holds `CREATE` on either, and
+  conditions count only the owner's objects.
 - A step whose lock conflicts with writes runs with `lock_timeout` = its budget, at least 1 ms; a
   `CONCURRENTLY` step has none.
 - The install records itself as the bundle's base migration. Clients install no machinery: a later

@@ -37,6 +37,32 @@ begin
   end if;
 end $$;
 
+-- Refuses (42501) while a role other than the owner holds CREATE on ripresa or ripresa_v1, PUBLIC
+-- included (review S1: PUBLIC is grantee 0, which has no pg_roles row, so the join is a left
+-- join), naming each grant. migration_finish runs it before it changes anything (review R2), and
+-- migrate_lock before it takes the lock (review follow-up 1): every step runs as the owner, and a
+-- function of such a role that overloads one a statement calls, with a closer argument type,
+-- would run as the owner too. A grant made during the run is caught by the finish.
+create function ripresa.migration_create_check() returns void
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_open text;
+begin
+  select string_agg(format('schema %s to %s', n.nspname, coalesce(r.rolname::text, 'PUBLIC')), ', '
+                    order by n.nspname, coalesce(r.rolname::text, 'PUBLIC')) into v_open
+  from pg_namespace as n
+  cross join aclexplode(n.nspacl) as a
+  left join pg_roles as r on r.oid = a.grantee
+  where n.nspname in ('ripresa', 'ripresa_v1') and a.privilege_type = 'CREATE' and a.grantee <> n.nspowner;
+  if v_open is not null then
+    raise exception using errcode = '42501', message = format(
+      'migration: only the owner of Ripresa''s schemas (%s) may create objects in them, but CREATE is granted on %s: '
+      'revoke it (configure_grants does), then migrate again', ripresa.migration_owner(), v_open);
+  end if;
+end $$;
+
 -- Takes keys 70 and 71 for this session, without waiting: acquired, or held with the session
 -- that holds one and what to do about it. The client calls it again until it gets the lock or
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
@@ -48,6 +74,8 @@ end $$;
 -- held by your login role when this session logged in as that same role: the client itself
 -- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
 -- calls again. The engine never changes role, and never ends another login role's session.
+-- Before any of that it refuses (42501) while a role other than the owner holds CREATE on the
+-- schemas, as migration_finish does (review follow-up 1).
 create function ripresa.migrate_lock(p_takeover boolean default false)
 returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
 language plpgsql volatile
@@ -63,6 +91,7 @@ declare
   h record;
 begin
   perform ripresa.migration_owner_check();
+  perform ripresa.migration_create_check();
   foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
     continue when exists (select 1 from pg_locks as l
                           where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
