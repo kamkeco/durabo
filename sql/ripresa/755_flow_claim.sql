@@ -45,11 +45,15 @@ end $$;
 -- that still owes leaves every new token beside a debt. A transaction pays at most 100 debts this
 -- way (counted in ripresa.flow_paid, local to it, as 600_notify.sql keeps its wake marks): past
 -- them, a limit that still owes leaves the task not taken, and tick's flow job pays the rest
--- (flow_pay_debts), so a claim's cost doesn't follow the debt (review N3). Returns 0 when it holds
--- every slot it needs; a limit's id when that limit has no token it can lock, and the caller parks
--- the task as held by it (the tokens locked so far stay as they are); -1 when a key's limit is
--- being created or changed, or its transaction paid its 100 debts, and the caller leaves the task
--- ready. Every statement is an index probe, with LIMIT only as the constant 1 (200_claim.sql).
+-- (flow_pay_debts), so a claim's cost doesn't follow the debt (review N3). A limit that owes only
+-- rows other transactions hold, frees or claims paying them, which may still roll back, has no
+-- token to give either: the slots in use may be at the limit (FlowSlots!NoGrantAtLimit, review
+-- N2). Returns 0 when it holds every slot it needs; a limit's id when that limit has no token it
+-- can lock, or owes rows it can't lock, and the caller parks the task as held by it (the tokens
+-- locked so far stay as they are) for the next free or tick's flow job to admit; -1 when a key's
+-- limit is being created or changed, or its transaction paid its 100 debts, and the caller leaves
+-- the task ready. Every statement is an index probe, with LIMIT only as the constant 1
+-- (200_claim.sql).
 create function ripresa.flow_claim(
   p_task_id uuid, p_epoch bigint, p_queue text, p_own boolean, p_per_key boolean, p_key text,
   p_held boolean, p_now timestamptz)
@@ -62,6 +66,7 @@ declare
   v_id bigint;
   v_slot bigint;
   v_owed bigint;
+  v_debt boolean;
   v_paid int;
   r record;
 begin
@@ -93,11 +98,13 @@ begin
       v_slots := v_slots || 0::bigint;
     else
       loop
-        -- Its 100 debts paid, the transaction leaves a limit that still owes without locking
-        -- any of its rows.
-        v_paid := coalesce(v_paid, nullif(current_setting('ripresa.flow_paid', true), '')::int, 0);
-        if v_paid >= 100 then
-          if exists (select 1 from ripresa.flow_owed as o where o.key_id = v_limits[i]) then
+        -- Whether the limit owes, rows other transactions hold included.
+        v_debt := exists (select 1 from ripresa.flow_owed as o where o.key_id = v_limits[i]);
+        -- Its 100 debts paid, the transaction leaves a limit that still owes without locking any
+        -- of its rows.
+        if v_debt then
+          v_paid := coalesce(v_paid, nullif(current_setting('ripresa.flow_paid', true), '')::int, 0);
+          if v_paid >= 100 then
             return -1;
           end if;
         end if;
@@ -106,9 +113,12 @@ begin
         if not found then
           return v_limits[i];
         end if;
+        exit when not v_debt;
         select o.slot into v_owed from ripresa.flow_owed as o
         where o.key_id = v_limits[i] limit 1 for update skip locked;
-        exit when not found;
+        if not found then
+          return v_limits[i];
+        end if;
         delete from ripresa.flow_free as f where f.key_id = v_limits[i] and f.slot = v_slot;
         delete from ripresa.flow_owed as o where o.key_id = v_limits[i] and o.slot = v_owed;
         v_paid := v_paid + 1;

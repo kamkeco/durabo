@@ -119,10 +119,16 @@ checks=(
   "FlowSlotsChanges        FlowSlots    pass"
   "FlowSlotsChanges        FlowSlots    reach:NeverPaidAtClaim"
   "FlowSlotsChanges        FlowSlots    reach:NeverOrphanToken"
+  "FlowSlotsChanges        FlowSlots    reach:NeverParkedOnHeldDebt"
+  "FlowSlotsChanges        FlowSlots    reach:NeverPaidByJob"
   "FlowSlotsChangesRetain  FlowSlots    pass"
   "FlowSlotsChangesRetain  FlowSlots    reach:NeverKeptPastRemoval"
   "FlowSlotsRemoveHolders  FlowSlots    NoWorkerWaitsOnPutQueue"
   "FlowSlotsIgnoreOwed     FlowSlots    NoGrantAtLimit"
+  "FlowSlotsFreeAborts     FlowSlots    pass"
+  "FlowSlotsFreeAborts     FlowSlots    reach:NeverPayAborted"
+  "FlowSlotsFreeAborts     FlowSlots    reach:NeverParkedOnHeldDebt"
+  "FlowSlotsIgnoreLocked   FlowSlots    NoGrantAtLimit"
 )
 
 die() { echo "check-tla: $*" >&2; exit 2; }

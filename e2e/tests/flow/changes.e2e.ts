@@ -177,6 +177,39 @@ test.describe('limit changes', () => {
     expect(ids).toHaveLength(6);
   });
 
+  test('a claim parks while a free holds the only owed row, so a free that rolls back leaves no task running past the lowered limit (review N2, i.sh R)', async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running: 3 });
+    const ids = await enqueueKeyed(e, 5, null);
+    const [t1, t2, t3] = await e.claim('q', { limit: 3 });
+    await e.putQueue('q', { max_running: 2 });
+    const k = await keyId(e, null);
+    expect(await limitRows(e, k)).toEqual({ free: 0, held: 3, owed: 1 });
+    // F pays the debt with T1's slot and stays open; T2's free finds no owed row it can lock and
+    // returns its slot as a token.
+    const freer = await Engine.open(db);
+    await freer.client.query('begin');
+    expect(await freer.complete(lease(t1 as never))).toBe('ok');
+    expect(await e.complete(lease(t2 as never))).toBe('ok');
+    expect(await limitRows(e, k)).toEqual({ free: 1, held: 2, owed: 1 });
+    // Two tasks run under the limit of 2 until F commits: the claim parks both ready tasks instead
+    // of taking the token, without waiting for F.
+    await e.query("set lock_timeout = '500ms'");
+    expect(await e.claim('q', { limit: 1 })).toEqual([]);
+    expect(await states(e, ids.slice(3))).toEqual(['held', 'held']);
+    // F rolls back: T1 runs again, with T3, at the limit; the token and the debt pay each other.
+    await freer.client.query('rollback');
+    expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'q' and state = 'running'")).toEqual([{ n: 2 }]);
+    expect((await e.tick()).report.flow).toMatchObject({ paid: 1, admitted: 0 });
+    expect(await keyUse(e, null)).toEqual({ inUse: 2, held: 2, owed: 0, max: 2 });
+    expect(await i7Violations(e.client)).toEqual({});
+    // T1's end frees a slot for a held task.
+    expect(await e.complete(lease(t1 as never))).toBe('ok');
+    expect(await e.claim('q', { limit: 10 })).toHaveLength(1);
+    expect(await keyUse(e, null)).toEqual({ inUse: 2, held: 1, owed: 0, max: 2 });
+    expect(t3).toBeDefined();
+  });
+
   test('a slot kept under keep_slots stays kept, and owned, after the setting is turned off (review F8, e.sh)', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 1, keep_slots_per_key: true });
