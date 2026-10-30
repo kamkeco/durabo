@@ -21,13 +21,14 @@ interface ClaimCall {
   readonly more: boolean | null;
 }
 
+/** Logs every call: `rows` counts the tasks it returned, so a give-up's row without a task counts 0. */
 async function wrapClaim(db: TestDb, nowShift = '0'): Promise<void> {
   await db.query('create table public.claim_calls (n bigserial primary key, at timestamptz not null default clock_timestamp(), rows int not null, more boolean)');
   await db.query('alter function ripresa_v1.claim(uuid, text, jsonb, int, int) rename to claim_engine');
   await db.query(`create function ripresa_v1.claim(p_worker_id uuid, p_queue text, p_capabilities jsonb, p_limit int, p_lease_ms int)
     returns table (${COLUMNS}) language sql as $$
       with c as (select * from ripresa_v1.claim_engine(p_worker_id, p_queue, p_capabilities, p_limit, p_lease_ms)),
-      logged as (insert into public.claim_calls (rows, more) select count(*), bool_or(c.more) from c)
+      logged as (insert into public.claim_calls (rows, more) select count(c.task_id), bool_or(c.more) from c)
       select c.task_id, c.epoch, c.lease_token, c.lease_expires_at, c.queue, c.task, c.handler_version, c.payload,
         c.headers, c.failures, c.max_attempts, c.enqueued_at, c.parent_id, c.root_id, c.deadline_at,
         c.now - interval '${nowShift}', c.more
@@ -138,7 +139,7 @@ test.describe('python sdk: the claim', () => {
     expect(worker.output()).toMatch(new RegExp(`task ${id}: sleep 'sleep' at seq 0 is over \\(the engine says it woke at`));
   });
 
-  test('a claim that stopped early after locked heads (more) is made again at once; one that gives up with nothing waits as usual', { timeout: 60_000 }, async ({ db, python }) => {
+  test('a claim that stopped early after locked heads (more) is made again at once; one that then gives up with nothing taken (one row without a task) is made again after the give-up backoff', { timeout: 60_000 }, async ({ db, python }) => {
     await wrapClaim(db);
     await db.query(
       `select ripresa_v1.enqueue('work', 'pause', '{"secs": 60}', '{"max_attempts": 1}') from generate_series(1, 160)`,
@@ -148,19 +149,20 @@ test.describe('python sdk: the claim', () => {
     // Heads 4 to 153 in claim order are held; 1 to 3 and 154 on are free (as in claims/locked.e2e.ts).
     await holder.query(`select 1 from ripresa.tasks where id = any (array(
       select id from ripresa.tasks where state = 'ready' order by claim_rank, run_at, id offset 3 limit 150)) for update`);
-    // The poll loop: with wake-ups, the listener's check would see the locked heads and claim again
-    // after each back-off instead of waiting (wake.e2e.ts, the locked row's back-off).
-    await python.worker(['--queues', 'work', '--lease', '30', '--concurrency', '10', '--poll', '10', '--no-wake-ups']);
-    await waitUntil(async () => ((await calls(db)).length >= 2 ? true : undefined), 'two claims', { timeoutMs: 15_000, intervalMs: 50 });
-    const [first, second] = await calls(db);
-    if (first === undefined || second === undefined) throw new Error('two claims expected');
+    await python.worker(['--queues', 'work', '--lease', '30', '--concurrency', '10', '--poll', '10']);
+    await waitUntil(async () => ((await calls(db)).length >= 3 ? true : undefined), 'three claims', { timeoutMs: 15_000, intervalMs: 50 });
+    const [first, second, third] = await calls(db);
+    if (first === undefined || second === undefined || third === undefined) throw new Error('three claims expected');
     expect(first).toMatchObject({ rows: 3, more: true });
-    expect(second).toMatchObject({ rows: 0, more: null });
     // At once, not after the poll interval (10 s) or a freed slot.
-    expect(second.at.getTime() - first.at.getTime()).toBeLessThan(2_000);
-    // The second claim gave up before taking anything: no rows, so the SDK waits as usual.
-    await waitUntil(async () => ((await dbNow(db)).getTime() - second.at.getTime() >= 2_500 ? true : undefined), '2.5 s after the second claim', { timeoutMs: 10_000, intervalMs: 100 });
-    expect(await calls(db)).toHaveLength(2);
+    expect(msBetween(first, second)).toBeLessThan(2_000);
+    // The engine's claim stopped at its bound of 100 locked heads with nothing taken: one row
+    // without a task, saying more (STATUS, a claim reports work it couldn't take).
+    expect(second).toMatchObject({ rows: 0, more: true });
+    // The give-up backoff (STATUS): at least 10 ms on the database clock (a lower bound: a loaded
+    // machine only makes it longer), and long before the poll interval.
+    expect(msBetween(second, third)).toBeGreaterThanOrEqual(10);
+    expect(msBetween(second, third)).toBeLessThan(5_000);
     await holder.query('rollback');
   });
 
