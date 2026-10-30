@@ -1,0 +1,25 @@
+{
+  "scenario": "codec/non-finite-numbers",
+  "tasks": {
+    "t-nan": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-inf": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-minus-inf": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-nested-nan": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

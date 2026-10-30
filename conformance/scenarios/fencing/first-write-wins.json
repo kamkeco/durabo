@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/first-write-wins",
+  "title": "a step's checkpoint write that waits on the task's row lock behind another writer of its seq is answered exists, and the step's value is the stored one",
+  "description": "While the step's body is about to run, the suite takes the task's row lock and writes a checkpoint at the step's seq, as a concurrent writer would (review F12). The runner's put_checkpoint waits on that lock; once it is released, the engine answers exists with the stored value, the first write winning, and the SDK must carry on with that value, not its own.",
+  "guarantees": ["T2"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "12A" } },
+      { "op": "step", "name": "charge", "returns": 4200 },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "before_step", "op": 0, "attempt": 1 },
+    { "do": "lock_task", "task": "t1", "checkpoint": { "seq": 0, "kind": "step", "name": "reserve", "value": "{\"ok\": {\"seat\": \"1A\"}}" } },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_call", "runner": "A", "call": "put_checkpoint", "blocked": true },
+    { "do": "unlock_task" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "result": { "reserve": { "seat": "1A" }, "charge": 4200 },
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "seat": "1A" } }, "attempt": 1 },
+        { "seq": 1, "kind": "step", "name": "charge", "value": { "ok": 4200 }, "attempt": 1 }
+      ],
+      "effects": { "reserve": 1, "charge": 1 }
+    }
+  }
+}

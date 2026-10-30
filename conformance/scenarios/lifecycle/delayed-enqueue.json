@@ -1,0 +1,84 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "lifecycle/delayed-enqueue",
+  "title": "a delayed task waits for its run_at on the database clock, then runs",
+  "guarantees": [
+    "T11",
+    "T22"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "complete",
+        "result": "done"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": null,
+      "options": {
+        "delay_ms": 60000
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 59999
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "scheduled"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "result": "done",
+      "attempts": [
+        "succeeded"
+      ]
+    }
+  }
+}

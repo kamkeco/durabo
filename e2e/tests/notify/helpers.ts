@@ -5,6 +5,11 @@
 // the listener's own fence channel, committed later from another session, arrives after every
 // notification that transaction sent: `drain` pings, waits for the fence, and returns what came
 // before it. "Exactly one" and "none" are then exact, never a guess about timing.
+//
+// Producers notify a shard only while a worker of it is armed (wake arming, 600_notify.sql). A
+// Listener stands for an idle worker that sleeps armed on every wake channel it listens on: it
+// holds their arm keys, so producers notify it as they used to notify everyone. `arm: false`
+// listens without arming, to count what producers send when no worker is armed.
 
 import { randomBytes } from 'node:crypto';
 
@@ -16,6 +21,28 @@ import { waitUntil } from '../../support/wait.ts';
 export interface Note {
   channel: string;
   payload: string;
+}
+
+/** The shard of a wake channel (ripresa_wake_<shard>), or undefined for any other channel. */
+export function shardOf(channel: string): number | undefined {
+  const m = /^ripresa_wake_([0-9]+)$/.exec(channel);
+  return m ? Number(m[1]) : undefined;
+}
+
+/**
+ * Takes the arm key of each wake channel's shard, (lock_space(), 1000 + shard), on `client`'s
+ * session (session level, exclusive), as an armed worker holds it; false if another session holds
+ * one. Released when the session ends.
+ */
+export async function armShards(client: pg.Client, channels: Iterable<string>): Promise<boolean> {
+  const shards = [...channels].map(shardOf).filter((s): s is number => s !== undefined);
+  const row = (
+    await client.query<{ armed: boolean }>(
+      'select coalesce(bool_and(pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)), true) as armed from unnest($1::int[]) as s',
+      [shards],
+    )
+  ).rows[0];
+  return row?.armed ?? false;
 }
 
 interface Queryable {
@@ -30,10 +57,15 @@ export class Listener {
     client.on('notification', (n) => this.seen.push({ channel: n.channel, payload: n.payload ?? '' }));
   }
 
-  /** A session LISTENing on `channels` and its fence (each LISTEN commits at once). */
-  static async open(db: TestDb, channels: Iterable<string> = []): Promise<Listener> {
+  /**
+   * A session LISTENing on `channels` and its fence (each LISTEN commits at once), then armed on
+   * every wake channel among them unless `arm` is false.
+   */
+  static async open(db: TestDb, channels: Iterable<string> = [], { arm = true }: { arm?: boolean } = {}): Promise<Listener> {
     const listener = new Listener(await db.session());
-    await listener.listen([...channels, listener.fence]);
+    const list = [...channels];
+    await listener.listen([...list, listener.fence]);
+    if (arm && !(await armShards(listener.client, list))) throw new Error('another session holds a wake shard arm');
     return listener;
   }
 

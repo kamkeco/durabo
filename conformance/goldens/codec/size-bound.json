@@ -1,0 +1,95 @@
+{
+  "scenario": "codec/size-bound",
+  "tasks": {
+    "t-at": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": "<long text: 1048574 characters, sha256 53aadcc3a02c7c01d987d627f395fd468e480cca07ce01486c00d79f94018e7f>",
+      "result": "<long text: 1048574 characters, sha256 53aadcc3a02c7c01d987d627f395fd468e480cca07ce01486c00d79f94018e7f>",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"big","value":{"ok":"<long text: 1048566 characters, sha256 fad8bfddeb5d8faa7ff7f08cd2c77fdea60e4b7dce99b023de968af4ee8768d6>"},"attempt":1}
+      ],
+      "effects": [
+        {"step":"big","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":"<long text: 1048574 characters, sha256 53aadcc3a02c7c01d987d627f395fd468e480cca07ce01486c00d79f94018e7f>","queue":"q","task":"echo"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-at@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t-at@1","args":{"kind":"step","name":"big","seq":0,"value":{"ok":"<long text: 1048566 characters, sha256 fad8bfddeb5d8faa7ff7f08cd2c77fdea60e4b7dce99b023de968af4ee8768d6>"}},"result":"stored"},
+        {"call":"complete","lease":"t-at@1","args":{"result":"<long text: 1048574 characters, sha256 53aadcc3a02c7c01d987d627f395fd468e480cca07ce01486c00d79f94018e7f>"},"result":"ok"}
+      ]
+    },
+    "t-over": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    },
+    "t-step-over": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "payload": null,
+      "result": null,
+      "error": {"type":"value_profile"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → failed"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"type":"value_profile"}}
+      ],
+      "checkpoints": [],
+      "effects": [
+        {"step":"too-big","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"big-step"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-step-over@1"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t-step-over@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
+      ]
+    },
+    "t-result-over": {
+      "state": "failed",
+      "epoch": 1,
+      "failures": 1,
+      "payload": null,
+      "result": null,
+      "error": {"type":"value_profile"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → failed"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"type":"value_profile"}}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"big-result"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-result-over@1"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t-result-over@1","args":{"error":{"type":"value_profile"},"retryable":false},"result":"failed"}
+      ]
+    }
+  }
+}

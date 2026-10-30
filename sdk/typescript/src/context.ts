@@ -214,7 +214,7 @@ export class Context {
       races.push(new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           const err = new StepTimeoutError(`step attempt timed out after ${ms} ms`);
-          local.abort(err);
+          this.#run.track(() => local.abort(err)); // the signal's listeners are user code
           reject(err);
         }, ms);
       }));
@@ -236,7 +236,9 @@ export class Context {
     } finally {
       clearTimeout(timer);
       if (onAbort !== undefined) stop.removeEventListener('abort', onAbort);
-      local.abort(new Error('the step attempt is over'));
+      // Its listeners are user code, tracked: the function and the handler may both have settled by
+      // now, and nothing else of the run be running (re-review 5's follow-up).
+      this.#run.track(() => local.abort(new Error('the step attempt is over')));
       // Given up on while the run goes on (a timeout): it no longer keeps the lease alive (R4).
       if (work !== undefined && !settled && this.#run.halt === null) this.#run.givenUp(work);
     }

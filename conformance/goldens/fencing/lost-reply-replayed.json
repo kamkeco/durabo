@@ -1,0 +1,114 @@
+{
+  "scenario": "fencing/lost-reply-replayed",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"order":42},
+      "result": {"booked":true},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"12A"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"charge","value":{"ok":4200},"attempt":1}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1},
+        {"step":"charge","op":1,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"result":"stored"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"booked":true}},"result":"ok"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"booked":true}},"result":"ok"}
+      ]
+    },
+    "t2": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": "rested",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"cool-off","value":{"wake_at":"2030-01-01T00:01:00.000000Z"},"attempt":1},
+        {"seq":1,"kind":"step","name":"wake","value":{"ok":"awake"},"attempt":2}
+      ],
+      "effects": [
+        {"step":"wake","op":1,"attempt":2}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"nap"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":"suspended"},
+        {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t2@2"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t2@2","args":{"kind":"step","name":"wake","seq":1,"value":{"ok":"awake"}},"result":"stored"},
+        {"call":"complete","lease":"t2@2","args":{"result":"rested"},"result":"ok"}
+      ]
+    },
+    "t3": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": null,
+      "result": "paid",
+      "error": {"message":"insufficient funds","type":"card_declined"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"insufficient funds","type":"card_declined"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"flaky"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t3@1"},
+        {"call":"checkpoints"},
+        {"call":"fail","lease":"t3@1","args":{"error":{"message":"insufficient funds","type":"card_declined"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"fail","lease":"t3@1","args":{"error":{"message":"insufficient funds","type":"card_declined"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t3@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t3@2","args":{"result":"paid"},"result":"ok"}
+      ]
+    }
+  }
+}

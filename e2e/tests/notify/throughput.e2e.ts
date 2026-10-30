@@ -88,6 +88,9 @@ test(
       let received = 0;
       listener.on('notification', () => received++);
       await listener.query(`listen ${channel}`);
+      // An armed worker on the shard, so every "on" commit notifies, as before wake arming: the
+      // worst case. bench/wake.py measures arming itself.
+      await listener.query("select pg_try_advisory_lock(ripresa.lock_space(), ripresa.wake_arm_key(ripresa.wake_shard('bench')))");
       const mode = (on: boolean) => installer.query('select * from ripresa_v1.configure_notifications(null, $1)', [JSON.stringify({ wake: on })]);
 
       const lines: string[] = [`server: ${settings.rows.map((r) => `${r.name}=${r.setting}`).join(', ')}`];

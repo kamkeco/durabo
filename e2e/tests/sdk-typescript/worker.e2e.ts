@@ -1,9 +1,10 @@
 // The TypeScript SDK's worker loop: batch claims and slot refill, graceful shutdown, several queues,
-// tasks from SQL, cancellation, failures and their reports, the busy tick and idle waits.
+// tasks from SQL, cancellation, failures and their reports, the busy tick, idle waits and a claim's
+// give-up row.
 
-import { expect, test } from '../../fixtures/index.ts';
+import { expect } from '../../fixtures/index.ts';
 import { fakeNowEnv, setFakeNow } from '../../support/clock.ts';
-import { attempts, enqueue, fxSummary, taskRow, taskState, waitForEffect, wrapClaim } from './support.ts';
+import { attempts, enqueue, fxSummary, taskRow, taskState, test, waitForEffect, wrapClaim } from './support.ts';
 
 test.describe('typescript sdk: workers', () => {
   test('free slots are filled with one batch claim, and a freed slot is refilled at once', { timeout: 60_000 }, async ({ db, fx, typescript }) => {
@@ -11,7 +12,7 @@ test.describe('typescript sdk: workers', () => {
     const short = await enqueue(db, 'slots', 'hold', { ms: 1_500, name: 'short' }, { priority: 1 });
     // Each claimed row has its own fence time since the hot path: count the rows of each claim call.
     await wrapClaim(db, { log: 'public.claim_calls' });
-    await typescript.worker(['--queues', 'slots', '--concurrency', '2', '--poll', '5000', '--lease', '5000']);
+    await typescript.worker(['--queues', 'slots', '--concurrency', '2', '--poll', '5000', '--lease', '10000']);
     await waitForEffect(fx, long, 'long', { phase: 'start' });
     await waitForEffect(fx, short, 'short', { phase: 'start' });
     const calls = await db.query<{ n: number }>('select n from public.claim_calls where n > 0 order by at');
@@ -164,5 +165,36 @@ test.describe('typescript sdk: workers', () => {
     const worker = await typescript.worker(['--queues', 'basic', '--poll', '1000'], { env: { ...fakeNowEnv(at), RIPRESA_LOG_LEVEL: 'debug' } });
     await worker.waitForLine(/idle: next item due in 60000 ms \(database clock\); waiting 1000 ms/, { timeoutMs: 10_000 });
     expect(worker.output()).not.toMatch(/waiting 10 ms/);
+  });
+
+  test("a claim's give-up row runs nothing: the worker claims again after 10 ms, doubling to 1 s while it repeats", { timeout: 60_000 }, async ({ db, fx, typescript }) => {
+    // A claim that took nothing and stopped at its bound of heads it couldn't take returns one row
+    // whose task_id is null, with more true (STATUS, a claim reports work it couldn't take). The
+    // wrapper's first nine calls return that row. Polls are a minute apart: only the backoff claims.
+    const held = await enqueue(db, 'basic', 'cancellable', {});
+    await wrapClaim(db, { giveUp: 9 });
+    const worker = await typescript.worker(['--queues', 'basic', '--poll', '60000'], { env: { RIPRESA_LOG_LEVEL: 'debug' } });
+    await waitForEffect(fx, held, 'wait', { phase: 'start' });
+    const backoffs = (): number[] =>
+      [...worker.output().matchAll(/a claim gave up at its bound of heads it couldn't take; claiming again in (\d+) ms/g)].map((m) => Number(m[1]));
+    const repeats = [10, 20, 40, 80, 160, 320, 640, 1000, 1000];
+    expect(backoffs()).toEqual(repeats);
+    const calls = await db.query<{ n: number; gave_up: boolean; ms: number }>(
+      'select n, gave_up, (extract(epoch from at - min(at) over ()) * 1000)::float8 as ms from public.claim_calls order by at',
+    );
+    expect(calls.map((c) => [c.n, c.gave_up])).toEqual([...repeats.map(() => [1, true]), [1, false]]);
+    // The claim that took the task came after every backoff: a lower bound, which load can't break.
+    expect(calls[9]?.ms).toBeGreaterThanOrEqual(3_270 - 50);
+
+    // Once a claim has taken work, the backoff starts at 10 ms again.
+    const next = await enqueue(db, 'basic', 'add', { a: 1, b: 2 });
+    await db.query('truncate public.claim_calls'); // nine more calls give up
+    await db.query('select ripresa_v1.cancel($1)', [held]); // frees the worker's only slot
+    await expect.poll(() => taskState(db, next), { timeout: 30_000 }).toBe('succeeded');
+    expect(backoffs()).toEqual([...repeats, ...repeats]);
+    expect(await attempts(db, held)).toEqual([{ epoch: 1, outcome: 'cancelled' }]);
+    expect(await attempts(db, next)).toEqual([{ epoch: 1, outcome: 'succeeded' }]);
+    expect(worker.running).toBe(true);
+    expect(worker.output()).not.toMatch(/claim failed|task null/);
   });
 });

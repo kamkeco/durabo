@@ -1,0 +1,50 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "fencing/stale-renewal",
+  "title": "a renewal held until its lease has expired and been reaped is answered lost: the holder stops and sends nothing more for that attempt",
+  "description": "The recording proxy holds the holder's next renewal, a deterministic stale-renew gate (review F6), while the clock passes the lease and tick reaps it. Released, the renewal carries the old epoch and token and is answered lost; it revives nothing. The handler, blocked until its worker stops it, must stop then, and the safety audit fails any call the runner makes for that attempt after the answer. The next attempt replays the first step.",
+  "guarantees": ["T1", "T3", "T4"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "worker": { "lease_ms": 15000 },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "12A" } },
+      { "op": "block", "on_attempts": [1] },
+      { "op": "step", "name": "charge", "returns": 4200 },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "hold_call", "runner": "A", "call": "renew" },
+    { "do": "advance_clock", "ms": 15001 },
+    { "do": "tick" },
+    { "do": "release_call", "runner": "A" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "lease_lost" },
+    { "do": "advance_clock", "ms": 600000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "result": { "reserve": { "seat": "12A" }, "charge": 4200 },
+      "attempts": ["lost", "succeeded"],
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "seat": "12A" } }, "attempt": 1 },
+        { "seq": 1, "kind": "step", "name": "charge", "value": { "ok": 4200 }, "attempt": 2 }
+      ],
+      "effects": { "reserve": 1, "charge": 1 }
+    }
+  },
+  "compare": {
+    "ignore": {
+      "failures": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)",
+      "transitions": "a lost lease is charged to the recovery budget (losses), not to failures, and recovers with its own backoff (STATUS: the recovery budget, revised OI-14)"
+    }
+  }
+}
