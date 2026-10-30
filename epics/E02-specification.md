@@ -47,7 +47,9 @@ Write down what Ripresa guarantees before building it: the task state machine, t
 
 ## Done when
 
-- [ ] The state machine, invariants, failure model and SQL protocol are written and reviewed.
-- [ ] An ADR is accepted for each founding choice.
-- [ ] The TLA+ models check every invariant in CI with no violations, and each model has a deliberately broken variant that the checker catches.
-- [ ] The traceability table lists every guarantee, with the spec and model columns filled in.
+- [x] The state machine, invariants, failure model and SQL protocol are written and reviewed.
+- [x] An ADR is accepted for each founding choice.
+- [x] The TLA+ models check every invariant in CI with no violations, and each model has a deliberately broken variant that the checker catches.
+- [x] The traceability table lists every guarantee, with the spec and model columns filled in.
+
+Done on 2026-10-30: the spec merged after four reviews (4ae6d86), ADRs 0001 to 0008 are accepted, CI checks every TLA+ model in its own job with its broken variants, and since 001d62a the invariant catalog checks every test's database at teardown on PostgreSQL 15 to 18. Its E07 and E09 rows stay provisional until those epics' SDK and merge rounds revalidate them.
