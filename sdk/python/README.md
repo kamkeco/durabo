@@ -144,6 +144,17 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 - Control flow (`Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism`, `WorkerStopping`) are
   `BaseException` subclasses: `except Exception` can't swallow them, and after one has been raised
   every further durable call in that attempt raises it again without running anything.
+- **When the SDK's own database call fails inside a durable call** (a checkpoint write, a page of
+  history, a sleep; core contract, section 6, item 19). With no answer, past the worker's retries (a
+  lost connection, say), the record may be stored without the handler knowing: the attempt ends
+  without recording anything, as after a lost lease (`LeaseLost`), and once the lease expires the
+  task runs again and replays what was recorded. Refused with an SQLSTATE, nothing was written: the
+  error reaches the handler, and every later durable call of that attempt raises `RipresaError` at
+  once, so the handler can only return or raise, and the task's retry makes the call again. A
+  cancellation of the handler's own (`asyncio.timeout` or `wait_for` around `ctx.step` or
+  `ctx.transaction`) never interrupts a record write: it is delivered once the write has its answer,
+  and no durable call follows it either. To bound a step's time, give it a `timeout`: its failure is
+  recorded, and a replay raises it again.
 
 ## Workers
 

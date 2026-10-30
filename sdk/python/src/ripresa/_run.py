@@ -6,6 +6,14 @@ each is reserved synchronously when the call is made, before anything awaits, so
 calls' coroutines first run in (``asyncio.as_completed`` schedules them in any order) doesn't
 matter. A checkpoint at ``seq`` that holds another kind or name means the code diverged, and the
 task is quarantined with the difference.
+
+The engine calls a durable call makes (its history reads, its record writes) follow one rule when
+they fail past the worker's retries (core contract, section 6, item 19): with no answer, the
+history may hold an outcome the handler would never see, so the attempt ends without recording
+anything (``abandon``) and the error never reaches user code; refused with an SQLSTATE, nothing was
+written, the error reaches the handler, and no durable call may follow (``spend``). A record write
+runs to its end whatever cancels the handler's code meanwhile, and the cancellation is delivered
+once its outcome is known (``shielded``).
 """
 
 from __future__ import annotations
@@ -16,17 +24,18 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, NoReturn, Protocol, TypeVar, cast
 
 import psycopg
 from psycopg.types.json import Jsonb
-from psycopg_pool import AsyncConnectionPool, ConnectionPool
+from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from ._codec import JSON, debug_values, encode, parse_datetime
 from ._conn import log
+from ._dberrors import answerless
 from ._errors import (
     NONDETERMINISM,
     UNDECODABLE_CHECKPOINT,
@@ -40,17 +49,40 @@ from ._errors import (
     RipresaError,
     StepError,
     Suspended,
+    ValueProfileError,
     WorkerStopping,
 )
-from ._failure import bounded, clean_json, error_object, traceback_of
+from ._failure import bounded, clean_json, describe, error_object, traceback_of
 from ._lease import Lease, Work
 from ._sql import CHECKPOINTS, PUT_CHECKPOINT, QUARANTINE, SLEEP, TRANSACTION_CHECKPOINT, ClaimedTask, first
 from ._stepfail import survived
 from ._transaction import EngineDatabase
-from ._work import current
+from ._work import current, untracked
 
 wlog = log.getChild("worker")
 C = TypeVar("C")
+T = TypeVar("T")
+# How an engine call fails past the worker's retries: a database error, no connection, or the
+# value profile's error that call_async maps a 22023 (or an input-decoding error) to.
+_FAILED = (psycopg.Error, PoolTimeout, ValueProfileError)
+
+
+async def shielded(call: Coroutine[Any, Any, T]) -> tuple[T, asyncio.CancelledError | None]:
+    """Awaits ``call`` in a task of its own, to its end, whatever cancels the calling task meanwhile
+    (an engine call writing a record: core contract, section 6, item 19 (c)). Returns its result and
+    the cancellation that came meanwhile, if one did, for the caller to deliver once it knows the
+    outcome. The task isn't a piece of the attempt: the piece awaiting it can't end before it does,
+    and neither can the attempt."""
+    with untracked():
+        inner = asyncio.ensure_future(call)
+    cancelled: asyncio.CancelledError | None = None
+    while True:
+        try:
+            return await asyncio.shield(inner), cancelled
+        except asyncio.CancelledError as exc:
+            if inner.cancelled():  # the loop is closing: nothing is left to wait for
+                raise
+            cancelled = exc
 
 
 class Runtime(Protocol):
@@ -113,6 +145,9 @@ class Run:
         self._loaded_through = -1
         self._more = True
         self._report: tuple[BaseException, dict[str, JSON], str] | None = None
+        # A durable call reached the handler with no record of what the handler saw: why. No
+        # durable call may follow (``spend``).
+        self.spent: str | None = None
 
     @property
     def task_id(self) -> uuid.UUID:
@@ -178,12 +213,13 @@ class Run:
             raise exc
         self.check()
 
-    async def load(self, upto: int) -> None:
-        """Loads checkpoint pages until ``upto`` is covered or there are no more."""
+    async def load(self, upto: int, what: str = "the attempt", seq: int | None = None) -> None:
+        """Loads checkpoint pages until ``upto`` is covered or there are no more, for ``what`` (the
+        durable call at ``seq``, say: see ``read``)."""
         page = self.rt.checkpoint_page
         while self._more and self._loaded_through < upto:
             after = self._loaded_through
-            rows = await self.rt.fetch(CHECKPOINTS, (self.task_id, after, page), lease=self.lease)
+            rows = await self.read(CHECKPOINTS, (self.task_id, after, page), "checkpoints", what, seq)
             for row in rows:
                 seq = int(row["seq"])
                 self._checkpoints[seq] = Checkpoint(seq, row["kind"], row["name"], row["value"])
@@ -196,8 +232,10 @@ class Run:
         """Takes the next sequence number, synchronously, when a durable call is made: in program
         order, whenever its coroutine first runs. The call's arguments are checked before, so a
         refused call takes none. ``count`` consecutive numbers for a call that takes more (a step
-        with a reconcile function); returns the first. Safe from any thread."""
+        with a reconcile function); returns the first. None once the attempt is spent (``spend``).
+        Safe from any thread."""
         self.check()
+        self._check_spent()
         with self._seq_lock:
             seq = self.seq
             self.seq += count
@@ -213,11 +251,13 @@ class Run:
 
     async def lookup(self, seq: int, kind: str, name: str) -> Checkpoint | None:
         """Once the call reserved at ``seq`` runs: the checkpoint to replay, if there is one. The
-        failures the handler survived so far are checkpointed first."""
+        failures the handler survived so far are checkpointed first. A call reserved before the
+        attempt was spent runs nothing either (``spend``)."""
         self.check()
+        self._check_spent()
         await self.flush()
         if seq > self._loaded_through:
-            await self.load(seq)
+            await self.load(seq, f"{kind} {name!r}", seq)
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
         if found is not None and (found.kind != kind or found.name != name):
             await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
@@ -227,7 +267,7 @@ class Run:
         """The handler returned. If its history still holds operations it didn't replay (the code
         dropped them), it diverged from that history: quarantine instead of completing. Checkpoints
         are paged, so this looks one page ahead."""
-        await self.load(self.seq)
+        await self.load(self.seq, "the handler's return")
         later = sorted(seq for seq in self._checkpoints if seq >= self.seq)
         if later:
             found = self._checkpoints[later[0]]
@@ -377,22 +417,24 @@ class Run:
         """Writes the checkpoint for ``seq``; returns the value that won (the first write wins), in
         the form the engine stored it: jsonb's key order and number rendering (``-0.0`` is ``0.0``
         there), so the first run decodes exactly what a replay will. ``finishing``: see
-        ``finish_step``."""
+        ``finish_step``. A failure or a cancellation meanwhile: see ``write``."""
         self.check(ending=not finishing)
+        what = f"{kind} {name!r}"
+        params: tuple[Any, ...]
         if kind == "transaction":  # a failure a transactional step's handler survived, written alone
             call = "transaction_checkpoint"
             params = (*self.claimed.fence, seq, name, Jsonb(value), None)  # alone: no step transaction
-            rows = await self.rt.fetch(TRANSACTION_CHECKPOINT, params, lease=self.lease)
+            rows, cancelled = await self.write(TRANSACTION_CHECKPOINT, params, call, what, seq)
         else:
             call = "put_checkpoint"
-            rows = await self.rt.fetch(
-                PUT_CHECKPOINT, (*self.claimed.fence, seq, kind, name, Jsonb(value)), lease=self.lease
-            )
+            params = (*self.claimed.fence, seq, kind, name, Jsonb(value))
+            rows, cancelled = await self.write(PUT_CHECKPOINT, params, call, what, seq)
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status in ("stored", "exists"):
             if "value" not in row:
                 raise RipresaError(f"{call} answered {status!r} without the stored value")
+            self.deliver(cancelled, what, seq)
             return row["value"]
         if status == "conflict":
             await self.diverged(seq, kind, name, {"note": "another operation holds this seq"})
@@ -412,10 +454,22 @@ class Run:
         Other work of the attempt (a step not awaited, a task the handler started) is aborted and
         ends first, so none of it runs once another worker can resume the task. Returns only when
         the engine answers ``elapsed``: a replayed sleep whose wake time has come by its clock is
-        over, and the attempt goes on under its lease (the work aborted for it stays aborted)."""
+        over, and the attempt goes on under its lease (the work aborted for it stays aborted). A
+        failure or a cancellation meanwhile: see ``write``; when the attempt goes on after one, it
+        is renewed again, as after ``elapsed``."""
         await self.quiesce("it suspends", line)
         self.check()
-        rows = await self.rt.fetch(SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms), lease=self.lease)
+        what = f"sleep {name!r}"
+        try:
+            rows, cancelled = await self.write(
+                SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms), "sleep", what, seq
+            )
+        except ControlFlow:
+            raise
+        except BaseException:  # refused, or the handler's own cancellation: the attempt goes on
+            self.ending = None
+            self.lease.ending = None
+            raise
         row: Mapping[str, Any] = rows[0] if rows else {}
         status = row.get("status", first(row))
         if status == "elapsed":
@@ -423,6 +477,7 @@ class Run:
                            self.task_id, name, seq, row.get("wake_at"))  # fmt: skip
             self.ending = None
             self.lease.ending = None  # renewed again
+            self.deliver(cancelled, what, seq)
             return
         if status == "suspended":
             self.lease.let_go()  # the handler has a second to end
@@ -485,6 +540,89 @@ class Run:
         self.halt = exc
         raise exc
 
+    # -- engine calls of durable calls (core contract, section 6, item 19) -------------------------
+
+    async def _fetch(self, sql: Any, params: tuple[Any, ...]) -> tuple[list[dict[str, Any]], BaseException | None]:
+        """One lease-owned engine call, with the worker's retries: its rows, or how it failed."""
+        try:
+            return await self.rt.fetch(sql, params, lease=self.lease), None
+        except _FAILED as exc:
+            return [], exc
+
+    async def read(
+        self, sql: Any, params: tuple[Any, ...], call: str, what: str, seq: int | None
+    ) -> list[dict[str, Any]]:
+        """An engine call that reads for ``what`` (the durable call at ``seq``): its rows. A failure
+        is handled as ``failed`` says."""
+        rows, failure = await self._fetch(sql, params)
+        if failure is not None:
+            self.failed(failure, call, what, seq)
+        return rows
+
+    async def write(
+        self, sql: Any, params: tuple[Any, ...], call: str, what: str, seq: int
+    ) -> tuple[list[dict[str, Any]], asyncio.CancelledError | None]:
+        """An engine call that writes the record of ``what``, the durable call at ``seq`` (a
+        checkpoint, a sleep): its rows, and the cancellation that came while it ran, if one did,
+        which the caller delivers once it has read the answer (``deliver``). The call runs to its
+        end whatever cancels the calling code meanwhile (``shielded``), so its outcome is always
+        known: a cancellation can't leave a record the handler never hears of. A failure is handled
+        as ``failed`` says, the cancellation delivered in place of a refusal's error."""
+        (rows, failure), cancelled = await shielded(self._fetch(sql, params))
+        if failure is not None:
+            self.failed(failure, call, what, seq, cancelled)
+        return rows, cancelled
+
+    def failed(
+        self, failure: BaseException, call: str, what: str, seq: int | None, cancelled: BaseException | None = None
+    ) -> NoReturn:
+        """Engine call ``call`` for ``what`` failed past the worker's retries. With no answer
+        (``answerless``), it may have written what the handler would never see: the attempt ends
+        without recording anything (``abandon``), and the error never reaches user code. Refused with
+        an SQLSTATE on a session that goes on, it wrote nothing: the error is raised (or the
+        cancellation that came meanwhile), and no durable call may follow (``spend``)."""
+        at = f" at seq {seq}" if seq is not None else ""
+        if answerless(failure):
+            self.abandon(
+                f"{call} for {what}{at} failed with no answer ({describe(failure, limit=300)}), so the history may"
+                " hold an outcome the handler would never see"
+            )
+        self.spend(seq, what, f"{call} failed ({describe(failure, limit=300)}), leaving no record")
+        raise cancelled if cancelled is not None else failure
+
+    def deliver(self, cancelled: asyncio.CancelledError | None, what: str, seq: int) -> None:
+        """Raises the cancellation that came while the record of ``what`` was written, now that the
+        write's outcome is known. Unless the SDK itself is aborting this code (an attempt that ends,
+        is stopped or lost its lease: its durable calls raise anyway), the cancellation is the
+        handler's own (``asyncio.timeout`` around ``ctx.step``), and the history may hold an outcome
+        the handler won't see: no durable call may follow (``spend``)."""
+        if cancelled is None:
+            return
+        if self.halt is None and self.ending is None and self.lease.state() is None:
+            self.spend(seq, what, "the handler's own code cancelled it while its record was written")
+        raise cancelled
+
+    def spend(self, seq: int | None, what: str, why: str) -> None:
+        """A durable call reached the handler without a record of what the handler saw there (a
+        definite refusal, or its own cancellation delivered after the write), so a replay could take
+        another branch at it: every later durable call of the attempt fails at once, and the
+        handler can only return or raise; a retry of the task replays the call (section 6, item 19
+        (b)). The first reason stays."""
+        if self.spent is not None:
+            return
+        at = f" at seq {seq}" if seq is not None else ""
+        self.spent = f"{what}{at}: {why}"
+        self.lease.log(
+            logging.WARNING, "task %s: %s; this attempt makes no durable call after it", self.task_id, self.spent
+        )
+
+    def _check_spent(self) -> None:
+        if self.spent is not None:
+            raise RipresaError(
+                f"task {self.task_id}: {self.spent}, so this attempt can make no durable call after it: the handler"
+                " can return or raise, and a retry of the task replays that call"
+            )
+
     async def diverged(self, seq: int, kind: str, name: str, recorded: dict[str, Any]) -> NoReturn:
         """Nondeterminism: quarantine the task with the difference, then unwind. Diagnostics name
         the seq, kinds and names only: no checkpoint value, payload or result reaches the task's
@@ -528,7 +666,11 @@ class Run:
         self.lease.log(logging.ERROR, "task %s quarantined: %s", self.task_id, reason["message"])
         reason = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile, always
         await self.quiesce("it is quarantined", flush=False)
-        rows = await self.rt.fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason)), lease=self.lease)
+        # Every answer ends the attempt, so a cancellation meanwhile has nothing left to reach; a
+        # failure, whatever it is, leaves the quarantine unrecorded: the attempt ends without it.
+        (rows, failure), _ = await shielded(self._fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason))))
+        if failure is not None:
+            self.abandon(f"its quarantine couldn't be recorded ({describe(failure, limit=300)})")
         if first(rows[0] if rows else None) == "lease_lost":
             self.lose("quarantine")
         self.lease.let_go()

@@ -31,7 +31,7 @@ from ._lease import Work
 from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
 from ._stepfail import deliver, rebuild
-from ._transaction import transact, transact_sync
+from ._transaction import guarded, transact_sync
 from ._work import adopt, current, enter
 
 T = TypeVar("T")
@@ -401,7 +401,7 @@ class Context(_Base):
                 while True:
                     run.check()
                     try:
-                        stored = await transact(run, seq, name, fn, connection)
+                        stored = await guarded(run, seq, name, fn, connection)
                         break
                     except _NOT_RETRIED:
                         raise

@@ -16,6 +16,7 @@ from typing import Any
 import ripresa
 
 import tasks_diag  # noqa: F401 - registers its tasks on the app
+import tasks_faults
 import tasks_replay  # noqa: F401 - registers its tasks on the app
 import tasks_tx  # noqa: F401 - registers its tasks on the app
 import tasks_work  # noqa: F401 - registers its tasks on the app
@@ -78,8 +79,11 @@ def main() -> None:
     parser.add_argument("--hostile-log", default=None, help="a log handler raises on messages matching this")
     parser.add_argument("--slow-log", default=None, help="a log handler blocks on the first message matching this")
     parser.add_argument("--slow-log-secs", type=float, default=30.0)
+    parser.add_argument("--faults", action="store_true", help="the faults tasks_faults.py's tasks arm")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.faults:
+        tasks_faults.install()
     if args.hostile_log:
         logging.getLogger("ripresa").addHandler(_Hostile(args.hostile_log))
     if args.slow_log:

@@ -26,6 +26,10 @@ Serialization failures and deadlocks roll the transaction back; the SDK owns it,
 again, a few times, each time only after ``run.check()`` says the attempt may still act. A connection
 of the worker's pool found broken when the transaction begins (its server process ended while it
 was idle) has run nothing: the pool replaces it, and the try starts again on another one.
+
+An async handler's step runs in a task of its own (``guarded``): the handler's own cancellation
+(``asyncio.timeout`` around ``ctx.transaction``) reaches the step's function as usual, but once the
+checkpoint call is sent it waits until the transaction's outcome is known, and is delivered then.
 """
 
 from __future__ import annotations
@@ -49,6 +53,7 @@ from ._dberrors import TRANSIENT_RETRIES, backoff, db_message, transient, value_
 from ._errors import Quarantined, RipresaError, TransactionEnded, WrongDatabase
 from ._failure import describe
 from ._sql import CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
+from ._work import adopt, current
 
 if TYPE_CHECKING:
     from ._run import Run
@@ -88,6 +93,16 @@ class _InDoubt(Exception):
 
 class _Stale(Exception):
     """The connection was found broken when the transaction began: nothing ran on it."""
+
+
+class _Phase:
+    """Whether a try of the step is writing its record: from its checkpoint call until the
+    transaction's outcome is known (its COMMIT, or the probe after a COMMIT without an answer)."""
+
+    __slots__ = ("writing",)
+
+    def __init__(self) -> None:
+        self.writing = False
 
 
 def _engine_row(row: dict[str, Any] | None) -> EngineDatabase:
@@ -225,17 +240,50 @@ async def _probe(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[
 # -- async handlers --------------------------------------------------------------------------------
 
 
-async def transact(run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any) -> JSON:
+async def guarded(run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any) -> JSON:
+    """``transact`` in a task of its own, a piece of the attempt (the step's function runs in it).
+    A cancellation of the calling code (the handler's own ``asyncio.timeout``, say) reaches it at
+    once while the step's function runs or before, as it would in the calling task; once the try's
+    checkpoint call is sent, it waits until the transaction's outcome is known, then is delivered
+    in place of the step's result or failure (core contract, section 6, item 19 (c))."""
+    phase = _Phase()
+    inner = asyncio.ensure_future(transact(run, seq, name, fn, connection, phase))
+    adopt(inner, run.lease, current())  # a piece of the attempt, whatever the task factory is
+    cancelled: asyncio.CancelledError | None = None
+    stored: JSON = None
+    while True:
+        try:
+            stored = await asyncio.shield(inner)
+            break
+        except asyncio.CancelledError as exc:
+            if inner.cancelled():
+                raise
+            cancelled = exc
+            if not phase.writing:
+                inner.cancel()  # lands where the try waits now, before its checkpoint call
+        except Exception:
+            if cancelled is None:
+                raise
+            break  # the step failed meanwhile: the cancellation is delivered instead
+    run.deliver(cancelled, f"transaction {name!r}", seq)
+    return stored
+
+
+async def transact(
+    run: Run, seq: int, name: str, fn: Callable[[Any], Any], connection: Any, phase: _Phase | None = None
+) -> JSON:
     """One try of transactional step ``seq``: its stored envelope once committed, or found committed."""
     tries = stale = 0
+    phase = phase or _Phase()
     pool = await run.rt.transaction_pool() if connection is None else None
     while True:
+        phase.writing = False
         try:
             if pool is not None:
                 async with pool.connection() as conn:
-                    return await _attempt(run, seq, name, fn, conn)
+                    return await _attempt(run, seq, name, fn, conn, phase)
             await _check(run, connection)
-            return await _attempt(run, seq, name, fn, connection)
+            return await _attempt(run, seq, name, fn, connection, phase)
         except _Refused as refusal:
             return await refused(run, seq, name, refusal)
         except _InDoubt as doubt:
@@ -257,11 +305,12 @@ async def transact(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
         # 40001 or 40P01 rolled the transaction back. fn, user code, runs again only while the
         # attempt may still act (review 6, R6-5): checked outside the except block, so the database
         # error isn't attached to what it raises.
+        phase.writing = False
         await asyncio.sleep(backoff(tries))
         run.check()
 
 
-async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any) -> JSON:
+async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn: Any, phase: _Phase) -> JSON:
     begun = committing = False
     plain: JSON = None
     try:
@@ -278,6 +327,7 @@ async def _attempt(run: Run, seq: int, name: str, fn: Callable[[Any], Any], conn
                 raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask
             failed: BaseException | None = None
             row: dict[str, Any] | None = None
+            phase.writing = True  # until the outcome is known: see guarded
             try:
                 params = (*run.claimed.fence, seq, name, Jsonb({"ok": plain}), xact)
                 await cur.execute(TRANSACTION_CHECKPOINT, params)
