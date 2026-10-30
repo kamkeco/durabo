@@ -236,6 +236,7 @@ export class Worker implements Runtime {
         claimed = await this.#claim(free, start);
         backoff = 0;
       } catch (err) {
+        gaveUp = 0; // a failed claim says nothing about heads: the next give-up waits 10 ms again
         backoff = Math.min(Math.max(100, backoff * 2), 5000);
         this.logger.warn(`claim failed: ${describe(err, this.debugValues)}; retrying in ${(backoff / 1000).toFixed(1)} s`);
         await this.#wake.wait(backoff);
