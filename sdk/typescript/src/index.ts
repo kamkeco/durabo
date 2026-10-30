@@ -14,7 +14,7 @@ export {
   type SleepOptions, type StepCall, type StepOptions, type StepRetry, type StoredError, type TimedOut, type WaitOptions,
 } from './context.ts';
 export type {
-  FireTime, OccurrenceOptions, ScheduleChange, ScheduleDefinition, ScheduleInfo, SchedulePolicies, ScheduleStatus, ScheduleTiming,
+  FireTime, OccurrenceOptions, ScheduleChange, ScheduleDefinition, ScheduleInfo, SchedulePolicies, ScheduleSpec, ScheduleStatus, ScheduleTiming,
 } from './schedules.ts';
 export { registerError } from './step-errors.ts';
 export {

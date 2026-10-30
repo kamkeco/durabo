@@ -201,8 +201,10 @@ data; the SDK never does.
   occurrences stay.
 - `app.schedule(name)` (or null) and `app.schedules(owner?)`: `{ name, owner, state, spec, nextFireAt,
   pendingFireAt, lastFireAt, lastTaskId, fired, overlapped, dropped, missedThrough, handledThrough,
-  error, createdAt, updatedAt }`, `spec` being the stored definition, normalized, in the engine's
-  snake_case.
+  error, createdAt, updatedAt }`. `spec` (a `ScheduleSpec`) is the stored definition, normalized with
+  every default, in the shape `putSchedule` takes: camelCase, the task by its name with its `queue`,
+  and the payload as stored (through the task's codec, if it has one). Passed back to `putSchedule`
+  (to copy a schedule, or to compare it with the one you'd declare), it's `unchanged`.
 - `app.previewSchedule({ cron | everyMs, anchor?, timeZone?, ... }, { count?, after? })` and
   `app.nextFireTimes(name, count?)`: `[{ fireAt, localTime }]`, `localTime` in the schedule's zone
   with its offset at that instant.

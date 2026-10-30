@@ -15,13 +15,14 @@ test.describe('typescript sdk: schedules (E10)', () => {
     expect(r.created).toMatchObject({ name: 'nightly', status: 'created', nextFireAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT0[12]:00:00\.000Z$/) });
     expect(r.unchanged).toMatchObject({ name: 'nightly', status: 'unchanged' });
     expect(r.updated).toMatchObject({ name: 'nightly', status: 'updated' });
-    // schedule: the definition as stored, normalized, with the task definition's queue and version.
-    expect(r.info).toMatchObject({
-      state: 'active',
-      owner: null,
-      fired: 0,
-      spec: { cron: '0 3 * * *', time_zone: 'Europe/Berlin', task: 'add', queue: 'basic', payload: { a: 2, b: 2 }, options: { priority: 5, handler_version: 1 }, missed: 'latest', overlap: 'allow' },
-    });
+    // schedule: the definition as stored, normalized, with the task definition's queue and version,
+    // in putSchedule's shape (camelCase, the task by its name): passed back, it's unchanged.
+    const spec = { cron: '0 3 * * *', timeZone: 'Europe/Berlin', task: 'add', queue: 'basic', payload: { a: 2, b: 2 }, options: { priority: 5, handlerVersion: 1 }, missed: 'latest', graceMs: 60_000, overlap: 'allow' };
+    expect(r.info).toMatchObject({ state: 'active', owner: null, fired: 0, spec });
+    expect((r.info as { spec: Record<string, unknown> }).spec).toEqual(spec);
+    expect(r.roundTrip).toMatchObject({ name: 'nightly', status: 'unchanged' });
+    expect(r.copied).toMatchObject({ name: 'nightly_copy', status: 'created' });
+    expect([r.copySpec, r.listedSpec]).toEqual([spec, spec]);
     expect(r.missing).toBeNull();
 
     // previewSchedule: the engine's fire times, through New York's spring-forward gap.

@@ -286,6 +286,14 @@ async function schedules(): Promise<void> {
   r.updated = await app.putSchedule('nightly', { ...nightly, payload: { a: 2, b: 2 }, options: { priority: 5 } });
   const info = await app.schedule('nightly');
   r.info = info === null ? null : { state: info.state, owner: info.owner, spec: info.spec, fired: info.fired, next: info.nextFireAt };
+  if (info !== null) {
+    // The stored spec is putSchedule's shape: passed back, unchanged; copied, the same spec.
+    r.roundTrip = await app.putSchedule('nightly', info.spec);
+    r.copied = await app.putSchedule('nightly_copy', info.spec);
+    r.copySpec = (await app.schedule('nightly_copy'))?.spec ?? null;
+    r.listedSpec = (await app.schedules()).find((s) => s.name === 'nightly')?.spec ?? null;
+    await app.deleteSchedule('nightly_copy');
+  }
   r.missing = await app.schedule('nope');
   r.preview = times(await app.previewSchedule({ cron: '30 2 * * *', timeZone: 'America/New_York' }, { count: 3, after: '2030-03-09T00:00:00Z' }));
   r.next = times(await app.nextFireTimes('nightly', 2));

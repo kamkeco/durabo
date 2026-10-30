@@ -33,6 +33,16 @@ async function next(ctx: Context, topic: string, options: ReceiveOptions): Promi
   return got.outcome === 'timeout' ? '' : got.value;
 }
 
+// Review 7's S3: a stored schedule's spec is putSchedule's shape, camelCase and typed.
+export async function copySchedule(from: string, to: string): Promise<string | null> {
+  const info = await app.schedule(from);
+  if (info === null) return null;
+  const zone: string | undefined = info.spec.timeZone;
+  // @ts-expect-error: the spec is camelCase
+  void info.spec.time_zone;
+  return `${zone ?? 'UTC'} ${(await app.putSchedule(to, info.spec)).status}`;
+}
+
 export const fanIn = app.task<{ n: number }, number>('types_fan_in', { queue: 'types' }, async (ctx, p) => {
   const children = [await ctx.spawn(double, { n: p.n }), await ctx.spawn(double, { n: p.n + 1 })] as const;
 

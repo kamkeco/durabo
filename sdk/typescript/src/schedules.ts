@@ -62,12 +62,24 @@ export interface FireTime {
   readonly localTime: string;
 }
 
-/** What the engine knows about a schedule. `spec` is the definition as stored, normalized, in snake_case. */
+/**
+ * A schedule's definition as the engine stored it, normalized with every default, in the shape
+ * putSchedule takes: the task by its name, with its queue, and the payload as stored (already
+ * through the task's codec, if it has one). Passed back to putSchedule, it's `unchanged`.
+ */
+export type ScheduleSpec = ScheduleTiming & SchedulePolicies & {
+  readonly task: string;
+  readonly queue: string;
+  readonly payload: unknown;
+  readonly options?: OccurrenceOptions;
+};
+
+/** What the engine knows about a schedule. `spec` is the definition as stored (see ScheduleSpec). */
 export interface ScheduleInfo {
   readonly name: string;
   readonly owner: string | null;
   readonly state: 'active' | 'paused' | 'quarantined';
-  readonly spec: Readonly<Record<string, unknown>>;
+  readonly spec: ScheduleSpec;
   readonly nextFireAt: Date | null;
   /** A waiting occurrence's fire time (`overlap: 'queue_one'`). */
   readonly pendingFireAt: Date | null;
@@ -138,13 +150,74 @@ export function fireTime(row: Record<string, unknown>): FireTime {
   return { fireAt: row.fire_at as Date, localTime: String(row.local_time) };
 }
 
+type Json = Record<string, unknown>;
+
+const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value);
+
+/** Copies `from[key]` to `to[as]` when it has the type the engine stores (`typeof`). */
+function copy(to: Json, as: string, from: Json, key: string, type: 'string' | 'number'): void {
+  const value = from[key];
+  if (typeof value === type) to[as] = value;
+}
+
+/** A stored retry policy (`ripresa.check_retry`'s form) as putSchedule takes it. */
+function retryPolicy(stored: Json): RetryPolicy | undefined {
+  const out: Json = { kind: stored.kind };
+  if (stored.kind === 'fixed') copy(out, 'delayMs', stored, 'delay_ms', 'number');
+  else if (stored.kind === 'exponential') {
+    copy(out, 'baseMs', stored, 'base_ms', 'number');
+    copy(out, 'factor', stored, 'factor', 'number');
+    copy(out, 'maxMs', stored, 'max_ms', 'number');
+    copy(out, 'jitter', stored, 'jitter', 'number');
+  } else if (stored.kind !== 'none') return undefined;
+  return out as unknown as RetryPolicy;
+}
+
+/** The stored spec (snake_case jsonb) in putSchedule's shape: the inverse of scheduleSpec. */
+export function storedSpec(stored: unknown): ScheduleSpec {
+  const s = isObject(stored) ? stored : {};
+  const out: Json = {};
+  copy(out, 'cron', s, 'cron', 'string');
+  copy(out, 'everyMs', s, 'every_ms', 'number');
+  copy(out, 'anchor', s, 'anchor', 'string');
+  copy(out, 'timeZone', s, 'time_zone', 'string');
+  out.task = typeof s.task === 'string' ? s.task : '';
+  out.queue = typeof s.queue === 'string' ? s.queue : '';
+  out.payload = s.payload ?? null;
+  copy(out, 'missed', s, 'missed', 'string');
+  copy(out, 'catchUpMax', s, 'catch_up_max', 'number');
+  copy(out, 'graceMs', s, 'grace_ms', 'number');
+  copy(out, 'overlap', s, 'overlap', 'string');
+  if (isObject(s.options)) {
+    const o = s.options;
+    const options: Json = {};
+    copy(options, 'priority', o, 'priority', 'number');
+    copy(options, 'maxAttempts', o, 'max_attempts', 'number');
+    if (isObject(o.retry)) {
+      const retry = retryPolicy(o.retry);
+      if (retry !== undefined) options.retry = retry;
+    }
+    copy(options, 'handlerVersion', o, 'handler_version', 'number');
+    if (isObject(o.headers)) options.headers = { ...o.headers };
+    if (isObject(o.deadlines)) {
+      const deadlines: Json = {};
+      copy(deadlines, 'startMs', o.deadlines, 'start_ms', 'number');
+      copy(deadlines, 'runMs', o.deadlines, 'run_ms', 'number');
+      copy(deadlines, 'progressMs', o.deadlines, 'progress_ms', 'number');
+      copy(deadlines, 'totalMs', o.deadlines, 'total_ms', 'number');
+      options.deadlines = deadlines;
+    }
+    out.options = options;
+  }
+  return out as unknown as ScheduleSpec;
+}
+
 export function scheduleInfo(row: Record<string, unknown>): ScheduleInfo {
-  const spec = row.spec;
   return {
     name: String(row.name),
     owner: row.owner == null ? null : String(row.owner),
     state: row.state as ScheduleInfo['state'],
-    spec: typeof spec === 'object' && spec !== null ? (spec as Record<string, unknown>) : {},
+    spec: storedSpec(row.spec),
     nextFireAt: date(row.next_fire_at),
     pendingFireAt: date(row.pending_fire_at),
     lastFireAt: date(row.last_fire_at),
