@@ -1,0 +1,256 @@
+-- Migrations (E17), the engine's half: the records, the step vocabulary and checksums.
+-- Contract: docs/design/core-contract.md, "Upgrades and history (E17)". ADR 0009.
+--
+-- The engine decides and a thin client executes. A bundle, JSON shipped byte for byte in every
+-- SDK and the CLI, lists migrations, each a list of steps. 971 takes the migration lock, 972
+-- registers a bundle, 973 hands the client one statement at a time and records what the client
+-- reports, and 974 ends every migration as 990 ends every install, and records the install itself.
+-- The engine never runs SQL text it is given: only the client runs statements, as the owner, so
+-- ADR 0002 and check-sql stand. Postconditions and estimates are a fixed vocabulary, read from the
+-- catalogs with static SQL.
+--
+-- On an install from before these files (ADR 0009, "Adopting an install from before E17"), 970 to
+-- 974 run on their own, as the owner, in one transaction: they record nothing then, and the
+-- client's migrate_adopt checks that install and records it.
+
+-- The role that owns Ripresa's schemas: the only role that installs and migrates.
+create function ripresa.migration_owner() returns name
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+  select r.rolname from pg_namespace as n join pg_roles as r on r.oid = n.nspowner where n.nspname = 'ripresa'
+$$;
+
+-- Every migrate_* function starts here (review F12): only the owner migrates, logged in as it or
+-- after SET ROLE, since an object another role creates would break configure_grants.
+create function ripresa.migration_owner_check() returns void
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if current_user is distinct from ripresa.migration_owner() then
+    raise exception using errcode = '42501',
+      message = format('migrations: only the owner of Ripresa''s schemas (%s) migrates; connected as %s',
+                       ripresa.migration_owner(), current_user);
+  end if;
+end $$;
+
+do $$ begin perform ripresa.migration_owner_check(); end $$;
+
+-- One row per migration this database has: recorded by the install that created it (install),
+-- by migrate_adopt for an install from before E17 (adopt), or registered from a bundle (load).
+create table ripresa.migrations (
+  version int primary key check (version >= 1),
+  name text not null,
+  checksum text not null check (checksum ~ '^[0-9a-f]{64}$'),
+  steps int not null check (steps >= 0),
+  recorded_by text not null check (recorded_by in ('install', 'adopt', 'load')),
+  registered_at timestamptz not null,
+  applied_at timestamptz,
+  check ((recorded_by = 'load') or (steps = 0 and applied_at is not null))
+);
+
+-- The steps of every migration registered from a bundle, and their progress. A step's members are
+-- the bundle's (contract, "The bundle"); started_at to last_error are the engine's.
+create table ripresa.migration_steps (
+  version int not null references ripresa.migrations (version),
+  step int not null check (step >= 1),
+  kind text not null check (kind in ('tx', 'batch', 'check', 'nontx')),
+  statement text not null,
+  verify jsonb,
+  cleanup text,
+  cleanup_effect text check (cleanup_effect in ('undoes', 'completes')),
+  cleanup_if jsonb,
+  message text,
+  locks text not null,
+  lock_budget_ms int not null check (lock_budget_ms between 0 and 60000),
+  timeout_ms int not null check (timeout_ms between 1 and 86400000),
+  estimate jsonb,
+  -- Set by migrate_started before a nontx statement runs, and cleared only by migrate_cleaned
+  -- after a cleanup that undoes the step: a started step that isn't done was interrupted.
+  started_at timestamptz,
+  attempts int not null default 0,
+  cleanups int not null default 0,
+  done_at timestamptz,
+  last_error text,
+  primary key (version, step),
+  check ((kind = 'nontx') = (cleanup is not null and cleanup_effect is not null and verify is not null)),
+  check (kind = 'nontx' or (started_at is null and cleanup_if is null)),
+  check (kind = 'check' or message is null)
+);
+
+-- Lock modes as pg_locks names them, weakest first.
+create function ripresa.migration_lock_modes() returns text[]
+language sql immutable parallel safe
+as $$
+  select array['AccessShareLock', 'RowShareLock', 'RowExclusiveLock', 'ShareUpdateExclusiveLock',
+               'ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock']
+$$;
+
+-- Whether a lock mode conflicts with RowExclusiveLock, which every enqueue, claim and transition
+-- takes: a step taking one runs under lock_timeout = its lock budget. The others (building or
+-- dropping an index concurrently, DETACH ... CONCURRENTLY's first phase) let writes through and
+-- wait for older transactions on purpose, so they run without one, bounded by statement_timeout.
+create function ripresa.migration_blocks_writes(p_locks text) returns boolean
+language sql immutable parallel safe
+as $$
+  select p_locks = any (array['ShareLock', 'ShareRowExclusiveLock', 'ExclusiveLock', 'AccessExclusiveLock'])
+$$;
+
+-- Whether a name is schema-qualified in one of Ripresa's two schemas: conditions and estimates
+-- never resolve a name through search_path (review F12), and never look outside Ripresa.
+create function ripresa.migration_name_ok(p_name jsonb) returns boolean
+language sql immutable parallel safe
+as $$
+  select jsonb_typeof(p_name) is not distinct from 'string'
+     and (p_name #>> '{}') ~ '^(ripresa|ripresa_v1)\.[a-z_][a-z0-9_]{0,62}$'
+$$;
+
+-- The relation a valid name names, or null.
+create function ripresa.migration_relation(p_name text) returns oid
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+  select c.oid
+  from regexp_match(p_name, '^([^.]+)\.(.+)$') as m (part)
+  join pg_namespace as n on n.nspname = m.part[1]
+  join pg_class as c on c.relnamespace = n.oid and c.relname = m.part[2]
+$$;
+
+-- What is wrong with a condition, or null. A condition is an object with one key:
+--   {"relation": "s.name"}, {"no_relation": "s.name"}    a table, index, view or sequence exists, or not
+--   {"index_valid": "s.index"}, {"no_index": "s.index"}  an index exists and is valid and ready, or none exists
+--   {"column": ["s.table", "col"]}, {"no_column": [...]}  a column exists, or not
+--   {"function": "s.name(argtypes)"}, {"no_function": ...} a function exists, or not; argtypes as
+--                                                        ripresa.signature_of writes them
+--   {"detached": ["s.parent", "s.child"]}                child isn't a partition of parent (any longer)
+--   {"detach_pending": ["s.parent", "s.child"]}          child's DETACH ... CONCURRENTLY began and wasn't finished
+-- Every name is schema-qualified, in ripresa or ripresa_v1.
+create function ripresa.migration_condition_problem(p_condition jsonb) returns text
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_key text;
+  v_arg jsonb;
+begin
+  if jsonb_typeof(p_condition) is distinct from 'object' or (select count(*) from jsonb_object_keys(p_condition)) <> 1 then
+    return 'a condition is an object with one key';
+  end if;
+  v_key := (select k from jsonb_object_keys(p_condition) as k);
+  v_arg := p_condition -> v_key;
+  if v_key in ('relation', 'no_relation', 'index_valid', 'no_index') then
+    if not ripresa.migration_name_ok(v_arg) then
+      return format('%s: a relation named schema.name, in ripresa or ripresa_v1', v_key);
+    end if;
+  elsif v_key in ('column', 'no_column') then
+    if jsonb_typeof(v_arg) is distinct from 'array' or jsonb_array_length(v_arg) <> 2
+       or not ripresa.migration_name_ok(v_arg -> 0)
+       or jsonb_typeof(v_arg -> 1) is distinct from 'string' or (v_arg ->> 1) !~ '^[a-z_][a-z0-9_]{0,62}$' then
+      return format('%s: ["schema.table", "column"], in ripresa or ripresa_v1', v_key);
+    end if;
+  elsif v_key in ('detached', 'detach_pending') then
+    if jsonb_typeof(v_arg) is distinct from 'array' or jsonb_array_length(v_arg) <> 2
+       or not ripresa.migration_name_ok(v_arg -> 0) or not ripresa.migration_name_ok(v_arg -> 1) then
+      return format('%s: ["schema.parent", "schema.partition"], in ripresa or ripresa_v1', v_key);
+    end if;
+  elsif v_key in ('function', 'no_function') then
+    if jsonb_typeof(v_arg) is distinct from 'string'
+       or (v_arg #>> '{}') !~ '^(ripresa|ripresa_v1)\.[a-z_][a-z0-9_]{0,62}\([a-z0-9_ ,."\[\]]*\)$' then
+      return format('%s: "schema.name(argtypes)", in ripresa or ripresa_v1', v_key);
+    end if;
+  else
+    return format('unknown condition %s', v_key);
+  end if;
+  return null;
+end $$;
+
+-- Whether a valid condition holds, from the catalogs.
+create function ripresa.migration_condition_holds(p_condition jsonb) returns boolean
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_key text := (select k from jsonb_object_keys(p_condition) as k limit 1);
+  v_arg jsonb := p_condition -> v_key;
+  v_text text := v_arg #>> '{}';
+  -- A function's schema, its signature and its name.
+  v_fn text[] := regexp_match(v_text, '^([^.]+)\.(([^(]+)\(.*\))$');
+begin
+  case v_key
+  when 'relation' then
+    return ripresa.migration_relation(v_text) is not null;
+  when 'no_relation', 'no_index' then
+    return ripresa.migration_relation(v_text) is null;
+  when 'index_valid' then
+    return coalesce((select i.indisvalid and i.indisready from pg_index as i
+                     where i.indexrelid = ripresa.migration_relation(v_text)), false);
+  when 'column', 'no_column' then
+    return (v_key = 'column') = exists (
+      select 1 from pg_attribute as a
+      where a.attrelid = ripresa.migration_relation(v_arg ->> 0) and a.attname = (v_arg ->> 1)
+        and a.attnum > 0 and not a.attisdropped);
+  when 'function', 'no_function' then
+    return (v_key = 'function') = exists (
+      select 1 from pg_proc as p join pg_namespace as n on n.oid = p.pronamespace
+      where n.nspname = v_fn[1] and p.proname = v_fn[3] and ripresa.signature_of(p.oid) = v_fn[2]);
+  when 'detached' then
+    return not exists (select 1 from pg_inherits as i
+                       where i.inhparent = ripresa.migration_relation(v_arg ->> 0)
+                         and i.inhrelid = ripresa.migration_relation(v_arg ->> 1));
+  when 'detach_pending' then
+    return exists (select 1 from pg_inherits as i
+                   where i.inhparent = ripresa.migration_relation(v_arg ->> 0)
+                     and i.inhrelid = ripresa.migration_relation(v_arg ->> 1) and i.inhdetachpending);
+  else
+    raise exception using errcode = '22023', message = format('migrations: unknown condition %s', v_key);
+  end case;
+end $$;
+
+-- Whether a jsonb value is an integer from p_min to p_max.
+create function ripresa.migration_int_ok(p_value jsonb, p_min bigint, p_max bigint) returns boolean
+language sql immutable parallel safe
+as $$
+  select jsonb_typeof(p_value) is not distinct from 'number'
+     and (p_value #>> '{}')::numeric = trunc((p_value #>> '{}')::numeric)
+     and (p_value #>> '{}')::numeric between p_min and p_max
+$$;
+
+-- What is wrong with an estimate, or null: {"rows_of": "s.table", "us_per_row": n, "fixed_ms": n},
+-- every key optional.
+create function ripresa.migration_estimate_problem(p_estimate jsonb) returns text
+language sql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+  select case
+    when jsonb_typeof(p_estimate) is distinct from 'object'
+         or exists (select 1 from jsonb_object_keys(p_estimate) as k where k <> all (array['rows_of', 'us_per_row', 'fixed_ms']))
+      then 'estimate: an object with rows_of, us_per_row and fixed_ms, each optional'
+    when p_estimate ? 'rows_of' and not ripresa.migration_name_ok(p_estimate -> 'rows_of')
+      then 'estimate: rows_of names a table as schema.name, in ripresa or ripresa_v1'
+    when (p_estimate ? 'us_per_row' and not ripresa.migration_int_ok(p_estimate -> 'us_per_row', 0, 1000000000))
+         or (p_estimate ? 'fixed_ms' and not ripresa.migration_int_ok(p_estimate -> 'fixed_ms', 0, 1000000000))
+      then 'estimate: us_per_row and fixed_ms are integers from 0 to 1000000000'
+  end
+$$;
+
+-- A rough duration, in ms: the planner's row count of rows_of times us_per_row, plus fixed_ms.
+create function ripresa.migration_estimate_ms(p_estimate jsonb) returns bigint
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+  select coalesce((p_estimate ->> 'fixed_ms')::bigint, 0)
+    + (coalesce((select greatest(c.reltuples, 0)::numeric from pg_class as c
+                 where c.oid = ripresa.migration_relation(p_estimate ->> 'rows_of')), 0)
+       * coalesce((p_estimate ->> 'us_per_row')::numeric, 0) / 1000)::bigint
+$$;
+
+-- A migration's checksum: the SHA-256, in hex, of the migration without its checksum member, as
+-- jsonb text. jsonb's text form is canonical (its own key order, fixed spacing, numbers as
+-- parsed), so every SDK that sends the bundle gets the same checksum whatever its JSON encoder,
+-- and the checksum covers every member: version, name, adopt and steps (review F11).
+create function ripresa.migration_checksum(p_migration jsonb) returns text
+language sql immutable parallel safe
+as $$
+  select encode(sha256(convert_to((p_migration - 'checksum')::text, 'UTF8')), 'hex')
+$$;

@@ -1,0 +1,281 @@
+// The reference migration client (E17): the loop of the contract's section "Upgrades and history
+// (E17)", as the SDKs and the CLI implement it. The engine (sql/ripresa/970 to 974) decides what
+// runs next; this client runs the statement it is handed under the timeouts it is handed, reports
+// what happened, and decides nothing. It never parses the bundle or builds SQL from it: it passes
+// the bundle's text to the engine as is, and runs the statements migrate_next returns. It runs as
+// the owner, on one connection that holds the migration lock for its whole run, directly or
+// through a pooler in session mode.
+
+import pg from 'pg';
+
+export type Kind = 'tx' | 'batch' | 'check' | 'nontx';
+export type Phase = 'run' | 'cleanup';
+
+/** A row of ripresa.migrate_next(). */
+export interface NextRow {
+  readonly version: number;
+  readonly step: number;
+  readonly kind: Kind;
+  readonly phase: Phase;
+  readonly statement: string;
+  readonly lock_timeout_ms: number;
+  readonly statement_timeout_ms: number;
+}
+
+/** A row of ripresa.migrate_load(): installed, adopted, applied, in progress, registered or newer. */
+export interface LoadRow {
+  readonly version: number;
+  readonly name: string;
+  readonly status: string;
+}
+
+/** A row of ripresa.migrate_lock(). */
+export interface LockRow {
+  readonly status: 'acquired' | 'held' | 'taken over';
+  readonly pid: number | null;
+  readonly holder: string | null;
+  readonly application: string | null;
+  readonly advice: string | null;
+}
+
+/** A row of ripresa.migrate_plan(), the dry run. */
+export interface PlanRow {
+  readonly version: number;
+  readonly step: number;
+  readonly kind: Kind;
+  readonly next: 'run' | 'cleanup' | 'done';
+  readonly locks: string;
+  readonly lock_budget_ms: number | null;
+  readonly lock_timeout_ms: number;
+  readonly statement_timeout_ms: number;
+  readonly estimate_ms: string;
+  readonly attempts: number;
+  readonly cleanups: number;
+  readonly last_error: string | null;
+  readonly statement: string;
+}
+
+/** What happened to one statement: the engine's answer, or the SQLSTATE it failed with. */
+export interface StepEvent {
+  readonly version: number;
+  readonly step: number;
+  readonly kind: Kind;
+  readonly phase: Phase;
+  readonly status: string;
+  readonly ms: number;
+}
+
+/** Where a test can stop the client as a crash would: before each call and each statement. */
+export type HookPoint = 'lock' | 'adopt' | 'load' | 'next' | 'started' | 'statement' | 'report' | 'failed';
+
+export interface MigrateOptions {
+  /** The owner's connection URL. */
+  readonly url: string;
+  /** The bundle file's text, passed to the engine as is. */
+  readonly bundle: string;
+  /** Load the bundle and list the plan in a transaction that is rolled back. */
+  readonly dryRun?: boolean;
+  /** How long to wait for the migration lock. Default 60 s. */
+  readonly lockWaitMs?: number;
+  /** End a session of the owner that holds the lock (a stuck client), and take its place. */
+  readonly takeover?: boolean;
+  /** Retryable errors (55P03, 40001, 40P01) in a row before giving up. Default 20. */
+  readonly maxRetries?: number;
+  /** The first back-off, doubled after each retryable error, up to 5 s, jittered. Default 200 ms. */
+  readonly backoffMs?: number;
+  readonly applicationName?: string;
+  readonly log?: (line: string) => void;
+  readonly hook?: (point: HookPoint, client: pg.Client, row?: NextRow) => void | Promise<void>;
+}
+
+export interface MigrateResult {
+  readonly adopt: string;
+  readonly loaded: readonly LoadRow[];
+  readonly plan: readonly PlanRow[];
+  readonly events: readonly StepEvent[];
+  readonly schemaVersion: number;
+}
+
+/** The run stopped: a step failed for good, the lock stayed held, or the database can't migrate. */
+export class MigrationError extends Error {
+  /** The SQLSTATE it stopped on, if any. */
+  readonly code: string | undefined;
+  /** The step it stopped at, if any. */
+  readonly row: NextRow | undefined;
+
+  constructor(message: string, code: string | undefined, row?: NextRow) {
+    super(message);
+    this.name = 'MigrationError';
+    this.code = code;
+    this.row = row;
+  }
+}
+
+const RETRYABLE = new Set(['55P03', '40001', '40P01']);
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const sqlstate = (error: unknown): string | undefined => {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : undefined;
+};
+
+async function status(client: pg.Client, sql: string, values: readonly unknown[]): Promise<string> {
+  return (await client.query<{ status: string }>(sql, [...values])).rows[0]!.status;
+}
+
+/** The machinery's version; explains a database that can't migrate. */
+async function machinery(client: pg.Client): Promise<number> {
+  try {
+    return (await client.query<{ v: number }>('select ripresa.machinery_version() as v')).rows[0]!.v;
+  } catch (error) {
+    const code = sqlstate(error);
+    const why =
+      code === '3F000'
+        ? 'this database has no Ripresa install: install the engine first'
+        : code === '42883'
+          ? 'this install predates migrations (E17): run sql/ripresa/970 to 974 on it once, as the owner, in one transaction; the next run adopts it'
+          : code === '42501'
+            ? `only the owner of Ripresa's schemas migrates: ${(error as Error).message}`
+            : undefined;
+    if (why === undefined) throw error;
+    throw new MigrationError(why, code);
+  }
+}
+
+async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: string) => void): Promise<LockRow> {
+  const deadline = Date.now() + (options.lockWaitMs ?? 60_000);
+  let said = '';
+  for (;;) {
+    const lock = (await client.query<LockRow>('select * from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!;
+    if (lock.status !== 'held') {
+      if (lock.status === 'taken over') log(`took the migration lock over from session ${lock.pid}`);
+      return lock;
+    }
+    if (lock.advice !== said) log(`waiting for the migration lock: ${(said = lock.advice ?? '')}`);
+    if (Date.now() >= deadline) throw new MigrationError(`the migration lock is held: ${lock.advice}`, '55P03');
+    await sleep(Math.min(1_000, Math.max(0, deadline - Date.now())));
+  }
+}
+
+function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
+  const last = Array.isArray(result) ? result[result.length - 1] : result;
+  return last?.rowCount ?? 0;
+}
+
+/** Runs one row of migrate_next and reports it; returns the engine's last answer. */
+async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['hook'] & {}): Promise<string> {
+  const ms = (n: number): number => Math.max(0, Math.trunc(n));
+  if (row.phase === 'run' && row.kind !== 'nontx') {
+    // tx, batch, check: the statement and its report commit together; a batch runs again while
+    // the engine answers again.
+    for (;;) {
+      await client.query('begin');
+      try {
+        await client.query(`set local lock_timeout = ${ms(row.lock_timeout_ms)}`);
+        await client.query(`set local statement_timeout = ${ms(row.statement_timeout_ms)}`);
+        await hook('statement', client, row);
+        const rows = rowCount((await client.query(row.statement)) as pg.QueryResult | pg.QueryResult[]);
+        await hook('report', client, row);
+        const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
+        await client.query('commit');
+        if (answer !== 'again') return answer;
+      } catch (error) {
+        await client.query('rollback').catch(() => {});
+        throw error;
+      }
+    }
+  }
+  // nontx, outside any transaction: started first, so an interruption leaves a trace; a cleanup
+  // is reported once it has run to its end.
+  if (row.phase === 'run') {
+    await hook('started', client, row);
+    await status(client, 'select ripresa.migrate_started($1, $2) as status', [row.version, row.step]);
+  }
+  await client.query(`set lock_timeout = ${ms(row.lock_timeout_ms)}`);
+  await client.query(`set statement_timeout = ${ms(row.statement_timeout_ms)}`);
+  try {
+    await hook('statement', client, row);
+    await client.query(row.statement);
+  } catch (error) {
+    await client.query('reset lock_timeout').catch(() => {});
+    await client.query('reset statement_timeout').catch(() => {});
+    throw error;
+  }
+  await client.query('reset lock_timeout');
+  await client.query('reset statement_timeout');
+  await hook('report', client, row);
+  return row.phase === 'run'
+    ? status(client, 'select ripresa.migrate_done($1, $2) as status', [row.version, row.step])
+    : status(client, 'select ripresa.migrate_cleaned($1, $2) as status', [row.version, row.step]);
+}
+
+/** Runs every migration of the bundle this database hasn't applied, or lists them (dryRun). */
+export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
+  const log = options.log ?? ((): void => {});
+  const hook = options.hook ?? ((): void => {});
+  const client = new pg.Client({ connectionString: options.url, application_name: options.applicationName ?? 'ripresa-migrate' });
+  await client.connect();
+  client.on('error', () => {}); // a connection lost between queries fails the next query instead
+  const events: StepEvent[] = [];
+  try {
+    // The server aborts a statement whose client has gone, so a killed client leaves no orphan.
+    await client.query("set client_connection_check_interval = '1s'");
+    log(`machinery ${await machinery(client)}`);
+    await hook('lock', client);
+    await takeLock(client, options, log);
+    if (options.dryRun) await client.query('begin');
+    await hook('adopt', client);
+    const adopt = await status(client, 'select ripresa.migrate_adopt($1::jsonb) as status', [options.bundle]);
+    if (adopt === 'adopted') log('adopted the install as the bundle\'s base migration');
+    await hook('load', client);
+    const loaded = (await client.query<LoadRow>('select * from ripresa.migrate_load($1::jsonb)', [options.bundle])).rows;
+    log(`bundle: ${loaded.map((m) => `${m.version} ${m.status}`).join(', ')}`);
+    if (options.dryRun) {
+      const plan = (await client.query<PlanRow>('select * from ripresa.migrate_plan()')).rows;
+      const version = (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v;
+      await client.query('rollback');
+      return { adopt, loaded, plan, events, schemaVersion: version };
+    }
+    let retries = 0;
+    for (;;) {
+      await hook('next', client);
+      const row = (await client.query<NextRow>('select * from ripresa.migrate_next()')).rows[0];
+      if (row === undefined) break;
+      const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
+      const t0 = performance.now();
+      try {
+        const answer = await runStep(client, row, hook);
+        events.push({ ...pick(row), status: answer, ms: performance.now() - t0 });
+        log(`${label}: ${answer} in ${Math.round(performance.now() - t0)} ms`);
+        retries = 0;
+      } catch (error) {
+        const code = sqlstate(error);
+        if (code === undefined) throw error; // the connection is gone: nothing to report on
+        const message = `${code}: ${(error as Error).message}`;
+        events.push({ ...pick(row), status: code, ms: performance.now() - t0 });
+        try {
+          await hook('failed', client, row);
+          await status(client, 'select ripresa.migrate_failed($1, $2, $3) as status', [row.version, row.step, message]);
+        } catch {
+          throw error;
+        }
+        if (RETRYABLE.has(code) && retries < (options.maxRetries ?? 20)) {
+          const pause = Math.min((options.backoffMs ?? 200) * 2 ** retries, 5_000) * (0.5 + Math.random());
+          retries += 1;
+          log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms, again in ${Math.round(pause)} ms`);
+          await sleep(pause);
+          continue;
+        }
+        throw new MigrationError(`migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}) failed: ${message}`, code, row);
+      }
+    }
+    const version = (await client.query<{ v: number }>('select ripresa.schema_version() as v')).rows[0]!.v;
+    await client.query('select ripresa.migrate_unlock()');
+    return { adopt, loaded, plan: [], events, schemaVersion: version };
+  } finally {
+    await Promise.race([client.end().catch(() => {}), sleep(2_000)]);
+  }
+}
+
+function pick(row: NextRow): Pick<StepEvent, 'version' | 'step' | 'kind' | 'phase'> {
+  return { version: row.version, step: row.step, kind: row.kind, phase: row.phase };
+}

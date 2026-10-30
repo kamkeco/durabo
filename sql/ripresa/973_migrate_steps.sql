@@ -1,0 +1,235 @@
+-- Migrations (E17): the loop's engine side. Contract: docs/design/core-contract.md, "Upgrades and
+-- history (E17)", "The loop". ADR 0009. Model: specs/MigrationLoop.tla (P4).
+--
+-- migrate_next hands out one statement at a time; the client runs it and reports. A tx, batch or
+-- check step reports in its own transaction (migrate_done), so the step and its record commit
+-- together. A nontx step runs outside any transaction: migrate_started commits first, so an
+-- interruption leaves the step started, and a started step stays started until it is done or the
+-- client reports a cleanup that undoes it (migrate_cleaned). For a started step, migrate_next
+-- checks the postcondition from the catalogs: when it holds the step is done; when it doesn't, the
+-- step's cleanup is handed out (unless cleanup_if says the interruption left nothing to clean
+-- up), and after a cleanup that undoes the step its postcondition is checked again before the
+-- statement is handed out again (review F3). So a nontx statement never runs again while an
+-- earlier run's partial effect is still there.
+
+-- The version of this machinery: its calls and their results (contract, "The loop"). A later
+-- machinery is installed by a migration's steps, like any other change (review F11), and keeps
+-- every call of this one.
+create function ripresa.machinery_version() returns int
+language sql immutable parallel safe
+as $$ select 1 $$;
+
+-- The schema version: the highest migration applied.
+create function ripresa.schema_version() returns int
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$ select coalesce(max(m.version), 0) from ripresa.migrations as m where m.applied_at is not null $$;
+
+-- A step a client reports on, locked; it must be the next one.
+create function ripresa.migration_step_for(p_version int, p_step int) returns ripresa.migration_steps
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  s ripresa.migration_steps;
+begin
+  select * into s from ripresa.migration_steps as x where x.version = p_version and x.step = p_step for update;
+  if not found then
+    raise exception using errcode = '22023', message = format('migrations: migration %s has no step %s', p_version, p_step);
+  elsif s.done_at is not null then
+    raise exception using errcode = '55000', message = format('migrations: migration %s step %s is done already', p_version, p_step);
+  elsif exists (select 1 from ripresa.migration_steps as x
+                where x.done_at is null and (x.version < p_version or (x.version = p_version and x.step < p_step))) then
+    raise exception using errcode = '55000',
+      message = format('migrations: migration %s step %s isn''t the next step: ask migrate_next', p_version, p_step);
+  end if;
+  return s;
+end $$;
+
+-- Records a step done, and its migration applied with its last step: done or applied.
+create function ripresa.migration_step_finish(p_version int, p_step int, p_attempt boolean) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  update ripresa.migration_steps as s
+  set done_at = clock_timestamp(), attempts = s.attempts + case when p_attempt then 1 else 0 end
+  where s.version = p_version and s.step = p_step;
+  if exists (select 1 from ripresa.migration_steps as s where s.version = p_version and s.done_at is null) then
+    return 'done';
+  end if;
+  update ripresa.migrations as m set applied_at = clock_timestamp() where m.version = p_version;
+  return 'applied';
+end $$;
+
+-- The lock_timeout a step's statements run under: its lock budget when its lock blocks writes,
+-- else 0 (none).
+create function ripresa.migration_lock_timeout(s ripresa.migration_steps) returns int
+language sql immutable
+as $$ select case when ripresa.migration_blocks_writes(s.locks) then s.lock_budget_ms else 0 end $$;
+
+-- The next statement to run, or no row when every registered migration is applied. phase: run
+-- (the step's statement) or cleanup (an interrupted nontx step's cleanup).
+create function ripresa.migrate_next()
+returns table (version int, step int, kind text, phase text, statement text, lock_timeout_ms int, statement_timeout_ms int)
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+#variable_conflict use_column
+declare
+  s ripresa.migration_steps;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  loop
+    select * into s from ripresa.migration_steps as x where x.done_at is null order by x.version, x.step limit 1 for update;
+    if not found then
+      return;
+    end if;
+    if s.kind = 'nontx' then
+      -- Its effect is in place, after an interrupted run, a cleanup that completes it, or because
+      -- the object was there already: done, without running anything.
+      if ripresa.migration_condition_holds(s.verify) then
+        perform ripresa.migration_step_finish(s.version, s.step, false);
+        continue;
+      end if;
+      if s.started_at is not null then
+        if s.cleanup_if is null or ripresa.migration_condition_holds(s.cleanup_if) then
+          return query select s.version, s.step, s.kind, 'cleanup'::text, s.cleanup,
+                              ripresa.migration_lock_timeout(s), s.timeout_ms;
+          return;
+        end if;
+        -- Interrupted before it changed anything its cleanup would act on: it runs again.
+        update ripresa.migration_steps as x set started_at = null where x.version = s.version and x.step = s.step;
+      end if;
+    end if;
+    return query select s.version, s.step, s.kind, 'run'::text, s.statement, ripresa.migration_lock_timeout(s), s.timeout_ms;
+    return;
+  end loop;
+end $$;
+
+-- Before a nontx step's statement, committed on its own: so an interruption leaves a trace.
+create function ripresa.migrate_started(p_version int, p_step int) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  s ripresa.migration_steps;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  s := ripresa.migration_step_for(p_version, p_step);
+  if s.kind <> 'nontx' or s.started_at is not null then
+    raise exception using errcode = '55000', message = format(
+      'migrations: migration %s step %s: migrate_started is for a nontx step migrate_next handed out to run', p_version, p_step);
+  end if;
+  update ripresa.migration_steps as x set started_at = clock_timestamp(), attempts = x.attempts + 1
+  where x.version = p_version and x.step = p_step;
+  return 'started';
+end $$;
+
+-- After a step's statement: in its transaction for a tx, batch or check step, on its own after a
+-- nontx one. p_rows: the rows the statement changed (batch) or returned (check). A batch step
+-- answers again until a run changes no row; a check step fails with its message when its query
+-- returns no row; a postcondition must hold. Returns done, again, or applied (the migration's
+-- last step).
+create function ripresa.migrate_done(p_version int, p_step int, p_rows bigint default null) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  s ripresa.migration_steps;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  s := ripresa.migration_step_for(p_version, p_step);
+  if s.kind = 'nontx' and s.started_at is null then
+    raise exception using errcode = '55000', message = format(
+      'migrations: migration %s step %s: call migrate_started before running a nontx step', p_version, p_step);
+  elsif s.kind in ('batch', 'check') and (p_rows is null or p_rows < 0) then
+    raise exception using errcode = '22023', message = format(
+      'migrations: migration %s step %s: a %s step reports its statement''s row count', p_version, p_step, s.kind);
+  elsif s.kind = 'batch' and p_rows > 0 then
+    update ripresa.migration_steps as x set attempts = x.attempts + 1 where x.version = p_version and x.step = p_step;
+    return 'again';
+  elsif s.kind = 'check' and p_rows = 0 then
+    raise exception using errcode = '55000', message = format(
+      'migration %s step %s: %s', p_version, p_step, coalesce(s.message, 'its check returned no row'));
+  elsif s.verify is not null and not ripresa.migration_condition_holds(s.verify) then
+    raise exception using errcode = '55000', message = format(
+      'migration %s step %s ran, but its postcondition %s doesn''t hold', p_version, p_step, s.verify);
+  end if;
+  return ripresa.migration_step_finish(p_version, p_step, s.kind <> 'nontx');
+end $$;
+
+-- After a nontx step's cleanup ran to its end. A cleanup that completes the step must leave its
+-- postcondition holding: the step is done. One that undoes it leaves the step not started, and
+-- migrate_next checks the postcondition again before it hands the statement out. Returns done,
+-- applied or undone.
+create function ripresa.migrate_cleaned(p_version int, p_step int) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  s ripresa.migration_steps;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  s := ripresa.migration_step_for(p_version, p_step);
+  if s.kind <> 'nontx' or s.started_at is null then
+    raise exception using errcode = '55000', message = format(
+      'migrations: migration %s step %s: migrate_cleaned is for a started nontx step whose cleanup migrate_next handed out',
+      p_version, p_step);
+  end if;
+  update ripresa.migration_steps as x set cleanups = x.cleanups + 1 where x.version = p_version and x.step = p_step;
+  if s.cleanup_effect = 'completes' then
+    if not ripresa.migration_condition_holds(s.verify) then
+      raise exception using errcode = '55000', message = format(
+        'migration %s step %s: its cleanup completes it, but its postcondition %s doesn''t hold after it', p_version, p_step, s.verify);
+    end if;
+    return ripresa.migration_step_finish(p_version, p_step, false);
+  end if;
+  update ripresa.migration_steps as x set started_at = null where x.version = p_version and x.step = p_step;
+  return 'undone';
+end $$;
+
+-- Records an error the client met running a step or its cleanup (SQLSTATE and message), before it
+-- backs off and asks migrate_next again, or stops. A nontx step stays started.
+create function ripresa.migrate_failed(p_version int, p_step int, p_error text) returns text
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  s ripresa.migration_steps;
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_lock_check();
+  s := ripresa.migration_step_for(p_version, p_step);
+  update ripresa.migration_steps as x
+  set last_error = left(coalesce(p_error, 'unknown'), 2000), attempts = x.attempts + case when s.kind = 'nontx' then 0 else 1 end
+  where x.version = p_version and x.step = p_step;
+  return 'recorded';
+end $$;
+
+-- The dry run: every step not done, in order, with what migrate_next would do with it now (run,
+-- cleanup, or done: its postcondition holds already), the lock it declares, its lock budget (null
+-- when its lock lets writes through), its timeouts, a rough duration, and its history.
+create function ripresa.migrate_plan()
+returns table (version int, step int, kind text, next text, locks text, lock_budget_ms int, lock_timeout_ms int,
+               statement_timeout_ms int, estimate_ms bigint, attempts int, cleanups int, last_error text, statement text)
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+#variable_conflict use_column
+begin
+  perform ripresa.migration_owner_check();
+  return query
+  select s.version, s.step, s.kind,
+         case when s.kind = 'nontx' and ripresa.migration_condition_holds(s.verify) then 'done'
+              when s.started_at is not null and (s.cleanup_if is null or ripresa.migration_condition_holds(s.cleanup_if)) then 'cleanup'
+              else 'run' end,
+         s.locks, case when ripresa.migration_blocks_writes(s.locks) then s.lock_budget_ms end,
+         ripresa.migration_lock_timeout(s), s.timeout_ms, ripresa.migration_estimate_ms(s.estimate),
+         s.attempts, s.cleanups, s.last_error, left(regexp_replace(s.statement, '\s+', ' ', 'g'), 200)
+  from ripresa.migration_steps as s where s.done_at is null order by s.version, s.step;
+end $$;
