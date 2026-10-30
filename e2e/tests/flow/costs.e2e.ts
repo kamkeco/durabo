@@ -91,6 +91,54 @@ test.describe('flow-control costs', () => {
     }).toEqual({ keptProbe: true, rekey: true, park: true, newKey: true });
   });
 
+  // Review round 2, N3 (i.sh, D): a raise of a limit that still owes leaves every new token beside a
+  // debt. A transaction's claims pay at most 100 of those debts and then leave the head ready, and
+  // tick's flow job pays the rest, so a claim costs the same over a debt of 1,999 as over one of 199.
+  test('a claim after a limit is lowered and raised again pays at most 100 debts, the same over a debt of 1,999 as of 199, and the flow job pays the rest (review N3)', { timeout: 180_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    const rows = async (queue: string) => e.one<{ free: number; held: number; owed: number }>(`
+      select (select count(*)::int from ripresa.flow_free as f where f.key_id = k.id) as free,
+             (select count(*)::int from ripresa.flow_slots as s where s.key_id = k.id) as held,
+             (select count(*)::int from ripresa.flow_owed as o where o.key_id = k.id) as owed
+      from ripresa.flow_keys as k where k.queue = $1`, [queue]);
+    // max_running n, n tasks running and 10 more ready; lowered to 1 and raised back to n.
+    const raised = async (queue: string, n: number) => {
+      await e.putQueue(queue, { max_running: n });
+      const items = Array.from({ length: n + 10 }, (_, i) => ({ queue, task: 'job', payload: i }));
+      for (let i = 0; i < items.length; i += 1000) {
+        await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items.slice(i, i + 1000))]);
+      }
+      for (let left = n; left > 0; left -= 1000) {
+        expect(await e.claim(queue, { limit: Math.min(left, 1000), leaseMs: 3_600_000 })).toHaveLength(Math.min(left, 1000));
+      }
+      await e.putQueue(queue, { max_running: 1 });
+      await e.putQueue(queue, { max_running: n });
+      expect(await rows(queue)).toEqual({ free: n - 1, held: n, owed: n - 1 });
+    };
+    await raised('small', 200);
+    await raised('big', 2_000);
+    await e.query('vacuum analyze ripresa.tasks, ripresa.flow_free, ripresa.flow_owed, ripresa.flow_slots');
+    const cost = async (queue: string) => {
+      const sql = claimSql(queue, CAPS, 1);
+      await callBuffers(e.client, sql);
+      return Math.min(await callBuffers(e.client, sql), await callBuffers(e.client, sql));
+    };
+    const small = await cost('small');
+    const big = await cost('big');
+    record({ test: 'claim(1) after a lower-then-raise', debt_199: small, debt_1999: big });
+    expect(big).toBeLessThanOrEqual(small * 1.2 + 50);
+    // The claim pays 100 debts and takes nothing: its heads stay ready.
+    expect(await e.claim('big', { limit: 1 })).toEqual([]);
+    expect(await rows('big')).toEqual({ free: 1899, held: 2000, owed: 1899 });
+    expect(await e.query("select count(*)::int as n from ripresa.tasks where queue = 'big' and state = 'ready'")).toEqual([{ n: 10 }]);
+    // The flow job pays the rest, 500 a call: 199 + 1,899 debts in five calls.
+    expect((await e.tick()).report.flow).toMatchObject({ paid: 500 });
+    for (let i = 0; i < 4; i++) await e.tick();
+    expect(await rows('small')).toEqual({ free: 0, held: 200, owed: 0 });
+    expect(await rows('big')).toEqual({ free: 0, held: 2000, owed: 0 });
+    expect(await i7Violations(e.client)).toEqual({});
+  });
+
   test('a claim waits for no transaction holding the slot rows of its key, a token being taken or a holder being freed', async ({ db }) => {
     const e = await Engine.open(db);
     await e.putQueue('q', { max_running_per_key: 2 });

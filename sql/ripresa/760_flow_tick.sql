@@ -8,16 +8,18 @@
 -- from where it stopped, and admits as many as each has free tokens beyond the tasks it admitted
 -- that no claim has taken yet; the tasks of a limit that no longer exists are all admitted. A visit
 -- costs two index probes for a limit without room, and limits without room cost a call no more
--- however many there are: a round of the visit takes a call per 100 of them. Then it sweeps the
--- rows of removed limits (flow_sweep_removed), takes a step of each establishing pass of an
--- admission count (765_flow_count.sql), and folds each queue's outstanding-count rows into one.
+-- however many there are: a round of the visit takes a call per 100 of them. Before the visit it
+-- pays the debts claims left (flow_pay_debts); after it, it sweeps the rows of removed limits
+-- (flow_sweep_removed), takes a step of each establishing pass of an admission count
+-- (765_flow_count.sql), and folds each queue's outstanding-count rows into one.
 
--- Where the visit of the limits stopped: the last limit id done, -1 to start over; where the sweep
--- of removed limits stopped, likewise; and where the fold of the count rows stopped: the last queue
--- done, '' to start over.
+-- Where the visit of the limits stopped: the last limit id done, -1 to start over; where the
+-- payment of debts and the sweep of removed limits stopped, likewise; and where the fold of the
+-- count rows stopped: the last queue done, '' to start over.
 create table ripresa.flow_sweep (
   one boolean primary key default true check (one),
   after_key bigint not null default -1,
+  paid_after bigint not null default -1,
   swept_after bigint not null default -1,
   fold_after text not null default ''
 );
@@ -112,6 +114,51 @@ begin
   return v_n;
 end $$;
 
+-- Pays what limits owe with their tokens, a token and an owed row deleted together, as a claim
+-- does (flow_claim): a claim pays at most 100 debts a transaction and leaves the rest here (review
+-- N3). Visits at most 100 limits that owe a call, from where the last call stopped, and pays at
+-- most p_max debts, locking no more tokens than a limit owes, all SKIP LOCKED, so it waits for
+-- nothing. A limit owing with no token costs two index probes. Returns the debts paid.
+create function ripresa.flow_pay_debts(p_max int) returns int
+language plpgsql
+as $$
+declare
+  v_after bigint := (select s.paid_after from ripresa.flow_sweep as s where s.one);
+  v_key bigint;
+  v_owed int;
+  v_free tid[];
+  v_k int;
+  v_n int := 0;
+begin
+  for i in 1 .. 100 loop
+    select o.key_id into v_key from ripresa.flow_owed as o where o.key_id > v_after
+    order by o.key_id limit 1;
+    if not found then
+      v_after := -1;
+      exit;
+    end if;
+    if exists (select 1 from ripresa.flow_free as f where f.key_id = v_key) then
+      select count(*) into v_owed from (
+        select 1 from ripresa.flow_owed as o where o.key_id = v_key limit p_max - v_n) as x;
+      v_free := array(select f.ctid from ripresa.flow_free as f where f.key_id = v_key
+                      limit v_owed for update skip locked);
+      with d as (
+        delete from ripresa.flow_owed as o
+        where o.ctid = any (array(select o2.ctid from ripresa.flow_owed as o2 where o2.key_id = v_key
+                                  limit cardinality(v_free) for update skip locked))
+        returning 1)
+      select count(*) into v_k from d;
+      delete from ripresa.flow_free as f where f.ctid = any (v_free[1:v_k]);
+      v_n := v_n + v_k;
+      -- A limit the budget ran out in is visited first next time.
+      exit when v_n >= p_max;
+    end if;
+    v_after := v_key;
+  end loop;
+  update ripresa.flow_sweep as s set paid_after = v_after where s.one and s.paid_after <> v_after;
+  return v_n;
+end $$;
+
 -- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
 -- at once: up to 100 queues a call, from where the last call stopped. Returns the rows removed.
 create function ripresa.flow_fold_counts() returns int
@@ -166,11 +213,14 @@ declare
   v_swept int;
   v_count record;
   v_visits int := 0;
+  v_paid int;
 begin
   if not ripresa.tick_lock(40) then
     return ripresa.tick_skipped(ripresa.tick_deferred_next(40));
   end if;
   select s.after_key into v_after from ripresa.flow_sweep as s where s.one for update;
+  -- Debts first, so the visit doesn't take a token beside one for room.
+  v_paid := ripresa.flow_pay_debts(500);
   loop
     if v_pass = 0 then
       v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(40, p_now, 500) end;
@@ -249,6 +299,6 @@ begin
   -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks.
   v_run.more := v_run.more or v_count.o_more;
   return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
-    jsonb_build_object('swept', v_swept, 'counted', v_count.o_counted, 'established', v_count.o_established,
-                       'counts_folded', ripresa.flow_fold_counts()));
+    jsonb_build_object('paid', v_paid, 'swept', v_swept, 'counted', v_count.o_counted,
+                       'established', v_count.o_established, 'counts_folded', ripresa.flow_fold_counts()));
 end $$;

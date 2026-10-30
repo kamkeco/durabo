@@ -38,7 +38,9 @@ test("the flow job plans every statement as index probes over grown tables, in e
   await s.query(`insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
                  select k.id, -k.id, gen_random_uuid(), 1, ${AT} from ripresa.flow_keys as k where k.key in (select 'k' || g from generate_series(1001, 2000) as g)`);
   const keyOf = async (key: string) => Number((await s.query(`select id from ripresa.flow_keys where key = $1`, [key])).rows[0]?.id);
-  // 10,000 held tasks behind a key with room (k1: a token) and 10,000 behind one without (k1001).
+  // 10,000 held tasks behind a key with room (k1: a second token, left once the job paid the debt
+  // with the first) and 10,000 behind one without (k1001).
+  await s.query(`insert into ripresa.flow_free (key_id) values (${await keyOf('k1')})`);
   await tasks(s, 1, 10_000, 'q', { state: "'held'", flow_key: "'k1'", held_by: String(await keyOf('k1')) });
   await tasks(s, 2, 10_000, 'q', { state: "'held'", flow_key: "'k1001'", held_by: String(await keyOf('k1001')) });
   // A removed limit's tokens, owed rows and holders of ready tasks.
@@ -91,6 +93,7 @@ test("the flow job plans every statement as index probes over grown tables, in e
   const ran = (f: string) => texts.some((q) => q.includes(f));
   expect({
     heldVisit: ran("where t.state = 'held' and t.held_by > v_after"),
+    pay: ran('delete from ripresa.flow_free as f where f.ctid = any (v_free'),
     admit: ran('update ripresa.tasks as t set state = \'ready\', run_at = p_now'),
     sweep: ran('delete from ripresa.flow_slots as s where s.key_id = v_key'),
     fold: ran('update ripresa.flow_counts as c set n = v_sum'),
@@ -102,7 +105,7 @@ test("the flow job plans every statement as index probes over grown tables, in e
     walkQuarantined: ran("t.state = 'quarantined' and t.queue = p_queue and t.id < e.c_id"),
     mark: ran('update ripresa.tasks as t set counted = true'),
   }).toEqual({
-    heldVisit: true, admit: true, sweep: true, fold: true, walkReady: true, walkHeld: true, walkKeys: true,
+    heldVisit: true, pay: true, admit: true, sweep: true, fold: true, walkReady: true, walkHeld: true, walkKeys: true,
     walkScheduled: true, walkWaiting: true, walkQuarantined: true, mark: true,
   });
 });
@@ -131,10 +134,11 @@ test('the flow job plans its statements once: after warming up, its idle call co
 });
 
 // Review round 2, N1 and its follow-up 2: limits that give the job nothing to do, removed limits
-// whose holders are running tasks' and limits holding tasks without room, cost it a bounded call.
-// It visits at most 100 of each a call, from where the last call stopped, so its idle call costs as
-// much over 2,000 of each as over 200, and a round of calls reaches every one of them.
-test('the flow job visits at most 100 removed limits and 100 limits holding tasks a call: its idle call costs as much over 2,000 of each as over 200, and a round of calls reaches them all (review N1)', { timeout: 180_000 }, async ({ db }) => {
+// whose holders are running tasks', limits holding tasks without room and limits that owe without
+// a token (N3's payment), cost it a bounded call. It visits at most 100 of each kind a call, from
+// where the last call stopped, so its idle call costs as much over 2,000 of each as over 200, and a
+// round of calls reaches every one of them.
+test('the flow job visits at most 100 removed limits, 100 limits holding tasks and 100 owing limits a call: its idle call costs as much over 2,000 of each as over 200, and a round of calls reaches them all (review N1)', { timeout: 180_000 }, async ({ db }) => {
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
   await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);
@@ -146,15 +150,19 @@ test('the flow job visits at most 100 removed limits and 100 limits holding task
     await s.query(`insert into ripresa.flow_removed (key_id) select 1000000 + g from ${g}`);
     await s.query(`insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
                    select 1000000 + g, 1, ${id(11, 'g')}, 1, ${AT} from ${g}`);
-    // Limit k<g>: its one slot held by a running task (series 12), a task held behind it (13).
+    // Limit k<g>, lowered from 2 to 1 while two tasks ran (series 12 and 14): it owes one slot and
+    // has no token, and a task is held behind it (13).
     await s.query(`insert into ripresa.flow_keys (queue, key, max_running, keep_slots, created_at, updated_at)
                    select 'q', 'k' || g, 1, false, ${AT}, ${AT} from ${g}`);
     const key = "(select k.id from ripresa.flow_keys as k where k.queue = 'q' and k.key = 'k' || g)";
-    await tasks(s, 12, to, 'q', { ...running, flow_held: 'true', flow_key: "'k' || g" }, from);
-    await s.query(`insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
-                   select ${key}, 1, ${id(12, 'g')}, 1, ${AT} from ${g}`);
+    for (const series of [12, 14]) {
+      await tasks(s, series, to, 'q', { ...running, flow_held: 'true', flow_key: "'k' || g" }, from);
+      await s.query(`insert into ripresa.flow_slots (key_id, slot, task_id, epoch, taken_at)
+                     select ${key}, ${series}, ${id(series, 'g')}, 1, ${AT} from ${g}`);
+    }
+    await s.query(`insert into ripresa.flow_owed (key_id) select ${key} from ${g}`);
     await tasks(s, 13, to, 'q', { state: "'held'", flow_key: "'k' || g", held_by: key }, from);
-    await s.query('vacuum analyze ripresa.tasks, ripresa.flow_keys, ripresa.flow_slots, ripresa.flow_removed');
+    await s.query('vacuum analyze ripresa.tasks, ripresa.flow_keys, ripresa.flow_slots, ripresa.flow_owed, ripresa.flow_removed');
   };
   const sql = `select ripresa.tick_flow(ripresa.now(), clock_timestamp() + interval '100 milliseconds', 4)`;
   // Rolled-back calls, so each starts where the job last stopped: at the start.
@@ -167,13 +175,14 @@ test('the flow job visits at most 100 removed limits and 100 limits holding task
   const at200 = await idle();
   await grow(200, 2_000);
   const at2000 = await idle();
-  record({ test: 'idle flow job over removed limits with running holders and limits holding tasks without room', none, at200, at2000 });
+  record({ test: 'idle flow job over removed limits with running holders, limits holding tasks without room and owing limits', none, at200, at2000 });
   expect(at2000).toBeLessThanOrEqual(at200 * 1.2 + 50);
 
-  // A round reaches them all: a token strands k1500's held task, and the removed limits' running
-  // tasks end, so nothing of them remains; the first call reaches neither k1500 nor the 101st
-  // removed limit, 19 more reach both.
-  await s.query(`insert into ripresa.flow_free (key_id) select k.id from ripresa.flow_keys as k where k.queue = 'q' and k.key = 'k1500'`);
+  // A round reaches them all: two tokens for k1500 pay its debt and strand its held task, and the
+  // removed limits' running tasks end, so nothing of them remains; the first call reaches neither
+  // k1500 nor the 101st removed limit, 19 more reach both.
+  await s.query(`insert into ripresa.flow_free (key_id) select k.id from ripresa.flow_keys as k, generate_series(1, 2)
+                 where k.queue = 'q' and k.key = 'k1500'`);
   await s.query(`update ripresa.tasks set state = 'succeeded', finished_at = ${AT}, worker_id = null, lease_token = null
                  where id = any (array(select ${id(11, 'g')} from generate_series(1, 2000) as g))`);
   const left = async () => (await s.query(`select (select count(*)::int from ripresa.flow_removed) as removed,
@@ -183,4 +192,6 @@ test('the flow job visits at most 100 removed limits and 100 limits holding task
   expect(await left()).toEqual({ removed: 1900, stranded: 'held' });
   for (let i = 0; i < 19; i++) await s.query(sql);
   expect(await left()).toEqual({ removed: 0, stranded: 'ready' });
+  expect((await s.query(`select count(*)::int as n from ripresa.flow_owed as o join ripresa.flow_keys as k on k.id = o.key_id
+                         where k.key = 'k1500'`)).rows).toEqual([{ n: 0 }]);
 });
