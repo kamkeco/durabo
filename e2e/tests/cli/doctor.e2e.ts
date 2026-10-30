@@ -136,6 +136,13 @@ test('tick not being called: its jobs fall behind, and doctor says by how much',
     details: [expect.stringMatching(/^promote: scheduled task \S+, due 2030-01-01 00:01:00Z, 9 min ago$/)],
     fix: expect.stringContaining('ripresa_v1.tick()'),
   });
+  // A once-a-minute cron leaves its jobs up to a minute behind: unhealthy, since the contract says to
+  // call tick at least once a second, and the fix says so (decided after CLI review 1).
+  const cron = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:01:45Z' });
+  expect(cron.by.tick).toMatchObject({
+    status: 'problem', summary: expect.stringContaining('its promote job is 45 s behind'),
+    fix: expect.stringContaining("the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn't enough"),
+  });
   // On time, the same task is no problem.
   expect((await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:01:10Z' })).by.tick?.status).toBe('ok');
 });

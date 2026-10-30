@@ -232,7 +232,7 @@ export async function checkTick(db: Db, f: Facts): Promise<CheckResult> {
   if (late.length > 0) {
     const worst = late[0] as (typeof late)[number];
     return result('tick', 'problem', `tick isn't being called, or not often enough: its ${worst.job} job is ${duration(worst.lag_ms)} behind`, details,
-      'run at least one worker (workers call tick about once a second), or call select * from ripresa_v1.tick() every second from a scheduler');
+      'the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn\'t enough: run at least one worker (workers call tick about once a second), or call select * from ripresa_v1.tick() every second from a scheduler');
   }
   if (lag.length === 0) return result('tick', 'ok', 'nothing is overdue (with nothing due, whether tick runs can\'t be told)');
   return result('tick', 'ok', `tick keeps up: nothing overdue by more than ${duration(TICK_LAG_MS)}`, details);
