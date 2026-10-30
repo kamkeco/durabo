@@ -169,23 +169,24 @@ test.describe('python sdk: transactional steps', () => {
   // failure, as raised. A step whose code caught an error of its own SQL without a savepoint left its
   // transaction aborted, so the checkpoint call fails with 25P02: the handler gets that error (not the
   // value-profile error, which isn't retryable and would say the result is invalid), the step's rows
-  // roll back, and the failure the handler survived is recorded. A psycopg error can't be rebuilt
-  // exactly on replay, so the handler gets it as a StepError naming it, on the first run already.
+  // roll back, and the failure the handler survived is recorded, as a database error is (section 6,
+  // item 17): {type: DatabaseError, message, sqlstate}, which the handler gets as a StepError
+  // carrying the SQLSTATE, on the first run already.
   test("a step whose code leaves its transaction aborted fails with the checkpoint call's 25P02, as raised", { timeout: 60_000 }, async ({ db, python }) => {
   await ledgerTable(db);
   await python.worker(WORKER);
   const id = await enqueue(db, 'tx', 'tx_aborted', {});
   await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
   const { result } = await taskRow(db, id);
-  expect(result).toMatchObject({ caught: 'StepError', type_name: 'psycopg.errors.InFailedSqlTransaction' });
-  expect((result as { message: string }).message).toMatch(/current transaction is aborted/);
+  expect(result).toMatchObject({ caught: 'StepError', type_name: 'DatabaseError' });
+  expect((result as { message: string }).message).toMatch(/^DatabaseError: current transaction is aborted.* \(SQLSTATE 25P02\)$/);
   expect(await rows(db, id)).toEqual([]);
   expect(await checkpoints(db, id)).toEqual([
     {
       seq: 0,
       kind: 'transaction',
       name: 'debit',
-      value: { error: expect.objectContaining({ type: 'StepError', args: ['psycopg.errors.InFailedSqlTransaction', expect.stringMatching(/\(SQLSTATE 25P02\)$/)] }) },
+      value: { error: { type: 'DatabaseError', message: expect.stringMatching(/^current transaction is aborted/), sqlstate: '25P02' } },
     },
   ]);
   });

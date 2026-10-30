@@ -16,7 +16,7 @@ from typing import Any
 
 import psycopg
 import psycopg.errors
-from ripresa import Context, SyncContext, WrongDatabase
+from ripresa import Context, StepError, SyncContext, WrongDatabase
 
 from tasks import FX_URL, app, fx, ledger
 
@@ -176,6 +176,52 @@ async def tx_ends(ctx: Context, p: dict[str, Any]) -> int:
         return 1
 
     return await ctx.transaction("debit", debit)
+
+
+DUPLICATE = "insert into public.tx_unique (id) values (1)"
+
+
+def _saw(exc: BaseException) -> dict[str, Any]:
+    """What a handler sees of a step failure."""
+    return {
+        "step_error": isinstance(exc, StepError),
+        "class": type(exc).__name__,
+        "type_name": getattr(exc, "type_name", None),
+        "sqlstate": getattr(exc, "sqlstate", None),
+        "message": getattr(exc, "message", None),
+    }
+
+
+def _duplicate() -> None:
+    with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        conn.execute(DUPLICATE)
+
+
+@app.task("tx_unique", queue="tx")
+async def tx_unique(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """psycopg's errors are stored as {"type": "DatabaseError", "message", "sqlstate"} (contract
+    section 6, item 17): a step and a transactional step whose SQL raises 23505 (the test's
+    public.tx_unique holds id 1), both survived, so both are checkpointed. The handler records what
+    it saw of each (``seen/report``), sleeps (attempt 2 replays both), and with ``raise`` lets a third
+    23505 out of the handler, the task's error."""
+    seen: dict[str, Any] = {}
+    try:
+        await ctx.step("step", _duplicate)
+    except Exception as exc:  # noqa: BLE001 - what the handler sees is the test's subject
+        seen["step"] = _saw(exc)
+
+    async def insert(conn: psycopg.AsyncConnection[Any]) -> None:
+        await conn.execute(DUPLICATE)
+
+    try:
+        await ctx.transaction("transaction", insert)
+    except Exception as exc:  # noqa: BLE001 - what the handler sees is the test's subject
+        seen["transaction"] = _saw(exc)
+    fx(ctx, "seen", "report", seen, fenced=False)
+    await ctx.sleep(0.01)
+    if p.get("raise"):
+        _duplicate()
+    return seen
 
 
 @app.task("tx_aborted", queue="tx")

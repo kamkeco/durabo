@@ -15,11 +15,13 @@ from typing import cast
 import psycopg
 
 from ._codec import JSON
-from ._dberrors import db_message
-from ._errors import stored_type
-from ._profile import MAX_ERROR_BYTES, json_size
+from ._dberrors import DECODING, db_message
+from ._errors import DATABASE_ERROR, StepError, stored_type
+from ._profile import MAX_ERROR_BYTES, debug_values, json_size
 
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
+_SQLSTATE = re.compile("[0-9A-Z]{5}")
+DATABASE_MESSAGE_CHARS = 8_000
 CUT = "…"
 MESSAGE_CHARS = 2_000
 """How much of an exception's message the SDK logs, by default."""
@@ -140,10 +142,42 @@ def _cut(err: dict[str, JSON], key: str, limit: int, *, keep_tail: bool) -> None
     fits(lo)
 
 
+def database_error(exc: BaseException) -> dict[str, JSON] | None:
+    """How a database error is stored (core contract, section 6, item 17): an error psycopg raised
+    for one the server sent (it has an SQLSTATE), or the ``StepError`` a step failure of one became,
+    is ``{"type": "DatabaseError", "message", "sqlstate"}``, and nothing more of it: its DETAIL, HINT,
+    CONTEXT and statement may quote values. The message is the primary one, or for an input-decoding
+    SQLSTATE, whose message quotes the value, the SDK's own description unless ``debug_values``
+    (item 18). None for any other exception. Never raises."""
+    try:
+        if isinstance(exc, StepError):
+            if exc.type_name != DATABASE_ERROR:
+                return None
+            code, text = exc.sqlstate, exc.message
+        elif isinstance(exc, psycopg.Error):
+            code = exc.sqlstate
+            own = None if debug_values.get() else DECODING.get(code or "")
+            primary = exc.diag.message_primary
+            text = own if own is not None else primary if isinstance(primary, str) and primary else type(exc).__name__
+        else:
+            return None
+        if not isinstance(code, str) or _SQLSTATE.fullmatch(code) is None or not isinstance(text, str):
+            return None
+    except BaseException:  # noqa: BLE001 - an error object that can't be read is stored as any other
+        return None
+    if len(text) > DATABASE_MESSAGE_CHARS:
+        text = text[:DATABASE_MESSAGE_CHARS] + CUT
+    return {"type": DATABASE_ERROR, "message": clean_text(text), "sqlstate": code}
+
+
 def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dict[str, JSON]:
     """The error object a worker reports for an exception: its type (an SDK-made error's shared
     name, ``value_profile`` say), message and module, and as much of its traceback as fits in
-    ``limit`` bytes of jsonb text."""
+    ``limit`` bytes of jsonb text. A database error is ``database_error``'s object, with the
+    traceback, the SDK's own field, beside it."""
+    stored = database_error(exc)
+    if stored is not None:
+        return bounded({**stored, "traceback": clean_text(traceback_of(exc))}, limit)
     cls = type(exc)
     message = db_message(exc) if isinstance(exc, psycopg.Error) else message_of(exc)
     err: dict[str, JSON] = {

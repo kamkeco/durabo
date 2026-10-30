@@ -80,16 +80,27 @@ class StepError(RipresaError):
     """A step failed with an exception a replay couldn't raise again: its class can't be imported
     (one defined inside a function, say) or rebuilt. The handler gets this instead, on the first
     run and on every replay alike, so both take the same branch. ``type_name`` is the original
-    exception's ``module.QualifiedName`` and ``message`` its message."""
+    exception's ``module.QualifiedName`` and ``message`` its message.
 
-    def __init__(self, type_name: str, message: str, retryable: bool = True) -> None:
+    A database error the server sent (psycopg's errors with an SQLSTATE) is stored as
+    ``{"type": "DatabaseError", "message", "sqlstate"}`` (core contract, section 6, item 17) and
+    reaches the handler as a ``StepError`` whose ``type_name`` is ``DatabaseError`` and whose
+    ``sqlstate`` is the code (``"23505"``), on the first run as on replay; ``sqlstate`` is None for
+    any other."""
+
+    sqlstate: str | None = None
+
+    def __init__(self, type_name: str, message: str, retryable: bool = True, sqlstate: str | None = None) -> None:
         super().__init__(type_name, message)
         self.type_name = type_name
         self.message = message
         self.retryable = retryable  # False when it stands for a NonRetryable: fails the task for good
+        if sqlstate is not None:
+            self.sqlstate = sqlstate
 
     def __str__(self) -> str:
-        return f"{self.type_name}: {self.message}"
+        text = f"{self.type_name}: {self.message}"
+        return text if self.sqlstate is None else f"{text} (SQLSTATE {self.sqlstate})"
 
 
 class NonRetryable(Exception):
@@ -161,6 +172,7 @@ VALUE_PROFILE = "value_profile"
 STEP_TIMEOUT = "step_timeout"
 WRONG_DATABASE = "wrong_database"  # a transactional step on a connection to another database
 TRANSACTION_ENDED = "transaction_ended"  # a transactional step's code ended its transaction
+DATABASE_ERROR = "DatabaseError"  # a database error the server sent: {"type", "message", "sqlstate"}
 SDK_ERROR_TYPES: dict[type[BaseException], str] = {
     ValueProfileError: VALUE_PROFILE,
     StepTimeout: STEP_TIMEOUT,

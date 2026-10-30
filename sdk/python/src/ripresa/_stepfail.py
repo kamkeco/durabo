@@ -32,8 +32,8 @@ import psycopg
 
 from ._codec import JSON
 from ._dberrors import db_message
-from ._errors import SDK_ERROR_CLASSES, NonRetryable, StepError, stored_type
-from ._failure import CUT, bounded, clean_text, traceback_of
+from ._errors import DATABASE_ERROR, SDK_ERROR_CLASSES, NonRetryable, StepError, stored_type
+from ._failure import CUT, bounded, clean_text, database_error, traceback_of
 from ._profile import MAX_SAFE_INT
 
 CAUSE_DEPTH = 8
@@ -86,7 +86,14 @@ def deliver(exc: Exception) -> NoReturn:
 def survived(exc: Exception) -> tuple[dict[str, JSON], Exception]:
     """The record of a step failure the handler may survive, and what the handler gets: ``exc``
     itself when a replay rebuilds it exactly, otherwise a ``StepError``, which a replay rebuilds
-    exactly. Never raises, whatever ``exc`` does."""
+    exactly. Never raises, whatever ``exc`` does. A database error is recorded as
+    ``{"type": "DatabaseError", "message", "sqlstate"}`` (core contract, section 6, item 17), and the
+    handler gets what a replay rebuilds from it: a ``StepError`` carrying the SQLSTATE."""
+    stored = database_error(exc)
+    if stored is not None:
+        again = rebuild(stored)
+        if again is not None:
+            return stored, again
     module, qualname = _names(type(exc))
     message: str | None = None
     try:
@@ -267,7 +274,13 @@ def rebuild(error: Mapping[str, JSON], depth: int = 0) -> Exception | None:
     """The exception a checkpointed step failure records: an instance of exactly the recorded class,
     with the recorded args and message, given the recorded attributes, data descriptors, cause and
     context. None when the class (or a linked exception's) can't be imported, or the exception can't
-    be built again exactly."""
+    be built again exactly. A database error's record (``database_error``) is a ``StepError`` of
+    type ``DatabaseError`` carrying its SQLSTATE, whichever SDK wrote it."""
+    if error.get("type") == DATABASE_ERROR and "module" not in error:
+        code, message = error.get("sqlstate"), error.get("message")
+        if isinstance(code, str) and isinstance(message, str):
+            return StepError(DATABASE_ERROR, message, True, code)
+        return None
     cls = _sdk_class(error) or _importable(error.get("module"), error.get("type"))
     raw_args: object = error.get("args")
     if cls is None or not isinstance(raw_args, list):

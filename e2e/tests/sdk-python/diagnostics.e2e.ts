@@ -40,14 +40,15 @@ test.describe('python sdk: diagnostics', () => {
     const logs = worker.output();
     for (const text of [stored, checkpoints, logs]) expect(text).not.toMatch(/RV_SECRET/);
 
-    expect((await taskRow(db, ids.db)).error).toMatchObject({ type: 'RaiseException', message: 'safe message (SQLSTATE P0001)' });
+    // A database error is stored as {type: DatabaseError, message, sqlstate} (section 6, item 17).
+    expect((await taskRow(db, ids.db)).error).toMatchObject({ type: 'DatabaseError', message: 'safe message', sqlstate: 'P0001' });
     expect(logs).toMatch(/task \S+ failed for good on attempt 1:\nTraceback \(most recent call last\):\n[\s\S]*RaiseException: safe message \(SQLSTATE P0001\)/);
     expect(logs).toMatch(/RaiseException: safe message \(SQLSTATE P0001\)\n\nThe above exception was the direct cause of the following exception:\n\nTraceback \(most recent call last\):\n[\s\S]*RuntimeError: wrapped/);
     // The log bounds a message at 2,000 characters; the stored error keeps it whole.
     expect(logs).toMatch(new RegExp(`ValueError: ${'x'.repeat(2000)}…\\n`));
     expect(logs).not.toMatch(/xTAIL/);
     expect((await taskRow(db, ids.long)).error?.message).toBe(`${'x'.repeat(5000)}TAIL`);
-    expect((await taskRow(db, ids.step)).result).toBe('StepError: psycopg.errors.RaiseException: safe message (SQLSTATE P0001)');
+    expect((await taskRow(db, ids.step)).result).toBe('StepError: DatabaseError: safe message (SQLSTATE P0001)');
     expect((await taskRow(db, ids.validator)).error?.message).toContain('secret: value_error');
     // A traceback names each frame's file, line and function; the line's source, which can quote
     // values, only with debug_values.
@@ -59,7 +60,7 @@ test.describe('python sdk: diagnostics', () => {
     expect((await taskRow(db, ids.keyedResult)).error).toMatchObject({ type: 'value_profile', message: 'result.<key 1>: sets have no stable order; pass a sorted list' });
     expect((await taskRow(db, ids.keyedModel)).error?.message).toBe("can't decode the payload: payload: lines.<key>: int_parsing");
     // PostgreSQL's input-decoding errors quote the value: the SDK's own words and the SQLSTATE.
-    expect((await taskRow(db, ids.decoding)).error).toMatchObject({ type: 'InvalidTextRepresentation', message: 'a value is not valid input for its type (SQLSTATE 22P02)' });
+    expect((await taskRow(db, ids.decoding)).error).toMatchObject({ type: 'DatabaseError', message: 'a value is not valid input for its type', sqlstate: '22P02' });
     expect(logs).toMatch(/InvalidTextRepresentation: a value is not valid input for its type \(SQLSTATE 22P02\)/);
   });
 

@@ -313,7 +313,7 @@ class Run:
         the first run and every replay agree. Never raises, whatever ``exc`` does."""
         record, delivered = survived(exc)
         self._failed[seq] = (kind, name, record, delivered)
-        if delivered is not exc:
+        if delivered is not exc and not (isinstance(delivered, StepError) and delivered.sqlstate is not None):
             self.lease.log(
                 logging.WARNING,
                 "task %s: step %r failed with %s, which a replay couldn't raise again exactly: the handler gets a"

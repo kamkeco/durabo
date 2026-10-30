@@ -120,7 +120,11 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   standing for a `NonRetryable` is non-retryable too (`retryable=False`). The fields beyond `type`
   and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `context`, `suppress_context`,
   `traceback`) are
-  this SDK's own encoding; conformance compares type, message and retryability only.
+  this SDK's own encoding; conformance compares type, message and retryability only. A database
+  error the server sent (psycopg's errors with an SQLSTATE) is recorded as both SDKs record one,
+  `{"type": "DatabaseError", "message", "sqlstate"}` and nothing more (contract section 6, item 17),
+  and the handler gets a retryable `StepError` whose `type_name` is `DatabaseError` and whose
+  `sqlstate` is the code (`"23505"`), on the first run as on every replay, without a warning.
 - `await ctx.transaction(name, fn, *, connection=None, max_attempts=1, retry=None, returns=None,
   isolation="read committed")`: a transactional step. `fn(conn)` runs its SQL on a connection to the
   engine's database inside a transaction, and that SQL commits together with the step's checkpoint,
@@ -326,7 +330,9 @@ What the logs say, by default:
   stored error keeps the whole message (within the engine's 64 KiB).
 - A database error (psycopg's), in the logs and in what a task stores: its primary message and
   SQLSTATE only, never its DETAIL, HINT, CONTEXT or statement, which can quote the values sent; also
-  when it is the cause of another exception. PostgreSQL's input-decoding errors quote the value in
+  when it is the cause of another exception. A task's error, a step's record and a transactional
+  step's record store one with an SQLSTATE as `{"type": "DatabaseError", "message", "sqlstate"}`
+  (a task's error adds its traceback, frames without their source). PostgreSQL's input-decoding errors quote the value in
   their primary message too: those show the SQLSTATE and the SDK's own words instead, wherever
   they come from (your connection, the SDK's, a handler's own). A mapped `ValueProfileError`
   carries none of it: not as its cause, not as its context.
