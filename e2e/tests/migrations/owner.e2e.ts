@@ -2,15 +2,18 @@
 // someone granted EXECUTE; every call that changes something checks that its session holds the
 // migration lock; a role that isn't the owner can still take the lock's advisory key, since
 // advisory locks need no privilege, so the client names the session that holds it and says who
-// can end it (ADR 0009, "Who may hold the lock"); a stuck session of the owner is taken over.
-// Contract: "Upgrades and history (E17)", "The loop".
+// can end it (ADR 0009, "Who may hold the lock"); a stuck session of the owner is taken over; and a
+// condition counts only objects the owner owns, so a role granted CREATE on the schemas can't fake
+// a postcondition, and a migration doesn't finish while one holds it (review R2). Contract:
+// "Upgrades and history (E17)", "The loop".
 
 import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
 import { sqlError } from '../security/helpers.ts';
-import { FINISH, bundleWith, gone, releaseBundle, withLoginRoles } from './helpers.ts';
+import { FINISH, bundleWith, gone, indexState, releaseBundle, steps, withLoginRoles } from './helpers.ts';
+import type { Step } from './helpers.ts';
 
 const CALLS = [
   'select * from ripresa.migrate_lock()',
@@ -123,4 +126,70 @@ test('a session of the owner left holding the lock is waited for, and taken over
   expect(run.schemaVersion).toBe(2);
   expect(lines).toContain(`took the migration lock over from session ${pid}`);
   await gone(db, pid);
+});
+
+test('a role granted all on both schemas can\'t satisfy a condition with a decoy of its own, so its index doesn\'t get a nontx step recorded done, and the migration doesn\'t finish while it holds CREATE (review R2)', async ({ db }) => {
+  const build: Step = {
+    kind: 'nontx',
+    statement: 'create index concurrently e17_decoy_idx on ripresa.tasks (id)',
+    verify: { index_valid: 'ripresa.e17_decoy_idx' },
+    cleanup: 'drop index concurrently if exists ripresa.e17_decoy_idx',
+    cleanup_effect: 'undoes',
+    locks: 'ShareUpdateExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 60_000,
+  };
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'decoy', steps: [build, FINISH] }]));
+  await withLoginRoles(db, ['decoy'], async ({ decoy }) => {
+    // The review's P1: an administrator grants a role all on both schemas, which configure_grants
+    // never does; the role still can't call a migrate_* function, but it can create objects there.
+    await db.query(`grant all on schema ripresa, ripresa_v1 to "${decoy!.name}"`);
+    const asDecoy = async (sql: string): Promise<void> => {
+      const c = new pg.Client({ connectionString: decoy!.url });
+      c.on('error', () => {});
+      await c.connect();
+      try {
+        await c.query(sql);
+      } finally {
+        await c.end().catch(() => {});
+      }
+    };
+    await asDecoy(`create table ripresa.e17_decoy (k int);
+      create index e17_decoy_idx on ripresa.e17_decoy (k);
+      create function ripresa.e17_decoy_fn(integer) returns int language sql as 'select 1'`);
+    const holds = async (condition: unknown): Promise<boolean> =>
+      (await db.one<{ v: boolean }>('select ripresa.migration_condition_holds($1::jsonb) as v', [JSON.stringify(condition)])).v;
+    // Another role's objects are as good as none, for every kind of condition.
+    expect({
+      relation: await holds({ relation: 'ripresa.e17_decoy' }),
+      index_valid: await holds({ index_valid: 'ripresa.e17_decoy_idx' }),
+      column: await holds({ column: ['ripresa.e17_decoy', 'k'] }),
+      function: await holds({ function: 'ripresa.e17_decoy_fn(integer)' }),
+      no_relation: await holds({ no_relation: 'ripresa.e17_decoy' }),
+      no_index: await holds({ no_index: 'ripresa.e17_decoy_idx' }),
+      no_column: await holds({ no_column: ['ripresa.e17_decoy', 'k'] }),
+      no_function: await holds({ no_function: 'ripresa.e17_decoy_fn(integer)' }),
+    }).toEqual({ relation: false, index_valid: false, column: false, function: false, no_relation: true, no_index: true, no_column: true, no_function: true });
+
+    // The step isn't done before it runs: it runs, and its statement meets the decoy's name.
+    const first = await sqlError(migrate({ url: db.directUrl, bundle }));
+    expect(first?.code).toBe('42P07');
+    expect(await steps(db, 2)).toEqual([
+      { step: 1, started: true, done: false, attempts: 1, cleanups: 0 },
+      { step: 2, started: false, done: false, attempts: 0, cleanups: 0 },
+    ]);
+
+    // Without the decoy the index is built, and the finish refuses while the role holds CREATE.
+    await asDecoy('drop table ripresa.e17_decoy; drop function ripresa.e17_decoy_fn(integer)');
+    const second = await sqlError(migrate({ url: db.directUrl, bundle }));
+    expect([second?.code, second?.message]).toEqual([
+      '42501',
+      'migration 2 step 2 (tx, run) failed: 42501: migration: only the owner of Ripresa\'s schemas (ripresa) may create objects in them, ' +
+        `but CREATE is granted on schema ripresa to ${decoy!.name}, schema ripresa_v1 to ${decoy!.name}: revoke it (configure_grants does), then migrate again`,
+    ]);
+    expect(await indexState(db, 'ripresa.e17_decoy_idx')).toBe('valid');
+    expect((await steps(db, 2)).map((s) => s.done)).toEqual([true, false]);
+    await db.query(`revoke create on schema ripresa, ripresa_v1 from "${decoy!.name}"`);
+    expect((await migrate({ url: db.directUrl, bundle })).schemaVersion).toBe(2);
+  });
 });

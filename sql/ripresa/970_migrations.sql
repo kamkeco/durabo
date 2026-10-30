@@ -106,7 +106,10 @@ as $$
      and (p_name #>> '{}') ~ '^(ripresa|ripresa_v1)\.[a-z_][a-z0-9_]{0,62}$'
 $$;
 
--- The relation a valid name names, or null.
+-- The relation a valid name names, or null. Only a relation the schema's owner owns counts (review
+-- R2): a role someone granted CREATE on the schema could otherwise satisfy a postcondition with a
+-- table or index of its own, and get a nontx step recorded done without running it. An index is
+-- owned by its table's owner, and migration_finish refuses while another role holds CREATE.
 create function ripresa.migration_relation(p_name text) returns oid
 language sql stable
 set search_path = pg_catalog, pg_temp
@@ -114,7 +117,7 @@ as $$
   select c.oid
   from regexp_match(p_name, '^([^.]+)\.(.+)$') as m (part)
   join pg_namespace as n on n.nspname = m.part[1]
-  join pg_class as c on c.relnamespace = n.oid and c.relname = m.part[2]
+  join pg_class as c on c.relnamespace = n.oid and c.relname = m.part[2] and c.relowner = n.nspowner
 $$;
 
 -- What is wrong with a condition, or null. A condition is an object with one key:
@@ -125,7 +128,8 @@ $$;
 --                                                        ripresa.signature_of writes them
 --   {"detached": ["s.parent", "s.child"]}                child isn't a partition of parent (any longer)
 --   {"detach_pending": ["s.parent", "s.child"]}          child's DETACH ... CONCURRENTLY began and wasn't finished
--- Every name is schema-qualified, in ripresa or ripresa_v1.
+-- Every name is schema-qualified, in ripresa or ripresa_v1, and only objects the schema's owner owns
+-- count: another role's object of that name is as good as none (review R2).
 create function ripresa.migration_condition_problem(p_condition jsonb) returns text
 language plpgsql immutable
 set search_path = pg_catalog, pg_temp
@@ -193,7 +197,8 @@ begin
   when 'function', 'no_function' then
     return (v_key = 'function') = exists (
       select 1 from pg_proc as p join pg_namespace as n on n.oid = p.pronamespace
-      where n.nspname = v_fn[1] and p.proname = v_fn[3] and ripresa.signature_of(p.oid) = v_fn[2]);
+      where n.nspname = v_fn[1] and p.proname = v_fn[3] and p.proowner = n.nspowner
+        and ripresa.signature_of(p.oid) = v_fn[2]);
   when 'detached' then
     return not exists (select 1 from pg_inherits as i
                        where i.inhparent = ripresa.migration_relation(v_arg ->> 0)
