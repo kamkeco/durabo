@@ -7,7 +7,9 @@
 -- both schemas, the convergence configure_grants runs is applied with the stored role mapping
 -- (so a function the migration placed in ripresa.role_functions reaches the roles mapped onto
 -- its Ripresa roles), and the result is asserted. It updates configure_grants' lock row first, so
--- a concurrent configure_grants runs wholly before or after it. Keep it in step with 990.
+-- a concurrent configure_grants runs wholly before or after it. Keep it in step with 990. Every
+-- step's report converges too, in the step's own transaction (migration_converge, 973: Astra's E17
+-- B2), so no committed step left a function callable beyond its roles before this one.
 --
 -- Before all that, it refuses while a role other than the owner holds CREATE on either schema
 -- (review R2): migration_create_check (971_migrate_lock.sql), which migrate_lock runs too. Such a

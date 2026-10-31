@@ -284,6 +284,34 @@ administrator's concurrent `configure_grants` runs wholly before or after it. So
 The probe checked it: after the migration the mapped worker role called the new function, both
 mapped roles kept calling the old ones, and PUBLIC held no `EXECUTE` on any of Ripresa's functions.
 
+The finish alone isn't enough (Astra's E17 B2): a migration's steps commit one by one, and a
+function a step creates has PUBLIC `EXECUTE` (PostgreSQL's default, which stays the operator's
+choice: a schema's `ALTER DEFAULT PRIVILEGES` can't take it away), while every mapped role holds
+`USAGE` on `ripresa_v1`. So every report converges too, in the step's own transaction
+(`migration_converge`, 973): `migrate_done`, a batch's `again` included, and `migrate_cleaned`.
+It refuses while another role holds `CREATE`, takes `configure_grants`' lock (a write-blocking
+step's report waits for it only within the step's `lock_timeout`, and at REPEATABLE READ or
+SERIALIZABLE a `configure_grants` committed after the step's snapshot fails it with `40001`, which
+the loop retries), and runs `apply_grants` when `privilege_changes` isn't empty. A nontx statement
+or cleanup commits before its report, so format 1 allows there only one statement that can't create
+or alter a routine, a type or a privilege: `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX
+CONCURRENTLY`, `REINDEX ... CONCURRENTLY` and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
+or `FINALIZE` (`migration_nontx_problem`, 971, which reads the text with the transaction-control
+lexer), and `migrate_next` hands one out only where `standard_conforming_strings` is on, as the
+lexer read it.
+
+Converging costs: on the timing server (round 5), a report with nothing to change read about 1,050
+buffers in 3 to 6 ms, against 13 to 17 before, and one that granted a new function about 4,200 in
+20 to 50 ms. Each run of a 500-row backfill took about 10 ms, so converging at every `again` would
+make a long batch about half again as slow. A batch's `again` report therefore converges only when
+its transaction wrote a row in `pg_proc`, `pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`,
+`pg_authid`, `ripresa.role_functions` or `ripresa.role_grantees`, by the backend's own counts for the
+transaction (`pg_stat_get_xact_tuples_*`), which include subtransactions, committed or not, and which
+nothing flushes inside a transaction; `TRUNCATE` of the role map rewrites `pg_class`. Such counts
+can be dodged only by turning `track_counts` off, so where it is off, or the owner may set it (a
+superuser, or one granted `SET` or `ALTER SYSTEM` on it), every report converges. Every other report
+converges always.
+
 ### Crash recovery
 
 | Where it stops | What happens next |
