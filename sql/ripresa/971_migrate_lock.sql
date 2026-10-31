@@ -625,10 +625,17 @@ declare
   v_sum text;
   v_problem text;
 begin
+  -- A format-1 bundle starts at version 1 (Astra's E17 B3): a base numbered 9 would be adopted as
+  -- version 9 with no migration 1 to 8, and a bundle without its base would load on a current
+  -- install without its base's checksum being compared. A starting base (a squashed bundle) needs a
+  -- later format.
   if jsonb_typeof(p_migration) is distinct from 'object' or not ripresa.migration_int_ok(p_migration -> 'version', 1, 1000000)
+     or (p_previous is null and (p_migration ->> 'version')::int <> 1)
      or (p_previous is not null and (p_migration ->> 'version')::int <> p_previous + 1) then
     raise exception using errcode = '22023', message = case
-      when p_previous is null then 'migrations: the bundle''s first migration: an object whose version is an integer from 1'
+      when p_previous is null then format(
+        'migrations: the bundle''s first migration: an object whose version is 1, not %s: a bundle of format 1 holds every '
+        'migration from its base, version 1', coalesce(p_migration ->> 'version', 'missing'))
       else format('migrations: the migration after version %s: an object whose version is %s', p_previous, p_previous + 1) end;
   elsif jsonb_typeof(p_migration -> 'checksum') is distinct from 'string' or (p_migration ->> 'checksum') !~ '^[0-9a-f]{64}$' then
     raise exception using errcode = '22023', message = format(
@@ -667,10 +674,12 @@ begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   perform ripresa.migration_bundle_check(p_bundle);
+  -- The first migration is checked whatever it is, so a bundle that doesn't start at version 1 is
+  -- refused here too, before anything is recorded (Astra's E17 B3).
+  perform ripresa.migration_check(p_migration, true, null);
   if not (p_migration ? 'adopt') then
     return 'not needed';
   end if;
-  perform ripresa.migration_check(p_migration, true, null);
   if exists (select 1 from ripresa.migrations) then
     return 'not needed';
   end if;
