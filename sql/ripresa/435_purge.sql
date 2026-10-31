@@ -5,8 +5,9 @@
 -- tasks".
 
 -- The rows of history (checkpoints, attempts, messages and recorded child results) that one purge
--- call reads and deletes at most. A task whose history doesn't fit what is left of it isn't deleted
--- by the call: its expire_at becomes now, and the retention job deletes it in batches.
+-- call reads and deletes at most, each row counting once. A task whose history doesn't fit what is
+-- left of it, or whose fit only a read past it would tell, isn't deleted by the call: its expire_at
+-- becomes now, and the retention job deletes it in batches.
 create function ripresa.purge_row_budget() returns int
 language sql immutable
 as $$ select 10000 $$;
@@ -63,6 +64,7 @@ declare
   v_held uuid[];
   v_now timestamptz;
   v_left int := ripresa.purge_row_budget();
+  v_room int := 0;
   v_n int;
   v_id uuid;
   v_fits uuid[] := '{}';
@@ -99,21 +101,30 @@ begin
                          or (select k.task_id from ripresa.idempotency_keys as k
                              where k.queue = t.queue and k.key = t.idempotency_key and k.task_id = t.id) is null)
                   order by t.id);
-  -- The budget, task by task in id order: a task whose history fits what is left goes now; one
-  -- that doesn't is scheduled, the rows read to find out counting too.
+  -- The budget, task by task in id order, every row read to find out counting: a task's history is
+  -- counted up to what is left, so the counts never read past the budget. One whose count stops
+  -- short of that fits and goes now; one whose count reaches it may have more, which only another
+  -- read would tell, so it is scheduled, as is every task after the budget is spent, unread.
   foreach v_id in array v_held loop
-    v_n := ripresa.purge_history(v_id, v_left + 1);
-    if v_n <= v_left then
+    if v_left = 0 then
+      v_late := v_late || v_id;
+      continue;
+    end if;
+    v_n := ripresa.purge_history(v_id, v_left);
+    if v_n < v_left then
       v_fits := v_fits || v_id;
+      v_room := v_room + v_n;
     else
       v_late := v_late || v_id;
     end if;
-    v_left := greatest(v_left - v_n, 0);
+    v_left := v_left - v_n;
   end loop;
   v_info := (select jsonb_object_agg(t.id, jsonb_build_object('queue', t.queue, 'task', t.task, 'state', t.state))
              from ripresa.tasks as t where t.id = any (v_held));
   if cardinality(v_fits) > 0 then
-    perform ripresa.retention_rows(v_fits, v_now, ripresa.purge_row_budget());
+    -- Within the rows counted, which are all there are: the call holds each task, and every writer
+    -- of a task's history (its lease's holder, a send, a child's final transition) holds it too.
+    perform ripresa.retention_rows(v_fits, v_now, v_room);
     -- A task still here kept history another transaction holds: scheduled with the others.
     v_late := v_late || array(select t.id from ripresa.tasks as t where t.id = any (v_fits));
     v_fits := array(select i from unnest(v_fits) as i where i <> all (v_late));

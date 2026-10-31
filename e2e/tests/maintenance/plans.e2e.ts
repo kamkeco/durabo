@@ -334,10 +334,11 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     // Not vacuous: promote took its deferred batch and two of due rows; retention deleted tasks
     // with their history from both queues and the reservations that ran out.
     expect({ promoted: promote?.promoted, batches: promote?.batches }).toEqual({ promoted: 590, batches: 3 });
-    // The first batch of q's sweep has room for 300 of its 400 rows of history: 25 tasks wait.
+    // A batch of 50 candidates, four rows each, has room for 299 rows of history, more than their
+    // 200: every task due goes (140 of q, 50 of r), each with its four rows of history.
     expect({ deleted: retention?.deleted, history: retention?.history, keys_expired: retention?.keys_expired }).toEqual({
-      deleted: 140,
-      history: 660,
+      deleted: 190,
+      history: 760,
       keys_expired: 50,
     });
     const statements = ['update ripresa.tasks as t set state = \'ready\'', 'delete from ripresa.checkpoints', 'delete from ripresa.idempotency_keys'];

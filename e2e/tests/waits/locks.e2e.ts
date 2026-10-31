@@ -4,9 +4,8 @@
 // without waiting first and leaves its unit for later, counted as locked, while the rest moves on.
 
 import { expect, test } from '../../fixtures/index.ts';
-import type { TestDb } from '../../fixtures/index.ts';
-import { Engine, pause } from '../engine/helpers.ts';
-import { receive, send, spawn, waitTasks } from './helpers.ts';
+import { Engine } from '../engine/helpers.ts';
+import { receive, send, spawn, tickWatched, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -14,41 +13,6 @@ const CAPS = [
   { task: 'job', version: 1 },
 ];
 const WAIT_ROW = 'select 1 from ripresa.waits where task_id = $1 for update';
-type Report = Record<string, Record<string, unknown>>;
-
-/**
- * Runs a tick on `e` with no lock_timeout, watching its backend from another connection: if it ever
- * waits on a heavyweight lock, the wait event is recorded and the tick cancelled, so a regression
- * fails here instead of hanging. Returns the wait event (null when it never waited) and the report.
- */
-async function tickWatched(db: TestDb, e: Engine): Promise<{ blocked: string | null; report: Report | null }> {
-  await e.query('set lock_timeout = 0');
-  expect((await e.one<{ v: string }>("select current_setting('lock_timeout') as v")).v).toBe('0');
-  const pid = await e.pid();
-  let settled = false;
-  const pending = e.tick(60_000).then(
-    (t) => t.report as Report,
-    () => null,
-  );
-  void pending.finally(() => {
-    settled = true;
-  });
-  let blocked: string | null = null;
-  while (!settled) {
-    const [row] = await db.query<{ type: string | null; event: string | null }>(
-      'select wait_event_type as type, wait_event as event from pg_stat_activity where pid = $1',
-      [pid],
-    );
-    if (row?.type === 'Lock') {
-      blocked = row.event;
-      await db.query('select pg_cancel_backend($1)', [pid]);
-      break;
-    }
-    await pause(5);
-  }
-  return { blocked, report: await pending };
-}
-
 const stateOf = async (e: Engine, id: string) => (await e.one<{ state: string }>('select state from ripresa.tasks where id = $1', [id])).state;
 
 /** A parent waiting for all of its one child, which `childOptions` configures; both ids. */

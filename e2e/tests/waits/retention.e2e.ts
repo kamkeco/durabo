@@ -4,7 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, sqlError } from '../engine/helpers.ts';
-import { LEVELS, childWaitAt, sessionAt, spawn, waitTasks } from './helpers.ts';
+import { LEVELS, childWaitAt, deleteTask, sessionAt, spawn, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -162,7 +162,7 @@ test.describe('retention of waits and child workflows', () => {
     expect((await waitTasks(e, p, 2, 'all', kids)).status).toBe('waiting');
     expect(await e.complete(leases[0]!, 'first')).toBe('ok');
     await e.query('alter table ripresa.tasks disable trigger tasks_retention_guard');
-    await e.query('delete from ripresa.tasks where id = $1', [kids[0]]);
+    await deleteTask(e, kids[0]!);
     await e.query('alter table ripresa.tasks enable trigger tasks_retention_guard');
     expect(await e.complete(leases[1]!, 'second')).toBe('ok');
     expect(await e.one('select state, error ->> $2 as type from ripresa.tasks where id = $1', [parent, 'type'])).toEqual({
@@ -188,7 +188,7 @@ test.describe('retention of waits and child workflows', () => {
     expect((await waitTasks(e, p, 3, 'w3', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 3)).toEqual(winnerB);
     // a goes (recorded, so the guard lets it): a new first-wait still picks b, against a's record.
-    await e.query('delete from ripresa.tasks where id = $1', [a]);
+    await deleteTask(e, a);
     expect([await exists(e, a), await exists(e, b)]).toEqual([false, true]);
     expect((await waitTasks(e, p, 4, 'w4', [a, b], 'first')).status).toBe('resolved');
     expect(await childWaitAt(e, parent, 4)).toEqual(winnerB);
@@ -223,7 +223,7 @@ test.describe('retention of waits and child workflows', () => {
     expect(await e.complete(again, 'second run')).toBe('ok');
     expect((await waitTasks(e, p, 3, 'w3', [a], 'all')).status).toBe('resolved');
     // Deleted, the child is known only by its two records; a new wait takes the later one.
-    await e.query('delete from ripresa.tasks where id = $1', [a]);
+    await deleteTask(e, a);
     expect(await exists(e, a)).toBe(false);
     expect((await waitTasks(e, p, 4, 'w4', [a], 'all')).status).toBe('resolved');
     const second = [expect.objectContaining({ task_id: a, state: 'succeeded', result: 'second run' })];

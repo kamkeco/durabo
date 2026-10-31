@@ -32,6 +32,26 @@ create function ripresa.retention_recheck_ms() returns int
 language sql immutable
 as $$ select 60000 $$;
 
+-- Nothing deletes a task's history by cascading from the task row: retention_rows drains every
+-- table that names a task first, in bounded chunks taken without waiting, so a table it forgot
+-- fails the task's delete loudly (23503) instead of deleting its rows outside the batch's bound,
+-- and the report counts what was really deleted. E06's tables (waits, messages, wait_results)
+-- declare theirs the same way in 500_waits.sql.
+alter table ripresa.leases drop constraint leases_task_id_fkey,
+  add constraint leases_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
+alter table ripresa.attempts drop constraint attempts_task_id_fkey,
+  add constraint attempts_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
+alter table ripresa.checkpoints drop constraint checkpoints_task_id_fkey,
+  add constraint checkpoints_task_id_fkey foreign key (task_id) references ripresa.tasks (id);
+
+-- Rows one retention batch writes for each candidate besides its history (rule f): its task, its
+-- reservation, its purge_expiry row and its deferral (set aside, or done with), at most one each.
+-- A batch takes at most 50 candidates, so at least 299 of its 500 rows are left for their history,
+-- the sweep's cursor taking one more.
+create function ripresa.retention_unit_rows() returns int
+language sql immutable
+as $$ select 4 $$;
+
 -- The sweep's cursor, one row: the position in expiry order (expire_at, id) past which it hasn't
 -- looked, every task before it deleted or deferred, and when it restarts from the start. Read
 -- without a WHERE clause, as its one heap page, not through its key.
@@ -136,6 +156,7 @@ declare
   v_kept uuid[];
   v_ids uuid[];
   v_held uuid[];
+  v_left uuid[];
   v_room int := p_room;
   v_res jsonb;
 begin
@@ -184,11 +205,16 @@ begin
         p_run := ripresa.tick_failed(p_run, sqlstate, sqlerrm);
     end;
   end loop;
-  -- Candidates still there and not deferred have history left.
-  perform ripresa.tick_defer(4, array(
-      select t.id from ripresa.tasks as t where t.id = any (v_held)
-        and (select d.task_id from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id) is null),
-    p_run.now, case when v_room = 0 then 0 else 1000 end, false, 'history', null, null);
+  -- Candidates still there and not deferred have history left: with the room spent, more than it
+  -- held, due again at once; with room left, rows another transaction holds (each drain took every
+  -- row it could), so the task is locked and waits a second.
+  v_left := array(select t.id from ripresa.tasks as t where t.id = any (v_held)
+                    and (select d.task_id from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = t.id) is null);
+  if v_room = 0 then
+    perform ripresa.tick_defer(4, v_left, p_run.now, 0, false, 'history', null, null);
+  else
+    p_run.locked := p_run.locked + ripresa.tick_defer(4, v_left, p_run.now, 1000, false, 'locked', null, 'history held');
+  end if;
   return p_run;
 end $$;
 
@@ -243,8 +269,8 @@ as $$
 declare
   v_run ripresa.tick_run := ripresa.tick_start(4, 'retention', p_subxacts, false, p_now, '{"deleted": 0, "history": 0}');
   v_clear boolean := ripresa.tick_deferred_next(4) is null;
-  -- Rows touched this call (rule f): each candidate counts two (the task and its reservation),
-  -- each row of history one.
+  -- Rows touched this call (rule f): each candidate counts retention_unit_rows(), each row of
+  -- history one, and each sweep batch one for the cursor.
   v_units int := 0;
   v_history int;
   v_ids uuid[];
@@ -263,7 +289,7 @@ begin
   end if;
   -- First, the rows it deferred that are due again. One that isn't finished any more (resumed) is
   -- done with; one another transaction holds waits another second.
-  v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(4, p_now, 100) end;
+  v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(4, p_now, 50) end;
   if cardinality(v_ids) > 0 then
     v_items := array(select row(t.expire_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
                      where t.id = any (v_ids) and t.state in ('succeeded', 'failed', 'cancelled')
@@ -274,10 +300,11 @@ begin
     update ripresa.tick_deferrals as d set until = ripresa.add_ms_saturating(p_now, 1000)
     where d.job = 4 and d.task_id = any (v_ids) and d.until <= p_now
       and d.task_id <> all (array(select i.id from unnest(v_items) as i));
+    -- Every id due counts a unit: one not taken has its deferral deleted or moved.
     v_history := (v_run.counts ->> 'history')::int;
     v_run := ripresa.retention_batch(v_run, array(select i.id from unnest(v_items) as i), null,
-      ripresa.tick_batch_size() - 2 * cardinality(v_items));
-    v_units := v_units + 2 * cardinality(v_items) + (v_run.counts ->> 'history')::int - v_history;
+      ripresa.tick_batch_size() - ripresa.retention_unit_rows() * cardinality(v_ids));
+    v_units := v_units + ripresa.retention_unit_rows() * cardinality(v_ids) + (v_run.counts ->> 'history')::int - v_history;
   end if;
 
   -- Then the sweep, in expiry order from the cursor, or from the start once it is due to restart.
@@ -307,7 +334,7 @@ begin
           and (v_clear or (select d.task_id from ripresa.tick_deferrals as d
                            where d.job = 4 and d.task_id = t.id) is null)
         order by t.expire_at, t.id
-        limit 100);
+        limit 50);
       exit when cardinality(v_items) = 0;
       v_after_at := (v_items[cardinality(v_items)]).due;
       v_after_id := (v_items[cardinality(v_items)]).id;
@@ -322,9 +349,10 @@ begin
         p_now, 1000, false, 'locked', null, 'task held');
       v_history := (v_run.counts ->> 'history')::int;
       v_run := ripresa.retention_batch(v_run, v_ids, (v_items[1]).due,
-        ripresa.tick_batch_size() - 2 * cardinality(v_items));
-      v_units := v_units + 2 * cardinality(v_items) + (v_run.counts ->> 'history')::int - v_history;
-      exit when v_run.more or cardinality(v_items) < 100;
+        ripresa.tick_batch_size() - ripresa.retention_unit_rows() * cardinality(v_items) - 1);
+      v_units := v_units + ripresa.retention_unit_rows() * cardinality(v_items) + 1
+        + (v_run.counts ->> 'history')::int - v_history;
+      exit when v_run.more or cardinality(v_items) < 50;
       -- One batch's worth always runs.
       if v_units >= ripresa.tick_batch_size() and clock_timestamp() >= p_budget_end then
         v_run.more := true;

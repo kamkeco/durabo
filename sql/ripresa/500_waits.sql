@@ -53,8 +53,10 @@ create index tasks_cascade on ripresa.tasks (finished_at, id)
   where cascade_pending and state in ('succeeded', 'failed', 'cancelled');
 
 -- The wait of a waiting task: at most one per task. Its outcome becomes the checkpoint for seq.
+-- Like every table that names a task, its foreign key doesn't cascade: retention deletes what
+-- names a task before the task (430_tick_retention.sql), and a row it missed fails the delete.
 create table ripresa.waits (
-  task_id uuid primary key references ripresa.tasks (id) on delete cascade,
+  task_id uuid primary key references ripresa.tasks (id),
   seq int not null check (seq >= 0),
   -- The checkpoint kind: receive (a message on topic) or wait (children).
   kind text not null check (kind in ('receive', 'wait')),
@@ -80,9 +82,10 @@ create table ripresa.waits (
 create index waits_deadline on ripresa.waits (deadline_at, task_id) where deadline_at is not null;
 
 -- Mailboxes: messages not yet received, per task and topic in send order. receive deletes the
--- message it takes, whose payload lives on as the receive's checkpoint.
+-- message it takes, whose payload lives on as the receive's checkpoint. Those a finished task
+-- leaves unreceived, up to max_task_messages, retention deletes in bounded chunks before the task.
 create table ripresa.messages (
-  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  task_id uuid not null references ripresa.tasks (id),
   topic text not null,
   position bigint not null,
   payload jsonb not null,
@@ -124,9 +127,10 @@ create index abandoned_owner on ripresa.abandoned (owner_id);
 -- finished_at as of resolution. The wait's checkpoint holds the outcome and the count, and SDKs
 -- page the rows with ripresa_v1.wait_results, so no single value grows with the number of
 -- children. Rows never change: resuming a child later doesn't change what its parent recorded.
--- Deleted with the task, or with its checkpoints by continue_as_new.
+-- Deleted before the task, in retention's bounded chunks, or with its checkpoints by
+-- continue_as_new.
 create table ripresa.wait_results (
-  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  task_id uuid not null references ripresa.tasks (id),
   seq int not null,
   -- The child's position in the list the caller passed, from 0.
   idx int not null,
