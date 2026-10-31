@@ -73,10 +73,10 @@ class Stop extends Error {
 
 /** A user error raised by a step or by the handler: what `fail` writes. */
 class UserError extends Error {
-  readonly error: { type: string; message: string };
+  readonly error: { type: string; message: string; original_type?: string };
   readonly retryable: boolean;
   readonly op: number | undefined;
-  constructor(error: { type: string; message: string }, retryable: boolean, op?: number) {
+  constructor(error: { type: string; message: string; original_type?: string }, retryable: boolean, op?: number) {
     super(error.message);
     this.error = error;
     this.retryable = retryable;
@@ -110,7 +110,7 @@ function diagnostic(cause: unknown): string {
 }
 
 /** A step's outcome: its value as stored JSON text, or the error it raised; `live` when it ran in this attempt. */
-type StepOutcome = ({ ok: string } | { error: { type: string; message: string }; retryable: boolean }) & { live: boolean };
+type StepOutcome = ({ ok: string } | { error: { type: string; message: string; original_type?: string }; retryable: boolean }) & { live: boolean };
 
 /**
  * A replay met another operation than the one the history has at `seq`, or one its record doesn't
@@ -244,8 +244,21 @@ export function numbersInProfile(text: string): boolean {
   return true;
 }
 
+/**
+ * A step failure as the handler receives it (review B4): its type and message, and for an error
+ * class the SDK can't rebuild, `StepError` with the original's type (STATUS, "Step failures replay
+ * exactly"). Its record in a checkpoint adds `retryable: false` for one that isn't: what the SQL
+ * runner, which has no classes, rebuilds a replay's retryability from.
+ */
+type Failure = { type: string; message: string; original_type?: string; retryable?: boolean };
+
+/** Whether a `step` instruction catches its failure: `"caught": true`, or what the handler receives. */
+function catches(ins: Instruction): boolean {
+  return ins.caught === true || (ins.caught !== null && typeof ins.caught === 'object');
+}
+
 /** A step checkpoint's envelope, exactly one of {"ok"} and {"error": {type, message}}; undefined if it isn't one. */
-function stepEnvelope(text: string): { ok?: unknown; error?: { type: string; message: string } } | undefined {
+function stepEnvelope(text: string): { ok?: unknown; error?: Failure } | undefined {
   const value = JSON.parse(text) as unknown;
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const keys = Object.keys(value);
@@ -253,7 +266,7 @@ function stepEnvelope(text: string): { ok?: unknown; error?: { type: string; mes
   if (keys[0] === 'ok') return value;
   const error = (value as { error?: { type?: unknown; message?: unknown } }).error;
   if (keys[0] !== 'error' || error === null || typeof error !== 'object') return undefined;
-  return typeof error.type === 'string' && typeof error.message === 'string' ? value as { error: { type: string; message: string } } : undefined;
+  return typeof error.type === 'string' && typeof error.message === 'string' ? value as { error: Failure } : undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -539,14 +552,14 @@ export class SqlRunner {
       let holed: string | undefined;
       const refused = (op: number): UserError | undefined => (holed === undefined ? undefined
         : new UserError({ type: 'operation_after_failure', message: `operation ${op}: no durable call after ${holed}` }, false, op));
-      let pending: { seq: number; op: number; name: string; error: { type: string; message: string } } | undefined;
+      let pending: { seq: number; op: number; name: string; error: Failure; retryable: boolean } | undefined;
       // A step failure the handler survived is checkpointed before the next durable operation or
       // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
       const flush = async (): Promise<void> => {
         if (pending === undefined) return;
         const p = pending;
         pending = undefined;
-        await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: p.error }), abort.signal, p.op);
+        await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: { ...p.error, ...(p.retryable ? {} : { retryable: false }) } }), abort.signal, p.op);
         await at('after_checkpoint', p.op, p.name);
       };
       // Returning while recorded operations remain unreplayed is nondeterminism too (STATUS).
@@ -561,7 +574,11 @@ export class SqlRunner {
           const text = this.decodeStored(replay.value);
           const value = text === undefined ? undefined : stepEnvelope(text);
           if (value === undefined) throw new Undecodable(s, replay);
-          return value.error !== undefined ? { error: value.error, retryable: true, live: false } : { ok: this.decodeStored(replay.ok ?? 'null')!, live: false };
+          if (value.error !== undefined) {
+            const { retryable, ...error } = value.error;
+            return { error, retryable: retryable !== false, live: false };
+          }
+          return { ok: this.decodeStored(replay.ok ?? 'null')!, live: false };
         }
         await at('before_step', op, name);
         const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
@@ -603,16 +620,19 @@ export class SqlRunner {
             if (only !== undefined && !only.includes(attempt)) break; // a nondeterministic handler
             const hole = refused(op);
             if (hole !== undefined) {
-              if (ins.caught === true) continue; // the handler catches the SDK's error and goes on
-              throw hole;
+              if (!catches(ins)) throw hole;
+              this.caught(lease, attempt, op, name!, hole.error, false); // the handler catches the SDK's error and goes on
+              continue;
             }
             checkName(ins, op);
             const s = seq++;
             await flush();
             const outcome = await runStep(ins, s, op);
             if ('error' in outcome) {
-              if (ins.caught === true) {
-                if (outcome.live) pending = { seq: s, op, name: name!, error: outcome.error };
+              if (catches(ins)) {
+                // What the handler's catch receives, live or replayed (review B4).
+                this.caught(lease, attempt, op, name!, outcome.error, outcome.retryable);
+                if (outcome.live) pending = { seq: s, op, name: name!, error: outcome.error, retryable: outcome.retryable };
                 continue;
               }
               throw new UserError(outcome.error, outcome.retryable, op);
@@ -737,6 +757,12 @@ export class SqlRunner {
     }
   }
 
+  /** Reports what a `caught` step's catch received (runner-protocol.md, `caught`; review B4). */
+  caught(lease: Lease, attempt: number, op: number, name: string, error: Failure, retryable: boolean): void {
+    const received = { type: error.type, message: error.message, retryable, ...(error.original_type === undefined ? {} : { original_type: error.original_type }) };
+    this.protocol.emit({ event: 'caught', task_id: lease.taskId, attempt, op, name, error: received });
+  }
+
   /** One engine call, sent again after a lost connection, deadlock or serialization failure. */
   async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
     for (let tries = 1; ; tries++) {
@@ -782,7 +808,7 @@ export class SqlRunner {
    * every invocation is counted (review F11). Returns the value it produced, still in the tagged
    * encoding (the codec runs apart from it), or the error it raised.
    */
-  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal): Promise<{ value: unknown } | { error: { type: string; message: string }; retryable: boolean }> {
+  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal): Promise<{ value: unknown } | { error: Failure; retryable: boolean }> {
     this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
     if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) {
       // A body that never returns by itself: it ends when the step is aborted (its timeout, or the attempt stopping).
@@ -792,8 +818,11 @@ export class SqlRunner {
       });
       throw (signal?.reason as Error | undefined) ?? new Error('aborted');
     }
-    const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[] } | undefined;
+    const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[]; rebuildable?: boolean } | undefined;
     if (raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt))) {
+      // A class the SDK can't rebuild reaches the handler as its StepError, with the original's type
+      // and message, on this run too, so a replay takes the same branch (STATUS, "Step failures replay exactly").
+      if (raises.rebuildable === false) return { error: { type: 'StepError', message: raises.error.message, original_type: raises.error.type }, retryable: raises.retryable !== false };
       return { error: raises.error, retryable: raises.retryable !== false };
     }
     return { value: ins.returns ?? null };
@@ -804,7 +833,7 @@ export class SqlRunner {
    * body still running at `timeoutMs` is aborted, and the step fails with the SDK's `step_timeout`,
    * retryable like any failure. Without a timeout the body runs until it returns or the attempt stops.
    */
-  async timed<R>(timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>): Promise<R | { error: { type: string; message: string }; retryable: boolean }> {
+  async timed<R>(timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>): Promise<R | { error: Failure; retryable: boolean }> {
     const step = new AbortController();
     const stop = (): void => step.abort(attempt.reason);
     attempt.addEventListener('abort', stop, { once: true });

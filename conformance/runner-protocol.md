@@ -51,6 +51,7 @@ With **`transaction`** (`commit` or `rollback`), the runner plays an application
 | `effect` | `task_id`, `attempt`, `op`, `name` | a step's body ran: the stand-in for an external side effect |
 | `op_rejected` | `task_id`, `attempt`, `op`, `error`, `message`, `bound` | an instruction marked `rejected` was refused, as it should be; `bound` (`children` or `messages`) for `task_bound` |
 | `op_accepted` | `task_id`, `attempt`, `op` | an instruction marked `rejected` was accepted: a conformance failure |
+| `caught` | `task_id`, `attempt`, `op`, `name`, `error` | a `caught` step's failure reached the handler's catch, live or replayed: `error` is what the application received, `{"type", "message", "retryable", "original_type"}`, in the scenario's terms (the class's error type, the SDK's shared type for its own errors such as `step_timeout`, `StepError` with the original's type for a failure the SDK couldn't rebuild), and whether the SDK retries the task for it (review B4) |
 | `handler_done` | `task_id`, `attempt`, `outcome` | an attempt ended: the runner sends nothing more for it |
 | `log` | `level`, `message`, `fields` | the SDK logged a record: its level, its message as formatted, and every structured field it carries (TypeScript: the logger's `fields`; Python: the `LogRecord`'s `args`, its extra attributes and its exception), as JSON |
 | `enqueued`, `rejected`, `cancel_result`, `stopped` | `id`, ... | answers to commands |

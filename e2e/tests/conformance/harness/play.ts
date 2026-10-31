@@ -11,7 +11,7 @@ import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
 import { auditLogs, type LogRecord, logRecords } from './logs.ts';
-import { canonical, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
+import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
@@ -96,6 +96,22 @@ export function untag(value: Json): Json {
 
 function num(value: Json | undefined): number | undefined {
   return value instanceof Num ? Number(value.text) : undefined;
+}
+
+/** The handler instructions of a task by alias, children (`t1/c1`) by their parents' spawns. */
+export function handlerOf(scenario: Scenario, alias: string): Json[] | undefined {
+  const task = scenario.tasks[alias]?.task;
+  if (task !== undefined) return scenario.handlers[task];
+  const cut = alias.lastIndexOf('/');
+  if (cut < 0) return undefined;
+  const spawn = handlerOf(scenario, alias.slice(0, cut))?.find((i) => isObject(i) && i.op === 'spawn' && (i.name ?? i.task) === alias.slice(cut + 1));
+  return isObject(spawn ?? null) && typeof (spawn as JsonObject).task === 'string' ? scenario.handlers[(spawn as JsonObject).task as string] : undefined;
+}
+
+/** What a `step` instruction declares its catch receives (`"caught": {...}`), or undefined (`true`, or no catch). */
+export function declaredCatch(scenario: Scenario, alias: string, op: number): JsonObject | undefined {
+  const ins = handlerOf(scenario, alias)?.[op];
+  return isObject(ins ?? null) && isObject((ins as JsonObject).caught ?? null) ? ((ins as JsonObject).caught as JsonObject) : undefined;
 }
 
 /**
@@ -594,6 +610,19 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       continue;
     }
     const history = await readHistory(session, ids.get(alias), alias, effects, knownErrors, aliases);
+    // Review B4: what each declared catch received, live and on every replay, as the runner saw it,
+    // keeping the fields the scenario declares (a message only where the scenario chose it).
+    const caught = [...runners.values()]
+      .flatMap(({ runner }) => runner.events.filter((e) => e.event === 'caught' && aliases.get(e.task_id ?? '') === alias))
+      .flatMap((e) => {
+        const declared = declaredCatch(scenario, alias, e.op ?? -1);
+        if (declared === undefined) return [];
+        const got = isObject(fromPlain(e.error ?? null)) ? (fromPlain(e.error) as JsonObject) : {};
+        return [obj([['attempt', new Num(String(e.attempt))], ['op', new Num(String(e.op))], ['name', e.name ?? null],
+          ['error', obj(Object.keys(declared).sort().map((k) => [k, got[k] ?? null]))]])];
+      })
+      .sort((x, y) => Number((x.attempt as Num).text) - Number((y.attempt as Num).text) || Number((x.op as Num).text) - Number((y.op as Num).text));
+    if (caught.length > 0) history.caught = caught;
     if (scenario.ignore.trace === undefined) {
       history.producer_calls = traces.get(alias)?.producer ?? [];
       history.worker_calls = traces.get(alias)?.worker ?? [];
@@ -713,6 +742,15 @@ export function checkExpectations(scenario: Scenario, actual: JsonObject): strin
       for (const [step, count] of Object.entries(expected.effects as JsonObject)) {
         const n = got.filter((e) => e.step === step).length;
         if (n !== num(count)) out.push(`${alias}: step ${step} ran ${n} time(s), expected ${canonical(count)}`);
+      }
+    }
+  }
+  // Review B4: every catch a runner reported, in any task, received what the scenario declares.
+    for (const [alias, h] of Object.entries(tasks)) {
+    for (const c of isObject(h) && Array.isArray(h.caught) ? h.caught.filter(isObject) : []) {
+      const declared = declaredCatch(scenario, alias, num(c.op) ?? -1);
+      if (declared !== undefined && canonical(obj(Object.keys(declared).sort().map((k) => [k, declared[k]!]))) !== canonical(c.error ?? null)) {
+        out.push(`${alias}: attempt ${canonical(c.attempt ?? null)}'s catch at op ${canonical(c.op ?? null)} (${String(c.name)}) received ${canonical(c.error ?? null)}, expected ${canonical(declared)}`);
       }
     }
   }

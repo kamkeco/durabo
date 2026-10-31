@@ -26,6 +26,9 @@
         {"step":"slow","op":1,"attempt":1},
         {"step":"after","op":2,"attempt":1}
       ],
+      "caught": [
+        {"attempt":1,"op":1,"name":"slow","error":{"retryable":true,"type":"step_timeout"}}
+      ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"caught"},"result":"created"}
       ],

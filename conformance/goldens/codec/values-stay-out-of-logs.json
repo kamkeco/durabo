@@ -30,6 +30,10 @@
         {"step":"charge","op":1,"attempt":1},
         {"step":"notify","op":2,"attempt":1}
       ],
+      "caught": [
+        {"attempt":1,"op":1,"name":"charge","error":{"message":"card declined: err0r-s33d","retryable":false,"type":"Declined"}},
+        {"attempt":2,"op":1,"name":"charge","error":{"message":"card declined: err0r-s33d","retryable":false,"type":"Declined"}}
+      ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{},"payload":{"card":"s3cr3t-4242-4242"},"queue":"q","task":"job"},"result":"created"}
       ],

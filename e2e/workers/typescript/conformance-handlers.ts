@@ -6,8 +6,8 @@
 // TypeScript user would hand the SDK (native()).
 
 import {
-  type Context, type Handler, isControlFlow, NonRetryableError, registerError, type SendTarget, type SpawnByNameOptions, TaskBoundError,
-  ValueProfileError,
+  type Context, type Handler, isControlFlow, NonRetryableError, registerError, type SendTarget, type SpawnByNameOptions, StepError, StepTimeoutError,
+  TaskBoundError, ValueProfileError,
 } from '../../../sdk/typescript/src/index.ts';
 import { type Instruction, timestampText } from '../../tests/conformance/runners/protocol.ts';
 import type { AttemptState } from './conformance-observer.ts';
@@ -76,11 +76,15 @@ export function enqueueOptions(options: unknown): Record<string, unknown> {
   return out;
 }
 
-/** The scenario's error types as error classes, each serializing as its name; one retryable, one not. */
+/**
+ * The scenario's error types as error classes, each serializing as its name; one retryable, one not.
+ * Registered with registerError, so a replay rebuilds them, unless the scenario raises the type from
+ * a class the SDK can't rebuild (`"rebuildable": false`): those stay unregistered.
+ */
 const errorClasses = new Map<string, new (message: string) => Error>();
 
-function errorClass(type: string, retryable: boolean): new (message: string) => Error {
-  const key = retryable ? type : `${type} (not retryable)`;
+function errorClass(type: string, retryable: boolean, rebuildable = true): new (message: string) => Error {
+  const key = `${type}${retryable ? '' : ' (not retryable)'}${rebuildable ? '' : ' (unregistered)'}`;
   let cls = errorClasses.get(key);
   if (cls === undefined) {
     const named = retryable
@@ -96,7 +100,7 @@ function errorClass(type: string, retryable: boolean): new (message: string) => 
           this.name = type;
         }
       };
-    registerError(named, key); // so a recorded failure replays as itself
+    if (rebuildable) registerError(named, key); // so a recorded failure replays as itself
     cls = named;
     errorClasses.set(key, cls);
   }
@@ -105,22 +109,43 @@ function errorClass(type: string, retryable: boolean): new (message: string) => 
 
 /** Registers every error type the handlers raise, before any replay needs to rebuild one. */
 export function registerErrors(handlers: Record<string, Instruction[]>): void {
-  const raised = (ins: Instruction): Array<{ error: unknown; retryable: unknown }> => {
+  const raised = (ins: Instruction): Array<{ error: unknown; retryable: unknown; rebuildable?: unknown }> => {
     const members = Array.isArray(ins.steps) ? (ins.steps as Instruction[]) : [ins];
     return members.flatMap((m) => {
-      const raises = m.raises as { error?: unknown; retryable?: unknown } | undefined;
-      if (raises?.error !== undefined) return [{ error: raises.error, retryable: raises.retryable }];
+      const raises = m.raises as { error?: unknown; retryable?: unknown; rebuildable?: unknown } | undefined;
+      if (raises?.error !== undefined) return [{ error: raises.error, retryable: raises.retryable, rebuildable: raises.rebuildable }];
       return m.op === 'fail' && m.error !== undefined ? [{ error: m.error, retryable: m.retryable }] : [];
     });
   };
   for (const list of Object.values(handlers)) {
-    for (const { error, retryable } of list.flatMap(raised)) errorClass(String((error as { type?: unknown }).type), retryable !== false);
+    for (const { error, retryable, rebuildable } of list.flatMap(raised)) errorClass(String((error as { type?: unknown }).type), retryable !== false, rebuildable !== false);
   }
 }
 
-function thrown(error: unknown, retryable: boolean): Error {
+function thrown(error: unknown, retryable: boolean, rebuildable = true): Error {
   const e = error as { type: string; message: string };
-  return new (errorClass(e.type, retryable))(e.message);
+  return new (errorClass(e.type, retryable, rebuildable))(e.message);
+}
+
+/** Whether a `step` instruction catches its failure: `"caught": true`, or what the handler receives. */
+function catches(ins: Instruction): boolean {
+  return ins.caught === true || (ins.caught !== null && typeof ins.caught === 'object');
+}
+
+/**
+ * What a caught step failure reached the handler as (runner-protocol.md, `caught`; review B4), in the
+ * scenario's language-neutral terms: the SDK's shared type for its own errors, StepError with the
+ * original's type for a failure it couldn't rebuild, the class's name otherwise; whether the SDK
+ * retries the task for it. Observed only: the handler goes on whatever it got.
+ */
+function received(error: unknown): Record<string, unknown> {
+  const e = error as { name?: unknown; message?: unknown; retryable?: unknown };
+  const retryable = !(error instanceof NonRetryableError || error instanceof ValueProfileError || e.retryable === false);
+  const message = typeof e.message === 'string' ? e.message : String(error);
+  if (error instanceof StepError) return { type: 'StepError', original_type: error.type, message, retryable };
+  const shared = error instanceof StepTimeoutError ? 'step_timeout' : error instanceof ValueProfileError ? 'value_profile'
+    : error instanceof TaskBoundError ? 'task_bound' : e.name === 'WaitCancelledError' ? 'wait_cancelled' : undefined;
+  return { type: shared ?? (typeof e.name === 'string' ? e.name : typeof error), message, retryable };
 }
 
 /** A stored error as the scenario's value shows it: its type and message only (STATUS, conformance compares those). */
@@ -172,11 +197,11 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
       if (call.signal.aborted) throw call.signal.reason as Error;
       rt.emit({ event: 'effect', task_id: ctx.taskId, attempt, op, name });
       if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) await untilAborted(call.signal);
-      const raises = ins.raises as { error: unknown; retryable?: boolean; on_attempts?: number[] } | undefined;
+      const raises = ins.raises as { error: unknown; retryable?: boolean; on_attempts?: number[]; rebuildable?: boolean } | undefined;
       const fails = raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt));
       await rt.killPoint('after_effect', state, op, name);
       if (call.signal.aborted) throw call.signal.reason as Error;
-      if (fails) throw thrown(raises.error, raises.retryable !== false);
+      if (fails) throw thrown(raises.error, raises.retryable !== false, raises.rebuildable !== false);
       return native(ins.returns ?? null);
     };
     const stepOptions = (ins: Instruction): { timeoutMs?: number } => (ins.timeout_ms === undefined ? {} : { timeoutMs: native(ins.timeout_ms) as number });
@@ -191,7 +216,8 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
             try {
               values.push([name, await ctx.step(name, body(ins, op), stepOptions(ins))]);
             } catch (error) {
-              if (isControlFlow(error) || ins.caught !== true) throw error;
+              if (isControlFlow(error) || !catches(ins)) throw error;
+                rt.emit({ event: 'caught', task_id: ctx.taskId, attempt, op, name, error: received(error) });
             }
             break;
           }

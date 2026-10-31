@@ -133,7 +133,20 @@
       "properties": {
         "error": { "$ref": "#/$defs/error" },
         "retryable": { "type": "boolean" },
-        "on_attempts": { "$ref": "#/$defs/attempts" }
+        "on_attempts": { "$ref": "#/$defs/attempts" },
+          "rebuildable": { "description": "False: raised from a class the SDK can't rebuild on replay (Python: not importable; TypeScript: not registered), which reaches the handler as the SDK's StepError on every run.", "type": "boolean" }
+        }
+    },
+    "received": {
+      "description": "What a caught step failure reaches the handler as (review B4): its language-neutral type (the scenario's error type, the SDK's shared type such as step_timeout, or StepError), its message where the scenario chose it, whether it is retryable, and a StepError's original type.",
+      "type": "object",
+      "required": ["type", "retryable"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "type": "string" },
+        "message": { "type": "string" },
+        "retryable": { "type": "boolean" },
+        "original_type": { "type": "string" }
       }
     },
     "attempts": {
@@ -192,7 +205,7 @@
               "raises": { "$ref": "#/$defs/raises" },
               "timeout_ms": { "description": "The step's local timeout, on the worker's own clock: past it the body is aborted and the step fails with step_timeout.", "$ref": "#/$defs/duration" },
               "hangs": { "description": "The body never returns by itself (on these attempts, or all when true): it ends when the step is aborted.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
-              "caught": { "type": "boolean" },
+              "caught": { "description": "The handler catches the step's failure and goes on: true, or what the catch receives, compared on every attempt that runs or replays the step.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/received" }] },
               "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }

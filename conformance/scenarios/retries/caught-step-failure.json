@@ -31,7 +31,11 @@
           },
           "retryable": true
         },
-        "caught": true
+        "caught": {
+          "type": "NotFound",
+          "message": "no such customer",
+          "retryable": true
+        }
       },
       {
         "op": "step",

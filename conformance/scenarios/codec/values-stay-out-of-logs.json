@@ -10,7 +10,7 @@
   "handlers": {
     "job": [
       { "op": "step", "name": "reserve", "returns": { "seat": "s3cr3t-seat-12A" } },
-      { "op": "step", "name": "charge", "raises": { "error": { "type": "Declined", "message": "card declined: err0r-s33d" }, "retryable": false }, "caught": true },
+      { "op": "step", "name": "charge", "raises": { "error": { "type": "Declined", "message": "card declined: err0r-s33d" }, "retryable": false }, "caught": { "type": "Declined", "message": "card declined: err0r-s33d", "retryable": false } },
       { "op": "step", "name": "notify", "returns": "s3cr3t-receipt" },
       { "op": "fail", "error": { "type": "Flaky", "message": "try again: err0r-s33d" }, "on_attempts": [1] },
       { "op": "complete", "result": { "booked": "s3cr3t-result" } }
