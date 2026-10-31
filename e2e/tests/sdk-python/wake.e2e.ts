@@ -152,6 +152,33 @@ test.describe('python sdk: wake-ups', () => {
     await expect.poll(async () => (await taskRow(db, id)).state, { timeout: 20_000 }).toBe('succeeded');
   });
 
+  // Section 7, "The listener session": no statement timeout, whatever the role's, the database's or
+  // the DSN's default (wake arming's review 5, Astra, item 4); its calls have the client's 5 s
+  // deadline instead. The database's default here is 300 ms, and the test's wake_release takes 1 s.
+  test('the listener runs without a statement timeout whatever the database default: a release that takes a second answers', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const [q] = await onShards(db, 1);
+    await db.query('alter function ripresa_v1.wake_release(text[], text[]) rename to wake_release_real');
+    await db.query(
+      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+       language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+       begin
+         perform pg_sleep(1);
+         return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+       end $$`,
+    );
+    await db.query(`alter database ${db.name} set statement_timeout = '300ms'`);
+    try {
+      const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+      await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+      const id = await enqueue(db, q!.queue, 'wake_job', {});
+      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await worker.waitForLine(new RegExp(`wake_release: armed \\['${q!.channel}'\\]`), { timeoutMs: 20_000 });
+      expect(worker.output()).not.toMatch(/the listener is lost/);
+    } finally {
+      await db.query(`alter database ${db.name} reset statement_timeout`);
+    }
+  });
+
   test("a sentinel drops another's handover: the covered worker acts on it and is covered again", { timeout: 60_000 }, async ({ db, python }) => {
     const [q] = await onShards(db, 1);
     const a = await python.worker(['--queues', q!.queue, ...IDLE], { name: 'worker-a' });

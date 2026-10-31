@@ -75,10 +75,12 @@ class ListenerSilent(Exception):
 
 def listener_kwargs(dsn: str) -> dict[str, Any]:
     """The listener session's connection settings (section 7, "The listener session"), merged over
-    what ``dsn`` says: READ COMMITTED whatever the role's or the database's default, keepalives and
-    a TCP user timeout, autocommit."""
+    what ``dsn`` says: READ COMMITTED and no statement timeout whatever the role's, the database's or
+    the DSN's own options say (its calls have the client's deadline instead; wake arming's review 5,
+    item 4), keepalives and a TCP user timeout, autocommit. The startup options win over a role's or
+    a database's default, and these come after the DSN's, so they win over those too."""
     given = conninfo_to_dict(dsn)
-    setting = "-c default_transaction_isolation=read\\ committed"
+    setting = "-c default_transaction_isolation=read\\ committed -c statement_timeout=0"
     options = f"{given['options']} {setting}" if given.get("options") else setting
     kwargs: dict[str, Any] = {
         "autocommit": True,
