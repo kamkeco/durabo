@@ -74,6 +74,7 @@ function octet_length         a value's length in bytes
 function overlay              replaces part of a text or bytea (OVERLAY)
 function quote_literal        quotes a value as a SQL literal, for messages; it runs nothing
 function regexp_match         the first match of a regular expression
+function regexp_matches       every match of a regular expression, as rows (971_migrate_lock.sql: the tokens of a nontx statement)
 function regexp_replace       replaces matches of a regular expression
 function regexp_split_to_array splits text on a regular expression
 function repeat               repeats text
@@ -86,6 +87,7 @@ function strpos               position of a substring
 function substring            part of a text (SUBSTRING)
 function to_char              formats a number or timestamp as text
 function uuid_send            a uuid's binary representation
+function upper                upper-cases text
 
 # Arrays and sets.
 function array_fill           an array of one value repeated, to the dimensions given (waits' cascade)
@@ -151,6 +153,7 @@ function has_sequence_privilege whether a role holds a privilege on a sequence
 function has_table_privilege  whether a role holds a privilege on a table
 function has_type_privilege   whether a role may use a type
 function pg_has_role          whether a role is a member of another (E19's role_map: is the caller mapped; migrate_lock: is the lock holder's login role a member of the owner, 971_migrate_lock.sql)
+function has_parameter_privilege whether a role may set a server parameter (973_migrate_steps.sql: whether the owner could turn track_counts off)
 
 # Which cluster, database and installation a connection reaches (700_transactions.sql's
 # engine_database, E08), so an SDK refuses a transactional step on a connection to another database.
@@ -160,3 +163,10 @@ function pg_control_system    the cluster's identity from its control file (syst
 # The id of the session's transaction (700_transactions.sql's transaction_checkpoint, E08): a step's
 # checkpoint is written only in the transaction the SDK began for the step's SQL.
 function pg_current_xact_id   the id of the session's top-level transaction, assigned if it has none yet; it takes no argument
+
+# This transaction's own counts of the rows it wrote in a relation, by OID, from the backend's
+# pending statistics (973_migrate_steps.sql's migration_grants_touched, E17): whether a batch run may
+# have changed what the privileges depend on. They read no row.
+function pg_stat_get_xact_tuples_inserted this transaction's count of rows inserted into a relation, subtransactions included
+function pg_stat_get_xact_tuples_updated  this transaction's count of rows updated in a relation, subtransactions included
+function pg_stat_get_xact_tuples_deleted  this transaction's count of rows deleted from a relation, subtransactions included

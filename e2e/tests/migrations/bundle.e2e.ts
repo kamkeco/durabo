@@ -4,6 +4,7 @@
 // leaves a newer bundle's unfinished migration alone; and the machinery itself is upgraded by a
 // migration's steps. Contract: "Upgrades and history (E17)", "The bundle".
 
+import { engineSql } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
@@ -144,12 +145,13 @@ test('conditions and estimates name Ripresa\'s objects schema-qualified, never t
 });
 
 test('a bundle must reach the database\'s next migration, and an older client leaves a newer bundle\'s unfinished migration alone', async ({ db }) => {
-  // A bundle that starts past the database's next migration.
+  // A bundle that starts past the database's next migration: a bundle starts at its base, version 1
+  // (Astra's E17 B3).
   const ahead: Bundle = { format: 1, migrations: [] };
   const three = { version: 3, name: 'three', steps: [COLUMN, FINISH] };
   ahead.migrations.push({ ...three, checksum: await checksum(db, three) });
   expect((await failure(db, ahead))?.message).toBe(
-    'migrate_load failed: 22023: this database is at version 1 and the bundle\'s next migration is 3: migrate it with an older release first',
+    'migrate_adopt failed: 22023: migrations: the bundle\'s first migration: an object whose version is 1, not 3: a bundle of format 1 holds every migration from its base, version 1',
   );
 
   // A newer bundle's migration that stopped half way (its check fails), then the release bundle.
@@ -193,4 +195,49 @@ test('the machinery is upgraded by a migration\'s steps, under their checksum an
   const run = await migrate({ url: db.directUrl, bundle });
   expect(run.events.map((e) => `${e.step} ${e.status}`)).toEqual(['1 done', '2 applied']);
   expect((await db.one<{ v: number }>('select ripresa.machinery_version() as v')).v).toBe(2);
+});
+
+test('a bundle whose first migration isn\'t version 1 is refused before adoption, load or a dry run writes anything: a base numbered 9, and a bundle without its base, on a current install and on one awaiting adoption (Astra\'s E17 B3)', async ({ db }) => {
+  // The shipped base, numbered 9 and checksummed again; and a base-plus-version-2 bundle without its base.
+  const nine = releaseBundle();
+  const base: Record<string, unknown> = { ...nine.migrations[0]!, version: 9 };
+  delete base.checksum;
+  nine.migrations[0] = { ...base, checksum: await checksum(db, base) };
+  const suffix = await bundleWith(db, [{ name: 'suffix-only probe', steps: [FINISH] }]);
+  suffix.migrations.shift();
+  const cases: [string, Bundle, number][] = [
+    ['a base numbered 9', nine, 9],
+    ['a bundle without its base', suffix, 2],
+  ];
+  const refused = (v: number): string =>
+    `migrate_adopt failed: 22023: migrations: the bundle's first migration: an object whose version is 1, not ${v}: a bundle of format 1 holds every migration from its base, version 1`;
+  for (const [what, bundle, v] of cases) {
+    for (const dryRun of [false, true]) {
+      const error = await failure(db, bundle, dryRun);
+      expect({ what, dryRun, code: error?.code, message: error?.message }).toEqual({ what, dryRun, code: '22023', message: refused(v) });
+    }
+  }
+  expect(await db.query('select version, recorded_by from ripresa.migrations order by version')).toEqual([{ version: 1, recorded_by: 'install' }]);
+
+  // An install from before E17, 970 to 974 run on it: it records no migration until it is adopted.
+  await withScratch(async (scratch) => {
+    const owner = await scratch.session(true);
+    const files = engineSql().files;
+    await owner.query('begin');
+    for (const file of files.filter((f) => !/^97\d_/.test(f.name))) await owner.query(file.text);
+    await owner.query('commit');
+    await owner.query('begin');
+    for (const file of files.filter((f) => /^97\d_/.test(f.name))) await owner.query(file.text);
+    await owner.query('commit');
+    for (const [what, bundle, v] of cases) {
+      for (const dryRun of [false, true]) {
+        const error = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(bundle), dryRun }));
+        expect({ what, dryRun, code: error?.code, message: error?.message }).toEqual({ what, dryRun, code: '22023', message: refused(v) });
+      }
+    }
+    expect((await owner.query('select count(*)::int as n from ripresa.migrations')).rows).toEqual([{ n: 0 }]);
+    // The release bundle, which starts at its base, is adopted.
+    const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(releaseBundle()) });
+    expect([run.adopt, run.schemaVersion]).toEqual(['adopted', 1]);
+  });
 });

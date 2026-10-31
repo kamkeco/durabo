@@ -68,6 +68,67 @@ begin
   return 'applied';
 end $$;
 
+-- Every report converges the privileges on Ripresa's objects to the role map and asserts them, in
+-- the step's own transaction (Astra's E17 B2): migrate_done, a batch's again included, and
+-- migrate_cleaned. PostgreSQL gives PUBLIC EXECUTE on a new function, and the mapped roles hold USAGE
+-- on ripresa_v1, so a function a step created would otherwise be callable by every role from that
+-- step's commit until migration_finish, and for good after a crash between them. A nontx statement
+-- or cleanup commits before its report, so format 1 allows there only commands that can't create or
+-- alter a routine, a type or a privilege (migration_nontx_problem, 971). The database-wide default
+-- privileges stay the operator's choice: a schema's ALTER DEFAULT PRIVILEGES can't take PUBLIC's
+-- EXECUTE away.
+--
+-- First it refuses (42501) while a role other than the owner holds CREATE on the schemas, as
+-- migration_finish does, so a grant made during the run stops it instead of being revoked without a
+-- word. Then it updates configure_grants' lock row, so a concurrent configure_grants runs wholly
+-- before or after it: in a step whose lock blocks writes, the wait stays within the step's
+-- lock_timeout, which the client set for the message holding the statement, this report and COMMIT
+-- (55P03, retried); at REPEATABLE READ or SERIALIZABLE, a configure_grants committed after the
+-- step's snapshot fails the report with 40001, retried through migrate_failed and migrate_next.
+-- apply_grants then runs only when the privileges aren't exact (privilege_changes, read after the
+-- lock): the check reads the catalogs as they are, not what the transaction did, so nothing the
+-- statement does, in a subtransaction or otherwise, gets past it, and a report with nothing to change
+-- reads the privileges once instead of apply_grants' five times and writes no catalog row.
+create function ripresa.migration_converge() returns void
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  perform ripresa.migration_owner_check();
+  perform ripresa.migration_create_check();
+  update ripresa.grants_lock set calls = calls + 1;
+  if exists (select 1 from ripresa.privilege_changes()) then
+    perform * from ripresa.apply_grants();
+  end if;
+end $$;
+
+-- Whether this transaction may have changed what the privileges on Ripresa's objects depend on: a
+-- batch's again report converges only then (Astra's E17 B2, "Cost"). Converging every report reads
+-- about a thousand buffers, which made each run of a 500-row batch about half again as long; every
+-- other report converges always. It reads this backend's counts of the rows its transaction
+-- inserted, updated and deleted in the catalogs the privileges and the role map are made of (the
+-- pg_stat_xact_* counts): a live subtransaction's counts are added in, a finished one's are merged
+-- whether it committed or not, so a catalog row a subtransaction wrote with its own xid counts
+-- too; no flush empties them inside a transaction (only an idle session's, after it), so counts left
+-- by an earlier transaction can only make it converge needlessly. TRUNCATE zeroes a table's counts,
+-- but gives the table a new file, an update of pg_class, which counts. A catalog can't be written
+-- uncounted while track_counts is on: so when it is off, or the current role could turn it off
+-- (SET or ALTER SYSTEM on it, which a superuser always has), the answer is true.
+create function ripresa.migration_grants_touched() returns boolean
+language sql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+  select current_setting('track_counts') <> 'on'
+      or has_parameter_privilege('track_counts', 'SET')
+      or has_parameter_privilege('track_counts', 'ALTER SYSTEM')
+      or exists (select 1
+                 from unnest(array['pg_catalog.pg_proc', 'pg_catalog.pg_class', 'pg_catalog.pg_attribute', 'pg_catalog.pg_type',
+                                   'pg_catalog.pg_namespace', 'pg_catalog.pg_authid', 'ripresa.role_functions',
+                                   'ripresa.role_grantees']::regclass[]) as t (rel)
+                 where pg_stat_get_xact_tuples_inserted(t.rel) + pg_stat_get_xact_tuples_updated(t.rel)
+                       + pg_stat_get_xact_tuples_deleted(t.rel) > 0)
+$$;
+
 -- The lock_timeout a step's statements run under: its lock budget when its lock blocks writes,
 -- else 0 (none).
 create function ripresa.migration_lock_timeout(s ripresa.migration_steps) returns int
@@ -87,12 +148,22 @@ declare
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
+  perform ripresa.migration_fresh_check('migrate_next');
   loop
     select * into s from ripresa.migration_steps as x where x.done_at is null order by x.version, x.step limit 1 for update;
     if not found then
       return;
     end if;
     if s.kind = 'nontx' then
+      -- Format 1 read its statement and cleanup with standard_conforming_strings on
+      -- (migration_nontx_problem), and nothing but this session's setting decides how the server
+      -- reads them: a step's statement may have set it off for the session (Astra's E17 B2).
+      if current_setting('standard_conforming_strings') <> 'on' then
+        raise exception using errcode = '55000', message = format(
+          'migrations: migration %s step %s is a nontx step, whose statement and cleanup run outside any transaction and are read '
+          'as format 1 reads them, with standard_conforming_strings on; this session has it off: set it on, then call '
+          'migrate_next again', s.version, s.step);
+      end if;
       -- Its effect is in place, after an interrupted run, a cleanup that completes it, or because
       -- the object was there already: done, without running anything.
       if ripresa.migration_condition_holds(s.verify) then
@@ -221,6 +292,12 @@ begin
     end if;
     perform set_config('ripresa.step', '', true);
   end if;
+  -- Whatever the report says, a batch's again included, the privileges it commits with are the role
+  -- map's (Astra's E17 B2); an again report checks first whether its transaction may have changed
+  -- them (migration_grants_touched).
+  if not (s.kind = 'batch' and p_rows > 0) or ripresa.migration_grants_touched() then
+    perform ripresa.migration_converge();
+  end if;
   if s.kind = 'nontx' and s.started_at is null then
     raise exception using errcode = '55000', message = format(
       'migrations: migration %s step %s: call migrate_started before running a nontx step', p_version, p_step);
@@ -261,6 +338,7 @@ begin
       'migrations: migration %s step %s: migrate_cleaned is for a started nontx step whose cleanup migrate_next handed out',
       p_version, p_step);
   end if;
+  perform ripresa.migration_converge();
   update ripresa.migration_steps as x set cleanups = x.cleanups + 1 where x.version = p_version and x.step = p_step;
   if s.cleanup_effect = 'completes' then
     if not ripresa.migration_condition_holds(s.verify) then

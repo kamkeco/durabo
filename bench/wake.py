@@ -17,10 +17,10 @@ samples compare.
               --latency-cases. The wake-up's orders of section 7, step 5: 'arm' releases the woken
               shard's key, then claims; 'claimfirst' claims first, keeping the key, then
               releases; 'parallel' sends the release and the claim at once, on the listener and
-              the pool, so the path costs the slower of the two; 'armsync' is 'arm' with the
-              release committed as before item 6 (b) (bench_wake_release_sync, the old body). The
-              modes of a case ('/'-separated) take turns in 2 s slots of wall-clock time, every
-              process switching together, so they share the machine's load, which a run per mode
+              the pool, so the path costs the slower of the two. (Round 4's 'armsync', the
+              release committed with the session's synchronous_commit, went with the setting in
+              round 5.) The modes of a case ('/'-separated) take turns in 2 s slots of
+              wall-clock time, every process switching together, so they share the machine's load, which a run per mode
               on a shared machine doesn't; a sample counts for its slot's mode, and the few whose
               commit and wake-up fall in two slots are dropped (straddled). 'listen' is today's
               always-notify, a case of its own (a session holds every arm key, so every producer
@@ -114,11 +114,10 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
     """A worker of `queue`, section 7 for one shard. `mode` is 'listen', today's worker, which only
     LISTENs and claims on every notification; or one or more of these, '/'-separated, which take
     turns by slots of wall-clock time (mode_at), so that they share the machine's load: 'arm'
-    releases the woken shard's key, then claims; 'armsync' does the same with the release
-    committed as before item 6 (b), as the session's synchronous_commit has it; 'claimfirst'
-    claims first, keeping the key, then releases; 'parallel' sends the release and the claim at
-    once, on the listener and the pool. Records when each claimed task's handler could start (its
-    claim has returned it and no release is pending), and the mode of the wake-up that claimed it."""
+    releases the woken shard's key, then claims; 'claimfirst' claims first, keeping the key, then
+    releases; 'parallel' sends the release and the claim at once, on the listener and the pool.
+    Records when each claimed task's handler could start (its claim has returned it and no release
+    is pending), and the mode of the wake-up that claimed it."""
     lconn = connect(url, options=RC, application_name="ripresa-bench-listener")
     pool = connect(url, application_name="ripresa-bench-worker")
     me = lconn.info.backend_pid
@@ -150,11 +149,11 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
         for n in lconn.notifies(timeout=max(0.0, seconds), stop_after=1):
             note(n)
 
-    def release(sync: bool = False) -> None:
+    def release() -> None:
         nonlocal key
         if key is not None:
             lconn.execute(
-                f"select * from ripresa_v1.{'bench_wake_release_sync' if sync else 'wake_release'}(%s, %s)",
+                "select * from ripresa_v1.wake_release(%s, %s)",
                 ([ch] if key == "arm" else [], [ch] if key == "cover" else []),
             ).fetchall()
             key = None
@@ -216,8 +215,8 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
             flags["work"] = flags["handover"] = False
             after_work = False
             woken = mode_at(cycle, time.time())
-            if woken in ("arm", "armsync"):
-                release(sync=woken == "armsync")
+            if woken == "arm":
+                release()
     release()
     if beside is not None:
         beside.shutdown()
@@ -489,22 +488,10 @@ def locked(run, url: str, trials: int) -> None:
 
 LABELS = {
     "arm": "arming",
-    "armsync": "arming",
     "claimfirst": "claim-first",
     "parallel": "parallel",
     "listen": "always-notify",
 }
-# wake_release as it was before item 6 (b): its commit takes the session's synchronous_commit.
-SYNC_RELEASE = """
-create or replace function ripresa_v1.bench_wake_release_sync(p_armed text[], p_covered text[])
-returns setof text
-language plpgsql volatile security definer
-set search_path = pg_catalog, ripresa, pg_temp
-as $$
-begin
-  return query select * from ripresa.wake_give_up(
-    ripresa.wake_shards_of('armed', p_armed), ripresa.wake_shards_of('covered', p_covered), true);
-end $$"""
 
 
 def body(run, url: str, scale: float, only: set[str], cases: list[str]) -> None:
@@ -518,8 +505,6 @@ def body(run, url: str, scale: float, only: set[str], cases: list[str]) -> None:
     n = max(20, int(200 * scale))
     rounds = max(3, int(6 * scale))
     if "latency" in only:
-        with connect(url) as conn:
-            conn.execute(SYNC_RELEASE)
         for workers in (1, 8):
             for case in cases:
                 holder = hold_arms(url, [wq_shard]) if case == "listen" else None
@@ -534,7 +519,6 @@ def body(run, url: str, scale: float, only: set[str], cases: list[str]) -> None:
                         {
                             "workers": workers,
                             "mode": LABELS[mode],
-                            "release_commit": "on" if mode == "armsync" else "off",
                             "case": case,
                         },
                         samples_ms=samples,
@@ -602,9 +586,9 @@ def main() -> None:
     parser.add_argument("--only", default="latency,throughput,single,contention,pertask,mixed,locked")
     parser.add_argument(
         "--latency-cases",
-        default="arm/claimfirst/parallel/armsync,listen",
+        default="arm/claimfirst/parallel,listen",
         help="latency's cases, in order, each run with 1 and 8 workers: listen, or modes taking turns, "
-        "'/'-separated, of arm, armsync, claimfirst and parallel",
+        "'/'-separated, of arm, claimfirst and parallel",
     )
     args = parser.parse_args()
     only = set(args.only.split(","))

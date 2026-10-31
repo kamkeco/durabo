@@ -37,6 +37,30 @@ begin
   end if;
 end $$;
 
+-- migrate_adopt, migrate_load and migrate_next read the migrations as their snapshot sees them,
+-- and the loop runs them in autocommit (contract, "The loop"). In a transaction begun earlier at
+-- REPEATABLE READ or SERIALIZABLE, the snapshot can be older than the migration lock, and the call
+-- would read the records as they were before another session's run: an older bundle's load would
+-- miss a migration that session registered, and next would find nothing to do. So each first updates
+-- ripresa.migration_calls' one row, which each of them updates: at those levels a snapshot older
+-- than another session's committed call fails there with 40001, before anything is read; at READ
+-- COMMITTED, where every statement reads afresh, nothing waits, since the lock's holder makes one
+-- call at a time. Comparing transaction_timestamp() with statement_timestamp() can't tell an
+-- autocommit call from one in an older transaction: a call with parameters, sent as Parse, Bind and
+-- Execute, starts its transaction at Parse and its statement at Execute. The dry run's transaction
+-- (BEGIN, adopt, load, plan, ROLLBACK) passes, since nothing else changes the row while it runs.
+create function ripresa.migration_fresh_check(p_call text) returns void
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  update ripresa.migration_calls set calls = calls + 1;
+exception when serialization_failure then
+  raise exception using errcode = '40001', message = format(
+    'migrations: %s: this transaction''s snapshot is older than another session''s migration call, so it would read the '
+    'migrations as they were: the loop''s calls run in autocommit, each its transaction''s first statement', p_call);
+end $$;
+
 -- Refuses (42501) while a role other than the owner holds CREATE on ripresa or ripresa_v1, PUBLIC
 -- included (review S1: PUBLIC is grantee 0, which has no pg_roles row, so the join is a left
 -- join), naming each grant. migration_finish runs it before it changes anything (review R2), and
@@ -198,23 +222,19 @@ as $$
   end
 $$;
 
--- The first transaction-control command that starts a statement of p_sql, or null (review S2):
--- BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK (but not ROLLBACK TO a savepoint), ABORT, PREPARE
--- TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED. It reads the text as the server's lexer
--- (scan.l) reads it with standard_conforming_strings on, which migrate_begin sets for the step's
--- transaction (review 3, N1). It removes comments (a line comment ends at a newline or a carriage
--- return; block comments nest), quoted strings (an E'' string with its backslash escapes, and the
--- strings that go on from it across whitespace holding a newline, which are read the same way),
--- quoted identifiers and dollar-quoted bodies. A tag is letters, digits after the first, _ and
--- non-ASCII characters, all of which make identifiers too, and a $ within an identifier is part of
--- it. Then it splits the text into statements at semicolons outside parentheses and outside the
--- body of a CREATE [OR REPLACE] FUNCTION or PROCEDURE that BEGIN ATOMIC opens and that only an END
--- where one of the body's statements would start closes (CASE ... END, and a column labelled case
--- or end, close nothing). Each statement of such a body is checked too, so a body that ends before
--- this reading ends it hides no command. Only top-level commands matter: one in a DO block or a
--- procedure fails in the step's transaction block ("invalid transaction termination"). Its own
--- literals are read with standard_conforming_strings on, whatever the session's setting.
-create function ripresa.migration_tx_control(p_sql text) returns text
+-- The skeleton of p_sql: the text as the server's lexer (scan.l) reads it with
+-- standard_conforming_strings on, which migrate_begin sets for a tx, batch or check step's
+-- transaction (review 3, N1) and migrate_next requires for a nontx step's statement and cleanup
+-- (Astra's E17 B2). A comment becomes a space (a line comment ends at a newline or a carriage
+-- return; block comments nest); a quoted string (an E'' string with its backslash escapes, and the
+-- strings that go on from it across whitespace holding a newline, which are read the same way), a
+-- quoted identifier or a dollar-quoted body becomes the placeholder word _. A tag is letters,
+-- digits after the first, _ and non-ASCII characters, all of which make identifiers too, and a $
+-- within an identifier is part of it; every other non-ASCII character becomes x, so the skeleton is
+-- ASCII. whole: whether the text ends outside every comment, quote and body; when it doesn't, the
+-- skeleton stops at the one left open, and the server refuses the whole text. Its own literals are
+-- read with standard_conforming_strings on, whatever the session's setting.
+create function ripresa.migration_skeleton(p_sql text, out skeleton text, out whole boolean)
 language plpgsql immutable
 set search_path = pg_catalog, pg_temp
 set standard_conforming_strings = on
@@ -234,14 +254,8 @@ declare
   v_i int;
   v_j int;
   v_depth int;
-  v_token text;
-  v_prev text := '';
-  v_words text[] := '{}';
-  v_inner text[] := '{}';
-  v_paren int := 0;
-  v_body boolean := false;
-  v_found text;
 begin
+  whole := false;
   -- The skeleton: a comment becomes a space; a string, quoted identifier or dollar-quoted body a
   -- placeholder word. Each turn copies the run up to the next character that may open one, each
   -- non-ASCII character in it as x, an identifier character as the server reads it.
@@ -260,10 +274,17 @@ begin
       v_out := v_out || v_run;
       v_rest := substring(v_rest from length(v_run) + 1);
     end if;
-    exit when v_rest = '';
+    if v_rest = '' then
+      whole := true;
+      exit;
+    end if;
     if v_rest ~~ '--%' then
       v_i := strpos(replace(v_rest, E'\r', E'\n'), E'\n');
-      exit when v_i = 0;
+      if v_i = 0 then
+        -- A line comment that ends the text.
+        whole := true;
+        exit;
+      end if;
       v_rest := substring(v_rest from v_i);
       v_out := v_out || ' ';
       v_tok := '';
@@ -327,6 +348,34 @@ begin
       v_tok := '';
     end if;
   end loop;
+  skeleton := v_out;
+end $$;
+
+-- The first transaction-control command that starts a statement of p_sql, or null (review S2):
+-- BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK (but not ROLLBACK TO a savepoint), ABORT, PREPARE
+-- TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED. It reads the text's skeleton
+-- (migration_skeleton), and splits it into statements at semicolons outside parentheses and outside
+-- the body of a CREATE [OR REPLACE] FUNCTION or PROCEDURE that BEGIN ATOMIC opens and that only an
+-- END where one of the body's statements would start closes (CASE ... END, and a column labelled
+-- case or end, close nothing). Each statement of such a body is checked too, so a body that ends
+-- before this reading ends it hides no command. Only top-level commands matter: one in a DO block or
+-- a procedure fails in the step's transaction block ("invalid transaction termination"). Its own
+-- literals are read with standard_conforming_strings on, whatever the session's setting.
+create function ripresa.migration_tx_control(p_sql text) returns text
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
+as $$
+declare
+  v_out text := (ripresa.migration_skeleton(p_sql)).skeleton;
+  v_token text;
+  v_prev text := '';
+  v_words text[] := '{}';
+  v_inner text[] := '{}';
+  v_paren int := 0;
+  v_body boolean := false;
+  v_found text;
+begin
   -- The statements: the first words of each, and parentheses, dots and semicolons (a dot is a token,
   -- so the name begin.atomic opens no body).
   foreach v_token in array regexp_split_to_array(lower(regexp_replace(v_out, '([().;])', ' \1 ', 'g')), '[^[:alnum:]_$().;]+') loop
@@ -369,6 +418,79 @@ begin
   return ripresa.migration_tx_command(case when v_body then v_inner else v_words end);
 end $$;
 
+-- Why a nontx step's statement or cleanup isn't one format 1 allows, or null (Astra's E17 B2). Such a
+-- text runs outside any transaction and commits on its own, before migrate_done or migrate_cleaned
+-- converges the privileges on Ripresa's objects to the role map (migration_converge, 973), so it may
+-- only be a command that must run outside a transaction block and can't create or alter a routine, a
+-- type or a privilege. Format 1 allows exactly one statement, which is one of
+--   CREATE [UNIQUE] INDEX CONCURRENTLY ...
+--   DROP INDEX CONCURRENTLY ...
+--   REINDEX [(options)] {INDEX | TABLE | SCHEMA | DATABASE} CONCURRENTLY ...
+--   ALTER TABLE [IF EXISTS] name DETACH PARTITION name {CONCURRENTLY | FINALIZE}
+-- FINALIZE, which completes a DETACH ... CONCURRENTLY that was interrupted, may also run in a
+-- transaction; it is allowed as a statement and as a cleanup. A name is a word or up to three joined
+-- by dots, a quoted identifier counting as one. The text is read from its skeleton
+-- (migration_skeleton): each word in lower case, and every other character but white space, is a
+-- token, and a semicolon outside parentheses ends a statement. The first words decide what the
+-- server parses: a statement that begins CREATE INDEX CONCURRENTLY is that command and no other,
+-- whatever follows, and a semicolon the reading keeps inside parentheses is a syntax error that
+-- fails the whole text before any of it runs. Anything else is refused: another command, a text that
+-- ends inside a comment or a quote, and one holding more or fewer than one statement. migrate_next
+-- hands such a text out only where standard_conforming_strings is on, so the server reads it so too.
+create function ripresa.migration_nontx_problem(p_sql text) returns text
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
+as $$
+declare
+  v_skel record;
+  v_token text;
+  v_tokens text[] := '{}';
+  v_first text[];
+  v_count int := 0;
+  v_paren int := 0;
+  v_text text;
+  v_name text := '[a-z_][a-z0-9_$]*( \. [a-z_][a-z0-9_$]*){0,2}';
+begin
+  select * into v_skel from ripresa.migration_skeleton(p_sql) as s;
+  if not v_skel.whole then
+    return 'it ends inside a comment, a quoted string, a quoted identifier or a dollar-quoted body';
+  end if;
+  for v_token in
+    select m.t[1] from regexp_matches(lower(v_skel.skeleton), '[a-z0-9_$]+|[^a-z0-9_$[:space:]]', 'g') with ordinality as m (t, n)
+    order by m.n
+  loop
+    if v_token = ';' and v_paren = 0 then
+      if cardinality(v_tokens) > 0 then
+        v_count := v_count + 1;
+        v_first := coalesce(v_first, v_tokens);
+      end if;
+      v_tokens := '{}';
+      continue;
+    elsif v_token = '(' then
+      v_paren := v_paren + 1;
+    elsif v_token = ')' then
+      v_paren := greatest(v_paren - 1, 0);
+    end if;
+    v_tokens := v_tokens || v_token;
+  end loop;
+  if cardinality(v_tokens) > 0 then
+    v_count := v_count + 1;
+    v_first := coalesce(v_first, v_tokens);
+  end if;
+  if v_count <> 1 then
+    return case v_count when 0 then 'it holds no statement' else format('it holds %s statements', v_count) end;
+  end if;
+  v_text := array_to_string(v_first, ' ');
+  if v_text ~ '^create (unique )?index concurrently( |$)'
+     or v_text ~ '^drop index concurrently( |$)'
+     or v_text ~ '^reindex (\( [^()]* \) )?(index|table|schema|database) concurrently( |$)'
+     or v_text ~ ('^alter table (if exists )?' || v_name || ' detach partition ' || v_name || ' (concurrently|finalize)$') then
+    return null;
+  end if;
+  return format('this one begins %s', upper(array_to_string(v_first[1:2], ' ')));
+end $$;
+
 -- What is wrong with a step of a bundle, or null (contract, "The bundle").
 create function ripresa.migration_step_problem(p_step jsonb, p_last boolean) returns text
 language plpgsql immutable
@@ -378,6 +500,9 @@ declare
   v_kind text := p_step ->> 'kind';
   v_unknown text;
   v_command text;
+  v_nontx text := 'a nontx step''s statement and cleanup each commit on their own, before the report that converges '
+                  'privileges, so format 1 allows one statement of CREATE [UNIQUE] INDEX CONCURRENTLY, DROP INDEX '
+                  'CONCURRENTLY, REINDEX ... CONCURRENTLY, or ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY or FINALIZE';
 begin
   if jsonb_typeof(p_step) is distinct from 'object' then
     return 'a step is an object';
@@ -421,6 +546,10 @@ begin
     return 'a nontx step needs cleanup_effect: undoes (the statement then runs again) or completes';
   elsif v_kind = 'nontx' and p_step ? 'cleanup_if' and ripresa.migration_condition_problem(p_step -> 'cleanup_if') is not null then
     return 'cleanup_if: ' || ripresa.migration_condition_problem(p_step -> 'cleanup_if');
+  elsif v_kind = 'nontx' and ripresa.migration_nontx_problem(p_step ->> 'statement') is not null then
+    return format('statement: %s; %s', v_nontx, ripresa.migration_nontx_problem(p_step ->> 'statement'));
+  elsif v_kind = 'nontx' and ripresa.migration_nontx_problem(p_step ->> 'cleanup') is not null then
+    return format('cleanup: %s; %s', v_nontx, ripresa.migration_nontx_problem(p_step ->> 'cleanup'));
   elsif v_kind <> 'nontx' and (p_step ? 'cleanup' or p_step ? 'cleanup_effect' or p_step ? 'cleanup_if') then
     return 'cleanup, cleanup_effect and cleanup_if belong to nontx steps';
   elsif p_step ? 'message' and (v_kind <> 'check' or jsonb_typeof(p_step -> 'message') is distinct from 'string') then
@@ -520,10 +649,17 @@ declare
   v_sum text;
   v_problem text;
 begin
+  -- A format-1 bundle starts at version 1 (Astra's E17 B3): a base numbered 9 would be adopted as
+  -- version 9 with no migration 1 to 8, and a bundle without its base would load on a current
+  -- install without its base's checksum being compared. A starting base (a squashed bundle) needs a
+  -- later format.
   if jsonb_typeof(p_migration) is distinct from 'object' or not ripresa.migration_int_ok(p_migration -> 'version', 1, 1000000)
+     or (p_previous is null and (p_migration ->> 'version')::int <> 1)
      or (p_previous is not null and (p_migration ->> 'version')::int <> p_previous + 1) then
     raise exception using errcode = '22023', message = case
-      when p_previous is null then 'migrations: the bundle''s first migration: an object whose version is an integer from 1'
+      when p_previous is null then format(
+        'migrations: the bundle''s first migration: an object whose version is 1, not %s: a bundle of format 1 holds every '
+        'migration from its base, version 1', coalesce(p_migration ->> 'version', 'missing'))
       else format('migrations: the migration after version %s: an object whose version is %s', p_previous, p_previous + 1) end;
   elsif jsonb_typeof(p_migration -> 'checksum') is distinct from 'string' or (p_migration ->> 'checksum') !~ '^[0-9a-f]{64}$' then
     raise exception using errcode = '22023', message = format(
@@ -561,14 +697,20 @@ declare
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
+  perform ripresa.migration_fresh_check('migrate_adopt');
   perform ripresa.migration_bundle_check(p_bundle);
+  -- The first migration is checked whatever it is, so a bundle that doesn't start at version 1 is
+  -- refused here too, before anything is recorded (Astra's E17 B3).
+  perform ripresa.migration_check(p_migration, true, null);
   if not (p_migration ? 'adopt') then
     return 'not needed';
   end if;
-  perform ripresa.migration_check(p_migration, true, null);
   if exists (select 1 from ripresa.migrations) then
     return 'not needed';
   end if;
+  -- Locked, so at REPEATABLE READ or SERIALIZABLE an installation changed after this transaction's
+  -- snapshot fails the adoption with 40001 instead of being recorded as it was.
+  perform 1 from ripresa.installation for share;
   select count(*), min(i.protocol) into v_count, v_protocol from ripresa.installation as i;
   v_max := (select r.max from ripresa_v1.protocol_range() as r);
   if v_count <> 1 then

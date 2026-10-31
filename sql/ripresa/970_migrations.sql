@@ -107,6 +107,16 @@ create table ripresa.migration_begun (
 );
 insert into ripresa.migration_begun default values;
 
+-- One row, which migrate_adopt, migrate_load and migrate_next each update before they read anything
+-- (migration_fresh_check, 971): at REPEATABLE READ or SERIALIZABLE, a call whose snapshot is older
+-- than another session's committed call fails there with 40001, instead of reading the migrations
+-- as they were before that session's run (the loop's calls run in autocommit: contract, "The loop").
+create table ripresa.migration_calls (
+  one boolean primary key default true check (one),
+  calls bigint not null default 0
+);
+insert into ripresa.migration_calls default values;
+
 -- Lock modes as pg_locks names them, weakest first.
 create function ripresa.migration_lock_modes() returns text[]
 language sql immutable parallel safe

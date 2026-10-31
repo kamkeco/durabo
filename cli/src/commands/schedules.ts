@@ -6,18 +6,23 @@ import type { Ctx } from '../context.ts';
 import { CliError, EXIT, usage } from '../errors.ts';
 import { encodeCursor, excerpt, int, table, text, time } from '../output.ts';
 
+/**
+ * A schedule as list_schedules shows it, without values (CLI review 2, N1): its spec has no payload
+ * or headers, its error only a type. `schedules show` reads the whole of one through schedule(name).
+ */
 interface ScheduleItem {
   readonly name: string;
   readonly owner: string | null;
   readonly state: string;
   readonly spec: Record<string, unknown>;
+  readonly payload_bytes: number;
   readonly next_fire_at: string | null;
   readonly last_fire_at: string | null;
   readonly last_task_id: string | null;
   readonly fired: number;
   readonly overlapped: number;
   readonly dropped: number;
-  readonly error: unknown;
+  readonly error_type: string | null;
 }
 
 const ADMIN_FLAGS: readonly FlagSpec[] = [

@@ -10,13 +10,13 @@ create view ripresa.cli_task_rows as
 
 -- A page of tasks. Without p_state, every task by id descending (ids are UUIDv7: newest enqueued
 -- first); ready tasks in claim order (queue, task, version, claim rank: contract section 7);
--- running ones by id; succeeded ones by queue, most recently finished first; any other state by
--- queue, then id descending. p_queue and p_task narrow the page, p_limit is 1 to 1,000, and
--- p_after is the previous page's next. Returns {"tasks": [...], "next": cursor or null,
--- "scanned": entries read, "capped": boolean}: next is null once the listing is exhausted. A
--- filter the index can't apply (a task without a queue, a queue without a state...) is checked row
--- by row, so a page that reads ripresa.cli_scan_rows() entries stops with fewer than p_limit tasks,
--- perhaps none, says capped and gives a next to go on from.
+-- running ones by id; succeeded ones by queue descending, most recently finished first; any other
+-- state by queue descending, then id descending (CLI review 2, N3). p_queue and p_task narrow the
+-- page, p_limit is 1 to 1,000, and p_after is the previous page's next. Returns {"tasks": [...],
+-- "next": cursor or null, "scanned": entries read, "capped": boolean}: next is null once the
+-- listing is exhausted. A filter the index can't apply (a task without a queue, a queue without a
+-- state...) is checked row by row, so a page that reads ripresa.cli_scan_rows() entries stops with
+-- fewer than p_limit tasks, perhaps none, says capped and gives a next to go on from.
 create function ripresa_v1.list_tasks(p_queue text default null, p_state text default null,
   p_task text default null, p_after jsonb default null, p_limit int default 50)
 returns jsonb
