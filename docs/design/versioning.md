@@ -104,13 +104,48 @@ Built, with no drain to refuse them.
 
 That is E11's promise: tasks already past the point keep the old path, new ones and ones that haven't reached it take the new path, and the choice is recorded where it was made live and derived the same way on every replay.
 
+**The guard reads what is committed.** The `conflict` guard decides on rows that may be absent: whether the run holds any checkpoint at `k` or later. Contract section 3's Snapshots rule, with the clause that `ws/snapshots` round 2 adds on absent rows and changing sets, says that locking the rows a snapshot returns doesn't protect such a decision. Locking the task row doesn't refresh a REPEATABLE READ snapshot of its checkpoints, and `put_checkpoint` changes no task tuple when `progress_ms` is unset. So a stale transaction can lock the unchanged task, miss a committed checkpoint at or after `k`, and store the patch the guard promises to refuse (Astra's probe: at REPEATABLE READ and SERIALIZABLE the stale patch and the step both commit, with no `40001`). The rule allows three protections. `patched` takes the third, a documented isolation restriction with its locking and fresh-statement protocol, and becomes the rule's second such restriction after `put_queue`'s per-key settings:
+
+1. It refuses REPEATABLE READ and SERIALIZABLE with `25000` before it reads or writes anything, naming the level as `current_setting('transaction_isolation')` has it, as `put_queue` does. It accepts `read committed` and `read uncommitted`, which PostgreSQL runs as READ COMMITTED. SDKs run their own engine connections at READ COMMITTED (decided). `patched` is never called on the application's connection: `ctx.patched` is a durable call, refused inside a step's function, a transactional step's included.
+2. After the argument checks, its first statement locks the task row (`lock_lease`, `FOR NO KEY UPDATE`). That statement waits for any transaction holding the lock, and the fence is checked against `fence_now()` read under it.
+3. Later statements read the patch by name and the lowest checkpoint at `k` or later. Under READ COMMITTED each takes a new snapshot, which holds every transaction that committed before the lock was granted. A writer waited for has committed, or rolled back, by the time the wait ends, and has left the ProcArray, so its checkpoint is in that snapshot. A writer that comes later waits for `patched`'s commit, so its checkpoint follows the patch.
+
+This holds only if every writer of a checkpoint at a seq of 0 or more takes the task row lock before it inserts and keeps it until its transaction ends. Every writer in `main` (at b919afa) does:
+
+| Writer | Takes the task row lock by | Lock, insert |
+|---|---|---|
+| `put_checkpoint` | `lock_lease` | `310_checkpoints.sql:135`, `:151` |
+| `sleep` | `lock_lease` | `310_checkpoints.sql:224`, `:236` |
+| `transaction_checkpoint` (E08) | `lock_lease` | `700_transactions.sql:87`, `:101` |
+| E06's durable calls `send`, `receive`, `spawn`, `wait_tasks` (through `store_checkpoint`, or `cancel_at_wait` for a wait already cancelled) | `lock_lease` | `510_mailboxes.sql:160`, `:226`; `520_children.sql:102`, `:209`; inserts `500_waits.sql:646`, `:688` |
+| resolver: a `send` resolving a receive (`send_to`, then `resolve_wait`) | `FOR NO KEY UPDATE` of the waiting task | `510_mailboxes.sql:53`; `500_waits.sql:232` |
+| resolver: a child's final transition resolving its parent's wait (`child_finished`, then `resolve_wait`) | the `UPDATE` of the parent's `wait_version` | `500_waits.sql:271`, `:232` |
+| resolver: tick's wait timeouts (`tick_waits`, then `time_out_waits`) | `FOR NO KEY UPDATE ... SKIP LOCKED` of the batch | `530_wait_jobs.sql:148`, `:164`; `:68` |
+| resolver: a cancellation's `{"outcome": "cancelled"}` (the `tasks_wait` trigger) | the `UPDATE` of the task's state that fires it | `500_waits.sql:335`; `:321` |
+
+None takes it later or not at all. Deleters don't matter to the guard: within a run, history only grows. `continue_as_new` deletes under `lock_lease` and starts a new run; retention, `purge` and E17's moves touch finished tasks, which hold no lease. `patched` itself writes only negative seqs, under the same lock. The contract's draft section makes the lock-first rule binding on every future writer. The engine round's `scripts/check-sql.sh` gains a check: an `insert into ripresa.checkpoints` may appear only in the functions listed in its allow-list, each with its reason, so a new writer is reviewed against the rule.
+
+The alternatives the rule allows, with their cost on the hot path:
+
+- *A witness row that every checkpoint writer writes* (the task row: `put_checkpoint`'s `progress_at` update made unconditional, or a history counter). A stale REPEATABLE READ or SERIALIZABLE `patched` would then fail with `40001` on locking the task row, and the restriction could go. The cost is one more heap write on every checkpoint, which is the busiest write path after claims. A HOT update copies the whole task row, payload included up to its TOAST threshold (about 2 KB), writes a WAL record for it and leaves a dead version to prune. That roughly doubles the bytes `put_checkpoint` writes for small steps. A per-run counter row in a table of its own costs the same write plus its index probe and its own vacuum. Every step would pay it, so that a call made once per change id per run can run at any isolation level, which no SDK needs.
+- *A uniqueness mechanism* (an `INSERT ... ON CONFLICT` whose conflicting row the snapshot can't see raises `40001`). The decision is over a range, every seq from `k` up, and a unique index conflicts on one key. A placeholder insert at `(task_id, k)` catches only a checkpoint at exactly `k`. Calls reserved together (`asyncio.gather` over `k` and `k + 1`) can record `k + 1` first, and a resolver writes at a wait's seq, which can be above `k` with nothing at `k`. Turning the range into one key means keeping the run's highest seq in a row of its own, and that is the witness above, with its write on every checkpoint.
+- *The restriction* (chosen) costs nothing on the hot path. Its price is `25000` for a caller at REPEATABLE READ or SERIALIZABLE, which no SDK is, and the lock-first rule for writers, which every writer already follows.
+
+`specs/PatchGuard.tla` (section 3.2) checks the protocol. It fails with a REPEATABLE READ `patched` that isn't refused (Astra's probe), with the read in the lock's own statement (whose snapshot predates the lock wait), and with a writer that inserts without the lock.
+
+The engine round's tests for the guard, each with `progress_ms` unset, so that no task row changes:
+
+- *READ COMMITTED.* Session B calls `put_checkpoint` at seq `k` in an open transaction. Session A's `patched(k)` waits for B's lock, and after B commits it answers `conflict` naming B's checkpoint, writing nothing. The reverse order stores the patch, and B's checkpoint follows it.
+- *REPEATABLE READ and SERIALIZABLE.* A begins, takes its snapshot, and B commits a checkpoint at `k`. A's `patched(k)` raises `25000`, and neither a patch nor anything else is written. Under round 1's design the same sequence stores the patch (Astra's probe, `/tmp/rv_e11a_patch_probe.py`), so the test fails before this fix.
+- *Fencing and the ordinary `conflict`,* as before.
+
 **Storage.** A patch is a row of `ripresa.checkpoints` with kind `patch`, the change id as `name`, the value `{"seq": k}`, and a negative seq: −1 for the run's first patch, −2 for the second, and so on. `checkpoints()` returns `seq > p_after_seq`, at least −1, so it never returns a patch, and an SDK that doesn't know patches never sees one. Every rule that handles a run's history handles patches unchanged: `continue_as_new` deletes them with the checkpoints, retention and `purge` delete them in their history chunks, E17's layout moves them, and the conformance suite's history readers record them. The table's CHECK becomes `(kind = 'patch') = (seq < 0)` with `seq >= -1000`, through `ALTER TABLE` in E11's own file, as E06 added wait provenance.
 
 **The engine's functions** (file `850_patches.sql`):
 
 | Function | Returns |
 |---|---|
-| `patched(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text)` | `(status text, seq int, kind text, name text)`. Lease-owned, fenced like `put_checkpoint` (section 3): the task row locked, the lease checked against `fence_now()` read after the lock. `p_seq` is `k`, 0–2,147,483,647; `p_name` follows the queue-name rule (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`), and names starting `ripresa:` are the SDK's. Status, in this order: `lease_lost`; `exists` (the run already recorded `p_name`; `seq` is the `k` it was taken at, its stored value checked first: a value that isn't `{"seq": <int>}` quarantines the task with `corrupt_checkpoint`, status `quarantined`); `conflict` (the run holds a checkpoint at `p_seq` or later; `seq`, `kind` and `name` are the lowest one's, and nothing is written); `stored` (recorded at the next negative seq; counts as progress for `progress_ms`). A run already holding 1,000 patches raises `RP003` with CONSTRAINT `max_task_patches`. It ends no attempt, so it records no response: a repeat after a lost reply gets `exists` |
+| `patched(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text)` | `(status text, seq int, kind text, name text)`. Runs at READ COMMITTED: it refuses REPEATABLE READ and SERIALIZABLE with `25000` before it reads or writes anything (below, "The guard reads what is committed"). Lease-owned, fenced like `put_checkpoint` (section 3): the task row locked in one statement, the lease checked against `fence_now()` read after the lock, and the patches and checkpoints read by later statements. `p_seq` is `k`, 0–2,147,483,647; `p_name` follows the queue-name rule (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`), and names starting `ripresa:` are the SDK's. Status, in this order: `lease_lost`; `exists` (the run already recorded `p_name`; `seq` is the `k` it was taken at, its stored value checked first: a value that isn't `{"seq": <int>}` quarantines the task with `corrupt_checkpoint`, status `quarantined`); `conflict` (the run holds a checkpoint at `p_seq` or later; `seq`, `kind` and `name` are the lowest one's, and nothing is written); `stored` (recorded at the next negative seq; counts as progress for `progress_ms`). A run already holding 1,000 patches raises `RP003` with CONSTRAINT `max_task_patches`. It ends no attempt, so it records no response: a repeat after a lost reply gets `exists` |
 | `replay_outline(p_task_id uuid)` | `(last_seq int, patches text[])`: the run's highest seq of 0 or more (−1 when it has none) and its patches' names in the order taken. Read without a lease, like `checkpoints`; two index probes |
 
 **SDK rules** (the contract's draft section gives them as rules 1 to 5):
@@ -152,7 +187,7 @@ A per-patch read for 1.1, `patch_status(queue, task, id, rolled_out_at)`, would 
 **Alternatives.**
 
 - *A patch checkpoint at the next seq, taken only when recorded* (Temporal's marker, in Ripresa's global numbering). A replay that finds the patch at `k` answers true and consumes `k`; anything else, or a gap with later history, answers false without consuming it; the end of the history records and answers true. It covers the cases above, but: the SDK must know whether `k` is consumed before the next call reserves a seq, synchronously; a recorded patch meeting the code's patches in another order (a patch added before an existing one) must not be consumed by the wrong id; and retiring takes two deploys, since deleting the call leaves the recorded patch at `k`, where the next operation finds it and answers `conflict`. A `deprecate_patch(id)` that consumes a recorded patch and records nothing must ship first, and removing it later needs to know that no live history holds the patch, which is a history scan. Letting non-patch calls step over patch checkpoints merges the two deploys but makes a call's seq differ from its position, and a run of consecutive patches ambiguous.
-- *The SDK's flush order alone, without the engine's `conflict`:* an SDK that recorded an operation before the pending patch would make the next replay answer false in a run that took the new path, silently. The engine's check costs one probe on a rare call.
+- *The SDK's flush order alone, without the engine's `conflict`:* an SDK that recorded an operation before the pending patch would make the next replay answer false in a run that took the new path, silently. The engine's check costs one probe on a rare call, and holds at READ COMMITTED (above).
 - *Recording false answers too:* false is derived from the history and stable, and a record would cost a write on replays. It would add diagnostics only.
 - *A table of its own for patches:* `continue_as_new`, retention, `purge`, E17's moves, the invariant catalog and conformance's readers would each have to learn it; the negative seqs reuse all of them.
 - *An awaitable `patched()` that asks the engine:* its answer would arrive after a call made beside it (`asyncio.gather`) may have reserved its seq, and every first call of an id in every attempt would cost a round trip. The outline costs one read per replaying attempt, sent with the first page.
@@ -445,6 +480,7 @@ GPT-6 Astra's review of round 1 (`.empryo/rv_e11_design_astra1.md`) and where ea
 | Finding | Resolution |
 |---|---|
 | B1, the drain's horizon | a real allocation barrier, `ripresa.xact_barrier` (section 2.6), shared with E17: a new xid as the horizon, taken after the snapshot step by a transaction that held none; backends' xids read before prepared transactions'; `drain_status` at READ COMMITTED on a primary, holding no xid when it starts; VersionDrain with the SQL's horizon and the variants `SnapshotXmax`, `PreparedFirst` and `OwnXid`; probe P3 |
+| B2, `patched`'s guard and a stale snapshot | the Snapshots rule's restriction (section 2.1): `patched` refuses REPEATABLE READ and SERIALIZABLE (`25000`), locks the task row in one statement and reads in later ones at READ COMMITTED; every writer of a checkpoint at seq ≥ 0 locks the task row first (all eight in `main` checked, none doesn't); the witness row and a uniqueness mechanism weighed with their hot-path cost; `specs/PatchGuard.tla`; tests at READ COMMITTED, REPEATABLE READ and SERIALIZABLE with `progress_ms` unset |
 
 ## Part 3: models and probes
 
@@ -487,7 +523,25 @@ The witnesses show what the correct protocol meets:
 
 As in round 1, `EmptyIsFinal` is conditional on no later `undrain` or `resume`, which the protocol allows on purpose and the model leaves out. Also not modelled: bounded counts (section 2.5 makes the drain's count exact or not `empty`), and several statements per producer transaction. The patch rule's consistency argument (section 2.1) is sequential, one attempt at a time. The one interleaving inside an attempt, a call reserved after `ctx.patched` recording before the pending patch, is what the engine's `conflict` turns into a quarantine, and the conformance suite's broken runner checks it.
 
-### 3.2 Probes
+### 3.2 `specs/PatchGuard.tla`
+
+The `conflict` guard of `patched` (section 2.1, "The guard reads what is committed"). The model's actors:
+
+- checkpoint writers at seqs of `k` or more, each locking the task row, inserting and committing;
+- one `patched` call at `k`: the refusal, the lock's statement and its wait, the read, and the insert and commit.
+
+Snapshots are sets of committed writers: a REPEATABLE READ snapshot is taken when the transaction begins, a READ COMMITTED one at each statement. The invariant, `GuardHolds`: a committed patch has no checkpoint at `k` or later committed before it. Run as for VersionDrain (`scripts/check-tla.sh --module PatchGuard`, all 8 as expected, 49 s):
+
+| Config | Expected | Result | States |
+|---|---|---|---|
+| `PatchGuard` (READ COMMITTED, two writers) | pass | ok | 92 |
+| witnesses `NeverStored`, `NeverConflict`, `NeverWaitedConflict` (it waited for a writer's lock, and its later statement saw the checkpoint) | reached | reached | 53 to 62 |
+| `PatchGuardRR` (REPEATABLE READ, refused with `25000`) | pass | ok | 8 |
+| `PatchGuardNoRefusal` (REPEATABLE READ, not refused: Astra's probe) | `GuardHolds` | caught: snapshot, writer commits, lock, stale read, patch stored | 34 |
+| `PatchGuardSameStatement` (READ COMMITTED, the read in the lock's statement) | `GuardHolds` | caught: the statement's snapshot, then the wait for the writer's lock | 33 |
+| `PatchGuardWriterNoLock` (a writer without the task row lock) | `GuardHolds` | caught: the writer's uncommitted insert unseen, then committed before the patch | 31 |
+
+### 3.3 Probes
 
 On the test server (127.0.0.1:55440, PostgreSQL 17.11), in scratch databases and roles named `e11_*`, each dropped at the end. The scripts and their logs are in `/tmp/e11-probes/`.
 
