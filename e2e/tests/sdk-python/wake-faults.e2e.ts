@@ -220,6 +220,43 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     expect((await a.waitForExit({ timeoutMs: 20_000 })).code).toBe(0);
   });
 
+  // Section 7, step 9 (STATUS, "Section 7, both reviews of wake arming round 5"; review 5's S7): while
+  // the ping's queue_usage is above 0.5, the worker warns at most once a minute, and the minute runs
+  // across reconnects. ping_listener notifies here as the engine's does, but answers 0.75, and logs
+  // each call. Three sessions are ended, and each new one sends its first ping at once: one warning
+  // in all. Before, the queue_usage the ping answered was never read.
+  test('a queue_usage above 0.5 is warned about at most once a minute, the minute running across reconnects', { timeout: 90_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await db.query('create table public.ping_calls (at timestamptz not null default clock_timestamp())');
+    await db.query('alter function ripresa_v1.ping_listener(text) rename to ping_listener_real');
+    await db.query(
+      `create function ripresa_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
+       language plpgsql as $$
+       begin
+         insert into public.ping_calls default values;
+         return query select r.channel, 0.75::double precision from ripresa_v1.ping_listener_real(p_channel) as r;
+       end $$`,
+    );
+    const warning = "ripresa\\.listener: PostgreSQL's notification queue, which every database on the server shares, is 75% full: above 50%";
+    const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+    let pid = await listenerPid(worker);
+    await worker.waitForLine(new RegExp(warning), { timeoutMs: 20_000 });
+    for (let session = 2; session <= 4; session++) {
+      const mark = worker.cursor;
+      await db.query('select pg_terminate_backend($1)', [pid]);
+      pid = await listenerPid(worker, mark);
+      const started = (await db.one<{ at: Date }>('select backend_start as at from pg_stat_activity where pid = $1', [pid])).at;
+      await waitUntil(
+        async () => ((await db.one<{ n: number }>('select count(*)::int as n from public.ping_calls where at > $1', [started])).n > 0 ? true : undefined),
+        `session ${session}'s first ping`,
+        { timeoutMs: 20_000, intervalMs: 20 },
+      );
+    }
+    await sleep(500); // the last ping's answer read, and its warning, if any, logged
+    expect([...worker.output().matchAll(new RegExp(warning, 'g'))]).toHaveLength(1);
+    expect(worker.output()).not.toMatch(/the listener is lost \(health ping|Traceback/);
+  });
+
   // Wake arming's review 5 (Astra, item 2): a fresh session's first ping goes at once (step 9). The
   // first session is ended while its own first ping is unheard (ping_listener logs each call and,
   // while silenced, notifies nobody); pings then work again. The next session must send its own

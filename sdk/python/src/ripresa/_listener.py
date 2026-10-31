@@ -59,6 +59,8 @@ CALL_TIMEOUT = 5.0  # every call on the listener session, LISTEN and the safety 
 PING_INTERVAL = 10.0  # the listener's health ping, from the pool (core contract, "Listener health")
 PING_TIMEOUT = 10.0  # a ping not heard by then: the listener is lost (step 8)
 DEAD_STARTS = 3  # fresh listeners in a row whose first ping never came: wake-ups don't reach this worker
+QUEUE_USAGE_LIMIT = 0.5  # ripresa.notify_queue_limit(): above it producers stop notifying (step 9)
+USAGE_WARN_EVERY = 60.0  # the queue_usage warning, at most once a minute, across sessions (step 9)
 STOP_WAIT = 1.0  # step 7: how long the owed handovers wait for their old backends to end
 OLD_WAIT = 120.0  # step 8: the longest an owed handover waits for its old backend (the server's keepalive bound)
 _WAKE_CHANNEL = re.compile(r"^ripresa_wake_([0-9]|[1-5][0-9]|6[0-3])$")
@@ -158,6 +160,7 @@ class Listener:
         self._fresh = False  # the session's first ping hasn't come back yet
         self._dead_starts = 0
         self.ping_rtt: float | None = None
+        self._usage_warned: float | None = None  # the last queue_usage warning: kept across sessions
 
     # -- shards ------------------------------------------------------------------------------------
 
@@ -639,10 +642,22 @@ class Listener:
         # Noted before the call: its notification can reach the reader before the call returns.
         self._ping_sent = now
         try:
-            await self.fetch(PING_LISTENER, (self.ping_channel,), retries=0)
+            rows = await self.fetch(PING_LISTENER, (self.ping_channel,), retries=0)
         except Exception as exc:  # noqa: BLE001 - the pool's trouble, not the listener's: next interval
-            self._ping_sent = None
+            self._ping_sent = None  # sent all the same: the next is due PING_INTERVAL after this one
             llog.debug("ping_listener failed: %s", describe(exc))
+            return
+        usage = rows[0].get("queue_usage") if rows else None
+        # At most once a minute, and the minute runs across reconnects (step 9; review 5's S7).
+        quiet = self._usage_warned is not None and time.monotonic() - self._usage_warned < USAGE_WARN_EVERY
+        if usage is not None and float(usage) > QUEUE_USAGE_LIMIT and not quiet:
+            self._usage_warned = time.monotonic()
+            llog.warning(
+                "PostgreSQL's notification queue, which every database on the server shares, is %.0f%% full:"
+                " above %.0f%%, producers stop notifying, and workers find new tasks at their poll. A session"
+                " that LISTENs without reading its notifications (left idle in a transaction, say) holds it"
+                " back", float(usage) * 100, QUEUE_USAGE_LIMIT * 100,
+            )  # fmt: skip
 
     def ping_due(self) -> float | None:
         if self.conn is None:
