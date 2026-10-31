@@ -83,4 +83,78 @@ Built, with no drain to refuse them.
 
 ## Part 2: the design
 
-(being written)
+### 2.1 `ctx.patched("change-id")`
+
+**Decision: a patch is a change id the run records, outside the operations' numbering.** Taking a patch never takes a seq, so nothing after it has to stay aligned with it.
+
+`ctx.patched(id)`, called when the run has reserved `k` seqs (the next durable call would take seq `k`), answers:
+
+1. the answer this attempt already gave for `id`, if it gave one (the first call of an id decides for the run);
+2. otherwise **true** if the run's history records `id`;
+3. otherwise **false** if the history holds a checkpoint at seq `k` or later: the run passed this point before, without the patch;
+4. otherwise **true**, and the SDK records `id` with `k`, before any durable call with a seq of `k` or more records anything and before the attempt's outcome.
+
+"The history" is what the attempt found when it started: the patches the run recorded and its highest seq, read once before the handler runs (`replay_outline`, below), or nothing for an attempt at epoch 1.
+
+**Why the answer never changes within a run.** Only calls reserved after `ctx.patched` take seqs of `k` or more, and each of them records only after the SDK's flush, which writes a pending patch first; resolvers write only at the seq of a wait such a call registered. The engine backs this up: it refuses to record a patch while the run holds a checkpoint at `k` or later (`conflict`, below). So a recorded patch was taken while the run had nothing at `k` or after, and:
+
+- an attempt that answered true and recorded it makes every later attempt answer true (rule 2);
+- an attempt that answered true and died before the record leaves nothing at `k` or after either, so the next attempt finds the history ending before `k` and answers true again (rule 4);
+- an attempt that answered false saw a checkpoint at `k` or later, and a run's history only grows (only `continue_as_new` deletes it, and that starts a new run), so every later attempt answers false (rule 3);
+- a new run (epoch 1, or after `continue_as_new`) has an empty history: true.
+
+That is E11's promise: tasks already past the point keep the old path, new ones and ones that haven't reached it take the new path, and the choice is recorded where it was made live and derived the same way on every replay.
+
+**Storage.** A patch is a row of `ripresa.checkpoints` with kind `patch`, the change id as `name`, the value `{"seq": k}`, and a negative seq: −1 for the run's first patch, −2 for the second, and so on. `checkpoints()` returns `seq > p_after_seq`, at least −1, so it never returns a patch, and an SDK that doesn't know patches never sees one. Every rule that handles a run's history handles patches unchanged: `continue_as_new` deletes them with the checkpoints, retention and `purge` delete them in their history chunks, E17's layout moves them, and the conformance suite's history readers record them. The table's CHECK becomes `(kind = 'patch') = (seq < 0)` with `seq >= -1000`, through `ALTER TABLE` in E11's own file, as E06 added wait provenance.
+
+**The engine's functions** (file `850_patches.sql`):
+
+| Function | Returns |
+|---|---|
+| `patched(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text)` | `(status text, seq int, kind text, name text)`. Lease-owned, fenced like `put_checkpoint` (section 3): the task row locked, the lease checked against `fence_now()` read after the lock. `p_seq` is `k`, 0–2,147,483,647; `p_name` follows the queue-name rule (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`), and names starting `ripresa:` are the SDK's. Status, in this order: `lease_lost`; `exists` (the run already recorded `p_name`; `seq` is the `k` it was taken at, its stored value checked first: a value that isn't `{"seq": <int>}` quarantines the task with `corrupt_checkpoint`, status `quarantined`); `conflict` (the run holds a checkpoint at `p_seq` or later; `seq`, `kind` and `name` are the lowest one's, and nothing is written); `stored` (recorded at the next negative seq; counts as progress for `progress_ms`). A run already holding 1,000 patches raises `RP003` with CONSTRAINT `max_task_patches`. It ends no attempt, so it records no response: a repeat after a lost reply gets `exists` |
+| `replay_outline(p_task_id uuid)` | `(last_seq int, patches text[])`: the run's highest seq of 0 or more (−1 when it has none) and its patches' names in the order taken. Read without a lease, like `checkpoints`; two index probes |
+
+**SDK rules** (the contract's draft section gives them as rules 1 to 6):
+
+- `ctx.patched(id) -> bool` is synchronous, in async and sync handlers alike: its answer comes from the outline loaded before the handler started, so it can sit in an `if`. The outline is read with the first page of checkpoints (an SDK may pipeline the two) at every attempt above epoch 1; at epoch 1, `last_seq` is −1 and there are no patches.
+- The id is checked first (the name rule, the `ripresa:` prefix); an invalid one is the SDK's value-profile error. Like every durable call, `ctx.patched` is refused inside a step's function, and fails at once in an attempt that a refused call has spent (section 6 item 19 (b)).
+- A taken patch's record joins the ordered flush that survived step failures use: it is written before the next durable call looks its seq up, and before any outcome (`complete`, `fail`, `continue_as_new`, a suspension). `stored` and `exists` are success; `conflict` is nondeterminism (quarantine, naming the returned seq, kind and name as recorded and `{"kind": "patch", "name": id}` as replayed); `quarantined` stops the attempt like any engine-made quarantine; `RP003` is the bound error (`task_bound`, bound `patches`); `lease_lost` as always. A refusal with an SQLSTATE spends the attempt (item 19 (b)) and is raised by the call whose lookup flushed it; no answer ends the attempt (item 19 (a)).
+
+```python
+@app.task("checkout", queue="shop")
+async def checkout(ctx, order: Order) -> Receipt:
+    seat = await ctx.step("reserve", reserve, order)
+    if ctx.patched("charge-in-cents"):          # 2026-11: amounts in cents
+        charge = await ctx.step("charge-cents", charge_cents, order)
+    else:
+        charge = await ctx.step("charge", charge_units, order)
+    return Receipt(seat=seat, charge=charge)
+```
+
+**The cases.**
+
+- *Two patches in a row:* independent ids, each decided by the rule; neither occupies a seq, so their order, or a later deploy adding a third between them, aligns nothing.
+- *A patch around a removed operation:* `if not ctx.patched("drop-audit"): await ctx.step("audit", ...)`. An old history holds `audit` at `k`: false, and the step replays. A new run records the patch and makes no `audit` step.
+- *A patch around an added operation:* `if ctx.patched("add-fraud-check"): await ctx.step("fraud", ...)`. An old history holds the next operation at `k`: false, and the run goes on as recorded.
+- *Inside a step's function:* refused, before anything is recorded. A step's body runs and is recorded once and never replayed, so code inside it can change freely; a patch there would have no place in the run's order.
+- *Around a spawn or a wait:* the patch decides which spawn or wait is made, and the spawn's name (the child task's name by default) and the wait's are checked as usual. A task suspended in a wait recorded at `w` before the deploy replays to the wait; a patch after it is called with `k = w + 1`, past the history: true, since the task hadn't reached the change.
+- *How the SQL tells a patch from a divergence:* a patch never occupies a seq, so a `conflict` at a seq never involves one. `patched` itself answers `conflict` only when the SDK answered true while the run's history holds a checkpoint at `k` or later, which is an SDK fault or a change in the code's order of calls; either is nondeterminism.
+- *A patch's call sites move between deploys* (the first call of an id moves later in the code): a task between the old and new site is decided by the new site. Moving a patch's first call is a code change like any other, which the offline replay checks.
+
+**Retiring a patch.** Delete the `ctx.patched(id)` call and the old branch, keeping the new one. There is no `deprecate_patch` step: a recorded patch occupies no seq, so a run that took it replays the new-only code unchanged, and its record stays as history. It is safe once no live task can still replay the old path, which means no live task that passed the call site without taking the patch. Such a task was started (first claimed: `tasks.started_at`, which retries and `resume` keep and `continue_as_new` clears) before every worker ran the patched code. An operator knows it in two ways:
+
+1. The version inventory (section 2.5) shows, for each (queue, task, version), the oldest live task's `started_at`. Once it is later than the end of the patched code's rollout, every patch rolled out before then can go.
+2. Exactly, for the tasks exported: `ripresa export --live` and `python -m ripresa replay` with the retiring code (section 2.4). A task that still needs the old path diverges there instead of in production.
+
+A per-patch read for 1.1, `patch_status(queue, task, id, rolled_out_at)`, would count the live tasks started before the rollout without the patch recorded, within the reads' budget. Retired ids aren't reused: a later change takes a new id, since a run that recorded the old one would answer true.
+
+**Alternatives.**
+
+- *A patch checkpoint at the next seq, taken only when recorded* (Temporal's marker, in Ripresa's global numbering). A replay that finds the patch at `k` answers true and consumes `k`; anything else, or a gap with later history, answers false without consuming it; the end of the history records and answers true. It covers the cases above, but: the SDK must know whether `k` is consumed before the next call reserves a seq, synchronously; a recorded patch meeting the code's patches in another order (a patch added before an existing one) must not be consumed by the wrong id; and retiring takes two deploys, since deleting the call leaves the recorded patch at `k`, where the next operation finds it and answers `conflict`. A `deprecate_patch(id)` that consumes a recorded patch and records nothing must ship first, and removing it later needs to know that no live history holds the patch, which is a history scan. Letting non-patch calls step over patch checkpoints merges the two deploys but makes a call's seq differ from its position, and a run of consecutive patches ambiguous.
+- *The SDK's flush order alone, without the engine's `conflict`:* an SDK that recorded an operation before the pending patch would make the next replay answer false in a run that took the new path, silently. The engine's check costs one probe on a rare call.
+- *Recording false answers too:* false is derived from the history and stable, and a record would cost a write on replays. It would add diagnostics only.
+- *A table of its own for patches:* `continue_as_new`, retention, `purge`, E17's moves, the invariant catalog and conformance's readers would each have to learn it; the negative seqs reuse all of them.
+- *An awaitable `patched()` that asks the engine:* its answer would arrive after a call made beside it (`asyncio.gather`) may have reserved its seq, and every first call of an id in every attempt would cost a round trip. The outline costs one read per replaying attempt, sent with the first page.
+- *Version bumps only:* every change would need a deployment that keeps the old version running until its tasks drain. Patches are for small changes in place; versions (sections 2.5 and 2.6) for large ones.
+
+**Costs.** One `replay_outline` per attempt above epoch 1, two index probes, sent with the first page of checkpoints; one `patched` call per change id per run that takes it, an index probe and an insert.
