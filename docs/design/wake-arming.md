@@ -422,11 +422,14 @@ its defaults.
 **The listener session.**
 
 - A direct or session-pooled connection, never through a transaction pooler, in autocommit, opened
-  with `default_transaction_isolation=read committed` in its startup options, which win over a
-  role's or database's default (S1), added to any `options` the DSN already gives: libpq and
-  psycopg `options='-c default_transaction_isolation=read\ committed'`; node-postgres
-  `options: '-c default_transaction_isolation=read\\ committed'`. Its `application_name` is
-  `ripresa-listener` unless the DSN names one.
+  with `default_transaction_isolation=read committed` (S1) and `statement_timeout=0` (round 6) in
+  its startup options, appended after any `options` the DSN already gives: startup options win
+  over a role's or database's default, and the last value of a setting in them wins, so no
+  default applies, the DSN's included. libpq and psycopg
+  `options='-c default_transaction_isolation=read\ committed -c statement_timeout=0'`;
+  node-postgres `options: '-c default_transaction_isolation=read\\ committed -c
+  statement_timeout=0'`. A call on it ends only at the client-side deadline (below), never at a
+  server-side timeout. Its `application_name` is `ripresa-listener` unless the DSN names one.
 - Connecting is bounded: 5 s per host (libpq and psycopg `connect_timeout=5`; node-postgres
   `connectionTimeoutMillis: 5000`), and 20 s for the whole connect, every host of a multi-host DSN
   included. A connect that fails is tried again after the reconnect back-off (step 8).
@@ -442,7 +445,8 @@ its defaults.
     node-postgres: `keepAlive: true`, `keepAliveInitialDelayMillis: 10000` (`pg` can't set the
     interval, the count or `TCP_USER_TIMEOUT`; the call timeout and the poll's round trip cover
     what they would).
-  - A client-side deadline on every call, 5 s by default, and no statement timeout. At the
+  - A client-side deadline on every call, 5 s by default, and no statement timeout (the startup
+    options' `statement_timeout=0`). At the
     deadline, drop the socket first (close the connection), then give up the call: never wait for
     a cancel request, which a blackhole never answers. psycopg answers a cancelled `execute` by
     sending one and waiting up to 5 s more for the server, so `asyncio.wait_for` around it takes
@@ -539,26 +543,31 @@ the pass after it.
    (contract, "Notifications (E07)"). `enabled` is only logged: a switched-off queue's shard is
    armed all the same (another queue may share it, and switches change at runtime).
 1. **Connect.** Open the listener (bounded as above) and, on it, before anything else, read its own
-   backend's PID and start time: `select pg_backend_pid() as pid, backend_start from
-   pg_stat_activity where pid = pg_backend_pid()` (a session always sees its own row, whatever the
-   pool's role may see). That PID is the server's, which the notifications' filter and step 8 need:
-   behind a session pooler the driver's isn't (round 10). Keep the start time to the microsecond,
-   and compare start times in SQL: node-postgres parses a `timestamptz` into a `Date`, which drops
-   the microseconds, so read it as text (`backend_start::text`) and pass it back as text, which
-   the comparison casts. Then `LISTEN` on every channel and on the worker's ping channel,
-   `ripresa_ping_` and its worker id's 32 hex digits, each under the call deadline (each commits
-   at once in autocommit). If any of this fails, close the session and
+   backend's PID and start time: `select pg_backend_pid() as pid, (extract(epoch from
+   backend_start) * 1000000)::bigint as started from pg_stat_activity where pid =
+   pg_backend_pid()` (a session always sees its own row, whatever the pool's role may see). That
+   PID is the server's, which the notifications' filter and step 8 need: behind a session pooler
+   the driver's isn't (round 10). `started` is the start time as an integer, microseconds since
+   the Unix epoch (review 5's S2 and C1). Keep it exactly, as a string where the language's
+   numbers can't hold a 64-bit integer (node-postgres hands a `bigint` over as a string: keep the
+   string), and pass it to step 8's statement, which compares it in SQL against the same
+   expression. Never use the start time's text, whose form depends on the session's `TimeZone`
+   and `DateStyle`, which the pool's session needn't share, nor a driver's timestamp type
+   (node-postgres's `Date` drops the microseconds). Then `LISTEN` on every channel and on the
+   worker's ping channel, `ripresa_ping_` and its worker id's 32 hex digits, each under the call
+   deadline (each commits at once in autocommit). If any of this fails, close the session and
    connect again after the reconnect back-off: nothing was armed, so nothing is owed. Once it's
    done, clear every key, flag and back-off (the owed handovers stay), count the session as fresh,
-   so its first health ping goes at once (step 9), and claim everything.
+   so its first health ping goes at once (step 9), forget the old session's outstanding ping (its
+   timeout was the old session's), and claim everything.
    - **The pool's view, once.** At the first session that starts, read from the pool what the pool
-     sees of it: `select backend_start = $2 as same from pg_stat_activity where pid = $1`, with
-     step 1's PID and start time. No row, a null or `false` means the pool's role can't see the
-     listener's session (another role, without `pg_read_all_stats`), so step 8 could neither tell
-     its backend from a new session that reused the PID nor end it. Log a warning once: owed handovers will wait for an
-     old PID to go, up to 2 minutes, and `listener_dsn`'s role should be the pool's role, or one the
-     pool's role can see and signal (`pg_signal_backend`). A check that fails is made again at the
-     next session.
+     sees of it: `select (extract(epoch from backend_start) * 1000000)::bigint = $2::bigint as
+     same from pg_stat_activity where pid = $1`, with step 1's PID and `started`. No row, a null or
+     `false` means the pool's role can't see the listener's session (another role, without
+     `pg_read_all_stats`), so step 8 could neither tell its backend from a new session that reused
+     the PID nor end it. Log a warning once: owed handovers will wait for an old PID to go, up to
+     2 minutes, and `listener_dsn`'s role should be the pool's role, or one the pool's role can see
+     and signal (`pg_signal_backend`). A check that fails is made again at the next session.
 2. **Arm.** When claims return nothing and a slot is free, call `wake_arm` with the shards that hold
    neither a key nor a back-off (the give-up row's included), and the claimable set. Record each
    row's `key`, then per shard:
@@ -645,7 +654,10 @@ the pass after it.
    poll-only mode (step 9) there is none: the debts are paid from the pool, once the old backends
    have ended (step 8's bounded wait), with the same back-off until a call answers (round 10).
    `wake_handover` takes no key, and its NOTIFY is the same from any session.
-7. **Stop,** first thing in the shutdown, before any pool closes and before the handlers' grace:
+7. **Stop,** first thing in the shutdown, before any pool closes and before the handlers' grace,
+   once the claim loop is quiet (review 5's S8): it starts no new listener call, and the call in
+   flight, if any, is awaited within its deadline before the debts are paid and the keys released,
+   so that no call queued behind it (a `wake_arm`, say) can follow the release. Then:
    - pay the owed handovers: wait for the old backends to end (step 8), looking every 50 ms for at
      most 1 s, so the shutdown isn't held up; past that, log that they aren't sent, and the covered
      workers find their work at their poll. Send them on the listener if one is connected, and
@@ -658,28 +670,42 @@ the pass after it.
    "Session-ending errors by class": node-postgres keeps only the localized severity), on a
    session that goes on: the driver still has the connection (psycopg: not `conn.broken`;
    node-postgres: no `'error'` or `'end'` event since the call began).
-   - `wake_release` refused, with an SQLSTATE other than `22023`: every key it was passed is given
-     up all the same, and no handover was sent. Record those shards as holding none, and owe a
-     handover on each one passed in `p_armed` (step 6).
-   - Every other failure of a `wake_*` call but a refused `wake_handover` (step 6): a `22023` (the
-     SDK passed what `wake_arm` didn't give it), no SQLSTATE, one of class `58` or `XX`, a broken
-     connection, the deadline: the server's state is unknown. Close the listener (drop the
-     socket). Owe a handover on every shard this session may have been the sentinel of: those
-     holding `arm`, and those passed to a `wake_arm` or a `wake_release` that didn't answer. A
-     lost connection (the driver's report, or a call's) or a health ping not heard (step 9) counts
-     the same. Reconnect after a back-off (0.1 s, doubling to 5 s, reset when a health ping comes
-     back) and start again at 1, claiming on the poll meanwhile.
+   - A refused `wake_handover` keeps the session: it takes no key, so the state is known (step 6).
+   - Every other failure of a `wake_*` call loses the session: a refused `wake_arm` or
+     `wake_check` (a `25000` or a `22023`, say); a `wake_release` that fails in any way, refusals
+     included (review 5's A4); no SQLSTATE, one of class `58` or `XX`, a broken connection, the
+     deadline. Close the listener (drop the socket). Owe a handover on every shard this session
+     may have been the sentinel of: those holding `arm`, and those passed in `p_armed` to a
+     `wake_release` that failed, or to a `wake_arm` that didn't answer. A release can't be
+     trusted to have unlocked: one refused before its body runs (`42501` after a revoke, `42883`)
+     unlocks nothing, so its shards stay possibly armed until the old backend has ended (below).
+     A refused `wake_arm` or `wake_check` adds no debt of its own: an error gives back every key
+     `wake_arm` took, and `wake_check` takes none. But it releases nothing either, so the arms the
+     session already held stay owed once it's closed (S4, C2). A lost connection (the driver's
+     report, or a call's) or a health ping not heard (step 9) counts the same. Reconnect after a
+     back-off (0.1 s, doubling to 5 s, reset when a health ping comes back) and start again at 1,
+     claiming on the poll meanwhile.
    - **The old backend.** Send the owed handovers only once the old backend has ended, or one could
      come before its arm is free. A loss that leaves handovers owed records the old backend, with
-     the PID and start time step 1 read and the time of the loss. At each try (step 6), the pool
-     looks it up and ends it in one statement, `select backend_start, case when backend_start =
-     $start then pg_terminate_backend(pid) end from pg_stat_activity where pid = $pid` (a role may
-     end its own backends):
-     - no row, or another start time (a new session reused the PID): it has ended;
-     - its start time: it was signalled just now, so look again at the next try;
-     - a row whose start time is null: the pool's role can't see it (another role's session,
-       without `pg_read_all_stats`). The pool never ends a backend matched by its PID alone, which
-       may have been reused: it waits for the PID to go, and logs that once;
+     the PID and `started` step 1 read and the time of the loss. At each try (step 6), the pool
+     looks it up and ends it in one statement (a role may end its own backends), with `started` as
+     `$1` and the PID as `$2`:
+
+     ```sql
+     select backend_start is null as hidden,
+            case when (extract(epoch from backend_start) * 1000000)::bigint = $1::bigint
+                 then pg_terminate_backend(pid) end as ended
+       from pg_stat_activity where pid = $2
+     ```
+
+     - no row: it has ended;
+     - `hidden` false and `ended` null (another start time: a new session reused the PID): it has
+       ended;
+     - `ended` true: it was signalled just now, so look again at the next try; `ended` false (it
+       went between the read and the signal, and PostgreSQL warned): look again too;
+     - `hidden` true (its start time is null): the pool's role can't see it (another role's
+       session, without `pg_read_all_stats`). The pool never ends a backend matched by its PID
+       alone, which may have been reused: it waits for the PID to go, and logs that once;
      - an error (the pool's role may see the backend but not signal it: another role, without
        `pg_signal_backend`): look again at the next try.
      Every one of these waits ends 2 minutes after the loss (the server's keepalives end a dead
@@ -687,15 +713,16 @@ the pass after it.
      session's LISTENs and keys with it.
 9. **Health** (the contract's "Listener health"): while idle (step 4's first case), `ping_listener`
    on the worker's own ping channel, from the pool: at once on a fresh session, then 10 s after
-   the last. Note the send time before the call, since its notification can reach the reader
-   before the call returns. A ping not heard within 10 s is a lost listener (step 8). A ping call
-   that fails is the pool's trouble, not the listener's: try again at the next interval. A heard
-   ping ends the session's freshness, resets the reconnect back-off and the count below, and gives
-   the round trip readiness checks report. After three fresh sessions lost because their first
-   ping never arrived, with no ping heard since, log a warning and only poll for the process's
-   life (poll-only mode: no more reconnects; the debts are step 6's; each wait jittered as step 4
-   says): a single miss under load
-   would turn wake-ups off for good.
+   the last ping sent, a ping call that failed counting as sent (review 5's S5). Note the send
+   time before the call, since its notification can reach the reader before the call returns. A
+   ping not heard within 10 s of its send is a lost listener (step 8); a fresh session has none
+   outstanding (step 1). A ping call that fails is the pool's trouble, not the listener's: the
+   next is due 10 s after it. A heard ping ends the session's freshness, resets the reconnect
+   back-off and the count below, and gives the round trip readiness checks report. After three
+   fresh sessions lost because their first ping never arrived, with no ping heard since, log a
+   warning and only poll for the process's life (poll-only mode: no more reconnects; the debts
+   are step 6's; each wait jittered as step 4 says): a single miss under load would turn wake-ups
+   off for good.
 
 The conformance tests of both SDKs drive a sentinel, a covered worker, a handover with its sender's
 copy dropped, a sentinel dropping another's handover, a back-off on a row an open transaction
