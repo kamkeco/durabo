@@ -1,0 +1,44 @@
+{
+  "scenario": "waits/continue-as-new-keeps-mailbox",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": {"run":2},
+      "result": {"next":{"outcome":"value","value":"second"}},
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"receive","name":"next","value":{"outcome":"value","value":"second"},"attempt":2}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":60000},"payload":{"run":1},"queue":"q","task":"loop"},"result":"created"},
+        {"call":"send","args":{"payload":"first","target":{"task_id":"t1"},"topic":"jobs"},"result":"queued"},
+        {"call":"send","args":{"payload":"second","target":{"task_id":"t1"},"topic":"jobs"},"result":"queued"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"receive","lease":"t1@1","args":{"name":"next","seq":0,"topic":"jobs"},"result":"resolved"},
+        {"call":"continue_as_new","lease":"t1@1","args":{"options":{},"payload":{"run":2}},"result":"continued"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"receive","lease":"t1@2","args":{"name":"next","seq":0,"topic":"jobs"},"result":"resolved"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"next":{"outcome":"value","value":"second"}}},"result":"ok"}
+      ]
+    }
+  }
+}

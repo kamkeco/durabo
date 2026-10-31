@@ -33,9 +33,10 @@ test.describe('tick faults', () => {
     const e = await Engine.open(db);
     const id = await e.enqueue('q', 'job', {});
     await e.complete(await e.claimOne());
-    // Corrupt storage: this test's own database drops the CHECK that keeps such a value out.
-    await e.query('alter table ripresa.tasks drop constraint tasks_finished_at_in_profile');
-    await e.query("update ripresa.tasks set finished_at = '294276-12-31 00:00:00+00' where id = $1", [id]);
+    // Corrupt storage: this test's own database drops the CHECKs that keep such values out. The
+    // sweep reads expire_at (E17), and the deletion finished_at too, for the reservation's expiry.
+    await e.query('alter table ripresa.tasks drop constraint tasks_finished_at_in_profile, drop constraint tasks_expire_at_in_profile');
+    await e.query("update ripresa.tasks set finished_at = '294276-12-31 00:00:00+00', expire_at = '294276-12-31 00:00:00+00' where id = $1", [id]);
     const { report } = await e.tick();
     expect(report.retention).toMatchObject({ errors: 0, deleted: 0 });
   });

@@ -64,7 +64,8 @@ as $$
   where a.task_id = p_task_id and a.epoch = p_epoch
 $$;
 
--- Ends a running task (locked by the caller) in a final or waiting state, dropping its lease.
+-- Ends a running task (locked by the caller) in a final or waiting state, dropping its lease. A
+-- final state fixes when retention may delete it (expire_at, E17), from its queue's retention now.
 create function ripresa.leave_running(
   p_task_id uuid, p_state text, p_run_at timestamptz, p_now timestamptz)
 returns void
@@ -75,6 +76,8 @@ as $$
     state = p_state,
     run_at = coalesce(p_run_at, t.run_at),
     finished_at = case when p_state in ('succeeded', 'failed', 'cancelled') then p_now end,
+    expire_at = case when p_state in ('succeeded', 'failed', 'cancelled')
+                     then ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)) end,
     worker_id = null,
     lease_token = null,
     attempt_deadline_at = null

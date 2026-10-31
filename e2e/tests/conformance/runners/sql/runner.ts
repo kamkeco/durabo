@@ -15,7 +15,7 @@ import {
   Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
-const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);
@@ -37,6 +37,8 @@ interface Claimed {
   /** ISO 8601, as jsonb writes it: the post-lock time the lease was computed from, or null from an engine without it. */
   now: string | null;
   lease_expires_at: string;
+  /** The task's parent (a spawned child), or null. */
+  parent_id: string | null;
   /** The claim gave up on heads another transaction held: claim again at once. */
   more: boolean;
 }
@@ -230,6 +232,41 @@ function stepEnvelope(text: string): { ok?: unknown; error?: { type: string; mes
   return typeof error.type === 'string' && typeof error.message === 'string' ? value as { error: { type: string; message: string } } : undefined;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * E06's SDK rule 3: a stored spawn, send, receive or wait value in exactly the engine's form, keys,
+ * types and bounds; anything else is undecodable. (Parsed only to check its shape: the value the
+ * handler gets stays the stored text.)
+ */
+function e06Value(kind: string, text: string): boolean {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(v)) return false;
+  const keys = Object.keys(v).sort().join(',');
+  if (kind === 'spawn') return keys === 'created,task_id' && typeof v.task_id === 'string' && UUID.test(v.task_id) && typeof v.created === 'boolean';
+  if (kind === 'send') {
+    return keys === 'delivery,task_id' && (v.task_id === null || (typeof v.task_id === 'string' && UUID.test(v.task_id)))
+      && ['delivered', 'queued', 'finished', 'not_found'].includes(String(v.delivery));
+  }
+  if (v.outcome === 'timeout' || v.outcome === 'cancelled') return keys === 'outcome';
+  if (v.outcome !== 'value' || keys !== 'outcome,value') return false;
+  if (kind === 'receive') return true;
+  const w = v.value;
+  if (!isRecord(w)) return false;
+  const count = w.count;
+  if (w.mode === 'all') return Object.keys(w).sort().join(',') === 'count,mode' && Number.isInteger(count) && (count as number) >= 1 && (count as number) <= 1000;
+  return w.mode === 'first' && Object.keys(w).sort().join(',') === 'count,index,mode' && count === 1 && Number.isInteger(w.index) && (w.index as number) >= 0 && (w.index as number) <= 999;
+}
+
 export class SqlRunner {
   readonly protocol = new Protocol();
   readonly workerId = randomUUID();
@@ -281,6 +318,7 @@ export class SqlRunner {
         this.protocol.emit({ event: 'cancel_result', id: command.id, status: rows[0]!.status });
         return;
       }
+      case 'send': return this.produceSend(command);
       case 'stop': return this.stop(command.id);
       default: return;
     }
@@ -358,7 +396,7 @@ export class SqlRunner {
       // `now` and `lease_expires_at` go through to_jsonb, which writes ISO 8601 whatever the
       // session's DateStyle (an engine without the `now` column gives null there).
       const { rows } = await this.pool.query<Claimed>(
-        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.task, c.payload, j ->> 'now' as now,
+        `select c.task_id, c.epoch::text as epoch, c.lease_token, c.task, c.payload, c.parent_id, j ->> 'now' as now,
                 j ->> 'lease_expires_at' as lease_expires_at, c.more
            from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
@@ -468,6 +506,8 @@ export class SqlRunner {
       const instructions = this.instructionsFor(row.task);
       let seq = 0;
       const values: Array<[string, string]> = []; // each step's value, live or replayed, for "echo": "steps"
+      const handles = new Map<string, string>(); // each spawn's child id, by the spawn's name
+      let holed: string | undefined; // an E06 operation that failed after taking its seq (SDK rule 9)
       let pending: { seq: number; op: number; name: string; error: { type: string; message: string } } | undefined;
       // A step failure the handler survived is checkpointed before the next durable operation or
       // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
@@ -619,6 +659,23 @@ export class SqlRunner {
               else abort.signal.addEventListener('abort', () => resolve(), { once: true });
             });
             throw abort.signal.reason as Error;
+          case 'spawn': case 'send': case 'receive': case 'wait': {
+            if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
+            // E06's SDK rule 9: after an operation that failed past its seq, no further seq is taken.
+            if (holed !== undefined) throw new UserError({ type: 'operation_after_failure', message: `operation ${op} follows ${holed}, which failed after taking its seq` }, false, op);
+            await flush();
+            const s = seq++;
+            const r = await this.durable({ ins, seq: s, op, attempt, lease, parent: row.parent_id ?? null, stored, handles, signal: abort.signal });
+            if ('end' in r) return r.end;
+            if ('rejected' in r) holed = `operation ${op}`;
+            else values.push([r.name, r.value]);
+            break;
+          }
+          case 'continue_as_new': {
+            if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
+            await flush();
+            return await this.continueAsNew(lease, ins, abort.signal);
+          }
           default:
             throw new UserError({ type: 'unsupported_instruction', message: `the SQL runner has no ${ins.op}` }, false, op);
         }
@@ -850,6 +907,144 @@ export class SqlRunner {
     if (row.status !== 'suspended') return row.status as HandlerOutcome;
     if (!replayed) await this.protocol.killPoint('after_sleep', { task_id: lease.taskId, attempt, op, name });
     return 'suspended';
+  }
+
+  /**
+   * E06's durable operations (contract, "Waits, mailboxes and child workflows (E06)", SDK rules 1 to
+   * 10): replayed from the checkpoint at `seq`, of its kind and name, or called. A `spawn` records
+   * its child's id under its name, for later sends and waits; a `receive` or `wait` that suspends or
+   * cancels ends the attempt. Returns the value the handler gets (JSON text, for "echo": "steps"),
+   * a refusal at a bound (RP003, rule 8), or how the attempt ended.
+   */
+  async durable(o: { ins: Instruction; seq: number; op: number; attempt: number; lease: Lease; parent: string | null; stored: Map<number, StoredCheckpoint>;
+    handles: Map<string, string>; signal: AbortSignal }): Promise<{ name: string; value: string } | { rejected: true } | { end: HandlerOutcome }> {
+    const { ins, seq, op, attempt, lease, stored, handles, signal } = o;
+    const kind = ins.op as 'spawn' | 'send' | 'receive' | 'wait';
+    const name = operationName(ins.name ?? (kind === 'spawn' ? ins.task : kind === 'wait' ? 'wait' : ins.topic), 'name');
+    const child = (n: unknown): string => {
+      const id = handles.get(String(n));
+      if (id === undefined) throw new UserError({ type: 'unknown_child', message: `no spawn named ${String(n)} before operation ${op}` }, false, op);
+      return id;
+    };
+    if (signal.aborted) throw signal.reason as Error;
+    let value: string;
+    const replay = stored.get(seq);
+    if (replay !== undefined) {
+      if (replay.kind !== kind || replay.name !== name) throw new Diverged(seq, kind, name, replay);
+      const text = this.decodeStored(replay.value);
+      if (text === undefined || !e06Value(kind, text)) throw new Undecodable(seq, replay);
+      value = text;
+    } else {
+      let sql: string;
+      let args: unknown[];
+      if (kind === 'spawn') {
+        sql = 'select status, json_build_object(\'task_id\', child_id, \'created\', created)::text as value from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
+        args = [seq, name, ins.task, encodeTagged(ins.payload ?? null, 'payload') ?? 'null', encodeTagged(ins.options ?? {}, 'options') ?? '{}'];
+      } else if (kind === 'send') {
+        const to = ins.to === 'parent' ? { task_id: o.parent } : isRecord(ins.to) && 'child' in ins.to ? { task_id: child(ins.to.child) } : ins.to;
+        sql = 'select status, value::text as value from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';
+        args = [seq, name, JSON.stringify(to), ins.topic, encodeTagged(ins.payload ?? null, 'payload') ?? 'null'];
+      } else if (kind === 'receive') {
+        sql = 'select status, outcome::text as value from ripresa_v1.receive($1, $2, $3, $4, $5, $6, $7)';
+        args = [seq, name, ins.topic, ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms')];
+      } else {
+        sql = 'select status, outcome::text as value from ripresa_v1.wait_tasks($1, $2, $3, $4, $5, $6::uuid[], $7, $8, $9::jsonb)';
+        args = [seq, name, (ins.children as unknown[]).map(child), this.waitMode(ins), ins.timeout_ms === undefined ? null : durationMs(ins.timeout_ms, 'timeout_ms'),
+          JSON.stringify(ins.cancel_on_timeout === false ? { cancel_on_timeout: false } : {})];
+      }
+      let row: { status: string; value: string | null };
+      try {
+        [row] = (await this.call<{ status: string; value: string | null }>(sql, [...this.leaseArgs(lease), ...args])) as [{ status: string; value: string | null }];
+      } catch (error) {
+        // RP003 (rule 8): the call took its seq and left no record (rule 9). Its bound is CONSTRAINT's
+        // setting where the engine names it (ws/ts-r6's contract); main's engine doesn't yet, and a
+        // spawn can only meet the children bound, a send the messages one.
+        if (sqlstate(error) !== 'RP003') throw error;
+        const constraint = (error as { constraint?: string }).constraint;
+        const bound = constraint === 'max_task_children' || (constraint === undefined && kind === 'spawn') ? 'children' : 'messages';
+        const message = `the task is at its ${bound} bound`;
+        if (ins.rejected !== 'task_bound') throw new UserError({ type: 'task_bound', message }, false, op);
+        this.protocol.emit({ event: 'op_rejected', task_id: lease.taskId, attempt, op, error: 'task_bound', bound, message });
+        return { rejected: true };
+      }
+      if (ins.rejected !== undefined) this.protocol.emit({ event: 'op_accepted', task_id: lease.taskId, attempt, op });
+      if (row.status === 'conflict') throw new Conflict(seq, kind, name);
+      if (row.status === 'lease_lost') return { end: 'lease_lost' };
+      if (['waiting', 'cancelled', 'quarantined'].includes(row.status)) {
+        this.running.delete(lease.taskId);
+        return { end: row.status === 'waiting' ? 'suspended' : (row.status as HandlerOutcome) };
+      }
+      if (!['stored', 'exists', 'resolved'].includes(row.status) || row.value === null) throw new Error(`${kind} answered ${row.status}`);
+      value = row.value;
+    }
+    if (kind === 'spawn') handles.set(name, (JSON.parse(value) as { task_id: string }).task_id);
+    if ((kind === 'receive' || kind === 'wait') && /^\{\s*"outcome"\s*:\s*"cancelled"\s*\}$/.test(value)) {
+      // A recorded cancellation, replayed after an administrator's resume (rule 10).
+      throw new UserError({ type: 'wait_cancelled', message: `operation ${op}: the wait was cancelled` }, false, op);
+    }
+    if (kind === 'wait' && /"outcome"\s*:\s*"value"/.test(value)) value = await this.childResults(lease.taskId, seq, value);
+    return { name, value };
+  }
+
+  /** A child wait's mode, as the instruction says (default all). */
+  waitMode(ins: Instruction): string {
+    return ins.mode === 'first' ? 'first' : 'all';
+  }
+
+  /**
+   * Rule 7: a resolved child wait's rows, read without the lease in pages, presented in the order of
+   * the children passed (`all`) or as the winner with its index (`first`): each child's state, with
+   * its result (succeeded) or error (failed, cancelled).
+   */
+  async childResults(taskId: string, seq: number, outcome: string): Promise<string> {
+    const rows: Array<{ idx: number; state: string; result: string | null; error: string | null }> = [];
+    for (let after = -1; ;) {
+      const page = await this.call<{ idx: number; state: string; result: string | null; error: string | null }>(
+        'select idx, state, result::text as result, error::text as error from ripresa_v1.wait_results($1, $2, $3, 1000)', [taskId, seq, after]);
+      rows.push(...page);
+      if (page.length < 1000) break;
+      after = page.at(-1)!.idx;
+    }
+    const each = rows.map((r) => this.presentChild(r));
+    const first = JSON.parse(outcome) as { value?: { mode?: string; index?: number } };
+    return first.value?.mode === 'first'
+      ? `{"outcome":"value","index":${first.value.index ?? rows[0]?.idx ?? 0},"child":${each[0] ?? 'null'}}`
+      : `{"outcome":"value","children":[${each.join(',')}]}`;
+  }
+
+  /**
+   * One child's row as the handler sees it: its result, or its error's type and message (the
+   * fields every SDK's error has; error records may carry SDK-specific ones besides, STATUS).
+   */
+  presentChild(r: { state: string; result: string | null; error: string | null }): string {
+    if (r.state === 'succeeded') return `{"state":"succeeded","result":${r.result ?? 'null'}}`;
+    const e = r.error === null ? null : (JSON.parse(r.error) as { type?: unknown; message?: unknown });
+    const error = e === null ? 'null' : JSON.stringify({ ...(e.type === undefined ? {} : { type: e.type }), ...(e.message === undefined ? {} : { message: e.message }) });
+    return `{"state":${JSON.stringify(r.state)},"error":${error}}`;
+  }
+
+  /** Rule 11: the run continues as new: the attempt ends as an outcome does, never returning to the handler. */
+  async continueAsNew(lease: Lease, ins: Instruction, signal: AbortSignal): Promise<HandlerOutcome> {
+    if (signal.aborted) throw signal.reason as Error;
+    const options = { ...(ins.delay_ms === undefined ? {} : { delay_ms: durationMs(ins.delay_ms, 'delay_ms') }) };
+    const [row] = (await this.call<{ status: string }>('select status from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)',
+      [...this.leaseArgs(lease), encodeTagged(ins.payload ?? null, 'payload') ?? 'null', JSON.stringify(options)])) as [{ status: string }];
+    if (row.status === 'lease_lost') return 'lease_lost';
+    this.running.delete(lease.taskId);
+    return row.status === 'continued' ? 'continued' : (row.status as HandlerOutcome);
+  }
+
+  /** The producer's send (rule 12): the delivery and the task reached, or the bound it hit. */
+  async produceSend(command: Extract<Command, { type: 'send' }>): Promise<void> {
+    try {
+      const { rows } = await this.pool.query<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.send($1::jsonb, $2, $3::jsonb)',
+        [JSON.stringify(command.target), command.topic, encodeTagged(command.payload ?? null, 'payload') ?? 'null']);
+      this.protocol.emit({ event: 'sent', id: command.id, task_id: rows[0]!.task_id, delivery: rows[0]!.status });
+    } catch (error) {
+      if (sqlstate(error) !== 'RP003') throw error;
+      const constraint = (error as { constraint?: string }).constraint;
+      this.protocol.emit({ event: 'rejected', id: command.id, error: 'task_bound', bound: constraint === 'max_task_children' ? 'children' : 'messages', message: 'the target is at its messages bound' });
+    }
   }
 
   /** An operation the value profile refused: expected when the scenario says so, else a handler error. */

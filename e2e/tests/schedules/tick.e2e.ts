@@ -7,7 +7,7 @@ import type pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
-import { growBacklog, HEAVY } from '../claims/helpers.ts';
+import { growBacklog, HEAVY, HEAVY_I5 } from '../claims/helpers.ts';
 import { Scheduler, T0 } from './helpers.ts';
 
 const at = (ms: number) => new Date(Date.parse(T0) + ms);
@@ -166,8 +166,9 @@ test.describe('the schedules job under sustained load', () => {
     await sustainedLoad(db, 10, 3);
   });
 
-  test('the same with 30 poisoned schedules of 100 (heavy)', { timeout: 600_000 }, async ({ db }) => {
+  test('the same with 30 poisoned schedules of 100 (heavy)', { timeout: 600_000 }, async ({ db, invariants }) => {
     test.skip(!HEAVY, 'heavy: set RIPRESA_E2E_HEAVY=1');
+    invariants.optOut(HEAVY_I5, ['I5']);
     await sustainedLoad(db, 100, 30);
   });
 });

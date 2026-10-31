@@ -3,17 +3,19 @@
   "format": 1,
   "id": "timeouts/step-timeout",
   "title": "a step still running at its local timeout fails with step_timeout: caught, that failure is its checkpoint; uncaught, the attempt fails and the retry runs the step again",
-  "description": "Step timeouts are local: the worker measures them on its own clock, aborts the body and raises the SDK's step_timeout at the step (review F12). A caught one is checkpointed like any caught step failure, so a replay raises it again without running the body; an uncaught one isn't, so the next attempt runs the body again.",
+  "description": "Step timeouts are local: the worker measures them on its own clock, aborts the body and raises the SDK's step_timeout at the step (review F12). A caught one is checkpointed like any caught step failure, so a replay raises it again without running the body; an uncaught one isn't, so the next attempt runs the body again. Each step value carries the leak marker, and a step before the slow one gives each step_timeout diagnostic a value it could quote (scenario-format.md, \"The leak marker\").",
   "guarantees": ["timeouts", "retries"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "handlers": {
     "caught": [
+      { "op": "step", "name": "before", "returns": "s3cr3t-before" },
       { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": true, "caught": true },
-      { "op": "step", "name": "after", "returns": 1 },
+      { "op": "step", "name": "after", "returns": "s3cr3t-after" },
       { "op": "complete", "echo": "steps" }
     ],
     "uncaught": [
-      { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": [1], "returns": "done" },
+      { "op": "step", "name": "before", "returns": "s3cr3t-before" },
+      { "op": "step", "name": "slow", "timeout_ms": 200, "hangs": [1], "returns": "s3cr3t-done" },
       { "op": "complete", "echo": "steps" }
     ]
   },
@@ -35,21 +37,25 @@
     "t-caught": {
       "state": "succeeded",
       "epoch": 1,
-      "result": { "after": 1 },
+      "result": { "before": "s3cr3t-before", "after": "s3cr3t-after" },
       "checkpoints": [
-        { "seq": 0, "kind": "step", "name": "slow", "value": { "error": { "type": "step_timeout" } } },
-        { "seq": 1, "kind": "step", "name": "after", "value": { "ok": 1 } }
+        { "seq": 0, "kind": "step", "name": "before", "value": { "ok": "s3cr3t-before" } },
+        { "seq": 1, "kind": "step", "name": "slow", "value": { "error": { "type": "step_timeout" } } },
+        { "seq": 2, "kind": "step", "name": "after", "value": { "ok": "s3cr3t-after" } }
       ],
-      "effects": { "slow": 1, "after": 1 }
+      "effects": { "before": 1, "slow": 1, "after": 1 }
     },
     "t-uncaught": {
       "state": "succeeded",
       "epoch": 2,
       "failures": 1,
-      "result": { "slow": "done" },
+      "result": { "before": "s3cr3t-before", "slow": "s3cr3t-done" },
       "attempts": ["failed", "succeeded"],
-      "checkpoints": [{ "seq": 0, "kind": "step", "name": "slow", "value": { "ok": "done" }, "attempt": 2 }],
-      "effects": { "slow": 2 }
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "before", "value": { "ok": "s3cr3t-before" }, "attempt": 1 },
+        { "seq": 1, "kind": "step", "name": "slow", "value": { "ok": "s3cr3t-done" }, "attempt": 2 }
+      ],
+      "effects": { "before": 1, "slow": 2 }
     }
   }
 }

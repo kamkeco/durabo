@@ -88,10 +88,13 @@ begin
     raise exception using errcode = '42501',
       message = format('install: PUBLIC must have no privilege in Ripresa''s schemas, but has: %s', v_open);
   end if;
-  select string_agg(format('schema %s to %s', n.nspname, r.rolname), ', ' order by n.nspname, r.rolname) into v_open
-  from pg_namespace as n, aclexplode(n.nspacl) as a, pg_roles as r
-  where n.nspname in ('ripresa', 'ripresa_v1') and a.privilege_type = 'CREATE' and r.oid = a.grantee
-    and a.grantee <> n.nspowner;
+  -- PUBLIC is grantee 0, with no pg_roles row (review S1).
+  select string_agg(format('schema %s to %s', n.nspname, coalesce(r.rolname::text, 'PUBLIC')), ', '
+                    order by n.nspname, coalesce(r.rolname::text, 'PUBLIC')) into v_open
+  from pg_namespace as n
+  cross join aclexplode(n.nspacl) as a
+  left join pg_roles as r on r.oid = a.grantee
+  where n.nspname in ('ripresa', 'ripresa_v1') and a.privilege_type = 'CREATE' and a.grantee <> n.nspowner;
   if v_open is not null then
     raise exception using errcode = '42501', message = format(
       'install: only the owner of Ripresa''s schemas (%s) may create objects in them, but CREATE is granted on %s: revoke it',

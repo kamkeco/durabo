@@ -158,7 +158,8 @@ test.describe('typescript sdk: producers', () => {
   // Re-review R3-5: input an engine file's SQL rejects was a RipresaError with its SQLSTATE only on
   // `cause`. It stays a ValueProfileError with the SQLSTATE, named after the file.
   for (const code of ['22023', '22P02']) {
-    test(`input an engine file rejects is a ValueProfileError with its SQLSTATE (${code})`, { timeout: 90_000 }, async ({ db, typescript }) => {
+    test(`input an engine file rejects is a ValueProfileError with its SQLSTATE (${code})`, { timeout: 90_000 }, async ({ db, typescript, invariants }) => {
+      invariants.optOut('drops the engine to see a refused install leave none behind: the catalog has no relation left to check');
       const dir = mkdtempSync(join(tmpdir(), 'ripresa-sql-'));
       try {
         cpSync(join(REPO_ROOT, 'sql', 'ripresa'), dir, { recursive: true });

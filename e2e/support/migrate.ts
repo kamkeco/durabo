@@ -62,7 +62,14 @@ export interface StepEvent {
   readonly kind: Kind;
   readonly phase: Phase;
   readonly status: string;
+  /** The whole step, from BEGIN or migrate_started to its report or COMMIT. */
   readonly ms: number;
+  /**
+   * A step sent in one message (its lock blocks writes): that message's round trip alone, the
+   * statement's wait for its lock, its work, its report and COMMIT. The longest the step can have
+   * held its lock (review N1).
+   */
+  readonly messageMs?: number;
 }
 
 /** Where a test can stop the client as a crash would: before each call and each statement. */
@@ -213,7 +220,7 @@ function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
 }
 
 /** Runs one row of migrate_next and reports it; returns the engine's last answer. */
-async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['hook'] & {}): Promise<string> {
+async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['hook'] & {}): Promise<{ answer: string; messageMs?: number }> {
   const ms = (n: number): number => Math.max(0, Math.trunc(n));
   if (row.phase === 'run' && row.kind !== 'nontx') {
     // tx, batch, check: the statement and its report commit together, in a transaction that
@@ -229,16 +236,17 @@ async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['ho
           // Its lock blocks writes (such a step is a tx step, a catalog-only change): the
           // statement, its report and COMMIT in one message, so the step holds its lock across no
           // round trip. The newline ends a trailing line comment; version and step are integers.
+          const t0 = performance.now();
           const results = (await client.query(
             `${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
           )) as unknown as pg.QueryResult<{ status: string }>[];
-          return results.at(-2)!.rows[0]!.status;
+          return { answer: results.at(-2)!.rows[0]!.status, messageMs: performance.now() - t0 };
         }
         const rows = rowCount((await client.query(row.statement)) as pg.QueryResult | pg.QueryResult[]);
         await hook('report', client, row);
         const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
         await client.query('commit');
-        if (answer !== 'again') return answer;
+        if (answer !== 'again') return { answer };
       } catch (error) {
         await client.query('rollback').catch(() => {});
         throw error;
@@ -264,9 +272,12 @@ async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['ho
   await client.query('reset lock_timeout');
   await client.query('reset statement_timeout');
   await hook('report', client, row);
-  return row.phase === 'run'
-    ? status(client, 'select ripresa.migrate_done($1, $2) as status', [row.version, row.step])
-    : status(client, 'select ripresa.migrate_cleaned($1, $2) as status', [row.version, row.step]);
+  return {
+    answer:
+      row.phase === 'run'
+        ? await status(client, 'select ripresa.migrate_done($1, $2) as status', [row.version, row.step])
+        : await status(client, 'select ripresa.migrate_cleaned($1, $2) as status', [row.version, row.step]),
+  };
 }
 
 /** Runs every migration of the bundle this database hasn't applied, or lists them (dryRun). */
@@ -307,8 +318,8 @@ export async function migrate(options: MigrateOptions): Promise<MigrateResult> {
       const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
       const t0 = performance.now();
       try {
-        const answer = await runStep(client, row, hook);
-        events.push({ ...pick(row), status: answer, ms: performance.now() - t0 });
+        const { answer, messageMs } = await runStep(client, row, hook);
+        events.push({ ...pick(row), status: answer, ms: performance.now() - t0, ...(messageMs === undefined ? {} : { messageMs }) });
         log(`${label}: ${answer} in ${Math.round(performance.now() - t0)} ms`);
         retries = 0;
       } catch (error) {
