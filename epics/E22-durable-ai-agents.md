@@ -18,7 +18,7 @@ A first-rate backend for durable AI agents: cached model and tool calls, long co
 - **An append-only message log** per task, loaded incrementally, so resuming a long conversation doesn't reload all of it.
 - **Streams:** chunks appended to a task's stream with a notification, read from a cursor that survives reconnects, with retention. They serve model output and progress reporting.
 - **Budgets** for tokens, money and tool calls, reserved atomically in SQL before a call and settled after it, on the counters from [E09](E09-flow-control.md).
-- **Human approval** as a message wait with a recorded timeout ([E06](E06-durable-waits-and-child-workflows.md)), with approve and reject actions in the UI.
+- **Human approval** as a message wait with a recorded timeout ([E06](E06-durable-waits-and-child-workflows.md)), with approve and reject actions in the CLI, and in the UI with 1.1.
 - **Integrations:**
   - a Pydantic AI durable-execution backend for Python;
   - one agent framework for TypeScript, the Vercel AI SDK or the OpenAI Agents SDK, in 1.1 with E13;
