@@ -190,7 +190,7 @@ test.describe("tick's E06 jobs on the runner", () => {
        select ripresa.uuidv7(), 'c', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
       [parent],
     );
-    await e.query("update ripresa.tasks set state = 'succeeded', finished_at = $2, cascade_pending = true where id = $1", [parent, T0]);
+    await e.query("update ripresa.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true where id = $1", [parent, T0]);
     await e.advance(5_000);
 
     // Every job keeps a minimum share of 4 scopes for each job after it in tick's order.
@@ -263,7 +263,8 @@ test.describe("tick's E06 jobs on the runner", () => {
        select ${id(12, 'g')}, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from generate_series(1, 100) as g`,
       [T0],
     );
-    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $2, cascade_pending = true where id = ${id(13, '$1::int')}`, [1, T0]);
+    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true
+                   where id = ${id(13, '$1::int')}`, [1, T0]);
     await e.query(
       `insert into ripresa.abandoned (id, owner_id, children, queued_at)
        select ${id(15, 'g')}, ${id(13, 'g + 1')}, array[${id(14, 'g + 1 + 51')}, ${id(14, 'g + 1 + 102')}], $1::timestamptz from generate_series(1, 50) as g`,
@@ -278,10 +279,11 @@ test.describe("tick's E06 jobs on the runner", () => {
     // resolves the wait, recording both, in the trigger of the cascade's statement.
     const [waiter, done, last] = [id(16, '1'), id(16, '2'), id(16, '3')];
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, result)
-       values (${waiter}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, null, ${waiter}, null, null),
-              (${done}, 'q', 'job', 'succeeded', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${waiter}, ${waiter}, $1::timestamptz, '1'),
-              (${last}, 'q', 'job', 'ready', $1::timestamptz, '{}', 5, '{"kind": "none"}', 0, $1::timestamptz, ${waiter}, ${waiter}, null, null)`,
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, result)
+       values (${waiter}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, null, ${waiter}, null, null, null),
+              (${done}, 'q', 'job', 'succeeded', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${waiter}, ${waiter}, $1::timestamptz,
+               $1::timestamptz + interval '7 days', '1'),
+              (${last}, 'q', 'job', 'ready', $1::timestamptz, '{}', 5, '{"kind": "none"}', 0, $1::timestamptz, ${waiter}, ${waiter}, null, null, null)`,
       [T0],
     );
     await e.query(
@@ -367,7 +369,7 @@ test.describe("tick's E06 jobs on the runner", () => {
        union all ${task(24, id(23, '((g - 1) % 300) + 1'), false, 900)}`,
       [T0],
     );
-    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1 where id = ${id(22, '1')}`, [T0]);
+    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1, expire_at = $1::timestamptz + interval '7 days' where id = ${id(22, '1')}`, [T0]);
     await growDeferrals(e, `select ${id(21, 'g')} from generate_series(1, 1500) as g`);
     await e.query('vacuum analyze ripresa.tasks, ripresa.tick_deferrals');
     const s = await db.session();

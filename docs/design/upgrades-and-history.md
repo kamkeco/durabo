@@ -1,6 +1,6 @@
 # Upgrades and history (E17): design
 
-**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"). Sections B to F, protocols P1 to P3, D and the decisions list are the first design round's text: its review asked for changes (four blockers in the history layout's protocols), the decisions are in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), and the second round revising them is on `ws/e17-design`. Read them as superseded until it merges.
+**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"), and so are section C's retention semantics for `retention_ms`, in today's layout: `expire_at` fixed at the final transition, and retention deleting by it (the contract's section 8, Retention, and its subsection "Retention fixed when a task finishes, in 0.1"). Sections B to F, protocols P1 to P3, D and the decisions list are the first design round's text: its review asked for changes (four blockers in the history layout's protocols), the decisions are in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), and the second round revising them is on `ws/e17-design`. Read them as superseded until it merges.
 
 **Status of the first round:** proposed, for the coordinator's decisions at the end · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), both proposed
 
@@ -85,7 +85,14 @@ Step kinds:
   refuses where the mark doesn't name the step, so a report never commits apart from its
   statement, whatever messages the client splits the transaction into (review R3: the first
   build compared the transaction's and the statement's start times, which caught a report in
-  autocommit only).
+  autocommit only). The statement itself must not end the transaction (review S2: a `COMMIT` in
+  it committed what ran before it without the report): format 1 refuses a statement in which a
+  statement starts with a transaction-control command, found after removing comments, strings,
+  quoted identifiers and dollar-quoted bodies, and `migrate_begin` arms an exact backstop, a
+  deferred constraint trigger on a one-row table it updates, which fails a `COMMIT` or `PREPARE
+  TRANSACTION` while the mark is unused. The backstop costs `migrate_begin` 5 more shared buffer
+  hits (15 instead of 10, warm) and one 78-byte WAL record, a HOT update; only the parser stops a
+  `ROLLBACK` followed by more statements, which would run them outside the step.
 - **`batch`**: the same, repeated until a run changes no row (a backfill of 500 rows at a time,
   taking rows `FOR UPDATE SKIP LOCKED` so it never waits for a worker). Each run commits its
   progress with its record, so a crash loses at most one batch's work.
@@ -177,9 +184,14 @@ replaces such a migration with a corrected one whose optional `replaces` member 
 checksum, and which its own checksum covers. `migrate_load` accepts it only while the recorded
 migration isn't applied and every step done or started is the same, member for member, at the same
 position in the replacement; it takes the replacement's steps for the rest, and its checksum and
-name, and keeps a row in `ripresa.migration_replacements`. An applied migration is never replaced:
-a release fixes it forward with a new migration. Only a release, which vouches for the replacement
-by naming the old checksum, repairs: no operator edits the records, and no call is added.
+name, and keeps a row in `ripresa.migration_replacements`, with the deleted steps as they were
+recorded, attempts and last errors included (review N2). A batch step with committed runs is
+neither done nor started: a replacement may change it, and its step at that position runs over the
+rows those runs changed (counting it started would leave a stuck batch unrepairable). An older
+bundle refused afterwards is told which checksum replaced its migration, and to run that later
+release's client. An applied migration is never replaced: a release fixes it forward with a new
+migration. Only a release, which vouches for the replacement by naming the old checksum, repairs: no
+operator edits the records, and no call is added.
 
 A bundle's first migration may be a **base**: no steps, and an `adopt` member describing the install
 it stands for (its protocol, and conditions that must hold). A fresh install runs `sql/ripresa` as
@@ -208,7 +220,8 @@ bounds is the wait for the lock; once the step has it, the workload also waits o
 step that blocks writes is a `tx` step and a catalog-only change (no table rewrite, no scan; the
 engine refuses a batch, check or nontx step whose lock blocks writes), and the client sends its
 statement, `migrate_done` and `COMMIT` in one message, so the lock is held across no round trip
-(review R4). The workload then waits at most the budget plus the step's hold, which such a step
+(review R4). The budget bounds the lock queue: the workload then waits at most the budget, plus
+how late `lock_timeout`'s timer fires on a loaded server, plus the step's hold, which such a step
 keeps to milliseconds. A step whose lock lets writes through (`ShareUpdateExclusiveLock`: building
 or dropping an index concurrently, `VALIDATE CONSTRAINT`, `DETACH ... CONCURRENTLY`) gets no
 `lock_timeout`: those statements wait for older transactions by design and must not give up
@@ -221,11 +234,14 @@ in 92 ms. The slowest enqueue of the whole run took 292 ms, the slowest claim 29
 budget. Lowering the budget lowers both and raises the retries. The e2e suite holds it
 (`e2e/tests/migrations/online.e2e.ts`): with the reader holding the table until the ALTER has timed
 out twice, each enqueue first takes its lock on `ripresa.tasks`, timed on the server apart from its
-work, and that wait must stay within the budget plus the ALTER's hold (its successful attempt, from
-its start to its `COMMIT`, read on the migrator's side) plus 50 ms for the timers. In five runs on
-the shared machine the slowest lock wait was 299.8, 302.1, 293.0, 298.8 and 299.9 ms, the hold
-14.2, 8.8, 7.3, 3.0 and 6.7 ms, and the enqueue's own work at most 4.6 ms. A second test checks
-that the client holds no lock that blocks writes at any point between its messages. A lock that
+work, and that wait must stay within the budget plus the ALTER's hold plus 50 ms for the timer's
+lateness under load. The hold is its successful attempt's one message (statement, `migrate_done`
+and `COMMIT`), timed alone on the migrator's side: the BEGIN, `migrate_begin` and `SET LOCAL` round
+trips come before the lock request (review N1). In review 2's five runs on the shared machine, with
+the hold still timed from BEGIN, the slowest lock wait was 296.7 to 315.0 ms; the 315.0 ms run was
+8.1 ms past the budget plus its 6.9 ms hold, the timer firing late under load. A second test checks
+that the client holds no lock that blocks writes at any point between its messages, and that the
+hold counts nothing before the message. A lock that
 blocks writes needs a budget of at least 1 ms, since a `lock_timeout` of 0 would wait for ever.
 
 ### Who may migrate, and how grants and the role map survive

@@ -83,14 +83,29 @@ create table ripresa.migration_steps (
 -- whose replaces member lists the checksum recorded here, which migrate_load accepts only while
 -- that migration isn't applied and keeps every step done or started as it is. A checksum covers
 -- its replaces, so a replacement never lists itself and no chain comes back to a checksum: each
--- new checksum appears once per version.
+-- new checksum appears once per version. replaced_steps keeps the steps the replacement deleted,
+-- those neither done nor started, as their rows were, without version, started_at and done_at:
+-- each step's members, attempts, cleanups and last_error (review N2), so a batch step's committed
+-- runs and the error that made the migration stuck stay on record.
 create table ripresa.migration_replacements (
   version int not null references ripresa.migrations (version),
   old_checksum text not null check (old_checksum ~ '^[0-9a-f]{64}$'),
   new_checksum text not null check (new_checksum ~ '^[0-9a-f]{64}$'),
   replaced_at timestamptz not null,
+  replaced_steps jsonb not null default '[]' check (jsonb_typeof(replaced_steps) = 'array'),
   primary key (version, new_checksum)
 );
+
+-- One row, which every migrate_begin updates (review S2): its deferred constraint trigger
+-- (973_migrate_steps.sql) runs at the COMMIT or PREPARE TRANSACTION that ends the step's
+-- transaction, and fails it while the step's marker is still unused, so a statement that ends its
+-- transaction early takes its own effect with it. version and step name the last step begun.
+create table ripresa.migration_begun (
+  one boolean primary key default true check (one),
+  version int,
+  step int
+);
+insert into ripresa.migration_begun default values;
 
 -- Lock modes as pg_locks names them, weakest first.
 create function ripresa.migration_lock_modes() returns text[]

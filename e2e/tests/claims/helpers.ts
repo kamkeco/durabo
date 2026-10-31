@@ -217,12 +217,15 @@ export async function growBacklog(client: pg.Client, b: Backlog, from: number, t
 
 async function insertBacklog(client: pg.Client, b: Backlog, from: number, to: number): Promise<void> {
   const finished = b.state === 'succeeded';
+  const finishedAt = `${lit(T0)}::timestamptz - interval '1 hour'`;
+  // A finished task's expire_at is its finish plus its queue's retention, as a final transition sets it (E17).
+  const expireAt = `ripresa.add_ms(${finishedAt}, (select q.retention_ms from ripresa.queues as q where q.name = ${lit(b.queue)}))`;
   await client.query(`
     insert into ripresa.tasks (id, queue, task, state, priority, run_at, handler_version, payload,
-      max_attempts, retry, enqueued_at, root_id, epoch, finished_at, result)
+      max_attempts, retry, enqueued_at, root_id, epoch, finished_at, expire_at, result)
     select x.id, ${lit(b.queue)}, ${lit(b.task ?? 'job')}, ${lit(b.state)}, ${b.priority ?? 0}, x.run_at,
       ${b.version}, '{}', 1, '{"kind": "none"}', least(x.run_at, ${lit(T0)}::timestamptz), x.id,
-      ${finished ? 1 : 0}, ${finished ? `${lit(T0)}::timestamptz - interval '1 hour'` : 'null'},
+      ${finished ? 1 : 0}, ${finished ? finishedAt : 'null'}, ${finished ? expireAt : 'null'},
       ${finished ? "'{}'::jsonb" : 'null'}
     from generate_series(${from + 1}, ${to}) as g
     cross join lateral (select ('00000000-0000-7000-${b.series.toString(16).padStart(4, '0')}-'

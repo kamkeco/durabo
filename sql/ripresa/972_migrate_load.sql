@@ -9,9 +9,13 @@
 -- corrected migration's replaces. Accepted only while p_old isn't applied (an applied migration is
 -- fixed forward, with a new one) and when every step done or started here is the same, member for
 -- member, at the same position in p_migration: nothing done is reinterpreted, and an interrupted
--- nontx step keeps its cleanup. Then the steps neither done nor started are p_migration's, the
--- checksum and name are its, and migration_replacements keeps a row. migrate_load's own owner and
--- lock checks hold; this checks them too.
+-- nontx step keeps its cleanup. A batch step with committed runs is neither: its record says not
+-- done, so the replacement's step at its position runs over the rows those runs changed, which
+-- the release vouches for. Then the steps neither done nor started are p_migration's, the checksum
+-- and name are its, and migration_replacements keeps a row with the deleted steps, attempts and
+-- last errors included (review N2). A bundle whose checksum was replaced here is told so, and by
+-- which checksum: only that later release's client may go on. migrate_load's own owner and lock
+-- checks hold; this checks them too.
 create function ripresa.migration_replace(p_old ripresa.migrations, p_migration jsonb) returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -20,10 +24,20 @@ declare
   v_sum text := p_migration ->> 'checksum';
   v_step int;
   v_state text;
+  v_by text;
+  v_replaced jsonb;
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   if not coalesce((p_migration -> 'replaces') ? p_old.checksum, false) then
+    select r.new_checksum into v_by from ripresa.migration_replacements as r
+    where r.version = p_old.version and r.old_checksum = v_sum order by r.replaced_at desc limit 1;
+    if found then
+      raise exception using errcode = '22023', message = format(
+        'migration %s (%s): this bundle''s release of it (checksum %s) was replaced here by checksum %s, a later release''s '
+        'migration, and is recorded here with checksum %s: migrate with the client of that later release, or a newer one',
+        p_old.version, p_old.name, v_sum, v_by, p_old.checksum);
+    end if;
     raise exception using errcode = '22023', message = format(
       'migration %s (%s) is recorded here with checksum %s; this bundle''s is %s%s: this database was installed or migrated '
       'from a different bundle', p_old.version, p_old.name, p_old.checksum, v_sum,
@@ -50,6 +64,9 @@ begin
       'migration %s (%s): this bundle''s replacement (checksum %s) changes step %s, which is %s here: a replacement keeps '
       'every step done or started as it is', p_old.version, p_old.name, v_sum, v_step, v_state);
   end if;
+  v_replaced := coalesce((select jsonb_agg(to_jsonb(s) - 'version' - 'started_at' - 'done_at' order by s.step)
+                          from ripresa.migration_steps as s
+                          where s.version = p_old.version and s.done_at is null and s.started_at is null), '[]');
   delete from ripresa.migration_steps as s
   where s.version = p_old.version and s.done_at is null and s.started_at is null;
   insert into ripresa.migration_steps (version, step, kind, statement, verify, cleanup, cleanup_effect, cleanup_if,
@@ -62,8 +79,8 @@ begin
   update ripresa.migrations as x
   set checksum = v_sum, name = p_migration ->> 'name', steps = jsonb_array_length(p_migration -> 'steps')
   where x.version = p_old.version;
-  insert into ripresa.migration_replacements (version, old_checksum, new_checksum, replaced_at)
-  values (p_old.version, p_old.checksum, v_sum, clock_timestamp());
+  insert into ripresa.migration_replacements (version, old_checksum, new_checksum, replaced_at, replaced_steps)
+  values (p_old.version, p_old.checksum, v_sum, clock_timestamp(), v_replaced);
 end $$;
 
 -- Registers a bundle, {"format": 1, "migrations": [...]} (contract, "The bundle"), and returns each

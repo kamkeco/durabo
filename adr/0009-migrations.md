@@ -30,7 +30,9 @@ upgrade path at all.
   keys `(lock_space, 70)` and `(lock_space, 71)` for its session, it runs each statement under the
   `lock_timeout` and `statement_timeout` it is handed and reports with `migrate_done` (in the step's
   own transaction when it has one, which `migrate_begin` marks as the step's, so a report anywhere
-  else is refused), `migrate_started` before a `nontx` statement and
+  else is refused, and which can't commit before the report: format 1 refuses a statement that
+  ends its transaction, and `migrate_begin` arms a deferred constraint trigger that fails an early
+  `COMMIT`), `migrate_started` before a `nontx` statement and
   `migrate_cleaned` after a cleanup. On `55P03`, `40001` and `40P01` it backs off and asks
   `migrate_next` again; it never reruns a statement on its own.
 - A `nontx` step stays started until it is done or a cleanup that undoes it is reported. For a
@@ -46,7 +48,9 @@ upgrade path at all.
   `ripresa`, and every one that changes something checks that its session holds the lock. Every
   migration ends with `migration_finish()`, the install's lock-down, as its last step, which the
   engine requires: PUBLIC revoked, the stored role mapping converged onto the role map, the result
-  asserted.
+  asserted. Only the owner creates objects in the schemas while a migration runs: `migrate_lock`
+  and `migration_finish` refuse while another role, PUBLIC included, holds `CREATE` on either, and
+  conditions count only the owner's objects.
 - A step whose lock conflicts with writes runs with `lock_timeout` = its budget, at least 1 ms; a
   `CONCURRENTLY` step has none.
 - The install records itself as the bundle's base migration. Clients install no machinery: a later

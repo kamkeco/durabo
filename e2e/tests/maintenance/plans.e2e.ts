@@ -189,7 +189,7 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     await tasks(s, 7, 600, { state: "'scheduled'", run_at: `${AT} - interval '1 minute'` });
     // 150 tasks of q and 50 of r finished 8 days ago (retention: 7), each with two attempts and two
     // checkpoints; the first 75 of q hold an idempotency key. 50 reservations of tasks gone ran out.
-    const old = { state: "'succeeded'", epoch: '2', finished_at: `${AT} - interval '8 days'`, result: "'{}'" };
+    const old = { state: "'succeeded'", epoch: '2', finished_at: `${AT} - interval '8 days'`, expire_at: `${AT} - interval '1 day'`, result: "'{}'" };
     await tasks(s, 8, 150, { ...old, idempotency_key: "case when g <= 75 then 'key-' || g end" });
     await tasks(s, 13, 50, { ...old, queue: "'r'" });
     for (const [series, n] of [[8, 150], [13, 50]] as const) {
