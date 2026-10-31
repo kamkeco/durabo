@@ -389,7 +389,11 @@ class Listener:
 
     async def release(self, channels: Iterable[str]) -> None:
         """Steps 3 and 5: ``wake_release`` of the keys ``channels`` hold (a sentinel's handover
-        happens inside), recorded as none. Its back-offs and flags stay. A failure: step 8."""
+        happens inside), recorded as none. Its back-offs and flags stay. Any failure, a refusal
+        included, loses the session (decided after wake arming's review 5, item 5): a refusal raised
+        before the body runs (42501 after a revoke, 42883) unlocks nothing, so the keys may still be
+        held on a live session. Closing it frees them, and each armed shard is owed a handover, sent
+        once the old backend has ended (steps 6 and 8)."""
         armed = [c for c in channels if self.shards[c].key == "arm"]
         covered = [c for c in channels if self.shards[c].key == "cover"]
         if not armed and not covered:
@@ -398,20 +402,7 @@ class Listener:
             self.shards[channel].key = None
         try:
             rows = await self._call(WAKE_RELEASE, (armed, covered))
-        except psycopg.Error as exc:
-            if exc.sqlstate == "22023" or not self._refused(exc):
-                await self.lose(exc, "wake_release", unanswered=armed)
-                return
-            # Raised on a session that goes on: every key passed was given up all the same, and no
-            # handover was sent. One is owed on each armed shard (step 6).
-            for channel in armed:
-                self.shards[channel].owed = True
-            llog.warning(
-                "wake_release failed (%s): its keys are given up; the handovers of %s are owed",
-                describe(exc), ",".join(armed) or "no shard",
-            )  # fmt: skip
-            return
-        except Exception as exc:  # noqa: BLE001 - a timeout: step 8
+        except Exception as exc:  # noqa: BLE001 - step 8: the keys it was passed may still be held
             await self.lose(exc, "wake_release", unanswered=armed)
             return
         handed = [str(r["handed_over"]) for r in rows if r.get("handed_over")]

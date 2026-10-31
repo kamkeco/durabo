@@ -8,7 +8,7 @@ import type { ManagedProcess } from '../../support/processes.ts';
 import { enqueue, sleep, waitForEffect } from './support.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { Listener } from '../notify/helpers.ts';
-import { awaitsOf, cpuSeconds, failHandovers, holds, IDLE, keys, listenerPid, onShards, renameFunction, sessions, withWorkerRoles, wokenIn } from './wake-support.ts';
+import { awaitsOf, cpuSeconds, failHandovers, holds, IDLE, keys, latestPid, listenerPid, onShards, renameFunction, sessions, withWorkerRoles, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
 async function silencePings(db: TestDb): Promise<void> {
@@ -196,6 +196,24 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { after: mark, timeoutMs: 30_000 });
   });
 
+  // Decided after wake arming's review 5 (Astra, item 5): a failed wake_release loses the session,
+  // whatever the error. A refusal raised before the function runs (here 42883: it is gone) unlocks
+  // nothing, so taking it as an answer left both arms held by a live session the worker believed
+  // held none. Closing the session frees them, and their handovers are owed.
+  test('a wake_release refused before it runs (42883) closes the listener, which frees the arms it still held, and owes their handovers', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const [one, two] = await onShards(db, 2);
+    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE], { name: 'worker-a' });
+    const pa = await listenerPid(a);
+    await holds(db, pa, `arm ${one!.shard}`, 'worker A');
+    await holds(db, pa, `arm ${two!.shard}`, 'worker A');
+    await renameFunction(db, 'wake_release', 'wake_release_gone');
+    const mark = a.cursor;
+    const id = await enqueue(db, two!.queue, 'wake_job', { sleep: 5 });
+    await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+    await waitUntil(async () => ((await keys(db, pa)).length === 0 ? true : undefined), 'the arms of the session whose release was refused, freed', { timeoutMs: 10_000, intervalMs: 50 });
+    await a.waitForLine(/the listener is lost \(wake_release: UndefinedFunction/, { after: mark, timeoutMs: 20_000 });
+  });
+
   // Interpretation 7, as decided after review 9: wake_handover takes no key, so a refusal on a live
   // session leaves a known state, and closing the listener only dropped this worker's arms on every
   // other shard and churned while the refusal lasted (reconnect, pay, fail, close).
@@ -212,18 +230,22 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     const restore = await failHandovers(db);
     try {
       // A task on the second shard: A gives up every key before it runs, and the first shard's
-      // handover fails: it is owed. Once the task is done, A arms both shards again, and every
-      // wake_handover it sends meanwhile is refused (53200), for 3 s.
+      // handover fails, which loses that session (decided after wake arming's review 5): both
+      // shards' handovers are owed. Once the task is done, A's next session arms both shards again,
+      // and every wake_handover it sends meanwhile is refused (53200), for 3 s, on that session.
       const mark = a.cursor;
       const id = await enqueue(db, two!.queue, 'wake_job', {});
-      await a.waitForLine(new RegExp(`wake_release failed \\(OutOfMemory: .*\\): its keys are given up; the handovers of ${one!.channel} are owed`), { after: mark, timeoutMs: 20_000 });
+      await a.waitForLine(/the listener is lost \(wake_release: OutOfMemory/, { after: mark, timeoutMs: 20_000 });
+      const next = await a.waitForLine(/listening for wake-ups on \S+, backend pid (\d+)/, { after: mark, timeoutMs: 20_000 });
+      const pa2 = Number(next.match[1]);
       await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await holds(db, pa2, `arm ${two!.shard}`, "worker A's next session");
       await sleep(3_000);
-      expect(a.lines.filter((l) => l.seq >= mark && /the listener is lost/.test(l.text)).map((l) => l.text)).toEqual([]);
-      expect(sessions(a)).toBe(1);
-      expect(await keys(db, pa)).toContain(`arm ${two!.shard}`);
+      expect(a.lines.filter((l) => l.seq >= next.seq && /the listener is lost/.test(l.text)).map((l) => l.text)).toEqual([]);
+      expect(sessions(a)).toBe(2);
+      expect(await keys(db, pa2)).toContain(`arm ${two!.shard}`);
       const refused = a.lines.filter(
-        (l) => l.seq >= mark && l.text.includes(`wake_handover failed (OutOfMemory: out of shared memory (SQLSTATE 53200)): the handovers of ${one!.channel} stay owed; trying again in`),
+        (l) => l.seq >= next.seq && new RegExp(`wake_handover failed \\(OutOfMemory: out of shared memory \\(SQLSTATE 53200\\)\\): the handovers of \\S*${one!.channel}\\S* stay owed; trying again in`).test(l.text),
       ).length;
       console.log(`wake_handover refused ${refused} times in about 3 s, on one session`);
       expect(refused).toBeGreaterThan(1);
@@ -231,10 +253,11 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     } finally {
       await restore();
     }
-    await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 20_000 });
-    await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa}`), { timeoutMs: 20_000 });
-    expect(sessions(a)).toBe(1);
-    expect(await keys(db, pa)).toContain(`arm ${two!.shard}`);
+    const pa2 = latestPid(a);
+    await a.waitForLine(new RegExp(`owed handovers sent on \\S*${one!.channel}\\S* \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 20_000 });
+    await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa2}`), { timeoutMs: 20_000 });
+    expect(sessions(a)).toBe(2);
+    expect(await keys(db, pa2)).toContain(`arm ${two!.shard}`);
   });
 
   // Review 9, L4: the listener's start time came from the pool, which reads NULL when its role can't

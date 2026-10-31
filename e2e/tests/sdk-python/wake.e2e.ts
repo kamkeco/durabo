@@ -216,10 +216,11 @@ test.describe('python sdk: wake-ups', () => {
   });
 
   // The handover fails inside wake_release: notify_enabled(null, 'wake'), which only a handover
-  // asks, raises as a full lock table would (53200). The release gives up its keys all the same and
-  // sends nothing, so the worker owes the handover, and sends it alone once the failure is gone,
-  // while its one slot is still busy (review 9, L1): B, covered, is idle beside new work meanwhile.
-  test('a wake_release that fails gives up its keys and sends no handover; the worker owes it, and sends it alone once it can, while its every slot is busy', { timeout: 90_000 }, async ({ db, fx, python }) => {
+  // asks, raises as a full lock table would (53200). A failed release loses the session (decided
+  // after wake arming's review 5), so the worker owes the handovers of the shards it passed as armed,
+  // and sends them alone once the failure is gone, on its next session, while its one slot is still
+  // busy (review 9, L1): B, covered, is idle beside new work meanwhile.
+  test('a wake_release that fails closes the listener and sends no handover; the worker owes the handovers, and sends them alone once it can, while its every slot is busy', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const [one, two] = await onShards(db, 2);
     const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE, '--concurrency', '1'], { name: 'worker-a' });
     const pa = await listenerPid(a);
@@ -234,7 +235,7 @@ test.describe('python sdk: wake-ups', () => {
       // A long task on the second shard: A gives up every key before it runs, and the first shard's
       // handover, B being covered there, fails. A's one slot stays busy for 20 s.
       long = await enqueue(db, two!.queue, 'wake_job', { sleep: 20 });
-      await a.waitForLine(new RegExp(`wake_release failed \\(OutOfMemory: out of shared memory \\(SQLSTATE 53200\\)\\): its keys are given up; the handovers of ${one!.channel} are owed`), { timeoutMs: 20_000 });
+      await a.waitForLine(/the listener is lost \(wake_release: OutOfMemory: out of shared memory \(SQLSTATE 53200\)\)/, { timeoutMs: 20_000 });
       await waitForEffect(fx, long, 'start', { timeoutMs: 20_000 });
       expect(await keys(db, pa)).not.toContain(`arm ${one!.shard}`);
       expect(b.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\)`));
@@ -245,7 +246,7 @@ test.describe('python sdk: wake-ups', () => {
     const id2 = await enqueue(db, one!.queue, 'wake_job', {});
     expect(await wokenIn(db, fx, id2)).toBeLessThan(2_000);
     expect(await taskState(db, long)).toBe('running');
-    await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 30_000 });
+    await a.waitForLine(new RegExp(`owed handovers sent on \\S*${one!.channel}\\S* \\(to covered workers on ${one!.channel}\\)`), { timeoutMs: 30_000 });
     await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend \\d+`), { timeoutMs: 20_000 });
     // The first shard has a sentinel again (B, or A's listener once its slot is free), and an
     // enqueue there wakes it.
