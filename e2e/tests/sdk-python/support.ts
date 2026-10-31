@@ -111,6 +111,25 @@ export async function unwrapClaim(db: TestDb): Promise<void> {
   await db.query(`alter function ripresa_v1.claim_unwrapped(${args}) rename to claim`);
 }
 
+/**
+ * Wraps ripresa_v1.claim in a function that logs each call's worker (its first argument) and time,
+ * by the database's clock, in `public.claim_log`, then claims as the engine's does.
+ */
+export async function logClaims(db: TestDb): Promise<void> {
+  const sig = await db.one<{ args: string; result: string }>(
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+  );
+  const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]);
+  await db.query('create table public.claim_log (worker uuid not null, at timestamptz not null)');
+  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unlogged`);
+  await db.query(
+    `create function ripresa_v1.claim(${sig.args}) returns ${sig.result}
+     language sql security definer set search_path = pg_catalog, ripresa, pg_temp
+     as $$ with logged as (insert into public.claim_log values (${names[0]}, clock_timestamp()))
+           select * from ripresa_v1.claim_unlogged(${names.join(', ')}) $$`,
+  );
+}
+
 export async function dbNow(db: TestDb): Promise<Date> {
   return (await db.one<{ now: Date }>('select clock_timestamp() as now')).now;
 }

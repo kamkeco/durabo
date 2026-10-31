@@ -234,8 +234,9 @@ listener_dsn=None)`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
-  for a wake-up, the next due time or the poll interval. It also ticks at least once a second when
-  busy.
+  for a wake-up, the next due time or the poll interval, each wait a uniformly random 0.8 to 1.2
+  times the interval, so a fleet started together doesn't poll in step. It also ticks at least once
+  a second when busy.
 - **Wake-ups** (`wake_ups=True`, the default; core contract, "Notifications (E07)"): an idle worker
   is woken by the enqueue that gives it work, instead of finding it at its next poll. Its listener,
   one connection of its own, LISTENs on the wake channels of the worker's queues (the engine's

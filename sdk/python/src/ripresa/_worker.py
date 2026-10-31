@@ -16,6 +16,7 @@ import contextvars
 import functools
 import logging
 import os
+import random
 import signal
 import socket
 import threading
@@ -114,8 +115,9 @@ class Worker:
     * ``concurrency``: handlers running at once; free slots are filled with one batch claim, and a
       freed slot is refilled at once;
     * ``lease``: seconds (or a timedelta) each claim holds a task; renewed every ``lease / 3``;
-    * ``poll_interval``: the longest idle wait between claims, in seconds: with wake-ups, the safety
-      poll that finds what no notification announced;
+    * ``poll_interval``: the idle wait between claims, in seconds, each a uniformly random 0.8 to
+      1.2 times it, so a fleet doesn't poll in step: with wake-ups, the safety poll that finds what
+      no notification announced;
     * ``wake_ups``: listen for wake-up notifications (the default), so an idle worker claims a task
       as soon as it's enqueued; ``False`` only polls. The listener is one session of its own, on
       ``listener_dsn`` (default: the app's DSN): a direct or session-pooled connection, never through
@@ -683,12 +685,17 @@ class Worker:
         return None if due_in is None else float(due_in)
 
     async def _idle_tick(self) -> float:
+        """Ticks, and returns how long the idle loop may wait before it polls (poll-only mode) or
+        makes its safety poll (with wake-ups): a uniformly random 0.8 to 1.2 times the poll
+        interval, so a fleet started together doesn't poll in step (STATUS, "Jitter"), or ``tick``'s
+        next due time if that is sooner."""
+        interval = self.poll_interval * random.uniform(0.8, 1.2)
         try:
             due_in = await self._tick()
         except Exception as exc:  # noqa: BLE001 - logged; the next poll retries
             wlog.warning("tick failed: %s", self._describe(exc))
-            return self.poll_interval
-        return self.poll_interval if due_in is None else min(self.poll_interval, max(0.01, due_in))
+            return interval
+        return interval if due_in is None else min(interval, max(0.01, due_in))
 
     async def _tick_loop(self) -> None:
         """At least one tick a second even when every slot is busy, and a heartbeat every 5 s."""

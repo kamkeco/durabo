@@ -6,7 +6,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { enqueue, taskRow, taskState, waitForEffect } from './support.ts';
+import { enqueue, logClaims, taskRow, taskState, waitForEffect } from './support.ts';
 import { failHandovers, holdReleaseUntilClaimed, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 test.describe('python sdk: wake-ups', () => {
@@ -97,6 +97,41 @@ test.describe('python sdk: wake-ups', () => {
     expect(a.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend`));
     // The pool sees the session it names (no warning that it can't).
     expect(a.output()).not.toMatch(/can't see the listener's session/);
+  });
+
+  // Decided since round 9 (STATUS, "Jitter"): the poll-only loop and the safety poll each wait a
+  // uniformly random 0.8 to 1.2 times the poll interval, so a fleet started together doesn't poll in
+  // step. Three poll-only workers and one with wake-ups (its safety poll) poll an empty queue every
+  // second, and the database logs each claim. Without the jitter every gap between one worker's
+  // claims is the interval plus its round trips, over 1 s, and the fleet keeps the phases it started
+  // with.
+  test("a fleet's polls don't line up: poll-only workers and an armed worker's safety poll wait 0.8 to 1.2 times the interval", { timeout: 120_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await logClaims(db);
+    await Promise.all(
+      [0, 1, 2, 3].map((i) => python.worker(['--queues', q!.queue, '--poll', '1', '--lease', '10', ...(i < 3 ? ['--no-wake-ups'] : [])], { name: `worker-${i}` })),
+    );
+    await waitUntil(
+      async () => {
+        const counts = await db.query<{ n: number }>('select count(*)::int as n from public.claim_log group by worker');
+        return counts.length === 4 && counts.every((c) => c.n >= 19) ? true : undefined;
+      },
+      'nineteen claims from each worker',
+      { timeoutMs: 90_000, intervalMs: 500 },
+    );
+    // The gaps between each worker's claims, its first three (its start) left out.
+    const rows = await db.query<{ worker: string; gap: number }>(
+      `select worker::text as worker, gap from (
+         select worker, extract(epoch from at - lag(at) over w)::float8 as gap, row_number() over w as n
+         from public.claim_log window w as (partition by worker order by at)) g
+       where n > 3 and n <= 19 order by worker, n`,
+    );
+    const gaps = new Map<string, number[]>();
+    for (const r of rows) gaps.set(r.worker, [...(gaps.get(r.worker) ?? []), r.gap]);
+    console.log([...gaps.values()].map((g) => g.map((s) => s.toFixed(3)).join(' ')).join('\n'));
+    expect(gaps.size).toBe(4);
+    expect(Math.min(...rows.map((r) => r.gap))).toBeLessThan(0.98);
+    for (const list of gaps.values()) expect(Math.max(...list) - Math.min(...list)).toBeGreaterThan(0.1);
   });
 
   // Step 5 sends a flagged shard's release on the listener and its claim on the pool at once (round
