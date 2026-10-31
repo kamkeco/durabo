@@ -97,6 +97,7 @@ A runner reports each kill point it passes and **blocks that handler until the s
 | `before_sleep`, `after_sleep` | around the `sleep` call | the sleep |
 | `before_complete`, `after_complete` | around `complete` | the `complete` instruction, or the list's length |
 | `before_fail`, `after_fail` | around `fail` | the failing instruction, when there is one |
+| `keep_going` | a `keep_going` handler reached its instruction: it holds here, ignoring every stop, until the suite continues it (review B3). The handler's own code reports it, like `before_step` | the instruction |
 
 Rules: report `effect` before `after_effect`, so an effect is never lost with a killed process; report nothing for replayed operations, including a replayed sleep that calls `sleep` again because its wake time hasn't come; after a kill point, check whether the handler was stopped meanwhile (a lost lease, a cancellation) before doing anything else. `after_*` points that follow a call ending the lease (`after_sleep`, `after_complete`, `after_fail`) are reported once that call returned.
 

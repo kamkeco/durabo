@@ -43,7 +43,9 @@ export type Command =
 /** Where a runner stops to ask the suite whether to go on (the suite may kill it there instead). */
 export type KillPoint =
   | 'after_claim' | 'before_step' | 'after_effect' | 'after_checkpoint' | 'before_sleep' | 'after_sleep'
-  | 'before_complete' | 'after_complete' | 'before_fail' | 'after_fail';
+  | 'before_complete' | 'after_complete' | 'before_fail' | 'after_fail'
+  /** A keep_going handler, which holds here ignoring every stop until the suite continues it (review B3). */
+  | 'keep_going';
 
 export type HandlerOutcome = 'completed' | 'failed' | 'suspended' | 'lease_lost' | 'cancelled' | 'released' | 'quarantined' | 'continued' | 'aborted';
 

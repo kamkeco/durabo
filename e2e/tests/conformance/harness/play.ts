@@ -13,7 +13,7 @@ import { attemptRewrites, type Effect, installTransitionLog, readHistory } from 
 import { auditLogs, type LogRecord, logRecords } from './logs.ts';
 import { canonical, fromPlain, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
-import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
+import { auditCalls, buildTraces, ENGINE_ERROR_TYPES, toldLost } from './trace.ts';
 import { RecordingProxy } from './wire.ts';
 
 export interface PlayFixtures {
@@ -482,6 +482,22 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     },
     release_call: async (a) => {
       recording.releaseCalls(`conformance-${String(a.runner ?? 'A')}`);
+    },
+    // Review B3: until the runner was told the attempt's lease is lost (a renewal answered lost for
+    // it, or a call of it answered lease_lost), then `after_ms` more on the suite's clock: the
+    // moment from which TS-4's grace is over and the SDK may send nothing at all for the attempt.
+    await_told: async (a) => {
+      const id = await taskId(a.task, waitMs(a));
+      const app = `conformance-${String(a.runner ?? 'A')}`;
+      const epoch = String(num(a.attempt) ?? 1);
+      const deadline = Date.now() + waitMs(a);
+      let told: number | undefined;
+      while ((told = toldLost(recording.calls, signatures, app, id, epoch)) === undefined) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')} was not told within ${waitMs(a)} ms that ${String(a.task)}@${epoch} lost its lease`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const rest = told + (num(a.after_ms) ?? 0) - Date.now();
+      if (rest > 0) await new Promise((r) => setTimeout(r, rest));
     },
     await_call: async (a) => {
       const from = recording.calls.length;

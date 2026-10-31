@@ -36,6 +36,16 @@ const CONTROLS: Control[] = [
     runner: 'typescript', mode: 'sdk-log', review: 'B1', scenario, what: `logs every payload, in ${scenario}`,
     reads: /runner A's SDK logged .*(the value \{"order":42\} as a field|the leak marker \(.*s3cr3t-4242).*contract section 6, item 18/,
   })),
+  // B3: the SDK's lost-lease guard no longer throws. The adversarial handlers' late calls then reach
+  // the body and the wire more than 1 s after the SDK was told, which the audit fails (TS-4).
+  {
+    runner: 'typescript', mode: 'sdk-fence', review: 'B3', scenario: 'fencing/keeps-going-after-lost-lease', what: 'goes on with operations after it was told its lease is lost',
+    reads: /(put_checkpoint|sleep|complete|fail) sent for t-(return|raise)@1 after the runner was told the attempt had ended \(renew answered lost\), \d+ ms after it was told, past the 1000 ms grace/,
+  },
+  {
+    runner: 'typescript', mode: 'sdk-fence', review: 'B3', scenario: 'fencing/keeps-going-with-e06-calls', what: "goes on with E06's operations after it was told its lease is lost",
+    reads: /(spawn|send|receive|wait_tasks|continue_as_new) sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\)/,
+  },
   // B4: a replayed step failure raised as another error than the one recorded. Astra's scenario,
   // and the one with both a retryable and a non-retryable class.
   {

@@ -17,7 +17,7 @@ import { type Command, PROTOCOL, Protocol, type StartCommand } from '../../tests
 import { enqueueOptions, handlerFor, native, registerErrors, type Runtime } from './conformance-handlers.ts';
 import { Observer, pg } from './conformance-observer.ts';
 
-const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
 /**
  * The SQL broken runners' defects (runners/broken.ts) that a TypeScript application gets from the
  * SDK's own options, with no patch to the SDK (item 9): its worker options as a user could set them.
@@ -87,6 +87,7 @@ const runtime: Runtime = {
     if (defect === 'leaky-logger') payloads.set(taskId, payload);
   },
   killPoint: (point, state, op, name) => protocol.killPoint(point, { task_id: state.taskId, attempt: state.epoch, op, name }),
+  hold: (point, state, op) => protocol.killPoint(point, { task_id: state.taskId, attempt: state.epoch, op }),
   attempt: (taskId) => observer.attempts.get(taskId),
   afterClaim: (state) => observer.afterClaim(state),
 };

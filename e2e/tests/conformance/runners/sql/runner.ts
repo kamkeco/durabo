@@ -15,7 +15,7 @@ import {
   Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
-const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);
@@ -713,6 +713,20 @@ export class SqlRunner {
             const on = ins.on_attempts as number[] | undefined;
             if (on !== undefined && !on.includes(attempt)) break;
             throw new UserError(ins.error as { type: string; message: string }, ins.retryable !== false, op);
+          }
+          case 'keep_going': {
+            // Review B3: an adversarial handler. It holds at its kill point whatever happens meanwhile,
+            // then makes each durable call of `then`, ignoring what comes back, and ends as `ends`
+            // says. This runner is its own SDK, so its guard is here: once the lease is lost (a
+            // renewal said lost), every one is refused before it takes a seq or sends anything, and
+            // so are the outcome calls (finish and fail check the lease first). Scenarios continue the
+            // handler only after the loss; earlier, its calls would have to run, which this runner
+            // doesn't do.
+            if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;
+            await this.protocol.killPoint('keep_going', { task_id: lease.taskId, attempt, op });
+            if (!abort.signal.aborted) throw new UserError({ type: 'unsupported_instruction', message: 'keep_going calls only after the lease is lost' }, false, op);
+            if (ins.ends === 'fail') throw new UserError(ins.error as { type: string; message: string }, true, op);
+            return await this.finish(lease, attempt, op, encodeTagged(ins.result ?? null, 'result') ?? 'null', abort.signal);
           }
           case 'block': // until the worker stops the handler: a cancellation, a lost lease or shutdown
             if (Array.isArray(ins.on_attempts) && !ins.on_attempts.includes(attempt)) break;

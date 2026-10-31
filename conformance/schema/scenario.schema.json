@@ -190,7 +190,7 @@
       "type": "object",
       "required": ["op"],
       "properties": {
-        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "wait", "send", "receive", "spawn", "continue_as_new", "transaction", "patch"] }
+        "op": { "enum": ["step", "group", "sleep", "complete", "fail", "block", "keep_going", "wait", "send", "receive", "spawn", "continue_as_new", "transaction", "patch"] }
       },
       "allOf": [
         {
@@ -279,6 +279,20 @@
           "then": { "additionalProperties": false, "properties": { "op": true, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" } } }
         },
         {
+          "if": { "properties": { "op": { "const": "keep_going" } } },
+          "then": {
+            "description": "Review B3: an adversarial handler that ignores every stop. It holds at its keep_going kill point until the suite continues it, then makes each durable call of `then` in turn, catching and ignoring whatever comes back, and ends as `ends` says.",
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "description": "The late operations' name.", "type": "string", "minLength": 1 },
+              "then": { "type": "array", "minItems": 1, "items": { "enum": ["step", "sleep", "spawn", "send", "receive", "wait", "continue_as_new", "transaction"] }, "uniqueItems": true },
+              "child": { "description": "A spawn's name: the target of the late send and wait.", "type": "string", "minLength": 1 },
+              "ends": { "enum": ["complete", "fail"] }, "result": { "$ref": "#/$defs/value" }, "error": { "$ref": "#/$defs/error" },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+            }
+          }
+        },
+        {
           "if": { "properties": { "op": { "const": "spawn" } } },
           "then": {
             "required": ["task"],
@@ -341,7 +355,7 @@
         "runner": { "$ref": "#/$defs/runner" },
         "point": {
           "enum": ["after_claim", "before_step", "after_effect", "after_checkpoint", "before_sleep", "after_sleep",
-                   "before_complete", "after_complete", "before_fail", "after_fail"]
+                   "before_complete", "after_complete", "before_fail", "after_fail", "keep_going"]
         },
         "task": { "$ref": "#/$defs/alias" },
         "op": { "type": "integer", "minimum": 0 },
@@ -355,7 +369,7 @@
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
                    "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
-                   "advance_clock", "set_clock", "tick", "send"]
+                   "advance_clock", "set_clock", "tick", "send", "await_told"]
         },
         "runner": { "$ref": "#/$defs/runner" },
         "worker": { "$ref": "#/$defs/worker" },
@@ -398,6 +412,7 @@
         "state": { "type": "string" },
         "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "continued", "aborted"] },
         "ms": { "type": "integer" },
+        "after_ms": { "description": "await_told: how long past the moment the runner was told the attempt's lease is lost, on the suite's clock.", "type": "integer", "minimum": 0 },
         "at": { "$ref": "#/$defs/instant" },
         "timeout_ms": { "type": "integer", "minimum": 1 }
       }

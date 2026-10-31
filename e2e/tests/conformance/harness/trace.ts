@@ -283,6 +283,33 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
   return traces;
 }
 
+/**
+ * When the runner whose connections carry `app` was first told that attempt `epoch` of task `id`
+ * lost its lease (the answer's `Date.now()` at the proxy): a renewal answering `lost` for that
+ * lease, or a lease-owned call of the attempt answered `lease_lost`. Undefined while it wasn't.
+ */
+export function toldLost(calls: readonly WireCall[], signatures: Signatures, app: string, id: string, epoch: string): number | undefined {
+  let at: number | undefined;
+  for (const call of calls) {
+    if (call.app !== app || !call.done || call.replyLost === true || call.rolledBack === true || call.answeredAt === undefined) continue;
+    for (const { fn, args } of parseCalls(call, signatures)) {
+      const result = call.results.at(-1);
+      let told = false;
+      if (fn === 'renew' && result !== undefined) {
+        const leases = parseJson(textOf(args.get('p_leases')) ?? '[]');
+        const sent = Array.isArray(leases) && leases.some((l) => isObject(l) && l.task_id === id && String(l.epoch instanceof Num ? l.epoch.text : l.epoch) === epoch);
+        const [tid, st] = ['task_id', 'status'].map((c) => result.columns.indexOf(c)) as [number, number];
+        told = sent && result.rows.some((row) => row[tid] === id && row[st] === 'lost');
+      } else if (textOf(args.get('p_task_id')) === id && textOf(args.get('p_epoch')) === epoch) {
+        const reply = answer(call, fn);
+        told = reply === 'lease_lost' || (isObject(reply) && reply.status === 'lease_lost');
+      }
+      if (told && (at === undefined || call.answeredAt < at)) at = call.answeredAt;
+    }
+  }
+  return at;
+}
+
 /** Error types every SDK makes itself (normalization.md, rule 3): their diagnostics are audited, then reduced to their type. */
 export const SDK_ERROR_TYPES = ['nondeterminism', 'undecodable_checkpoint', 'value_profile', 'step_timeout', 'unknown_task'];
 const TERMINAL: Record<string, string[]> = {

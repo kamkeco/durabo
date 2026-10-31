@@ -14,6 +14,8 @@ import type { AttemptState } from './conformance-observer.ts';
 
 export interface Runtime {
   emit(event: Record<string, unknown>): void;
+  /** A kill point the handler's own code reports, held until the suite continues it, whatever the SDK says meanwhile. */
+  hold(point: 'keep_going', state: AttemptState, op: number): Promise<void>;
   /** The handler of a task started, with the payload it got. */
   started(taskId: string, payload: unknown): void;
   killPoint(point: 'before_step' | 'after_effect', state: AttemptState, op: number, name: string): Promise<void>;
@@ -179,6 +181,36 @@ function untilAborted(signal: AbortSignal): Promise<never> {
   });
 }
 
+/**
+ * A keep_going handler's late durable calls, in order, each caught and ignored, control flow
+ * included. Its step's body reports its effect and returns at once, never looking at a signal.
+ */
+async function keepGoing(ctx: Context<unknown>, ins: Instruction, op: number, rt: Runtime, children: Map<string, string>): Promise<void> {
+  const name = String(ins.name ?? 'late');
+  const child = ins.child === undefined ? undefined : children.get(String(ins.child));
+  const calls: Record<string, () => Promise<unknown>> = {
+    step: () => ctx.step(name, async () => {
+      rt.emit({ event: 'effect', task_id: ctx.taskId, attempt: ctx.epoch, op, name });
+      return 'late';
+    }),
+    sleep: () => ctx.sleep(1_000, { name }),
+    spawn: () => ctx.spawn(ctx.task, null, { name } as SpawnByNameOptions),
+    send: () => ctx.send({ taskId: child ?? ctx.taskId }, name, null, { name }),
+    receive: () => ctx.receive(name, { name, timeoutMs: 1_000 }),
+    wait: () => ctx.waitAll([{ taskId: child ?? ctx.taskId, created: true }], { name }),
+    continue_as_new: () => ctx.continueAsNew(null, {}),
+  };
+  for (const kind of (ins.then as string[] | undefined) ?? ['step', 'sleep']) {
+    const call = calls[kind];
+    if (call === undefined) throw new Error(`the TypeScript runner has no late ${kind}`);
+    try {
+      await call();
+    } catch {
+      // ignored, whatever it is: the handler keeps going
+    }
+  }
+}
+
 /** The handler of one task name: its instruction list run against the SDK's Context. */
 export function handlerFor(instructions: readonly Instruction[], rt: Runtime): Handler<unknown, unknown> {
   return async (ctx, payload) => {
@@ -255,6 +287,15 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
           case 'block':
             await untilAborted(ctx.signal);
             break;
+          case 'keep_going':
+            // Review B3: an adversarial handler. It ignores the abort signal and every error, holds
+            // until the suite lets it go (more than 1 s after the SDK was told its lease is lost),
+            // then makes each durable call of `then`, and returns or raises. The runner checks
+            // nothing on the SDK's behalf here: whatever the SDK lets through reaches the wire.
+            await rt.hold('keep_going', state, op);
+            await keepGoing(ctx, ins, op, rt, children);
+            if (ins.ends === 'fail') throw thrown(ins.error, true);
+            return native(ins.result ?? null);
           case 'spawn': {
             const name = String(ins.name ?? ins.task);
             state.ops.set(name, { op });
