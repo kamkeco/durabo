@@ -339,3 +339,60 @@ The model `specs/VersionDrain.tla` (Part 3) checks the protocol at both isolatio
 - *A per-version flag that producers must refresh (polling):* still stale under REPEATABLE READ, and a cost per enqueue.
 
 **SQLSTATE.** `RP004`, beside `RP001` (queue full) and `RP003` (task bound): an expected state, not invalid input, so not `22023`; and Ripresa's own, so SDKs map it as they map the others. A new SQLSTATE on `enqueue` is something 1.x may not add (the contract's "Never" list), so `RP004` lands before 1.0, or behind a protocol version after it.
+
+### 2.7 Codec changes
+
+**Decision: the encoding is recorded per value, in the value: a stored value an SDK encodes is either plain JSON, in the SDK's documented mapping, or a codec envelope `{"$codec": "<name>/<version>", "data": <JSON>}` at its top level.** That covers payloads, results, step and transaction values (inside the engine's `{"ok"}` envelope), messages and continued payloads alike. A plain value whose top level is an object with a `$codec` member is written as `{"$codec": "plain/1", "data": <value>}`, so it is never mistaken for an envelope. Error objects stay plain: diagnostics read their `type` and `message`.
+
+- **Meeting an encoding it doesn't know** (a `$codec` id it has no codec for, or an envelope that isn't exactly those two members): a payload or recorded value quarantines the task as `undecodable_checkpoint`, one task at a time, the reason naming the codec id and where it was (the payload, or the seq), never the data. A result a producer reads raises the SDK's codec error. The offline replay reports `undecodable` with the id.
+- **What 1.0 needs:** the reader's rule and the writer's escaping in the Python SDK, although its only codec writes plain JSON, so that a 1.0 worker detects a value a later codec wrote instead of handing its envelope to the handler as a plain dict. The codec hook (E20's encryption, whose envelope carries its key id inside `data`, and compression) comes with E20.
+- **Changing a codec safely:** deploy readers that know the old and the new codec to every worker, then switch writers. Values keep the codec they were written with, so one task can hold both, and an old decoder stays until no live task and no retained history holds its values (the inventory's oldest live task and the queues' retention bound that).
+- **The plain mapping** is Python's `_codec.py` (JSON types, tuples as arrays, pydantic models, dataclasses, enums by value, datetimes, dates and UUIDs as ISO strings, sets refused), decoded by the handler's declared types. It is part of the SDK's semver interface: a 1.x SDK reads what any 1.x SDK wrote. A change of the user's own types (a renamed pydantic field) is a code change, made with a patch or a version; a value the new type refuses is undecodable, never misread.
+- The engine stores and checks the JSON (the value profile) and never looks inside an envelope; the SDK checks the stored form, envelope included, against the profile's size and depth. The envelope and `plain/1`'s escaping go into the contract, so TypeScript (1.1) reads a Python task's spawn payload or message by the same rule; a custom codec must exist in both SDKs for values that cross languages.
+
+**Alternatives.** An `encoding` column per checkpoint: every function taking a value (`put_checkpoint`, `transaction_checkpoint`, `complete`, `enqueue`, `spawn`, `send`, `continue_as_new`) would need a new argument, and the engine couldn't check what an id means. A codec recorded per task at enqueue: a task's later values can be written by another deployment's codec (a mixed fleet during a rollout, a long workflow across a change), which a task-wide id can't express, and it would need a claim column. A codec change only as a version bump: fine for planned changes, but nothing would detect one made in place, which is what E11 asks. A member in the step envelope (`{"ok": v, "codec": id}`): changes the engine's envelope check and covers steps only.
+
+### 2.8 Conformance
+
+The scenario format gains what E11 needs (E14 owns the format; this is the proposal):
+
+- **The `patch` instruction:** `{"op": "patch", "id": "<change id>", "new": [instructions], "old": [instructions], "on_attempts": [...]}`: the runner maps it to `if ctx.patched(id): <new> else: <old>`. `on_attempts` marks a deploy between attempts, as it does for steps: a patch that exists only on attempts `[2]` is code deployed after attempt 1.
+- **Drains:** script commands `{"do": "drain", "queue", "task", "version"}` and `{"do": "undrain", ...}`, `{"do": "await_drain", ..., "state"}`; `"rejected": "version_drained"` on `enqueue`, `spawn` and `continue_as_new`.
+- **Expectations:** a checkpoint may name a patch (`{"seq": -1, "kind": "patch", "name": "p"}`); a nondeterminism error is compared on `seq`, `replayed` and `recorded`.
+
+| Scenario | What it shows |
+|---|---|
+| `patch/new-task-takes-patch` | a first run records patch `p` (seq −1, `{"seq": 1}`) and takes the new branch |
+| `patch/old-history-keeps-old-path` | attempt 1, before the patch, records `a` and `b` and fails; attempt 2's code has `p` around `b`: false, `b` replays from its record (effect once), no patch recorded |
+| `patch/not-yet-reached-takes-new` | attempt 1 sleeps before the patch's site; the code deployed meanwhile answers true after the sleep, and records `p` with `k` past the history |
+| `patch/decision-replays` | attempt 1 records `p` and fails; attempt 2 answers true from the record, with no second row |
+| `patch/memoized` | `p` called twice in one run: one record, the same answer |
+| `patch/two-patches` | `p1` and `p2` around two steps, replayed from histories with neither, `p1` only, and both |
+| `patch/removed-operation` | `if not patched("drop-audit")` around a step: an old history replays it, a new run skips it |
+| `patch/retired` | attempt 1 records `p` and fails; attempt 2's code has only the new branch and completes |
+| `replay/suffix-names-distinct` | steps `x`, `x`, `x#2` across a replay return `[1, 2, 3]` at seqs 0, 1, 2 (Absurd's case) |
+| `replay/reordered-steps-quarantine` | `a; b` becomes `b; a`: quarantined at seq 0, replayed `b`, recorded `a` |
+| `replay/removed-step-quarantines` | `a; b; c` becomes `a; c`: quarantined at seq 1, replayed `c`, recorded `b` |
+| `replay/renamed-step-quarantines`, `replay/unreplayed-checkpoint-quarantines` | today's scenarios, expecting the exact diff (`seq`, `replayed`, `recorded`, `{"kind": "return"}`) |
+| `drain/enqueue-refused` | a drained (q, job, 1) refuses an enqueue of version 1, accepts version 2, and returns an existing task for a repeated key |
+| `drain/spawn-refused` | a spawn of a drained key is `version_drained`; the handler catches it, and the attempt takes no further seq |
+| `drain/continue-as-new-refused` | continuing into the drained version is refused; continuing into version 2 succeeds |
+| `drain/undrain` | after `undrain`, the enqueue is accepted |
+| `codec/unknown-codec-quarantines` | a stored step value `{"ok": {"$codec": "zz/9", "data": "s3cr3t"}}` quarantines as `undecodable_checkpoint` naming `zz/9`, never the data |
+| `codec/codec-member-round-trips` | a payload and a step value whose top level has a `$codec` member (`{"$object": ...}`) come back exactly |
+
+Each is `pending` (`waits_for`: E11's Python round) until built. Broken runners to catch: a `patched` that takes a seq (`patch/old-history-keeps-old-path` misaligns), one that records its patch after the next operation (the engine answers `conflict`), one that always answers true (old histories take the new branch), one that retries `RP004`, and one that hands an envelope to the handler as a plain object. The drain's settle and schedules' quarantine are engine behaviour, tested in `e2e/tests/versioning/` rather than through runners.
+
+### 2.9 The build plan
+
+Rounds in order; each merges after Astra's review. All of it is for 1.0 except where the table says 1.1.
+
+| Round | Files | Tests |
+|---|---|---|
+| **1. Engine** | `sql/ripresa/850_patches.sql` (`patched`, `replay_outline`, the CHECK by `ALTER TABLE`, `patch`'s schema in `check_checkpoint_value`, carrying E06's and E08's branches as `500_waits.sql:548` does), `855_drains.sql` (`version_drains`, the queues' `drains` counter by `ALTER TABLE`, `drain_version`, `undrain_version`, `drain_status`, the drain check), `860_inventory.sql` (`tasks_versions`, `version_inventory`), `870_export.sql` (`export_page`); one-line calls in `110_enqueue.sql` (`enqueue_checked`) and `520_children.sql` (`continue_as_new`) and the `RP004` case in `820_schedule_tick.sql`, by agreement with their owners; rows in `960_roles.sql` and `e2e/tests/security/access.e2e.ts`; `scripts/check-sql.allow` (`age`, `xid(xid8)`, `pg_current_snapshot`, `pg_snapshot_xmax`, `pg_stat_clear_snapshot`, `pg_prepared_xacts`); the invariant catalog (patch rows: negative seqs, names unique per task, at most 1,000); the contract section out of draft, with `RP004` in section 1 and the reads in "Operator reads (E19)"; `scripts/bench-gate.sh`'s `sleep_buffers` | `e2e/tests/versioning/`: `patched`'s statuses, fencing, the `conflict` guard, the bound, `replay_outline`, patches deleted by `continue_as_new` and retention; every path refusing `RP004` and a repeated key allowed, `undrain`, audit rows; the settle with real sessions at READ COMMITTED (an enqueue idle in its transaction) and REPEATABLE READ (a snapshot held), each keeping the drain `settling` until it commits, its task then counted; an enqueue on a queue without drains reading no more buffers (bench gate); the inventory's counts, caps, `stranded`, budget at two sizes and plans; 1M ready tasks of an old version (heavy) and 10k; the export's format, paging inside a task, budget, roles, and a read-only transaction |
+| **2. Python SDK** | `ctx.patched` on both contexts, the outline read with the first page, the flush, the engine's answers; several versions of a task name in one `App` (a handle enqueues its version, a name the highest registered); `VersionDrained` for `RP004`; the exact nondeterminism reason; the codec envelope's reader and escaping; `python -m ripresa replay` and its report; the conformance runner's `patch` and drain commands | `e2e/tests/sdk-python/versioning.e2e.ts` (each case of section 2.1 against real histories, the deploy simulated between attempts), `replay-offline.e2e.ts` (each status of the report, no engine connection), codec escaping and unknown ids, two versions served by one worker |
+| **3. CLI** | `ripresa versions` (the inventory; `drain`, `undrain`, `status [--wait]`), `ripresa export`, `tasks show`'s rendering of nondeterminism and patches, `doctor`'s `versions` on the inventory, `tasks resume`'s warning for a drained version | `e2e/tests/cli/versions.e2e.ts`, `export.e2e.ts`; E11's CI job: a workload records histories, `ripresa export` writes them and `python -m ripresa replay` passes a compatible change and flags a diverging one, 10,000 with `RIPRESA_E2E_HEAVY=1` and 200 by default, as a CI job |
+| **4. Conformance** | the scenarios and broken runners of section 2.8 for the SQL reference runner and the Python runner, coverage rows | the conformance suite |
+| **1.1** | TypeScript's `patched`, codec rule, `VersionDrained` and replay, from the contract; `patch_status`; `--redact`; moving a drained version's never-claimed tasks to another version (`retarget_version`, for payloads the new version accepts); the web UI's versions page; the codec hook, if E20 lands it then | as each lands |
+
+Rounds 1 and 2 can overlap once round 1's contract section is agreed, since the SDK works from the contract; round 3 needs both; round 4 needs round 2.
