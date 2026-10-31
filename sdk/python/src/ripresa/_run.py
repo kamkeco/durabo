@@ -64,7 +64,7 @@ from ._errors import (
     WorkerStopping,
 )
 from ._failure import bounded, clean_json, describe, error_object, traceback_of
-from ._lease import Lease, Work
+from ._lease import SUSPEND_GRACE_S, Lease, Work
 from ._sql import (
     CHECKPOINTS,
     CONTINUE_AS_NEW,
@@ -184,6 +184,8 @@ class Run:
         self._holding: set[int] = set()
         self._open_lock = threading.Lock()
         self.handler_settled = False  # the handler has returned or raised
+        self.pending_quarantine: dict[str, JSON] | None = None  # decided, for the worker to record
+        self.quarantined_at = 0.0  # when it was decided (monotonic)
 
     @property
     def task_id(self) -> uuid.UUID:
@@ -933,17 +935,65 @@ class Run:
         await self.quarantine({"type": UNDECODABLE_CHECKPOINT, "message": message[:4000]}, Quarantined(message))
 
     async def quarantine(self, reason: dict[str, Any], flow: Quarantined) -> NoReturn:
-        """Quarantines the task, once the attempt's other work, aborted, has ended."""
+        """Decides to quarantine the task, at once: every further durable call raises ``flow``, and
+        the attempt's other tracked code, the handler included, is aborted; only the piece calling
+        goes on, to raise it. Whether the handler awaits that piece is never inferred from who
+        started it (a background task need not be awaited). The fenced quarantine is the worker's to
+        record, through the attempt's outcome path (``record_quarantine``), once the handler and
+        every tracked body have settled: recorded, the task could be resumed and run elsewhere while
+        this code still ran. Nothing here waits, since the handler may itself be awaiting the call
+        that raises this. The lease isn't renewed from now on (section 6, item 9; PYA-B4)."""
+        self.check()
         self.lease.log(logging.ERROR, "task %s quarantined: %s", self.task_id, reason["message"])
-        reason = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile, always
-        await self.quiesce("it is quarantined", flush=False)
-        # Every answer ends the attempt, so a cancellation meanwhile has nothing left to reach; a
-        # failure, whatever it is, leaves the quarantine unrecorded: the attempt ends without it.
+        self.pending_quarantine = bounded(cast("dict[str, JSON]", clean_json(reason)))  # in the error profile
+        self.quarantined_at = time.monotonic()
+        here = current()
+        keep: frozenset[Work] = frozenset({here}) if here is not None else frozenset()
+        self.ending = (keep, Abandoned(f"task {self.task_id}: the attempt is ending (it is quarantined): this code of it is aborted"))
+        self.lease.ending = "it is quarantined"
+        self.halt = flow
+        self._abort(keep)
+        raise flow
+
+    async def record_quarantine(self) -> None:
+        """Records the quarantine ``quarantine`` decided, once none of the attempt's user code runs:
+        what still runs is aborted again every 100 ms, within the second a suspension's code gets to
+        end (``SUSPEND_GRACE_S``, counted from the decision). Code still running then, or a handler
+        that settled only later, is stuck: the quarantine stays unrecorded, the lease runs out (the
+        watchdog's exit at its local deadline applying), and the next attempt meets the same history
+        and quarantines on replay. Never raises: a lost lease or a failed call leaves it the same."""
+        reason = self.pending_quarantine
+        if reason is None:
+            return
+        self.pending_quarantine = None
+        lease, epoch = self.lease, self.claimed.epoch
+        until = self.quarantined_at + SUSPEND_GRACE_S
+        abort_at = 0.0
+        while lease.running > 0 or time.monotonic() > until:
+            now = time.monotonic()
+            if now > until:
+                lease.log(
+                    logging.ERROR, "task %s: its code still ran %g s after its quarantine was decided, so the quarantine"
+                    " isn't recorded: its lease runs out, and the next attempt meets the same history (epoch %d)",
+                    self.task_id, SUSPEND_GRACE_S, epoch,
+                )  # fmt: skip
+                return
+            if now >= abort_at:
+                abort_at = now + 0.1
+                self._abort(frozenset())
+            await asyncio.sleep(0.01)
+        if lease.state() in ("lost", "deadline"):
+            lease.log(logging.WARNING, "task %s: the lease went before its quarantine was recorded (epoch %d)", self.task_id, epoch)
+            return
         (rows, failure), _ = await shielded(self._fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason))))
         if failure is not None:
-            self.abandon(f"its quarantine couldn't be recorded ({describe(failure, limit=300)})")
+            lease.mark("lost")
+            lease.log(
+                logging.ERROR, "task %s: its quarantine couldn't be recorded (%s); its lease runs out, and the next"
+                " attempt meets the same history (epoch %d)", self.task_id, describe(failure, limit=300), epoch,
+            )  # fmt: skip
+            return
         if first(rows[0] if rows else None) == "lease_lost":
-            self.lose("quarantine")
-        self.lease.let_go()
-        self.halt = flow
-        raise flow
+            lease.log(logging.WARNING, "task %s: the lease was lost before its quarantine was recorded (epoch %d)", self.task_id, epoch)
+            return
+        lease.let_go()

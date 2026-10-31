@@ -95,6 +95,19 @@ test.describe('python sdk: tracked work', () => {
     expect(await fxSummary(fx, id)).toEqual({ 'late/aborted while running@1': 1 });
   });
 
+  // Astra's audit, PYA-B4, the other direction: the divergence is found in a task the handler started
+  // and never awaits. The quarantine is decided at once, aborting the handler, and recorded only once
+  // the handler, which works on for 400 ms, has settled: all that time it sees its task running.
+  // Before the fix the child wrote the quarantine at once, and the handler saw it quarantined.
+  test("a quarantine decided in a task the handler started is recorded only once the handler has settled", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(WORKER);
+    const id = await enqueue(db, 'work', 'background_divergence', {});
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    expect((await taskRow(db, id)).error).toMatchObject({ type: 'nondeterminism', seq: 0 });
+    expect(await fxSummary(fx, id)).toEqual({ 'seen/running@2': 1 });
+    expect(worker.output()).not.toMatch(/isn't recorded/);
+  });
+
   test('a CancelledError the handler raises releases the task once the work it started, aborted, has ended', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);
     const id = await enqueue(db, 'work', 'cancelled_with_work', {});

@@ -185,6 +185,30 @@ async def quarantine_with_work(ctx: Context, p: dict[str, Any]) -> int:
     return await ctx.step("text", lambda: "not a number", returns=int)
 
 
+@app.task("background_divergence", queue="work")
+async def background_divergence(ctx: Context, p: dict[str, Any]) -> int:
+    """Epoch 1 records a step named "original" and sleeps. Epoch 2 starts ``ctx.step("changed")``, a
+    divergence at the same seq, in a task it never awaits, and works on for 400 ms whatever aborts
+    it, watching its own task's state; then records what it saw (Astra's audit, PYA-B4: the child's
+    quarantine was written at once, while this handler still acted)."""
+    if ctx.epoch == 1:
+        await ctx.step("original", lambda: 0)
+        await ctx.sleep(0.05)
+        return 0
+    child = asyncio.create_task(ctx.step("changed", lambda: 1))
+    child.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    seen: set[str] = set()
+    until = time.monotonic() + 0.4
+    while time.monotonic() < until:
+        try:
+            await asyncio.sleep(0.02)
+        except asyncio.CancelledError:
+            pass  # an abort: this handler works on regardless, as user code may
+        seen.add(_task_state(ctx))
+    fx(ctx, "seen", ",".join(sorted(seen)), fenced=False)
+    return ctx.epoch
+
+
 @app.task("cancelled_with_work", queue="work")
 async def cancelled_with_work(ctx: Context, p: dict[str, Any]) -> int:
     """Starts a task it never awaits, then raises CancelledError itself, at its first attempt: the

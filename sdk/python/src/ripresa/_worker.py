@@ -876,7 +876,10 @@ class Worker:
             )
             if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
                 log(logging.INFO, "task %s: released, its lease still held: another worker can start it at once", tid)
-        elif not isinstance(flow, Quarantined):
+        elif isinstance(flow, Quarantined):
+            # Decided by a durable call; recorded here, once none of the attempt's code runs (PYA-B4).
+            await run.record_quarantine()
+        else:
             log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
         return False
 
