@@ -7,6 +7,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { ManagedProcess } from '../../support/processes.ts';
 import { enqueue, sleep, waitForEffect } from './support.ts';
 import { waitUntil } from '../../support/wait.ts';
+import { Listener } from '../notify/helpers.ts';
 import { awaitsOf, cpuSeconds, failHandovers, holds, IDLE, keys, listenerPid, onShards, renameFunction, sessions, withWorkerRoles, wokenIn } from './wake-support.ts';
 
 /** `ping_listener` answers without notifying: no listener ever hears its ping. */
@@ -48,12 +49,40 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
   test('the poll-only fallback with a handover owed: the claim loop waits instead of spinning, so a handler\'s awaits and a stop are prompt, at under 0.1 core', { timeout: 120_000 }, async ({ db, fx, python }) => {
     const [q] = await onShards(db, 1);
     await silencePings(db);
+    // Every handover fails, so the last loss's debt stays owed: in poll-only mode the pool tries it
+    // again after each back-off (round 10), a due the loop must wait for, not spin on. A handover is
+    // only sent, and so only fails, while a worker is covered: a session stands in for one.
+    await failHandovers(db);
+    const covered = await db.session();
+    await covered.query('select pg_advisory_lock_shared(ripresa.lock_space(), 1100 + $1::int)', [q!.shard]);
     // Three fresh sessions lose their first ping (10 s each), each after it armed the shard: the
     // last loss owes a handover that no session will pay.
     const worker = await python.worker(['--queues', q!.queue, '--poll', '5', '--lease', '10', '--concurrency', '2']);
-    await worker.waitForLine(/wake-ups are off, and the worker only polls/, { timeoutMs: 60_000 });
+    const off = await worker.waitForLine(/wake-ups are off, and the worker only polls/, { timeoutMs: 60_000 });
+    await worker.waitForLine(new RegExp(`wake_handover from the pool failed .*: the handovers of ${q!.channel} stay owed`), { after: off.seq, timeoutMs: 20_000 });
     await awaitsStayPrompt(db, fx, q!.queue, 3);
     await stopsPromptly(worker);
+  });
+
+  // Round 10, item 11: in poll-only mode no session will come, so the last session's debt is paid
+  // from the pool once its old backend has ended. A session standing in for a covered worker holds
+  // the shard's cover and listens: it hears every handover the worker owed, the last one included.
+  test("the poll-only fallback pays its last session's owed handover from the pool, once the old backend has ended: the covered worker hears it", { timeout: 120_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await silencePings(db);
+    const covered = await Listener.open(db, [q!.channel], { arm: false });
+    await covered.client.query('select pg_advisory_lock_shared(ripresa.lock_space(), 1100 + $1::int)', [q!.shard]);
+    const worker = await python.worker(['--queues', q!.queue, '--poll', '5', '--lease', '10', '--concurrency', '2']);
+    const off = await worker.waitForLine(/wake-ups are off, and the worker only polls/, { timeoutMs: 60_000 });
+    const old = await worker.waitForLine(/old listener backend \d+ has ended/, { after: off.seq, timeoutMs: 20_000 });
+    const paid = await worker.waitForLine(new RegExp(`owed handovers sent on ${q!.channel} \\(to covered workers on ${q!.channel}\\), from the pool`), { after: off.seq, timeoutMs: 20_000 });
+    expect(paid.seq).toBeGreaterThan(old.seq);
+    const sent = worker.lines.filter((l) => /owed handovers sent on/.test(l.text)).length;
+    await waitUntil(
+      () => (covered.seen.filter((n) => n.channel === q!.channel && n.payload === 'handover').length >= sent ? true : undefined),
+      `the ${sent} handovers the worker sent`,
+      { timeoutMs: 20_000, intervalMs: 20 },
+    );
   });
 
   test('a lost listener whose reconnects keep failing (refused) with a handover owed: the claim loop waits instead of spinning, at under 0.1 core', { timeout: 90_000 }, async ({ db, fx, network, python }) => {

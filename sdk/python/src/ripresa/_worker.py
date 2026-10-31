@@ -449,15 +449,15 @@ class Worker:
             if free <= 0:
                 # Every slot busy: a notification meanwhile only sets its flag. The owed handovers
                 # are still paid (step 6): this worker holds no key now, and a covered worker may be
-                # idle beside new work. So the wait ends at a freed slot or at the debt's next try,
-                # or at the reconnect that brings a session to pay it on, whichever comes first.
+                # idle beside new work. So the wait ends at a freed slot or at the debt's next try (on
+                # the session, or from the pool in poll-only mode), or at the reconnect that brings a
+                # session to pay it on, whichever comes first.
                 if releasing:
                     await lst.release(sorted(releasing))
                     releasing = set()
                 due = lst.debt_due()
                 await self._wait(None if due is None else max(0.0, due - time.monotonic()))
-                if lst.conn is not None:
-                    await lst.pay()
+                await lst.pay()
                 todo = None
                 continue
             to_check: set[str] = set()
@@ -521,7 +521,7 @@ class Worker:
                 poll_at = time.monotonic() + await self._idle_tick()
             if lst.conn is not None:
                 await lst.health()
-                await lst.pay()  # step 6
+            await lst.pay()  # step 6: on the session, or from the pool in poll-only mode
             if lst.conn is not None and to_check:
                 for channel, state in (await lst.check(sorted(to_check))).items():
                     self._wake_state(lst, channel, state, todo, after_work)

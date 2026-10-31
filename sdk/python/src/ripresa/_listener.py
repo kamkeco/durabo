@@ -6,7 +6,8 @@ One listener session per worker, of its own: autocommit, opened with
 a database's default: S1), TCP keepalives and a user timeout, and a client-side timeout of 5 s on
 every call (S3). Nothing runs on it but the read of its own backend, ``LISTEN``, the ``wake_*``
 calls and the safety poll's round trip; claims, ``tick``, ``ping_listener`` and the checks of step 8
-run on the worker's pool, and so do a stopping worker's owed handovers when it has no session.
+run on the worker's pool, and so do the owed handovers in poll-only mode, and a stopping worker's
+when it has no session.
 A task reads its notifications whenever no call runs on it, so a busy worker's backend never holds
 the server's notification queue back; a call pauses it, and psycopg keeps what arrives meanwhile
 for the next read.
@@ -420,12 +421,18 @@ class Listener:
         ``wake_handover`` takes no key, so a refusal (an SQLSTATE, on a session that goes on) leaves
         a known state: they stay owed, and are tried again on the same session after the ``retry``
         back-off (5 to 20 ms, doubling to 1 s). Only no answer (no SQLSTATE, a broken connection, the
-        deadline) loses the listener (step 8)."""
+        deadline) loses the listener (step 8). In poll-only mode no session will come, so they're
+        paid from the pool, with the same back-off until a call answers (round 10): ``wake_handover``
+        takes no key, and its NOTIFY is the same from any session."""
         owed = [c for c, s in self.shards.items() if s.owed]
-        if not owed or self.conn is None or time.monotonic() < self._owed_due:
+        pooled = self.conn is None and self.disabled
+        if not owed or (self.conn is None and not pooled) or time.monotonic() < self._owed_due:
             return
         if self._ended and not await self._old_ended():
             self._owed_back_off()
+            return
+        if pooled:
+            await self._pay_from_pool(owed)
             return
         try:
             rows = await self._call(WAKE_HANDOVER, (owed,))
@@ -448,22 +455,44 @@ class Listener:
         handed = [str(r["handed_over"]) for r in rows if r.get("handed_over")]
         llog.info("owed handovers sent on %s (to covered workers on %s)", ",".join(owed), ",".join(handed) or "none")
 
+    async def _pay_from_pool(self, owed: list[str]) -> None:
+        """Poll-only mode's debts (step 6): ``wake_handover`` from the pool. A call that fails leaves
+        them owed, tried again after the back-off: there is no session to lose."""
+        try:
+            rows = await self.fetch(WAKE_HANDOVER, (owed,), retries=0)
+        except Exception as exc:  # noqa: BLE001 - the pool's trouble: tried again after the back-off
+            self._owed_back_off()
+            llog.warning(
+                "wake_handover from the pool failed (%s): the handovers of %s stay owed; trying again in %.3f s",
+                describe(exc), ",".join(owed), self._owed_delay,
+            )  # fmt: skip
+            return
+        for channel in owed:
+            self.shards[channel].owed = False
+        self._owed_delay = 0.0
+        handed = [str(r["handed_over"]) for r in rows if r.get("handed_over")]
+        llog.info(
+            "owed handovers sent on %s (to covered workers on %s), from the pool: wake-ups are off",
+            ",".join(owed), ",".join(handed) or "none",
+        )  # fmt: skip
+
     def owed_due(self) -> float | None:
         """When the owed handovers are next tried: None while nothing is owed, or while no session can
-        pay them (the next session does, once connected), as ``ping_due``. A due in the claim loop's
-        wait is one ``pay`` acts on."""
-        if self.conn is None or not any(s.owed for s in self.shards.values()):
+        pay them (the next session does, once connected), as ``ping_due``; in poll-only mode the pool
+        pays them. A due in the claim loop's wait is one ``pay`` acts on."""
+        if not any(s.owed for s in self.shards.values()) or (self.conn is None and not self.disabled):
             return None
         return self._owed_due
 
     def debt_due(self) -> float | None:
         """When the owed handovers can next be acted on while every slot is busy: their next try on
-        the session, or, without one, the reconnect that brings one (none once wake-ups are off)."""
+        the session, or from the pool once wake-ups are off, or, with neither, the reconnect that
+        brings a session."""
         if not any(s.owed for s in self.shards.values()):
             return None
-        if self.conn is not None:
+        if self.conn is not None or self.disabled:
             return self._owed_due
-        return None if self.disabled else self.reconnect_at
+        return self.reconnect_at
 
     def _owed_back_off(self) -> None:
         self._owed_delay = random.uniform(0.005, 0.02) if not self._owed_delay else min(1.0, self._owed_delay * 2)

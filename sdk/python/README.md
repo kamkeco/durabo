@@ -253,8 +253,9 @@ listener_dsn=None)`:
   and a handover owed after a loss waits for the old backend to go, up to 2 minutes. A listener that
   can't connect, or is lost, is reconnected while the worker polls; one whose health ping never
   arrives three times in a row (a pooler in the way) is given up with a warning, and the worker only
-  polls. A stopping worker sends the handovers it owes before it gives up its keys. `wake_ups=False`
-  only polls: an idle worker finds new work within about the poll interval.
+  polls, sending the handovers it still owes from the pool. A stopping worker sends the handovers it
+  owes before it gives up its keys. `wake_ups=False` only polls: an idle worker finds new work within
+  about the poll interval.
 - **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
