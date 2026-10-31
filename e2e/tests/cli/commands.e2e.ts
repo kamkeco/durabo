@@ -232,7 +232,7 @@ test('schedules list carries no values: a schedule\'s payload, headers and error
   });
 });
 
-test('migrate installs into an empty database, lists what it would run with --dry-run, and leaves a compatible engine alone', async ({ procs }) => {
+test('migrate installs into an empty database, lists what it would run with --dry-run, finds nothing to run on an engine it installed, and refuses a partial one', async ({ procs }) => {
   await withScratch(async (scratch) => {
     const url = scratch.directUrl;
     const dry = await cli(procs, null, ['migrate', '--dry-run', '--json'], { url });
@@ -264,7 +264,7 @@ test('migrate installs into an empty database, lists what it would run with --dr
     expect(installed.stdout).toMatch(/^installed the Ripresa engine/);
     expect((await s.query('select test_install, source_hash is not null as hashed from ripresa.installation')).rows).toEqual([{ test_install: false, hashed: true }]);
     const again = json<{ plan: { action: string }; result: { action: string } }>(await cli(procs, null, ['migrate', '--json'], { url }));
-    expect({ plan: again.plan.action, result: again.result.action }).toEqual({ plan: 'none', result: 'none' });
+    expect({ plan: again.plan.action, result: again.result.action }).toEqual({ plan: 'migrate', result: 'none' });
     expect((await cli(procs, null, ['status'], { url })).code).toBe(0);
 
     // A partial install is refused, with a fix, dry run or not.

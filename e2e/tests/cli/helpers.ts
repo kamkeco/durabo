@@ -3,8 +3,8 @@
 //
 // The CLI under test is cli/dist/ripresa.cjs, run with this Node, or RIPRESA_CLI_BIN when set (CI
 // points it at the single executable). The bundle is built here when it's missing or older than
-// its sources (cli/src, the SDK's sources, sql/ripresa), once per run: test workers take a lock
-// directory, and the first builds while the others wait.
+// its sources (cli/src, the SDK's sources, sql/ripresa, sql/migrations), once per run: test
+// workers take a lock directory, and the first builds while the others wait.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -12,6 +12,7 @@ import { join } from 'node:path';
 
 import { REPO_ROOT } from '../../fixtures/db.ts';
 import type { Processes, TestDb } from '../../fixtures/index.ts';
+import type { ManagedProcess } from '../../support/processes.ts';
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 
 export const CLI_DIR = join(REPO_ROOT, 'cli');
@@ -32,7 +33,7 @@ function stale(): boolean {
   const built = statSync(BUNDLE).mtimeMs;
   const sources = Math.max(
     newest(join(CLI_DIR, 'src')), statSync(join(CLI_DIR, 'build.mjs')).mtimeMs, statSync(join(CLI_DIR, 'package-lock.json')).mtimeMs,
-    newest(join(REPO_ROOT, 'sdk', 'typescript', 'src')), newest(join(REPO_ROOT, 'sql', 'ripresa')),
+    newest(join(REPO_ROOT, 'sdk', 'typescript', 'src')), newest(join(REPO_ROOT, 'sql', 'ripresa')), newest(join(REPO_ROOT, 'sql', 'migrations')),
   );
   return sources > built;
 }
@@ -96,17 +97,26 @@ export interface CliOptions {
 
 /** Variables a developer's shell may set that would point the CLI elsewhere. */
 const CLEAN_ENV: Record<string, undefined> = Object.fromEntries(
-  ['RIPRESA_URL', 'PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGOPTIONS', 'PGSERVICE', 'RIPRESA_SQL_DIR', 'RIPRESA_ON_BEHALF_OF'].map((k) => [k, undefined]),
+  ['RIPRESA_URL', 'PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGOPTIONS', 'PGSERVICE', 'RIPRESA_SQL_DIR', 'RIPRESA_BUNDLE', 'RIPRESA_ON_BEHALF_OF'].map((k) => [k, undefined]),
 );
+
+/** Starts the CLI and returns its process, for a test that stops it or runs another beside it. */
+export async function startCli(procs: Processes, db: Pick<TestDb, 'directUrl'> | null, args: readonly string[], options: CliOptions = {}): Promise<ManagedProcess> {
+  const url = options.url === undefined ? db?.directUrl : options.url;
+  const command = [...(await cliCommand()), ...args, ...(url ? ['--url', url] : [])];
+  return procs.spawn(`ripresa-${args[0] ?? 'cli'}`, command, { env: { ...CLEAN_ENV, ...options.env } });
+}
+
+/** A process the CLI ran, waited for: its exit code and output. */
+export async function finished(proc: ManagedProcess, timeoutMs = 60_000): Promise<CliRun> {
+  const exit = await proc.waitForExit({ timeoutMs });
+  await proc.settle(5_000);
+  return { code: exit.code, stdout: proc.output('out'), stderr: proc.output('err') };
+}
 
 /** Runs the CLI to completion and returns its exit code and output. */
 export async function cli(procs: Processes, db: Pick<TestDb, 'directUrl'> | null, args: readonly string[], options: CliOptions = {}): Promise<CliRun> {
-  const url = options.url === undefined ? db?.directUrl : options.url;
-  const command = [...(await cliCommand()), ...args, ...(url ? ['--url', url] : [])];
-  const proc = await procs.spawn(`ripresa-${args[0] ?? 'cli'}`, command, { env: { ...CLEAN_ENV, ...options.env } });
-  const exit = await proc.waitForExit({ timeoutMs: options.timeoutMs ?? 60_000 });
-  await proc.settle(5_000);
-  return { code: exit.code, stdout: proc.output('out'), stderr: proc.output('err') };
+  return finished(await startCli(procs, db, args, options), options.timeoutMs ?? 60_000);
 }
 
 /** The JSON document a --json run printed on stdout. */
