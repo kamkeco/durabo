@@ -336,8 +336,10 @@ end $$;
 
 -- Gives up the keys wake_arm gave this session: the arm of each of p_armed, then its handover;
 -- the cover of each of p_covered. Returns the channels it handed over; in autocommit they're
--- delivered when the call returns, after the unlocks. On an error every key passed is given up
--- all the same, and no handover is sent: the SDK repeats them with wake_handover.
+-- delivered when the call returns, after the unlocks. Once its arguments are valid, an error gives
+-- up every key passed all the same, and no handover is sent: the SDK repeats them with
+-- wake_handover. An argument it refuses (22023, from wake_shards_of, before any unlock) gives up
+-- nothing, so an SDK counts any failed release as losing its session (wake-arming.md, section 7).
 create function ripresa_v1.wake_release(p_armed text[], p_covered text[])
 returns setof text
 language plpgsql volatile security definer

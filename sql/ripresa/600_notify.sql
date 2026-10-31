@@ -104,9 +104,11 @@ create index wake_queue_shards_turn on ripresa.wake_queue_shards (turn);
 -- can still share a shard with a name assigned after the snapshot: a cost, never a lost wake-up.
 --   A SERIALIZABLE transaction assigns by the turn alone: the turn's shard, then the next shard
 -- whose assignment key is free, the first again when none is. It reads no other assignment, so
--- two such transactions assigning at once don't fail one of them with 40001, which the read of
--- the 63 latest did every time (each read the other's row): holes left by rolled-back turns stay
--- unfilled there (docs/design/wake-arming.md, section 1).
+-- two such transactions assigning at once no longer fail one of them with 40001 through that read,
+-- as the read of the 63 latest did every time (each read the other's row); holes left by
+-- rolled-back turns stay unfilled there. Two whose statements run at the same moment can still
+-- fail one with 40001 through PostgreSQL's page-level predicate locks on the name index, a retry
+-- like any other at SERIALIZABLE (docs/design/wake-arming.md, section 1 and section 11, item 4).
 --   The name's row is written first (shard 0 until it's chosen), so an assignment of the same name
 -- running at once waits for this one and returns its shard.
 create function ripresa.wake_assign(p_queue text) returns int

@@ -394,8 +394,11 @@ clear survives a rollback that drops the notification: a lost wake-up.
   notification queue is above its limit. In autocommit the handovers are delivered when the call
   returns, after the unlocks. The SDK passes what `wake_arm` gave it: `pg_advisory_unlock` warns
   about a lock it doesn't hold, and reading `pg_locks` would touch every lock partition. **On an
-  error** it finishes the unlocks before it raises, so every key passed is given up, and the
-  handovers roll back with the error: none is sent (S2).
+  error** once its arguments are valid, it finishes the unlocks before it raises, so every key
+  passed is given up, and the handovers roll back with the error: none is sent (S2). An argument
+  it refuses (`22023`, checked before any unlock) gives up nothing, nor does an error raised
+  before its body runs (`42501` after a revoke, `42883`): step 8 counts every failed release as
+  losing the session.
 - **`ripresa_v1.wake_handover(p_channels text[])`** returns `setof text`: the handover alone, for
   shards whose arm this session gave up without one (after a `wake_release` that failed, or from a
   new listener for the shards an old one was the sentinel of, once it has ended).
