@@ -353,7 +353,8 @@ async def checkpoint_corrupt(ctx: Context, p: dict[str, Any]) -> str:
 
 
 @app.task("stored_child_task", queue="flow")
-async def stored_child_task(ctx: Context, p: dict[str, Any]) -> dict[str, int]:
+async def stored_child_task(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Its result type takes any number, so only the profile's check can refuse a corrupt one."""
     return {"n": 1}
 
 

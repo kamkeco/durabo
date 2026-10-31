@@ -93,6 +93,10 @@ the engine's answer) and `schema_version`.
   ±(2^53 − 1), fractions too (send larger exact numbers as strings); nesting depth 64; and sizes
   measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
   Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
+- A stored value read back outside that profile (written into the rows by other means) quarantines
+  its task as `undecodable_checkpoint` before your code sees it, whether it's a payload, a
+  checkpoint, a received message or a child's outcome. Numbers are read exactly: a fraction beyond
+  ±(2^53 − 1) is never rounded into range (`9007199254740991.4` isn't read as `9007199254740991`).
 - What the engine still refuses raises `ValueProfileError` too: its `22023`, and PostgreSQL's
   input-decoding errors (`22P02`, `22P05`, `22021`, `22003`, `22007`, `22008`), whose messages
   quote the offending value: those give the SQLSTATE and a description of the SDK's own
