@@ -19,6 +19,7 @@ import tasks_diag  # noqa: F401 - registers its tasks on the app
 import tasks_faults
 import tasks_replay  # noqa: F401 - registers its tasks on the app
 import tasks_tx  # noqa: F401 - registers its tasks on the app
+import tasks_wake  # noqa: F401 - registers its tasks on the app
 import tasks_work  # noqa: F401 - registers its tasks on the app
 from tasks import app
 
@@ -80,6 +81,8 @@ def main() -> None:
     parser.add_argument("--slow-log", default=None, help="a log handler blocks on the first message matching this")
     parser.add_argument("--slow-log-secs", type=float, default=30.0)
     parser.add_argument("--faults", action="store_true", help="the faults tasks_faults.py's tasks arm")
+    parser.add_argument("--no-wake-ups", action="store_true", help="the worker's wake_ups option off: it only polls")
+    parser.add_argument("--listener-dsn", default=None, help="the worker's listener_dsn option")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
     if args.faults:
@@ -98,6 +101,8 @@ def main() -> None:
         checkpoint_page=args.page,
         debug_values=args.debug_values,
         stuck_handler=args.stuck_handler,
+        wake_ups=not args.no_wake_ups,
+        listener_dsn=args.listener_dsn,
     )
     worker.run_sync()
 

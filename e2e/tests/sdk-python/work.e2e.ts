@@ -5,7 +5,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
+import { dbNow, enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 // STATUS, lease lengths in tests: a test about lease timing uses the shortest lease its property
 // needs (SHORT_LEASE: a process that must end at its local deadline, a takeover once the lease has
@@ -114,18 +114,31 @@ test.describe('python sdk: tracked work', () => {
     expect(await taskRow(db, id)).toMatchObject({ result: 'returned at epoch 2', epoch: '2' });
   });
 
-  test('a handler still running a second after its suspension ends the process', { timeout: 90_000 }, async ({ db, fx, python }) => {
+  // The property, whichever path the attempt's end takes: the handler catches its suspension and
+  // means to run on for 3 s, then record `lingered`, which must never happen. Usually the sleep's
+  // reply comes first, and the process ends a second later (status 70). When the renewer's `lost`
+  // (the sleep released the lease) comes before the sleep's own reply, the handler is aborted after
+  // a lost lease instead, and its abort, delivered again, ends its 3 s wait: safe too (STATUS).
+  test('a handler still running a second after its suspension ends the process, or is aborted after its lost lease: its late effect never runs', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const a = await python.worker(WORKER, { name: 'worker-a' });
     const id = await enqueue(db, 'work', 'linger_after_sleep', {});
     const caught = await waitForEffect(fx, id, 'caught');
-    const status = await a.waitForExit({ timeoutMs: 10_000 });
-    expect(status.code).toBe(EXIT_STUCK_HANDLER);
-    expect(a.output()).toMatch(/still running 1 s after the engine let go of its attempt \(it suspended\)/);
+    expect(caught.attempt).toBe(1);
+    const aborted = new RegExp(`lost the lease of task ${id} \\(epoch 1\\); aborting its handler`);
+    await waitUntil(() => (a.exitStatus !== undefined || aborted.test(a.output()) ? true : undefined), 'worker A to exit or abort the handler after its lost lease', {
+      timeoutMs: 15_000,
+      intervalMs: 20,
+    });
+    if (a.exitStatus !== undefined) {
+      expect(a.exitStatus.code).toBe(EXIT_STUCK_HANDLER);
+      expect(a.output()).toMatch(/still running 1 s after the engine let go of its attempt \(it suspended\)/);
+    }
+    console.log(`linger_after_sleep: ${a.exitStatus !== undefined ? 'the process ended (status 70)' : 'the handler was aborted after its lost lease'}`);
+    // Past the moment the late effect was due (3 s after `caught`), by the ledger's clock.
+    await waitUntil(async () => ((await dbNow(db)).getTime() > caught.at.getTime() + 4_000 ? true : undefined), 'the late effect to be due', { timeoutMs: 15_000 });
     await python.worker(WORKER, { name: 'worker-b' });
     await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
-    // It never got to its late effect; the process ended about a second after the suspension.
     expect(await fxSummary(fx, id)).toEqual({ 'caught/done@1': 1 });
-    expect(caught.attempt).toBe(1);
   });
 });
 

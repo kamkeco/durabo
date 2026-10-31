@@ -13,11 +13,12 @@ JSON object per line.
 * round 0: two tasks, each enqueueing a child through ``app.enqueue_many``; then the producer pool's
   own tasks (its workers and its scheduler), and how many still run once those attempts ended;
 * terminated: the pool's idle backends, ended with ``pg_terminate_backend``;
-* round 1: two more tasks. A connection whose server process ended while idle fails the first call
-  made on it (psycopg_pool doesn't check connections it hands out), so each handler tries its
-  enqueue up to four times on a connection error, as an application would, and reports the errors
-  it saw. A live pool discards those connections and connects again; one whose own tasks were
-  cancelled can't, and the enqueue waits for its ``PoolTimeout`` (30 s);
+* round 1: two more tasks. psycopg_pool hands out the connections it holds without checking them;
+  the SDK finds one whose server process ended while idle before it sends the call, and makes the
+  call on another (round 8). Each handler still tries its enqueue up to four times on a connection
+  error, as an application would, and reports the errors it saw: a first call made on a dead
+  connection shows as a second try. A live pool replaces those connections; one whose own tasks
+  were cancelled can't, and the enqueue waits for its ``PoolTimeout`` (30 s);
 * stop, close: whether ``run()`` returned after ``stop()``, and whether ``app.close()`` returned.
 
 ``untracked``: an application object (``Ticker``: a background task that counts, and a job on the
