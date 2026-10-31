@@ -12,6 +12,7 @@ found so before a call is sent on it, without a round trip, and the call goes to
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import select
 import sys
@@ -34,7 +35,7 @@ from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
 from ._profile import MAX_BATCH, RetryPolicy, check_text
 from ._sql import CANCEL, ENQUEUE_MANY, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
-from ._waits import SendResult, message_json, target_json
+from ._waits import SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
 if TYPE_CHECKING:
@@ -223,7 +224,7 @@ class App:
 
     async def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
         """Polls until the task finishes; returns its decoded result or raises."""
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         pause = 0.05
         while True:
             info = await self.info(task_id)
@@ -341,7 +342,7 @@ class SyncApp:
         return TaskInfo.from_row(rows[0]) if rows else None
 
     def result(self, task_id: uuid.UUID | str, *, timeout: float | None = None, result_type: Any = Any) -> Any:
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = _deadline(timeout)
         pause = 0.05
         while True:
             info = self.info(task_id)
@@ -414,12 +415,28 @@ def _readable(fd: int) -> bool:
 
 
 def _check_batch(items: Sequence[object]) -> None:
+    """``enqueue_many``'s items: 1 to 1,000 of what ``Task.item`` makes (PY-3: the SDK's error)."""
+    if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("items", "must be a list of the items Task.item makes")
     if len(items) > MAX_BATCH:
         raise ValueProfileError("items", f"at most {MAX_BATCH} per enqueue_many, got {len(items)}")
+    for i, item in enumerate(items):
+        if not isinstance(item, EnqueueItem):
+            raise ValueProfileError(f"items[{i}]", "must be an item Task.item made")
 
 
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:
-    return value if isinstance(value, uuid.UUID) else uuid.UUID(value)
+    """A task id: a ``uuid.UUID`` or its text; ``ValueProfileError`` otherwise (PY-3)."""
+    return task_uuid("task_id", value)
+
+
+def _deadline(timeout: float | None) -> float | None:
+    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more."""
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout < math.inf:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("timeout", "must be a finite number of seconds, 0 or more")
+    return time.monotonic() + timeout
 
 
 __all__ = ["App", "SyncApp"]

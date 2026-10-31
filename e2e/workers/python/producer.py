@@ -97,6 +97,24 @@ async def profile() -> dict[str, Any]:
         "delay_huge_float": lambda: task.enqueue({"a": 1}, delay=1e308),
         "delay_huge_int": lambda: task.enqueue({"a": 1}, delay=10**400),
         "minus_zeros_over": lambda: task.enqueue([-0.0] * (MAX_JSON_BYTES // 5 + 1)),  # type: ignore[arg-type]
+        # PY-3: every other argument check of the producer API raises the SDK's own error too.
+        "run_at_and_delay": lambda: task.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=timezone.utc), delay=1),
+        "run_at_and_delay_sync": lambda: _sync(
+            lambda: task.sync.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=timezone.utc), delay=1)
+        ),
+        "unknown_option": lambda: task.enqueue({"a": 1}, max_attemps=3),  # type: ignore[call-arg]
+        "retry_not_a_policy": lambda: task.enqueue({"a": 1}, retry={"kind": "none"}),  # type: ignore[typeddict-item]
+        "retry_kind": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy(kind="later")),  # type: ignore[arg-type]
+        "retry_factor": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.exponential(factor="2")),  # type: ignore[arg-type]
+        "retry_seconds": lambda: task.enqueue({"a": 1}, retry=ripresa.RetryPolicy.fixed("1")),  # type: ignore[arg-type]
+        "headers_not_a_mapping": lambda: task.enqueue({"a": 1}, headers=["k"]),  # type: ignore[typeddict-item]
+        "enqueue_many_item": lambda: offline.enqueue_many([{"a": 1}]),  # type: ignore[list-item]
+        "enqueue_many_item_sync": lambda: _sync(lambda: offline.sync.enqueue_many([{"a": 1}])),  # type: ignore[list-item]
+        "result_task_id": lambda: offline.result("not-a-task-id"),
+        "cancel_task_id": lambda: offline.cancel(42),  # type: ignore[arg-type]
+        "info_task_id_sync": lambda: _sync(lambda: offline.sync.info("not-a-task-id")),
+        "result_timeout": lambda: offline.result(uuid.uuid4(), timeout=-1),
+        "result_timeout_sync": lambda: _sync(lambda: offline.sync.result(uuid.uuid4(), timeout=math.nan)),
     }
     out: dict[str, Any] = {}
     for name, make in cases.items():
@@ -108,6 +126,11 @@ async def profile() -> dict[str, Any]:
         except BaseException as exc:  # noqa: BLE001 - reported to the test
             out[name] = {"error": type(exc).__name__, "message": str(exc)[:200]}
     return out
+
+
+async def _sync(call: Callable[[], Any]) -> Any:
+    """A call of the sync facade, for a table of coroutines: it raises before any round trip."""
+    return call()
 
 
 def _refusal(state: str, exc: BaseException | None) -> Any:

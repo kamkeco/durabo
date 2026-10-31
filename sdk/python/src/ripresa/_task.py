@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overlo
 import psycopg
 
 from ._codec import JSON, decode, encode, handler_types
-from ._errors import TaskCancelled, TaskFailed
+from ._errors import TaskCancelled, TaskFailed, ValueProfileError
 from ._profile import RetryPolicy, check_int, check_name
 from ._sql import CancelOutcome, TaskInfo, enqueue_options
 
@@ -45,6 +45,16 @@ class EnqueueOptions(TypedDict, total=False):
     retry: RetryPolicy
     idempotency_key: str
     headers: Mapping[str, str]
+
+
+ENQUEUE_OPTIONS = frozenset(EnqueueOptions.__optional_keys__)
+
+
+def check_options(options: Mapping[str, object], known: frozenset[str] = ENQUEUE_OPTIONS) -> None:
+    """An option this call doesn't take is refused, never ignored (PY-3): a misspelt one included."""
+    unknown = sorted(set(options) - known)
+    if unknown:
+        raise ValueProfileError("options", f"unknown option {unknown[0]!r}")
 
 
 @dataclass(frozen=True)
@@ -89,6 +99,7 @@ class Task(Generic[P, R]):
 
     def item(self, payload: P, **options: Unpack[EnqueueOptions]) -> EnqueueItem[R]:
         """Validates one enqueue without sending it, for ``app.enqueue_many``."""
+        check_options(options)
         opts = enqueue_options(
             version=self.version,
             run_at=options.get("run_at"),

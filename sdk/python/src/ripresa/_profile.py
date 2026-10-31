@@ -246,13 +246,17 @@ class RetryPolicy:
         )
 
     def to_json(self, field: str = "retry") -> dict[str, Any]:
+        """The engine's retry policy JSON; ``ValueProfileError`` naming the member for anything it
+        would refuse, a kind or a number of the wrong type included (PY-3)."""
         if self.kind == "none":
             return {"kind": "none"}
         if self.kind == "fixed":
             return {"kind": "fixed", "delay_ms": duration_ms(f"{field}.delay", self.delay, MAX_RETRY_DELAY_MS)}
-        if not 1 <= self.factor <= 10:
+        if self.kind != "exponential":
+            raise ValueProfileError(f"{field}.kind", "must be 'none', 'fixed' or 'exponential'")
+        if not _real(self.factor) or not 1 <= self.factor <= 10:
             raise ValueProfileError(f"{field}.factor", "must be 1 to 10")
-        if not 0 <= self.jitter <= 1:
+        if not _real(self.jitter) or not 0 <= self.jitter <= 1:
             raise ValueProfileError(f"{field}.jitter", "must be 0 to 1")
         return {
             "kind": "exponential",
@@ -272,5 +276,17 @@ class RetryPolicy:
         return raw * (1 - self.jitter * rand)
 
 
+def _real(value: object) -> bool:
+    """A finite int or float, not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def _seconds(value: float | timedelta) -> float:
-    return value.total_seconds() if isinstance(value, timedelta) else float(value)
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("retry", f"expected seconds or a timedelta, got {type(value).__name__}")
+    try:
+        return float(value)
+    except OverflowError:
+        raise ValueProfileError("retry", "a delay beyond 7 days") from None

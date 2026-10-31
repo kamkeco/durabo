@@ -143,6 +143,24 @@ test.describe('python sdk: producers', () => {
       delay_huge_float: field('delay'),
       delay_huge_int: field('delay'),
       minus_zeros_over: field('payload'),
+      // PY-3 (conformance round 8): every other argument check raises the SDK's own error. At
+      // f9ba44e run_at with delay raised a bare ValueError, an unknown option was ignored, and the
+      // others raised AttributeError, TypeError or ValueError, or reached for the database.
+      run_at_and_delay: field('delay'),
+      run_at_and_delay_sync: field('delay'),
+      unknown_option: field('options'),
+      retry_not_a_policy: field('retry'),
+      retry_kind: field('retry.kind'),
+      retry_factor: field('retry.factor'),
+      retry_seconds: field('retry'),
+      headers_not_a_mapping: field('headers'),
+      enqueue_many_item: field('items[0]'),
+      enqueue_many_item_sync: field('items[0]'),
+      result_task_id: field('task_id'),
+      cancel_task_id: field('task_id'),
+      info_task_id_sync: field('task_id'),
+      result_timeout: field('timeout'),
+      result_timeout_sync: field('timeout'),
     });
   });
 

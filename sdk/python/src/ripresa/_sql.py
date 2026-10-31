@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Literal
 
 from ._codec import JSON
-from ._errors import ProtocolMismatch
+from ._errors import ProtocolMismatch, ValueProfileError
 from ._profile import (
     RetryPolicy,
     check_headers,
@@ -119,10 +119,15 @@ def enqueue_options(
     idempotency_key: str | None = None,
     headers: Mapping[str, str] | None = None,
 ) -> dict[str, JSON]:
-    """The ``p_options`` object of ``enqueue``, validated against the value profile."""
+    """The ``p_options`` object of ``enqueue``, validated against the value profile: every refusal
+    is a ``ValueProfileError`` naming the option (PY-3), never a bare ``ValueError`` or ``TypeError``."""
     opts: dict[str, JSON] = {"handler_version": check_int("handler_version", version, 1, 2_147_483_647)}
     if run_at is not None and delay is not None:
-        raise ValueError("pass run_at or delay, not both")
+        raise ValueProfileError("delay", "pass run_at or delay, not both")
+    if retry is not None and not isinstance(retry, RetryPolicy):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("retry", "must be a RetryPolicy")
+    if headers is not None and not isinstance(headers, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("headers", "headers map strings to strings")
     if run_at is not None:
         opts["run_at"] = check_timestamp("run_at", run_at)
     if delay is not None:
