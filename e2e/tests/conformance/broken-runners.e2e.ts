@@ -56,7 +56,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
   {
     defect: 'leaky-undecodable', what: 'quotes a stored value it read in its undecodable_checkpoint diagnostic', scenario: 'codec/malformed-stored-values',
-    reads: /quarantine for t-cp@1: the undecodable_checkpoint diagnostic carries a seeded value \(s3cr3t-cp/,
+    reads: /quarantine for t-cp@2: the undecodable_checkpoint diagnostic carries a seeded value \(s3cr3t-cp/,
   },
   { defect: 'disagreeing-retryable', what: 'sends an error whose retryable contradicts the fail call', scenario: 'retries/non-retryable', reads: /the error says retryable true, the call says false/ },
   { defect: 'explicit-retryable', what: '(control) repeats the retry decision inside the error', scenario: 'retries/non-retryable', passes: true },
