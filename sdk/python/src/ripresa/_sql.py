@@ -10,11 +10,12 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from ._codec import JSON
 from ._errors import ProtocolMismatch, ValueProfileError
 from ._profile import (
+    Deadlines,
     RetryPolicy,
     check_headers,
     check_int,
@@ -118,6 +119,7 @@ def enqueue_options(
     retry: RetryPolicy | None = None,
     idempotency_key: str | None = None,
     headers: Mapping[str, str] | None = None,
+    deadlines: Deadlines | None = None,
 ) -> dict[str, JSON]:
     """The ``p_options`` object of ``enqueue``, validated against the value profile: every refusal
     is a ``ValueProfileError`` naming the option (PY-3), never a bare ``ValueError`` or ``TypeError``."""
@@ -142,6 +144,12 @@ def enqueue_options(
         opts["idempotency_key"] = check_text("idempotency_key", idempotency_key, 512)
     if headers:
         opts["headers"] = check_headers("headers", headers)
+    if deadlines is not None:
+        if not isinstance(deadlines, Deadlines):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueProfileError("deadlines", "must be a Deadlines")
+        found = deadlines.to_json()
+        if found:
+            opts["deadlines"] = cast("dict[str, JSON]", found)
     return opts
 
 

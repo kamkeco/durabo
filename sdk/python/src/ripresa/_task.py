@@ -18,7 +18,7 @@ import psycopg
 
 from ._codec import JSON, decode, encode, handler_types
 from ._errors import TaskCancelled, TaskFailed, ValueProfileError
-from ._profile import RetryPolicy, check_int, check_name
+from ._profile import Deadlines, RetryPolicy, check_int, check_name
 from ._sql import CancelOutcome, TaskInfo, enqueue_options
 
 if TYPE_CHECKING:
@@ -35,7 +35,8 @@ R = TypeVar("R")
 
 
 class EnqueueOptions(TypedDict, total=False):
-    """Options of one enqueue. ``delay`` is in seconds or a timedelta; ``run_at`` must be aware."""
+    """Options of one enqueue. ``delay`` is in seconds or a timedelta; ``run_at`` must be aware;
+    ``deadlines`` are the task's start, run, total and progress deadlines (``Deadlines``)."""
 
     queue: str
     run_at: datetime
@@ -45,6 +46,7 @@ class EnqueueOptions(TypedDict, total=False):
     retry: RetryPolicy
     idempotency_key: str
     headers: Mapping[str, str]
+    deadlines: Deadlines
 
 
 ENQUEUE_OPTIONS = frozenset(EnqueueOptions.__optional_keys__)
@@ -109,6 +111,7 @@ class Task(Generic[P, R]):
             retry=options.get("retry", self.retry),
             idempotency_key=options.get("idempotency_key"),
             headers=options.get("headers"),
+            deadlines=options.get("deadlines"),
         )
         queue = check_name("queue", options.get("queue", self.queue))
         return EnqueueItem(self, queue, encode(payload, "payload"), opts)

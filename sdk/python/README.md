@@ -75,8 +75,13 @@ the engine's answer) and `schema_version`.
 ## Producers
 
 - `await handle.enqueue(payload, *, conn=None, queue=, run_at=, delay=, priority=, max_attempts=,
-  retry=, idempotency_key=, headers=)` returns a `TaskRef` (`task_id`, `created`). With `conn`, the
-  enqueue runs on your psycopg connection, inside your transaction: a rollback removes the task.
+  retry=, idempotency_key=, headers=, deadlines=)` returns a `TaskRef` (`task_id`, `created`). With
+  `conn`, the enqueue runs on your psycopg connection, inside your transaction: a rollback removes
+  the task. An option it doesn't take raises `ValueProfileError`, as every invalid argument does.
+- `deadlines=Deadlines(start=, run=, total=, progress=)`, each in seconds or a timedelta, on the
+  database's clock: `start` from `run_at` to the first claim and `total` from the enqueue fail the
+  task for good; `run` (each attempt) and `progress` (between two checkpoints) fail the attempt as
+  `deadline_exceeded`, which the retry policy may run again. `ctx.spawn` takes it too.
 - `await app.enqueue_many([handle.item(payload, ...), ...], conn=None)`: all or nothing.
 - `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
   `TaskFailed`, `TaskCancelled` or `ResultTimeout`).

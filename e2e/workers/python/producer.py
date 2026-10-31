@@ -115,6 +115,15 @@ async def profile() -> dict[str, Any]:
         "info_task_id_sync": lambda: _sync(lambda: offline.sync.info("not-a-task-id")),
         "result_timeout": lambda: offline.result(uuid.uuid4(), timeout=-1),
         "result_timeout_sync": lambda: _sync(lambda: offline.sync.result(uuid.uuid4(), timeout=math.nan)),
+        # The deadlines option (contract section 5), validated as the engine validates it.
+        "deadline_negative": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(start=-1)),
+        "deadline_nan": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(run=math.nan)),
+        "deadline_text": lambda: task.enqueue({"a": 1}, deadlines=ripresa.Deadlines(total="1")),  # type: ignore[arg-type]
+        "deadline_century": lambda: task.enqueue(
+            {"a": 1}, deadlines=ripresa.Deadlines(progress=timedelta(days=36_501))
+        ),
+        "deadlines_mapping": lambda: task.enqueue({"a": 1}, deadlines={"start_ms": 1}),  # type: ignore[typeddict-item]
+        "deadline_sync": lambda: _sync(lambda: task.sync.enqueue({"a": 1}, deadlines=ripresa.Deadlines(start=-1))),
     }
     out: dict[str, Any] = {}
     for name, make in cases.items():
@@ -364,6 +373,26 @@ async def versions() -> dict[str, Any]:
     return out
 
 
+async def deadlines() -> dict[str, Any]:
+    """The deadlines enqueue option (contract section 5), on a queue no worker serves: through
+    enqueue, enqueue_many and the sync facade, and a task without it. The test reads the rows."""
+    every = ripresa.Deadlines(start=1.5, run=2.0005, total=timedelta(minutes=1), progress=0.25)
+    out: dict[str, Any] = {}
+    out["every"] = str((await add_async.enqueue({"a": 1, "b": 1}, queue="deadlines_nobody", deadlines=every)).task_id)
+    many = await app.enqueue_many(
+        [add_async.item({"a": 2, "b": 2}, queue="deadlines_nobody", deadlines=ripresa.Deadlines(total=10))]
+    )
+    out["total"] = str(many[0].task_id)
+    start = ripresa.Deadlines(start=timedelta(seconds=3))
+    out["start_sync"] = str(add_sync.sync.enqueue({"a": 3, "b": 3}, queue="deadlines_nobody", deadlines=start).task_id)
+    out["none"] = str(
+        (await add_async.enqueue({"a": 4, "b": 4}, queue="deadlines_nobody", deadlines=ripresa.Deadlines())).task_id
+    )
+    await app.close()
+    app.sync.close()
+    return out
+
+
 async def api() -> dict[str, Any]:
     out: dict[str, Any] = {}
     refs = await app.enqueue_many([add_async.item({"a": 1, "b": 2}), add_sync.item({"a": 3, "b": 4})])
@@ -530,6 +559,7 @@ def main() -> int:
         "versions": versions,
         "hooks": hooks,
         "refused_protocol": refused_protocol,
+        "deadlines": deadlines,
     }
     scenario = scenarios[command]
     print(json.dumps(asyncio.run(scenario()), default=str))

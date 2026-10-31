@@ -136,7 +136,7 @@ def spawn_request(task: Task[Any, Any] | str, payload: object, options: Mapping[
     ``enqueue`` encodes it; one given by its name sends ``queue`` only when the caller names one (the
     engine's default is the caller's queue) and handler version 1 unless the caller gives another
     (rule 4)."""
-    known = {"queue", "run_at", "delay", "priority", "max_attempts", "retry", "idempotency_key", "headers"}
+    known = {"queue", "run_at", "delay", "priority", "max_attempts", "retry", "idempotency_key", "headers", "deadlines"}
     if isinstance(task, str):
         known.add("handler_version")
     unknown = sorted(set(options) - known)
@@ -166,6 +166,7 @@ def spawn_request(task: Task[Any, Any] | str, payload: object, options: Mapping[
         retry=retry,
         idempotency_key=options.get("idempotency_key"),
         headers=options.get("headers"),
+        deadlines=options.get("deadlines"),
     )
     if defined is not None:
         opts["queue"] = check_name("queue", options.get("queue", defined.queue))

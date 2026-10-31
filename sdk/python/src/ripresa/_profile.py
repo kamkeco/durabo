@@ -210,6 +210,31 @@ def check_json(field: str, value: Any, max_bytes: int = MAX_JSON_BYTES) -> None:
 
 
 @dataclass(frozen=True)
+class Deadlines:
+    """A task's deadlines (core contract, section 5, enqueue's ``deadlines``), each in seconds or a
+    timedelta, on the database's clock; a fraction of a millisecond rounds up. ``start`` runs from
+    the task's ``run_at`` to its first claim and ``total`` from its enqueue to its end: past either
+    the task fails for good. ``run`` bounds each attempt and ``progress`` the time between two of
+    an attempt's checkpoints: past either the attempt fails, as ``deadline_exceeded``, and the retry
+    policy may run the task again. None (the default) sets no such deadline."""
+
+    start: float | timedelta | None = None
+    run: float | timedelta | None = None
+    total: float | timedelta | None = None
+    progress: float | timedelta | None = None
+
+    def to_json(self, field: str = "deadlines") -> dict[str, int]:
+        """The engine's ``deadlines`` object: ``start_ms``, ``run_ms``, ``total_ms``, ``progress_ms``
+        for those set, each 0 to 100 years (``ValueProfileError`` naming it otherwise)."""
+        out: dict[str, int] = {}
+        for name in ("start", "run", "total", "progress"):
+            value: float | timedelta | None = getattr(self, name)
+            if value is not None:
+                out[f"{name}_ms"] = duration_ms(f"{field}.{name}", value)
+        return out
+
+
+@dataclass(frozen=True)
 class RetryPolicy:
     """How long to wait before each retry. Maps to the engine's retry policy JSON.
 

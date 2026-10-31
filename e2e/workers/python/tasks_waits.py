@@ -320,3 +320,12 @@ async def race_refuses_e06(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
             call.close()  # never awaited
     refused["quick"] = await ctx.step("quick", lambda: "ran")
     return refused
+
+
+@app.task("spawn_deadlines", queue="waits")
+async def spawn_deadlines(ctx: Context, p: dict[str, Any]) -> str:
+    """Spawns a kid with deadlines (the enqueue option, contract section 5) on a queue no worker
+    serves, so its start deadline stays on its row, and returns its id."""
+    deadlines = ripresa.Deadlines(start=1.5, run=2.0005, total=60, progress=0.25)
+    child = await ctx.spawn(kid, {"n": 1}, queue="deadlines_nobody", deadlines=deadlines)
+    return str(child.task_id)
