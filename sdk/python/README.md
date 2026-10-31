@@ -380,7 +380,16 @@ listener_dsn=None)`:
   only exists on Linux). The renewal connection is also bounded client-side by the watchdog. The
   listener has no statement timeout (it sits idle between calls) but TCP keepalives (10 s, then
   every 5 s, 3 probes), a 30 s TCP user timeout, a 5 s client-side timeout on each call, and its
-  health ping every 10 s; it runs READ COMMITTED whatever the role's or database's default.
+  health ping every 10 s.
+- **READ COMMITTED on the SDK's own connections:** every connection the SDK opens for its engine
+  calls (the producer pools, the worker's pool, the transaction pools, the renewal connection, the
+  listener and `migrate()`'s session) sets `default_transaction_isolation = read committed` at
+  connection start, after your DSN's own options, so it wins over the DSN's, the role's and the
+  database's defaults: engine calls are single-statement transactions, and a stronger level only
+  adds serialization retries (core contract, section 6, item 21). Your own connection keeps your
+  level: the producer API with `conn=`, and a transactional step's `connection` (whose driver
+  setting the step gives back as it found it). A transactional step's level is its `isolation`
+  option, stated in its `BEGIN`.
 
 ## Logging
 

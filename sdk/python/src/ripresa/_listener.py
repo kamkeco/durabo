@@ -36,7 +36,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from ._conn import PROTOCOL, log
+from ._conn import PROTOCOL, READ_COMMITTED, log
 from ._dberrors import no_answer_code
 from ._failure import describe
 from ._hello import CLIENT, HELLO
@@ -83,7 +83,7 @@ def listener_kwargs(dsn: str) -> dict[str, Any]:
     item 4), keepalives and a TCP user timeout, autocommit. The startup options win over a role's or
     a database's default, and these come after the DSN's, so they win over those too."""
     given = conninfo_to_dict(dsn)
-    setting = "-c default_transaction_isolation=read\\ committed -c statement_timeout=0"
+    setting = f"{READ_COMMITTED} -c statement_timeout=0"
     options = f"{given['options']} {setting}" if given.get("options") else setting
     kwargs: dict[str, Any] = {
         "autocommit": True,

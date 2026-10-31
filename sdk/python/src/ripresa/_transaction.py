@@ -239,8 +239,10 @@ class _Hold:
                                self.run.task_id, self.name, describe(error))  # fmt: skip
 
     async def _restore(self) -> None:
+        """Gives the connection its own isolation setting back, ``None`` (the session's default)
+        included: an application's connection keeps its level after the step (Python round 12)."""
         conn = self.conn
-        if self._previous is None or self._previous == self.level or conn.closed:
+        if self._previous == self.level or conn.closed:
             return
         if conn.info.transaction_status == TransactionStatus.IDLE:
             await conn.set_isolation_level(self._previous)
@@ -301,7 +303,7 @@ class _HoldSync:
 
     def _restore(self) -> None:
         conn = self.conn
-        if self._previous is None or self._previous == self.level or conn.closed:
+        if self._previous == self.level or conn.closed:
             return
         if conn.info.transaction_status == TransactionStatus.IDLE:
             conn.isolation_level = self._previous

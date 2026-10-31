@@ -5,6 +5,12 @@ statement timeout, so a partitioned process notices quickly instead of waiting f
 TCP retransmission timeout (15 minutes on Linux). For workers they derive from the lease: all of
 them are shorter than ``lease / 3``, where libpq allows it (its connect timeout can't go below 2 s
 and keepalive settings are whole seconds; the renewal connection is also bounded client-side).
+
+Every connection the SDK opens for its own engine calls also runs at READ COMMITTED, whatever the
+role's, the database's or the DSN's own default (core contract, section 6, item 21): the producers'
+pools, the worker's pool, the transaction pools (whose steps state their own level in ``BEGIN``),
+the renewal connection and the migration client's session here, the listener in ``_listener``. A
+connection the application lends (``conn=``, a transactional step's ``connection``) keeps its own.
 """
 
 from __future__ import annotations
@@ -59,10 +65,21 @@ class Limits:
         )
 
 
+READ_COMMITTED = "-c default_transaction_isolation=read\\ committed"
+"""The startup option that makes a session's transactions READ COMMITTED (section 6, item 21)."""
+
+
 def connect_kwargs(dsn: str, limits: Limits, application_name: str) -> dict[str, Any]:
-    """Keyword arguments for psycopg's connect, merged over what ``dsn`` already says."""
+    """Keyword arguments for psycopg's connect, merged over what ``dsn`` already says. The startup
+    options come after the DSN's own, so they win over those, and over a role's or a database's
+    defaults: READ COMMITTED (engine calls are single-statement transactions, designed for it; a
+    stronger level only adds 40001 retries, and share locks with their MultiXacts in flow control),
+    the statement timeout and the idle-in-transaction timeout."""
     given = conninfo_to_dict(dsn)
-    settings = f"-c statement_timeout={limits.statement_ms} -c idle_in_transaction_session_timeout={max(limits.statement_ms * 4, 10_000)}"
+    idle_ms = max(limits.statement_ms * 4, 10_000)
+    settings = (
+        f"{READ_COMMITTED} -c statement_timeout={limits.statement_ms} -c idle_in_transaction_session_timeout={idle_ms}"
+    )
     options = f"{given['options']} {settings}" if given.get("options") else settings
     kwargs: dict[str, Any] = {
         "connect_timeout": max(2, math.ceil(limits.connect)),
