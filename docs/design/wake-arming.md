@@ -582,7 +582,9 @@ the pass after it.
 3. **Take a task.** Before a task's handler starts, give up every key: call `wake_release` with
    every shard that holds one, armed shards in `p_armed` and covered ones in `p_covered` (a
    sentinel's handover happens inside), and record them as holding none. A release sent beside
-   the claim (step 5) gives up its shard, and the handler waits for its answer too. The back-offs
+   the claim (step 5) gives up its shard, and the handler waits for its answer too; this release
+   then gives up the keys that one didn't, after its answer, since a session runs one call at a
+   time (Python round 10). The back-offs
    and flags stay. Then run it, and claim everything (but the shards on the give-up back-off)
    while a slot is free. The claimed tasks hold their slots, and their leases are renewed, from
    the claim on; their handlers start once the release has answered, so a release behind a
@@ -628,9 +630,11 @@ the pass after it.
      (`wake_release` `s` alone: a sentinel unlocks, then hands over), whatever the claim returns
      (the give-up row included). The two go in either order or at once: sent together, the
      release on the listener and the claim on the pool, the wake-up costs the slower round trip
-     instead of both in series, and the claim may answer first. The model checks every order (`WakeArmingParallel`; `WakeArmingClaimFirst`, the claim
-     first). A task the claim took waits for the release (step 3); when the claim went first and
-     took one, step 3's release, with every key, gives up `s`'s too. A claim that took nothing:
+     instead of both in series, and the claim may answer first. The model checks every order
+     (`WakeArmingParallel`; `WakeArmingClaimFirst`, the claim first). A task the claim took waits
+     for the release (step 3), and step 3's release gives up the keys that the release sent beside
+     the claim didn't: every key, `s`'s included, when the claim went first and none was sent. A
+     claim that took nothing:
      release `s`, then `wake_arm` `s` (step 2), without claiming again. Every other shard keeps
      its key: releasing them too would let a handover on one shard release this worker's arm on
      another, whose handover releases another worker's arm on the first, forever
@@ -656,7 +660,8 @@ the pass after it.
    Taking the arm of a shard doesn't settle its debt: its covered workers may serve work this
    worker can't claim (2). With no listener connected the debts wait for the next session. In
    poll-only mode (step 9) there is none: the debts are paid from the pool, once the old backends
-   have ended (step 8's bounded wait), with the same back-off until a call answers (round 10).
+   have ended (step 8's bounded wait), and any failure there, refused or unanswered, backs off as
+   `retry` until a call answers, since there's no session to close (round 10).
    `wake_handover` takes no key, and its NOTIFY is the same from any session.
 7. **Stop,** first thing in the shutdown, before any pool closes and before the handlers' grace,
    once the claim loop is quiet (review 5's S8): it starts no new listener call, and the call in
@@ -666,8 +671,10 @@ the pass after it.
      most 1 s, so the shutdown isn't held up; past that, log that they aren't sent, and the covered
      workers find their work at their poll. Send them on the listener if one is connected, and
      otherwise (lost, or poll-only mode) from the pool. One try: a stopping worker doesn't retry;
-   - then `wake_release` every shard that holds a key (a failure is only logged: the session ends
-     next);
+   - then `wake_release` every shard that holds a key. A release that fails goes through step 8,
+     as anywhere else, and only its log line is extra: the reconnect step 8 schedules never comes,
+     and the handovers it leaves owed are left to the covered workers' poll, since the stop has
+     made its one try;
    - then close the listener.
 8. **Errors.** A call is *refused* when its error carries an SQLSTATE outside classes `58` (system
    error) and `XX` (internal error), which count as no answer whatever their severity (STATUS,
