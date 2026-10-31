@@ -1,10 +1,11 @@
 -- Flow control in claim, enqueue and put_queue (contract: "Flow control (E09)"; 750_flow.sql).
 
 -- A key's limit, created by the first claim of one of its tasks, with the queue's per-key settings:
--- its id; 0 when the queue no longer limits keys; NULL when another transaction is creating it or
--- changing the queue's limits, and the claim leaves the task for later. Never waits: both advisory
--- locks are tried, so only one transaction at a time can be inserting the row, and put_queue, which
--- takes the queue's lock exclusively, waits for creators to finish.
+-- its id; 0 when the queue no longer limits keys; NULL when another transaction is creating it, or
+-- one of the queue's key limits, or changing the queue's limits, and the claim leaves the task for
+-- later. Never waits: both advisory locks and the queue's row are tried, so only one transaction at
+-- a time can be inserting the row, and put_queue, which takes the queue's lock exclusively, waits
+-- for creators to finish.
 create function ripresa.flow_new_key(p_queue text, p_key text, p_now timestamptz) returns bigint
 language plpgsql
 as $$
@@ -16,11 +17,22 @@ begin
      or not pg_try_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_queue || E'\n' || p_key)) then
     return null;
   end if;
-  -- The queue's settings after the locks: a change committed since the claim read them shows here,
-  -- or under REPEATABLE READ and SERIALIZABLE raises 40001. FOR SHARE, since FOR KEY SHARE would
-  -- return the version the snapshot has: put_queue's update changes no key. put_queue, the only
+  -- The queue's settings after the locks, written, with nothing changed, rather than only read
+  -- (contract section 3, "Snapshots"). Under REPEATABLE READ and SERIALIZABLE the write raises
+  -- 40001 if put_queue changed the row since this snapshot, so the key's limit never takes settings
+  -- put_queue replaced (FOR KEY SHARE would return them, since put_queue's update changes no key).
+  -- And put_queue, which locks the row before it changes the queue's key limits from its own
+  -- snapshot, raises 40001 if that snapshot predates this limit, which it couldn't see and would
+  -- leave at the old settings. So a queue's key limits are made one at a time: a claim that finds
+  -- the row held leaves its task for later, as while put_queue runs. put_queue, the only other
   -- writer of the row, holds the queue's flow lock while it does, so this never waits.
-  select * into v_queue from ripresa.queues as q where q.name = p_queue for share;
+  update ripresa.queues as q set name = q.name
+  where q.ctid = (select q2.ctid from ripresa.queues as q2 where q2.name = p_queue
+                  for no key update skip locked)
+  returning q.* into v_queue;
+  if not found then
+    return null;
+  end if;
   if v_queue.max_running_per_key is null then
     return 0;
   end if;

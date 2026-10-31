@@ -212,6 +212,36 @@ test.describe('flow decisions and snapshots', () => {
     expect(seen).toEqual(want);
   });
 
+  test("a put_queue whose snapshot predates a key's limit a claim made changes that limit too", async ({ db }) => {
+    // put_queue changes every key limit it sees; one a claim made after put_queue's snapshot, and
+    // before put_queue got the queue's flow lock, it couldn't see, and left at the old settings.
+    const admin = await Engine.open(db);
+    const worker = await Engine.open(db);
+    const seen: Record<string, unknown> = {};
+    const want: Record<string, unknown> = {};
+    let n = 0;
+    for (const level of ['read committed', 'repeatable read', 'serializable']) {
+      const queue = `p${++n}`;
+      await admin.putQueue(queue, { max_running_per_key: 3 });
+      await enqueueKeyed(admin, 3, 'k', queue);
+      const { first } = await staleThenRetried(
+        admin,
+        level,
+        async () => {
+          // A worker's claim makes key k's limit, with the settings before the change.
+          await worker.query('begin isolation level read committed');
+          expect(await worker.claim(queue, { limit: 1, leaseMs: 3_600_000 })).toHaveLength(1);
+          await worker.query('commit');
+        },
+        () => admin.putQueue(queue, { max_running_per_key: 1 }),
+      );
+      const more = (await worker.claim(queue, { limit: 10, leaseMs: 3_600_000 })).filter((r) => r.task_id !== null).length;
+      seen[level] = { first, more, ...(await keyUse(admin, 'k', queue)) };
+      want[level] = { first: level === 'read committed' ? 'ok' : '40001', more: 0, inUse: 1, held: 2, owed: 0, max: 1 };
+    }
+    expect(seen).toEqual(want);
+  });
+
   test("a key's limit a claim creates takes the per-key settings as committed, not as its snapshot has them", async ({ db }) => {
     const a = await Engine.open(db);
     const admin = await Engine.open(db);
