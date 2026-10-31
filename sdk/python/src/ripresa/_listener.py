@@ -76,6 +76,10 @@ class ListenerSilent(Exception):
     """The listener's health ping never came back: a silent connection, or one behind a pooler."""
 
 
+class _Halted(Exception):
+    """The worker is stopping: ``connect`` starts no further call (section 7, step 7, S8)."""
+
+
 def listener_kwargs(dsn: str) -> dict[str, Any]:
     """The listener session's connection settings (section 7, "The listener session"), merged over
     what ``dsn`` says: READ COMMITTED and no statement timeout whatever the role's, the database's or
@@ -163,6 +167,7 @@ class Listener:
         self.ping_rtt: float | None = None
         self._usage_warned: float | None = None  # the last queue_usage warning: kept across sessions
         self._stopping = False  # step 7 has begun: a loss schedules no reconnect
+        self.halt: Callable[[], bool] = lambda: False  # the worker is stopping: connect starts no call (S8)
 
     # -- shards ------------------------------------------------------------------------------------
 
@@ -215,7 +220,10 @@ class Listener:
         channel and on its ping channel, and clears every key, flag and back-off. The owed handovers
         stay. Then the worker claims everything. A ``hello`` the database refuses (``RP002``) raises
         ``ProtocolMismatch``, the session dropped, and the worker stops: no reconnecting, no polling
-        on (PY11-B2)."""
+        on (PY11-B2). Once the worker is stopping (``halt``), it starts no further call: the session
+        is dropped, nothing having been armed on it, and it returns False (S8)."""
+        if self.halt():
+            return False
         try:
             # Each host of the DSN gets its connect timeout (5 s); this bounds them all.
             conn = await asyncio.wait_for(psycopg.AsyncConnection.connect(self.dsn, **self.kwargs), CALL_TIMEOUT * 4)
@@ -227,7 +235,9 @@ class Listener:
             shard.key, shard.backoff, shard.delay, shard.due = None, None, 0.0, None
             shard.work = shard.handover = False
         try:
+            self._halted()
             await self._call(HELLO, (PROTOCOL, Jsonb(CLIENT)))  # hello first on every session (PYA-B1)
+            self._halted()
             # Its PID and start time first, on its own session: a session always sees its own row
             # in pg_stat_activity, whatever its role and the pool's. The PID is pg_backend_pid(), the
             # server's: the notifications' filter and step 8 need it, and behind a session pooler the
@@ -237,9 +247,12 @@ class Listener:
             started = int(own["started"])
             self.pid, self.started = int(own["pid"]), started
             for channel in [*self.shards, self.ping_channel]:
+                self._halted()
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
         except Exception as exc:  # noqa: BLE001 - nothing was armed yet: drop it and try again later
             await self._drop()
+            if isinstance(exc, _Halted):
+                return False
             refused = mismatch(exc)
             if refused is not None:
                 raise refused from None
@@ -254,9 +267,13 @@ class Listener:
             "listening for wake-ups on %s, backend pid %d (started %d)",
             ",".join(sorted(self.shards, key=_shard_number)), self.pid, started,
         )  # fmt: skip
-        if not self._seen_checked:
+        if not self._seen_checked and not self.halt():
             await self._check_seen()
         return True
+
+    def _halted(self) -> None:
+        if self.halt():
+            raise _Halted
 
     async def _check_seen(self) -> None:
         """Once, at the first session: whether the pool sees this session's start time. A pool whose

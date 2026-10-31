@@ -487,9 +487,12 @@ class Worker:
         time. A shard sleeps on its key until a notification, its back-off or the safety poll (the
         poll interval, or ``tick``'s next due time if sooner) ends the wait. A freed slot, or the
         safety poll, claims everything. Without a listener (it couldn't connect, or it was lost),
-        the loop polls, and connects again meanwhile (step 8)."""
+        the loop polls, and connects again meanwhile (step 8). Once a stop is asked for, no new
+        listener call starts (step 7, S8): the stop is checked again after every awaited call, the
+        listener's or the pool's, before the next one, and ``connect`` checks it between its own."""
         assert self._wake is not None
-        if await lst.resolve(self.queues):
+        lst.halt = lambda: self._stopping
+        if not self._stopping and await lst.resolve(self.queues) and not self._stopping:
             await self._listen(lst)  # step 1
         todo: set[str] | None = None  # the shards to claim now; None claims every one, back-offs included
         after_work: set[str] = set()  # claimed right after a 'work' answer: nothing found backs off
@@ -515,8 +518,11 @@ class Worker:
             if lst.lost is not None:
                 await lst.lose(lst.lost, "its connection")
             reconnect = lst.conn is None and not lst.disabled and time.monotonic() >= lst.reconnect_at
-            if reconnect and (lst.shards or await lst.resolve(self.queues)) and await self._listen(lst):
+            resolved: bool = reconnect and not self._stopping and bool(lst.shards or await lst.resolve(self.queues))
+            if resolved and not self._stopping and await self._listen(lst):
                 todo = everything()  # step 1
+            if self._stopping:
+                break  # quiet before step 7 (S8): no claim and no listener call after the stop
             free = self.concurrency - len(self._running)
             if free <= 0:
                 # Every slot busy: a notification meanwhile only sets its flag. The owed handovers
@@ -527,6 +533,8 @@ class Worker:
                 if releasing:
                     await lst.release(sorted(releasing))
                     releasing = set()
+                    if self._stopping:
+                        break
                 due = lst.debt_due()
                 await self._wait(None if due is None else max(0.0, due - time.monotonic()))
                 if self._stopping:
@@ -604,16 +612,25 @@ class Worker:
                 # listener call starts once the stop is asked for, and the call in flight has been
                 # awaited, within its deadline, before the shutdown pays the debts and releases.
                 break
-            # Nothing left to claim now.
+            # Nothing left to claim now. Each call below may outlast a stop asked for meanwhile (a
+            # tick, the health ping, a payment, a check): the stop is checked after each (S8).
             polled = time.monotonic() >= poll_at
             if polled:
                 poll_at = time.monotonic() + await self._idle_tick()
+                if self._stopping:
+                    break
             if lst.conn is not None:
                 await lst.health()
+                if self._stopping:
+                    break
             await lst.pay()  # step 6: on the session, or from the pool in poll-only mode
+            if self._stopping:
+                break
             if lst.conn is not None and to_check:
                 for channel, state in (await lst.check(sorted(to_check))).items():
                     self._wake_state(lst, channel, state, todo, after_work)
+                if self._stopping:
+                    break
             if lst.conn is not None:
                 idle = lst.idle(exclude=set(giveup_due))
                 if idle:
@@ -621,7 +638,7 @@ class Worker:
                         self._wake_state(lst, channel, state, todo, after_work)
                 elif polled and not to_check:
                     await lst.round_trip()
-            if todo:
+            if todo or self._stopping:
                 continue
             # Step 4: wait for a flag that counts, a back-off, the safety poll or a freed slot.
             dues = [poll_at, lst.next_due(), min(giveup_due.values(), default=None), lst.owed_due(), lst.ping_due()]
