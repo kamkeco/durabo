@@ -158,3 +158,40 @@ A per-patch read for 1.1, `patch_status(queue, task, id, rolled_out_at)`, would 
 - *Version bumps only:* every change would need a deployment that keeps the old version running until its tasks drain. Patches are for small changes in place; versions (sections 2.5 and 2.6) for large ones.
 
 **Costs.** One `replay_outline` per attempt above epoch 1, two index probes, sent with the first page of checkpoints; one `patched` call per change id per run that takes it, an index probe and an insert.
+
+### 2.2 Step identity
+
+**Decision: the global seq with the kind and name checked meets E11's purpose, more strictly than a sequence per name, and nothing changes in the engine or the SDKs.** The conformance suite gains Absurd's case and two more (section 2.8), and E11's scope line should say what Ripresa does (an open question for the coordinator, who owns the epic).
+
+- Absurd builds a step's identity as a string, the name plus an automatic occurrence suffix (`x`, `x#2`, ...), so a user's step named `x#2` takes the identity of the second `x`: `x`, `x`, `x#2` returned `[1, 2, 2]` ([evidence](../../research/astra/evidence.md), item 5). pgtask keys a step by name and occurrence, with occurrence 0 by default, so `x` three times returns `[1, 1, 1]` ([pgtask report](../../research/pgtask-report.md#absurds-other-findings-re-run)).
+- Ripresa's identity is `(task, run, seq)`: a run's third durable call is seq 2 whatever it is called, and its kind and name are checked there, never used to find it. No string is built from a name, so no name can collide with another: `x`, `x`, `x#2` are seqs 0, 1 and 2 and return `[1, 2, 3]`. `flow.e2e.ts:170` shows it with `x`, `x`, a sleep, `x`.
+- A sequence per name (`x`#1, `x`#2, `y`#1) would avoid suffix collisions too, but it would accept a reorder of differently named steps (`a; b` becoming `b; a` matches by name and occurrence), and E11's first Done-when line requires a reorder to be caught. The global seq catches reorders, renames and removals alike.
+- Concurrent calls reserve their seq synchronously in program order (section 6 item 11), so `asyncio.gather` over steps numbers them the same way on every replay.
+- Explicit keys are section 6 item 20's idempotency keys, `<task_id>:<seq>:<name>` (with `r<run>` from the second run), stable across attempts and distinct for every call. A user key that replaced the position as the identity isn't offered: two calls could then share an identity, which is the collision E11 rules out, and a reorder couldn't be detected.
+
+### 2.3 Nondeterminism detection's diff
+
+**Decision: the quarantine reason is exactly `{"type": "nondeterminism", "message", "seq", "replayed": {"kind", "name"}, "recorded": {"kind", "name"}}`, in every SDK.**
+
+| Member | Meaning |
+|---|---|
+| `seq` | the first seq at which the run and its history disagree |
+| `replayed` | what the code did there: the durable call's `kind` and `name`; `{"kind": "return"}` (no `name`) for a handler that returned while recorded checkpoints remain; `{"kind": "patch", "name": <id>}` for a patch the engine answered `conflict` |
+| `recorded` | the `kind` and `name` of the checkpoint the history holds at `seq` |
+| `message` | the SDK's text, at most 4,000 characters, which may name kinds, names, seqs and a failure's class, never a value |
+
+- *A divergence within one kind and name* (E06 rule 3's child-wait checks: another mode, count, index or child; a recorded timeout for a call without one; a recorded step failure whose class the code can't rebuild; a record found holding another outcome than the run acted on, E08 rule 10): `replayed` and `recorded` are equal, and `message` says which check failed without the values compared ("the recorded child wait has another mode or other children than the call").
+- *Nothing else, by section 6 item 18:* no values, payloads or results, and no other member. Python records `recorded.note` (`_run.py:342`) and `recorded.error.module` and `.type` (`_run.py:697`) today; its E11 round moves both into the message. Conformance compares `type`, `seq`, `replayed` and `recorded`, never the message.
+- *A replay that ends early,* where the handler returns with recorded checkpoints left: `seq` is the lowest recorded seq at or above the run's next seq, `recorded` that checkpoint's kind and name, `replayed` `{"kind": "return"}`. The task is quarantined, not completed (decided). A handler that raises with history left isn't nondeterminism: the attempt fails and its retries replay again, since a failure may be transient. The offline replay reports it as `raised` (section 2.4).
+
+**What an operator sees.** `ripresa tasks list --state quarantined` already shows the error's type. `ripresa tasks show` prints the error as JSON today (`cli/src/commands/tasks.ts:161`); E11's CLI round renders a nondeterminism reason from its members:
+
+```
+state:     quarantined: nondeterminism
+diverged:  at seq 4 the code ran step 'charge-cents'; the history has step 'charge'
+           The deployed code doesn't replay this task's history. Deploy code that does
+           (ctx.patched around the change, or the old version's handler), then
+           `ripresa tasks resume <id>`, or cancel it with `ripresa tasks cancel <id>`.
+```
+
+An early return reads `at seq 7 the handler returned; the history has step 'notify'`. `--json` keeps the object as stored. The version inventory counts quarantined tasks per version (section 2.5), and `task_detail` gains the run's patches (names, up to 20, with a count), since a patch is part of what a replay decides.
