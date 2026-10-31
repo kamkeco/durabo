@@ -953,3 +953,44 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 ### Retention fixed when a task finishes, in 0.1
 
 0.1 keeps today's layout, finished tasks and their history in the same tables as live ones, with retention's final semantics (design: [upgrades-and-history](upgrades-and-history.md), C): every final transition stores the task's `expire_at`, `finished_at` plus its queue's `retention_ms` at that moment, `resume` clears it, and `retention` deletes a task once its `expire_at` has passed, keep rules allowing (section 8, **Retention**; invariant I9). A change of a queue's retention applies to the tasks that finish afterwards, and a deleted task's key stays reserved for the task's own retention after it goes. The beta's history layout (design, B) keeps finished tasks in partitions by that same `expire_at`, and comes as a migration from 0.1 through this section's loop, so nothing a 0.1 install stored changes meaning. Not in 0.1: the other policies of the design's C (`occurrence_retention_ms`, `idempotency_retention_ms`, `unreceived_messages`) and partitions.
+
+## Changing workflow code (E11)
+
+**Draft** (E11's design round 1, for review; nothing in this section is built yet). Design and alternatives: [versioning](versioning.md); decisions: [ADR 0011](../../adr/0011-changing-workflow-code.md). Files `850`–`899`. When it's built, `RP004` joins section 1's table, `patched` and `replay_outline` section 5, and the reads "Operator reads (E19)".
+
+### Patches
+
+A patch is a change id a run records, outside the operations' numbering: it never takes a `seq`. It is a row of `ripresa.checkpoints` with kind `patch`, the id as `name`, the value `{"seq": <k>}`, and a negative `seq` (−1 for the run's first patch, −2 for the next, at most 1,000 a run), so `checkpoints()`, which returns `seq > p_after_seq` with `p_after_seq` at least −1, never returns one. `continue_as_new` deletes a run's patches with its checkpoints; `resume` keeps them.
+
+| Function | Returns |
+|---|---|
+| `patched(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text)` | `(status text, seq int, kind text, name text)`, lease-owned and fenced like `put_checkpoint`. `p_seq` (0–2,147,483,647) is the seq the run's next durable call would take; `p_name` follows the queue-name rule, and names starting `ripresa:` are the SDK's. In this order: `lease_lost`; `exists` (`seq` is the one the run recorded the id with; a stored value that isn't `{"seq": <int>}` quarantines the task with `corrupt_checkpoint` instead, `quarantined`); `conflict` (the run holds a checkpoint at `p_seq` or later: `seq`, `kind` and `name` are the lowest one's, and nothing is written); `stored`. `RP003` (CONSTRAINT `max_task_patches`) for a run's 1,001st patch. It ends no attempt, so a repeat gets `exists` |
+| `replay_outline(p_task_id uuid)` | `(last_seq int, patches text[])`: the run's highest `seq` of 0 or more (−1 when none) and its patches' names in the order taken. Read without a lease (worker, observer) |
+
+What an SDK does for `ctx.patched(id)`:
+
+1. Check `id` (the name rule; the `ripresa:` prefix is refused) before anything; an invalid one is the SDK's value-profile error. Refuse it inside a step's function, and in an attempt a refused call spent (section 6 item 19 (b)), as every durable call.
+2. Before the handler runs, at every attempt above epoch 1, read `replay_outline` with the first page of checkpoints; at epoch 1 `last_seq` is −1 and there are no patches. `ctx.patched` answers from it, synchronously.
+3. With `k` the number of seqs the run has reserved: answer what this attempt answered for `id` before, if it did; else true if `patches` holds `id`; else false if `k <= last_seq`; else true, and record `id` with `k` (rule 4). The first call of an id decides for the run; later calls record nothing.
+4. A taken patch's record is written through the ordered flush of survived step failures (section 6 item 15): before the next durable call looks its `seq` up, and before any outcome. `stored` and `exists` are success; `conflict` is nondeterminism (item 14), with `replayed` `{"kind": "patch", "name": <id>}`; `quarantined` stops the attempt as an engine-made quarantine; `RP003` is the bound error (`task_bound`, bound `patches`); a refusal or no answer follows item 19, raised by the call whose lookup flushed it.
+5. Retiring a patch is deleting the call and its old branch, once no live task can still take the old path. Ids are never reused.
+
+### Nondeterminism's reason
+
+Every quarantine an SDK makes for nondeterminism (section 6 item 14) stores exactly `{"type": "nondeterminism", "message", "seq", "replayed": {"kind", "name"}, "recorded": {"kind", "name"}}`: `seq` the first seq at which run and history disagree, `recorded` the checkpoint there, `replayed` what the code did, `{"kind": "return"}` (no `name`) for a handler that returned with recorded checkpoints left. A divergence within one kind and name (E06 rule 3's checks, a failure the code can't rebuild, E08 rule 10) has equal `replayed` and `recorded`, and the message says which check failed. No other member, and no value anywhere (item 18).
+
+### Encodings
+
+A value an SDK stores for the application (a payload, a result, a step's or transaction's value inside its envelope, a message, a continued payload) is plain JSON in the SDK's documented mapping, or a codec envelope at its top level: exactly `{"$codec": "<name>/<version>", "data": <JSON>}`, `<name>/<version>` following the queue-name rule. A plain value whose top level is an object with a `$codec` member is written as `{"$codec": "plain/1", "data": <value>}`. Error objects are always plain. An SDK that reads an envelope whose codec it doesn't have, or an object with a `$codec` member that isn't an envelope, quarantines the task as `undecodable_checkpoint`, naming the codec id and the payload or `seq`, never the data. The engine stores and checks JSON (section 4) and never reads an envelope.
+
+### Versions and drains
+
+| Function | Returns |
+|---|---|
+| `drain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `draining` or `already_draining`. Administrator; options `on_behalf_of`, `reason`; audited (`drain_version`) |
+| `undrain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `undrained` or `not_draining`. Administrator; audited (`undrain_version`) |
+| `drain_status(p_queue text, p_task text, p_version int)` | `jsonb`: `{"state": "draining" \| "settling" \| "empty" \| "not_draining", "live", "capped", "waiting_for", "schedules", "drained_at", "settled_at"}`. Administrator. It advances the drain's bookkeeping: a mark (a new xid, taken after reading the drain as committed), a horizon (the next xid, once no backend of the database has an xmin at or before the mark) and the settle (once no backend's xid and no prepared transaction of the database is older than the horizon); `empty` once settled and a count finds no live task of the version |
+| `version_inventory(p_queue text default null, p_live_ms int default 30000, p_after jsonb default null, p_limit int default 100)` | `jsonb`, by routing key: each key's live tasks per state (`ready`, `scheduled`, `sleeping`, `held`, `waiting`, `running`, `quarantined`, each to 1,000), the oldest, the live workers that register it, `stranded`, and its drain. Observer and administrator; the rules of "Operator reads (E19)" |
+| `export_page(p_filter jsonb, p_after jsonb default null, p_limit int default 100)` | `setof jsonb`: export format 1's lines (versioning.md, section 2.4), the last a `page` line with `next`. Observer only; writes nothing |
+
+`RP004` (version drained): `enqueue`, `enqueue_many`, `spawn` and a schedule's occurrence of a drained `(queue, task, version)`, and `continue_as_new` into a drained version, given or kept, raise it with nothing written. A repeated idempotency key still returns its task. The schedules job quarantines a schedule whose occurrence meets it. SDKs map it to their drained error (stored type `version_drained`, not retryable); on the application's own connection, inside its transaction, they raise it without retrying. A drain applies to the enqueues whose snapshot sees it; its report waits for the others.
