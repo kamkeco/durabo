@@ -443,7 +443,35 @@ The model `specs/VersionDrain.tla` (Part 3) checks the barrier at both isolation
 
 **Decision: the encoding is recorded per value, in the value: a stored value an SDK encodes is either plain JSON, in the SDK's documented mapping, or a codec envelope `{"$codec": "<name>/<version>", "data": <JSON>}` at its top level.** That covers payloads, results, step and transaction values (inside the engine's `{"ok"}` envelope), messages and continued payloads alike. A plain value whose top level is an object with a `$codec` member is written as `{"$codec": "plain/1", "data": <value>}`, so it is never mistaken for an envelope. Error objects stay plain: diagnostics read their `type` and `message`.
 
-- **Meeting an encoding it doesn't know** (a `$codec` id it has no codec for, or an envelope that isn't exactly those two members): a payload or recorded value quarantines the task as `undecodable_checkpoint`, one task at a time, the reason naming the codec id and where it was (the payload, or the seq), never the data. A result a producer reads raises the SDK's codec error. The offline replay reports `undecodable` with the id.
+- **The codec id** has a grammar of its own (round 1 borrowed the queue-name rule, which has no `/`, so `plain/1` failed it: Astra's S1). It is `<name>/<version>`. `name` is 1 to 63 characters of lowercase letters, digits, `.`, `_` and `-`, starting with a letter or digit. `version` is a decimal integer from 1 to 999,999,999 without a leading zero. As a pattern that is `^[a-z0-9][a-z0-9._-]{0,62}/[1-9][0-9]{0,8}$`, at most 73 bytes. An id is compared byte for byte, so `Plain/1` is malformed rather than another spelling of `plain/1`.
+- **`plain/1` is required** in every SDK, reader and writer. Its `data` is the value itself, unwrapped once: the reader returns `data` and doesn't look inside it for another envelope, even when `data` is itself an object with a `$codec` member. A writer escapes exactly the plain values whose top level is an object with a `$codec` member, whatever that member holds, and writes every other plain value bare. A reader accepts an escaped value either way.
+- **Reading a top-level object with a `$codec` member**, in this order:
+  1. *malformed envelope*: not exactly the two members `$codec` and `data`;
+  2. *malformed codec id*: `$codec` isn't a string matching the grammar;
+  3. `plain/1`: `data`, unwrapped once;
+  4. an id the SDK has a codec for: `data` decoded by it;
+  5. otherwise *unknown codec*.
+
+  The engine stores `jsonb`, whose objects have no duplicate keys, so a reader never meets one.
+- **Meeting an encoding it can't read** (malformed or unknown): a payload or recorded value quarantines the task as `undecodable_checkpoint`, one task at a time. The reason says which of the three it was, and where (the payload, or the seq). It names an unknown codec's id. It names a malformed one only by its kind and length in bytes, since a malformed id may hold anything. It never names the data. A result a producer reads raises the SDK's codec error, and the offline replay reports `undecodable` the same way.
+- **Cross-language vectors**, a file of stored values with what a reader makes of each, and plain values with what a writer stores (`conformance/vectors/codec-envelopes.json`). E11's Python round adds it, and the Python SDK and TypeScript's 1.1 round both run it:
+
+  | Stored value | Reader's outcome |
+  |---|---|
+  | `{"a": 1}`, `"$codec"`, `[{"$codec": "zz/9", "data": 1}]` | plain, as stored (only a top-level object can be an envelope) |
+  | `{"$codec": "plain/1", "data": {"a": 1}}` | plain `{"a": 1}` |
+  | `{"$codec": "plain/1", "data": {"$codec": "zz/9", "data": "x"}}` | plain `{"$codec": "zz/9", "data": "x"}`: an escaped object that looks like an envelope, unwrapped once |
+  | `{"$codec": "plain/1", "data": {"$codec": "plain/1", "data": 1}}` | plain `{"$codec": "plain/1", "data": 1}` |
+  | `{"$codec": "plain/1", "data": null}` | plain `null` |
+  | `{"$codec": "zz/9", "data": "s3cr3t"}` | unknown codec `zz/9` |
+  | `{"$codec": "Plain/1", ...}`, `"plain"`, `"plain/01"`, `"plain/0"`, `"a/1/2"`, `"a/1000000000"`, a name of 64 characters, `"pl ain/1"`, `7`, `null` as the id (each with `"data": 1`) | malformed codec id |
+  | `{"$codec": "plain/1"}`, `{"$codec": "plain/1", "data": 1, "x": 2}`, `{"$codec": "zz/9", "data": 1, "key": "k1"}` | malformed envelope (E20's key id belongs inside `data`) |
+
+  | Plain value | Writer stores |
+  |---|---|
+  | `{"$codec": "anything"}` | `{"$codec": "plain/1", "data": {"$codec": "anything"}}` |
+  | `{"$codec": "plain/1", "data": 1}` (the application's own object) | `{"$codec": "plain/1", "data": {"$codec": "plain/1", "data": 1}}` |
+  | `{"a": {"$codec": "x"}}`, `[1]`, `"s"`, `null` | as given |
 - **What 1.0 needs:** the reader's rule and the writer's escaping in the Python SDK, although its only codec writes plain JSON, so that a 1.0 worker detects a value a later codec wrote instead of handing its envelope to the handler as a plain dict. The codec hook (E20's encryption, whose envelope carries its key id inside `data`, and compression) comes with E20.
 - **Changing a codec safely:** deploy readers that know the old and the new codec to every worker, then switch writers. Values keep the codec they were written with, so one task can hold both, and an old decoder stays until no live task and no retained history holds its values (the inventory's oldest live task and the queues' retention bound that).
 - **The plain mapping** is Python's `_codec.py` (JSON types, tuples as arrays, pydantic models, dataclasses, enums by value, datetimes, dates and UUIDs as ISO strings, sets refused), decoded by the handler's declared types. It is part of the SDK's semver interface: a 1.x SDK reads what any 1.x SDK wrote. A change of the user's own types (a renamed pydantic field) is a code change, made with a patch or a version; a value the new type refuses is undecodable, never misread.
@@ -505,6 +533,7 @@ GPT-6 Astra's review of round 1 (`.empryo/rv_e11_design_astra1.md`) and where ea
 | B1, the drain's horizon | a real allocation barrier, `ripresa.xact_barrier` (section 2.6), shared with E17: a new xid as the horizon, taken after the snapshot step by a transaction that held none; backends' xids read before prepared transactions'; `drain_status` at READ COMMITTED on a primary, holding no xid when it starts; VersionDrain with the SQL's horizon and the variants `SnapshotXmax`, `PreparedFirst` and `OwnXid`; probe P3 |
 | B2, `patched`'s guard and a stale snapshot | the Snapshots rule's restriction (section 2.1): `patched` refuses REPEATABLE READ and SERIALIZABLE (`25000`), locks the task row in one statement and reads in later ones at READ COMMITTED; every writer of a checkpoint at seq ≥ 0 locks the task row first (all eight in `main` checked, none doesn't); the witness row and a uniqueness mechanism weighed with their hot-path cost; `specs/PatchGuard.tla`; tests at READ COMMITTED, REPEATABLE READ and SERIALIZABLE with `progress_ms` unset |
 | B3, a coherent export per task | one snapshot per task (section 2.4): a cursor inside a task carries its snapshot's SHA-256 and a continuation under another snapshot is refused (`25000`); the CLI reads pages in REPEATABLE READ READ ONLY transactions committed at task boundaries, holds a task's lines until its `end` line and restarts a task whose continuation fails; the `end` line's counts checked by the replay; `--snapshot whole` for one point in time; the validation protocol weighed and rejected; tests for a patch between pages, `continue_as_new` and retention |
+| S1, the codec id's grammar | its own grammar and bound (section 2.7: `^[a-z0-9][a-z0-9._-]{0,62}/[1-9][0-9]{0,8}$`, 73 bytes), `plain/1` required and unwrapped once, the reader's order (malformed envelope, malformed id, `plain/1`, known, unknown), cross-language vectors for an escaped envelope look-alike, malformed ids and an unknown id |
 
 ## Part 3: models and probes
 
