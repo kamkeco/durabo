@@ -574,7 +574,7 @@ the pass after it.
      2 minutes, and `listener_dsn`'s role should be the pool's role, or one the pool's role can see
      and signal (`pg_signal_backend`). A check that fails is made again at the next session.
 2. **Arm.** When claims return nothing and a slot is free, call `wake_arm` with the shards that hold
-   neither a key nor a back-off (the give-up row's included), and the claimable set. Record each
+   neither a key nor a back-off (a give-up back-off included), and the claimable set. Record each
    row's `key`, then per shard:
    - `armed` or `covered`: sleep on it (its back-off ends);
    - `work`: claim the shard (the recheck);
@@ -586,7 +586,7 @@ the pass after it.
    the claim (step 5) gives up its shard, and the handler waits for its answer too; this release
    then gives up the keys that one didn't, after its answer, since a session runs one call at a
    time (Python round 10). The back-offs
-   and flags stay. Then run it, and claim everything (but the shards on the give-up back-off)
+   and flags stay. Then run it, and claim everything (but the shards on their give-up back-off)
    while a slot is free. The claimed tasks hold their slots, and their leases are renewed, from
    the claim on; their handlers start once the release has answered, so a release behind a
    blackhole delays them by up to its deadline (5 s), the cost of releasing before the handler. A
@@ -642,10 +642,10 @@ the pass after it.
      (`WakeArmingShardsReleaseAll`);
    - a `locked` or `retry` back-off of `s`: claim `s`;
    - a shard's give-up back-off, at its due time: claim the shard;
-   - a freed slot: claim everything, the shards on the give-up back-off included (a freed slot ends
-     that wait early, without resetting its delay: STATUS, "The give-up backoff");
+   - a freed slot: claim everything, the shards on their give-up back-off included (a freed slot
+     ends that wait early, without resetting their delays: Claims);
    - the safety poll (0.8 to 1.2 times the SDK's poll interval, or `tick`'s `next_due_at` if
-     sooner, as step 4 set it): claim everything, the shards on the give-up back-off included
+     sooner, as step 4 set it): claim everything, the shards on their give-up back-off included
      (without resetting their delays), and make the listener's
      round trip: `wake_check` the shards that hold a key (as after a back-off: `locked` backs off
      again, `work` claims, `empty` sleeps); then `wake_arm` the shards with neither a key nor a
