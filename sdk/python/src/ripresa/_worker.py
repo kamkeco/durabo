@@ -499,7 +499,7 @@ class Worker:
                     failing = await self._claim_failed(exc, failing)
                     todo = None
                     continue
-                todo = set()
+                todo = set[str]()
                 if got.slots:
                     try:
                         await lst.release(lst.holding())  # step 3: before a task runs, every key goes
@@ -520,7 +520,7 @@ class Worker:
                     # Those shards are claimed again after the back-off, keeping their keys; no wake_arm.
                     giveup = min(max(0.01, giveup * 2), 1.0)
                     giveup_at = time.monotonic() + giveup
-                    giveup_wait |= gave
+                    giveup_wait.update(gave)
                 elif claimed_shards & giveup_run:
                     giveup = 0.0  # a round that claimed them again had no give-up
                 giveup_run = (giveup_run - claimed_shards) | gave
@@ -570,8 +570,9 @@ class Worker:
                 todo.add(channel)
             todo.update(lst.ended_back_offs(now))
             if giveup_at is not None and now >= giveup_at:
-                todo |= giveup_wait
-                giveup_wait, giveup_at = set[str](), None
+                todo = todo | giveup_wait
+                giveup_wait.clear()
+                giveup_at = None
             if self._wake.is_set() or now >= poll_at or _ALL in todo:
                 todo = None  # a freed slot, or the safety poll: claim everything
 

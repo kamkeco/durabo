@@ -609,6 +609,7 @@ async def _attempt(
 ) -> JSON:
     begun = committing = False
     plain: JSON = None
+    stored: JSON = None  # set before the transaction commits
     try:
         if owned:
             await greet(conn)  # hello first on the pool's connections; a lent one's is in _check (PYA-B1)
@@ -734,6 +735,7 @@ def _attempt_sync(
 ) -> JSON:
     begun = committing = False
     plain: JSON = None
+    stored: JSON = None  # set before the transaction commits
     try:
         if owned:
             greet_sync(conn)

@@ -874,7 +874,10 @@ class Context(_Base):
         final, suspending the run meanwhile, like a sleep: their outcomes in the order given, each
         recorded once, as of then. ``timeout`` returns ``TimedOut`` when it passes first, and the
         children that aren't final are cancelled unless ``cancel_on_timeout`` is False."""
-        return self._waiting("all", "ctx.wait_all", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+        return cast(
+            "Coroutine[Any, Any, AllDone[R] | TimedOut]",
+            self._waiting("all", "ctx.wait_all", children, name, timeout, cancel_on_timeout),
+        )
 
     @overload
     def wait_first(
@@ -902,7 +905,10 @@ class Context(_Base):
         """Waits until the first of the children is final: its outcome and its index in
         ``children``, recorded once, so a replay gets the same winner whatever the others do later.
         See ``wait_all``."""
-        return self._waiting("first", "ctx.wait_first", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+        return cast(
+            "Coroutine[Any, Any, FirstDone[R] | TimedOut]",
+            self._waiting("first", "ctx.wait_first", children, name, timeout, cancel_on_timeout),
+        )
 
     def _waiting(
         self,
@@ -911,7 +917,7 @@ class Context(_Base):
         children: Sequence[Child[Any]],
         name: str,
         timeout: float | timedelta | None,
-        cancel: bool,
+        cancel: object,
     ) -> Coroutine[Any, Any, AllDone[Any] | FirstDone[Any] | TimedOut]:
         self._outside_step(what)
         ids = child_ids(children)
@@ -1218,7 +1224,9 @@ class SyncContext(_Base):
         cancel_on_timeout: bool = True,
     ) -> AllDone[R] | TimedOut:
         """Waits until every child is final; see ``Context.wait_all``."""
-        return self._waiting("all", "ctx.wait_all", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+        return cast(
+            "AllDone[R] | TimedOut", self._waiting("all", "ctx.wait_all", children, name, timeout, cancel_on_timeout)
+        )
 
     @overload
     def wait_first(
@@ -1244,7 +1252,10 @@ class SyncContext(_Base):
         cancel_on_timeout: bool = True,
     ) -> FirstDone[R] | TimedOut:
         """Waits until the first child is final; see ``Context.wait_first``."""
-        return self._waiting("first", "ctx.wait_first", children, name, timeout, cancel_on_timeout)  # type: ignore[return-value]
+        return cast(
+            "FirstDone[R] | TimedOut",
+            self._waiting("first", "ctx.wait_first", children, name, timeout, cancel_on_timeout),
+        )
 
     def _waiting(
         self,
@@ -1253,7 +1264,7 @@ class SyncContext(_Base):
         children: Sequence[Child[Any]],
         name: str,
         timeout: float | timedelta | None,
-        cancel: bool,
+        cancel: object,
     ) -> AllDone[Any] | FirstDone[Any] | TimedOut:
         self._outside_step(what)
         ids = child_ids(children)

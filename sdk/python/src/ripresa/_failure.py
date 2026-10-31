@@ -177,7 +177,7 @@ def database_error(exc: BaseException) -> dict[str, JSON] | None:
             text = primary if isinstance(primary, str) and primary else type(exc).__name__
         else:
             return None
-        if not isinstance(code, str) or _SQLSTATE.fullmatch(code) is None or not isinstance(text, str):
+        if not isinstance(code, str) or _SQLSTATE.fullmatch(code) is None:
             return None
     except BaseException:  # noqa: BLE001 - an error object that can't be read is stored as any other
         return None

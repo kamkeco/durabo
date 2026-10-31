@@ -229,8 +229,7 @@ def child_ids(children: object) -> list[uuid.UUID]:
     for i, child in enumerate(found):
         if not isinstance(child, Child):
             raise ValueProfileError(f"children[{i}]", "must be a child ctx.spawn returned")
-        spawned: Child[Any] = child
-        ids.append(spawned.task_id)
+        ids.append(child.task_id)
     if len(set(ids)) != len(ids):
         raise ValueProfileError("children", "must not name a task twice")
     return ids
@@ -240,7 +239,7 @@ def child_ids(children: object) -> list[uuid.UUID]:
 
 
 def _exactly(value: JSON, keys: frozenset[str]) -> dict[str, JSON] | None:
-    if isinstance(value, dict) and set(cast("dict[str, JSON]", value)) == keys:
+    if isinstance(value, dict) and frozenset(cast("dict[str, JSON]", value)) == keys:
         return cast("dict[str, JSON]", value)
     return None
 
