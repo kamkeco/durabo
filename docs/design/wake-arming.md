@@ -470,7 +470,7 @@ it with this round's changes); the times below are its defaults.
 9); the health ping's send time, the last one's and the last round trip; when the last
 `queue_usage` warning was logged, kept across sessions (step 9); the reconnect back-off,
 its delay and due time; whether the worker is in poll-only mode; the old listener backends (PID,
-start time, and when each was lost) whose end the owed handovers wait for, and the owed
+`started`, and when each was lost) whose end the owed handovers wait for, and the owed
 handovers' back-off (steps 6 and 8). Per shard: the key it holds (none, `arm` or `cover`); a
 back-off (none, `retry` or `locked`, with its current delay and due time); its give-up back-off
 (whether its last claim gave up, its delay and its due time: Claims); two flags, *work* (a
@@ -687,8 +687,8 @@ the pass after it.
      `wake_check` (a `25000` or a `22023`, say); a `wake_release` that fails in any way, refusals
      included (review 5's A4); no SQLSTATE, one of class `58` or `XX`, a broken connection, the
      deadline. Close the listener (drop the socket). Owe a handover on every shard this session
-     may have been the sentinel of: those holding `arm`, and those passed in `p_armed` to a
-     `wake_release` that failed, or to a `wake_arm` that didn't answer. A release can't be
+     may have been the sentinel of: those holding `arm`, those passed in `p_armed` to a
+     `wake_release` that failed, and those passed to a `wake_arm` that didn't answer. A release can't be
      trusted to have unlocked: one refused before its body runs (`42501` after a revoke, `42883`)
      unlocks nothing, so its shards stay possibly armed until the old backend has ended (below).
      A refused `wake_arm` or `wake_check` adds no debt of its own: an error gives back every key
