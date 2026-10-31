@@ -71,8 +71,7 @@ Some scenarios leave a history field out of the golden while a decision is pendi
 
 ## Later slices
 
-- Runners for the Python SDK (once `ws/python-sdk` reaches `main`) and the TypeScript SDK (`ws/typescript-sdk`): a line each in `runners.json`.
-- E06 in the SDK runners: the instructions `spawn`, `send`, `receive`, `wait` and `continue_as_new`, which the SQL reference runner maps, for both SDKs' E06 rounds (round 7).
+- The Python SDK's runner (`e2e/workers/python/conformance.py`): a line in `runners.json`, beside the TypeScript SDK's, which maps every instruction, E06's included.
 - E08: `transaction` (transactional steps). Traces already mark calls whose transaction rolled back (normalization.md, rule 11).
 - E11: `patch` (patches and versioned handlers).
 - E07: poll-only mode and the SDK listener (T26): a runner option, and a fault that drops notifications.

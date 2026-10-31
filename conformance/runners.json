@@ -5,6 +5,28 @@
       "description": "The SQL reference runner: a worker calling the ripresa_v1 functions directly, with no SDK",
       "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
       "reference": true
+    },
+    {
+      "name": "typescript",
+      "description": "The TypeScript SDK's runner: the scenarios on the SDK's public API, a worker of sdk/typescript",
+      "command": ["node", "e2e/workers/typescript/conformance.ts"],
+      "reference": false,
+      "requires": "sdk/typescript/node_modules/pg/package.json",
+      "sdk": "sdk/typescript/package.json",
+      "known": {
+        "codec/malformed-stored-values": {
+          "id": "TS-1",
+          "problem": "t-frac: state is \"succeeded\", expected \"quarantined\""
+        },
+        "codec/size-bound": {
+          "id": "TS-2",
+          "problem": "t-step-over: error.type is \"NonRetryableError\", expected \"value_profile\""
+        },
+        "codec/results-out-of-profile": {
+          "id": "TS-2, TS-3",
+          "problem": "t-step: error.type is \"NonRetryableError\", expected \"value_profile\""
+        }
+      }
     }
   ]
 }

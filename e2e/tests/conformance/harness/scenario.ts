@@ -65,6 +65,16 @@ export interface RunnerSpec {
   reference: boolean;
   /** A path that must exist for the runner to be available (its SDK), relative to the root. */
   requires?: string;
+  /** The SDK's package file (package.json, pyproject.toml), relative to the root: its version. */
+  sdk?: string;
+  /**
+   * Scenarios the SDK fails, each with its discrepancy's id and a problem the run must report: the
+   * SDK's bug, reported, which the runner doesn't paper over. The test passes while the scenario
+   * fails that way, and fails once it passes, so the entry goes when the SDK is fixed.
+   */
+  known?: Record<string, { id: string; problem: string }>;
+  /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
+  pending?: Record<string, string>;
 }
 
 const schema = parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;

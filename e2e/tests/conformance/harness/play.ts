@@ -422,7 +422,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     // A deterministic gate on a call the runner makes on its own schedule, such as a renewal (review F6).
     hold_call: async (a) => {
       const app = `conformance-${String(a.runner ?? 'A')}`;
-      recording.holdCall(app, String(a.call));
+      recording.holdCall(app, String(a.call), a.every === true);
       if (a.wait === false) return; // armed for whenever the call comes
       const deadline = Date.now() + (waitMs(a));
       while (!recording.holding(app)) {

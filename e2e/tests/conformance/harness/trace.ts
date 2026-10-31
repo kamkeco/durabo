@@ -21,7 +21,8 @@ const OPTION_ARGS = new Set(['p_options', 'p_info']);
 function withoutNulls(value: Json): Json {
   if (value === null) return obj([]);
   if (!isObject(value)) return value;
-  return obj(Object.entries(value).filter(([, v]) => v !== null));
+  // A deadline that is null is no deadline (contract section 2), as absent: `deadlines` drops them too.
+  return obj(Object.entries(value).filter(([, v]) => v !== null).map(([k, v]) => [k, k === 'deadlines' && isObject(v) ? withoutNulls(v) : v]));
 }
 
 /**
@@ -38,6 +39,16 @@ function withoutDefaults(fn: string, value: Json, callerQueue: string | undefine
     || ((fn === 'enqueue' || fn === 'spawn') && k === 'handler_version' && v instanceof Num && canonicalNumber(v.text) === '1')
     || (fn === 'spawn' && k === 'queue' && callerQueue !== undefined && v === callerQueue);
   return obj(Object.entries(value).filter(([k, v]) => !isDefault(k, v)));
+}
+
+/**
+ * An option's `run_at` is an instant, and compares as one (rule 6): written as ripresa.iso() writes
+ * it, however the SDK wrote it (`2029-12-31T23:59:59Z` from the scenario, `...59.000Z` from a Date).
+ */
+function instantsCanonical(fn: string, value: Json): Json {
+  if (!isObject(value) || (fn !== 'enqueue' && fn !== 'spawn') || typeof value.run_at !== 'string') return value;
+  const at = isoMicros(value.run_at);
+  return at === undefined ? value : obj(Object.entries(value).map(([k, v]) => [k, k === 'run_at' ? at : v]));
 }
 
 /** Arguments that depend on the worker, not the scenario (rule 6). */
@@ -212,7 +223,7 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         // the contract stores it as JSON null (and an option object as {}).
         if (text === null && arg.type !== 'jsonb' && arg.type !== 'json') continue;
         let value = typed(arg.type, text, ctx, leases);
-        if (OPTION_ARGS.has(name)) value = withoutDefaults(fn, withoutNulls(value), callerQueue);
+        if (OPTION_ARGS.has(name)) value = instantsCanonical(fn, withoutDefaults(fn, withoutNulls(value), callerQueue));
         if (name === 'p_error' || name === 'p_reason') value = normalizeError(value, ctx.knownErrors);
         if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value, ctx.knownErrors);
         args.push([name.replace(/^p_/, ''), value]);
@@ -398,8 +409,9 @@ export function auditCalls(
       }
       for (const error of diagnostics) {
         if (!SDK_ERROR_TYPES.includes(String(error.type))) continue;
-        const extra = Object.keys(error).filter((x) => !['type', 'message', 'retryable', 'seq', 'kind', 'name'].includes(x));
-        if (extra.length > 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic has fields beyond operation metadata: ${extra.join(', ')}`);
+        // Fields beyond type, message and retryability are the SDK's own (its class, a stack trace,
+        // the operations a nondeterminism names): allowed (coordinator's decisions, "Step failures
+        // replay exactly" and "SDK logs"), but no value may be in them, which the checks below read.
         const said = canonical(error);
         let quoted = false;
         for (const secret of secrets.get(task) ?? []) {

@@ -122,7 +122,9 @@ The points, in the order an attempt passes them; each says what has committed wh
 | `before_fail`, `after_fail` | the same around `fail`, the error already sanitized and encoded | after: the failure and its retry decision |
 | `attempt_ended` | last, once per attempt, whatever ended it, with `outcome` (`completed`, `failed`, `suspended`, `lease_lost`, `cancelled`, `released`, `quarantined`, `aborted`) | every call of the attempt has been answered or abandoned; the SDK sends nothing more for it |
 
-A runner maps these onto the kill points above, `attempt_ended` onto `handler_done`, and reports nothing for points with `replayed: true`. Until both SDKs offer the observer (E14's next slice), only the SQL reference runner can pass the suite.
+A runner maps these onto the kill points above, `attempt_ended` onto `handler_done`, and reports nothing for points with `replayed: true`.
+
+Neither SDK offers the observer yet (the coordinator's decision has the SDKs implement it). Until the TypeScript SDK does, its runner stands in for it from outside the SDK (`e2e/workers/typescript/conformance-observer.ts`): it wraps the `query` method of the SDK's own node-postgres `Client`, in the runner's process, so it sees each `ripresa_v1` call the SDK makes on its main thread with its arguments and its answer. It holds a call before it is sent for the `before_*` points and its answer before the SDK reads it for the `after_*` ones; `after_claim` is held before the first call of the attempt or its handler's start, whichever comes first, so the claim's other tasks and the renewals go on; `attempt_ended` is the answer that ended the attempt, or the SDK's log line when it gave the attempt up without a call (a lost lease it noticed itself, a claim dropped unrun). Unlike the observer, a hold there doesn't end when the lease is lost: the held call goes out when the suite continues it, and the engine's fence answers it. The stand-in goes when the SDK has the observer.
 
 ## Versioning
 

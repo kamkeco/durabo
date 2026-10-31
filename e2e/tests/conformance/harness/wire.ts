@@ -681,7 +681,7 @@ export class RecordingProxy {
   readonly #server: net.Server;
   readonly #connections = new Set<Connection>();
   readonly #lostReplies: Array<{ app: string; fn: string }> = [];
-  readonly #holds: Array<{ app: string; fn: string; conn?: Connection }> = [];
+  readonly #holds: Array<{ app: string; fn: string; conn?: Connection; every?: boolean }> = [];
   #next = 0;
   #port = 0;
 
@@ -722,9 +722,11 @@ export class RecordingProxy {
   /**
    * Arms a hold (review F6, a deterministic stale-renew gate): the next `fn` call from application
    * `app` waits at the proxy, unsent, with everything after it on its connection, until released.
+   * With `every`, so does the first such call on each of its other connections: a call that hangs
+   * hangs again when the runner gives up on it and sends it on a new connection.
    */
-  holdCall(app: string, fn: string): void {
-    this.#holds.push({ app, fn });
+  holdCall(app: string, fn: string, every = false): void {
+    this.#holds.push({ app, fn, ...(every ? { every } : {}) });
   }
 
   /** Whether `sql`, about to be sent on `conn`, is a call an armed hold catches; if so it is held. */
@@ -733,6 +735,7 @@ export class RecordingProxy {
     const hold = this.#holds.find((h) => h.conn === undefined && h.app === conn.app && callPattern(h.fn).test(sql));
     if (hold === undefined) return false;
     hold.conn = conn;
+    if (hold.every === true) this.#holds.push({ app: hold.app, fn: hold.fn, every: true }); // armed for the next connection
     return true;
   }
 

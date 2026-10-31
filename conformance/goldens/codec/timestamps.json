@@ -19,7 +19,7 @@
       "checkpoints": [],
       "effects": [],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{"run_at":"2030-01-01T02:00:00+02:00"},"payload":null,"queue":"q","task":"job"},"result":"created"}
+        {"call":"enqueue","args":{"options":{"run_at":"2030-01-01T00:00:00.000000Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-offset@1"},
@@ -45,7 +45,7 @@
       "checkpoints": [],
       "effects": [],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{"run_at":"1970-01-01T00:00:00Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
+        {"call":"enqueue","args":{"options":{"run_at":"1970-01-01T00:00:00.000000Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-epoch@1"},
@@ -67,7 +67,7 @@
       "checkpoints": [],
       "effects": [],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{"run_at":"9999-12-31T00:00:00Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
+        {"call":"enqueue","args":{"options":{"run_at":"9999-12-31T00:00:00.000000Z"},"payload":null,"queue":"q","task":"job"},"result":"created"}
       ],
       "worker_calls": []
     },

@@ -22,14 +22,23 @@ const runners = loadRunners().filter((r) => r.requires === undefined || existsSy
 
 for (const runner of runners) {
   for (const scenario of scenarios) {
-    if (scenario.pending !== undefined && !PENDING) continue;
-    const suffix = scenario.pending === undefined ? '' : ` (pending: ${scenario.pending.waits_for})`;
+    // Pending for everyone (the scenario's own `pending`), or for this runner's SDK (runners.json).
+    const pending = scenario.pending?.waits_for ?? runner.pending?.[scenario.id];
+    if (pending !== undefined && !PENDING) continue;
+    const known = runner.known?.[scenario.id];
+    const suffix = pending !== undefined ? ` (pending: ${pending})` : known !== undefined ? ` (known: ${known.id})` : '';
     test(`conformance ${runner.name}: ${scenario.id}${suffix}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
       const out = CATALOG_OPT_OUTS[scenario.id];
       if (out !== undefined) invariants.optOut(out.why, out.ids);
       const result = await play(scenario, { db, procs, network, clock }, { runner });
       const update = UPDATE && runner.reference && result.problems.length === 0;
       const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update })];
+      if (known !== undefined && pending === undefined) {
+        // A discrepancy reported against the SDK (runners.json, "known"): it must still show, and
+        // once it doesn't, the entry goes.
+        expect(problems.join('\n\n'), `${known.id} no longer shows in ${scenario.id}: remove it from conformance/runners.json`).toContain(known.problem);
+        return;
+      }
       expect(problems.join('\n\n')).toBe('');
     });
   }

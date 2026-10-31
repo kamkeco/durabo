@@ -216,7 +216,8 @@ export function durationMs(value: unknown, path: string): number {
 /** A step or wait name, checked before the operation takes a sequence number: UTF-8 without NUL, 1 to 255 bytes. */
 export function operationName(value: unknown, path: string): string {
   const bytes = typeof value === 'string' ? Buffer.byteLength(value, 'utf8') : 0;
-  if (typeof value !== 'string' || bytes < 1 || bytes > 255 || value.includes('\u0000') || !value.isWellFormed()) {
+  // A lone surrogate is a code point of category Cs to a u-mode regex (String#isWellFormed is ES2024, past the SDK's lib).
+  if (typeof value !== 'string' || bytes < 1 || bytes > 255 || value.includes('\u0000') || /\p{Cs}/u.test(value)) {
     throw new ValueProfileError(`${path}: must be UTF-8 text without NUL, 1 to 255 bytes`);
   }
   return value;

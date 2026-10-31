@@ -34,7 +34,7 @@
       "checkpoints": [],
       "effects": [],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{"deadlines":{"start_ms":null}},"payload":null,"queue":"idle","task":"job"},"result":"created"}
+        {"call":"enqueue","args":{"options":{"deadlines":{}},"payload":null,"queue":"idle","task":"job"},"result":"created"}
       ],
       "worker_calls": []
     },

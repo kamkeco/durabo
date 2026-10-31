@@ -19,7 +19,7 @@
       "checkpoints": [],
       "effects": [],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{"run_at":"2029-12-31T23:59:59Z"},"payload":{},"queue":"q","task":"job"},"result":"created"}
+        {"call":"enqueue","args":{"options":{"run_at":"2029-12-31T23:59:59.000000Z"},"payload":{},"queue":"q","task":"job"},"result":"created"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
