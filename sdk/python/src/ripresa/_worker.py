@@ -493,6 +493,8 @@ class Worker:
                     releasing = set()
                 due = lst.debt_due()
                 await self._wait(None if due is None else max(0.0, due - time.monotonic()))
+                if self._stopping:
+                    break  # quiet before step 7, which pays and releases: no new listener call (S8)
                 await lst.pay()
                 todo = None
                 continue
@@ -521,7 +523,8 @@ class Worker:
                 todo = set[str]()
                 if got.slots:
                     try:
-                        await lst.release(lst.holding())  # step 3: before a task runs, every key goes
+                        if not self._stopping:  # at stop no new listener call starts: step 7 releases (S8)
+                            await lst.release(lst.holding())  # step 3: before a task runs, every key goes
                     finally:
                         self._start(got.slots)
                 # The give-up back-off: a shard's delay resets when the round got to it and had no
@@ -560,6 +563,11 @@ class Worker:
                     todo = everything()  # step 3: claim everything while a slot is free
                     if todo:
                         continue
+            if self._stopping:
+                # Section 7, step 7 (S8): the claim loop is quiet before the final release. No new
+                # listener call starts once the stop is asked for, and the call in flight has been
+                # awaited, within its deadline, before the shutdown pays the debts and releases.
+                break
             # Nothing left to claim now.
             polled = time.monotonic() >= poll_at
             if polled:

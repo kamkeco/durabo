@@ -455,6 +455,90 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     expect(worker.output()).not.toMatch(/the worker's pool can't see the listener's session|the listener couldn't start|Traceback/);
   });
 
+  // Section 7, step 7 (S8; STATUS, "Section 7, both reviews of wake arming round 5"): at stop the
+  // claim loop goes quiet before the final release: no new listener call starts, and the call in
+  // flight is awaited. The stop comes here while a safety poll's claim is held up (2 s): once it
+  // answers, having found nothing, the shard whose arm the worker holds would be checked. Each
+  // wake_* call is logged with the database's time: after the stop, only the final wake_release.
+  // Before, the pass went on after the claim, and a wake_check came after the stop was asked for.
+  test('a stop asked for during a claim: the claim loop starts no listener call after it, and the final release is the only one', { timeout: 90_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await db.query('create table public.listener_calls (fn text not null, at timestamptz not null default clock_timestamp())');
+    for (const fn of ['wake_arm', 'wake_check']) {
+      await renameFunction(db, fn, `${fn}_real`);
+      await db.query(
+        `create function ripresa_v1.${fn}(p_channels text[], p_work jsonb) returns table (channel text, ${fn === 'wake_arm' ? 'key text, ' : ''}state text)
+         language plpgsql as $$ begin
+           insert into public.listener_calls (fn) values ('${fn}');
+           return query select * from ripresa_v1.${fn}_real(p_channels, p_work);
+         end $$`,
+      );
+    }
+    await renameFunction(db, 'wake_release', 'wake_release_real');
+    await db.query(
+      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+       language plpgsql as $$ begin
+         insert into public.listener_calls (fn) values ('wake_release');
+         return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+       end $$`,
+    );
+    await db.query('create table public.slow_claims (slow boolean)');
+    const sig = await db.one<{ args: string; result: string }>(
+      "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+    );
+    const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]).join(', ');
+    await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unslowed`);
+    await db.query(
+      `create function ripresa_v1.claim(${sig.args}) returns ${sig.result} language plpgsql as $$
+       begin
+         if exists (select 1 from public.slow_claims) then perform pg_sleep(2); end if;
+         return query select * from ripresa_v1.claim_unslowed(${names});
+       end $$`,
+    );
+    const worker = await python.worker(['--queues', q!.queue, '--poll', '1', '--lease', '10', '--concurrency', '2', '--debug']);
+    await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+    await db.query('insert into public.slow_claims values (true)');
+    await waitUntil(
+      async () => ((await db.one<{ n: number }>("select count(*)::int as n from pg_stat_activity where wait_event = 'PgSleep' and query like '%ripresa_v1.claim(%'")).n > 0 ? true : undefined),
+      'a safety poll claim held up',
+      { timeoutMs: 20_000, intervalMs: 20 },
+    );
+    const asked = (await db.one<{ at: Date }>('select clock_timestamp() as at')).at;
+    worker.signal('SIGTERM');
+    expect((await worker.waitForExit({ timeoutMs: 30_000 })).code).toBe(0);
+    const after = await db.query<{ fn: string }>('select fn from public.listener_calls where at > $1 order by at', [asked]);
+    expect(after.map((c) => c.fn)).toEqual(['wake_release']);
+  });
+
+  // Section 7, step 8 (STATUS, "Section 7, both reviews of wake arming round 5"; C2): a refused
+  // wake_arm loses the session but adds no debt of its own, since an error gives back every key it
+  // took; the arms the session already held stay owed. The worker holds the arm of both shards; a
+  // notification on the second, with no work behind it, makes it claim that shard, release its key
+  // and arm it alone, which the engine refuses (22023). The next session pays the first shard's
+  // handover only. Before, the refused arm's shard was owed too.
+  test('a refused wake_arm loses the session and adds no debt of its own: only the arms the session held are owed', { timeout: 90_000 }, async ({ db, python }) => {
+    const [one, two] = await onShards(db, 2);
+    await renameFunction(db, 'wake_arm', 'wake_arm_real');
+    await db.query(
+      `create function ripresa_v1.wake_arm(p_channels text[], p_work jsonb) returns table (channel text, key text, state text)
+       language plpgsql as $$ begin
+         if p_channels = array['${two!.channel}'] then
+           raise exception 'the test refuses this arm' using errcode = '22023';
+         end if;
+         return query select * from ripresa_v1.wake_arm_real(p_channels, p_work);
+       end $$`,
+    );
+    const worker = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE]);
+    const pid = await listenerPid(worker);
+    await holds(db, pid, `arm ${one!.shard}`, 'the worker');
+    await holds(db, pid, `arm ${two!.shard}`, 'the worker');
+    const mark = worker.cursor;
+    await db.query('select pg_notify($1, $2)', [two!.channel, '']);
+    await worker.waitForLine(/the listener is lost \(wake_arm: .*22023/, { after: mark, timeoutMs: 20_000 });
+    const sent = await worker.waitForLine(/owed handovers sent on (\S+) \(/, { after: mark, timeoutMs: 20_000 });
+    expect(sent.match[1]).toBe(one!.channel);
+  });
+
   // Review 10, L6: a failed claim waited out its back-off in the wait that also ends at the
   // listener's event, which only step 5 clears, after a claim succeeds. With the event set (the
   // listener's session lost, here), every pass made one failing claim and logged one warning, with

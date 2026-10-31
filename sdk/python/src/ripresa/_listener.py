@@ -371,8 +371,12 @@ class Listener:
         handover) and returns each channel's state."""
         try:
             rows = await self._call(WAKE_ARM, (channels, Jsonb(self.work)))
-        except Exception as exc:  # noqa: BLE001 - step 8: it may have armed any of them
-            await self.lose(exc, "wake_arm", unanswered=channels)
+        except Exception as exc:  # noqa: BLE001 - step 8: the session is lost either way
+            # Unanswered, it may have armed any of them: each is owed. Refused, it gave back every key
+            # it took, so it adds no debt of its own; the arms the session already held stay owed
+            # once it's closed (S4, C2).
+            refused = isinstance(exc, psycopg.Error) and self._refused(exc)
+            await self.lose(exc, "wake_arm", unanswered=() if refused else channels)
             return {}
         states: dict[str, str] = {}
         for row in rows:
