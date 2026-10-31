@@ -55,6 +55,8 @@ export interface WireCall {
   /** When the proxy read it from the client, `Date.now()`: compared with the runner's events (review 3 N2). */
   sentAt?: number;
   answered?: number;
+  /** When its answer passed the proxy, `Date.now()`: the time a runner was told, for TS-4's grace (trace.ts, auditCalls). */
+  answeredAt?: number;
   /** The lose_reply fault withheld its answer from the client. */
   replyLost?: boolean;
 }
@@ -558,6 +560,7 @@ class Connection {
         }
         call.done = true;
         call.answered ??= this.#proxy.tick();
+        call.answeredAt ??= Date.now();
         this.#ran(call, type === 'C' ? cstring(body, 0)[0] : undefined);
         if (head?.kind === 'execute') this.#expect.shift();
         else if (head?.kind === 'query') head.at += 1;
@@ -567,7 +570,7 @@ class Connection {
         const error = errorFields(body);
         if (head?.kind === 'query') {
           const call = this.#current();
-          if (call !== undefined) Object.assign(call, { error, done: true, answered: call.answered ?? this.#proxy.tick() });
+          if (call !== undefined) Object.assign(call, { error, done: true, answered: call.answered ?? this.#proxy.tick(), answeredAt: call.answeredAt ?? Date.now() });
           for (const skipped of head.calls.slice(head.at + 1)) skipped.discarded = true; // the rest of the Query never ran
           head.at = head.calls.length;
         } else {
@@ -578,7 +581,7 @@ class Connection {
             const skipped = this.#expect.shift()!;
             if (skipped.kind === 'bind') this.#decodeParams(skipped.portal);
             if (skipped.kind !== 'execute') continue;
-            if (owner) Object.assign(skipped.call, { error, done: true, answered: skipped.call.answered ?? this.#proxy.tick() });
+            if (owner) Object.assign(skipped.call, { error, done: true, answered: skipped.call.answered ?? this.#proxy.tick(), answeredAt: skipped.call.answeredAt ?? Date.now() });
             else if (!skipped.call.done) skipped.call.discarded = true;
             owner = false;
           }
@@ -594,6 +597,7 @@ class Connection {
             if (call.discarded === true) continue;
             call.txStatus = this.#status;
             call.answered ??= this.#proxy.tick();
+            call.answeredAt ??= Date.now();
           }
           if (e.kind === 'sync' || e.kind === 'query') break;
         }

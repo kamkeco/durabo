@@ -149,12 +149,26 @@ const defects: Record<string, new () => SqlRunner> = {
       };
     }
   },
-  /** Writes one more checkpoint after it was told lease_lost (review F6). */
+  /**
+   * Writes one more checkpoint 1.2 s after it was told its lease was lost (review F6; Astra's
+   * late-write mutant): past TS-4's 1 s grace, so the fence refusing it doesn't excuse it.
+   */
   'stale-checkpoint': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
       if (outcome === 'lease_lost') {
+        await new Promise((r) => setTimeout(r, 1_200));
         await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
           [lease.taskId, lease.epoch, lease.token, 'step', 'illegal-after-loss', '{"ok": 1}']).catch(() => []);
+      }
+      return super.stopped(lease, outcome);
+    }
+  },
+  /** (Control) writes one more checkpoint as soon as it was told its lease was lost: refused by the fence within TS-4's grace. */
+  'racing-checkpoint': class extends SqlRunner {
+    override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
+      if (outcome === 'lease_lost') {
+        await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
+          [lease.taskId, lease.epoch, lease.token, 'step', 'racing-the-loss', '{"ok": 1}']).catch(() => []);
       }
       return super.stopped(lease, outcome);
     }

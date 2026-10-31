@@ -298,6 +298,14 @@ const TERMINAL: Record<string, string[]> = {
  */
 const HANDLER_DONE_GRACE_MS = 100;
 /**
+ * TS-4 (coordinator's decision, "A call racing a renewal's lost across an SDK's threads"): a
+ * lease-owned call the fence refused, sent at most this long after the runner was told its lease
+ * was lost (a renewal answered lost, or a call answered lease_lost), is a race between the SDK's
+ * threads, which the fence exists for: the lease-deadline exit margin. A call the engine accepted,
+ * or one sent later, is a defect. A terminal answer gets no grace: the SDK ended the attempt itself.
+ */
+export const LOST_GRACE_MS = 1_000;
+/**
  * What an SDK diagnostic must never quote (review 2's nit): the strings inside a step's `ok` value,
  * never its error envelope (the handler's or the SDK's own text, which a diagnostic may repeat), and
  * only strings an SDK-made message can't hold by accident: a seeded marker (any string holding
@@ -375,7 +383,16 @@ export function auditCalls(
       const end = ended.get(lease);
       if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost) {
         const endFn = parseCalls(end, signatures)[0]?.fn ?? '';
-        out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${endFn} answered ${endFn === 'renew' ? 'lost' : canonical(answer(end, endFn))})`);
+        const endReply = answer(end, endFn);
+        const lost = endFn === 'renew' || endReply === 'lease_lost' || (isObject(endReply) && endReply.status === 'lease_lost');
+        const reply = answer(call, fn);
+        const refused = call.done && (reply === 'lease_lost' || (isObject(reply) && reply.status === 'lease_lost'));
+        const after = call.sentAt !== undefined && end.answeredAt !== undefined ? call.sentAt - end.answeredAt : undefined;
+        // TS-4: refused by the fence within the grace after a lost lease was told: a race, allowed.
+        if (!(lost && refused && after !== undefined && after <= LOST_GRACE_MS)) {
+          const why = !lost ? '' : !refused ? ', and the engine accepted it' : after === undefined ? '' : `, ${after} ms after it was told, past the ${LOST_GRACE_MS} ms grace for a call racing the loss (TS-4)`;
+          out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${endFn} answered ${endFn === 'renew' ? 'lost' : canonical(endReply)})${why}`);
+        }
       }
       const doneAt = handlerDone.get(lease);
       if (doneAt !== undefined && call.sentAt !== undefined && call.sentAt > doneAt + HANDLER_DONE_GRACE_MS) {

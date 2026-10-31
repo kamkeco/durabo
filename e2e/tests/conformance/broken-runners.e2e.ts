@@ -47,7 +47,7 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     reads: /complete sent for t1@1 \d+ ms after the runner reported handler_done for it/,
   },
   { defect: 'no-handler-done', what: 'never reports that an attempt ended', scenario: 'lifecycle/two-steps', reads: /runner A never reported handler_done for t1 attempt 1/, timesOut: true },
-  { defect: 'stale-checkpoint', what: 'writes after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended/ },
+  { defect: 'stale-checkpoint', what: 'writes 1.2 s after it was told lease_lost', scenario: 'fencing/paused-past-lease', reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(\w+ answered "lease_lost"\), \d+ ms after it was told, past the 1000 ms grace/ },
   { defect: 'unfenced-renew', what: 'renews leases without the fence', scenario: 'cancel/running-acknowledged', reads: /the runner sent SQL outside ripresa_v1: update ripresa.leases/ },
   { defect: 'leaky-nondeterminism', what: 'puts checkpoint values in its nondeterminism diagnostic', scenario: 'replay/renamed-step-quarantines', reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/ },
   {
@@ -73,9 +73,12 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   },
   { defect: 'ignore-renew-lost', what: 'runs on after a renewal said its lease was lost', scenario: 'fencing/stale-renewal', reads: /no handler of t1 ending lease_lost/, timesOut: true },
   {
-    defect: 'stale-checkpoint', what: 'writes after a renewal said its lease was lost', scenario: 'fencing/stale-renewal',
-    reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\)/,
+    defect: 'stale-checkpoint', what: 'writes 1.2 s after a renewal said its lease was lost', scenario: 'fencing/stale-renewal',
+    reads: /put_checkpoint sent for t1@1 after the runner was told the attempt had ended \(renew answered lost\), \d+ ms after it was told, past the 1000 ms grace/,
   },
+  // TS-4 (STATUS): a call the fence refused within 1 s after the loss was told is a race, not a defect.
+  { defect: 'racing-checkpoint', what: '(control) writes once more right after a renewal said its lease was lost, which the fence refuses (TS-4)', scenario: 'fencing/stale-renewal', passes: true },
+  { defect: 'racing-checkpoint', what: '(control) writes once more right after a call was answered lease_lost, which the fence refuses (TS-4)', scenario: 'fencing/paused-past-lease', passes: true },
   { defect: 'no-local-deadline', what: 'lets a hanging renewal keep its handler running', scenario: 'fencing/renewal-hangs', reads: /no handler of t1 ending lease_lost/, timesOut: true },
   { defect: 'completion-ordered-seq', what: 'numbers concurrent steps in the order they finish', scenario: 'replay/parallel-steps', reads: /t1: checkpoints is/ },
   { defect: 'decode-unsafe-number', what: 'decodes stored numbers through doubles', scenario: 'codec/malformed-stored-values', reads: /t-big: state is "failed", expected "quarantined"/ },
