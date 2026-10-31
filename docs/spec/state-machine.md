@@ -114,7 +114,7 @@ T18 by deadline (contract §2): **start** (from the first `run_at` until the fir
 The fence is contract §3. Every lease-owned function (T04–T10, T12, T16, `put_checkpoint`) does, in one transaction:
 
 1. `SELECT … FROM ripresa.tasks WHERE id = p_task_id FOR NO KEY UPDATE`;
-2. sample `ripresa.fence_now()` and evaluate `Fence ≡ state = 'running' ∧ epoch = p_epoch ∧ lease_token = p_lease_token ∧ leases.expires_at > fence_now` on the row it locked;
+2. sample `ripresa.fence_now()` and evaluate `Fence ≡ state = 'running' ∧ epoch = p_epoch ∧ lease_token = p_lease_token ∧ leases.expires_at > fence_now` on the row it locked, reading `expires_at` with `SELECT … FROM ripresa.leases … FOR SHARE`: a renewal writes only the lease row, so under REPEATABLE READ or SERIALIZABLE a renewal committed after the caller's snapshot (one that shortened the lease, say) raises `40001` here instead of leaving the expiry it replaced to pass (contract §3, "Snapshots"; `LeaseFencing!ExpiredCallsFail` with snapshot reads). Every lease writer holds the task row first, so this lock never waits;
 3. if `Fence` is false, write nothing and return `lease_lost` (`lost` in `renew`), or, for an exact repeat of the call that ended this attempt (same token and operation, arguments equal as `jsonb`), that call's recorded answer, a read-only acknowledgement (OI-15);
 4. otherwise make every write (checkpoint, task, lease, attempt) and commit.
 
@@ -128,7 +128,7 @@ An expired lease is lost even before T17 runs: a fenced call at `fence_now() >= 
 
 `cancel_requested` is set by T15 on a running task, and by T14 as a record; only resume (T19) clears it, so a terminal or quarantined task may carry it as a note that cancellation was asked for. It is never set on a `scheduled`, `ready`, `held` or `waiting` task (invariant S2), because every exit from `running` with the flag set ends terminal or quarantined. The contract now settles every lease-holder exit: `complete` → `succeeded` (the work is done and its result kept; the cancellation lost the race); `fail`, `release`, `sleep` → `cancelled` with status `cancelled`; `acknowledge_cancel` and expiry → `cancelled`; a total deadline → `cancelled`; the E06 **wait** functions → `cancelled` with the `cancelled` outcome written as a holder checkpoint, as `sleep` (contract §9). One exit remains open (OI-1): **quarantine** (proposed: `quarantined`, flag cleared, request kept in the audit trail).
 
-Cancellation no longer depends on the worker cooperating (OI-7, decided): T15 records `cancel_requested_at` once, and one lease after it (the `lease_ms` in force at the request) T23 cancels the task under its row lock, whether or not the holder keeps renewing. Renewals keep reporting `cancel_requested` meanwhile, so a cooperating worker acknowledges first (T16).
+Cancellation no longer depends on the worker cooperating (OI-7, decided): T15 records `cancel_requested_at` once, and one lease after it (the `lease_ms` in force at the request, read under a share lock of the lease row, as the fence reads the expiry, so a stale snapshot raises `40001`; `tick`'s cascade takes it `NOWAIT`) T23 cancels the task under its row lock, whether or not the holder keeps renewing. Renewals keep reporting `cancel_requested` meanwhile, so a cooperating worker acknowledges first (T16).
 
 ## 7. Attempts
 

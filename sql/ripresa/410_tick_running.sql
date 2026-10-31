@@ -5,6 +5,11 @@
 -- cancel_requested. Called under the task's row lock, with the fence time read after that lock.
 -- The first request records when it was made and the lease length in force then (0 without a
 -- lease); a repeat changes neither, so nothing postpones the enforced cancellation (OI-7, T23).
+-- The length is read under a share lock of the lease row, as lock_lease reads the expiry: a
+-- renewal changes only that row, so under REPEATABLE READ or SERIALIZABLE a renewal committed after
+-- the snapshot raises 40001 instead of leaving the length it replaced (contract section 3,
+-- "Snapshots"). Every lease writer holds the task row first, so the lock is never held by another
+-- transaction; NOWAIT makes sure tick never waits for it, and a 55P03 defers tick's unit.
 create function ripresa.request_cancel(p_task_id uuid, p_now timestamptz) returns void
 language sql
 as $$
@@ -12,7 +17,7 @@ as $$
     cancel_requested = true,
     cancel_requested_at = coalesce(t.cancel_requested_at, p_now),
     cancel_lease_ms = coalesce(t.cancel_lease_ms,
-      (select l.lease_ms from ripresa.leases as l where l.task_id = t.id), 0)
+      (select l.lease_ms from ripresa.leases as l where l.task_id = t.id for share nowait), 0)
   where t.id = p_task_id
 $$;
 
