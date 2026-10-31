@@ -870,7 +870,8 @@ A bundle is a JSON document the SDKs and the CLI ship byte for byte: the engine'
 ```json
 {"format": 1, "migrations": [
   {"version": 1, "name": "base: the protocol 1 install", "checksum": "<64 hex digits>",
-   "adopt": {"protocol": 1, "requires": [{"relation": "ripresa.installation"}]}, "steps": []},
+   "adopt": {"protocol": 1, "requires": [{"relation": "ripresa.installation"}, {"function": "ripresa_v1.hello(integer,jsonb)"},
+                                         {"column": ["ripresa.tasks", "expire_at"]}]}, "steps": []},
   {"version": 2, "name": "...", "checksum": "<64 hex digits>", "steps": [{"kind": "tx", "statement": "...", ...}, ...]}
 ]}
 ```
@@ -930,7 +931,7 @@ The client connects as the owner of Ripresa's schemas, or as a role that is a me
 
 A fresh install (section 1) records itself as the base migration, `ripresa.migration_base()`, `recorded_by = 'install'`; `sql/migrations/bundle.json` starts with exactly that migration, checksum included. A release that adds a migration adds its effect to the install too, and the install records it, so a fresh install of a version and an install migrated to it are the same (E17's upgrade CI job compares their schemas).
 
-An install from before `970_migrations.sql` has no machinery: the client stops at call 1 and says so. To adopt it, run the release's `sql/ripresa/970` to `974` on it once, as the owner, in one transaction (`psql -1 -f ...`). On a database that already has an installation record they record no migration, and lock down what they created as `migration_finish` does. The next client run's `migrate_adopt` records the install as the bundle's base after checking that it is the install the base describes: exactly one installation record, whose `protocol` and `protocol_range()`'s maximum both equal `adopt.protocol`, and every condition of `adopt.requires` true; otherwise it raises `55000` naming what differs. Clients install no machinery of their own: a later machinery ships as a migration's steps, with their checksum and lock budgets, raises `machinery_version()`, and keeps every call of this section with its arguments and answers, so every client of format 1 keeps working.
+An install from before `970_migrations.sql` has no machinery: the client stops at call 1 and says so. To adopt it, run the release's `sql/ripresa/970` to `974` on it once, as the owner, in one transaction (`psql -1 -f ...`). On a database that already has an installation record they record no migration, and lock down what they created as `migration_finish` does. The next client run's `migrate_adopt` records the install as the bundle's base after checking that it is the install the base describes: exactly one installation record, whose `protocol` and `protocol_range()`'s maximum both equal `adopt.protocol`, and every condition of `adopt.requires` true; otherwise it raises `55000` naming what differs. The release's base requires `ripresa.installation`, `ripresa_v1.hello(integer,jsonb)` and the column `ripresa.tasks.expire_at`, which every final transition stores since retention is fixed at finish (section 8, **Retention**): a development install from before that isn't adopted as protocol 1. Clients install no machinery of their own: a later machinery ships as a migration's steps, with their checksum and lock budgets, raises `machinery_version()`, and keeps every call of this section with its arguments and answers, so every client of format 1 keeps working.
 
 ### What 1.x may change, and how `protocol_range` moves
 

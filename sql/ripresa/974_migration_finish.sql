@@ -70,7 +70,10 @@ end $$;
 -- first migration of every bundle until a release replaces the base (ADR 0009). A base has no
 -- steps: a database gets it from an install, or from migrate_adopt for an install from before
 -- E17, which adopt describes. sql/migrations/bundle.json carries exactly this migration, checksum
--- included, which e2e/tests/migrations/bundle.e2e.ts checks.
+-- included, which e2e/tests/migrations/bundle.e2e.ts checks. adopt.requires holds what protocol 1
+-- needs that an install without it may lack: tasks.expire_at, which every final transition stores
+-- since retention was fixed at finish, so a development install from before that isn't adopted as
+-- protocol 1.
 create function ripresa.migration_base() returns jsonb
 language sql immutable
 set search_path = pg_catalog, pg_temp
@@ -83,7 +86,8 @@ as $$
             'protocol', 1,
             'requires', jsonb_build_array(
               jsonb_build_object('relation', 'ripresa.installation'),
-              jsonb_build_object('function', 'ripresa_v1.hello(integer,jsonb)'))),
+              jsonb_build_object('function', 'ripresa_v1.hello(integer,jsonb)'),
+              jsonb_build_object('column', jsonb_build_array('ripresa.tasks', 'expire_at')))),
           'steps', jsonb_build_array()) as b) as x
 $$;
 
