@@ -8,7 +8,7 @@
 --   producer       enqueues, sends messages, reads results, declares schedules
 --   worker         claims, the lease-owned transitions, tick, declares schedules
 --   observer       the read-only functions, and every view in ripresa_v1 (E18)
---   administrator  cancels, resumes, configures queues and notifications, pauses schedules
+--   administrator  cancels, resumes, purges, configures queues and notifications, pauses schedules
 --
 -- Clients never touch tables: every ripresa_v1 function is SECURITY DEFINER with a fixed
 -- search_path, and no role but the owner has any privilege in the ripresa schema.
@@ -77,6 +77,8 @@ from (values
   ('worker', 'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)'),                           -- E06
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
+  -- Deleting finished tasks before their time (E17): an operator's, audited.
+  ('administrator', 'purge(uuid[],text)'),
   ('administrator', 'put_queue(text,jsonb)'),
   ('administrator', 'configure_notifications(text,jsonb)'),
   -- Schedules (E10). Declaring them is the application's, from whichever process starts it, so

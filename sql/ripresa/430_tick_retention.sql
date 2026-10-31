@@ -42,13 +42,24 @@ create table ripresa.retention_sweep (
 );
 insert into ripresa.retention_sweep (one) values (true);
 
+-- The expire_at that purge (435_purge.sql) brought forward to now, so that this job takes the task
+-- at once, kept for the task's key: its reservation is what it would have been had the task kept
+-- its expire_at. Written only for a task with a key, and used only while finished_at matches (a
+-- task resumed and finished again has an expire_at of its own). Usually empty; deleted with the
+-- task.
+create table ripresa.purge_expiry (
+  task_id uuid primary key,
+  finished_at timestamptz not null,
+  expire_at timestamptz not null
+);
+
 -- retention's set-based statement for one slice of finished tasks the caller holds, reservations
 -- included: deletes at most p_room rows of their history, without waiting, then the tasks whose
 -- history is all gone, keeping their key reserved for the retention fixed into the task
 -- (expire_at - finished_at) past now, or past expire_at for a task gone before it, so a later
--- change of the queue's retention doesn't move it either. A row another transaction holds keeps
--- its task for a later pass. Counts what a guard trigger lets it delete, never more. Whether a
--- task has history left is a probe by its id (rule g).
+-- change of the queue's retention doesn't move it either (nor a purge: purge_expiry). A row
+-- another transaction holds keeps its task for a later pass. Counts what a guard trigger lets it
+-- delete, never more. Whether a task has history left is a probe by its id (rule g).
 create function ripresa.retention_rows(p_ids uuid[], p_now timestamptz, p_room int) returns jsonb
 language plpgsql
 as $$
@@ -56,6 +67,9 @@ declare
   v_n int;
   v_history int;
   v_deleted int;
+  -- Whether any purge moved an expire_at: one look at a table that is usually empty, so that the
+  -- slices of a call without one probe nothing more.
+  v_moved boolean := (select true from ripresa.purge_expiry limit 1) is not null;
 begin
   delete from ripresa.checkpoints as c where c.ctid = any (array(
     select c2.ctid from ripresa.checkpoints as c2 where c2.task_id = any (p_ids)
@@ -67,7 +81,12 @@ begin
   get diagnostics v_n = row_count;
   v_history := v_history + v_n;
   with gone as (
-    select t.id, t.queue, t.idempotency_key, t.finished_at, t.expire_at from ripresa.tasks as t
+    select t.id, t.queue, t.idempotency_key, t.finished_at,
+           case when v_moved and t.idempotency_key is not null
+                then coalesce((select p.expire_at from ripresa.purge_expiry as p
+                               where p.task_id = t.id and p.finished_at = t.finished_at), t.expire_at)
+                else t.expire_at end as expire_at
+    from ripresa.tasks as t
     where t.id = any (p_ids) and t.state in ('succeeded', 'failed', 'cancelled')
       and (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1) is null
       and (select 1 from ripresa.attempts as a where a.task_id = t.id limit 1) is null
@@ -79,6 +98,8 @@ begin
     from gone
     where gone.idempotency_key is not null
       and k.queue = gone.queue and k.key = gone.idempotency_key and k.task_id = gone.id
+  ), moved as (
+    delete from ripresa.purge_expiry as p using gone where v_moved and p.task_id = gone.id
   )
   delete from ripresa.tasks as t using gone where t.id = gone.id;
   get diagnostics v_deleted = row_count;
