@@ -194,6 +194,37 @@ test('schedules: list, show, preview, and pause and resume as an audited adminis
   expect({ code: missing.code, err: missing.stderr }).toEqual({ code: 6, err: expect.stringContaining('no schedule "nope"') });
 });
 
+test('schedules list carries no values: a schedule\'s payload, headers and error message stay with schedules show (CLI review 2, N1)', async ({ db, procs }) => {
+  await db.query(`select * from ripresa_v1.put_schedule('rv-sched', '{"cron": "0 * * * *", "queue": "f4", "task": "job", "payload": {"card": "4111-1111"}, "options": {"headers": {"x-user": "alice@example.com"}, "priority": 5}, "overlap": "skip"}')`);
+  await db.query(`update ripresa.schedules set state = 'quarantined',
+    error = '{"type": "maintenance_error", "job": "schedules", "sqlstate": "23514", "message": "failing row contains (4111-1111)"}' where name = 'rv-sched'`);
+  const secrets = ['4111-1111', 'card', 'alice@example.com', 'x-user', 'headers', 'failing row'];
+  const leaks = (doc: unknown) => secrets.filter((s) => JSON.stringify(doc).includes(s));
+  // The review's reproduction, the function itself: the page names none of them anywhere.
+  const page = (await db.query<{ page: { schedules: Array<Record<string, unknown>> } }>('select ripresa_v1.list_schedules(null, 5) as page'))[0]?.page;
+  expect(leaks(page)).toEqual([]);
+  // Its timing, policies and options, the payload's size and the error's type.
+  expect(page?.schedules).toEqual([expect.objectContaining({
+    name: 'rv-sched', state: 'quarantined', payload_bytes: 21, error_type: 'maintenance_error',
+    spec: { cron: '0 * * * *', time_zone: 'UTC', queue: 'f4', task: 'job', options: { priority: 5 }, missed: 'latest', grace_ms: 60_000, overlap: 'skip' },
+  })]);
+  expect(page?.schedules[0]).not.toHaveProperty('error');
+  await withLoginRoles(db, { ops: ['administrator'] }, async (urls) => {
+    const asAdmin = { url: urls.ops as string };
+    const list = await cli(procs, null, ['schedules', '--json'], asAdmin);
+    expect({ code: list.code, leaks: leaks(json(list)), stderr: list.stderr }).toEqual({ code: 0, leaks: [], stderr: '' });
+    const table = await cli(procs, null, ['schedules', 'list'], asAdmin);
+    expect({ code: table.code, leaks: leaks(table.stdout) }).toEqual({ code: 0, leaks: [] });
+    expect(table.stdout).toMatch(/rv-sched\s+quarantined\s+cron 0 \* \* \* \* UTC\s+f4\/job/);
+    // The whole spec stays with schedule(name), which shows administrators the payload and headers.
+    const show = json<{ schedule: { spec: { payload: unknown; options: { headers: unknown } }; error: { message: string } } }>(
+      await cli(procs, null, ['schedules', 'show', 'rv-sched', '--json'], asAdmin));
+    expect(show.schedule.spec.payload).toEqual({ card: '4111-1111' });
+    expect(show.schedule.spec.options.headers).toEqual({ 'x-user': 'alice@example.com' });
+    expect(show.schedule.error.message).toContain('4111-1111');
+  });
+});
+
 test('migrate installs into an empty database, lists what it would run with --dry-run, and leaves a compatible engine alone', async ({ procs }) => {
   await withScratch(async (scratch) => {
     const url = scratch.directUrl;

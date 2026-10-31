@@ -244,7 +244,7 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
   const count = await db.one<{ count: number; capped: boolean }>("select count, capped from ripresa_v1.task_counts(null, 10000) where state = 'quarantined'");
   const page = (await db.one<{ page: { tasks: Array<{ task_id: string; queue: string; task: string; version: number }> } }>(
     "select ripresa_v1.list_tasks(null, 'quarantined', null, null, 5) as page")).page;
-  const schedules = (await db.one<{ page: { schedules: Array<{ name: string; state: string; error: unknown }> } }>('select ripresa_v1.list_schedules(null, 1000) as page'))
+  const schedules = (await db.one<{ page: { schedules: Array<{ name: string; state: string; error_type: string | null }> } }>('select ripresa_v1.list_schedules(null, 1000) as page'))
     .page.schedules.filter((s) => s.state === 'quarantined');
   if (count.count === 0 && schedules.length === 0) return result('quarantine', 'ok', 'no quarantined task or schedule');
   const details = [

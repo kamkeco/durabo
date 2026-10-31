@@ -204,9 +204,12 @@ as $$
     'running', coalesce((p_running ->> p_worker.id::text)::int, 0))
 $$;
 
--- A page of schedules by name, as ripresa_v1.schedule shows each. p_limit is 1 to 1,000; p_after
--- is the previous page's next: the last name it showed. Returns {"schedules": [...], "next": name
--- or null}.
+-- A page of schedules by name. Like the task lists, it carries no values (CLI review 2, N1): each
+-- schedule as ripresa_v1.schedule shows it, but its spec without the payload and the headers
+-- (payload_bytes instead), so its timing, policies and other options, and of its error only the
+-- type (error_type). The whole spec and error are ripresa_v1.schedule's, for one schedule. p_limit
+-- is 1 to 1,000; p_after is the previous page's next: the last name it showed. Returns
+-- {"schedules": [...], "next": name or null}.
 create function ripresa_v1.list_schedules(p_after text default null, p_limit int default 50)
 returns jsonb
 language plpgsql stable security definer
@@ -226,11 +229,13 @@ begin
   end if;
   v_items := array(
     select jsonb_build_object(
-      'name', s.name, 'owner', s.owner, 'state', s.state, 'spec', s.spec,
+      'name', s.name, 'owner', s.owner, 'state', s.state,
+      'spec', (s.spec - 'payload') || jsonb_build_object('options', (s.spec -> 'options') - 'headers'),
+      'payload_bytes', octet_length(s.payload::text),
       'next_fire_at', ripresa.iso(s.next_fire_at), 'pending_fire_at', ripresa.iso(s.pending_fire_at),
       'last_fire_at', ripresa.iso(s.last_fire_at), 'last_task_id', s.last_task_id, 'fired', s.fired,
       'overlapped', s.overlapped, 'dropped', s.dropped, 'missed_through', ripresa.iso(s.missed_through),
-      'handled_through', ripresa.iso(s.handled_through), 'error', s.error,
+      'handled_through', ripresa.iso(s.handled_through), 'error_type', s.error ->> 'type',
       'created_at', ripresa.iso(s.created_at), 'updated_at', ripresa.iso(s.updated_at))
     from ripresa.schedules as s
     where s.name > coalesce(p_after, '')

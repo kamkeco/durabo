@@ -171,14 +171,19 @@ attempt budget. Exit 0 resumed, 7 not resumable (its state is shown), 6 not foun
 ### `schedules [list] [--limit <n>] [--after <cursor>]`
 
 Schedules by name: state, when (cron or interval and time zone), the task it enqueues, next and last
-fire, how many fired, owner. JSON: `{"schedules": [{"name", "owner", "state", "spec",
-"next_fire_at", "pending_fire_at", "last_fire_at", "last_task_id", "fired", "overlapped", "dropped",
-"missed_through", "handled_through", "error", "created_at", "updated_at"}], "next"}`.
+fire, how many fired, owner. Like the task lists it carries no values: each `spec` is the
+schedule's timing, policies and options without the payload and the headers (`payload_bytes`
+instead), and of an error only its type. `schedules show` has the whole definition. JSON:
+`{"schedules": [{"name", "owner", "state", "spec", "payload_bytes", "next_fire_at",
+"pending_fire_at", "last_fire_at", "last_task_id", "fired", "overlapped", "dropped",
+"missed_through", "handled_through", "error_type", "created_at", "updated_at"}], "next"}`.
 
 ### `schedules show <name>`
 
 One schedule with its policies, counters, error and next five fire times (UTC and local). Exit 6
-when it doesn't exist. JSON: `{"schedule": {...}, "next_fire_times": [{"fire_at", "local_time"}]}`.
+when it doesn't exist. JSON: `{"schedule": {...}, "next_fire_times": [{"fire_at", "local_time"}]}`,
+the schedule as `ripresa_v1.schedule` returns it: its whole definition, payload and headers
+included, and its whole error.
 
 ### `schedules pause <name>` and `schedules resume <name>` `[--reason <text>] [--on-behalf-of <who>]`
 
