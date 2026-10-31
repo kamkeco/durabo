@@ -328,8 +328,11 @@ end $$;
 -- wake_release and wake_handover commit with the session's synchronous_commit. Their commit isn't
 -- flushed all the same: it writes no WAL before its commit record (the NOTIFY takes an XID at
 -- commit, but neither it nor the advisory locks write WAL), and RecordTransactionCommit flushes
--- only a commit that did (docs/design/wake-arming.md, section 3). Round 4 set synchronous_commit
--- off for their own transaction; review 4 found it changed nothing, so it's gone (round 5).
+-- only a commit that did (docs/design/wake-arming.md, section 3). But for section 3's exceptions,
+-- which do write WAL first and so flush under 'on': a read that prunes a page, and, with data
+-- checksums or wal_log_hints, a hint bit's first full-page image after a checkpoint. Round 4 set
+-- synchronous_commit off for their own transaction; review 4 found it changed nothing but those
+-- exceptions, so it's gone (round 5).
 
 -- Gives up the keys wake_arm gave this session: the arm of each of p_armed, then its handover;
 -- the cover of each of p_covered. Returns the channels it handed over; in autocommit they're

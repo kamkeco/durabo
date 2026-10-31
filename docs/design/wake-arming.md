@@ -211,7 +211,8 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
    committed earlier, then the key is released. A rollback drops the rows and the notification
    together: there is nothing to wake for.
 
-**A NOTIFY-only transaction never waits for a flush** (round 5, review 4's F4). A transaction whose
+**A NOTIFY-only transaction doesn't wait for a flush, but for two exceptions** (round 5, review 4's
+F4; review 5's N2). A transaction whose
 only effect is to notify (`wake_release`, `wake_handover`, `ping_listener`) gets an XID at commit
 (`PreCommit_Notify`), so it writes a commit record; but its commit writes no WAL before its commit
 record, since neither the notification queue nor advisory locks are WAL-logged, so it isn't
@@ -399,8 +400,10 @@ clear survives a rollback that drops the notification: a lost wake-up.
   new listener for the shards an old one was the sentinel of, once it has ended).
 - **No flush.** `wake_release` and `wake_handover` commit with the session's
   `synchronous_commit`, and their commit isn't flushed all the same: it writes no WAL before its
-  commit record (3, "A NOTIFY-only transaction never waits for a flush"). Round 4 set the setting
-  off for their own transaction; it changed nothing (9), and round 5 took it out.
+  commit record, but for section 3's exceptions, which flush under `on`: a read that prunes a
+  page, and, with data checksums or `wal_log_hints`, a hint bit's first full-page image (3, "A
+  NOTIFY-only transaction doesn't wait for a flush"). Round 4 set the setting off for their own
+  transaction; it changed nothing but those exceptions (9), and round 5 took it out.
 - **check-sql.** `scripts/check-sql.allow` lists `pg_try_advisory_xact_lock_shared`,
   `pg_try_advisory_lock`, `pg_try_advisory_lock_shared`, `pg_advisory_unlock` and
   `pg_advisory_unlock_shared`, each with its reason.
