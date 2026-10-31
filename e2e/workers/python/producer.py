@@ -8,7 +8,7 @@ producer.py decoding    PostgreSQL's input-decoding errors on a caller's connect
 producer.py decoding_debug   the same with debug_values: PostgreSQL's messages
 producer.py versions    timestamps from other SDKs, a step, a sleep and a typed result (any Python)
 producer.py hooks       a worker on the application's loop gives its executor and SIGTERM handler back
-producer.py migrate DSN install the engine when absent (exit 3 on a protocol mismatch)
+producer.py migrate DSN migrate(): install the engine when absent (exit 3 on a protocol mismatch)
 producer.py send TASK TOPIC PAYLOAD...   app.send: one in a transaction rolled back, then each
                         payload (the first with the async API, the others with app.sync)
 """
@@ -376,7 +376,7 @@ async def api() -> dict[str, Any]:
 
 def migrate(dsn: str) -> int:
     try:
-        installed = ripresa.App(dsn).sync.migrate()
+        installed = ripresa.App(dsn).sync.migrate().installed
     except ripresa.ProtocolMismatch as exc:
         print(json.dumps({"error": "ProtocolMismatch", "message": str(exc)}))
         return 3
@@ -403,7 +403,7 @@ def migrate_retry(dsn: str, mode: str) -> int:
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute("create sequence public.migrate_probe")
         app = ripresa.App(dsn, sql_dir=tmp)
-        installed = asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()
+        installed = (asyncio.run(app.migrate()) if mode == "async" else app.sync.migrate()).installed
         with psycopg.connect(dsn, autocommit=True) as admin:
             row = admin.execute("select last_value from public.migrate_probe").fetchone()
             admin.execute("drop schema ripresa cascade; drop schema ripresa_v1 cascade")

@@ -24,6 +24,8 @@ from ._errors import (
     ContinuedAsNew,
     ControlFlow,
     LeaseLost,
+    MigrationError,
+    MigrationLockHeld,
     Nondeterminism,
     NonRetryable,
     NotInstalled,
@@ -44,6 +46,7 @@ from ._errors import (
     WrongDatabase,
 )
 from ._lease import EXIT_KEEPER_FAILED, EXIT_STUCK_HANDLER
+from ._migrate import MigrateResult, MigrationState, PlannedStep, StepRun
 from ._profile import RetryPolicy
 from ._sql import CancelOutcome, TaskInfo, TaskState
 from ._task import EnqueueItem, EnqueueOptions, SyncTask, SyncTaskRef, Task, TaskRef
@@ -87,9 +90,14 @@ __all__ = [
     "FencingToken",
     "FirstDone",
     "LeaseLost",
+    "MigrateResult",
+    "MigrationError",
+    "MigrationLockHeld",
+    "MigrationState",
     "NonRetryable",
     "Nondeterminism",
     "NotInstalled",
+    "PlannedStep",
     "ProtocolMismatch",
     "Received",
     "ResultTimeout",
@@ -97,6 +105,7 @@ __all__ = [
     "RipresaError",
     "SendResult",
     "StepError",
+    "StepRun",
     "StepTimeout",
     "Suspended",
     "SyncApp",

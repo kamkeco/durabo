@@ -30,7 +30,7 @@ async def charge(ctx: ripresa.Context, order: Order) -> int:
 
 
 async def main() -> None:
-    await app.migrate()  # installs the engine if absent
+    await app.migrate()  # installs the engine, or migrates it to this SDK's bundle
     ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
     print(await ref.result(timeout=120))
 
@@ -40,9 +40,31 @@ async def main() -> None:
 
 Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
 producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`.
-`python -m ripresa migrate [DSN]` installs the engine from the command line. `migrate()` installs
-it when the database has none, checks the protocol when it is installed (an installation record
-and `protocol_range()`), and refuses anything in between, a partial or damaged install, saying so.
+
+## Migrations
+
+`await app.migrate()` (or `app.sync.migrate()`, or `python -m ripresa migrate [DSN]` from the
+command line) runs the migration loop of the core contract's "Upgrades and history (E17)" as the
+owner of Ripresa's schemas: the engine plans and records every step, and the SDK runs what it hands
+out. A database without Ripresa gets the install first. The bundle (`sql/migrations/bundle.json`)
+and the install files ship inside the package, byte for byte. It returns a `MigrateResult`:
+`installed`, `adopted`, `migrations` (each `(version, name, status)`), `ran` (each step it ran and
+the engine's answer) and `schema_version`.
+
+- It runs on a connection of its own, in autocommit, closed on every exit (an error, a deadline, a
+  cancellation): that ends the session and releases the migration lock, however far it got.
+- `role=` (`--role`): connect as a member of the owner and `SET ROLE` to it.
+- Another session holding the migration lock is waited for, the engine's advice logged, for up to
+  `lock_wait` seconds (`--wait`, 60 by default), then `MigrationLockHeld` (with `.advice`).
+  `takeover=True` (`--takeover`) ends a stuck session of the owner, or one of this same login role
+  that set its role to the owner, instead; never another login's.
+- `dry_run=True` (`--dry-run`) writes nothing and returns the plan, `migrate_plan()`'s rows.
+- A step that fails is recorded by the engine; a lock timeout, serialization failure or deadlock is
+  tried again after a back-off, up to 20 in a row. Anything else raises `MigrationError`, naming
+  the call or the step, its SQLSTATE and message; the next run resumes where this one stopped.
+- An install from before migrations, or a partial or damaged one, is refused, saying what to do.
+  Once migrated, a database that doesn't speak this SDK's protocol raises `ProtocolMismatch`.
+- `--json` prints the result, or the error, as one JSON object.
 
 ## Producers
 
@@ -70,7 +92,7 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   quote the offending value: those give the SQLSTATE and a description of the SDK's own
   (`value: a value is not valid input for its type (SQLSTATE 22P02)`). A serialization
   failure (`40001`) or deadlock (`40P01`) runs the SDK's own call again, up to 5 times with a
-  jittered backoff (`migrate()` runs the whole migration again); with `conn=` the transaction is
+  jittered backoff (`migrate()` runs its install again; its steps back off as the loop says); with `conn=` the transaction is
   yours, so it is raised for you to retry.
 
 ## Durable API

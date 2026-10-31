@@ -30,7 +30,7 @@ from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
-from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
+from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
 from ._profile import MAX_BATCH, RetryPolicy, check_text
 from ._sql import CANCEL, ENQUEUE_MANY, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
@@ -53,7 +53,7 @@ class App:
     """A Ripresa application: register tasks with ``@app.task``, enqueue, and run workers.
 
     ``dsn`` defaults to ``RIPRESA_DSN``. ``sql_dir`` is where ``migrate()`` reads the engine's
-    SQL files (default: ``RIPRESA_SQL_DIR`` or the repository's ``sql/ripresa``).
+    install files for a database without Ripresa (default: ``RIPRESA_SQL_DIR`` or the package's).
     """
 
     def __init__(
@@ -157,20 +157,29 @@ class App:
 
         return await call_async(on_pool)
 
-    async def migrate(self) -> bool:
-        """Installs the engine when the database has none; returns True if it installed. Raises
-        ``ProtocolMismatch`` when the installed engine doesn't speak this SDK's protocol."""
-        kwargs = connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-migrate")
-
-        async def attempt() -> bool:
-            async with await psycopg.AsyncConnection.connect(self.dsn, autocommit=True, **kwargs) as conn:
-                await conn.execute("set statement_timeout = 0")
-                return await migrate_async(conn, self._sql_dir or sql_dir())
-
-        try:
-            return await call_async(attempt)  # a serialization failure or deadlock reruns it all
-        except psycopg.Error as exc:
-            raise migration_failed(exc) from None
+    async def migrate(
+        self,
+        *,
+        dry_run: bool = False,
+        takeover: bool = False,
+        role: str | None = None,
+        lock_wait: float = LOCK_WAIT,
+        bundle: str | os.PathLike[str] | None = None,
+    ) -> MigrateResult:
+        """Brings the database to this SDK's bundle with the migration loop (core contract, "Upgrades
+        and history (E17)"), as the owner of Ripresa's schemas: installs the engine first into a
+        database without it, then runs every migration the bundle has and the database hasn't, on a
+        connection of its own, closed on every exit. ``dry_run`` says what a run would do and writes
+        nothing. ``role``: connect as a member of the owner and ``SET ROLE`` to it. Another session
+        holding the migration lock is waited for up to ``lock_wait`` seconds, then
+        ``MigrationLockHeld``, with the engine's advice; ``takeover`` ends a stuck session of the
+        owner, or of this login role, instead. ``bundle``: another bundle file than the package's.
+        Raises ``MigrationError`` naming the call or step that failed, ``ProtocolMismatch`` when the
+        result doesn't speak this SDK's protocol."""
+        return await migrate_dsn_async(
+            self.dsn, install_dir=self._sql_dir, bundle=bundle, takeover=takeover, lock_wait=lock_wait,
+            role=role, dry_run=dry_run,
+        )  # fmt: skip
 
     async def enqueue(
         self, task: Task[Any, R], payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Any
@@ -293,19 +302,20 @@ class SyncApp:
 
         return call_sync(on_pool)
 
-    def migrate(self) -> bool:
-        kwargs = connect_kwargs(self.app.dsn, Limits.for_producer(), "ripresa-migrate")
-        directory = self.app._sql_dir or sql_dir()  # pyright: ignore[reportPrivateUsage]
-
-        def attempt() -> bool:
-            with psycopg.connect(self.app.dsn, autocommit=True, **kwargs) as conn:
-                conn.execute("set statement_timeout = 0")
-                return migrate_sync(conn, directory)
-
-        try:
-            return call_sync(attempt)
-        except psycopg.Error as exc:
-            raise migration_failed(exc) from None
+    def migrate(
+        self,
+        *,
+        dry_run: bool = False,
+        takeover: bool = False,
+        role: str | None = None,
+        lock_wait: float = LOCK_WAIT,
+        bundle: str | os.PathLike[str] | None = None,
+    ) -> MigrateResult:
+        """``App.migrate``, synchronously."""
+        return migrate_dsn(
+            self.app.dsn, install_dir=self.app._sql_dir, bundle=bundle, takeover=takeover,  # pyright: ignore[reportPrivateUsage]
+            lock_wait=lock_wait, role=role, dry_run=dry_run,
+        )  # fmt: skip
 
     def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None

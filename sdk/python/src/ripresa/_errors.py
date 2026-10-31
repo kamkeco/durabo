@@ -46,6 +46,42 @@ class NotInstalled(RipresaError):
     """The database has no Ripresa engine installed; call ``migrate()`` first."""
 
 
+class MigrationError(RipresaError):
+    """``migrate()`` stopped. ``call`` names the engine call that failed outside a step; for a
+    step's failure, ``version``, ``step``, ``kind`` and ``phase`` name the step, whose error the
+    engine recorded. ``sqlstate`` is the error's, None when the session ended. The next run resumes
+    where this one stopped (core contract, "Upgrades and history (E17)", the loop, call 6)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sqlstate: str | None = None,
+        call: str | None = None,
+        version: int | None = None,
+        step: int | None = None,
+        kind: str | None = None,
+        phase: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sqlstate = sqlstate
+        self.call = call
+        self.version = version
+        self.step = step
+        self.kind = kind
+        self.phase = phase
+
+
+class MigrationLockHeld(MigrationError):
+    """Another session held the migration lock until the wait ran out (``migrate_lock`` answered
+    ``held``). ``advice`` is the engine's: who holds it, and who may end it; ``pid`` its session."""
+
+    def __init__(self, message: str, *, advice: str, pid: int | None) -> None:
+        super().__init__(message, sqlstate="55P03", call="migrate_lock")
+        self.advice = advice
+        self.pid = pid
+
+
 class TaskFailed(RipresaError):
     """The awaited task ended in ``failed``. ``error`` is the engine's error object."""
 
