@@ -85,7 +85,9 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
   { defect: 'double-receive', what: 'consumes a message twice', scenario: 'waits/receive-from-mailbox', reads: /t1: result is .*"second":\{"outcome":"value","value":\{"n":1\}\}/ },
   {
     defect: 'all-as-first', what: 'resumes a parent before its last child finishes', scenario: 'waits/children-all-with-failure',
-    reads: /task t1 is succeeded, not waiting/, timesOut: true,
+    // The parent finishes on its first child; whichever step the script is at sees it: t1 already
+    // succeeded, or c2 cancelled by the parent's cascade before it could fail (a loaded machine).
+    reads: /task t1 is succeeded, not waiting|task t1\/c2 is cancelled, not failed/, timesOut: true,
   },
   {
     defect: 'cancelled-child-result', what: "lets a cancelled child's result reach the parent", scenario: 'waits/children-all-with-failure',
