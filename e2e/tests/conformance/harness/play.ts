@@ -36,12 +36,37 @@ export interface PlayOptions {
 }
 
 export interface PlayResult {
-  /** Script failures and unmet expectations, one line each. Empty when the scenario passed. */
+  /** Every problem, one line each: `safety`, then `settled`'s, then `expectations`. Empty when the scenario passed. */
   problems: string[];
+  /**
+   * What no known discrepancy may forgive (runners.json, "known"; review B2): a failed script step,
+   * a runner that didn't end its attempts or stop, and every finding of the safety audits (calls,
+   * events, logs, state predicates, attempt rewrites, stray tasks, traffic the proxy can't record).
+   */
+  safety: string[];
+  /** The scenario's own expectations against `actual` (checkExpectations), which known.ts checks again on the history it corrected. */
+  expectations: string[];
+  /**
+   * Each `await_state` for a final state that found its task in a state it doesn't leave by itself:
+   * another final state, or `scheduled` once the wait's deadline passed (the virtual clock never
+   * brings a retry due). The script went on, and the difference is the history's (a known entry's
+   * `state`).
+   */
+  settled: Array<{ task: string; want: string; got: string }>;
   /** The normalized history and trace of every task: what goldens hold. */
   actual: JsonObject;
   /** Every runner's events, for failure messages. */
   events: Map<string, RunnerEvent[]>;
+  /** Every runner's output as it kept it (stdout and stderr), by label: a mutation control reads it. */
+  output: Map<string, string>;
+}
+
+/** States a task leaves only by a script's own action (resume_task): an await for another one is over. */
+const SETTLED = new Set(['succeeded', 'failed', 'cancelled', 'quarantined']);
+
+/** An `await_state` that found its task settled elsewhere, as a problem line. */
+export function settledLine(s: { task: string; want: string; got: string }): string {
+  return `task ${s.task} is ${s.got}, not ${s.want}, and stays so unless the script acts`;
 }
 
 /** Scenario values in the tagged encoding, as the JSON an exact codec writes. */
@@ -116,7 +141,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   const { db, procs, network, clock } = fx;
   const awaitMs = options.awaitTimeoutMs ?? 30_000;
   const waitMs = (a: JsonObject): number => Math.min(num(a.timeout_ms) ?? awaitMs, options.waitCapMs ?? Number.POSITIVE_INFINITY);
-  const problems: string[] = [];
+  const problems: string[] = []; // the safety list (PlayResult.safety)
+  const settled: PlayResult['settled'] = [];
   const ids = new Map<string, string>(); // alias → task id
   const aliases = new Map<string, string>(); // task id → alias
   const runners = new Map<string, { runner: RunnerProcess; proxy: FaultProxy }>();
@@ -371,9 +397,14 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const id = await taskId(a.task, waitMs(a));
       const deadline = Date.now() + (waitMs(a));
       let state = await stateOf(id);
-      while (state !== a.state && Date.now() < deadline) {
+      const over = (): boolean => SETTLED.has(String(a.state)) && SETTLED.has(state); // settled elsewhere
+      while (state !== a.state && !over() && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 25));
         state = await stateOf(id);
+      }
+      if (state !== a.state && (over() || (SETTLED.has(String(a.state)) && state === 'scheduled'))) {
+        settled.push({ task: String(a.task), want: String(a.state), got: state });
+        return;
       }
       if (state !== a.state) throw new Error(`task ${String(a.task)} is ${state}, not ${String(a.state)}, after ${waitMs(a)} ms`);
     },
@@ -569,7 +600,7 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
   }
   // Long strings summarized (normalization.md, "Values", rule 5): a megabyte value is a length and a hash.
   const actual = summarizeLong(obj([['scenario', scenario.id], ['tasks', obj(tasks)]])) as JsonObject;
-  problems.push(...checkExpectations(scenario, actual));
+  const expectations = checkExpectations(scenario, actual);
   const { rows: violations } = await session.query<{ rule: string; id: string }>(STATE_PREDICATES);
   for (const v of violations) problems.push(`state predicate broken (T22): ${v.rule}, task ${aliases.get(v.id) ?? v.id}`);
   problems.push(...(await attemptRewrites(session, aliases)));
@@ -591,7 +622,8 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     });
   }
   problems.push(...auditCalls(recording.calls, signatures, aliases, handlerDone));
-  return { problems, actual, events };
+  const output = new Map([...runners].map(([label, { runner }]) => [label, runner.proc.output()]));
+  return { problems: [...problems, ...settled.map(settledLine), ...expectations], safety: problems, expectations, settled, actual, events, output };
 }
 
 /**

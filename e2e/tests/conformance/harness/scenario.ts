@@ -7,6 +7,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkPlainNumbers, expandRepeats, isObject, type Json, type JsonObject, Num, parseJson, toPlain } from './json.ts';
+import type { KnownEntry } from './known.ts';
 
 export const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 export const CONFORMANCE = join(ROOT, 'conformance');
@@ -62,17 +63,19 @@ export interface RunnerSpec {
   description: string;
   /** Run from the repository root; "node" means the suite's own Node. */
   command: string[];
+  /** Environment variables the process gets beyond the suite's own (an SDK mutation's switch). */
+  env?: Record<string, string>;
   reference: boolean;
   /** A path that must exist for the runner to be available (its SDK), relative to the root. */
   requires?: string;
   /** The SDK's package file (package.json, pyproject.toml), relative to the root: its version. */
   sdk?: string;
   /**
-   * Scenarios the SDK fails, each with its discrepancy's id and a problem the run must report: the
-   * SDK's bug, reported, which the runner doesn't paper over. The test passes while the scenario
-   * fails that way, and fails once it passes, so the entry goes when the SDK is fixed.
+   * Discrepancies reported against the SDK (harness/known.ts): each forgives exactly the differences
+   * it lists in one task's history, never a safety finding, and fails once they are gone, so the
+   * entry goes when the SDK is fixed.
    */
-  known?: Record<string, { id: string; problem: string }>;
+  known?: KnownEntry[];
   /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
   pending?: Record<string, string>;
 }
@@ -237,6 +240,16 @@ export function loadScenarios(): Scenario[] {
 }
 
 export function loadRunners(): RunnerSpec[] {
-  const raw = JSON.parse(readFileSync(join(CONFORMANCE, 'runners.json'), 'utf8')) as { runners: RunnerSpec[] };
-  return raw.runners;
+  const file = join(CONFORMANCE, 'runners.json');
+  const raw = parseJson(readFileSync(file, 'utf8'), file) as JsonObject;
+  return (raw.runners as JsonObject[]).map((r) => {
+    const spec = toPlain(Object.fromEntries(Object.entries(r).filter(([k]) => k !== 'known')) as JsonObject) as RunnerSpec;
+    if (!Array.isArray(r.known)) return spec;
+    // A known difference's values stay exact (Num), as the history they are compared with is.
+    spec.known = r.known.filter(isObject).map((k) => ({
+      ...(toPlain(Object.fromEntries(Object.entries(k).filter(([key]) => key !== 'differences')) as JsonObject) as Omit<KnownEntry, 'differences'>),
+      differences: (Array.isArray(k.differences) ? k.differences.filter(isObject) : []).map((d) => ({ path: String(d.path), expected: d.expected, actual: d.actual })),
+    }));
+    return spec;
+  });
 }

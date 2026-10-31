@@ -23,7 +23,7 @@ const BROKEN: RunnerSpec = {
 const TYPESCRIPT = loadRunners().find((r) => r.name === 'typescript');
 const MISCONFIGURED: RunnerSpec | undefined = TYPESCRIPT === undefined || (TYPESCRIPT.requires !== undefined && !existsSync(join(ROOT, TYPESCRIPT.requires)))
   ? undefined
-  : { ...TYPESCRIPT, name: 'typescript-misconfigured', known: {} };
+  : { ...TYPESCRIPT, name: 'typescript-misconfigured', known: [] };
 
 // Every wait gets the scenarios' own 30 s on the wall clock, room for a loaded machine (the review
 // saw rerun-step miss a 10 s one). A case marked `timesOut` fails on a wait for something the broken

@@ -44,7 +44,7 @@ export class RunnerProcess {
   }): Promise<RunnerProcess> {
     const [file, ...rest] = options.spec.command;
     const command = [file === 'node' ? process.execPath : file!, ...rest, ...(options.args ?? [])];
-    const proc = await options.procs.spawn(`runner-${options.label}`, command, { cwd: ROOT, stdin: true });
+    const proc = await options.procs.spawn(`runner-${options.label}`, command, { cwd: ROOT, stdin: true, ...(options.spec.env === undefined ? {} : { env: options.spec.env }) });
     const runner = new RunnerProcess(options.label, proc, options.policy);
     void runner.#pump();
     runner.send({ type: 'start', ...options.start });

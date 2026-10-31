@@ -1,0 +1,72 @@
+// Mutation controls (review B1 to B4): an SDK runner with one defect patched into its process, never
+// into the SDK's files, must fail the scenario that exists to catch it, judged exactly as
+// scenarios.e2e.ts judges the unpatched runner (its known entries applied). Each control first
+// checks that its mutation was applied: a missing anchor fails the control instead of passing it.
+//
+// TypeScript: a Node load hook (mutants/typescript.mjs). Python: monkeypatching in the runner's own
+// process (e2e/workers/python/conformance_mutants.py). Both are switched on by
+// RIPRESA_CONFORMANCE_MUTANT.
+
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { expect, test } from '../../fixtures/index.ts';
+import { judge } from './harness/known.ts';
+import { play } from './harness/play.ts';
+import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT, type RunnerSpec } from './harness/scenario.ts';
+
+interface Control {
+  runner: string;
+  mode: string;
+  review: string;
+  what: string;
+  scenario: string;
+  reads: RegExp;
+}
+
+const CONTROLS: Control[] = [
+  {
+    runner: 'typescript', mode: 'known-double', review: 'B2', scenario: 'codec/size-bound',
+    what: 'completes a task a second time, in a scenario with a known discrepancy',
+    reads: /complete sent for t-at@1 after the runner was told the attempt had ended \(complete answered "ok"\)/,
+  },
+];
+
+/** The runner with its mutation switched on: TypeScript's through the load hook, Python's through its own switch. */
+function mutated(spec: RunnerSpec, mode: string): RunnerSpec {
+  const env = { ...spec.env, RIPRESA_CONFORMANCE_MUTANT: mode };
+  if (spec.name !== 'typescript') return { ...spec, name: `${spec.name}-mutant`, env };
+  const [node, ...rest] = spec.command;
+  return { ...spec, name: 'typescript-mutant', env, command: [node!, '--import=./e2e/tests/conformance/mutants/typescript.mjs', ...rest] };
+}
+
+const runners = new Map(loadRunners().filter((r) => r.requires === undefined || existsSync(join(ROOT, r.requires))).map((r) => [r.name, r]));
+
+// The other half of B2: an entry whose discrepancy is gone fails. The reference runner, which has
+// none, judged with the TypeScript runner's entries for codec/size-bound, as a fixed SDK would be.
+const sizeBound = (runners.get('typescript')?.known ?? []).filter((k) => k.scenario === 'codec/size-bound');
+if (sizeBound.length > 0) {
+  test('conformance: a known entry fails once its discrepancy is gone (B2, the reference runner under TS-2)', { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
+    const scenario = loadScenarios().find((s) => s.id === 'codec/size-bound')!;
+    const result = await play(scenario, { db, procs, network, clock }, { runner: runners.get('sql')! });
+    expect(result.problems).toEqual([]);
+    const problems = judge(scenario, result, sizeBound, { update: false }).join('\n\n');
+    expect(problems).toMatch(/TS-2 doesn't show as conformance\/runners.json describes it: t-step-over's error is \{"type":"value_profile"\}, not \{"type":"NonRetryableError"\}/);
+  });
+}
+
+for (const c of CONTROLS) {
+  const spec = runners.get(c.runner);
+  if (spec === undefined) continue; // the SDK isn't installed here
+  test(`conformance: the suite fails the ${c.runner} SDK mutated so it ${c.what} (${c.review}, ${c.mode})`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
+    const scenario = loadScenarios().find((s) => s.id === c.scenario);
+    if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
+    const out = CATALOG_OPT_OUTS[scenario.id];
+    if (out !== undefined) invariants.optOut(out.why, out.ids);
+    const result = await play(scenario, { db, procs, network, clock }, { runner: mutated(spec, c.mode) });
+    const output = [...result.output.values()].join('\n');
+    expect(output, `the ${c.mode} mutation must be applied, or the control proves nothing`).toContain(`conformance mutant ${c.mode}: applied to`);
+    const problems = judge(scenario, result, (spec.known ?? []).filter((k) => k.scenario === scenario.id), { update: false });
+    expect(problems.join('\n\n')).toMatch(c.reads);
+  });
+}

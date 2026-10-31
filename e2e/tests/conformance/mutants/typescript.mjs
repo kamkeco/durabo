@@ -1,0 +1,61 @@
+// Mutation controls for the TypeScript runner (mutants.e2e.ts): a Node load hook that patches one
+// file of the SDK, or of the runner, as it is loaded into the runner's own process, never on disk.
+// RIPRESA_CONFORMANCE_MUTANT names the mutation; each replaces an anchor that must be in the file
+// as loaded, and a missing anchor stops the process at once, so a refactor can't quietly disable a
+// control. Each application prints `conformance mutant <mode>: applied to <file>` on stderr, which
+// the control checks before it reads the scenario's verdict.
+//
+//   node --import=./e2e/tests/conformance/mutants/typescript.mjs e2e/workers/typescript/conformance.ts
+
+import { registerHooks } from 'node:module';
+
+const mode = process.env.RIPRESA_CONFORMANCE_MUTANT;
+
+/** Each mutation: the file it patches (a URL suffix), and the anchors it replaces there. */
+const MUTATIONS = {
+  // Review B2: a second complete after the first was answered ok, in another implicit transaction,
+  // as an SDK completing twice would send it (the runner's stand-in observer sends it).
+  'known-double': ['/e2e/workers/typescript/conformance-observer.ts', [[
+    'await observer.#after(fn, params ?? [], result.rows ?? []);',
+    "if (fn === 'complete' && result.rows?.[0]?.status === 'ok') await original.call(this, config, values);\n        await observer.#after(fn, params ?? [], result.rows ?? []);",
+  ]]],
+  // Review B1: the SDK logs every payload it starts a handler with, message and structured field.
+  'sdk-log': ['/sdk/typescript/src/worker.ts', [[
+    'const codec = handle.options.codec;',
+    "this.logger.warn('payload ' + JSON.stringify(payload), { taskId: run.taskId, sdk_specific: { payload } });\n      const codec = handle.options.codec;",
+  ]]],
+  // Review B3: the SDK's lost-lease guard no longer throws, so it goes on with the next operation.
+  'sdk-fence': ['/sdk/typescript/src/run.ts', [['if (flow !== null) throw flow;', 'if (false && flow !== null) throw flow;']]],
+  // Review B4: a replayed step failure is raised as another error than the one recorded.
+  'sdk-error-replay': ['/sdk/typescript/src/context.ts', [[
+    'if (found !== undefined) return unwrap<T>(run, seq, name, found.value);',
+    "if (found !== undefined) { if (found.value !== null && typeof found.value === 'object' && 'error' in found.value) throw new Error('wrong replayed error'); return unwrap<T>(run, seq, name, found.value); }",
+  ]]],
+  // The replay's kind and name check gone: a renamed step replays another's checkpoint.
+  'sdk-replay': ['/sdk/typescript/src/run.ts', [[
+    'if (found !== undefined && (found.kind !== kind || found.name !== name)) {',
+    'if (false && found !== undefined && (found.kind !== kind || found.name !== name)) {',
+  ]]],
+};
+
+if (mode !== undefined) {
+  const mutation = MUTATIONS[mode];
+  if (mutation === undefined) throw new Error(`conformance mutant: no mutation ${mode}`);
+  const [suffix, anchors] = mutation;
+  registerHooks({
+    load(url, context, next) {
+      const loaded = next(url, context);
+      if (!url.endsWith(suffix) || loaded.source === undefined || loaded.source === null) return loaded;
+      let source = typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source).toString('utf8');
+      for (const [from, to] of anchors) {
+        if (!source.includes(from)) {
+          process.stderr.write(`conformance mutant ${mode}: anchor absent in ${url}: ${from}\n`);
+          process.exit(71);
+        }
+        source = source.replace(from, to);
+      }
+      process.stderr.write(`conformance mutant ${mode}: applied to ${suffix}\n`);
+      return { ...loaded, source };
+    },
+  });
+}

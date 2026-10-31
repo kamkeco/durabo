@@ -8,16 +8,20 @@
 //   RIPRESA_CONFORMANCE_PENDING=1 scripts/e2e.sh tests/conformance    also run pending scenarios, to see whether
 //                                                                     their decision has landed (they fail until it has)
 
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
-import { compareGolden, UPDATE } from './harness/golden.ts';
+import { UPDATE } from './harness/golden.ts';
+import { formatGolden } from './harness/json.ts';
+import { judge } from './harness/known.ts';
 import { play } from './harness/play.ts';
 import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT } from './harness/scenario.ts';
 
 const scenarios = loadScenarios();
 const PENDING = process.env.RIPRESA_CONFORMANCE_PENDING === '1';
+/** RIPRESA_CONFORMANCE_DUMP=<dir>: each run's normalized history goes to <dir>/<runner>/<scenario id>.json. */
+const DUMP = process.env.RIPRESA_CONFORMANCE_DUMP;
 const runners = loadRunners().filter((r) => r.requires === undefined || existsSync(join(ROOT, r.requires)));
 
 for (const runner of runners) {
@@ -25,21 +29,22 @@ for (const runner of runners) {
     // Pending for everyone (the scenario's own `pending`), or for this runner's SDK (runners.json).
     const pending = scenario.pending?.waits_for ?? runner.pending?.[scenario.id];
     if (pending !== undefined && !PENDING) continue;
-    const known = runner.known?.[scenario.id];
-    const suffix = pending !== undefined ? ` (pending: ${pending})` : known !== undefined ? ` (known: ${known.id})` : '';
+    // Discrepancies reported against the SDK (runners.json, "known"; harness/known.ts): each forgives
+    // the differences it lists and nothing else, and fails once they are gone.
+    const known = (runner.known ?? []).filter((k) => k.scenario === scenario.id);
+    const ids = [...new Set(known.map((k) => k.id))].join(', ');
+    const suffix = pending !== undefined ? ` (pending: ${pending})` : known.length > 0 ? ` (known: ${ids})` : '';
     test(`conformance ${runner.name}: ${scenario.id}${suffix}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
       const out = CATALOG_OPT_OUTS[scenario.id];
       if (out !== undefined) invariants.optOut(out.why, out.ids);
       const result = await play(scenario, { db, procs, network, clock }, { runner });
-      const update = UPDATE && runner.reference && result.problems.length === 0;
-      const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update })];
-      if (known !== undefined && pending === undefined) {
-        // A discrepancy reported against the SDK (runners.json, "known"): it must still show, and
-        // once it doesn't, the entry goes.
-        expect(problems.join('\n\n'), `${known.id} no longer shows in ${scenario.id}: remove it from conformance/runners.json`).toContain(known.problem);
-        return;
+      if (DUMP !== undefined) {
+        // The normalized history, for writing a known entry's paths and values (conformance/README.md).
+        mkdirSync(join(DUMP, runner.name, dirname(scenario.id)), { recursive: true });
+        writeFileSync(join(DUMP, runner.name, `${scenario.id}.json`), `${formatGolden(result.actual)}\n`);
       }
-      expect(problems.join('\n\n')).toBe('');
+      const update = UPDATE && runner.reference && result.problems.length === 0;
+      expect(judge(scenario, result, pending === undefined ? known : [], { update }).join('\n\n')).toBe('');
     });
   }
 }

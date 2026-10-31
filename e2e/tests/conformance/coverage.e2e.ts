@@ -8,6 +8,7 @@ import { join, relative } from 'node:path';
 import { expect, test } from '../../fixtures/index.ts';
 import { goldenPath } from './harness/golden.ts';
 import { canonical, isObject, type Json, parseJson } from './harness/json.ts';
+import { entryProblems } from './harness/known.ts';
 import { CONFORMANCE, loadRunners, loadScenarios, ROOT, type Scenario, validate } from './harness/scenario.ts';
 import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
@@ -179,14 +180,16 @@ test("conformance: an SDK runner's known discrepancies and pending scenarios nam
   const byId = new Map(loadScenarios().map((s) => [s.id, s]));
   const problems: string[] = [];
   for (const runner of loadRunners()) {
-    const entries = [...Object.keys(runner.known ?? {}), ...Object.keys(runner.pending ?? {})];
+    const entries = [...new Set([...(runner.known ?? []).map((k) => k.scenario), ...Object.keys(runner.pending ?? {})])];
     if (runner.reference && entries.length > 0) problems.push(`the reference runner ${runner.name} lists known or pending scenarios: the goldens are its own`);
     for (const id of entries) {
       const s = byId.get(id);
       if (s === undefined) problems.push(`runners.json: ${runner.name} lists ${id}, but there is no such scenario`);
       else if (s.pending !== undefined) problems.push(`runners.json: ${runner.name} lists ${id}, which is pending for every runner (${s.pending.waits_for})`);
     }
-    for (const [id, k] of Object.entries(runner.known ?? {})) if (k.id === '' || k.problem === '') problems.push(`runners.json: ${runner.name}'s known ${id} needs an id and the problem it shows`);
+    // Each known entry is structural (harness/known.ts; review B2): one task, the paths it differs at, both values.
+    for (const k of runner.known ?? []) problems.push(...entryProblems(k).map((p) => `runners.json: ${runner.name}'s known ${p}`));
+    for (const id of Object.keys(runner.pending ?? {})) if ((runner.known ?? []).some((k) => k.scenario === id)) problems.push(`runners.json: ${runner.name} lists ${id} as both known and pending`);
     for (const [id, why] of Object.entries(runner.pending ?? {})) if (why === '') problems.push(`runners.json: ${runner.name}'s pending ${id} needs its reason`);
     if (runner.reference) continue;
     if (runner.sdk === undefined) {
