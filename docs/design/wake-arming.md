@@ -466,13 +466,15 @@ its defaults.
 
 **State.** The listener's backend PID and start time (step 1); whether its session is still fresh
 (its first health ping not yet heard), and how many fresh sessions lost their first ping (step
-9); the health ping's send time, the last one's and the last round trip; the reconnect back-off,
+9); the health ping's send time, the last one's and the last round trip; when the last
+`queue_usage` warning was logged, kept across sessions (step 9); the reconnect back-off,
 its delay and due time; whether the worker is in poll-only mode; the old listener backends (PID,
 start time, and when each was lost) whose end the owed handovers wait for, and the owed
 handovers' back-off (steps 6 and 8). Per shard: the key it holds (none, `arm` or `cover`); a
 back-off (none, `retry` or `locked`, with its current delay and due time); its give-up back-off
 (whether its last claim gave up, its delay and its due time: Claims); two flags, *work* (a
-notification with an empty payload) and *handover* (payload `handover`); and *owed*, a handover
+notification with any payload but `handover`, producers' empty one included) and *handover*
+(payload `handover`); and *owed*, a handover
 this worker still owes the shard's covered workers. The claim loop's own: the next safety poll;
 the failed claim's back-off; and the shards claimed right after a `work` answer.
 
@@ -481,10 +483,12 @@ own backend PID, the one step 1 read with `pg_backend_pid()` (libpq `PGnotify.be
 node-postgres the notification's `processId`; psycopg `Notify.pid`), since a handover reaches its
 sender too. Never compare it with the PID the driver reports for its connection (libpq
 `PQbackendPID`, node-postgres `processID`, psycopg `conn.info.backend_pid`): behind a session
-pooler that one is the pooler's, not the server's (round 10). A *handover* sets its flag only
-while the shard's key isn't the arm. Taking the arm clears the shard's *handover*, whenever the
+pooler that one is the pooler's, not the server's (round 10). Any payload other than `handover`
+sets *work* (review 5's S6): producers send an empty one, and a payload a later protocol adds
+must still wake the worker, at the cost of a claim. A *handover* sets its flag only while the
+shard's key isn't the arm. Taking the arm clears the shard's *handover*, whenever the
 notification arrived. A notification on the worker's ping channel is its health ping (step 9);
-one on a channel the worker doesn't serve is ignored. A notification that arrives during a
+one on a channel the worker doesn't serve is ignored, whatever its payload. A notification that arrives during a
 `wake_*` call is judged once the call has answered, against the keys that call recorded: a
 handover that came during the `wake_arm` that took its shard's arm is dropped. psycopg keeps what
 arrives during a call for its next read; node-postgres emits `'notification'` at once, so queue
@@ -718,7 +722,11 @@ the pass after it.
    ping not heard within 10 s of its send is a lost listener (step 8); a fresh session has none
    outstanding (step 1). A ping call that fails is the pool's trouble, not the listener's: the
    next is due 10 s after it. A heard ping ends the session's freshness, resets the reconnect
-   back-off and the count below, and gives the round trip readiness checks report. After three
+   back-off and the count below, and gives the round trip readiness checks report. The ping's
+   answer carries `queue_usage`, the share of PostgreSQL's notification queue in use, which every
+   database on the server shares: while it's above 0.5 (`ripresa.notify_queue_limit()`, above
+   which producers stop notifying), log a warning at most once a minute (review 5's S7). The
+   minute runs across reconnects, so a listener that keeps reconnecting doesn't repeat it. After three
    fresh sessions lost because their first ping never arrived, with no ping heard since, log a
    warning and only poll for the process's life (poll-only mode: no more reconnects; the debts
    are step 6's; each wait jittered as step 4 says): a single miss under load would turn wake-ups
