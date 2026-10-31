@@ -44,8 +44,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.packaged:
         sys.path.insert(0, args.packaged)
-    import ripresa  # noqa: PLC0415 - after --packaged chose where it comes from
-    import ripresa._migrate as migrate_module  # noqa: PLC0415
+    import ripresa
+    import ripresa._migrate as migrate_module
 
     ripresa.enable_logging()
     if args.cli is not None:
@@ -56,7 +56,7 @@ def main() -> int:
             return int(exit_.code or 0)
         return 0
     if args.fast_backoff:
-        migrate_module._pause = lambda errors: 0.01  # type: ignore[assignment]  # noqa: ARG005
+        migrate_module._pause = lambda errors: 0.01  # type: ignore[assignment]
     app = ripresa.App(os.environ["RIPRESA_DSN"])
     options = json.loads(args.options)
     if args.cancel_after is not None:
