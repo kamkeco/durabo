@@ -1,6 +1,6 @@
 // Bundles the CLI into one CommonJS file, dist/ripresa.cjs: the CLI, the parts of the TypeScript
-// SDK it uses (ripresa/admin, through tsconfig.json's paths), node-postgres, and the engine's SQL
-// files, so `migrate` needs nothing from the repository. scripts/build-cli.sh turns the file into a
+// SDK it uses (ripresa/admin, through tsconfig.json's paths), node-postgres, the engine's SQL
+// files and the migration bundle, so `migrate` needs nothing from the repository. scripts/build-cli.sh turns the file into a
 // single executable (Node's single executable applications want one CommonJS script).
 //
 //   node build.mjs        (npm run build runs tsc first)
@@ -18,6 +18,8 @@ const files = readdirSync(sqlDir)
   .sort()
   .map((name) => ({ name, text: readFileSync(join(sqlDir, name), 'utf8') }));
 if (files.length === 0) throw new Error(`no .sql files in ${sqlDir}`);
+// The migration bundle, byte for byte: migrate hands its text to the engine as is.
+const bundle = readFileSync(join(here, '..', 'sql', 'migrations', 'bundle.json'), 'utf8');
 const { version } = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'));
 
 mkdirSync(join(here, 'dist'), { recursive: true });
@@ -37,6 +39,7 @@ await build({
   external: ['pg-native', 'pg-cloudflare'],
   define: {
     __RIPRESA_ENGINE_SQL__: JSON.stringify(files),
+    __RIPRESA_BUNDLE__: JSON.stringify(bundle),
     __RIPRESA_CLI_VERSION__: JSON.stringify(version),
   },
   // The SDK's sqlDir() reads import.meta.url only when no directory is given; the CLI always

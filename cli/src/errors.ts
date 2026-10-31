@@ -21,7 +21,9 @@ export const EXIT = {
   permission: 5,
   /** The task or schedule doesn't exist. */
   notFound: 6,
-  /** The engine refused the action in the target's current state (resume a running task...). */
+  /** `migrate`: another session holds the migration lock (6 too: no other command can meet it). */
+  held: 6,
+  /** The engine refused the action in the target's current state (resume a running task...); a migration step failed. */
   refused: 7,
   /** A bug in the CLI: anything unexpected. */
   internal: 70,
@@ -30,7 +32,7 @@ export const EXIT = {
 } as const;
 
 export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
-export type ErrorKind = 'usage' | 'connection' | 'schema' | 'permission' | 'not_found' | 'refused' | 'internal';
+export type ErrorKind = 'usage' | 'connection' | 'schema' | 'permission' | 'not_found' | 'held' | 'refused' | 'internal';
 
 const EXIT_OF: Record<ErrorKind, ExitCode> = {
   usage: EXIT.usage,
@@ -38,6 +40,7 @@ const EXIT_OF: Record<ErrorKind, ExitCode> = {
   schema: EXIT.schema,
   permission: EXIT.permission,
   not_found: EXIT.notFound,
+  held: EXIT.held,
   refused: EXIT.refused,
   internal: EXIT.internal,
 };

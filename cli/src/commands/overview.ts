@@ -149,19 +149,24 @@ export const workers: CommandSpec<Ctx> = {
   path: ['workers'],
   summary: 'workers, from register_worker and heartbeat_worker: live ones by default',
   flags: [
-    { name: 'all', type: 'bool', help: 'every registration, the dead too, most recently seen first' },
+    { name: 'all', type: 'bool', help: 'every registration, the dead too, by worker id: pages that miss and repeat no one' },
     { name: 'live-ms', type: 'int', value: '<ms>', help: `seen within this long counts as live, 1000 to 3600000 (default ${LIVE_MS})` },
-    { name: 'limit', type: 'int', value: '<n>', help: 'workers per page, 1 to 1000 (default 50)' },
+    { name: 'limit', type: 'int', value: '<n>', help: 'workers per page, 1 to 1000 (default 1000: the live list is one page)' },
     { name: 'after', type: 'string', value: '<cursor>', help: 'the next page, from the cursor the previous page printed' },
   ],
+  details: 'Live workers come most recently seen first, and each heartbeat moves a worker up the list, so a worker that heartbeats between two pages can be missed: the live list is one page, up to 1,000, and says when more workers are live. --all lists every registration by worker id, which never changes, so its pages miss and repeat no one.',
   async run(ctx) {
     const db = await ctx.db();
+    const all = ctx.bool('all');
     const liveMs = ctx.int('live-ms', 1000, 3_600_000, LIVE_MS);
+    const limit = ctx.int('limit', 1, 1000, 1000);
     const page = (await db.one<{ page: { workers: WorkerItem[]; next: unknown; running_capped: boolean } }>(
       'select ripresa_v1.list_workers($1, $2, $3::jsonb, $4) as page',
-      [ctx.bool('all'), liveMs, ctx.cursorJson('workers'), ctx.int('limit', 1, 1000, 50)])).page;
+      [all, liveMs, ctx.cursorJson('workers'), limit])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
-    if (ctx.json) return ctx.emit({ workers: page.workers, next, running_capped: page.running_capped, live_ms: liveMs });
+    // The live list has more workers than the page shows (CLI review 2, N2).
+    const capped = !all && next !== null;
+    if (ctx.json) return ctx.emit({ workers: page.workers, next, capped, running_capped: page.running_capped, live_ms: liveMs });
     if (page.workers.length === 0) {
       return ctx.out(ctx.bool('all') ? 'no worker has ever registered' : `no live worker (none seen within ${duration(liveMs)}); --all shows every registration`);
     }
@@ -177,7 +182,12 @@ export const workers: CommandSpec<Ctx> = {
       { header: 'TASKS', value: (w) => (w.capabilities.length ? w.capabilities.map((c) => `${c.task}@${c.version}`).join(',') : '-') },
     ]));
     if (page.running_capped) ctx.out('(running counts read the first 10,000 or so tasks of the running set, the call\'s budget: "+" marks them)');
-    if (next !== null) ctx.out(`more: ripresa workers${ctx.bool('all') ? ' --all' : ''} --after ${next}`);
+    if (capped) {
+      // No `more:` line: each heartbeat moves a worker up the list, so a second page can miss some.
+      ctx.out(`(capped: more than ${int(limit)} workers are live, and these are the ${int(limit)} seen most recently. Each heartbeat moves a worker up the list, so pages after this one could miss some: \`ripresa workers --all\` lists every registration by worker id, in pages that miss no one${limit < 1000 ? '; --limit 1000 shows up to 1,000 live workers in one page' : ''})`);
+    } else if (next !== null) {
+      ctx.out(`more: ripresa workers --all --after ${next}`);
+    }
   },
 };
 

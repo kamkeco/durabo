@@ -4,7 +4,11 @@
 // queues of ready and scheduled tasks beside a running set, at two backlog sizes, built through
 // the engine; the entries each call returns from ripresa's indexes are counted by PostgreSQL
 // (pg_stat_get_xact_tuples_returned). Where the budget stops a page, its cursor carries on, and the
-// pages together list every queue and routing key once.
+// pages together list every queue and routing key once. The larger backlog is the smallest that
+// still gives every call more to read than its budget: more than 10,000 ready tasks (ready_versions,
+// task_counts, list_queues' counts) and more than 10,000 running ones (list_workers), with a few
+// scheduled ones beside them, about 21,000 tasks rather than review 1's 34,200, so the teardown
+// check of the invariant catalog stays well inside its budget on a loaded machine (CLI review 2).
 
 import type pg from 'pg';
 
@@ -71,18 +75,54 @@ async function pages<T>(s: pg.Client, sql: string, cursor: (next: unknown) => un
   return out;
 }
 
+test('task_counts counts each state to at least 1,111 when all nine are over the cap: the entry that tells a count it has more is on top of the budget (CLI review 2, N6)', { timeout: 120_000 }, async ({ db, invariants }) => {
+  invariants.optOut('sets a queue\'s tasks waiting by UPDATE, without the open waits the engine would write behind them', ['I3']);
+  const s = await db.session();
+  const n = 1_200;
+  await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["n6"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
+  // Running, ready and scheduled tasks, and cancelled ones, through the engine.
+  await enqueueMany(s, 'n6', n);
+  for (let running = 0; running < n;) {
+    const { rows } = await s.query<{ n: string }>(`select count(*) as n from ripresa_v1.claim($1, 'n6', '[{"task": "job", "version": 1}]', 1000, 3600000)`, [WORKER_ID]);
+    expect(Number(rows[0]?.n)).toBeGreaterThan(0);
+    running += Number(rows[0]?.n);
+  }
+  await enqueueMany(s, 'n6', n);
+  await enqueueMany(s, 'n6', n, { run_at: '2031-01-01T00:00:00Z' });
+  await enqueueMany(s, 'n6c', n);
+  await s.query("select count(ripresa_v1.cancel(t.id)) from ripresa.tasks as t where t.queue = 'n6c'");
+  // Waiting, held, quarantined and failed ones, a queue of each, set from ready by UPDATE.
+  for (const [queue, set] of [
+    ['n6w', "state = 'waiting'"],
+    ['n6h', "state = 'held'"],
+    ['n6q', `state = 'quarantined', error = '{"type": "Undecodable", "message": "x"}'`],
+    ['n6f', `state = 'failed', error = '{"type": "Boom", "message": "x"}', finished_at = now(), expire_at = now() + interval '7 days'`],
+  ] as const) {
+    await enqueueMany(s, queue, n);
+    await s.query(`update ripresa.tasks set ${set} where queue = $1`, [queue]);
+  }
+  await s.query('vacuum analyze ripresa.tasks');
+  const counts = (await s.query<{ state: string; count: number; capped: boolean }>('select * from ripresa_v1.task_counts(null, 10000)')).rows;
+  // The review's numbers: running and quarantined to 1,111, the other seven to 1,110.
+  expect(counts.filter((c) => !c.capped || c.count < 1_111), JSON.stringify(counts)).toEqual([]);
+  expect(counts.reduce((sum, c) => sum + c.count, 0)).toBeLessThanOrEqual(BUDGET);
+  expect(await entriesRead(s, 'select * from ripresa_v1.task_counts(null, 10000)')).toBeLessThanOrEqual(BUDGET + 9);
+});
+
 test('every read function reads at most its budget of index entries a call, at two backlog sizes', { timeout: 240_000 }, async ({ db }) => {
   const s = await db.session();
   await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["busy", "b1"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
   const reads: Record<string, number[]> = {};
   let perQueue = 0;
+  let laterPerQueue = 0;
   let running = 0;
-  for (const [size, busy] of [[300, 5_100], [600, 10_200]] as const) {
+  for (const [size, later, busy] of [[260, 10, 5_100], [520, 20, 10_200]] as const) {
     for (const q of NAMES) {
       await enqueueMany(s, q, size - perQueue);
-      await enqueueMany(s, q, size - perQueue, { run_at: '2031-01-01T00:00:00Z' });
+      await enqueueMany(s, q, later - laterPerQueue, { run_at: '2031-01-01T00:00:00Z' });
     }
     perQueue = size;
+    laterPerQueue = later;
     // The running set: claimed through the engine, with hour-long leases.
     await enqueueMany(s, 'busy', busy - running);
     while (running < busy) {
@@ -100,7 +140,8 @@ test('every read function reads at most its budget of index entries a call, at t
     const queuePages = await pages<{ queues: Array<{ queue: string; counts: Record<string, { count: number; capped: boolean }> }> }>(
       s, 'select ripresa_v1.list_queues($1, 100, 1000)', (next) => next);
     expect(queuePages.flatMap((p) => p.page.queues.map((q) => q.queue))).toEqual([...NAMES, 'busy'].sort());
-    expect(queuePages.length).toBeGreaterThan(1);
+    // The budget ends a page when the queues' counts need more than it: at the larger size.
+    expect(queuePages.length > 1).toBe(size * QUEUES > BUDGET);
     for (const { page, read } of queuePages) {
       expect(read, JSON.stringify(page.next)).toBeLessThanOrEqual(BUDGET + SLACK);
       expect(page.capped).toBe(page.next !== null);
@@ -123,5 +164,5 @@ test('every read function reads at most its budget of index entries a call, at t
       'select ripresa_v1.list_workers(false, 30000, null, 1000) as page')).rows[0]?.page;
     expect({ capped: workers?.running_capped, running: (workers?.workers[0]?.running ?? 0) <= BUDGET }).toEqual({ capped: busy > BUDGET, running: true });
   }
-  console.log(`index entries read a call, at 300 and 600 tasks a queue: ${JSON.stringify(reads)}`);
+  console.log(`index entries read a call, at 260 and 520 ready tasks a queue: ${JSON.stringify(reads)}`);
 });
