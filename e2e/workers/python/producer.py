@@ -304,7 +304,7 @@ async def hooks() -> dict[str, Any]:
     loop.set_default_executor(mine)
     terms: list[str] = []
     loop.add_signal_handler(signal.SIGTERM, terms.append, "app")
-    worker = app.worker(queues=["basic"], concurrency=1, lease=2, poll_interval=0.1)
+    worker = app.worker(queues=["basic"], concurrency=1, lease=10, poll_interval=0.1)
     running = asyncio.ensure_future(worker.run())
     out: dict[str, Any] = {"sum": (await (await add_async.enqueue({"a": 1, "b": 2})).result(timeout=15))["sum"]}
     worker.stop()

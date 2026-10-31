@@ -49,7 +49,11 @@ end $$;
 
 -- The end-of-install assertion: an install or upgrade that would leave anything in Ripresa's
 -- schemas open to PUBLIC fails (42501). scripts/check-sql.sh and the access-matrix test make the
--- same check.
+-- same check. So does one where a role other than the owner holds CREATE on either schema (E17,
+-- review R2): migrations' conditions count only the owner's objects. The convergence above revokes
+-- such a grant (the installing role's default privileges could make one), and no other session
+-- sees the schemas before the install commits, so here it is only asserted; migration_finish (974)
+-- refuses it before its convergence, since a migration's steps commit one by one.
 do $$
 declare
   v_open text;
@@ -83,6 +87,18 @@ begin
   if v_open is not null then
     raise exception using errcode = '42501',
       message = format('install: PUBLIC must have no privilege in Ripresa''s schemas, but has: %s', v_open);
+  end if;
+  -- PUBLIC is grantee 0, with no pg_roles row (review S1).
+  select string_agg(format('schema %s to %s', n.nspname, coalesce(r.rolname::text, 'PUBLIC')), ', '
+                    order by n.nspname, coalesce(r.rolname::text, 'PUBLIC')) into v_open
+  from pg_namespace as n
+  cross join aclexplode(n.nspacl) as a
+  left join pg_roles as r on r.oid = a.grantee
+  where n.nspname in ('ripresa', 'ripresa_v1') and a.privilege_type = 'CREATE' and a.grantee <> n.nspowner;
+  if v_open is not null then
+    raise exception using errcode = '42501', message = format(
+      'install: only the owner of Ripresa''s schemas (%s) may create objects in them, but CREATE is granted on %s: revoke it',
+      ripresa.migration_owner(), v_open);
   end if;
 end $$;
 

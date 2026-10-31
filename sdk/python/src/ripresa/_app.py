@@ -3,12 +3,17 @@
 Connections: the async API uses a small pool (``pool_size``, default 4), opened on first use; the
 synchronous facade has its own pool of the same size. Both are autocommit, so every call commits
 on its own, unless you pass ``conn=``: then the call runs on your connection, in your transaction.
+The async pool belongs to the process, whichever code opens it: a handler's first enqueue opens it
+outside its attempt (``untracked``). A pooled connection the server ended while it was idle is
+found so before a call is sent on it, without a round trip, and the call goes to another connection
+(``_found_ended``); a call that fails once sent goes to the caller, whose outcome may be unknown.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import select
 import sys
 import time
 import uuid
@@ -28,6 +33,7 @@ from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
 from ._profile import MAX_BATCH, RetryPolicy
 from ._sql import CANCEL, ENQUEUE_MANY, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
+from ._work import untracked
 
 if TYPE_CHECKING:
     if sys.version_info >= (3, 11):
@@ -104,13 +110,18 @@ class App:
     # -- async producer API --------------------------------------------------------------------
 
     async def _get_pool(self) -> AsyncConnectionPool[psycopg.AsyncConnection[Any]]:
+        """The producer pool, opened on first use. Its own tasks (its workers and its scheduler, which
+        add connections and replace lost and expired ones) live as long as the pool, so they are
+        started untracked: opened by a handler's first enqueue, they would otherwise be pieces of
+        that attempt, cancelled when it ends (review 7, F1)."""
         if self._pool is None:
             kwargs = {"autocommit": True, **connect_kwargs(self.dsn, Limits.for_producer(), "ripresa-client")}
-            pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
-                self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
-            )
-            self._pool = pool
-            await pool.open(wait=True, timeout=30)
+            with untracked():
+                pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] = AsyncConnectionPool(
+                    self.dsn, kwargs=kwargs, min_size=1, max_size=self.pool_size, open=False, name="ripresa-client"
+                )
+                self._pool = pool
+                await pool.open(wait=True, timeout=30)
         return self._pool
 
     async def _rows(
@@ -129,10 +140,16 @@ class App:
 
         async def on_pool() -> list[dict[str, Any]]:
             pool = await self._get_pool()
-            async with pool.connection() as own:
-                cur = own.cursor(row_factory=dict_row)
-                await cur.execute(sql, params)
-                return await cur.fetchall()
+            ended = 0
+            while True:
+                async with pool.connection() as own:
+                    if ended < pool.max_size and _found_ended(own):
+                        ended += 1
+                        await own.close()  # the pool replaces it; nothing was sent on it
+                        continue
+                    cur = own.cursor(row_factory=dict_row)
+                    await cur.execute(sql, params)
+                    return await cur.fetchall()
 
         return await call_async(on_pool)
 
@@ -242,10 +259,17 @@ class SyncApp:
             return call_sync(on_caller, retry=False)
 
         def on_pool() -> list[dict[str, Any]]:
-            with self._get_pool().connection() as own:
-                cur = own.cursor(row_factory=dict_row)
-                cur.execute(sql, params)
-                return cur.fetchall()
+            pool = self._get_pool()
+            ended = 0
+            while True:
+                with pool.connection() as own:
+                    if ended < pool.max_size and _found_ended(own):
+                        ended += 1
+                        own.close()  # as in App._rows
+                        continue
+                    cur = own.cursor(row_factory=dict_row)
+                    cur.execute(sql, params)
+                    return cur.fetchall()
 
         return call_sync(on_pool)
 
@@ -307,6 +331,39 @@ class SyncApp:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _found_ended(conn: psycopg.Connection[Any] | psycopg.AsyncConnection[Any]) -> bool:
+    """Whether the server has ended this idle pooled connection already, found without a round trip
+    (the stale-connection decision, round 8). A session the server ends while it is idle
+    (``pg_terminate_backend``, ``idle_session_timeout``, a shutdown) sends its last error and closes
+    the socket, and nothing else arrives unasked on a connection that doesn't LISTEN: so a readable
+    socket is read, without waiting, and the connection is ended if that read finds it closed or
+    broken, or something still waits to be read. A connection a call is sent on and that fails then
+    isn't found here: that call's outcome may be unknown, and its error goes to the caller."""
+    if conn.closed or conn.broken:
+        return True
+    pgconn = conn.pgconn
+    try:
+        for _ in range(3):
+            if not _readable(pgconn.socket):
+                return False
+            pgconn.consume_input()  # what the server sent unasked; raises once the socket is closed
+            if conn.broken:
+                return True
+    except (psycopg.Error, OSError, ValueError):
+        return True
+    return True
+
+
+def _readable(fd: int) -> bool:
+    """Whether ``fd`` has something to read, its end of stream included, without waiting."""
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLPRI)
+        return bool(poller.poll(0))
+    readable, _, _ = select.select([fd], [], [], 0)
+    return bool(readable)
 
 
 def _check_batch(items: Sequence[object]) -> None:

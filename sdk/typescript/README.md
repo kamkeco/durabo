@@ -85,22 +85,27 @@ console.log(await ref.result(120_000));
   that propagates out of the handler isn't checkpointed: the task's retry runs the step again.
 - A step's value comes back as jsonb stores it, on the first run too: object keys in jsonb's order.
 - `ctx.sleep(ms)`, `ctx.sleepUntil(dateOrIso)`: the database clock decides when the task wakes. A
-  sleep ends the attempt: steps still running (not awaited, or given up on after a timeout) are
-  aborted, and the sleep is written once they've settled; a replay runs them again.
-- Durable calls belong to the handler: `ctx.step`, `ctx.sleep` and `ctx.race` inside a step's function
-  throw (a replay returns the step's checkpoint without running its function).
+  sleep aborts nothing: it waits until every durable call made before it has settled and been
+  recorded (and step functions given up on after a timeout have settled), then suspends the run.
+  Durable calls made while it's in flight wait for it: they never start if it suspends, and go on
+  in order if it's over (a replayed sleep whose wake time has passed).
+- Durable calls belong to the handler: `ctx.step`, `ctx.sleep`, `ctx.race` and the calls of the next
+  section inside a step's function throw (a replay returns the step's checkpoint without running its
+  function).
 - Step names starting with `ripresa:` are reserved for the SDK's own checkpoints and refused.
 - `ctx.race([call, ...])`: settles like the first of these durable calls to settle (`ctx.step` or
   `ctx.race` promises of the same context, each once), and records the winner's index as a step
   checkpoint named `ripresa:race`, `{"ok": index}`, at its own number, taken at the call after its
   calls' numbers. A replay waits for the recorded winner, whatever settles first then. The losers
-  run on and checkpoint as usual, unless the attempt ends first (a sleep, the handler settling)
-  and aborts them. Only calls that settle within the attempt can race: a sleep
-  (`ctx.sleep`, `ctx.sleepUntil`, and the waits to come) suspends the run instead, so the race
-  refuses it at the call (a `ValueProfileError`, before the race takes a number). To bound a step's
-  time, give it `timeoutMs`.
-- `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>`. `ctx.taskId` and `ctx.epoch` together are a
-  fencing token for external systems.
+  run on and checkpoint as usual, unless the attempt ends first (the handler settling) and aborts
+  them. Only steps and races can race: a sleep or a wait (`ctx.sleep`, `ctx.sleepUntil`,
+  `ctx.receive`, `ctx.waitAll`, `ctx.waitFirst`) suspends the run instead, so the race refuses it at
+  the call (a `ValueProfileError`, before the race takes a number), and refuses a spawn or a send too.
+  To bound a step's time, give it `timeoutMs`.
+- `ctx.idempotencyKey(step)`: `<task id>:<seq>:<step>` in the task's first run, and
+  `<task id>:r<run>:<seq>:<step>` once it continued as new (`ctx.run`: 1, then one more per
+  `continueAsNew`), so a later run never repeats an earlier run's key. The same holds for a step's
+  `idempotencyKey`. `ctx.taskId` and `ctx.epoch` together are a fencing token for external systems.
 - `ctx.signal` aborts when the attempt must stop; `ctx.ensureLease()` throws unless the lease still
   holds by the local deadline: call it right before an external effect.
 - Durable operations are numbered in program order, at the call (calls started together with
@@ -115,9 +120,102 @@ console.log(await ref.result(120_000));
   may pick another winner on replay, where replayed calls resolve at once; use `ctx.race`.
   `Promise.all` and `Promise.allSettled` don't depend on order and are fine.
 
+## Waits, mailboxes and child workflows
+
+The engine's E06 (core contract, section "Waits, mailboxes and child workflows (E06)", whose SDK
+rules this follows):
+
+- `ctx.spawn(task, payload, { name?, queue?, runAt?, delayMs?, priority?, maxAttempts?, retry?,
+  idempotencyKey?, headers?, deadlines?, handlerVersion? })` starts a child workflow and returns a
+  `Child<R>` (`taskId`, `created`). The child and its checkpoint are made in one transaction, so a
+  replay gets the same child and never makes another. `task` is a definition of this app (tsc checks
+  the payload; its codec, queue and version apply, as for `enqueue`, and tsc refuses
+  `handlerVersion`) or a task's name (another app's or SDK's: version `handlerVersion` or 1, queue
+  this task's unless `queue` names one; its options are a `SpawnByNameOptions`). An
+  `idempotencyKey` another task holds returns that task (`created: false`), a child only if this task
+  spawned it.
+- `ctx.waitAll(children, { name?, timeoutMs?, cancelOnTimeout? })` resolves once every child is
+  final, with `{ outcome: 'value', children }`: each child's outcome in the order given, typed per
+  child, `{ taskId, state: 'succeeded', result }`, `{ taskId, state: 'failed', error }` or
+  `{ taskId, state: 'cancelled', error }` (the stored error, or null). `ctx.waitFirst(children, ...)`
+  resolves with the first child to finish, `{ outcome: 'value', index, child }`. With `timeoutMs` (on
+  the database clock, from the call; 0 doesn't wait) either can return `{ outcome: 'timeout' }`, and
+  the children that aren't final are cancelled unless `cancelOnTimeout: false`. Outcomes are recorded
+  once, when the wait resolves: a replay gets the same ones, whatever the children do later. A
+  quarantined child isn't final, so it doesn't resolve a wait. 1 to 1,000 children per wait, each
+  this task's own and named once; the outcomes are read in pages of `checkpointPage`. A task whose
+  run ends (it returns, fails or continues as new) has its open children cancelled. The outcome's
+  type includes `{ outcome: 'timeout' }` only when the options may have `timeoutMs`: options typed
+  as the exported `WaitOptions` (or `ReceiveOptions` for `receive`), as a helper forwards them, are
+  accepted and give the outcome with the timeout.
+- `ctx.receive(topic, { name?, timeoutMs? })` takes the oldest message on the topic, or waits for one:
+  `{ outcome: 'value', value }`, the engine's envelope, or `{ outcome: 'timeout' }` with `timeoutMs`.
+  Messages sent before anyone receives are kept, in order, also across `continueAsNew`.
+- `ctx.send(target, topic, payload, { name? })` sends as a durable operation (a replay doesn't send
+  again), and `app.send(target, topic, payload, { client? })` from outside any task, inside your
+  transaction with `client`. Both return `{ taskId, delivery }`: `delivered` (it woke a receive on the
+  topic), `queued`, `finished` (the task is final: nothing is stored) or `not_found`. `target` is a
+  task id, anything with a `taskId` (a `TaskRef`, a `Child`) or `{ queue, idempotencyKey }`. A
+  payload must fit the value profile wrapped in its outcome: at most 1,048,545 bytes and 63 levels.
+- `ctx.continueAsNew(payload, { handlerVersion?, delayMs? })` ends the run and starts the task again
+  with the payload (through its codec) and an empty history; it keeps its id, mailbox, parent and
+  idempotency key, and the next run's steps get keys of their own (`ctx.idempotencyKey`). It never
+  returns: it throws `ContinuedAsNew`.
+- **Suspension:** a wait (`receive`, `waitAll`, `waitFirst`) with no checkpoint yet is made like a
+  sleep: it aborts nothing, waits until every durable call made before it has settled and been
+  recorded, records the step failures the handler survived, then asks the engine. Durable calls
+  made while it's in flight (another wait included) wait for its answer. A message already queued,
+  children already final or a timeout of 0 resolve at once: the attempt goes on, and so do those
+  calls, in order, so `Promise.all` of a step and a wait loses nothing. Otherwise the task
+  waits and the worker lets go of it (the calls made after the wait never start: they throw
+  `Suspended`); once a send, the children, the timeout or a cancellation resolves the wait, any
+  worker resumes it, and the replay reaches the wait, which returns the recorded outcome. A wait
+  called while a cancellation is pending cancels the task instead. `continueAsNew`, like a
+  completion, aborts the attempt's other work first.
+- Default names in the history: a spawn takes the task's name, a send and a receive the topic, a
+  child wait `wait`. Kinds and names are checked on replay, as for steps.
+- **Errors:** `TaskBoundError` (RP003, with `bound` `children` or `messages`, from the error's CONSTRAINT
+  field, `max_task_children` or `max_task_messages`) when a spawn would give
+  this task more children that aren't final than its queue allows, or a send would queue more
+  unconsumed messages than the target's queue allows (10,000 each by default). A durable call that
+  fails after taking its number (RP003, a refusal, a lost connection) leaves no record there, so the
+  attempt makes no durable call after it (each throws, naming it): let the error propagate, and the
+  task's retry makes the call again from a replay. A replay that finds a wait's outcome `cancelled`
+  (the task was cancelled while it waited, then resumed by an administrator) throws
+  `WaitCancelledError`, which isn't retried.
+
+## Schedules
+
+Recurring tasks from cron expressions or intervals (core contract, section "Schedules (E10)"),
+declared by the application from whichever process starts it (producer or worker) and fired by
+`tick`, which any worker calls. The engine computes every fire time with PostgreSQL's time-zone
+data; the SDK never does.
+
+- `app.putSchedule(name, { cron | everyMs, anchor?, timeZone?, task, queue?, payload?, options?,
+  missed?, catchUpMax?, graceMs?, overlap? }, { client? })` returns `{ name, status, nextFireAt }`,
+  `status` being `created`, `updated`, `unchanged` or `conflict` (another owner has it). `task` is a
+  definition of this app (tsc checks the payload; its queue, version and codec apply) or a task's
+  name with its `queue`. `options` are each occurrence's `priority`, `maxAttempts`, `retry`,
+  `handlerVersion`, `headers` and `deadlines`.
+- `app.reconcileSchedules(owner, { [name]: definition }, { client? })` makes the owner's schedules
+  exactly these (at most 1,000), all or nothing; the owner's others come back `deleted`.
+- `app.deleteSchedule(name, { onBehalfOf?, reason?, client? })`: `deleted` or `not_found`; its
+  occurrences stay.
+- `app.schedule(name)` (or null) and `app.schedules(owner?)`: `{ name, owner, state, spec, nextFireAt,
+  pendingFireAt, lastFireAt, lastTaskId, fired, overlapped, dropped, missedThrough, handledThrough,
+  error, createdAt, updatedAt }`. `spec` (a `ScheduleSpec`) is the stored definition, normalized with
+  every default, in the shape `putSchedule` takes: camelCase, the task by its name with its `queue`,
+  and the payload as stored (through the task's codec, if it has one). Passed back to `putSchedule`
+  (to copy a schedule, or to compare it with the one you'd declare), it's `unchanged`.
+- `app.previewSchedule({ cron | everyMs, anchor?, timeZone?, ... }, { count?, after? })` and
+  `app.nextFireTimes(name, count?)`: `[{ fireAt, localTime }]`, `localTime` in the schedule's zone
+  with its offset at that instant.
+- Pausing and resuming are an operator's (the administrator role), not the SDK's. Definitions the
+  engine refuses (a cron expression it reads ambiguously, an unknown zone) are a `ValueProfileError`.
+
 ## Control flow
 
-JavaScript can't make an error uncatchable. `Suspended`, `Cancelled`, `LeaseLost`, `WorkerStopping`,
+JavaScript can't make an error uncatchable. `Suspended` (and `ContinuedAsNew`), `Cancelled`, `LeaseLost`, `WorkerStopping`,
 `Quarantined`, `Nondeterminism` and `Abandoned` extend `ControlFlow`; once one has happened, every further durable
 call throws it again without running anything, and whatever the handler returns or throws afterwards
 is ignored. A `catch` can't run a later step early or turn a suspension into a failure. Rethrow them
@@ -152,15 +250,18 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   quarantine reason, and of a registered error class while a replay rebuilds it. Each counts as
   running until it returns or its promise settles. So do the listeners you add to the handler's or a
   step's `AbortSignal` while the SDK fires them (whenever it aborts, even once nothing else of the
-  attempt runs), and the worker's `logger` while it's called: it holds up every attempt, so it counts
-  for each one whose lease the worker still holds by its local deadline (a record made after that
-  only reports the past). A logger that throws loses that record and can't break the worker. The
-  task isn't completed, failed or handed back while any of these runs, and its lease slot isn't
-  reused.
-- **Ending an attempt:** a sleep, the handler settling (a completion, a failure) and a quarantine
-  abort the attempt's other work with `Abandoned` (step functions see their signal fire; durable
-  calls and new step attempts throw it), stop renewing the lease for it, and are written once it
-  has settled. A step whose function had already returned still checkpoints.
+  attempt runs), and the application's logger while the SDK calls it: the worker's `logger`, and the
+  App's (`connect({ logger })`) when its producer pool reports an idle connection's failure or
+  `migrate` reports the install. A call holds up every attempt in the process, so it counts for each
+  one whose lease a running worker of the process still holds by its local deadline (a record made
+  after that only reports the past). A logger that throws loses that record and can't break the
+  worker. The task isn't completed, failed or handed back while any of these runs, and its lease slot
+  isn't reused.
+- **Ending an attempt:** the handler settling (a completion, a failure), `continueAsNew` and a
+  quarantine abort the attempt's other work with `Abandoned` (step functions see their signal fire;
+  durable calls and new step attempts throw it), stop renewing the lease for it, and are written
+  once it has settled. A step whose function had already returned still checkpoints. A sleep or a
+  wait aborts nothing: it waits for the durable calls made before it (see Suspension).
 - **Renewal stops for aborted and abandoned work:** a lease is renewed for the handler until it's
   aborted (a step timeout aborts only that attempt; a lost lease, a cancellation or a stop abort the
   handler) or settles, and for the step functions it starts meanwhile. Aborted code, and step
@@ -200,6 +301,16 @@ anyway: `catch (err) { rethrowControlFlow(err); ... }`, or test with `isControlF
   query timeout, `statement_timeout`, `idle_in_transaction_session_timeout` and TCP keepalives, all
   below `lease / 3` for workers. node-postgres measures connect and query timeouts in milliseconds,
   with no 2 s floor; Node can set only the keepalive idle time, not the probe count or TCP user timeout.
+- **The password goes in the URL** (or in `PGPASSWORD` or `~/.pgpass`, which node-postgres reads when
+  the URL has none). The URL names the server, database, user and password, and node-postgres takes
+  its values over the same settings in `connect({ pg })`, even ones the URL leaves out, so `connect`
+  refuses `host`, `port`, `database`, `user` and `password` there (`ValueProfileError`; the
+  `PgSettings` type leaves them out). A `password` callback couldn't work in any case: the lease
+  thread renews over its own connection in a worker thread, a function can't cross threads (other
+  function-valued settings, `types` and `stream` are dropped there, with a warning), and without the
+  password the lease thread renews nothing, so every claim would lose its lease. Every connection,
+  the lease thread's included, reconnects with the same password: credentials that expire while the
+  worker runs, such as cloud IAM tokens, aren't supported yet.
 - At most 1,000 handlers and 1,000 task types per worker: the engine's batch limits.
 
 ## Logging
@@ -220,16 +331,16 @@ quote whatever your code put in it.
 
 ## Known limits of this slice
 
-- Not yet: transactional steps, send/receive, child workflows, patches, continue as new, push
-  wake-ups, liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and Deno, a lint rule
-  for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
+- Not yet: transactional steps, spawn and send inside them (the outbox), patches, push wake-ups,
+  liveness endpoints, OpenTelemetry, the testing kit, postgres.js, Bun and
+  Deno, a lint rule for swallowing `catch` blocks, packaged SQL files and poolers in transaction mode.
 - `result()` polls.
 - The attempt's user code, for renewal and the exit rules, is what the SDK starts or runs for it
   (see Workers). Timers, promises outside steps that nobody awaits, and threads or processes your
   code starts aren't tracked: none of them keeps a lease alive or delays an exit, and nothing stops
   them. Neither is what runs after a listener or the `logger` has returned (a promise it left, a
-  timer), nor node-postgres's own callbacks in the `pg` options (a `password` function, type parsers,
-  TLS callbacks), which run inside the SDK's database calls.
+  timer), nor node-postgres's own callbacks in the `pg` options (type parsers, TLS callbacks), which
+  run inside the SDK's database calls.
 
 ## Development
 

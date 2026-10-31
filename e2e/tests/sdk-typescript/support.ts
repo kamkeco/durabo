@@ -62,8 +62,10 @@ export const test = Object.assign(
  * bound of heads not taken does (STATUS, a claim reports work it couldn't take): one row whose
  * task_id is null, with `more` true and `now` (ripresa.now()), logged with `gave_up`. The calls are
  * counted in the log (public.claim_calls unless `log` names another): emptying it gives up again.
+ * With `failAt`, call number `failAt` raises an error instead, once (calls are counted by the
+ * sequence public.claim_seq, which a failure doesn't roll back), and logs nothing.
  */
-export async function wrapClaim(db: TestDb, options: { now?: string; log?: string; giveUp?: number }): Promise<void> {
+export async function wrapClaim(db: TestDb, options: { now?: string; log?: string; giveUp?: number; failAt?: number }): Promise<void> {
   const sig = await db.one<{ args: string; result: string }>(
     "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
   );
@@ -79,13 +81,18 @@ export async function wrapClaim(db: TestDb, options: { now?: string; log?: strin
   await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unwrapped`);
   const settings = 'security definer set search_path = pg_catalog, ripresa, pg_temp';
   let body = `language sql ${settings} as $$ select ${select} from ripresa_v1.claim_unwrapped(${names}) c $$`;
-  const log = options.log ?? (options.giveUp === undefined ? undefined : 'public.claim_calls');
+  const log = options.log ?? (options.giveUp === undefined && options.failAt === undefined ? undefined : 'public.claim_calls');
   if (log !== undefined) {
+    let fail = '';
+    if (options.failAt !== undefined) {
+      await db.query('create sequence public.claim_seq');
+      fail = `if nextval('public.claim_seq') = ${options.failAt} then raise exception 'claim failed for the test'; end if; `;
+    }
     await db.query(`create table ${log} (at timestamptz not null default clock_timestamp(), n int not null, gave_up boolean not null default false)`);
     const gaveUpRow = typed.map((c) => (c.name === 'more' ? 'true' : c.name === 'now' ? (options.now ?? 'ripresa.now()') : `null::${c.type}`)).join(', ');
     const giveUp = options.giveUp === undefined ? '' :
       `if (select count(*) from ${log}) < ${options.giveUp} then insert into ${log} (n, gave_up) values (1, true); return query select ${gaveUpRow}; return; end if; `;
-    body = `language plpgsql ${settings} as $$ declare k int; begin ${giveUp}return query select ${select} from ripresa_v1.claim_unwrapped(${names}) c; ` +
+    body = `language plpgsql ${settings} as $$ declare k int; begin ${fail}${giveUp}return query select ${select} from ripresa_v1.claim_unwrapped(${names}) c; ` +
       `get diagnostics k = row_count; insert into ${log} (n) values (k); end $$`;
   }
   await db.query(`create function ripresa_v1.claim(${sig.args}) returns ${sig.result} ${body}`);

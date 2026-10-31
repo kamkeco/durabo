@@ -56,9 +56,18 @@ end $$;
 -- in claim order: claim_rank, then run_at, then id. p_lease_ms defaults to the queue's
 -- default_lease_ms. A paused or unknown queue returns nothing. A head past its start or total
 -- deadline is failed instead of claimed, at most 100 per call. A claim gives up after 100 heads it
--- couldn't take (another transaction holds them or a row they need, or they are no longer ready),
--- so locked work can't turn it into a walk of the backlog; its rows then carry more = true, which
--- tells the caller to claim again at once.
+-- couldn't take (another transaction holds them or a row they need, they are no longer ready, or a
+-- concurrency limit had no slot for them and they are now held), so locked work can't turn it into
+-- a walk of the backlog. A claim that stops at either bound flags its rows more = true, which tells
+-- the caller to claim again at once; one that stops there with nothing claimed returns the give-up
+-- row instead of nothing: task_id NULL, more = true, now, every other column NULL (contract section
+-- 5), so the caller claims again after a short backoff, not after its poll. A claim that found
+-- nothing to look at returns no rows.
+--
+-- Flow control (contract: "Flow control (E09)"): a task under a concurrency limit runs only with a slot of
+-- each limit it is under, which the claim takes without waiting (ripresa.flow_claim). Without one,
+-- the task is held (T20): out of the ready structure until a slot frees, so a full key with any
+-- number of tasks behind it costs claims nothing.
 --
 -- The claimed rows are returned at the end, read back by id, so that every row carries the call's
 -- final more.
@@ -74,7 +83,7 @@ returns table (
   task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text,
   task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int,
   enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz,
-  more boolean)
+  more boolean, run int)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 set jit = off
@@ -117,6 +126,13 @@ declare
   v_total_deadline timestamptz;
   v_parent_id uuid;
   v_got boolean;
+  v_epoch bigint;
+  v_flow_key text;
+  v_flow_held boolean;
+  v_counted boolean;
+  -- Whether the task is under a concurrency limit, and the limit that holds it, if one does.
+  v_flow boolean;
+  v_park bigint;
   v_task ripresa.tasks;
   v_claimed int := 0;
   v_expired int := 0;
@@ -188,8 +204,8 @@ begin
     end loop;
 
     -- Rows another transaction holds are skipped, and so are rows no longer ready.
-    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id
-    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id
+    select t.ctid, t.start_deadline_at, t.total_deadline_at, t.parent_id, t.epoch, t.flow_key, t.flow_held, t.counted
+    into v_ctid, v_start_deadline, v_total_deadline, v_parent_id, v_epoch, v_flow_key, v_flow_held, v_counted
     from ripresa.tasks as t
     where t.id = v_h_id[v_j] and t.state = 'ready'
     for no key update skip locked;
@@ -213,45 +229,70 @@ begin
       if v_got then
         v_which := case when v_total_deadline <= v_at then 'total' else 'start' end;
         update ripresa.tasks as t set
-          state = 'failed', finished_at = v_at,
+          state = 'failed', finished_at = v_at, expire_at = ripresa.add_ms(v_at, v_queue.retention_ms),
           error = jsonb_build_object('type', 'deadline_exceeded', 'deadline', v_which,
             'message', format('the task passed its %s deadline', v_which))
         where t.ctid = v_ctid;
         v_expired := v_expired + 1;
-        exit when v_expired >= 100;
+        if v_expired >= 100 then
+          v_more := true;
+          exit;
+        end if;
       end if;
     elsif v_got and ripresa.add_ms(v_at, v_lease_ms) <= v_at then
       -- At the upper bound of the value profile no lease can be live: one that ends at the bound
       -- is already over. Mint nothing and leave the task ready (contract section 4).
       exit;
     elsif v_got then
-      -- We hold the row lock, so the row version at v_ctid is the current one.
-      update ripresa.tasks as t set
-        state = 'running',
-        epoch = t.epoch + 1,
-        worker_id = p_worker_id,
-        lease_token = gen_random_uuid(),
-        started_at = coalesce(t.started_at, v_at),
-        start_deadline_at = null,
-        attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_at, t.run_ms) end,
-        progress_at = v_at,
-        cancel_requested_at = null,
-        cancel_lease_ms = null
-      where t.ctid = v_ctid
-      returning t.* into v_task;
-      v_expires := ripresa.add_ms(v_at, v_lease_ms);
-      -- An upsert, so a leftover lease row can never make a claim fail.
-      insert into ripresa.leases (task_id, expires_at, lease_ms) values (v_task.id, v_expires, v_lease_ms)
-      on conflict (task_id) do update set expires_at = excluded.expires_at, lease_ms = excluded.lease_ms;
-      insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
-      values (v_task.id, v_task.epoch, p_worker_id, v_at)
-      on conflict (task_id, epoch) do nothing;
+      -- Its slots first; with a limit that has none to take, the task is held (T20), and with a
+      -- key limit being made, left ready for the next claim: either way a head not taken.
+      v_flow := v_flow_held or v_queue.max_running is not null
+        or (v_queue.max_running_per_key is not null and v_flow_key is not null);
+      if v_flow then
+        v_park := ripresa.flow_claim(v_h_id[v_j], v_epoch + 1, p_queue, v_queue.max_running is not null,
+          v_queue.max_running_per_key is not null, v_flow_key, v_flow_held, v_at);
+        if v_park > 0 then
+          update ripresa.tasks as t set state = 'held', held_by = v_park where t.ctid = v_ctid;
+        end if;
+        v_got := v_park = 0;
+      end if;
+      if v_got then
+        -- We hold the row lock, so the row version at v_ctid is the current one.
+        update ripresa.tasks as t set
+          state = 'running',
+          epoch = t.epoch + 1,
+          worker_id = p_worker_id,
+          lease_token = gen_random_uuid(),
+          started_at = coalesce(t.started_at, v_at),
+          start_deadline_at = null,
+          attempt_deadline_at = case when t.run_ms is not null then ripresa.add_ms(v_at, t.run_ms) end,
+          progress_at = v_at,
+          cancel_requested_at = null,
+          cancel_lease_ms = null,
+          flow_held = v_flow,
+          held_by = null,
+          counted = t.counted or v_queue.max_outstanding is not null
+        where t.ctid = v_ctid
+        returning t.* into v_task;
+        -- A task the admission count missed (running when max_outstanding was set, moved while
+        -- the flow job's pass walked, or enqueued while put_queue ran) counts from its claim.
+        if not v_counted and v_queue.max_outstanding is not null then
+          perform ripresa.flow_count_add(p_queue, 1);
+        end if;
+        v_expires := ripresa.add_ms(v_at, v_lease_ms);
+        -- An upsert, so a leftover lease row can never make a claim fail.
+        insert into ripresa.leases (task_id, expires_at, lease_ms) values (v_task.id, v_expires, v_lease_ms)
+        on conflict (task_id) do update set expires_at = excluded.expires_at, lease_ms = excluded.lease_ms;
+        insert into ripresa.attempts (task_id, epoch, worker_id, started_at)
+        values (v_task.id, v_task.epoch, p_worker_id, v_at)
+        on conflict (task_id, epoch) do nothing;
 
-      v_out := v_out || v_task.id;
-      v_out_at := v_out_at || v_at;
-      v_out_expires := v_out_expires || v_expires;
-      v_claimed := v_claimed + 1;
-      exit when v_claimed >= p_limit;
+        v_out := v_out || v_task.id;
+        v_out_at := v_out_at || v_at;
+        v_out_expires := v_out_expires || v_expires;
+        v_claimed := v_claimed + 1;
+        exit when v_claimed >= p_limit;
+      end if;
     end if;
     if not v_got then
       v_misses := v_misses + 1;
@@ -303,6 +344,13 @@ begin
     -- The database time the lease runs from: lease_expires_at = now + the lease.
     now := v_out_at[i];
     more := v_more;
+    run := v_task.run;
     return next;
   end loop;
+  if v_claimed = 0 and v_more then
+    -- The give-up row: every column NULL but now and more.
+    now := ripresa.fence_now();
+    more := true;
+    return next;
+  end if;
 end $$;

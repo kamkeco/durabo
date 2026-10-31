@@ -1,13 +1,13 @@
 # Invariants
 
-Status: reviewed core specification, epic E02; the E09 part (I7) is **provisional** until flow control lands and revalidates it; the E06 parts (I2's resolver rows, I3, I8w) are core since E06 merged and was checked against them. These are the properties Ripresa guarantees, stated precisely enough to check. Each one has:
+Status: reviewed core specification, epic E02; the E06 parts (I2's resolver rows, I3, I8w) are core since E06 merged and was checked against them, and the E09 part (I7) since flow control merged and its checks joined the catalog (E14 round 6). These are the properties Ripresa guarantees, stated precisely enough to check. Each one has:
 
 - a **statement**, in terms of the [state machine](state-machine.md);
 - its **kind**: a *state* invariant holds in every committed snapshot; a *step* invariant constrains every transition; a *history* invariant needs a record of past events;
 - where possible, a **SQL check**: a query over the engine's tables that returns the violating rows, so it passes when it returns nothing. The E15 workbench runs every state check after each scenario and at random points during fault injection; history checks need the workbench's own records;
 - the **TLA+ property** that model-checks it (see [`specs/`](../../specs/)).
 
-**Executable form.** Every check that needs nothing but the engine's tables and one snapshot is also in [`invariant-catalog.ts`](invariant-catalog.ts), with ids `I1`, `I2`, `I4`, `I5`, `I8` and `S`, and E06's `I2r`, `I3` and `I8w`. The workbench runs it with every test: `e2e/support/invariant-catalog.ts` re-exports it, and the `invariants` fixture checks each test's database against it at teardown, so a violation fails the test (a test that leaves such data on purpose opts out of named invariants, saying why). [`catalog-evidence.sh`](catalog-evidence.sh) runs them against real installs of `main` on PostgreSQL 17 (the engine core with the hot path, and E06 since 7e510b7, each workload on an install of its own), with the core before the hot path merged (a870110) as the claim race's negative control: legal workloads (claim, checkpoints, sleep, reclaim, complete, fail, resume, an open and a resolved receive, a step committed before an earlier receive registers, a drop and a resume at one fixed clock reading, a child wait opened and resolved, a queued message, a retry followed by `continue_as_new`) leave every query empty (16 legal snapshots), and each of 26 kinds of injected corruption (35 injections in all) makes its query return rows, with no query raising. The claim race that made `I4` check 1 report a legal claim on the core before the hot path merged leaves it empty on `main` (I4). Run with `CATALOG` set to f691437's catalog, the same script fails 24 of its expectations: every reproduction of the re-review's F3, F6 and F11. Left out of the catalog: checks that need the workbench's records (I1's call log, I2 immutability, I3's message cardinality, I6), checks that compare with the checking session's clock (the first I4 query), and I7, whose tables don't exist yet.
+**Executable form.** Every check that needs nothing but the engine's tables and one snapshot is also in [`invariant-catalog.ts`](invariant-catalog.ts), with ids `I1`, `I2`, `I4`, `I5`, `I8`, `I9` and `S`, E06's `I2r`, `I3` and `I8w`, and E09's `I7`. The workbench runs it with every test: `e2e/support/invariant-catalog.ts` re-exports it, and the `invariants` fixture checks each test's database against it at teardown, so a violation fails the test (a test that leaves such data on purpose opts out of named invariants, saying why). [`catalog-evidence.sh`](catalog-evidence.sh) runs them against real installs of `main` on PostgreSQL 15, 16, 17 and 18 (the engine core with the hot path, E06 since 7e510b7 and flow control since E14 round 6, each workload on an install of its own), with the core before the hot path merged (a870110) as the claim race's negative control: legal workloads (claim, checkpoints, sleep, reclaim, complete, fail, resume, an open and a resolved receive, a step committed before an earlier receive registers, a drop and a resume at one fixed clock reading, a child wait opened and resolved, a queued message, a retry followed by `continue_as_new`; flow-control holders under a queue's limit and two keys' with a task held, slots kept through a sleep and a wait, a limit lowered below its holders, and a woken task taking its kept slot over and paying the debt) leave every query empty (20 legal snapshots), and each of 33 kinds of injected corruption (42 injections in all) makes its query return rows, with no query raising. E17's `I9` was run the same way on PostgreSQL 15, 16, 17 and 18 against the branch that adds `expire_at` (ws/e17-machinery, 8293d9f), whose three corruptions (a final task without `expire_at`, one before `finished_at`, and one kept by a task that isn't final) each return a row; on an engine without the column the script skips them, and `I9` finds nothing. The claim race that made `I4` check 1 report a legal claim on the core before the hot path merged leaves it empty on `main` (I4). Run with `CATALOG` set to f691437's catalog, the same script fails 24 of its expectations: every reproduction of the re-review's F3, F6 and F11. Left out of the catalog: checks that need the workbench's records (I1's call log, I2 immutability, I3's message cardinality, I6), checks that compare with the checking session's clock (the first I4 query), and I7's conditional checks (the flow tests' `I7_QUERIES`, I7).
 
 Table and column names follow the engine core's schema on `main` (`sql/ripresa/050_tables.sql`, `055_attempt_responses.sql`): `ripresa.tasks (id, state, epoch, failures, max_attempts, run_at, lease_token, worker_id, cancel_requested, result, error, finished_at, …)`, `ripresa.leases (task_id, expires_at)`, `ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome, error, and the response record: lease_token, operation, request_hash, response_status, response_at)`, `ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)`, with E06's `written_by` (I2), and `ripresa.audit (id, at, actor, on_behalf_of, action, task_id, details)`. E06's are `main`'s (`sql/ripresa/500_waits.sql`); E09's are placeholders. Every SQL check assumes retention (T22) hasn't deleted rows since the scenario started.
 
@@ -21,8 +21,9 @@ Table and column names follow the engine core's schema on `main` (`sql/ripresa/0
 | I4 | no task runs before its `run_at` by the database clock | state + history | yes | `LeaseFencing!NoRunBeforeDue` |
 | I5 | epochs only increase; suspending or releasing never uses up a retry | state + step | yes | `LeaseFencing!EpochMonotonic`, `LeaseFencing!FailuresCountOnlyFailures` |
 | I6 | a committed task is never lost; a rolled-back enqueue never becomes visible | history + liveness | with workbench records | `LeaseFencing!EventuallyTerminal`, `ChildCancel!CascadeTerminates` |
-| I7 | flow-control slots are never over-allocated, belong to an attempt, and are freed by the first reaper pass that can lock a dead holder's row (E09, provisional) | state + history + liveness | yes (E09 tables) | `FlowSlots!SlotsNeverOverAllocated`, `FlowSlots!SlotsOwnedByAttempts`, `FlowSlots!EligibleSlotFreedInPass`, `FlowSlots!ExpiredSlotEventuallyFreed` |
+| I7 | flow-control slots are never over-allocated, never granted at the limit in force, belong to an attempt, and are freed by the first reaper pass that can lock a dead holder's row, with nothing waiting for `put_queue` (E09) | state + history + liveness | yes (checks 1 to 3) | `FlowSlots!SlotsNeverOverAllocated`, `FlowSlots!NoGrantAtLimit`, `FlowSlots!SlotsOwnedByAttempts`, `FlowSlots!EligibleSlotFreedInPass`, `FlowSlots!ExpiredSlotEventuallyFreed`, `FlowSlots!NoWorkerWaitsOnPutQueue`, `FlowSlots!RemovedLimitCleared` |
 | I8 | every accepted value can be processed by every conforming SDK | state | yes (E06's messages and child records: `I8w`) | none: tested by E14 |
+| I9 | a final task has `expire_at` = `finished_at` + some retention ≥ 0, fixed at its final transition; a task that isn't final has none (E17) | state | yes | none: tested by E17's e2e tests |
 | S1–S6 | state predicates of [state-machine §3](state-machine.md#3-states) | state | yes | `LeaseFencing!StatePredicates` |
 
 ## I1 · One live lease, and only the current epoch writes
@@ -392,34 +393,92 @@ WHERE (e.committed AND t.id IS NULL)
 
 Liveness is model-checked under exactly these conditions, written as fairness and bounds (`LeaseFencing!EventuallyTerminal`, `LeaseFencing!CancelEnforced`; see [traceability](traceability.md) for each model's assumptions), and tested by E15's crash scenarios.
 
-## I7 · Flow-control slots (E09, provisional)
+## I7 · Flow-control slots
 
-**Statement.** For each flow-control key with limit *n*:
+**Statement.** For each flow-control limit (a queue's own or a key's, a row of `ripresa.flow_keys`) with `max_running` *n*, whose slots are rows, each either a free token (`ripresa.flow_free`) or a holder (`ripresa.flow_slots`):
 
-1. at most *n* slots are held at any commit, so at most *n* tasks run under it;
-2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without counting, or the task ends. And a lost lease leaves it held until the attempt is reaped;
-3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released.
+1. at every commit, tokens + holders − owed = *n*, and no slot is both a token and a holder (`ripresa.flow_owed`: the slots a lowered limit still owes, which freed slots pay instead of becoming tokens). So at most *n* slots are held, plus what a lowered limit owes, and at most that many tasks run under it; a claim takes a slot only by locking a token (`SKIP LOCKED`) and deleting it. And no slot is granted while the slots in use reach the limit in force, the committed one: a claim that locks a token beside an owed row it can lock pays that debt with both, and `put_queue` never takes an owed row, so a free always sees the debts committed before it (a lowering's own owed rows are invisible until it commits, so a free that overlaps it returns a token beside them, which the next claim pays with; a raise's new tokens pay what the limit still owes the same way);
+2. a slot is owned by an attempt, `(task_id, epoch)`: the claim that starts the attempt takes it, and every transition that ends the attempt releases it in the same transaction, with two exceptions. A sleep or wait under a limit configured to keep slots (a per-limit setting, E09; by default the slot is released) keeps it, still owned by the suspended attempt, until the task's next claim takes it over for the new epoch without a token, or the task ends; a slot kept stays kept when the setting is turned off afterwards. And a lost lease leaves it held until the attempt is reaped. A running task holds a slot of every limit it is under (limits set after its claim excepted);
+3. a slot whose holder's lease expired is released by the first reaper pass after the expiry that can lock the holder's row: an *eligible* pass. A pass that finds the row held by another transaction skips it (`SKIP LOCKED`) and leaves it to a later pass, so the promise is not "the first pass" but the first eligible one; and since a transaction that holds the row eventually ends and `tick` keeps running (A5, A6), every such slot is eventually released. Holder rows are locked only by their own task's transactions, which hold its row first, and by the flow job's sweep of a removed limit, which takes the task's row first (`SKIP LOCKED`). `put_queue` never locks a holder row, an owed row or a task (a removed limit's holders are left to their tasks and the sweep), so no worker's transaction waits for it and nothing else delays the release.
 
 **Kind.** State (1, 2); history (3, per pass); liveness (3, eventually).
 
-**SQL check**, with placeholder tables `ripresa.flow_keys (key, max_running, keep_slots)` and `ripresa.flow_slots (key, task_id, epoch)`:
+**SQL check** (`invariant-catalog.ts`, `I7`, checks 1 to 3, which the workbench runs on every test's database at teardown):
 
 ```sql
--- Over-allocation.
-SELECT s.key FROM ripresa.flow_slots s JOIN ripresa.flow_keys k USING (key)
-GROUP BY s.key, k.max_running HAVING count(*) > k.max_running;
+-- 1. Conservation: tokens + holders - owed = max_running, and no slot is both a token and a holder.
+SELECT k.id AS key_id, k.queue, k.key, k.max_running, f.n AS tokens, s.n AS holders, o.n AS owed
+  FROM ripresa.flow_keys k
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_free x WHERE x.key_id = k.id) f
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+ WHERE f.n + s.n - o.n <> k.max_running
+    OR EXISTS (SELECT 1 FROM ripresa.flow_free x JOIN ripresa.flow_slots y USING (key_id, slot)
+                WHERE x.key_id = k.id);
 
--- A slot not owned by its task's latest attempt, or owned by an attempt that is neither
--- running nor, on a limit that keeps slots, suspended.
-SELECT s.key, s.task_id, s.epoch FROM ripresa.flow_slots s
-JOIN ripresa.flow_keys k USING (key)
-LEFT JOIN ripresa.tasks t ON t.id = s.task_id AND t.epoch = s.epoch
-WHERE t.id IS NULL
-   OR NOT (t.state = 'running'
-           OR (k.keep_slots AND t.state IN ('scheduled', 'ready', 'waiting')));
+-- 2. Ownership: a holder whose task is gone, at another epoch, or whose attempt at that epoch is
+-- neither running nor waiting, nor ended suspended or waiting with the task scheduled, woken or
+-- held (a slot kept through a sleep or wait, whatever keep_slots says now).
+SELECT s.key_id, s.slot, s.task_id, s.epoch, t.state, t.epoch AS task_epoch
+  FROM ripresa.flow_slots s
+  JOIN ripresa.flow_keys k ON k.id = s.key_id
+  LEFT JOIN ripresa.tasks t ON t.id = s.task_id
+ WHERE t.id IS NULL
+    OR t.epoch <> s.epoch
+    OR NOT (t.state IN ('running', 'waiting')
+            OR (t.state IN ('scheduled', 'ready', 'held')
+                AND EXISTS (SELECT 1 FROM ripresa.attempts a
+                             WHERE a.task_id = t.id AND a.epoch = t.epoch
+                               AND a.outcome IN ('suspended', 'waiting'))));
+
+-- 3. No limit over-allocated: more holders than max_running plus what the limit owes.
+SELECT k.id AS key_id, k.queue, k.key, k.max_running, s.n AS holders, o.n AS owed
+  FROM ripresa.flow_keys k
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+ CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+ WHERE s.n > k.max_running + o.n;
 ```
 
-Both must return nothing at any commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. The promise of (3) is checked per pass: the workbench snapshots the expired holders before a `tick` in a scenario where no other transaction holds their rows, and finds none of their slots afterwards.
+These three return nothing at every commit, a dead holder's slot included: until it is reaped, its attempt is still `running`. Check 3 follows from check 1 (tokens are never negative); it is stated apart because it is the guarantee (T17), and reads as one. A test that writes flow-control rows itself opts out of `I7` at teardown, saying why; one that drives the engine never does, so a violation there is a flow-control bug.
+
+**Workbench checks** (`e2e/tests/flow/helpers.ts`, `I7_QUERIES`, besides the three above), which the flow tests run where their condition holds, and the catalog leaves out because it doesn't hold on every database:
+
+```sql
+-- A running task without a slot of a limit it is under (valid while no limit was set after
+-- the claims of the tasks running).
+SELECT t.id, k.id FROM ripresa.tasks t
+JOIN ripresa.flow_keys k ON k.queue = t.queue AND (k.key IS NULL OR k.key = t.flow_key)
+WHERE t.state = 'running'
+  AND NOT EXISTS (SELECT 1 FROM ripresa.flow_slots s
+                  WHERE s.key_id = k.id AND s.task_id = t.id AND s.epoch = t.epoch);
+
+-- A token beside an owed row: a debt a free couldn't see (it overlapped the lowering), or a
+-- raise's new tokens beside what the limit still owes, which the limit's next claims pay with the
+-- tokens. Empty except between such a free or raise and those claims.
+SELECT k.id FROM ripresa.flow_keys k
+WHERE EXISTS (SELECT 1 FROM ripresa.flow_free f WHERE f.key_id = k.id)
+  AND EXISTS (SELECT 1 FROM ripresa.flow_owed o WHERE o.key_id = k.id);
+
+-- More tasks running under a limit than its max_running plus what it owes (valid while no limit
+-- was set after the claims of the tasks running).
+SELECT k.id FROM ripresa.flow_keys k
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.tasks t WHERE t.queue = k.queue
+                    AND t.state = 'running' AND (k.key IS NULL OR t.flow_key = k.key)) r
+CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+WHERE r.n > k.max_running + o.n;
+
+-- Orphans: a token or an owed row of a limit that no longer exists. A free that overlapped the
+-- limit's removal returns its slot as a token after the removal deleted the tokens, and a removal
+-- leaves the owed rows to frees; the flow job's sweep deletes what remains. Empty after a sweep
+-- that nothing held those rows during.
+SELECT f.key_id, f.slot FROM ripresa.flow_free f
+WHERE NOT EXISTS (SELECT 1 FROM ripresa.flow_keys k WHERE k.id = f.key_id)
+UNION ALL
+SELECT o.key_id, o.slot FROM ripresa.flow_owed o
+WHERE NOT EXISTS (SELECT 1 FROM ripresa.flow_keys k WHERE k.id = o.key_id);
+```
+
+The promise of (3) is checked per pass: `e2e/tests/flow/crashes.e2e.ts` snapshots the expired holders before a `tick`, when no other transaction holds their rows, and finds none of their slots afterwards, after every step of a random run with workers killed mid-claim.
 
 ## I8 · Whatever the engine accepts, every SDK can process
 
@@ -529,6 +588,25 @@ WHERE error IS NOT NULL AND (jsonb_typeof(error->'type') IS DISTINCT FROM 'strin
 Not covered yet: wait names and topics (E06 validates them on write), and E09's limits.
 
 The engine at 93add9e accepted fractional numbers beyond 2⁵³ − 1 up to the double range (it tested a number's scale, not its magnitude, so `9007199254740992.0` passed), and an SDK's decode and encode turned such a value into one that `complete` rejects. The profile above is the coordinator's decision; `ws/engine-core` enforces it from d2ddee5 (larger exact numbers go as strings), and the SDKs' conformance corpus (E14) must follow. On data written before that, this check reports those values.
+
+## I9 · Retention is fixed when a task finishes (E17)
+
+**Statement.** A task in a final state (`succeeded`, `failed`, `cancelled`) has `expire_at` = `finished_at` + r, for some retention r ≥ 0: its queue's `retention_ms` at its final transition, which sets both in one statement (the sum saturates at the value profile's last instant, 9999-12-31, so r can be less there). A task in any other state has no `expire_at`: whatever takes a task out of its final state (`resume`) clears it, and a transition to `waiting`, `quarantined`, `ready` or `scheduled` sets none. So a change of a queue's retention applies to the tasks that finish afterwards, and retention (T22) deletes a final task once its `expire_at` has passed, keep rules allowing, and never one whose `expire_at` is the profile's last instant (contract section 8, Retention).
+
+**Kind.** State.
+
+**SQL check** (catalog id `I9`; `expire_at` is read through `to_jsonb`, once a row, and checked only where the row has it, so the query finds nothing on an engine from before E17):
+
+```sql
+SELECT t.id AS task_id, t.state, t.finished_at, x.expire_at
+  FROM ripresa.tasks t
+  CROSS JOIN LATERAL (SELECT to_jsonb(t) -> 'expire_at' AS expire_at OFFSET 0) x
+ WHERE x.expire_at IS NOT NULL
+   AND ((t.state IN ('succeeded', 'failed', 'cancelled')) <> (jsonb_typeof(x.expire_at) = 'string')
+        OR (x.expire_at #>> '{}')::timestamptz < t.finished_at);
+```
+
+The retention r itself isn't stored: the check can't tell a wrong one from a queue's earlier setting, only that it isn't negative. E17's e2e tests (`e2e/tests/maintenance/expiry.e2e.ts`) check that every final transition stores its queue's retention at that moment.
 
 ## S1–S6 · State predicates
 

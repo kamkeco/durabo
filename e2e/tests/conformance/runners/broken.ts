@@ -146,6 +146,47 @@ const defects: Record<string, new () => SqlRunner> = {
       return 'quarantined';
     }
   },
+  /** Quotes the stored value it can't decode in its undecodable_checkpoint diagnostic: a value it only read (review 4 S3). */
+  'leaky-undecodable': class extends SqlRunner {
+    override async undecodable(lease: Lease, seq: number, stored: Parameters<SqlRunner['undecodable']>[2]): Promise<HandlerOutcome> {
+      const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): can't decode ${stored.value}` };
+      const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+      return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+    }
+  },
+  /** Quotes the unreplayed operation's value in its nondeterminism diagnostic (review 4 S3). */
+  'leaky-unreplayed': class extends SqlRunner {
+    override async unreplayed(lease: Lease, seq: number, stored: Parameters<SqlRunner['unreplayed']>[2]): Promise<HandlerOutcome> {
+      const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
+      const reason = { type: 'nondeterminism', message: `the handler returned before operation ${first}, which recorded ${stored.get(first)?.value}` };
+      const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
+      return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
+    }
+  },
+  /** Hands the next receive on a topic the message the last one took, without calling the engine: one message consumed twice (T8). */
+  'double-receive': class extends SqlRunner {
+    readonly #last = new Map<string, string>();
+    override async durable(o: Parameters<SqlRunner['durable']>[0]): ReturnType<SqlRunner['durable']> {
+      const key = `${o.lease.taskId} ${String(o.ins.topic)}`;
+      const seen = this.#last.get(key);
+      if (o.ins.op === 'receive' && seen !== undefined) return { name: String(o.ins.name ?? o.ins.topic), value: seen };
+      const r = await super.durable(o);
+      if (o.ins.op === 'receive' && 'value' in r) this.#last.set(key, r.value);
+      return r;
+    }
+  },
+  /** Waits for the first child to finish when the handler waits for all of them: the parent resumes before its last child is final (T9). */
+  'all-as-first': class extends SqlRunner {
+    override waitMode(): string {
+      return 'first';
+    }
+  },
+  /** Hands the parent a cancelled child's row as a success, with its result: a cancelled child's result reaches the parent (T9, T10). */
+  'cancelled-child-result': class extends SqlRunner {
+    override presentChild(r: Parameters<SqlRunner['presentChild']>[0]): string {
+      return r.state === 'cancelled' ? `{"state":"succeeded","result":${r.result ?? 'null'}}` : super.presentChild(r);
+    }
+  },
   /** Puts a retryable field in the error that contradicts the fail call's own decision (review F8). */
   'disagreeing-retryable': class extends SqlRunner {
     override async fail(...args: Parameters<SqlRunner['fail']>): Promise<HandlerOutcome> {

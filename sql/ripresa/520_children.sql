@@ -15,9 +15,13 @@ declare
 begin
   v_opts := ripresa.check_options('options', p_options, array[
     'queue', 'run_at', 'delay_ms', 'priority', 'max_attempts', 'retry', 'handler_version',
-    'idempotency_key', 'headers', 'deadlines']);
+    'idempotency_key', 'headers', 'deadlines', 'concurrency_key']);
   if ripresa.opt(v_opts, 'queue') is not null then
     perform ripresa.json_name('options.queue', v_opts -> 'queue');
+  end if;
+  -- The child's concurrency key (contract: "Flow control (E09)").
+  if ripresa.opt(v_opts, 'concurrency_key') is not null then
+    perform ripresa.json_text('options.concurrency_key', v_opts -> 'concurrency_key', 255);
   end if;
   if ripresa.opt(v_opts, 'run_at') is not null and ripresa.opt(v_opts, 'delay_ms') is not null then
     perform ripresa.invalid('options', 'set run_at or delay_ms, not both');
@@ -300,8 +304,9 @@ begin
 end $$;
 
 -- Ends the current run and starts a fresh history for the same logical workflow: the same task
--- (id, mailbox, idempotency key, parent), the new payload, no checkpoints and a fresh attempt
--- budget. The attempt ends succeeded; the old run's open children are queued for cancellation.
+-- (id, mailbox, idempotency key, parent), the new payload, no checkpoints, a fresh attempt budget
+-- and the next run number (tasks.run, which the claim returns). The attempt ends succeeded; the old
+-- run's open children are queued for cancellation.
 -- Options: handler_version (default: unchanged) and delay_ms (default 0: ready now). Status:
 -- continued (with the new run_at), cancelled (cancellation was requested: the task is cancelled
 -- instead) or lease_lost.
@@ -367,7 +372,7 @@ begin
     case when v_run_at <= v_now then 'ready' else 'scheduled' end, v_run_at, v_now);
   update ripresa.tasks as t set
     payload = v_payload, handler_version = coalesce(v_version, t.handler_version), failures = 0,
-    result = null, error = null, started_at = null, progress_at = null
+    run = t.run + 1, result = null, error = null, started_at = null, progress_at = null
   where t.id = p_task_id;
   status := 'continued';
   run_at := v_run_at;

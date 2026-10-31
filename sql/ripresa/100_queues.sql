@@ -1,5 +1,18 @@
 -- Queues and retry policies.
 
+-- Flow-control settings (E09, contract: "Flow control (E09)"; 750_flow.sql applies them). NULL: no limit.
+alter table ripresa.queues
+  -- At most this many of the queue's tasks run at once.
+  add column max_running int check (max_running between 1 and 100000),
+  -- At most this many tasks with the same concurrency key run at once.
+  add column max_running_per_key int check (max_running_per_key between 1 and 1000),
+  -- Whether a sleeping or waiting task keeps its slot in the queue's limit, or in its key's.
+  add column keep_slots boolean not null default false,
+  add column keep_slots_per_key boolean not null default false,
+  -- Admission: enqueue refuses a task with RP001 while the queue has this many outstanding
+  -- (every state but succeeded, failed and cancelled).
+  add column max_outstanding bigint check (max_outstanding between 1 and 1000000000);
+
 -- A retry policy, validated and normalized with every key present:
 --   {"kind": "none"}                         never retry
 --   {"kind": "fixed", "delay_ms"}            the same delay before every retry
@@ -128,12 +141,29 @@ begin
   return v_queue;
 end $$;
 
+-- A limit option: an integer from p_min to p_max, or JSON null to remove the limit (the default).
+create function ripresa.limit_option(
+  p_opts jsonb, p_key text, p_current bigint, p_min bigint, p_max bigint) returns bigint
+language plpgsql stable
+as $$
+begin
+  if not p_opts ? p_key then
+    return p_current;
+  elsif jsonb_typeof(p_opts -> p_key) = 'null' then
+    return null;
+  end if;
+  return ripresa.json_int('options.' || p_key, p_opts -> p_key, p_min, p_max);
+end $$;
+
 -- Creates or configures a queue. Options that aren't given keep their current value, or the
--- default for a new queue.
+-- default for a new queue. The flow-control options (contract: "Flow control (E09)") take JSON null to remove
+-- a limit; their changes apply at once, to every key limit the queue has made.
 create function ripresa_v1.put_queue(p_name text, p_options jsonb default '{}')
 returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
-  default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz)
+  default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
+  max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
+  max_outstanding bigint)
 language plpgsql security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
@@ -147,10 +177,26 @@ declare
   v_max_attempts int;
   v_retry jsonb;
   v_lease int;
+  v_keep boolean;
+  v_keep_key boolean;
+  v_old ripresa.queues;
+  v_new ripresa.queues;
 begin
   perform ripresa.check_name('name', p_name);
   v_opts := ripresa.check_options('options', p_options,
-    array['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms']);
+    array['paused', 'retention_ms', 'default_max_attempts', 'default_retry', 'default_lease_ms',
+          'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key', 'max_outstanding']);
+  v := ripresa.opt(v_opts, 'keep_slots');
+  if v is not null then
+    v_keep := ripresa.json_bool('options.keep_slots', v);
+  end if;
+  v := ripresa.opt(v_opts, 'keep_slots_per_key');
+  if v is not null then
+    v_keep_key := ripresa.json_bool('options.keep_slots_per_key', v);
+  end if;
+  perform ripresa.limit_option(v_opts, 'max_running', null, 1, 100000);
+  perform ripresa.limit_option(v_opts, 'max_running_per_key', null, 1, 1000);
+  perform ripresa.limit_option(v_opts, 'max_outstanding', null, 1, 1000000000);
   v := ripresa.opt(v_opts, 'paused');
   if v is not null then
     v_paused := ripresa.json_bool('options.paused', v);
@@ -174,17 +220,28 @@ begin
 
   insert into ripresa.queues as q (name, created_at, updated_at) values (p_name, v_now, v_now)
   on conflict (name) do nothing;
+  -- One configuration of a queue's limits at a time, after the claims creating its key limits.
+  perform pg_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_name));
+  select * into v_old from ripresa.queues as q where q.name = p_name for no key update;
   update ripresa.queues as q set
     paused = coalesce(v_paused, q.paused),
     retention_ms = coalesce(v_retention, q.retention_ms),
     default_max_attempts = coalesce(v_max_attempts, q.default_max_attempts),
     default_retry = coalesce(v_retry, q.default_retry),
     default_lease_ms = coalesce(v_lease, q.default_lease_ms),
+    max_running = ripresa.limit_option(v_opts, 'max_running', q.max_running, 1, 100000),
+    max_running_per_key = ripresa.limit_option(v_opts, 'max_running_per_key', q.max_running_per_key, 1, 1000),
+    keep_slots = coalesce(v_keep, q.keep_slots),
+    keep_slots_per_key = coalesce(v_keep_key, q.keep_slots_per_key),
+    max_outstanding = ripresa.limit_option(v_opts, 'max_outstanding', q.max_outstanding, 1, 1000000000),
     updated_at = v_now
-  where q.name = p_name;
+  where q.name = p_name
+  returning q.* into v_new;
+  perform ripresa.flow_configure(v_old, v_new, v_now);
 
   return query
     select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
-           q.default_lease_ms, q.created_at, q.updated_at
+           q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
     from ripresa.queues as q where q.name = p_name;
 end $$;

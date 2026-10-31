@@ -50,6 +50,10 @@ create table ripresa.tasks (
   epoch bigint not null default 0 check (epoch >= 0),
   -- Failed attempts and lost leases: the only things that use up attempts.
   failures int not null default 0 check (failures >= 0),
+  -- The run: 1 for a new task, one more at each continue_as_new, which starts a fresh history.
+  -- Nothing else changes it (retries, lost leases and resume keep it). The claim returns it, so an
+  -- SDK's idempotency keys tell the runs apart (contract section 6).
+  run int not null default 1 check (run >= 1),
   -- The lease holder and token, set by the claim. The expiry lives in ripresa.leases.
   worker_id uuid,
   lease_token uuid,
@@ -59,6 +63,12 @@ create table ripresa.tasks (
   enqueued_at timestamptz not null,
   started_at timestamptz,
   finished_at timestamptz,
+  -- When retention may delete the task (E17): finished_at plus its queue's retention_ms at that
+  -- moment (ripresa.add_ms, so it saturates at the profile's last instant), set in the same
+  -- statement as finished_at by every final transition and cleared by whatever takes the task out
+  -- of its final state (resume). A later change of the queue's retention applies to tasks that
+  -- finish afterwards (contract section 8, Retention).
+  expire_at timestamptz,
   -- Deadlines on the database clock. start_deadline_at is cleared by the first claim.
   start_deadline_at timestamptz,
   total_deadline_at timestamptz,
@@ -114,8 +124,9 @@ create index tasks_running on ripresa.tasks (id) where state = 'running';
 create index tasks_pending_deadline on ripresa.tasks ((least(start_deadline_at, total_deadline_at)), id)
   where state in ('scheduled', 'ready', 'held', 'waiting')
     and (start_deadline_at is not null or total_deadline_at is not null);
--- Operators look for quarantined tasks.
-create index tasks_quarantined on ripresa.tasks (queue) where state = 'quarantined';
+-- Operators look for quarantined tasks; flow control's admission count walks a queue's by id
+-- (765_flow_count.sql).
+create index tasks_quarantined on ripresa.tasks (queue, id) where state = 'quarantined';
 
 -- One row per claim.
 create table ripresa.attempts (

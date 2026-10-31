@@ -96,6 +96,20 @@ class NonRetryable(Exception):
     """Raise this (or a subclass) from a handler or step to fail the task without retrying."""
 
 
+class WrongDatabase(RipresaError, NonRetryable):
+    """``ctx.transaction`` was given a connection to a database other than the engine's: the step's
+    SQL and its checkpoint must commit in one transaction, so on the engine's database. Raised before
+    anything runs on it; the task fails without retrying unless the handler catches it."""
+
+
+class TransactionEnded(RipresaError, NonRetryable):
+    """The function of a ``ctx.transaction`` step ended the step's transaction itself (a ``COMMIT``
+    or ``ROLLBACK`` it ran): what it committed is outside the step, and the rest rolled back. No
+    checkpoint is written and the step doesn't run again; the task fails without retrying unless the
+    handler catches it, and if the handler retries the task, the SQL the step committed may run
+    again."""
+
+
 class ControlFlow(BaseException):
     """Base of the exceptions the worker uses to unwind a handler. Never catch these."""
 
@@ -145,9 +159,21 @@ UNDECODABLE_CHECKPOINT = "undecodable_checkpoint"  # a payload or a checkpoint t
 UNKNOWN_TASK = "unknown_task"  # no handler for the claimed task
 VALUE_PROFILE = "value_profile"
 STEP_TIMEOUT = "step_timeout"
-SDK_ERROR_TYPES: dict[type[BaseException], str] = {ValueProfileError: VALUE_PROFILE, StepTimeout: STEP_TIMEOUT}
+WRONG_DATABASE = "wrong_database"  # a transactional step on a connection to another database
+TRANSACTION_ENDED = "transaction_ended"  # a transactional step's code ended its transaction
+SDK_ERROR_TYPES: dict[type[BaseException], str] = {
+    ValueProfileError: VALUE_PROFILE,
+    StepTimeout: STEP_TIMEOUT,
+    WrongDatabase: WRONG_DATABASE,
+    TransactionEnded: TRANSACTION_ENDED,
+}
 """The stored type of each SDK exception class a task error or a step failure record can hold."""
-SDK_ERROR_CLASSES: dict[str, type[Exception]] = {VALUE_PROFILE: ValueProfileError, STEP_TIMEOUT: StepTimeout}
+SDK_ERROR_CLASSES: dict[str, type[Exception]] = {
+    VALUE_PROFILE: ValueProfileError,
+    STEP_TIMEOUT: StepTimeout,
+    WRONG_DATABASE: WrongDatabase,
+    TRANSACTION_ENDED: TransactionEnded,
+}
 """The class a replay raises for each stored type of ``SDK_ERROR_TYPES``."""
 
 

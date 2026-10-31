@@ -52,6 +52,12 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 - `await app.enqueue_many([handle.item(payload, ...), ...], conn=None)`: all or nothing.
 - `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
   `TaskFailed`, `TaskCancelled` or `ResultTimeout`).
+- Without `conn`, calls run on the app's pool (`app.sync` has its own), in autocommit. A pooled
+  connection the server ended while it was idle (`pg_terminate_backend`, `idle_session_timeout`, a
+  restart) is found so before the call is sent on it, without a round trip (its socket already
+  holds the server's goodbye), and the call is made on another connection. A call that fails once
+  sent raises: its outcome is unknown (an enqueue may have committed), so whether to make it again,
+  with an `idempotency_key` say, is yours.
 - Payloads, results and step values go through a JSON codec: JSON types, dataclasses, pydantic
   models (pydantic is optional), enums, datetimes (aware ones in UTC), dates and UUIDs. The
   engine's value profile is checked before any round trip and raises `ValueProfileError` naming
@@ -115,6 +121,15 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
   and `message` (`module`, `args`, `attrs`, `slots`, `cause`, `context`, `suppress_context`,
   `traceback`) are
   this SDK's own encoding; conformance compares type, message and retryability only.
+- `await ctx.transaction(name, fn, *, connection=None, max_attempts=1, retry=None, returns=None,
+  isolation="read committed")`: a transactional step. `fn(conn)` runs its SQL on a connection to the
+  engine's database inside a transaction, and that SQL commits together with the step's checkpoint,
+  or neither commits; a replay returns the stored result without running `fn`. `isolation` is the
+  transaction's level, which the SDK puts in its `BEGIN`: `"read committed"` (the default, whatever
+  the session's default is), `"repeatable read"` or `"serializable"`. A serialization failure or a
+  deadlock runs `fn` again in a new transaction, a few times, so `fn` must not make effects outside
+  the database. `connection` is an idle connection of your own to the engine's database (its
+  isolation setting is left as it was). Core contract, "Transactional steps (E08)".
 - `await ctx.sleep(seconds_or_timedelta)`, `await ctx.sleep_until(aware_datetime)`: the database
   clock decides when the task wakes, on any worker. A sleep first aborts the attempt's other code
   still running (a step it didn't await, a task it started; see Workers), waits for it to end and
@@ -144,15 +159,55 @@ and `protocol_range()`), and refuses anything in between, a partial or damaged i
 - Control flow (`Suspended`, `Cancelled`, `LeaseLost`, `Nondeterminism`, `WorkerStopping`) are
   `BaseException` subclasses: `except Exception` can't swallow them, and after one has been raised
   every further durable call in that attempt raises it again without running anything.
+- **When the SDK's own database call fails inside a durable call** (a checkpoint write, a page of
+  history, a sleep; core contract, section 6, item 19). With no answer, past the worker's retries (a
+  lost connection, say), the record may be stored without the handler knowing: the attempt ends
+  without recording anything, as after a lost lease (`LeaseLost`), and once the lease expires the
+  task runs again, while its attempts last, and replays what was recorded. A call one of whose tries
+  got no answer has none, whatever a later try's error, unless a later try succeeded: that try may
+  have written the record. A page of history that fails ends the attempt the same way, whatever its
+  error: it didn't return what the history holds, which may be the call's outcome. A write refused
+  with an SQLSTATE wrote nothing: the error reaches the handler, and every later durable call of
+  that attempt raises `RipresaError` at once (a call that has already begun looking its `seq` up
+  runs to its end), so the handler can only return or raise, and the task's retry makes the call
+  again. A cancellation of the handler's own (`asyncio.timeout` or `wait_for` around any durable
+  call, `ctx.step`, `ctx.transaction`, `ctx.sleep`, `ctx.sleep_until` or `ctx.race`, or a cancelled
+  task running one) never interrupts a record write: once the write has its answer, it is delivered
+  in place of what the call would have given (a sleep that answers `elapsed` included).
+  Landing anywhere else in the call (in its function, in a page of history), it is delivered at
+  once. Wherever it lands, no durable call of that attempt follows it: the handler can only return
+  or raise, and the task's retry replays the call. To bound a step's time, give it a `timeout`: its
+  failure is recorded, and a replay raises it again.
 
 ## Workers
 
 `app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
-pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
+pool_size=None, threads=None, stuck_handler="exit", debug_values=False, wake_ups=True,
+listener_dsn=None)`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits
-  until the next due time or the poll interval. It also ticks at least once a second when busy.
+  for a wake-up, the next due time or the poll interval. It also ticks at least once a second when
+  busy.
+- **Wake-ups** (`wake_ups=True`, the default; core contract, "Notifications (E07)"): an idle worker
+  is woken by the enqueue that gives it work, instead of finding it at its next poll. Its listener,
+  one connection of its own, LISTENs on the wake channels of the worker's queues (the engine's
+  `queue_channels` says which) and, once claims return nothing, arms: the first idle worker of a
+  shard holds its arm and producers notify it at their commit; others rely on it, and it hands over
+  to them when it leaves. A worker gives up every key before it runs a task, so producers of a busy
+  shard notify nobody. The poll interval stays as the safety poll, and what no notification
+  announces (a crashed worker's covered peers, a suppressed notification) waits for it. The
+  listener needs a direct or session-pooled connection: through a transaction pooler (PgBouncer in
+  transaction mode, RDS Proxy, Supavisor), LISTEN and the arm's session locks don't work, so give
+  `listener_dsn`, a connection string that reaches the server directly or through a session pooler,
+  while the pool uses the app's DSN. Its role should be the pool's role, or one the pool's role can
+  see and signal: a lost listener's backend may still hold its arm, and the pool ends it (by its PID
+  and start time) before the worker hands over. When the pool can't see it, the worker says so once,
+  and a handover owed after a loss waits for the old backend to go, up to 2 minutes. A listener that
+  can't connect, or is lost, is reconnected while the worker polls; one whose health ping never
+  arrives three times in a row (a pooler in the way) is given up with a warning, and the worker only
+  polls. A stopping worker sends the handovers it owes before it gives up its keys. `wake_ups=False`
+  only polls: an idle worker finds new work within about the poll interval.
 - **Leases:** a renewal thread renews every held lease in one `renew` call every `lease / 3`, on its
   own connection, so neither a handler that blocks the event loop nor a CPU-bound one stops
   renewal. A watchdog thread aborts any handler whose lease hasn't been renewed for `2/3` of the
@@ -185,6 +240,18 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   and executors the application starts itself, and tasks created while the application had
   replaced the loop's task factory (the worker installs its own again, with a warning, at the next
   claim).
+- **Long-lived objects: `with ripresa.untracked(): ...`.** Since the worker adopts every task a
+  handler's code creates, an object that a handler creates lazily and the process keeps (a
+  connection pool of your own, a client with background tasks) would belong to the first attempt
+  that used it, and its tasks would be cancelled when that attempt ends. Create it inside
+  `ripresa.untracked()`: the tasks created on the worker's loop and the jobs handed to its default
+  executor inside the block, or by the tasks started there, however deep, aren't the attempt's.
+  The SDK opens its own producer pool that way. **For long-lived infrastructure only, never for the
+  attempt's own work:** what starts inside isn't tracked, so it isn't aborted when the attempt ends,
+  the outcome doesn't wait for it, and the lease-deadline exit doesn't fence it. It can outlive the
+  lease and act beside another worker's attempt of the same task. The code inside the block is
+  still the handler's, and so are the durable calls it makes itself; never make one from a task or
+  job started inside the block.
 - **What runs on is fenced by ending the process.** A lease is renewed only while its attempt may go
   on: not once the attempt is aborted (a lost lease, a cancellation, a shutdown after its grace) or
   ending (see above). A step body its timeout gave up on keeps the deadline the lease had
@@ -215,7 +282,10 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   once, since nothing would renew or fence its leases any more; **1** when the faulthandler backstop
   ended it (C code held the GIL past the deadline). The watchdog itself never logs: its
   messages go through a queue to a logging thread, so a log handler that blocks or raises can't
-  hold it.
+  hold it. Your log handlers are user code: while one runs for a record of an attempt (the
+  renewer's records included, for every attempt its renew call is for), it counts as that attempt's
+  running code, so one that blocks holding up renewals ends the process at the local lease deadline
+  (70).
 - **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
   `ValueProfileError` or a `CodecError`), reported as an error object with its type, message,
   module and as much of its traceback as fits. Reports never fail: NUL and lone surrogates become
@@ -230,15 +300,21 @@ pool_size=None, threads=None, stuck_handler="exit", debug_values=False)`:
   or with `stuck_handler="warn"`, `run()` returns then.
 - **Connections, bounded and fixed:** one pool of `pool_size` connections (default
   `min(concurrency, 4) + 1`) on the event loop for claims, ticks, checkpoints and transitions, plus
-  one dedicated connection in the renewal thread. The producer API has its own small pool (4).
+  one dedicated connection in the renewal thread, and with wake-ups the listener (on `listener_dsn`
+  if given). The producer API has its own small pool (4), opened on first use and kept by the
+  process, even when a handler's enqueue opens it.
 - **Timeouts on every connection:** connect timeout, TCP keepalives, TCP user timeout and a
   statement timeout, all derived from the lease and shorter than `lease / 3` where libpq allows it
   (its connect timeout can't go below 2 s and keepalive settings are whole seconds; TCP user timeout
-  only exists on Linux). The renewal connection is also bounded client-side by the watchdog.
+  only exists on Linux). The renewal connection is also bounded client-side by the watchdog. The
+  listener has no statement timeout (it sits idle between calls) but TCP keepalives (10 s, then
+  every 5 s, 3 probes), a 30 s TCP user timeout, a 5 s client-side timeout on each call, and its
+  health ping every 10 s; it runs READ COMMITTED whatever the role's or database's default.
 
 ## Logging
 
-Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`). Lost
+Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`,
+`ripresa.listener`). Lost
 leases, retries, permanent failures, quarantines and renewal reconnections are warnings or errors,
 so they reach stderr even when the application configures nothing. `ripresa.enable_logging()` adds
 a stderr handler at INFO. The connection pools log reconnections under `psycopg.pool`.
@@ -275,8 +351,9 @@ What the logs say, by default:
   PgBouncer refuses unless told to ignore it, and psycopg prepares statements it reuses, which needs
   PgBouncer 1.21 or later with `max_prepared_statements`. Untested so far.
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
-- Not in this slice yet: transactional steps, send/receive, child workflows, patches, continue as
-  new, push wake-ups, liveness endpoints, OpenTelemetry, the testing kit and packaged SQL files.
+- Not in this slice yet: send/receive, child workflows, patches, continue as
+  new, liveness endpoints (the listener's state and last ping aren't reported yet), OpenTelemetry,
+  the testing kit and packaged SQL files.
 
 ## Development
 

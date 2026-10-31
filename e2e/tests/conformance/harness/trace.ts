@@ -74,10 +74,20 @@ function textOf(arg: { value: ArgText } | undefined): string | null | undefined 
   return 'raw' in arg.value ? `<sql ${arg.value.raw}>` : arg.value.text;
 }
 
+/** A value with every task id it holds as a string replaced by the task's alias (normalization.md, rule 1). */
+export function aliasIds(value: Json, aliases: ReadonlyMap<string, string>): Json {
+  if (typeof value === 'string') return aliases.get(value) ?? value;
+  if (Array.isArray(value)) return value.map((v) => aliasIds(v, aliases));
+  if (isObject(value)) return obj(Object.entries(value).map(([k, v]) => [k, aliasIds(v, aliases)]));
+  return value;
+}
+
 function typed(type: string, text: string | null, ctx: TraceContext, leases: Map<string, Lease>): Json {
   if (text === null) return null;
   if (text.startsWith('<sql ')) return text;
   switch (type) {
+    case 'uuid[]': // a child wait's children (E06)
+      return text.replace(/^\{|\}$/g, '').split(',').filter((x) => x !== '').map((id) => typed('uuid', id.replace(/"/g, ''), ctx, leases));
     case 'uuid': {
       const alias = ctx.aliases.get(text);
       if (alias !== undefined) return alias;
@@ -90,7 +100,7 @@ function typed(type: string, text: string | null, ctx: TraceContext, leases: Map
       return ['t', 'true', '1', 'on', 'yes'].includes(text.toLowerCase());
     case 'jsonb': case 'json':
       try {
-        return parseJson(text);
+        return aliasIds(parseJson(text), ctx.aliases); // a send's target, a result echoing a spawn
       } catch {
         return `<invalid json ${text.slice(0, 60)}>`;
       }
@@ -151,7 +161,9 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
   const leases = new Map<string, Lease>();
   const push = (alias: string, entry: JsonObject): void => {
     const lists = traces.get(alias) ?? { producer: [], worker: [] };
-    (PRODUCER_CALLS.has(String(entry.call)) ? lists.producer : lists.worker).push(entry);
+    // The producer's send (E06) has no lease; a workflow's durable send has one.
+    const producer = PRODUCER_CALLS.has(String(entry.call)) || (entry.call === 'send' && entry.lease === undefined);
+    (producer ? lists.producer : lists.worker).push(entry);
     traces.set(alias, lists);
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
@@ -189,6 +201,12 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       if (fn === 'enqueue') {
         const k = result?.columns.indexOf('task_id') ?? -1;
         alias = ctx.aliases.get(result?.rows[0]?.[k] ?? '') ?? '<unknown task>';
+      } else if (fn === 'send' && parsed.args.get('p_task_id') === undefined) {
+        // The producer's send belongs to the task it reached: its target's id, or the task the call returned.
+        const target = parseJson(textOf(parsed.args.get('p_target')) ?? 'null');
+        const k = result?.columns.indexOf('task_id') ?? -1;
+        const id = isObject(target) && typeof target.task_id === 'string' ? target.task_id : (result?.rows[0]?.[k] ?? '');
+        alias = ctx.aliases.get(id) ?? '<unknown task>';
       } else {
         const id = textOf(parsed.args.get('p_task_id'));
         alias = (id !== undefined && id !== null && ctx.aliases.get(id)) || '<no task>';
@@ -211,6 +229,14 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         push(alias, obj([['call', 'checkpoints']]));
         continue;
       }
+      if (fn === 'wait_results') {
+        // Rule 4 too: a child wait's rows, read in pages; one entry per run of reads of one wait.
+        const seq = typed('integer', textOf(parsed.args.get('p_seq')) ?? null, ctx, leases);
+        const last = traces.get(alias)?.worker.at(-1);
+        if (isObject(last) && last.call === 'wait_results' && isObject(last.args) && canonical(last.args.seq ?? null) === canonical(seq)) continue;
+        push(alias, obj([['call', 'wait_results'], ['args', obj([['seq', seq]])]]));
+        continue;
+      }
       for (const name of OPTION_ARGS) {
         const short = name.replace(/^p_/, '');
         const sig = ctx.signatures.get(fn)?.[0];
@@ -231,6 +257,9 @@ export const SDK_ERROR_TYPES = ['nondeterminism', 'undecodable_checkpoint', 'val
 const TERMINAL: Record<string, string[]> = {
   complete: ['ok'], fail: ['retry_scheduled', 'failed', 'cancelled'], release: ['ok', 'cancelled'],
   acknowledge_cancel: ['cancelled'], quarantine: ['quarantined'], sleep: ['suspended', 'cancelled', 'quarantined'],
+  // E06: a wait that suspends or cancels, a run that continues as new, a corrupt checkpoint's quarantine.
+  receive: ['waiting', 'cancelled', 'quarantined'], wait_tasks: ['waiting', 'cancelled', 'quarantined'],
+  continue_as_new: ['continued', 'cancelled'], spawn: ['quarantined'], send: ['quarantined'],
 };
 /**
  * A call the runner wrote just before its handler_done line can reach the proxy a moment after the
@@ -242,9 +271,12 @@ const HANDLER_DONE_GRACE_MS = 100;
  * never its error envelope (the handler's or the SDK's own text, which a diagnostic may repeat), and
  * only strings an SDK-made message can't hold by accident: a seeded marker (any string holding
  * SECRET_MARKER, scenario-format.md), or one of SECRET_MIN_LENGTH characters or more that isn't the
- * name of one of the task's operations (metadata a diagnostic may carry).
+ * name of one of the task's operations (metadata a diagnostic may carry). And the marker itself,
+ * wherever a diagnostic holds it outside an operation's name: every value a diagnostic could quote
+ * carries it (scenario-format.md, "The leak marker"; coverage.e2e.ts checks), so it finds a stored
+ * value the runner only read, or one the profile refused, which no put_checkpoint shows the audit.
  */
-const SECRET_MARKER = 's3cr3t';
+export const SECRET_MARKER = 's3cr3t';
 const SECRET_MIN_LENGTH = 12;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
@@ -330,20 +362,36 @@ export function auditCalls(
         const op = text('p_name');
         if (typeof op === 'string') operations.set(task, (operations.get(task) ?? new Set<string>()).add(op));
       }
+      // The diagnostics the call carries: its error or reason, and a caught step error it checkpoints.
+      const diagnostics: JsonObject[] = [];
       for (const k of ['p_error', 'p_reason']) {
         const error = text(k) === undefined || text(k) === null ? null : parseJson(text(k)!);
         if (!isObject(error)) continue;
         if (k === 'p_error' && typeof error.retryable === 'boolean' && String(error.retryable) !== String(typed('boolean', text('p_retryable') ?? 'true', { signatures, aliases, knownErrors: new Set() }, new Map()))) {
           out.push(`${fn} for ${lease}: the error says retryable ${String(error.retryable)}, the call says ${text('p_retryable')}`);
         }
+        diagnostics.push(error);
+      }
+      if (fn === 'put_checkpoint') {
+        const value = parseJson(text('p_value') ?? 'null');
+        if (isObject(value) && isObject(value.error ?? null)) diagnostics.push(value.error as JsonObject);
+      }
+      for (const error of diagnostics) {
         if (!SDK_ERROR_TYPES.includes(String(error.type))) continue;
         const extra = Object.keys(error).filter((x) => !['type', 'message', 'retryable', 'seq', 'kind', 'name'].includes(x));
         if (extra.length > 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic has fields beyond operation metadata: ${extra.join(', ')}`);
         const said = canonical(error);
+        let quoted = false;
         for (const secret of secrets.get(task) ?? []) {
           if (operations.get(task)?.has(secret) === true || !said.includes(JSON.stringify(secret).slice(1, -1))) continue;
           out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a checkpoint value (${secret.slice(0, 20)})`);
+          quoted = true;
         }
+        // A marked value the runner never wrote (a stored value it read, one the profile refused):
+        // no scenario marks an operation name or an error message, so the marker is a quoted value.
+        const own = operations.get(task)?.has(String(error.name)) === true ? { ...error, name: null } : error;
+        const at = canonical(own).indexOf(SECRET_MARKER);
+        if (!quoted && at >= 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic carries a seeded value (${canonical(own).slice(at, at + 20)})`);
       }
     }
   }

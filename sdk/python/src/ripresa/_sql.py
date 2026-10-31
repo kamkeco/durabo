@@ -45,6 +45,30 @@ TICK: Final = (
 CHECKPOINTS: Final = "select seq, kind, name, value, created_at from ripresa_v1.checkpoints(%s, %s, %s)"
 PUT_CHECKPOINT: Final = "select * from ripresa_v1.put_checkpoint(%s, %s, %s, %s, %s, %s, %s)"
 SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
+# Transactional steps (E08): on the connection that runs the step's SQL, inside its transaction:
+# its id first, before the step's code runs, then the checkpoint, after it.
+CURRENT_XACT: Final = "select pg_current_xact_id()::text as xact_id"
+TRANSACTION_CHECKPOINT: Final = "select * from ripresa_v1.transaction_checkpoint(%s, %s, %s, %s, %s, %s, %s::xid8)"
+ENGINE_DATABASE: Final = "select id, database from ripresa_v1.engine_database()"
+# Wake-ups (E07): the shards come from the engine, on the pool; the wake_* calls run on the listener
+# session alone (docs/design/wake-arming.md, section 7), and the old listener's end is checked and
+# made on the pool before its owed handovers go out (step 8).
+QUEUE_CHANNELS: Final = "select queue, channel, enabled from ripresa_v1.queue_channels(%s)"
+PING_LISTENER: Final = "select channel, queue_usage from ripresa_v1.ping_listener(%s)"
+WAKE_ARM: Final = "select channel, key, state from ripresa_v1.wake_arm(%s, %s)"
+WAKE_CHECK: Final = "select channel, state from ripresa_v1.wake_check(%s, %s)"
+WAKE_RELEASE: Final = "select * from ripresa_v1.wake_release(%s, %s) as handed_over"
+WAKE_HANDOVER: Final = "select * from ripresa_v1.wake_handover(%s) as handed_over"
+# The listener's own start time, on its own session: a session always sees its own row.
+OWN_START: Final = "select backend_start from pg_stat_activity where pid = pg_backend_pid()"
+BACKEND_START: Final = "select backend_start from pg_stat_activity where pid = %s"
+# An old listener backend as the pool sees it: no row once its PID is gone; its start time, NULL when
+# the pool's role can't see it; and only while that start time is the one recorded, the signal that
+# ends it (never by the PID alone: a new session may have reused it).
+END_BACKEND: Final = (
+    "select backend_start, case when backend_start = %s then pg_terminate_backend(pid) end as ended"
+    " from pg_stat_activity where pid = %s"
+)
 
 CancelOutcome = Literal["cancelled", "cancel_requested", "already_finished", "not_found"]
 TaskState = Literal[

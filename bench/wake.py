@@ -4,15 +4,26 @@
 
 Workers here are the design's listener (section 7) for one shard, in Python: a listener session
 in autocommit and READ COMMITTED that LISTENs, calls wake_arm, sleeps on a notification or backs
-off, releases its key before it claims on a notification or takes a task, and claims on a session
-of its own. Every part runs in its own process (common.parallel's model). Times are wall-clock
-time.time() on one machine, so producer and worker samples compare.
+off, releases its key around its claim on a notification (the --latency-cases modes) and before it
+runs a task, and claims on a session of its own. Every part runs in its own process
+(common.parallel's model). Times are wall-clock time.time() on one machine, so producer and worker
+samples compare.
 
   latency     a worker idles on its listener over an empty queue, and a producer enqueues one task
               at a time at random intervals (0 to 500 ms, as research/pgtask/p6_latency.py did);
-              each sample is the enqueue's commit (its call returning) to a worker's claim
-              returning it. 200 wake-ups (times --scale) with 1 and 8 idle workers, armed, and the
-              same with today's always-notify (a session holds every arm key, so every producer
+              each sample is the enqueue's commit (its call returning) to the moment a worker's
+              handler could start: its claim has returned the task and its release has answered.
+              200 wake-ups per mode (times --scale) with 1 and 8 idle workers, per case of
+              --latency-cases. The wake-up's orders of section 7, step 5: 'arm' releases the woken
+              shard's key, then claims; 'claimfirst' claims first, keeping the key, then
+              releases; 'parallel' sends the release and the claim at once, on the listener and
+              the pool, so the path costs the slower of the two; 'armsync' is 'arm' with the
+              release committed as before item 6 (b) (bench_wake_release_sync, the old body). The
+              modes of a case ('/'-separated) take turns in 2 s slots of wall-clock time, every
+              process switching together, so they share the machine's load, which a run per mode
+              on a shared machine doesn't; a sample counts for its slot's mode, and the few whose
+              commit and wake-up fall in two slots are dropped (straddled). 'listen' is today's
+              always-notify, a case of its own (a session holds every arm key, so every producer
               notifies; the workers only LISTEN and claim on every notification). E07: p99 < 20 ms.
   throughput  8 producer processes, one task per transaction (enqueue) and enqueue_many(1000), the
               rounds alternating three modes: wake-ups off (the switch), arming with no worker
@@ -27,10 +38,12 @@ time.time() on one machine, so producer and worker samples compare.
               (LWLock:LockManager, Lock:advisory).
   pertask     the deferred decision on enqueue_many(1000): per-task microseconds with wake-ups
               off, arming, and always-notify (one decision per shard, not per row).
-  mixed       two queues on one shard (section 11.1): one busy (8 producers, no worker: its
-              workers are saturated), the other with an idle armed worker that a producer wakes
-              every 0 to 500 ms. Notifications per second the idle worker gets, and its wake
-              latency; against the same two queues on different shards.
+  mixed       a busy queue beside an idle one (section 11.1): one busy (8 producers, no worker:
+              its workers are saturated), the other with an idle armed worker that a producer
+              wakes every 0 to 500 ms. Notifications per second the idle worker gets, and its wake
+              latency. Two names the old hash put on one shard (before round 4 they shared it;
+              since, shards are assigned and they get two; the record says which), against two
+              names on different shards whatever the mapping.
   locked      N3: wake_check over 1 and 1,000 ready rows an open transaction locks; and the
               latency from that transaction's rollback to the armed worker's claim, which its
               back-off (10 ms doubling to 1 s) bounds.
@@ -47,6 +60,7 @@ import statistics
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from common import connect, log, parallel, pct, run_benchmark
 
@@ -63,25 +77,48 @@ def channel(conn, queue: str) -> tuple[str, int]:
 
 
 def queues_on_shards(conn, n: int, same: bool) -> list[str]:
-    """n queue names, all on one shard (same) or each on a shard of its own."""
-    names, seen = [], {}
+    """n queue names: with same, names the old mapping (a hash of the name modulo 64, before round
+    4) put on one shard, found without asking queue_channels, which would give each a shard; else
+    names each on a shard of its own, as queue_channels maps them."""
+    if same:
+        rows = conn.execute(
+            """select array_agg(name order by i) from (
+                 select i, 'wq' || i as name,
+                        (hashtextextended('wq' || i, 0) & 9223372036854775807) % 64 as old
+                 from generate_series(0, 5000) as i) as n
+               group by old order by min(i) limit 1"""
+        ).fetchone()[0]
+        return rows[:n]
+    names, seen = [], set()
     i = 0
     while len(names) < n:
-        q = f"wq{i}"
+        q = f"wd{i}"
         i += 1
         s = channel(conn, q)[1]
-        if same and names and s != seen[names[0]]:
-            continue
-        if not same and s in seen.values():
+        if s in seen:
             continue
         names.append(q)
-        seen[q] = s
+        seen.add(s)
     return names
 
 
+PERIOD = 2.0  # s: the modes of an interleaved case take turns in slots of wall-clock time this long
+
+
+def mode_at(cycle: list[str], t: float) -> str:
+    """The mode of an interleaved case at time t (time.time()): every process agrees on it."""
+    return cycle[int(t // PERIOD) % len(cycle)]
+
+
 def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> None:
-    """A worker of `queue`: mode 'arm' is section 7 for one shard; 'listen' is today's worker,
-    which only LISTENs and claims on every notification. Records each claim's time."""
+    """A worker of `queue`, section 7 for one shard. `mode` is 'listen', today's worker, which only
+    LISTENs and claims on every notification; or one or more of these, '/'-separated, which take
+    turns by slots of wall-clock time (mode_at), so that they share the machine's load: 'arm'
+    releases the woken shard's key, then claims; 'armsync' does the same with the release
+    committed as before item 6 (b), as the session's synchronous_commit has it; 'claimfirst'
+    claims first, keeping the key, then releases; 'parallel' sends the release and the claim at
+    once, on the listener and the pool. Records when each claimed task's handler could start (its
+    claim has returned it and no release is pending), and the mode of the wake-up that claimed it."""
     lconn = connect(url, options=RC, application_name="ripresa-bench-listener")
     pool = connect(url, application_name="ripresa-bench-worker")
     me = lconn.info.backend_pid
@@ -113,18 +150,22 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
         for n in lconn.notifies(timeout=max(0.0, seconds), stop_after=1):
             note(n)
 
-    def release() -> None:
+    def release(sync: bool = False) -> None:
         nonlocal key
         if key is not None:
             lconn.execute(
-                "select * from ripresa_v1.wake_release(%s, %s)",
+                f"select * from ripresa_v1.{'bench_wake_release_sync' if sync else 'wake_release'}(%s, %s)",
                 ([ch] if key == "arm" else [], [ch] if key == "cover" else []),
             ).fetchall()
             key = None
 
+    cycle = mode.split("/")
     claims: list[tuple[str, float]] = []
+    tags: dict[str, str] = {}
     delay = 0.0
     after_work = False
+    woken: str | None = None  # the mode of the wake-up whose claim comes next
+    beside = ThreadPoolExecutor(max_workers=1) if "parallel" in cycle else None
     stats = {"retry": 0, "locked": 0, "slowest_claim_s": 0.0, "slowest_iteration_s": 0.0}
     barrier.wait()
     last = time.time()
@@ -132,14 +173,21 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
         now = time.time()
         stats["slowest_iteration_s"] = max(stats["slowest_iteration_s"], round(now - last, 3))
         last = now
+        sent = beside.submit(release) if beside is not None and woken == "parallel" and key is not None else None
         row = pool.execute(CLAIM, (wid, queue, caps)).fetchone()
+        if sent is not None:
+            sent.result()
         stats["slowest_claim_s"] = max(stats["slowest_claim_s"], round(time.time() - now, 3))
         if row and row[0] is not None:
+            release()  # before the handler: claimfirst's release, or step 3 after a recheck
             claims.append((str(row[0]), time.time()))
-            release()
+            tags[str(row[0])] = woken or mode_at(cycle, now)
             pool.execute(COMPLETE, row).fetchall()
-            delay, after_work = 0.0, False
+            delay, after_work, woken = 0.0, False, None
             continue
+        if woken:
+            release()  # claimfirst: the claim took nothing, so release now, then arm
+            woken = None
         if mode == "listen":
             wait(min(1.0, stop_at - time.time()))
             flags["work"] = flags["handover"] = False
@@ -167,9 +215,13 @@ def listener(url: str, queue: str, mode: str, stop_at: float, barrier, out) -> N
         if flags["work"] or flags["handover"]:
             flags["work"] = flags["handover"] = False
             after_work = False
-            release()
+            woken = mode_at(cycle, time.time())
+            if woken in ("arm", "armsync"):
+                release(sync=woken == "armsync")
     release()
-    out.put({"claims": claims, "notes": flags["notes"], "handovers": flags["handovers"], "stats": stats})
+    if beside is not None:
+        beside.shutdown()
+    out.put({"claims": claims, "tags": tags, "notes": flags["notes"], "handovers": flags["handovers"], "stats": stats})
 
 
 def producer(url: str, queue: str, n: int, max_gap: float, barrier, out) -> None:
@@ -186,19 +238,33 @@ def producer(url: str, queue: str, n: int, max_gap: float, barrier, out) -> None
 
 
 def wake_latency(url: str, queue: str, workers: int, mode: str, n: int, max_gap: float = 0.5) -> dict:
+    """n wake-ups of `workers` listeners in `mode`. Samples per mode: a sample counts for its
+    commit's slot when the wake-up that claimed it ran in that slot's mode too; the few that
+    straddle two slots are dropped and counted."""
     stop_at = time.time() + 33 + n * max_gap / 2 * 1.5
     procs = [(url, queue, mode, stop_at)] * workers
     _, results = parallel(_dispatch, [("listener", p) for p in procs] + [("producer", (url, queue, n, max_gap))])
     commits = dict(next(r["commits"] for r in results if "commits" in r))
     claimed: dict[str, float] = {}
+    tags: dict[str, str] = {}
     notes = handovers = 0
     for r in results:
         if "claims" in r:
             claimed.update(dict(r["claims"]))
+            tags.update(r["tags"])
             notes += r["notes"]
             handovers += r["handovers"]
-    samples = [(claimed[t] - c) * 1000 for t, c in commits.items() if t in claimed]
-    return {"samples": samples, "missed": len(commits) - len(samples), "notes": notes, "handovers": handovers}
+    cycle = mode.split("/")
+    samples: dict[str, list[float]] = {m: [] for m in cycle}
+    straddled = 0
+    for t, c in commits.items():
+        if t in claimed:
+            if tags[t] == mode_at(cycle, c):
+                samples[tags[t]].append((claimed[t] - c) * 1000)
+            else:
+                straddled += 1
+    missed = sum(1 for t in commits if t not in claimed)
+    return {"samples": samples, "missed": missed, "straddled": straddled, "notes": notes, "handovers": handovers}
 
 
 def hold_arms(url: str, shards: list[int]):
@@ -328,7 +394,8 @@ def modes_compared(run, url: str, queue: str, shard: int, batch: int, rounds: in
 def mixed(run, url: str, same: bool, n: int) -> None:
     """A busy queue and an idle one, on one shard or two: the idle worker's notifications and latency."""
     with connect(url) as conn:
-        busy, idle = queues_on_shards(conn, 2, same) if same else queues_on_shards(conn, 2, False)
+        busy, idle = queues_on_shards(conn, 2, same)
+        shards = [channel(conn, busy)[1], channel(conn, idle)[1]]
     stop_at = time.time() + 33 + n * 0.25 * 1.5
     seconds = stop_at - time.time() - 20
     args = [("enqueuer", (url, busy, 1, seconds))] * 8
@@ -343,7 +410,9 @@ def mixed(run, url: str, same: bool, n: int) -> None:
     busy_rate = sum(r["tasks"] for r in results if "tasks" in r) / seconds
     run.record(
         "mixed",
-        {"shards": "one" if same else "two"},
+        {"names": "old hash's pair" if same else "two shards"},
+        shards=shards,
+        same_shard=shards[0] == shards[1],
         slowest_ms_at_s=[[round(ms), round(at, 1)] for ms, at in slowest],
         worker=worker["stats"],
         samples_ms=samples,
@@ -418,33 +487,62 @@ def locked(run, url: str, trials: int) -> None:
         run.record("rollback_to_claim", {"held_s": hold}, samples_ms=samples)
 
 
-def body(run, url: str, scale: float, only: set[str]) -> None:
+LABELS = {
+    "arm": "arming",
+    "armsync": "arming",
+    "claimfirst": "claim-first",
+    "parallel": "parallel",
+    "listen": "always-notify",
+}
+# wake_release as it was before item 6 (b): its commit takes the session's synchronous_commit.
+SYNC_RELEASE = """
+create or replace function ripresa_v1.bench_wake_release_sync(p_armed text[], p_covered text[])
+returns setof text
+language plpgsql volatile security definer
+set search_path = pg_catalog, ripresa, pg_temp
+as $$
+begin
+  return query select * from ripresa.wake_give_up(
+    ripresa.wake_shards_of('armed', p_armed), ripresa.wake_shards_of('covered', p_covered), true);
+end $$"""
+
+
+def body(run, url: str, scale: float, only: set[str], cases: list[str]) -> None:
     with connect(url) as conn:
         for q in ("wq", "enq"):
             conn.execute("select ripresa_v1.put_queue(%s, '{}')", (q,))
         wq_shard = channel(conn, "wq")[1]
         enq_shard = channel(conn, "enq")[1]
-        one = queues_on_shards(conn, 8, same=True)
+        one = ["wone"]  # 8 producers on one queue: one shard, one advisory key
         eight = queues_on_shards(conn, 8, same=False)
     n = max(20, int(200 * scale))
     rounds = max(3, int(6 * scale))
     if "latency" in only:
+        with connect(url) as conn:
+            conn.execute(SYNC_RELEASE)
         for workers in (1, 8):
-            for mode in ("arm", "listen"):
-                holder = hold_arms(url, [wq_shard]) if mode == "listen" else None
+            for case in cases:
+                holder = hold_arms(url, [wq_shard]) if case == "listen" else None
                 try:
-                    r = wake_latency(url, "wq", workers, mode, n)
+                    r = wake_latency(url, "wq", workers, case, n * len(case.split("/")))
                 finally:
                     if holder is not None:
                         holder.close()
-                run.record(
-                    "wake_latency",
-                    {"workers": workers, "mode": "arming" if mode == "arm" else "always-notify"},
-                    samples_ms=r["samples"],
-                    missed=r["missed"],
-                    notifications=r["notes"],
-                    handovers=r["handovers"],
-                )
+                for mode, samples in r["samples"].items():
+                    run.record(
+                        "wake_latency",
+                        {
+                            "workers": workers,
+                            "mode": LABELS[mode],
+                            "release_commit": "on" if mode == "armsync" else "off",
+                            "case": case,
+                        },
+                        samples_ms=samples,
+                        missed=r["missed"],
+                        straddled=r["straddled"],
+                        notifications=r["notes"],
+                        handovers=r["handovers"],
+                    )
     if "throughput" in only:
         modes_compared(run, url, "enq", enq_shard, 1, rounds, 3.0)
         modes_compared(run, url, "enq", enq_shard, 1000, rounds, 4.0)
@@ -467,7 +565,7 @@ def body(run, url: str, scale: float, only: set[str]) -> None:
         for mode, samples in per1.items():
             run.record("enqueue_one_producer", {"mode": mode}, samples_ms=samples)
     if "contention" in only:
-        for label, queues in (("one shard", one), ("eight shards", eight)):
+        for label, queues in (("one queue", one), ("eight shards", eight)):
             rate, waits = phase(url, queues, 1, 5.0, sampler_url=url)
             run.record("contention", {"producers": 8, "keys": label}, value=rate, unit="tasks/s", waits=waits)
     if "pertask" in only:
@@ -502,10 +600,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--scale", type=float, default=1.0, help="multiplies samples and rounds")
     parser.add_argument("--only", default="latency,throughput,single,contention,pertask,mixed,locked")
+    parser.add_argument(
+        "--latency-cases",
+        default="arm/claimfirst/parallel/armsync,listen",
+        help="latency's cases, in order, each run with 1 and 8 workers: listen, or modes taking turns, "
+        "'/'-separated, of arm, armsync, claimfirst and parallel",
+    )
     args = parser.parse_args()
     only = set(args.only.split(","))
-    params = {"scale": args.scale, "parts": sorted(only)}
-    run_benchmark("wake", params, lambda run, url: body(run, url, args.scale, only))
+    cases = args.latency_cases.split(",")
+    for case in cases:
+        modes = case.split("/")
+        if case != "listen" and not all(m in LABELS and m != "listen" for m in modes):
+            parser.error(f"--latency-cases: unknown case {case}")
+    params = {"scale": args.scale, "parts": sorted(only), "latency_cases": cases}
+    run_benchmark("wake", params, lambda run, url: body(run, url, args.scale, only, cases))
     log("done")
 
 

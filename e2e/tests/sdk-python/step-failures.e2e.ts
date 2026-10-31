@@ -9,7 +9,7 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, fxSummary, taskRow, taskState } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '5', '--concurrency', '2', '--poll', '0.1'];
+const WORKER = ['--queues', 'flow', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
 
 interface CheckpointRow {
   readonly seq: number;
