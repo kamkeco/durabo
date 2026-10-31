@@ -56,9 +56,10 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
 - **At SERIALIZABLE** (round 6; 11, item 4) a transaction assigns a new name by its turn alone:
   the turn's shard, and when another transaction holds that shard's assignment key, the next
   shard whose key is free, in shard order, or the turn's shard when none is (as above). It reads
-  no other assignment, so two such
-  transactions assigning at once both commit: reading the 63 latest, each read the other's new
-  row, and one of the two failed at commit with `40001` every time. Holes left by rolled-back
+  no other assignment, so two such transactions assigning at once both commit: reading the 63
+  latest, each read the other's new row, and one of the two failed at commit with `40001` every
+  time. (PostgreSQL's predicate locks on the name's own index are per page, so two whose
+  statements run at the same moment can still fail one: 11, item 4.) Holes left by rolled-back
   turns stay unfilled there: a name whose turn has come round to a committed name's shard shares
   it while others are free, which costs latency only.
 - **Armed** means a session holds the key in exclusive mode at session level. Workers take it with
