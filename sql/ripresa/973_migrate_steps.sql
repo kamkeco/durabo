@@ -123,6 +123,7 @@ end $$;
 create function ripresa.migration_begun_check() returns trigger
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
 as $$
 declare
   v_marker text := coalesce(current_setting('ripresa.step', true), '');
@@ -148,7 +149,11 @@ for each row execute function ripresa.migration_begun_check();
 -- where the marker names it: so a report in any other transaction (after a ROLLBACK, say, or in
 -- autocommit) is refused, and a report in the step's own transaction never is, whatever messages
 -- the client sends it in. And it arms the backstop above, so the transaction can't commit before
--- the report (review S2). Each run of a batch step begins again. Returns begun.
+-- the report (review S2). It also sets standard_conforming_strings on for the transaction (review
+-- 3, N1): the server lexes a message whole when it arrives, so the statement's message, which the
+-- client sends after this call's, is lexed with the setting format 1's reading assumes
+-- (migration_tx_control), whatever the session's. Each run of a batch step begins again. Returns
+-- begun.
 create function ripresa.migrate_begin(p_version int, p_step int) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -165,6 +170,7 @@ begin
       p_version, p_step);
   end if;
   perform set_config('ripresa.step', format('%s.%s', p_version, p_step), true);
+  perform set_config('standard_conforming_strings', 'on', true);
   update ripresa.migration_begun as b set version = p_version, step = p_step where b.one;
   return 'begun';
 end $$;
@@ -301,6 +307,7 @@ returns table (version int, step int, kind text, next text, locks text, lock_bud
                statement_timeout_ms int, estimate_ms bigint, attempts int, cleanups int, last_error text, statement text)
 language plpgsql stable
 set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
 as $$
 #variable_conflict use_column
 declare

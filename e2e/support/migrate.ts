@@ -225,6 +225,9 @@ async function runStep(client: pg.Client, row: NextRow, hook: MigrateOptions['ho
   if (row.phase === 'run' && row.kind !== 'nontx') {
     // tx, batch, check: the statement and its report commit together, in a transaction that
     // migrate_begin marks as the step's; a batch runs again while the engine answers again.
+    // migrate_begin also sets standard_conforming_strings on for the transaction, and the server
+    // lexes a message whole when it arrives, so the call goes in a message before the statement's
+    // (review 3, N1): the statement is lexed as format 1 read it, whatever the session's setting.
     for (;;) {
       await client.query('begin');
       try {

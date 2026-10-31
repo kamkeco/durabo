@@ -126,12 +126,14 @@ as $$
 $$;
 
 -- Whether a name is schema-qualified in one of Ripresa's two schemas: conditions and estimates
--- never resolve a name through search_path (review F12), and never look outside Ripresa.
+-- never resolve a name through search_path (review F12), and never look outside Ripresa. Its
+-- pattern has no backslash, so a session with standard_conforming_strings off reads it the same
+-- (the other functions here whose literals have one set the setting on).
 create function ripresa.migration_name_ok(p_name jsonb) returns boolean
 language sql immutable parallel safe
 as $$
   select jsonb_typeof(p_name) is not distinct from 'string'
-     and (p_name #>> '{}') ~ '^(ripresa|ripresa_v1)\.[a-z_][a-z0-9_]{0,62}$'
+     and (p_name #>> '{}') ~ '^(ripresa|ripresa_v1)[.][a-z_][a-z0-9_]{0,62}$'
 $$;
 
 -- The relation a valid name names, or null. Only a relation the schema's owner owns counts (review
@@ -141,6 +143,7 @@ $$;
 create function ripresa.migration_relation(p_name text) returns oid
 language sql stable
 set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
 as $$
   select c.oid
   from regexp_match(p_name, '^([^.]+)\.(.+)$') as m (part)
@@ -161,6 +164,7 @@ $$;
 create function ripresa.migration_condition_problem(p_condition jsonb) returns text
 language plpgsql immutable
 set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
 as $$
 declare
   v_key text;
@@ -201,6 +205,7 @@ end $$;
 create function ripresa.migration_condition_holds(p_condition jsonb) returns boolean
 language plpgsql stable
 set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
 as $$
 declare
   v_key text := (select k from jsonb_object_keys(p_condition) as k limit 1);

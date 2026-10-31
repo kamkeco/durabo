@@ -200,53 +200,73 @@ $$;
 
 -- The first transaction-control command that starts a statement of p_sql, or null (review S2):
 -- BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK (but not ROLLBACK TO a savepoint), ABORT, PREPARE
--- TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED. It looks after removing comments (nested block
--- comments too), quoted strings (an E'' string with its backslash escapes), quoted identifiers and
--- dollar-quoted bodies, and splits the text into statements at semicolons outside parentheses and
--- outside the BEGIN ATOMIC body of a CREATE [OR REPLACE] FUNCTION or PROCEDURE, by psql's own
--- heuristic: in such a statement BEGIN, and CASE within a BEGIN, open what END closes. Only
--- top-level commands matter: one in a DO block or a procedure fails in the step's transaction
--- block ("invalid transaction termination"). Strings are read as standard_conforming_strings = on
--- reads them, the default since PostgreSQL 9.1.
+-- TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED. It reads the text as the server's lexer
+-- (scan.l) reads it with standard_conforming_strings on, which migrate_begin sets for the step's
+-- transaction (review 3, N1). It removes comments (a line comment ends at a newline or a carriage
+-- return; block comments nest), quoted strings (an E'' string with its backslash escapes, and the
+-- strings that go on from it across whitespace holding a newline, which are read the same way),
+-- quoted identifiers and dollar-quoted bodies. A tag is letters, digits after the first, _ and
+-- non-ASCII characters, all of which make identifiers too, and a $ within an identifier is part of
+-- it. Then it splits the text into statements at semicolons outside parentheses and outside the
+-- body of a CREATE [OR REPLACE] FUNCTION or PROCEDURE that BEGIN ATOMIC opens and that only an END
+-- where one of the body's statements would start closes (CASE ... END, and a column labelled case
+-- or end, close nothing). Each statement of such a body is checked too, so a body that ends before
+-- this reading ends it hides no command. Only top-level commands matter: one in a DO block or a
+-- procedure fails in the step's transaction block ("invalid transaction termination"). Its own
+-- literals are read with standard_conforming_strings on, whatever the session's setting.
 create function ripresa.migration_tx_control(p_sql text) returns text
 language plpgsql immutable
 set search_path = pg_catalog, pg_temp
+set standard_conforming_strings = on
 as $$
 declare
   v_rest text := coalesce(p_sql, '');
   v_out text := '';
   v_run text;
+  v_seg text;
   v_tag text;
-  v_ident boolean := false;
+  -- The token the skeleton ends in, which a run of letters, digits and _ goes on with: '' (none),
+  -- 'ident' (an identifier or keyword: begun by a letter, _ or a non-ASCII character, and a $ goes
+  -- on with it too) or 'other' (a number or a parameter).
+  v_tok text := '';
   v_escape boolean;
+  v_econt boolean := false;
   v_i int;
   v_j int;
   v_depth int;
   v_token text;
+  v_prev text := '';
   v_words text[] := '{}';
+  v_inner text[] := '{}';
   v_paren int := 0;
-  v_begin int := 0;
+  v_body boolean := false;
   v_found text;
 begin
   -- The skeleton: a comment becomes a space; a string, quoted identifier or dollar-quoted body a
-  -- placeholder word. Each turn copies the run up to the next character that may open one.
+  -- placeholder word. Each turn copies the run up to the next character that may open one, each
+  -- non-ASCII character in it as x, an identifier character as the server reads it.
   loop
-    v_run := substring(v_rest from '^[^''"$/-]*');
+    v_run := regexp_replace(substring(v_rest from '^[^''"$/-]*'), '[^[:ascii:]]', 'x', 'g');
+    v_escape := false;
     if v_run <> '' then
-      v_escape := v_run ~ '[^[:alnum:]_$][Ee]$' or (v_run ~ '^[Ee]$' and not v_ident);
-      v_ident := v_run ~ '[[:alnum:]_$]$';
+      v_seg := substring(v_run from '[A-Za-z0-9_]*$');
+      if v_seg = '' then
+        v_tok := '';
+      elsif v_seg <> v_run or v_tok = '' then
+        -- A token begins: an E that begins one, right before a quote, opens an E'' string.
+        v_tok := case when v_seg ~ '^[0-9]' then 'other' else 'ident' end;
+        v_escape := v_seg in ('E', 'e');
+      end if;
       v_out := v_out || v_run;
       v_rest := substring(v_rest from length(v_run) + 1);
-    else
-      v_escape := false;
     end if;
     exit when v_rest = '';
     if v_rest ~~ '--%' then
-      v_i := strpos(v_rest, E'\n');
+      v_i := strpos(replace(v_rest, E'\r', E'\n'), E'\n');
       exit when v_i = 0;
       v_rest := substring(v_rest from v_i);
       v_out := v_out || ' ';
-      v_ident := false;
+      v_tok := '';
     elsif v_rest ~~ '/*%' then
       v_rest := substring(v_rest from 3);
       v_depth := 1;
@@ -264,64 +284,89 @@ begin
       end loop;
       exit when v_depth > 0;
       v_out := v_out || ' ';
-      v_ident := false;
+      v_tok := '';
     elsif v_rest ~~ '''%' or v_rest ~~ '"%' then
+      v_escape := v_escape or v_econt;
+      v_econt := false;
       v_tag := case when v_rest ~~ '"%' then substring(v_rest from '^("(?:[^"]|"")*")')
                     when v_escape then substring(v_rest from '^(''(?:[^''\\]|\\.|'''')*'')')
                     else substring(v_rest from '^(''(?:[^'']|'''')*'')') end;
       exit when v_tag is null;
       v_rest := substring(v_rest from length(v_tag) + 1);
       v_out := v_out || ' _ ';
-      v_ident := false;
+      v_tok := '';
+      if v_escape and v_tag ~~ '''%' then
+        -- Whitespace that holds a newline (line comments too), then a quote: the E'' string goes
+        -- on, its escapes read still (scan.l's quotecontinue).
+        v_run := substring(v_rest from '^((?:[ \t\f]|--[^\n\r]*)*[\n\r](?:[ \t\n\r\f\v]+|--[^\n\r]*[\n\r])*)''');
+        if v_run is not null then
+          v_rest := substring(v_rest from length(v_run) + 1);
+          v_econt := true;
+        end if;
+      end if;
     elsif v_rest ~~ '$%' then
-      -- A dollar quote opens only where a token starts: in a$b$ the $ is part of the name, and $1
-      -- is a parameter.
-      v_tag := case when not v_ident then substring(v_rest from '^(\$(?:[[:alpha:]_][[:alnum:]_]*)?\$)') end;
+      -- A dollar quote opens only where no identifier goes on: in a$b$ the $ is part of the name,
+      -- and $1 is a parameter.
+      v_tag := case when v_tok <> 'ident' then
+                 substring(v_rest from '^(\$(?:(?:[A-Za-z_]|[^[:ascii:]])(?:[A-Za-z0-9_]|[^[:ascii:]])*)?\$)') end;
       if v_tag is null then
         v_out := v_out || '$';
         v_rest := substring(v_rest from 2);
-        v_ident := true;
+        v_tok := case when v_tok = 'ident' then 'ident' else 'other' end;
       else
         v_i := strpos(substring(v_rest from length(v_tag) + 1), v_tag);
         exit when v_i = 0;
         v_rest := substring(v_rest from 2 * length(v_tag) + v_i);
         v_out := v_out || ' _ ';
-        v_ident := false;
+        v_tok := '';
       end if;
     else
       -- A - or / that opens no comment.
       v_out := v_out || left(v_rest, 1);
       v_rest := substring(v_rest from 2);
-      v_ident := false;
+      v_tok := '';
     end if;
   end loop;
-  -- The statements: the words of each, and parentheses and semicolons.
-  foreach v_token in array regexp_split_to_array(lower(regexp_replace(v_out, '([();])', ' \1 ', 'g')), '[^[:alnum:]_$();]+') loop
+  -- The statements: the first words of each, and parentheses, dots and semicolons (a dot is a token,
+  -- so the name begin.atomic opens no body).
+  foreach v_token in array regexp_split_to_array(lower(regexp_replace(v_out, '([().;])', ' \1 ', 'g')), '[^[:alnum:]_$().;]+') loop
     continue when v_token = '';
-    if v_token = ';' and v_paren = 0 and v_begin = 0 then
-      v_found := ripresa.migration_tx_command(v_words);
+    if v_token = ';' and v_paren = 0 then
+      -- A statement ends: one of a body's, or one of the text's.
+      v_found := ripresa.migration_tx_command(case when v_body then v_inner else v_words end);
       if v_found is not null then
         return v_found;
       end if;
-      v_words := '{}';
-      continue;
-    elsif v_token = '(' then
-      v_paren := v_paren + 1;
-    elsif v_token = ')' then
-      v_paren := greatest(v_paren - 1, 0);
-    elsif v_paren = 0 and v_words[1] = 'create'
-          and (v_words[2] in ('function', 'procedure') or (v_words[2] = 'or' and v_words[3] = 'replace' and v_words[4] in ('function', 'procedure'))) then
-      if v_token = 'begin' or (v_token = 'case' and v_begin > 0) then
-        v_begin := v_begin + 1;
-      elsif v_token = 'end' and v_begin > 0 then
-        v_begin := v_begin - 1;
+      if v_body then
+        v_inner := '{}';
+      else
+        v_words := '{}';
+      end if;
+    else
+      if v_token = '(' then
+        v_paren := v_paren + 1;
+      elsif v_token = ')' then
+        v_paren := greatest(v_paren - 1, 0);
+      elsif v_paren = 0 and v_body and v_token = 'end' and cardinality(v_inner) = 0 then
+        -- An END where a statement of the body would start closes the body.
+        v_body := false;
+      elsif v_paren = 0 and not v_body and v_token = 'atomic' and v_prev = 'begin' and v_words[1] = 'create'
+            and (v_words[2] in ('function', 'procedure') or (v_words[2] = 'or' and v_words[3] = 'replace' and v_words[4] in ('function', 'procedure'))) then
+        v_body := true;
+        v_inner := '{}';
+        v_prev := v_token;
+        continue;
+      end if;
+      if v_body and cardinality(v_inner) < 4 then
+        v_inner := v_inner || v_token;
+      end if;
+      if cardinality(v_words) < 4 then
+        v_words := v_words || v_token;
       end if;
     end if;
-    if cardinality(v_words) < 4 then
-      v_words := v_words || v_token;
-    end if;
+    v_prev := v_token;
   end loop;
-  return ripresa.migration_tx_command(v_words);
+  return ripresa.migration_tx_command(case when v_body then v_inner else v_words end);
 end $$;
 
 -- What is wrong with a step of a bundle, or null (contract, "The bundle").
