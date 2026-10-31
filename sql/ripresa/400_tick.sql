@@ -121,8 +121,8 @@ create table ripresa.tick_deferrals (
   message text,
   primary key (job, task_id)
 );
--- A job's deferrals by when they are due again, for the three statements below that read them in
--- that order, which name the job as job::int. No probe of one task's deferral can use it (rule g):
+-- A job's deferrals by when they are due again, for the statements below that read them in that
+-- order, which name the job as job::int. No probe of one task's deferral can use it (rule g):
 -- its key is that expression and until, and task_id is only carried. With job as its first column,
 -- statistics that call a job's range small (taken before the job deferred much) made the planner
 -- answer `job = $1 and task_id = $2` from the job's whole range here instead of from the primary
@@ -164,24 +164,32 @@ begin
   return v_n;
 end $$;
 
--- A job's deferred rows due again, at most p_limit, after dropping the deferrals of tasks gone: the
--- rows of a halving the budget cut short first (tick_bisections), then the others, oldest first.
+-- A job's deferred rows due again, at most p_limit: the rows of a halving the budget cut short
+-- first (tick_bisections), then the others, oldest first. Those of tasks gone are done with: their
+-- deferrals are deleted and they aren't returned, so a call writes at most p_limit rows whatever is
+-- due, the deletes of the deferrals its caller's batch would have deleted (rule f), and deferrals
+-- of many tasks gone are cleared over as many calls as it takes. Each task probed by its id (rule g).
 create function ripresa.tick_deferred_due(p_job int, p_now timestamptz, p_limit int) returns uuid[]
 language plpgsql
 as $$
 declare
   v_ids uuid[];
+  v_gone uuid[];
 begin
-  delete from ripresa.tick_deferrals as d
-  where d.job::int = p_job and d.until <= p_now
-    and (select t.id from ripresa.tasks as t where t.id = d.task_id) is null;
   v_ids := array(select i.id from ripresa.tick_bisections as b cross join lateral unnest(b.ids) as i(id)
                  where b.job = p_job
                    and (select d.until from ripresa.tick_deferrals as d where d.job = p_job and d.task_id = i.id) <= p_now
                  limit p_limit);
-  return v_ids || array(select d.task_id from ripresa.tick_deferrals as d
-                        where d.job::int = p_job and d.until <= p_now and d.task_id <> all (v_ids)
-                        order by d.until limit p_limit - cardinality(v_ids));
+  v_ids := v_ids || array(select d.task_id from ripresa.tick_deferrals as d
+                          where d.job::int = p_job and d.until <= p_now and d.task_id <> all (v_ids)
+                          order by d.until limit p_limit - cardinality(v_ids));
+  v_gone := array(select k.id from unnest(v_ids) as k(id)
+                  where (select t.id from ripresa.tasks as t where t.id = k.id) is null);
+  if cardinality(v_gone) = 0 then
+    return v_ids;
+  end if;
+  delete from ripresa.tick_deferrals as d where d.job = p_job and d.task_id = any (v_gone);
+  return array(select k.id from unnest(v_ids) with ordinality as k(id, n) where k.id <> all (v_gone) order by k.n);
 end $$;
 
 -- When a job's earliest deferred row is due again.
