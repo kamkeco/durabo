@@ -238,8 +238,10 @@ class Listener:
             self._retry_connect(f"the listener couldn't start ({describe(exc)})")
             return False
         self._resume()
+        # A fresh session: its first ping goes at once (step 9). A ping the previous session left
+        # unheard is forgotten, or its timeout would be taken for this session's.
         self._fresh = True
-        self._ping_last = 0.0
+        self._ping_last, self._ping_sent = 0.0, None
         llog.info(
             "listening for wake-ups on %s, backend pid %d (started %s)",
             ",".join(sorted(self.shards, key=_shard_number)), self.pid, started.isoformat(),

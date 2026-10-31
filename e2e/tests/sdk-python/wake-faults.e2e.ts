@@ -196,6 +196,44 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { after: mark, timeoutMs: 30_000 });
   });
 
+  // Wake arming's review 5 (Astra, item 2): a fresh session's first ping goes at once (step 9). The
+  // first session is ended while its own first ping is unheard (ping_listener logs each call and,
+  // while silenced, notifies nobody); pings then work again. The next session must send its own
+  // ping at once, not wait out the old one's timeout and then count it as its own loss.
+  test("a fresh session sends its own first ping at once, forgetting the one the lost session left unheard", { timeout: 90_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await db.query('create table public.ping_calls (at timestamptz not null)');
+    await db.query('create table public.ping_silent (silent boolean not null)');
+    await db.query('insert into public.ping_silent values (true)');
+    await db.query('alter function ripresa_v1.ping_listener(text) rename to ping_listener_real');
+    await db.query(
+      `create function ripresa_v1.ping_listener(p_channel text) returns table (channel text, queue_usage double precision)
+       language plpgsql as $$
+       begin
+         insert into public.ping_calls values (clock_timestamp());
+         if (select silent from public.ping_silent) then
+           return query select p_channel, 0::double precision;
+         else
+           return query select * from ripresa_v1.ping_listener_real(p_channel);
+         end if;
+       end $$`,
+    );
+    const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+    const first = await listenerPid(worker);
+    await waitUntil(async () => ((await db.one<{ n: number }>('select count(*)::int as n from public.ping_calls')).n > 0 ? true : undefined), 'the first ping', { timeoutMs: 20_000, intervalMs: 20 });
+    const mark = worker.cursor;
+    await db.query('select pg_terminate_backend($1)', [first]);
+    await db.query('update public.ping_silent set silent = false');
+    const next = await listenerPid(worker, mark);
+    const started = (await db.one<{ at: Date }>('select backend_start as at from pg_stat_activity where pid = $1', [next])).at;
+    await waitUntil(
+      async () => ((await db.one<{ n: number }>('select count(*)::int as n from public.ping_calls where at > $1', [started])).n > 0 ? true : undefined),
+      "the next session's own first ping",
+      { timeoutMs: 5_000, intervalMs: 20 },
+    );
+    expect(worker.output()).not.toMatch(/the listener is lost \(health ping/);
+  });
+
   // Decided after wake arming's review 5 (Astra, item 5): a failed wake_release loses the session,
   // whatever the error. A refusal raised before the function runs (here 42883: it is gone) unlocks
   // nothing, so taking it as an answer left both arms held by a live session the worker believed
