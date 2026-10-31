@@ -131,9 +131,11 @@ test.describe('limit changes', () => {
     await enqueueKeyed(e, 2, 'k');
     const [first, second] = await e.claim('q', { limit: 2 });
     const k = await keyId(e, 'k');
-    // The free runs first and stays uncommitted: it saw the limit, so its slot is a new token.
+    // The free runs first and stays uncommitted: it saw the limit, so its slot is a new token. At
+    // READ COMMITTED: under a stronger level the free holds the queue's flow lock (flow_fresh), the
+    // removal waits for it and then sees the token, and no orphan is left to sweep.
     const freer = await Engine.open(db);
-    await freer.client.query('begin');
+    await freer.client.query('begin isolation level read committed');
     expect(await freer.complete(lease(first as never))).toBe('ok');
     // The removal can't see that token to delete it. (It waits for nothing the free holds, but the
     // free commits after a while either way.)
