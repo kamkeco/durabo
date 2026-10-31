@@ -1,6 +1,6 @@
 # The Ripresa CLI
 
-`ripresa` installs, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
+`ripresa` installs, upgrades, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
 the web UI comes later). It's written in TypeScript on the TypeScript SDK's client (connection
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
 an npm package and as a container image.
@@ -76,11 +76,11 @@ nothing counts a whole backlog.
 | 0 | done; `doctor` found no problem (warnings allowed) |
 | 1 | `doctor` found at least one problem |
 | 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704) |
-| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command, a read-only server |
-| 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing |
-| 5 | permission denied (42501): the role's Ripresa mapping |
-| 6 | the task or schedule doesn't exist |
-| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled |
+| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
+| 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
+| 5 | permission denied (42501): the role's Ripresa mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
+| 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
+| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
 | 130 | interrupted |
 
@@ -215,19 +215,77 @@ from now, a quarantined one from where it stopped). Exit 0 done or already so, 6
 The next fire times (10 by default, at most 1,000) of a stored schedule, or of a definition as
 `put_schedule` takes it, storing nothing. JSON: `{"fire_times": [{"fire_at", "local_time"}]}`.
 
-### `migrate [--dry-run]`
+### `migrate [--dry-run] [--role <owner>] [--takeover] [--lock-wait-ms <ms>]`
 
-Installs the engine the CLI carries (the SQL files are in the executable), the way the SDKs'
-`migrate` does: every file of sql/ripresa in one transaction under the SDKs' advisory lock, recording
-the source hash. Before 0.1 there are no upgrades: a compatible engine is left alone (a different
-source hash is noted), and a partial, foreign or incompatible one is refused with exit 4. `--dry-run`
-lists the steps it would run and changes nothing. The role that runs it owns the engine. JSON:
-`{"dry_run", "plan": {"action": "install"|"none"|"refuse", "summary", "steps": [{"id",
-"description"}], "installed", "sources", "notes", "fix"?}, "result": {"action", "summary"} | null}`.
+Runs E17's migration loop (contract, "Upgrades and history (E17)"), of which the CLI is the default
+runner. A database without Ripresa is first installed from the SQL files the CLI carries, in one
+transaction under an advisory lock; the role that runs it (or `--role`'s) owns the engine, and the
+install records the bundle's base migration. Then, as on any install, the loop runs over the
+migration bundle the CLI carries (sql/migrations/bundle.json, byte for byte; `RIPRESA_BUNDLE`
+replaces it with a file's): the engine plans and records every step, and the CLI runs each one on
+the one session that holds the migration lock. A `tx`, `batch` or `check` step runs in a
+transaction that `migrate_begin` marks as the step's, and commits with its report; a step whose
+lock blocks writes goes in one message with its report and `COMMIT`; a `nontx` step runs outside
+any transaction, recorded as started first; a step a lock timeout, serialization failure or
+deadlock stopped (55P03, 40001, 40P01) runs again after a back-off, up to 20 times in a row.
 
-`migrate` sits behind a `Migrator` interface (`plan`, then `apply`), so E17's engine-driven migration
-loop can replace today's installer: the engine plans and records each step, and the CLI runs them,
-as the default runner and the partition maintainer's sidecar.
+Only the owner of the ripresa and ripresa_v1 schemas migrates: connect as the owner, or as a login
+that is a member of it with `--role <owner>`. A run stopped anywhere (killed, its connection lost, a
+step failing) resumes with the next run: a `nontx` step that was interrupted gets its cleanup
+first. An install from before migrations is refused (exit 4) with how to adopt it: run the release's
+sql/ripresa/970 to 974 on it once, as the owner, in one transaction.
+
+It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
+`in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),
+each statement's outcome (`2.1 tx run: done in 12 ms`; for a step sent in one message, how long
+that message held its lock), a batch's progress, each retry (`2.1 tx run: 55P03 after 301 ms, again in
+250 ms`), then the schema version it reached. `--dry-run` lists every step not done, in the order
+the run takes them, with its kind, what the run would do with it now (`run`, `cleanup` or `done`),
+the locks it takes, its lock budget (`-` when its lock lets writes through), its statement timeout,
+its estimate, its earlier attempts and its statement, and writes nothing: it loads the bundle in a
+transaction it rolls back, and releases the lock. For a database without Ripresa it lists the
+install's files.
+
+JSON: `{"dry_run", "plan": {"action": "install"|"migrate"|"refuse", "summary", "steps": [{"id",
+"description"}], "sources": {"hash", "files", "origin", "bundle"}, "notes", "fix"?}, "result":
+{"action": "installed"|"migrated"|"none"|"planned", "summary", "lock": {"status", "from"},
+"migrations": [{"version", "name", "status"}], "plan": [{"version", "step", "kind", "next", "locks",
+"lock_budget_ms", "lock_timeout_ms", "statement_timeout_ms", "estimate_ms", "attempts", "cleanups",
+"last_error", "statement"}], "steps": [{"version", "step", "kind", "phase", "status", "ms",
+"message_ms"?}], "schema_version"} | null}`: `result` is null for a refusal and for an install's dry
+run, `plan` holds the dry run's steps, and `steps` what the run did, a retry being a step whose
+`status` is the SQLSTATE.
+
+Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
+(a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or
+`CREATE` on the schemas granted to another role: revoke it, as `configure_grants('{}')` does), 6 the
+migration lock is held, 7 a step failed.
+
+**When the migration lock is held.** Another session holds it: another migration, the owner's
+maintenance pass, a client that lost its connection, or a session of a role that isn't a migrator.
+`migrate` prints the engine's advice, which names the session (its pid, role and application) and
+who can end it, checks again about once a second for `--lock-wait-ms` (60 s by default), then exits
+6. Run it again once that session is done. A stuck session of the owner's own login is ended by
+`migrate --takeover`, as the owner may end its own sessions; a stuck client that logged in as your
+own login role and set its role to the owner is ended by `migrate --takeover --role <owner>` run as
+that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
+another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
+the `pg_terminate_backend` the advice gives.
+
+**When a migration can never complete.** A step that fails on every run (exit 7, naming the
+migration, step, kind, SQLSTATE and message) keeps the database at the migration before it, while
+the previous release's workers keep running. When its cause can be fixed (data a check gates on,
+disk space, a lock held for good), fix it and run `migrate` again. When it can't (a gate on data
+that never clears, a unique index meeting duplicates), the fix is a release whose migration
+`replaces` the broken one's checksum: run that release's `ripresa migrate`, which reports the
+migration `replaced` and runs the new steps (those done or started here must be the same, member for
+member). An applied migration is never replaced: a release fixes it forward with a new one. A
+bundle whose migration a later release replaced here is refused (exit 4): use that release's CLI
+or a newer one.
+
+`migrate` sits behind a `Migrator` interface (`plan`, read from the catalog, then `apply`, on a
+session of its own), the engine's install and loop being one implementation: the partition
+maintainer's sidecar will drive the same loop.
 
 ### `help [<command>]`, `--help`
 
@@ -242,7 +300,9 @@ command list and exits 2; with `--json` it's a usage error like any other. With 
 
 The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it
 installs; with `--url` or `RIPRESA_URL`, the server's version and installed protocols too. Needs no
-database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's.
+database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's, and
+`RIPRESA_BUNDLE` the carried migration bundle with a file's (tests use them; an operator runs what
+the CLI carries).
 
 ## The read functions
 
