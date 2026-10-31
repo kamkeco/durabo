@@ -613,6 +613,10 @@ async def _attempt(
             await cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
             xact = _xact(await cur.fetchone())
             begun = True
+            # The attempt may have stopped being able to act while the connection was acquired, the
+            # transaction begun or its id read (a lost lease the keeper marked meanwhile): the step's
+            # function, user code, starts only while it still can (Astra's audit, PYA-B3).
+            run.check()
             value = await _function(run, name, fn, conn, timeout, hold)
             plain = encode(value, f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
@@ -731,6 +735,7 @@ def _attempt_sync(
             cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
             xact = _xact(cur.fetchone())
             begun = True
+            run.check()  # as in _attempt: user code starts only while the attempt may act (PYA-B3)
             value = _function_sync(run, name, fn, conn, timeout, hold)
             if inspect.isawaitable(value):
                 raise TypeError("a synchronous handler's transaction must be synchronous; use an async handler")
