@@ -413,11 +413,11 @@ clear survives a rollback that drops the notification: a lost wake-up.
 ## 7. The SDK listener
 
 What each SDK's worker implements (E12, E13), step by step, written so that an SDK can be built
-from this text alone (TypeScript's listener is built from it after round 5). A worker process
+from this text alone (the TypeScript SDK builds its listener from it in 1.1). A worker process
 serves queues on some shards (`queue_channels`), with a pool of connections for claims and
 everything else, and one listener session for the wake-ups. The Python SDK's listener implements
-it (`sdk/python/src/ripresa/_listener.py`, and the wake loop in `_worker.py`); the times below are
-its defaults.
+it (`sdk/python/src/ripresa/_listener.py`, and the wake loop in `_worker.py`; its round 11 aligns
+it with this round's changes); the times below are its defaults.
 
 **The listener session.**
 
