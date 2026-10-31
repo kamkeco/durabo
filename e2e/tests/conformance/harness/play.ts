@@ -770,6 +770,13 @@ export function checkExpectations(scenario: Scenario, actual: JsonObject): strin
         Object.entries(want as JsonObject).every(([k, v]) => canonical(summarizeLong(untag(v))) === canonical(got[i]![k] ?? null)));
       if (!ok) say('checkpoints', summarizeLong(expected.checkpoints), got);
     }
+    if (Array.isArray(expected.ledger)) {
+      // E08: what the task's transactional steps committed of their own SQL.
+      const got = (h.ledger as JsonObject[] | undefined) ?? [];
+      const ok = got.length === expected.ledger.length && expected.ledger.every((want, i) =>
+        Object.entries(want as JsonObject).every(([k, v]) => canonical(untag(v)) === canonical(got[i]![k] ?? null)));
+      if (!ok) say('ledger', expected.ledger, got);
+    }
     if (isObject(expected.effects ?? null)) {
       const got = (h.effects as JsonObject[] | undefined) ?? [];
       for (const [step, count] of Object.entries(expected.effects as JsonObject)) {

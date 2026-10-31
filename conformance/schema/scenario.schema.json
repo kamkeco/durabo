@@ -279,6 +279,21 @@
           "then": { "additionalProperties": false, "properties": { "op": true, "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" } } }
         },
         {
+          "if": { "properties": { "op": { "const": "transaction" } } },
+          "then": {
+            "description": "E08: a transactional step. Its function writes `writes` as a row of conformance.ledger on the step's connection, then returns `returns` or raises `raises.error`; the row and the checkpoint commit together or not at all.",
+            "required": ["name"],
+            "additionalProperties": false,
+            "properties": {
+              "op": true, "name": { "type": "string", "minLength": 1 }, "writes": { "$ref": "#/$defs/value" }, "returns": { "$ref": "#/$defs/value" },
+              "raises": { "$ref": "#/$defs/raises" },
+              "hangs": { "description": "Once its row is written, the function waits until the step is aborted (on these attempts, or all when true).", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
+              "caught": { "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/received" }] },
+              "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
+            }
+          }
+        },
+        {
           "if": { "properties": { "op": { "const": "keep_going" } } },
           "then": {
             "description": "Review B3: an adversarial handler that ignores every stop. It holds at its keep_going kill point until the suite continues it, then makes each durable call of `then` in turn, catching and ignoring whatever comes back, and ends as `ends` says.",
@@ -405,7 +420,7 @@
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
-        "call": { "description": "await_call, lose_reply and hold_call: a ripresa_v1 function name.", "type": "string", "pattern": "^[a-z_]+$" },
+        "call": { "description": "await_call, lose_reply and hold_call: a ripresa_v1 function name; lose_reply also COMMIT, a transactional step's own (E08).", "type": "string", "pattern": "^([a-z_]+|COMMIT)$" },
         "op": { "type": "integer", "minimum": 0 },
         "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },
@@ -429,6 +444,7 @@
         "attempts": { "type": "array", "items": { "type": "string" } },
         "checkpoints": { "type": "array", "items": { "type": "object" } },
         "effects": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+        "ledger": { "description": "E08: the rows the task's transactional steps committed, each matching the fields given (name, attempt, value).", "type": "array", "items": { "type": "object" } },
         "payload": { "$ref": "#/$defs/value" }
       }
     }

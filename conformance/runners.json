@@ -13,6 +13,12 @@
       "reference": false,
       "requires": "sdk/typescript/node_modules/pg/package.json",
       "sdk": "sdk/typescript/package.json",
+      "pending": {
+        "transactions/cancelled-during-step": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/commit-together": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/failure-rolls-back": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "transactions/lost-commit-answer": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)"
+      },
       "known": [
         {
           "id": "TS-1", "scenario": "codec/malformed-stored-values", "task": "t-big",

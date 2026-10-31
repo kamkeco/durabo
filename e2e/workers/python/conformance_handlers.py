@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import ripresa
+from psycopg.types.json import Jsonb
 from ripresa import NonRetryable, StepError, StepTimeout, ValueProfileError
 
 import conformance_errors
@@ -291,6 +292,26 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
                         continue
                     if rejected:
                         rt.emit({"event": "op_accepted", "task_id": task_id, "attempt": attempt, "op": op})
+                elif kind == "transaction":
+                    name = str(ins["name"])
+                    state.ops[name] = (op, None)
+                    try:
+                        values[name] = await ctx.transaction(
+                            name, transaction_body(ins, op, rt, state, task_id, attempt)
+                        )
+                    except Exception as exc:  # control flow is a BaseException: it passes
+                        if not catches(ins):
+                            raise
+                        rt.emit(
+                            {
+                                "event": "caught",
+                                "task_id": task_id,
+                                "attempt": attempt,
+                                "op": op,
+                                "name": name,
+                                "error": received(exc),
+                            }
+                        )
                 elif kind == "complete":
                     state.complete_op = op
                     if ins.get("echo") == "payload":
@@ -320,6 +341,37 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
         return None
 
     return handler
+
+
+def transaction_body(
+    ins: dict[str, Any], op: int, rt: Runtime, state: Any, task_id: str, attempt: int
+) -> Callable[[Any], Awaitable[Any]]:
+    """E08: a transactional step's function, the stand-in for user SQL: it writes its row of
+    conformance.ledger on the step's connection, then waits (``hangs``), raises or returns. Committing
+    and rolling back are the SDK's."""
+
+    async def fn(conn: Any) -> Any:
+        name = str(ins["name"])
+        await rt.kill_point("before_step", state, op, name)
+        rt.emit({"event": "effect", "task_id": task_id, "attempt": attempt, "op": op, "name": name})
+        await conn.execute(
+            "insert into conformance.ledger (task_id, name, epoch, value) values (%s, %s, %s, %s)",
+            (task_id, name, attempt, Jsonb(native(ins.get("writes")))),
+        )
+        await rt.kill_point("after_effect", state, op, name)
+        hangs = ins.get("hangs")
+        if hangs is True or (isinstance(hangs, list) and attempt in hangs):
+            await _forever()
+        raises = ins.get("raises")
+        if raises is not None and (raises.get("on_attempts") is None or attempt in raises["on_attempts"]):
+            raise thrown(
+                raises["error"],
+                raises.get("retryable", True) is not False,
+                raises.get("rebuildable", True) is not False,
+            )
+        return native(ins.get("returns"))
+
+    return fn
 
 
 async def e06(

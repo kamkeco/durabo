@@ -139,6 +139,8 @@ function message(type: string, text: string): Buffer {
 
 /** A call of ripresa_v1.`fn` in SQL text. */
 function callPattern(fn: string): RegExp {
+  // COMMIT: a transactional step's own (E08), whose answer a scenario can lose (scenario-format.md, lose_reply).
+  if (fn === 'COMMIT') return /^\s*(commit|end)\b/i;
   return new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
 }
 

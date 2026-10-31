@@ -1,0 +1,157 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "transactions/failure-rolls-back",
+  "title": "a transactional step that raises rolls its write back with it: the retried step's row is the only one, and a caught failure is recorded alone",
+  "description": "E08, rule 4: when the function raises, the step's transaction rolls back, its row with it. The first attempt's debit raises and the task retries; the second commits its own. Its audit step raises a failure the handler catches: the row rolls back and the failure is recorded alone, by transaction_checkpoint with no step transaction, before the completion.",
+  "guarantees": [
+    "T2",
+    "retries"
+  ],
+  "error_types": [
+    "Declined"
+  ],
+  "queues": {
+    "q": {
+      "default_retry": {
+        "kind": "fixed",
+        "delay_ms": 1000
+      }
+    }
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "transaction",
+        "name": "debit",
+        "writes": {
+          "amount": 10
+        },
+        "returns": {
+          "balance": 90
+        },
+        "raises": {
+          "error": {
+            "type": "Declined",
+            "message": "card declined"
+          },
+          "on_attempts": [
+            1
+          ]
+        }
+      },
+      {
+        "op": "transaction",
+        "name": "audit",
+        "writes": {
+          "note": "after"
+        },
+        "raises": {
+          "error": {
+            "type": "Declined",
+            "message": "audit refused"
+          },
+          "retryable": false
+        },
+        "caught": {
+          "type": "Declined",
+          "message": "audit refused",
+          "retryable": false
+        }
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": null
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_handler",
+      "runner": "A",
+      "task": "t1",
+      "attempt": 1,
+      "outcome": "failed"
+    },
+    {
+      "do": "advance_clock",
+      "ms": 1000
+    },
+    {
+      "do": "tick"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "attempts": [
+        "failed",
+        "succeeded"
+      ],
+      "result": {
+        "debit": {
+          "balance": 90
+        }
+      },
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "transaction",
+          "name": "debit",
+          "value": {
+            "ok": {
+              "balance": 90
+            }
+          },
+          "attempt": 2
+        },
+        {
+          "seq": 1,
+          "kind": "transaction",
+          "name": "audit",
+          "value": {
+            "error": {
+              "type": "Declined",
+              "message": "audit refused"
+            }
+          },
+          "attempt": 2
+        }
+      ],
+      "ledger": [
+        {
+          "name": "debit",
+          "attempt": 2,
+          "value": {
+            "amount": 10
+          }
+        }
+      ],
+      "effects": {
+        "debit": 2,
+        "audit": 1
+      }
+    }
+  }
+}

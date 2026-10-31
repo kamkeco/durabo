@@ -7,7 +7,7 @@ import { canonical, canonicalNumber, isObject, type Json, type JsonObject, Num, 
 import type { WireCall } from './wire.ts';
 
 /** Calls about the session or about time, never about one task's progress (rule 3). */
-const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task']);
+const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task', 'engine_database']);
 /**
  * Producer calls (rule 2): the runner's client API, driven by the script. They run concurrently with
  * the worker's own calls for the same task, so the two are kept as separate lists, each in order.
@@ -52,7 +52,7 @@ function instantsCanonical(fn: string, value: Json): Json {
 }
 
 /** Arguments that depend on the worker, not the scenario (rule 6). */
-const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq']);
+const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq', 'p_xact_id']);
 /**
  * Rule 8: errors compare on their language-neutral fields only. SDKs add their own (module, args,
  * a traceback) and rebuild them their own way on replay. The engine's own errors keep the fields
@@ -77,7 +77,7 @@ export function normalizeError(value: Json, known: ReadonlySet<string>): Json {
 
 /** A checkpoint or step value with any error inside normalized: {"error": {...}} as above. */
 export function normalizeValue(kind: string, value: Json, known: ReadonlySet<string>): Json {
-  if (kind === 'step' && isObject(value) && isObject(value.error) && Object.keys(value).length === 1) {
+  if ((kind === 'step' || kind === 'transaction') && isObject(value) && isObject(value.error) && Object.keys(value).length === 1) {
     return obj([['error', normalizeError(value.error, known)]]);
   }
   return value;
@@ -381,6 +381,12 @@ export const SECRET_MARKER = 's3cr3t';
 const SECRET_MIN_LENGTH = 12;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
+/**
+ * E08: a transactional step's own statements, which the contract has the SDK send (its transaction's
+ * id, contract "Transactional steps (E08)" rule 3) and the scenario's step write (scenario-format.md,
+ * `transaction`): application SQL, not SQL outside the contract.
+ */
+const STEP_SQL = /^\s*select\s+pg_current_xact_id\s*\(\s*\)(::text)?(\s+as\s+\w+)?\s*;?\s*$|^\s*insert\s+into\s+conformance\.ledger\b/i;
 
 /**
  * The safety audit, apart from equality (coordinator's decision on review F6 and F8): every lease
@@ -412,7 +418,7 @@ export function auditCalls(
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
     const parsed = parseCalls(call, signatures);
-    if (parsed.length === 0 && !SESSION_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
+    if (parsed.length === 0 && !SESSION_SQL.test(call.sql) && !STEP_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
     for (const { fn, args } of parsed) {
       const text = (k: string): string | null | undefined => textOf(args.get(k));
       const result = call.results.at(-1);

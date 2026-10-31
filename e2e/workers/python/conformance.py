@@ -50,6 +50,7 @@ SUPPORTS = [
     "fail",
     "block",
     "keep_going",
+    "transaction",
     *(handlers.E06 if handlers.HAS_E06 else ()),
 ]
 # The SQL broken runners' defects (runners/broken.ts) that a Python application gets from the SDK's

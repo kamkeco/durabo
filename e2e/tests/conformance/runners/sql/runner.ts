@@ -15,7 +15,7 @@ import {
   Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
-const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
+const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
 const RAW = (text: string): string => text;
 // jsonb, json and timestamptz arrive as the text PostgreSQL sent; bigints as decimal text.
 pg.types.setTypeParser(3802, RAW);
@@ -552,14 +552,17 @@ export class SqlRunner {
       let holed: string | undefined;
       const refused = (op: number): UserError | undefined => (holed === undefined ? undefined
         : new UserError({ type: 'operation_after_failure', message: `operation ${op}: no durable call after ${holed}` }, false, op));
-      let pending: { seq: number; op: number; name: string; error: Failure; retryable: boolean } | undefined;
+      let pending: { seq: number; op: number; name: string; error: Failure; retryable: boolean; kind?: 'transaction' } | undefined;
       // A step failure the handler survived is checkpointed before the next durable operation or
       // completion (STATUS, checkpoints), so a replay re-raises it without running the step.
       const flush = async (): Promise<void> => {
         if (pending === undefined) return;
         const p = pending;
         pending = undefined;
-        await this.putStep(lease, p.seq, p.name, JSON.stringify({ error: { ...p.error, ...(p.retryable ? {} : { retryable: false }) } }), abort.signal, p.op);
+        const record = JSON.stringify({ error: { ...p.error, ...(p.retryable ? {} : { retryable: false }) } });
+        // A transactional step's survived failure is written alone, with no step transaction (E08, rule 4).
+        if (p.kind === 'transaction') await this.transactionRecord(lease, p.seq, p.name, record, null, abort.signal);
+        else await this.putStep(lease, p.seq, p.name, record, abort.signal, p.op);
         await at('after_checkpoint', p.op, p.name);
       };
       // Returning while recorded operations remain unreplayed is nondeterminism too (STATUS).
@@ -714,6 +717,28 @@ export class SqlRunner {
             if (on !== undefined && !on.includes(attempt)) break;
             throw new UserError(ins.error as { type: string; message: string }, ins.retryable !== false, op);
           }
+          case 'transaction': {
+            // E08: the step's SQL (a row of conformance.ledger) and its checkpoint commit together or
+            // not at all (contract, "Transactional steps (E08)"; transactionStep).
+            const only = ins.on_attempts as number[] | undefined;
+            if (only !== undefined && !only.includes(attempt)) break;
+            const hole = refused(op);
+            if (hole !== undefined) throw hole;
+            checkName(ins, op);
+            const s = seq++;
+            await flush();
+            const outcome = await this.transactionStep(ins, s, op, attempt, lease, stored, abort.signal, at);
+            if ('error' in outcome) {
+              if (catches(ins)) {
+                this.caught(lease, attempt, op, name!, outcome.error, outcome.retryable);
+                if (outcome.live) pending = { seq: s, op, name: name!, error: outcome.error, retryable: outcome.retryable, kind: 'transaction' };
+                continue;
+              }
+              throw new UserError(outcome.error, outcome.retryable, op);
+            }
+            values.push([name!, outcome.ok]);
+            break;
+          }
           case 'keep_going': {
             // Review B3: an adversarial handler. It holds at its kill point whatever happens meanwhile,
             // then makes each durable call of `then`, ignoring what comes back, and ends as `ends`
@@ -768,6 +793,132 @@ export class SqlRunner {
       if (error instanceof Diverged) return this.diverged(lease, error.seq, error.kind, error.name, error.stored, error.why);
       if (error instanceof Undecodable) return this.undecodable(lease, error.seq, error.stored);
       throw error;
+    }
+  }
+
+  /**
+   * E08's `ctx.transaction` (contract, "Transactional steps (E08)", rules 2 to 5): replayed from a
+   * `transaction` checkpoint; otherwise, on one connection, BEGIN at READ COMMITTED, read the
+   * transaction's id, run the step's SQL (the ledger row), check the attempt may still act, call
+   * transaction_checkpoint on that connection, and commit on `stored` or roll back on anything else. A
+   * COMMIT that fails without an answer is settled by rule 5's probe. An abort meanwhile rolls back.
+   */
+  async transactionStep(ins: Instruction, s: number, op: number, attempt: number, lease: Lease, stored: Map<number, StoredCheckpoint>, signal: AbortSignal,
+    at: (point: KillPoint, op?: number, name?: string) => Promise<void>): Promise<StepOutcome> {
+    const name = ins.name as string;
+    const replay = stored.get(s);
+    if (replay !== undefined) {
+      if (replay.kind !== 'transaction' || replay.name !== name) throw new Diverged(s, 'transaction', name, replay);
+      const text = this.decodeStored(replay.value);
+      const value = text === undefined ? undefined : stepEnvelope(text);
+      if (value === undefined) throw new Undecodable(s, replay);
+      if (value.error !== undefined) {
+        const { retryable, ...error } = value.error;
+        return { error, retryable: retryable !== false, live: false };
+      }
+      return { ok: this.decodeStored(replay.ok ?? 'null')!, live: false };
+    }
+    await at('before_step', op, name);
+    const client = await this.stepClient();
+    let open = false;
+    let broken: Error | undefined;
+    try {
+      await client.query('begin isolation level read committed');
+      open = true;
+      const xact = (await client.query<{ xact: string }>('select pg_current_xact_id()::text as xact')).rows[0]!.xact;
+      this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name });
+      await client.query('insert into conformance.ledger (task_id, name, epoch, value) values ($1, $2, $3, $4::jsonb)',
+        [lease.taskId, name, lease.epoch, encodeTagged(ins.writes ?? null, 'writes') ?? 'null']);
+      await at('after_effect', op, name);
+      if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) {
+        // Its row written, the function waits until the step is aborted (a cancellation, a lost lease).
+        await new Promise<void>((resolve) => (signal.aborted ? resolve() : signal.addEventListener('abort', () => resolve(), { once: true })));
+        throw signal.reason as Error;
+      }
+      const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[] } | undefined;
+      if (raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt))) {
+        await client.query('rollback');
+        open = false;
+        return { error: raises.error, retryable: raises.retryable !== false, live: true };
+      }
+      let text: string;
+      try {
+        text = encodeTagged(ins.returns ?? null, 'returns') ?? 'null';
+      } catch (error) {
+        if (error instanceof ValueProfileError) throw profileError(error, op);
+        throw error;
+      }
+      if (signal.aborted) throw signal.reason as Error; // rule 3, step 5: the attempt may no longer act
+      const row = await this.transactionRecord(lease, s, name, `{"ok":${text}}`, xact, signal, client);
+      if (row.status === 'stored') {
+        try {
+          await client.query('commit');
+        } catch (error) {
+          broken = error as Error;
+          open = false;
+          return await this.probe(lease, s, name, `{"ok":${text}}`);
+        }
+        open = false;
+        await at('after_checkpoint', op, name);
+        return { ok: row.ok ?? 'null', live: true };
+      }
+      await client.query('rollback');
+      open = false;
+      return { ok: row.ok ?? 'null', live: true }; // exists: committed before, the stored value wins
+    } catch (error) {
+      if (open) await client.query('rollback').catch(() => {});
+      throw error;
+    } finally {
+      client.release(broken);
+    }
+  }
+
+  /** A pooled connection of a transactional step's own; one that breaks while checked out is said, not fatal. */
+  async stepClient(): Promise<pg.PoolClient> {
+    const client = await this.pool.connect();
+    if (client.listenerCount('error') === 0) client.on('error', (error) => process.stderr.write(`transactional step connection lost: ${error.message}\n`));
+    return client;
+  }
+
+  /**
+   * transaction_checkpoint, on the step's connection inside its transaction (with its id), or alone
+   * in an implicit transaction of its own for a survived failure (null id). `stored` and `exists`
+   * return; `lease_lost` stops the attempt; `conflict` is nondeterminism; `corrupt` quarantines.
+   */
+  async transactionRecord(lease: Lease, seq: number, name: string, value: string, xact: string | null, signal: AbortSignal,
+    client?: pg.PoolClient): Promise<{ status: string; ok: string | null }> {
+    if (signal.aborted) throw signal.reason as Error;
+    const sql = "select status, value::text as value, value -> 'ok' as ok from ripresa_v1.transaction_checkpoint($1, $2, $3, $4, $5, $6::jsonb, $7::xid8)";
+    const args = [...this.leaseArgs(lease), seq, name, value, xact];
+    let row: { status: string; value: string | null; ok: string | null } | undefined;
+    try {
+      row = client === undefined ? (await this.call<{ status: string; value: string | null; ok: string | null }>(sql, args))[0]
+        : (await client.query<{ status: string; value: string | null; ok: string | null }>(sql, args)).rows[0];
+    } catch (error) {
+      if (sqlstate(error)?.startsWith('22')) throw profileError(error);
+      throw error;
+    }
+    if (row!.status === 'lease_lost') throw new Stop('lease_lost');
+    if (row!.status === 'conflict') throw new Conflict(seq, 'transaction', name);
+    if (row!.status === 'corrupt') throw new Undecodable(seq, { kind: 'transaction', name, value: row!.value ?? 'null', ok: null });
+    return row!;
+  }
+
+  /**
+   * Rule 5: a COMMIT that failed without an answer, settled under the task's row lock on another
+   * connection: BEGIN at READ COMMITTED, the same call with that transaction's id, then roll back
+   * whatever the answer. `exists`: the step committed; `stored`: it didn't, and the try failed.
+   */
+  async probe(lease: Lease, seq: number, name: string, value: string): Promise<StepOutcome> {
+    const client = await this.stepClient();
+    try {
+      await client.query('begin isolation level read committed');
+      const xact = (await client.query<{ xact: string }>('select pg_current_xact_id()::text as xact')).rows[0]!.xact;
+      const row = await this.transactionRecord(lease, seq, name, value, xact, new AbortController().signal, client).finally(() => client.query('rollback').catch(() => {}));
+      if (row.status === 'exists') return { ok: row.ok ?? 'null', live: true };
+      return { error: { type: 'connection_lost', message: `the COMMIT of transaction ${name} got no answer, and it didn't commit` }, retryable: true, live: true };
+    } finally {
+      client.release();
     }
   }
 
