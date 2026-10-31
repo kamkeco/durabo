@@ -949,7 +949,10 @@ class Run:
         self.quarantined_at = time.monotonic()
         here = current()
         keep: frozenset[Work] = frozenset({here}) if here is not None else frozenset()
-        self.ending = (keep, Abandoned(f"task {self.task_id}: the attempt is ending (it is quarantined): this code of it is aborted"))
+        self.ending = (
+            keep,
+            Abandoned(f"task {self.task_id}: the attempt is ending (it is quarantined): this code of it is aborted"),
+        )
         self.lease.ending = "it is quarantined"
         self.halt = flow
         self._abort(keep)
@@ -983,7 +986,12 @@ class Run:
                 self._abort(frozenset())
             await asyncio.sleep(0.01)
         if lease.state() in ("lost", "deadline"):
-            lease.log(logging.WARNING, "task %s: the lease went before its quarantine was recorded (epoch %d)", self.task_id, epoch)
+            lease.log(
+                logging.WARNING,
+                "task %s: the lease went before its quarantine was recorded (epoch %d)",
+                self.task_id,
+                epoch,
+            )
             return
         (rows, failure), _ = await shielded(self._fetch(QUARANTINE, (*self.claimed.fence, Jsonb(reason))))
         if failure is not None:
@@ -994,6 +1002,11 @@ class Run:
             )  # fmt: skip
             return
         if first(rows[0] if rows else None) == "lease_lost":
-            lease.log(logging.WARNING, "task %s: the lease was lost before its quarantine was recorded (epoch %d)", self.task_id, epoch)
+            lease.log(
+                logging.WARNING,
+                "task %s: the lease was lost before its quarantine was recorded (epoch %d)",
+                self.task_id,
+                epoch,
+            )
             return
         lease.let_go()

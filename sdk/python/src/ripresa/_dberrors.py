@@ -32,6 +32,7 @@ from psycopg_pool import PoolTimeout
 
 from ._conn import log
 from ._errors import RipresaError, TaskBound, ValueProfileError
+from ._hello import mismatch
 from ._profile import debug_values
 
 T = TypeVar("T")
@@ -85,8 +86,9 @@ def task_bound(exc: BaseException) -> TaskBound | None:
 
 
 def mapped_error(exc: psycopg.Error) -> RipresaError | None:
-    """The SDK's error for a database error, if it has one: ``ValueProfileError`` or ``TaskBound``."""
-    return value_profile_error(exc) or task_bound(exc)
+    """The SDK's error for a database error, if it has one: ``ValueProfileError``, ``TaskBound``, or
+    ``ProtocolMismatch`` for ``RP002`` (section 6, item 17)."""
+    return value_profile_error(exc) or task_bound(exc) or mismatch(exc)
 
 
 def transient(exc: BaseException) -> bool:

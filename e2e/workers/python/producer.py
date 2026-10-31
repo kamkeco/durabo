@@ -26,6 +26,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -420,6 +421,43 @@ def migrate_retry(dsn: str, mode: str) -> int:
     return 0
 
 
+async def refused_protocol() -> dict[str, Any]:
+    """Against a hello that raises RP002 (Astra's audit, PYA-B1): each producer call raises
+    ProtocolMismatch before its statement, the async and sync pools' and the caller's connection's
+    (in the caller's transaction, which stays open and uncommitted)."""
+    out: dict[str, Any] = {}
+
+    def name(exc: BaseException) -> str:
+        return type(exc).__name__
+
+    try:
+        await add_async.enqueue({"a": 1, "b": 2})
+        out["async"] = "enqueued"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        out["async"] = name(exc)
+    try:
+        add_async.sync.enqueue({"a": 1, "b": 2})
+        out["sync"] = "enqueued"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        out["sync"] = name(exc)
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"]) as conn:
+        try:
+            await add_async.enqueue({"a": 1, "b": 2}, conn=conn)
+            out["caller"] = "enqueued"
+        except Exception as exc:  # noqa: BLE001 - reported to the test
+            out["caller"] = name(exc)
+        out["caller_status"] = conn.info.transaction_status.name
+        await conn.rollback()
+    try:
+        await app.info(uuid.uuid4())
+        out["info"] = "answered"
+    except Exception as exc:  # noqa: BLE001 - reported to the test
+        out["info"] = name(exc)
+    await app.close()
+    app.sync.close()
+    return out
+
+
 def _send_result(sent: ripresa.SendResult) -> dict[str, Any]:
     return {"task_id": None if sent.task_id is None else str(sent.task_id), "delivery": sent.delivery}
 
@@ -468,6 +506,7 @@ def main() -> int:
         "decoding_debug": decoding_debug,
         "versions": versions,
         "hooks": hooks,
+        "refused_protocol": refused_protocol,
     }
     scenario = scenarios[command]
     print(json.dumps(asyncio.run(scenario()), default=str))

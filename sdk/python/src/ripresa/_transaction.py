@@ -63,6 +63,7 @@ from ._codec import JSON, encode
 from ._dberrors import TRANSIENT_RETRIES, backoff, db_message, transient, value_profile_error
 from ._errors import Quarantined, RipresaError, StepTimeout, TransactionEnded, ValueProfileError, WrongDatabase
 from ._failure import describe
+from ._hello import greet, greet_sync
 from ._sql import CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
 from ._work import adopt, current, enter, untracked
 
@@ -486,6 +487,7 @@ async def probe(run: Run, seq: int, name: str, plain: JSON) -> JSON | None:
 async def _probe(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[str, Any] | None:
     begun = False
     try:
+        await greet(conn)  # hello first on the pool's connections (PYA-B1)
         async with _begun_at(conn, IsolationLevel.READ_COMMITTED), conn.transaction(force_rollback=True):
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)
@@ -608,6 +610,8 @@ async def _attempt(
     begun = committing = False
     plain: JSON = None
     try:
+        if owned:
+            await greet(conn)  # hello first on the pool's connections; a lent one's is in _check (PYA-B1)
         async with _Hold(run, name, conn, level, owned) as hold:  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
@@ -654,6 +658,7 @@ async def _check(run: Run, conn: Any) -> None:
         missing: WrongDatabase | None = None
         try:
             async with conn.transaction():
+                await greet(conn)  # the application's connection: hello in this transaction, never retried
                 cur = conn.cursor(row_factory=dict_row)
                 await cur.execute(ENGINE_DATABASE)
                 found = _engine_row(await cur.fetchone())
@@ -730,6 +735,8 @@ def _attempt_sync(
     begun = committing = False
     plain: JSON = None
     try:
+        if owned:
+            greet_sync(conn)
         with _HoldSync(run, name, conn, level, owned) as hold:  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
@@ -783,6 +790,7 @@ def probe_sync(run: Run, call: Callable[[Coroutine[Any, Any, Any]], Any], seq: i
 def _probe_sync(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[str, Any] | None:
     begun = False
     try:
+        greet_sync(conn)
         with _begun_at_sync(conn, IsolationLevel.READ_COMMITTED), conn.transaction(force_rollback=True):
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)
@@ -806,6 +814,7 @@ def _check_sync(run: Run, call: Callable[[Coroutine[Any, Any, Any]], Any], conn:
         missing: WrongDatabase | None = None
         try:
             with conn.transaction():
+                greet_sync(conn)
                 cur = conn.cursor(row_factory=dict_row)
                 cur.execute(ENGINE_DATABASE)
                 found = _engine_row(cur.fetchone())

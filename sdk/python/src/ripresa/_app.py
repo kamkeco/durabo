@@ -29,6 +29,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
+from ._hello import greet, greet_sync
 from ._migrate import migrate_async, migrate_sync, migration_failed, sql_dir
 from ._profile import MAX_BATCH, RetryPolicy, check_text
 from ._sql import CANCEL, ENQUEUE_MANY, SEND, TASK, CancelOutcome, TaskInfo, first
@@ -133,6 +134,7 @@ class App:
             caller = conn
 
             async def on_caller() -> list[dict[str, Any]]:
+                await greet(caller)  # in the caller's transaction, never committed, never retried
                 cur = caller.cursor(row_factory=dict_row)
                 await cur.execute(sql, params)
                 return await cur.fetchall()
@@ -148,6 +150,7 @@ class App:
                         ended += 1
                         await own.close()  # the pool replaces it; nothing was sent on it
                         continue
+                    await greet(own)  # hello first on every new connection (PYA-B1)
                     cur = own.cursor(row_factory=dict_row)
                     await cur.execute(sql, params)
                     return await cur.fetchall()
@@ -267,6 +270,7 @@ class SyncApp:
             caller = conn
 
             def on_caller() -> list[dict[str, Any]]:
+                greet_sync(caller)
                 cur = caller.cursor(row_factory=dict_row)
                 cur.execute(sql, params)
                 return cur.fetchall()
@@ -282,6 +286,7 @@ class SyncApp:
                         ended += 1
                         own.close()  # as in App._rows
                         continue
+                    greet_sync(own)
                     cur = own.cursor(row_factory=dict_row)
                     cur.execute(sql, params)
                     return cur.fetchall()

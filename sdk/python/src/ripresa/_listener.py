@@ -37,8 +37,9 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from ._conn import log
+from ._conn import PROTOCOL, log
 from ._failure import describe
+from ._hello import CLIENT, HELLO
 from ._sql import (
     BACKEND_START,
     END_BACKEND,
@@ -223,6 +224,7 @@ class Listener:
             shard.key, shard.backoff, shard.delay, shard.due = None, None, 0.0, None
             shard.work = shard.handover = False
         try:
+            await self._call(HELLO, (PROTOCOL, Jsonb(CLIENT)))  # hello first on every session (PYA-B1)
             # Its PID and start time first, on its own session: a session always sees its own row
             # in pg_stat_activity, whatever its role and the pool's. The PID is pg_backend_pid(), the
             # server's: the notifications' filter and step 8 need it, and behind a session pooler the

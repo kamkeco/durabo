@@ -54,6 +54,7 @@ from ._errors import (
     WorkerStopping,
 )
 from ._failure import describe, minimal_error
+from ._hello import greet
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
 from ._migrate import check_protocol
@@ -279,6 +280,17 @@ class Worker:
         SQLSTATE only, unless ``debug_values``."""
         return describe(exc, debug=self.debug_values)
 
+    async def _greet(self, conn: Any) -> None:
+        """``hello`` first on each of the worker's connections, a replacement's included (PYA-B1). A
+        database that refuses this SDK's protocol stops the worker, as at shutdown: no more claims."""
+        try:
+            await greet(conn)
+        except ProtocolMismatch as exc:
+            if self._wake is not None and not self._stopping:
+                wlog.error("%s; the worker stops", exc)
+                self._request_stop()
+            raise
+
     async def fetch(
         self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
     ) -> list[dict[str, Any]]:
@@ -303,6 +315,7 @@ class Worker:
 
         async def once() -> tuple[list[dict[str, Any]], float]:
             async with pool.connection() as conn:
+                await self._greet(conn)
                 cur = conn.cursor(row_factory=dict_row)
                 sent = time.monotonic()
                 await cur.execute(sql, params)

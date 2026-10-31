@@ -62,6 +62,7 @@ from psycopg.rows import dict_row
 
 from ._conn import log
 from ._failure import describe
+from ._hello import greet_sync
 from ._sql import RENEW
 
 Reason = Literal["lost", "deadline", "cancel_requested", "stopping"]
@@ -519,7 +520,13 @@ class Keeper:
         """The renewal connection, opened at the first renewal and after a failure. Each opening
         is logged with its backend pid: the renewer's report that it is working."""
         if self._conn is None or self._conn.closed:
-            self._conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)
+            conn = psycopg.connect(self._conninfo, autocommit=True, **self._kwargs)
+            try:
+                greet_sync(conn)  # hello first, on each renewal connection (PYA-B1)
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
             pid = self._conn.info.backend_pid
             if self._dropped:
                 self._dropped = False
