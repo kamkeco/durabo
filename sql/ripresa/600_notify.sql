@@ -26,7 +26,7 @@
 -- producers notify nobody and never take NOTIFY's cluster-wide commit lock.
 --
 -- Each queue has a shard of its own, assigned when it's created and kept (wake_assign, below), so
--- until there are more than 64 queues no two share one. The first ready row of a shard, of a queue
+-- until more than 64 names have one no two share one. The first ready row of a shard, of a queue
 -- whose wake-ups are on, queues the decision (a deferred constraint trigger) and marks its queue
 -- with the shard (a transaction-local setting); the wake triggers' WHEN clauses skip the queue's
 -- later rows, and another queue of the shard joins the decision already queued, so
@@ -68,8 +68,9 @@ as $$ select 64 $$;
 -- Each queue name's wake shard (docs/design/wake-arming.md, section 1), assigned the first time a
 -- queue of that name is created or queue_channels is asked for it, and kept for good: a queue
 -- deleted and created again keeps its shard, so a worker that asked once still listens on the
--- right channel. Names take the shards in turn, so until there are more than 64 of them no two
--- share one, and a busy queue never holds back an idle queue's wake-ups.
+-- right channel. Names take the shards in turn, so until more than 64 names have one no two share
+-- one, and a busy queue never holds back an idle queue's wake-ups. Names, not queues: a name asked
+-- of queue_channels that never becomes a queue keeps its shard too, and counts.
 create table ripresa.wake_queue_shards (
   queue text primary key,
   shard int not null check (shard between 0 and 63),
@@ -81,19 +82,31 @@ create index wake_queue_shards_turn on ripresa.wake_queue_shards (turn);
 
 -- The queue's shard, assigned now if it has none: the least used of the 64 among the 63 latest
 -- assignments (every one, until there are 64 names), and among those the first from the
--- assignment's turn on. So names fill the shards in turn, no two share one until every shard has
--- one, and a shard a rolled-back assignment left free is taken next. Reading the 63 latest, not
--- every name, keeps an assignment's cost flat: counting every name made a bulk insert of 8,000
--- queues beside 2,000 take 12 s. Assignments running at once take consecutive turns, so they pick
--- different shards while two are least used. The name's row is written first (shard 0 until it's
--- chosen), so an assignment of the same name running at once waits for this one and returns its
--- shard.
+-- assignment's turn on. So names fill the shards in turn, and no two share one until every shard
+-- has one. Reading the 63 latest, not every name, keeps an assignment's cost flat: counting every
+-- name made a bulk insert of 8,000 queues beside 2,000 take 12 s. A turn an assignment rolled back
+-- leaves its shard free, but the next name takes the shard at its own turn, past it: the hole is
+-- filled once the turns come round to it, or once it's the only least-used shard.
+--   An assignment reads only committed ones, so two running at once could choose the same shard:
+-- the second's turn is the next, and its shard is the first's choice whenever the first's own is
+-- taken (after a rolled-back assignment, say). So, without serializing queue creation, the choice
+-- takes the shard's assignment key, (lock_space(), 1200 + s), for its transaction, with a try; on
+-- failure the next candidate in the same order is tried. With the key held it reads again, and
+-- passes the shard by if an assignment that held the key committed it since the first read (its
+-- commit is visible once its key is free, as with the arm key). Only when every candidate fails
+-- does it take the first. A REPEATABLE READ transaction reads from its snapshot, so it can still
+-- share a shard with a name assigned after the snapshot: a cost, never a lost wake-up.
+--   The name's row is written first (shard 0 until it's chosen), so an assignment of the same name
+-- running at once waits for this one and returns its shard.
 create function ripresa.wake_assign(p_queue text) returns int
 language plpgsql
 as $$
 declare
   v_shard int;
+  v_first int;
   v_turn bigint;
+  v_n bigint;
+  r record;
 begin
   select a.shard into v_shard from ripresa.wake_queue_shards as a where a.queue = p_queue;
   if found then
@@ -106,17 +119,33 @@ begin
     select a.shard into v_shard from ripresa.wake_queue_shards as a where a.queue = p_queue;
     return v_shard;
   end if;
-  select g.s into v_shard
-  from generate_series(0, ripresa.wake_shards() - 1) as g (s)
-  left join (select w.shard, count(*) as n
-             from (select a.shard from ripresa.wake_queue_shards as a
-                   where a.queue <> p_queue
-                   order by a.turn desc
-                   limit ripresa.wake_shards() - 1) as w
-             group by w.shard) as c on c.shard = g.s
-  order by coalesce(c.n, 0),
-           (g.s - (v_turn - 1) % ripresa.wake_shards() + ripresa.wake_shards()) % ripresa.wake_shards()
-  limit 1;
+  for r in
+    select g.s, coalesce(c.n, 0) as n
+    from generate_series(0, ripresa.wake_shards() - 1) as g (s)
+    left join (select w.shard, count(*) as n
+               from (select a.shard from ripresa.wake_queue_shards as a
+                     where a.queue <> p_queue
+                     order by a.turn desc
+                     limit ripresa.wake_shards() - 1) as w
+               group by w.shard) as c on c.shard = g.s
+    order by coalesce(c.n, 0),
+             (g.s - (v_turn - 1) % ripresa.wake_shards() + ripresa.wake_shards()) % ripresa.wake_shards()
+  loop
+    v_first := coalesce(v_first, r.s);
+    if pg_try_advisory_xact_lock(ripresa.lock_space(), ripresa.wake_assign_key(r.s)) then
+      select count(*) into v_n
+      from (select a.shard from ripresa.wake_queue_shards as a
+            where a.queue <> p_queue
+            order by a.turn desc
+            limit ripresa.wake_shards() - 1) as w
+      where w.shard = r.s;
+      if v_n <= r.n then
+        v_shard := r.s;
+        exit;
+      end if;
+    end if;
+  end loop;
+  v_shard := coalesce(v_shard, v_first);
   update ripresa.wake_queue_shards as a set shard = v_shard where a.queue = p_queue;
   return v_shard;
 end $$;
@@ -143,8 +172,9 @@ create trigger queues_wake_shard
   for each row execute function ripresa.queues_wake_shard();
 
 -- The wake keys of shard p_shard, in lock_space() (contract section 8, "Advisory-lock keys"): the
--- arm, 1000 + s, which a sentinel holds exclusively and producers try shared; and the cover,
--- 1100 + s, which covered workers hold shared (620_wake.sql).
+-- arm, 1000 + s, which a sentinel holds exclusively and producers try shared; the cover, 1100 + s,
+-- which covered workers hold shared (620_wake.sql); and the assignment's, 1200 + s, which an
+-- assignment that chose s holds for its transaction (wake_assign).
 create function ripresa.wake_arm_key(p_shard int) returns int
 language sql immutable parallel safe
 as $$ select 1000 + p_shard $$;
@@ -152,6 +182,10 @@ as $$ select 1000 + p_shard $$;
 create function ripresa.wake_cover_key(p_shard int) returns int
 language sql immutable parallel safe
 as $$ select 1100 + p_shard $$;
+
+create function ripresa.wake_assign_key(p_shard int) returns int
+language sql immutable parallel safe
+as $$ select 1200 + p_shard $$;
 
 create function ripresa.result_channel(p_task_id uuid) returns text
 language sql immutable parallel safe
@@ -172,6 +206,11 @@ as $$ select 'ripresa_result_' || replace(p_task_id::text, '-', '') $$;
 -- in a subtransaction too): '7342,orders=3,'. A value with any other prefix counts as empty. Any
 -- role may set the placeholder setting, at session level too, so without the prefix a session's
 -- own 'set ripresa.wake_marks = ...' could skip the decisions of every transaction it runs (N-1).
+-- The prefix binds the marks to one transaction, which a session can still name itself: a
+-- transaction that writes marks with its own id (read from pg_current_xact_id(), or predicted for
+-- the next autocommit statement) skips its own decision. That takes a deliberate write, affects
+-- only that transaction, and only the safety poll recovers its wake-up (review 4, F2). A value
+-- left from an earlier transaction, a pooled session's leftover or a mistyped setting skips none.
 
 -- True until this transaction has marked the queue with its shard's decision, and while that
 -- decision's notify is suppressed (the entry is ',<queue>!<shard>,' then). The wake triggers'
