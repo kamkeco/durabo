@@ -106,6 +106,9 @@ class _Claimed:
     more: bool = False
     gave_up: set[str] = field(default_factory=set[str])
     took: set[str] = field(default_factory=set[str])
+    # A later queue's claim that failed once the round held tasks: they're dispatched all the same,
+    # and the failure then takes the failed claim's back-off.
+    failed: Exception | None = None
 
 
 class Worker:
@@ -397,15 +400,16 @@ class Worker:
             self._wake.clear()
             try:
                 got = await self._claim(free, self._rotated(start))
-                backoff = 0.0
             except ProtocolMismatch:
                 raise  # a claimed row this SDK refuses: the worker stops (_refuse)
             except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
-                backoff = min(max(0.1, backoff * 2), 5.0)
-                wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), backoff)
-                await self._wait(backoff)
+                backoff = await self._claim_failed(exc, backoff)
                 continue
             self._start(got.slots)
+            if got.failed is not None:
+                backoff = await self._claim_failed(got.failed, backoff)  # after the tasks it held started
+                continue
+            backoff = 0.0
             start = (start + 1) % len(self.queues)
             if len(got.slots) >= free or got.more:
                 again = 0.0
@@ -475,17 +479,10 @@ class Worker:
                 beside, releasing = releasing, set[str]()
                 try:
                     got = await self._claim_beside(free, queues, lst, beside)
-                    failing = 0.0
                 except ProtocolMismatch:
                     raise  # a claimed row this SDK refuses: the worker stops (_refuse)
                 except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
-                    failing = min(max(0.1, failing * 2), 5.0)
-                    wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), failing)
-                    # The back-off holds whatever the listener's flags say (review 10, L6): only step
-                    # 5 clears its event, after a claim succeeds, so waiting on it here would make one
-                    # failing claim a pass. A freed slot or a stop still ends the wait; the flags and
-                    # a lost session stay for the next pass.
-                    await self._wait(failing)
+                    failing = await self._claim_failed(exc, failing)
                     todo = None
                     continue
                 todo = set()
@@ -494,6 +491,12 @@ class Worker:
                         await lst.release(lst.holding())  # step 3: before a task runs, every key goes
                     finally:
                         self._start(got.slots)
+                if got.failed is not None:
+                    # A later queue's claim failed: the tasks the round held run, and it backs off.
+                    failing = await self._claim_failed(got.failed, failing)
+                    todo = None
+                    continue
+                failing = 0.0
                 if len(got.slots) >= free or got.more:
                     giveup, todo = 0.0, None
                     continue  # every slot taken, or a claim that stopped early: more may be waiting
@@ -558,6 +561,17 @@ class Worker:
             if self._wake.is_set() or now >= poll_at or _ALL in todo:
                 todo = None  # a freed slot, or the safety poll: claim everything
 
+    async def _claim_failed(self, exc: BaseException, delay: float) -> float:
+        """A claim that failed (an error, not an answer): logged, then its back-off, 0.1 s doubling to
+        5 s while claims keep failing, which a claim that answers resets. Returns the delay. The
+        back-off holds whatever the listener's flags say (review 10, L6): only step 5 clears its
+        event, after a claim succeeds, so waiting on it here would make one failing claim a pass. A
+        freed slot or a stop still ends the wait; the flags and a lost session stay for the next pass."""
+        delay = min(max(0.1, delay * 2), 5.0)
+        wlog.warning("claim failed: %s; retrying in %.1f s", self._describe(exc), delay)
+        await self._wait(delay)
+        return delay
+
     async def _claim_beside(self, free: int, queues: Sequence[str], lst: Listener, releasing: set[str]) -> _Claimed:
         """Step 5's claim, with the release of the flagged shards' keys sent at once beside it: the
         release on the listener, the claim on the pool, so a wake-up costs the slower round trip
@@ -611,12 +625,21 @@ class Worker:
         """Claims up to ``free`` tasks from ``queues``, queue by queue. Each claimed task holds a slot
         and its lease is renewed from now on, but its handler starts only with ``_start``: a
         listener gives up its keys first (section 7, step 3). Stops at a claim that gave up with
-        nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take)."""
+        nothing taken: its one row has no task (STATUS, a claim reports work it couldn't take). A
+        claim that fails raises, unless the round already holds tasks: it then ends the round, and
+        is returned in ``failed`` beside them, since the tasks already taken are always dispatched
+        (section 7, Claims: "a task: take it"), whatever a later queue's claim does."""
         assert self._keeper is not None
         got = _Claimed()
         for queue in queues:
             params = (self.worker_id, queue, Jsonb(self._caps), free - len(got.slots), self.lease_ms)
-            rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+            try:
+                rows, sent = await self._fetch_timed(CLAIM, params, retries=0)
+            except Exception as exc:
+                if not got.slots:
+                    raise
+                got.failed = exc
+                break
             if any(row.get("task_id") is None for row in rows):
                 got.gave_up.add(queue)
                 rows = [row for row in rows if row.get("task_id") is not None]

@@ -130,6 +130,28 @@ export async function logClaims(db: TestDb): Promise<void> {
   );
 }
 
+/**
+ * Wraps ripresa_v1.claim in a function that raises (SQLSTATE 55000) for a claim on `queue` (its
+ * second argument), and claims as the engine's does on any other.
+ */
+export async function failClaimsOn(db: TestDb, queue: string): Promise<void> {
+  const sig = await db.one<{ args: string; result: string }>(
+    "select pg_get_function_identity_arguments(p.oid) as args, pg_get_function_result(p.oid) as result from pg_proc p where p.oid = 'ripresa_v1.claim'::regproc",
+  );
+  const names = sig.args.split(',').map((a) => a.trim().split(' ')[0]);
+  await db.query(`alter function ripresa_v1.claim(${sig.args}) rename to claim_unfailed`);
+  await db.query(
+    `create function ripresa_v1.claim(${sig.args}) returns ${sig.result}
+     language plpgsql security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+     begin
+       if ${names[1]} = '${queue.replaceAll("'", "''")}' then
+         raise exception 'the test fails every claim on this queue' using errcode = '55000';
+       end if;
+       return query select * from ripresa_v1.claim_unfailed(${names.join(', ')});
+     end $$`,
+  );
+}
+
 export async function dbNow(db: TestDb): Promise<Date> {
   return (await db.one<{ now: Date }>('select clock_timestamp() as now')).now;
 }

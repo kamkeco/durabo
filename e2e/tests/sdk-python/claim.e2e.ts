@@ -9,7 +9,7 @@
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
-import { dbNow, enqueue, taskRow, taskState } from './support.ts';
+import { dbNow, enqueue, failClaimsOn, taskRow, taskState } from './support.ts';
 
 const COLUMNS =
   'task_id uuid, epoch bigint, lease_token uuid, lease_expires_at timestamptz, queue text, task text, handler_version int, payload jsonb, headers jsonb, failures int, max_attempts int, enqueued_at timestamptz, parent_id uuid, root_id uuid, deadline_at timestamptz, now timestamptz, more boolean, run int';
@@ -126,6 +126,23 @@ function msBetween(from: ClaimCall | undefined, to: ClaimCall | undefined): numb
 }
 
 test.describe('python sdk: the claim', () => {
+  // Review of wake arming round 5 (Astra, item 1): a round claims queue by queue, and each task it
+  // takes holds a slot and has its lease renewed at once. When a later queue's claim fails, the tasks
+  // the round already holds are dispatched all the same (after the keys go), and the failure then
+  // takes its own back-off: before, the failure dropped the round, and those tasks were renewed
+  // forever without a handler. The first round claims the queues in the order given.
+  for (const mode of ['wake-ups', 'poll-only'] as const) {
+    test(`a later queue's claim that fails doesn't strand the tasks the round already took: they run, and the failure backs off (${mode})`, { timeout: 60_000 }, async ({ db, python }) => {
+      await db.query("select * from ripresa_v1.put_queue('strand-a', '{}')");
+      await db.query("select * from ripresa_v1.put_queue('strand-b', '{}')");
+      await failClaimsOn(db, 'strand-b');
+      const id = await enqueue(db, 'strand-a', 'wake_job', {});
+      const worker = await python.worker(['--queues', 'strand-a,strand-b', '--poll', '0.5', '--concurrency', '2', ...(mode === 'poll-only' ? ['--no-wake-ups'] : [])]);
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      await worker.waitForLine(/claim failed: .*the test fails every claim on this queue/, { timeoutMs: 20_000 });
+    });
+  }
+
   test("the claim's now is the database's time at the claim: a replayed sleep that wakes after it suspends again", { timeout: 60_000 }, async ({ db, python }) => {
     await wrapClaim(db, '1 hour');
     const worker = await python.worker(['--queues', 'work', '--lease', '10', '--concurrency', '1', '--poll', '0.1']);
