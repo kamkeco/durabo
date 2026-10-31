@@ -19,7 +19,8 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   `queue_channels` is first asked for it, and keeps it for good, even through a deletion and a new
   creation (`ripresa.wake_queue_shards`, 6): the least used shard among the 63 latest
   assignments, and among those the next in turn, round-robin. So until more than 64 names have a
-  shard no two share one, and a busy queue's producers never hold back an idle queue's arm.
+  shard no two share one, but for the cases the next bullets name, each a cost in latency only,
+  and a busy queue's producers never hold back the arm of an idle queue on a shard of its own.
   Names, not queues: a name asked of `queue_channels` that never becomes a queue keeps its shard
   too, and counts, and the table only grows: nothing prunes it in 1.0, since a name's shard must
   not move while a worker arms it, and moving one after 0.1 needs a protocol bump (threat model,
@@ -38,14 +39,22 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   assignment key, `(ripresa.lock_space(), 1200 + s)`, for its transaction, with a try, and on
   failure tries the next candidate in the same order; with the key it reads again and passes the
   shard by if an assignment that held the key has committed it since (a commit is visible once
-  its keys are free). Only when every candidate fails does it take the first. Queue creation
-  isn't serialized: nothing waits on these keys. A transaction holds at most 64 of them, one per
-  shard it assigned, from PostgreSQL's shared lock table, until it ends. A REPEATABLE READ
-  transaction chooses from its snapshot, so it can still share a shard with a name assigned
-  after it, which costs latency only.
+  its keys are free). Queue creation isn't serialized: nothing waits on these keys. A transaction
+  holds at most 64 of them, one per shard it assigned, from PostgreSQL's shared lock table, until
+  it ends. A REPEATABLE READ transaction chooses from its snapshot, so it can still share a shard
+  with a name assigned after it, which costs latency only.
+- **Every candidate's key held** (review 5, A2): an assignment whose tries all fail takes its
+  first candidate without the key, so assignments at once may then share a shard while others are
+  free, and they keep it. A transaction that assigns 64 names or more holds every key, so the
+  names assigned beside it can share; and if it rolls back, its names go and theirs stay. A
+  committed name on shard 0, a transaction holding all 64 keys, and two names assigned beside it
+  whose first candidate is shard 1 leave three names on two shards, with 62 free, once it has
+  rolled back (`shards.e2e.ts`). A shared shard costs latency, never a wake-up, so an assignment
+  neither fails nor retries for it.
 - **At SERIALIZABLE** (round 6; 11, item 4) a transaction assigns a new name by its turn alone:
   the turn's shard, and when another transaction holds that shard's assignment key, the next
-  shard whose key is free, in shard order. It reads no other assignment, so two such
+  shard whose key is free, in shard order, or the turn's shard when none is (as above). It reads
+  no other assignment, so two such
   transactions assigning at once both commit: reading the 63 latest, each read the other's new
   row, and one of the two failed at commit with `40001` every time. Holes left by rolled-back
   turns stay unfilled there: a name whose turn has come round to a committed name's shard shares
@@ -317,7 +326,10 @@ clear survives a rollback that drops the notification: a lost wake-up.
   63 latest assignments (all of them until there are 64 names; an index on the turn reads them),
   and among those the first from its turn (an identity column) on: names fill the shards in turn,
   a shard a rolled-back assignment left free is the next taken, and assignments running at once
-  take consecutive turns, so they pick different shards while two are least used. Reading the 63
+  take consecutive turns, so they pick different shards while two are least used and a
+  candidate's assignment key is free (1: with every key held, an assignment takes its first
+  candidate, which may share a shard while others are free; latency only, so it neither fails
+  nor retries). Reading the 63
   latest keeps the cost of creating a queue flat: counting every name made a bulk insert of 8,000
   queues beside 2,000 take 12 s, and slowed `maintenance/retention.e2e.ts`'s 8,000-queue insert
   enough for autovacuum's statistics to change `tick`'s plans under it. A name's row is never

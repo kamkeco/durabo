@@ -137,6 +137,50 @@ test('assignments at SERIALIZABLE go by the turn alone: 30 pairs that each assig
   expect(failed).toEqual([]);
 });
 
+test('A2: an assignment that finds every candidate key held takes its first candidate without waiting, so two at once share a shard while 62 are free, and keep it after the key holder rolls back (section 1)', async ({ db }) => {
+  const [a, b, c, e] = [await db.session(), await db.session(), await db.session(), await db.session()];
+  const assign = (s: typeof a, queues: string[]) =>
+    s.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [queues]);
+  const keysOf = async (s: typeof a) =>
+    (
+      await s.query<{ n: number }>(
+        `select count(*)::int as n from pg_locks
+          where pid = pg_backend_pid() and locktype = 'advisory' and granted
+            and classid::bigint = ripresa.lock_space() and objid::bigint between 1200 and 1263`,
+      )
+    ).rows[0]?.n;
+  // Astra's case (review 5, A2): 'seed' commits on shard 0 at turn 1. A transaction assigning 1,000
+  // names holds all 64 assignment keys; 87 names rolled back bring the turns to 1,089, whose shard
+  // is seed's.
+  await assign(e, ['seed']);
+  await a.query('begin');
+  await assign(a, names(1000, 'bulk'));
+  expect(await keysOf(a)).toBe(64);
+  await e.query('begin');
+  await assign(e, names(87, 'burn'));
+  await e.query('rollback');
+  // b and c each find every candidate's key held, and take their first candidate, shard 1: b's turn
+  // is on seed's shard, so its first is the next, and c's turn is on shard 1. A lock_timeout turns
+  // any wait for a key into an error: nothing waits.
+  for (const s of [b, c]) {
+    await s.query('begin');
+    await s.query(`set local lock_timeout = '2s'`);
+  }
+  expect((await assign(b, ['b'])).rows).toEqual([{ queue: 'b', channel: 'ripresa_wake_1' }]);
+  expect((await assign(c, ['c'])).rows).toEqual([{ queue: 'c', channel: 'ripresa_wake_1' }]);
+  expect(await keysOf(b)).toBe(0);
+  // The key holder rolls back, and both commit: three names on two shards, 62 free. A shared shard
+  // costs latency, never a wake-up, so neither failed nor retried.
+  await a.query('rollback');
+  await b.query('commit');
+  await c.query('commit');
+  expect(await db.query('select queue, shard, turn::int as turn from ripresa.wake_queue_shards order by turn')).toEqual([
+    { queue: 'seed', shard: 0, turn: 1 },
+    { queue: 'b', shard: 1, turn: 1089 },
+    { queue: 'c', shard: 1, turn: 1090 },
+  ]);
+});
+
 test('two queue_channels calls at once that name the same new queues in opposite orders never deadlock, and each answers in its request order (review 4, F5)', async ({ db }) => {
   const [s1, s2] = [await db.session(), await db.session()];
   const channels = (s: typeof s1, queues: string[]) =>

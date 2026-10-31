@@ -26,7 +26,8 @@
 -- producers notify nobody and never take NOTIFY's cluster-wide commit lock.
 --
 -- Each queue has a shard of its own, assigned when it's created and kept (wake_assign, below), so
--- until more than 64 names have one no two share one. The first ready row of a shard, of a queue
+-- until more than 64 names have one no two share one, but for the cases wake_assign names, each a
+-- cost in latency only. The first ready row of a shard, of a queue
 -- whose wake-ups are on, queues the decision (a deferred constraint trigger) and marks its queue
 -- with the shard (a transaction-local setting); the wake triggers' WHEN clauses skip the queue's
 -- later rows, and another queue of the shard joins the decision already queued, so
@@ -69,7 +70,8 @@ as $$ select 64 $$;
 -- queue of that name is created or queue_channels is asked for it, and kept for good: a queue
 -- deleted and created again keeps its shard, so a worker that asked once still listens on the
 -- right channel. Names take the shards in turn, so until more than 64 names have one no two share
--- one, and a busy queue never holds back an idle queue's wake-ups. Names, not queues: a name asked
+-- one (but for the cases wake_assign names), and a busy queue never holds back the wake-ups of an
+-- idle queue on a shard of its own. Names, not queues: a name asked
 -- of queue_channels that never becomes a queue keeps its shard too, and counts.
 create table ripresa.wake_queue_shards (
   queue text primary key,
@@ -83,8 +85,9 @@ create index wake_queue_shards_turn on ripresa.wake_queue_shards (turn);
 -- The queue's shard, assigned now if it has none: the least used of the 64 among the 63 latest
 -- assignments (every one, until there are 64 names), and among those the first from the
 -- assignment's turn on. So names fill the shards in turn, and no two share one until every shard
--- has one. Reading the 63 latest, not every name, keeps an assignment's cost flat: counting every
--- name made a bulk insert of 8,000 queues beside 2,000 take 12 s. A turn an assignment rolled back
+-- has one, but for the cases below. Reading the 63 latest, not every name, keeps an assignment's
+-- cost flat: counting every name made a bulk insert of 8,000 queues beside 2,000 take 12 s. A
+-- turn an assignment rolled back
 -- leaves its shard free, but the next name takes the shard at its own turn, past it: the hole is
 -- filled once the turns come round to it, or once it's the only least-used shard.
 --   An assignment reads only committed ones, so two running at once could choose the same shard:
@@ -94,8 +97,11 @@ create index wake_queue_shards_turn on ripresa.wake_queue_shards (turn);
 -- failure the next candidate in the same order is tried. With the key held it reads again, and
 -- passes the shard by if an assignment that held the key committed it since the first read (its
 -- commit is visible once its key is free, as with the arm key). Only when every candidate fails
--- does it take the first. A REPEATABLE READ transaction reads from its snapshot, so it can still
--- share a shard with a name assigned after the snapshot: a cost, never a lost wake-up.
+-- does it take the first, without the key: a transaction assigning 64 names or more holds every
+-- key, so assignments beside it may share a shard while others are free, and keep it once it has
+-- rolled back (review 5, A2). A shared shard costs latency, never a wake-up, so an assignment
+-- neither fails nor retries for it. A REPEATABLE READ transaction reads from its snapshot, so it
+-- can still share a shard with a name assigned after the snapshot: a cost, never a lost wake-up.
 --   A SERIALIZABLE transaction assigns by the turn alone: the turn's shard, then the next shard
 -- whose assignment key is free, the first again when none is. It reads no other assignment, so
 -- two such transactions assigning at once don't fail one of them with 40001, which the read of
