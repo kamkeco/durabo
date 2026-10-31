@@ -67,7 +67,9 @@ the engine's answer) and `schema_version`.
   tried again after a back-off, up to 20 in a row. Anything else raises `MigrationError`, naming
   the call or the step, its SQLSTATE and message; the next run resumes where this one stopped.
 - An install from before migrations, or a partial or damaged one, is refused, saying what to do.
-  Once migrated, a database that doesn't speak this SDK's protocol raises `ProtocolMismatch`.
+  Once migrated, a database that doesn't speak this SDK's protocol raises `ProtocolMismatch`. A
+  worker that meets one on any connection of its own (its pool's, the listener's, the renewal
+  connection or a transaction pool's) stops as at shutdown, and `run()` raises it.
 - `--json` prints the result, or the error, as one JSON object.
 
 ## Producers

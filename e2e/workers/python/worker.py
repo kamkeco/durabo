@@ -12,6 +12,7 @@ import logging
 import re
 import signal
 import sys
+import threading
 import time
 from types import FrameType
 from typing import Any
@@ -92,6 +93,42 @@ def _slow_stop_lookup(secs: float) -> None:
     _worker.Worker.fetch = slow  # type: ignore[method-assign]
 
 
+def _name_renewal(name: str) -> None:
+    """The keeper's renewal connection, opened in its ripresa-renewer thread, gets application_name
+    ``name``: a test's database can then tell it from the pool's, which shares its DSN."""
+    connect = psycopg.connect
+
+    def named(*args: Any, **kwargs: Any) -> Any:
+        if threading.current_thread().name == "ripresa-renewer":
+            kwargs["application_name"] = name
+        return connect(*args, **kwargs)
+
+    psycopg.connect = named  # type: ignore[assignment]
+
+
+def _name_transactions(name: str) -> None:
+    """The transaction pools' connections (transactional steps without a connection of their own,
+    and every probe) get application_name ``name``."""
+    from psycopg_pool import AsyncConnectionPool, ConnectionPool
+    from ripresa import _worker
+
+    def named(kwargs: dict[str, Any]) -> dict[str, Any]:
+        if str(kwargs.get("name", "")).startswith("ripresa-transactions"):
+            kwargs["kwargs"] = {**kwargs.get("kwargs", {}), "application_name": name}
+        return kwargs
+
+    class _Async(AsyncConnectionPool):  # type: ignore[type-arg]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **named(kwargs))
+
+    class _Sync(ConnectionPool):  # type: ignore[type-arg]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **named(kwargs))
+
+    _worker.AsyncConnectionPool = _Async  # type: ignore[misc]
+    _worker.ConnectionPool = _Sync  # type: ignore[misc]
+
+
 def main() -> None:
     signal.signal(signal.SIGUSR1, _report_cpu)
     parser = argparse.ArgumentParser()
@@ -115,8 +152,14 @@ def main() -> None:
     parser.add_argument(
         "--slow-stop-lookup", type=float, default=None, help="old backends' lookups fail, at stop slowly"
     )
+    parser.add_argument("--renewal-name", default=None, help="the renewal connection's application_name")
+    parser.add_argument("--transactions-name", default=None, help="the transaction pools' application_name")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.renewal_name is not None:
+        _name_renewal(args.renewal_name)
+    if args.transactions_name is not None:
+        _name_transactions(args.transactions_name)
     if args.slow_stop_lookup is not None:
         _slow_stop_lookup(args.slow_stop_lookup)
     if args.pooled_pid is not None:

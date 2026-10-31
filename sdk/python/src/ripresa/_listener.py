@@ -39,7 +39,7 @@ from psycopg.types.json import Jsonb
 from ._conn import PROTOCOL, READ_COMMITTED, log
 from ._dberrors import no_answer_code
 from ._failure import describe
-from ._hello import CLIENT, HELLO
+from ._hello import CLIENT, HELLO, mismatch
 from ._sql import (
     BACKEND_SEEN,
     END_BACKEND,
@@ -213,7 +213,9 @@ class Listener:
     async def connect(self) -> bool:
         """Step 1: opens the listener, notes its backend's PID and start time, LISTENs on every
         channel and on its ping channel, and clears every key, flag and back-off. The owed handovers
-        stay. Then the worker claims everything."""
+        stay. Then the worker claims everything. A ``hello`` the database refuses (``RP002``) raises
+        ``ProtocolMismatch``, the session dropped, and the worker stops: no reconnecting, no polling
+        on (PY11-B2)."""
         try:
             # Each host of the DSN gets its connect timeout (5 s); this bounds them all.
             conn = await asyncio.wait_for(psycopg.AsyncConnection.connect(self.dsn, **self.kwargs), CALL_TIMEOUT * 4)
@@ -238,6 +240,9 @@ class Listener:
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
         except Exception as exc:  # noqa: BLE001 - nothing was armed yet: drop it and try again later
             await self._drop()
+            refused = mismatch(exc)
+            if refused is not None:
+                raise refused from None
             self._retry_connect(f"the listener couldn't start ({describe(exc)})")
             return False
         self._resume()

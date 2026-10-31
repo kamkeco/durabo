@@ -55,6 +55,7 @@ from ._errors import (
     ControlFlow,
     LeaseLost,
     Nondeterminism,
+    ProtocolMismatch,
     Quarantined,
     RipresaError,
     StepError,
@@ -121,6 +122,10 @@ class Runtime(Protocol):
     def sync_transaction_pool(self) -> ConnectionPool[psycopg.Connection[Any]]: ...
 
     async def engine_database(self) -> EngineDatabase: ...
+
+    def refused(self, exc: ProtocolMismatch, where: str) -> None:
+        """The database refused this SDK's protocol on a connection of the worker's own: the worker
+        stops, as at shutdown. Thread-safe."""
 
 
 @dataclass(frozen=True)

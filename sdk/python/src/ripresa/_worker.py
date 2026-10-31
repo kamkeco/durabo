@@ -188,6 +188,7 @@ class Worker:
         self._running: dict[uuid.UUID, _Slot] = {}
         self._stopping = False
         self._forced = False
+        self._refusal: ProtocolMismatch | None = None  # the protocol refusal that stopped the worker
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
         self._force: asyncio.Event | None = None
@@ -245,8 +246,9 @@ class Worker:
                     "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
             await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
             self._keeper = Keeper(
-                self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler
-            )
+                self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
+                on_refused=lambda exc: self.refused(exc, "the renewal connection"),
+            )  # fmt: skip
             self._keeper.start()
             if self.handle_signals and threading.current_thread() is threading.main_thread():
                 for sig in (signal.SIGTERM, signal.SIGINT):
@@ -274,6 +276,8 @@ class Worker:
                 with contextlib.suppress(AttributeError):
                     setattr(loop, "_default_executor", previous_executor)  # noqa: B010 - asyncio has no other way back
                 default_executor.shutdown(wait=False)
+        if self._refusal is not None:
+            raise self._refusal  # a refusal on another connection than the pool's stopped it: run() says so
 
     # -- database ------------------------------------------------------------------------------
 
@@ -288,9 +292,41 @@ class Worker:
         try:
             await greet(conn)
         except ProtocolMismatch as exc:
-            if self._wake is not None and not self._stopping:
-                wlog.error("%s; the worker stops", exc)
-                self._request_stop()
+            self.refused(exc, "the worker's pool")
+            raise
+
+    def refused(self, exc: ProtocolMismatch, where: str) -> None:
+        """The database refused this SDK's protocol (``RP002``) on ``where``, a connection of the
+        worker's own: its pool's, the listener's, the renewal connection or a transaction pool's.
+        Whichever it was, the worker stops as at shutdown (PYA-B1; PY11-B2), and ``run()`` raises it.
+        Thread-safe: the keeper's thread and sync handlers' steps call it too."""
+        loop = self._loop
+        if loop is None:
+            return
+        try:
+            here = asyncio.get_running_loop() is loop
+        except RuntimeError:
+            here = False
+        if here:
+            self._stop_refused(exc, where)
+            return
+        with contextlib.suppress(RuntimeError):  # the loop is closed: the worker has stopped
+            loop.call_soon_threadsafe(self._stop_refused, exc, where)
+
+    def _stop_refused(self, exc: ProtocolMismatch, where: str) -> None:
+        if self._refusal is None:
+            self._refusal = exc
+        if self._wake is not None and not self._stopping:
+            wlog.error("%s; the worker stops (%s)", exc, where)
+            self._request_stop()
+
+    async def _listen(self, lst: Listener) -> bool:
+        """Step 1, ``lst.connect()``: a database that refuses this SDK's protocol on the listener's
+        session stops the worker, as on any other connection of its own (PY11-B2)."""
+        try:
+            return await lst.connect()
+        except ProtocolMismatch as exc:
+            self.refused(exc, "the listener's connection")
             raise
 
     async def fetch(
@@ -454,7 +490,7 @@ class Worker:
         the loop polls, and connects again meanwhile (step 8)."""
         assert self._wake is not None
         if await lst.resolve(self.queues):
-            await lst.connect()  # step 1
+            await self._listen(lst)  # step 1
         todo: set[str] | None = None  # the shards to claim now; None claims every one, back-offs included
         after_work: set[str] = set()  # claimed right after a 'work' answer: nothing found backs off
         # The give-up back-off, per shard (section 7, Claims; STATUS, "Section 7, both reviews of wake
@@ -479,7 +515,7 @@ class Worker:
             if lst.lost is not None:
                 await lst.lose(lst.lost, "its connection")
             reconnect = lst.conn is None and not lst.disabled and time.monotonic() >= lst.reconnect_at
-            if reconnect and (lst.shards or await lst.resolve(self.queues)) and await lst.connect():
+            if reconnect and (lst.shards or await lst.resolve(self.queues)) and await self._listen(lst):
                 todo = everything()  # step 1
             free = self.concurrency - len(self._running)
             if free <= 0:

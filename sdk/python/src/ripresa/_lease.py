@@ -61,6 +61,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from ._conn import log
+from ._errors import ProtocolMismatch
 from ._failure import describe
 from ._hello import greet_sync
 from ._sql import RENEW
@@ -388,6 +389,7 @@ class Keeper:
         lease_ms: int,
         on_abort: Callable[[Lease], None],
         stuck_handler: StuckHandler = "exit",
+        on_refused: Callable[[ProtocolMismatch], None] | None = None,
     ) -> None:
         self._conninfo = conninfo
         self._kwargs = connect_kwargs
@@ -396,6 +398,7 @@ class Keeper:
         self._interval = lease_ms / 3000
         self._call_timeout = self._interval * 0.9
         self._on_abort = on_abort
+        self._on_refused = on_refused  # hello refused on the renewal connection: the worker stops (PY11-B2)
         self._stuck_handler = stuck_handler
         self._leases: dict[tuple[uuid.UUID, int], Lease] = {}
         self._lock = threading.Lock()
@@ -473,6 +476,8 @@ class Keeper:
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
+                if isinstance(exc, ProtocolMismatch) and self._on_refused is not None:
+                    self._on_refused(exc)  # thread-safe: the worker stops, as at shutdown
                 failures += 1
                 Lease.log_all(
                     leases, logging.WARNING, "lease renewal failed (attempt %d): %s; reconnecting", failures,

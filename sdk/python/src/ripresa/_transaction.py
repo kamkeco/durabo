@@ -61,7 +61,15 @@ from psycopg_pool import PoolTimeout
 
 from ._codec import JSON, encode
 from ._dberrors import TRANSIENT_RETRIES, answerless, backoff, db_message, transient, value_profile_error
-from ._errors import Quarantined, RipresaError, StepTimeout, TransactionEnded, ValueProfileError, WrongDatabase
+from ._errors import (
+    ProtocolMismatch,
+    Quarantined,
+    RipresaError,
+    StepTimeout,
+    TransactionEnded,
+    ValueProfileError,
+    WrongDatabase,
+)
 from ._failure import describe
 from ._hello import greet, greet_sync
 from ._sql import CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
@@ -455,6 +463,25 @@ async def _probed(run: Run, seq: int, name: str, row: dict[str, Any] | None) -> 
     return await refused(run, seq, name, _Refused(status, row.get("value") if row else None))
 
 
+async def _greet(run: Run, conn: Any) -> None:
+    """``hello`` on a connection of the worker's transaction pools, a probe's included (PYA-B1): a
+    database that refuses this SDK's protocol there stops the worker, as on its pool (PY11-B2)."""
+    try:
+        await greet(conn)
+    except ProtocolMismatch as exc:
+        run.rt.refused(exc, "a transaction pool's connection")
+        raise
+
+
+def _greet_sync(run: Run, conn: Any) -> None:
+    """``_greet`` for the sync pool, in a sync handler's thread."""
+    try:
+        greet_sync(conn)
+    except ProtocolMismatch as exc:
+        run.rt.refused(exc, "a transaction pool's connection")
+        raise
+
+
 def _gave_up(run: Run, name: str, exc: BaseException) -> NoReturn:
     run.abandon(
         f"the COMMIT of transactional step {name!r} failed with no answer, and so did the call that asks whether"
@@ -482,14 +509,14 @@ async def probe(run: Run, seq: int, name: str, plain: JSON) -> JSON | None:
             stale += 1
             if stale > pool.max_size:
                 _gave_up(run, name, broken.__cause__ or broken)
-        except (psycopg.Error, PoolTimeout) as exc:
+        except (psycopg.Error, PoolTimeout, ProtocolMismatch) as exc:
             _gave_up(run, name, exc)
 
 
 async def _probe(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[str, Any] | None:
     begun = False
     try:
-        await greet(conn)  # hello first on the pool's connections (PYA-B1)
+        await _greet(run, conn)  # hello first on the pool's connections (PYA-B1)
         async with _begun_at(conn, IsolationLevel.READ_COMMITTED), conn.transaction(force_rollback=True):
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)
@@ -614,7 +641,7 @@ async def _attempt(
     stored: JSON = None  # set before the transaction commits
     try:
         if owned:
-            await greet(conn)  # hello first on the pool's connections; a lent one's is in _check (PYA-B1)
+            await _greet(run, conn)  # hello first on the pool's connections; a lent one's is in _check (PYA-B1)
         async with _Hold(run, name, conn, level, owned) as hold:  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             await cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
@@ -740,7 +767,7 @@ def _attempt_sync(
     stored: JSON = None  # set before the transaction commits
     try:
         if owned:
-            greet_sync(conn)
+            _greet_sync(run, conn)
         with _HoldSync(run, name, conn, level, owned) as hold:  # BEGIN ISOLATION LEVEL <the step's>
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)  # the transaction's id, before the step's code runs
@@ -787,14 +814,14 @@ def probe_sync(run: Run, call: Callable[[Coroutine[Any, Any, Any]], Any], seq: i
             stale += 1
             if stale > pool.max_size:
                 _gave_up(run, name, broken.__cause__ or broken)
-        except (psycopg.Error, PoolTimeout) as exc:
+        except (psycopg.Error, PoolTimeout, ProtocolMismatch) as exc:
             _gave_up(run, name, exc)
 
 
 def _probe_sync(run: Run, seq: int, name: str, plain: JSON, conn: Any) -> dict[str, Any] | None:
     begun = False
     try:
-        greet_sync(conn)
+        _greet_sync(run, conn)
         with _begun_at_sync(conn, IsolationLevel.READ_COMMITTED), conn.transaction(force_rollback=True):
             cur = conn.cursor(row_factory=dict_row)
             cur.execute(CURRENT_XACT)
