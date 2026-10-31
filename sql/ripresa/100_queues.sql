@@ -158,6 +158,21 @@ end $$;
 -- Creates or configures a queue. Options that aren't given keep their current value, or the
 -- default for a new queue. The flow-control options (contract: "Flow control (E09)") take JSON null to remove
 -- a limit; their changes apply at once, to every key limit the queue has made.
+--
+-- Isolation (contract section 3, "Snapshots"). max_running_per_key and keep_slots_per_key are
+-- copied into the limit a key's first claim makes (flow_new_key, 755_flow_claim.sql), so a change
+-- to either must reach key limits that claims may be inserting meanwhile. put_queue takes the
+-- queue's flow lock exclusively, which waits for every claim creating one and keeps out the next
+-- until put_queue commits, and then reads the queue's key limits in a new statement: under READ
+-- COMMITTED that statement sees every limit made by a claim it waited for. Under REPEATABLE READ or
+-- SERIALIZABLE it reads the transaction's snapshot, which may predate them, and no lock refreshes
+-- a snapshot: such a key would keep the old settings. So a change to either setting (set, changed
+-- or removed, on a new queue or an existing one) raises 25000 there, before anything changes; the
+-- engine never downgrades an application's transaction. Every other setting reaches only rows no
+-- one else inserts: the queue's row, which every put_queue writes, so one whose snapshot predates
+-- another's commit raises 40001 at its lock, the queue's own limit and its tokens, which only
+-- put_queue makes and resizes by a difference, and flow_establish's row, which only put_queue
+-- inserts. Those are allowed at every level, and calls read them as committed when they start.
 create function ripresa_v1.put_queue(p_name text, p_options jsonb default '{}')
 returns table (
   name text, paused boolean, retention_ms bigint, default_max_attempts int,
@@ -181,6 +196,7 @@ declare
   v_keep_key boolean;
   v_old ripresa.queues;
   v_new ripresa.queues;
+  v_changes text[];
 begin
   perform ripresa.check_name('name', p_name);
   v_opts := ripresa.check_options('options', p_options,
@@ -216,6 +232,28 @@ begin
   v := ripresa.opt(v_opts, 'default_lease_ms');
   if v is not null then
     v_lease := ripresa.json_int('options.default_lease_ms', v, 1000, 3600000);
+  end if;
+  -- The per-key settings change from the queue as this transaction sees it (none: the defaults).
+  -- Seen from a snapshot another put_queue has changed since, the call raises 40001 at the row's
+  -- lock below whatever this decides, so the comparison is with the queue as committed.
+  if current_setting('transaction_isolation') in ('repeatable read', 'serializable') then
+    select * into v_old from ripresa.queues as q where q.name = p_name;
+    if v_old.max_running_per_key is distinct from
+       ripresa.limit_option(v_opts, 'max_running_per_key', v_old.max_running_per_key, 1, 1000) then
+      v_changes := v_changes || 'max_running_per_key'::text;
+    end if;
+    if coalesce(v_old.keep_slots_per_key, false) <> coalesce(v_keep_key, v_old.keep_slots_per_key, false) then
+      v_changes := v_changes || 'keep_slots_per_key'::text;
+    end if;
+    if v_changes is not null then
+      raise exception 'put_queue: changing % must run at READ COMMITTED, not %', array_to_string(v_changes, ' and '),
+          upper(current_setting('transaction_isolation'))
+        using errcode = 'invalid_transaction_state',
+          detail = format('Queue %s copies the setting into the limit each concurrency key''s first claim makes, '
+            'and only under READ COMMITTED does put_queue see the limits made by claims that commit while it '
+            'waits for them.', p_name),
+          hint = 'Run this put_queue in its own READ COMMITTED transaction; the other settings may change at any level.';
+    end if;
   end if;
 
   insert into ripresa.queues as q (name, created_at, updated_at) values (p_name, v_now, v_now)

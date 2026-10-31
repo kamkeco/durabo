@@ -249,6 +249,8 @@ begin
   end if;
   if (p_old.max_running_per_key, p_old.keep_slots_per_key)
      is distinct from (p_new.max_running_per_key, p_new.keep_slots_per_key) then
+    -- Only under READ COMMITTED (put_queue refuses the change otherwise): this statement, after
+    -- the lock, sees every key limit made by a claim the lock waited for.
     for v_key in select k.key from ripresa.flow_keys as k where k.queue = p_new.name and k.key is not null
                  order by k.key loop
       perform ripresa.flow_set_limit(p_new.name, v_key, p_new.max_running_per_key, p_new.keep_slots_per_key, p_now);

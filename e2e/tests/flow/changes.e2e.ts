@@ -8,10 +8,13 @@ import { enqueueKeyed, i7Violations, keyUse, lease, states } from './helpers.ts'
 
 import type { TestDb } from '../../fixtures/index.ts';
 
-/** A put_queue that sets `options` in a transaction left open, as an operator's slow change would. */
+/**
+ * A put_queue that sets `options` in a transaction left open, as an operator's slow change would: at
+ * READ COMMITTED, the only level put_queue changes the per-key settings at.
+ */
 async function heldPutQueue(db: TestDb, options: Record<string, unknown>, queue = 'q'): Promise<{ commit: () => Promise<void> }> {
   const admin = await Engine.open(db);
-  await admin.client.query('begin');
+  await admin.client.query('begin isolation level read committed');
   await admin.putQueue(queue, options);
   return { commit: async () => void (await admin.client.query('commit')) };
 }

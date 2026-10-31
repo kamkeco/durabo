@@ -18,10 +18,12 @@ const PAIRS: [string, string][] = [
   ['serializable', 'read committed'],
   ['serializable', 'serializable'],
 ];
+/** The pairs for a change of the per-key settings, which put_queue makes at READ COMMITTED only. */
+const KEY_PAIRS = PAIRS.filter(([, levelB]) => levelB === 'read committed');
 
 const KINDS = [
-  { kind: 'queue', limit: 'max_running', keep: 'keep_slots' },
-  { kind: 'key', limit: 'max_running_per_key', keep: 'keep_slots_per_key' },
+  { kind: 'queue', limit: 'max_running', keep: 'keep_slots', pairs: PAIRS },
+  { kind: 'key', limit: 'max_running_per_key', keep: 'keep_slots_per_key', pairs: KEY_PAIRS },
 ] as const;
 
 /** The SQLSTATE `run` raised, or 'ok'. */
@@ -61,14 +63,14 @@ async function staleThenRetried<T>(
 }
 
 test.describe('flow decisions and snapshots', () => {
-  for (const { kind, limit } of KINDS) {
+  for (const { kind, limit, pairs } of KINDS) {
     test(`${kind} limit: a free and a claim in one transaction whose snapshot predates a lowering grant nothing over it`, async ({ db }) => {
       const a = await Engine.open(db);
       const admin = await Engine.open(db);
       const seen: Record<string, unknown> = {};
       const want: Record<string, unknown> = {};
       let n = 0;
-      for (const [levelA, levelB] of PAIRS) {
+      for (const [levelA, levelB] of pairs) {
         const queue = `q${++n}`;
         await a.putQueue(queue, { [limit]: 3 });
         await enqueueKeyed(a, 3, 'k', queue);
@@ -106,7 +108,7 @@ test.describe('flow decisions and snapshots', () => {
       const seen: Record<string, unknown> = {};
       const want: Record<string, unknown> = {};
       let n = 0;
-      for (const [levelA, levelB] of PAIRS) {
+      for (const [levelA, levelB] of pairs) {
         await a.advance(60_000);
         const queue = `d${++n}`;
         await a.putQueue(queue, { [limit]: 3, [kind === 'queue' ? 'keep_slots' : 'keep_slots_per_key']: true });
@@ -152,7 +154,7 @@ test.describe('flow decisions and snapshots', () => {
         const a = await Engine.open(db);
         const admin = await Engine.open(db);
         let n = 0;
-        for (const [levelA, levelB] of PAIRS) {
+        for (const [levelA, levelB] of pairs) {
           for (const levelC of ['read committed', 'repeatable read']) {
             const queue = `s${++n}`;
             await a.putQueue(queue, { [limit]: 3, [kind === 'queue' ? 'keep_slots' : 'keep_slots_per_key']: keep });
@@ -215,6 +217,9 @@ test.describe('flow decisions and snapshots', () => {
   test("a put_queue whose snapshot predates a key's limit a claim made changes that limit too", async ({ db }) => {
     // put_queue changes every key limit it sees; one a claim made after put_queue's snapshot, and
     // before put_queue got the queue's flow lock, it couldn't see, and left at the old settings.
+    // Under READ COMMITTED its statement after the lock sees the limit. Under REPEATABLE READ and
+    // SERIALIZABLE nothing would, so put_queue refuses the change there (25000) and changes
+    // nothing, and the change made again at READ COMMITTED, as SDKs make it, reaches the limit.
     const admin = await Engine.open(db);
     const worker = await Engine.open(db);
     const seen: Record<string, unknown> = {};
@@ -224,20 +229,28 @@ test.describe('flow decisions and snapshots', () => {
       const queue = `p${++n}`;
       await admin.putQueue(queue, { max_running_per_key: 3 });
       await enqueueKeyed(admin, 3, 'k', queue);
-      const { first } = await staleThenRetried(
-        admin,
-        level,
-        async () => {
-          // A worker's claim makes key k's limit, with the settings before the change.
-          await worker.query('begin isolation level read committed');
-          expect(await worker.claim(queue, { limit: 1, leaseMs: 3_600_000 })).toHaveLength(1);
-          await worker.query('commit');
-        },
-        () => admin.putQueue(queue, { max_running_per_key: 1 }),
-      );
+      await admin.query(`begin isolation level ${level}`);
+      await admin.query('select 1'); // the administrator's snapshot
+      // A worker's claim makes key k's limit, with the settings before the change.
+      await worker.query('begin isolation level read committed');
+      expect(await worker.claim(queue, { limit: 1, leaseMs: 3_600_000 })).toHaveLength(1);
+      await worker.query('commit');
+      const first = await attempt(() => admin.putQueue(queue, { max_running_per_key: 1 }));
+      await admin.query(first === 'ok' ? 'commit' : 'rollback');
+      const keyMaxAfterFirst = (await keyUse(admin, 'k', queue)).max;
+      // Refused: the same change in a READ COMMITTED transaction of its own (Engine.putQueue).
+      if (first !== 'ok') await admin.putQueue(queue, { max_running_per_key: 1 });
       const more = (await worker.claim(queue, { limit: 10, leaseMs: 3_600_000 })).filter((r) => r.task_id !== null).length;
-      seen[level] = { first, more, ...(await keyUse(admin, 'k', queue)) };
-      want[level] = { first: level === 'read committed' ? 'ok' : '40001', more: 0, inUse: 1, held: 2, owed: 0, max: 1 };
+      seen[level] = { first, keyMaxAfterFirst, more, ...(await keyUse(admin, 'k', queue)) };
+      want[level] = {
+        first: level === 'read committed' ? 'ok' : '25000',
+        keyMaxAfterFirst: level === 'read committed' ? 1 : 3,
+        more: 0,
+        inUse: 1,
+        held: 2,
+        owed: 0,
+        max: 1,
+      };
     }
     expect(seen).toEqual(want);
   });
@@ -248,7 +261,7 @@ test.describe('flow decisions and snapshots', () => {
     const seen: Record<string, unknown> = {};
     const want: Record<string, unknown> = {};
     let n = 0;
-    for (const [levelA, levelB] of PAIRS) {
+    for (const [levelA, levelB] of KEY_PAIRS) {
       const queue = `k${++n}`;
       // No limit for key k yet: its first claim makes it, from the queue's settings.
       await a.putQueue(queue, { max_running_per_key: 3 });
