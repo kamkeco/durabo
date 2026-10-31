@@ -435,4 +435,5 @@ uv sync                      # Python 3.13
 uv run mypy && uv run pyright   # strict, on src/ and examples/
 uv run ruff check && uv run ruff format --check
 scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests, 3.10 included
+RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # the same on another CPython, as CI runs 3.10 to 3.14
 ```

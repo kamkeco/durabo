@@ -15,7 +15,10 @@ import type { ProcessFixture } from './processes.ts';
 
 const SDK_DIR = join(REPO_ROOT, 'sdk', 'python');
 const SCRIPTS_DIR = join(REPO_ROOT, 'e2e', 'workers', 'python');
-const DEFAULT_PYTHON = '3.13';
+// RIPRESA_PYTHON runs the scripts on another CPython version: CI's e2e matrix runs tests/sdk-python
+// on each version the SDK lists (sdk/python/pyproject.toml's classifiers).
+const DEFAULT_PYTHON = process.env.RIPRESA_PYTHON || '3.13';
+const SDK_VENV_PYTHON = '3.13'; // the version of the SDK's own virtualenv, sdk/python/.venv
 
 const interpreters = new Map<string, string>();
 
@@ -27,7 +30,7 @@ const interpreters = new Map<string, string>();
 function interpreter(version = DEFAULT_PYTHON): string {
   const known = interpreters.get(version);
   if (known !== undefined) return known;
-  const venv = version === DEFAULT_PYTHON ? join(SDK_DIR, '.venv') : join(REPO_ROOT, 'e2e', '.e2e', `python-${version}`);
+  const venv = version === SDK_VENV_PYTHON ? join(SDK_DIR, '.venv') : join(REPO_ROOT, 'e2e', '.e2e', `python-${version}`);
   execFileSync(process.env.RIPRESA_UV ?? 'uv', ['sync', '--quiet', '--python', version], {
     cwd: SDK_DIR,
     stdio: 'pipe',
@@ -42,7 +45,7 @@ export interface PythonOptions {
   /** The process name in `procs` and in the logs. */
   readonly name?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  /** The Python version, `3.13` by default; `3.10` is the oldest the SDK supports. */
+  /** The Python version, `3.13` by default (or `RIPRESA_PYTHON`); `3.10` is the oldest the SDK supports. */
   readonly python?: string;
 }
 
