@@ -60,7 +60,7 @@ from psycopg.types.json import Jsonb
 from psycopg_pool import PoolTimeout
 
 from ._codec import JSON, encode
-from ._dberrors import TRANSIENT_RETRIES, backoff, db_message, transient, value_profile_error
+from ._dberrors import TRANSIENT_RETRIES, answerless, backoff, db_message, transient, value_profile_error
 from ._errors import Quarantined, RipresaError, StepTimeout, TransactionEnded, ValueProfileError, WrongDatabase
 from ._failure import describe
 from ._hello import greet, greet_sync
@@ -642,7 +642,7 @@ async def _attempt(
             committing = True
         return stored
     except psycopg.Error as exc:
-        if committing and (exc.sqlstate is None or conn.broken):
+        if committing and (answerless(exc) or conn.broken):  # rule 5: no answer, whatever the class says
             raise _InDoubt(plain) from exc
         if not begun and conn.broken:
             raise _Stale() from exc
@@ -765,7 +765,7 @@ def _attempt_sync(
             committing = True
         return stored
     except psycopg.Error as exc:
-        if committing and (exc.sqlstate is None or conn.broken):
+        if committing and (answerless(exc) or conn.broken):  # rule 5: no answer, whatever the class says
             raise _InDoubt(plain) from exc
         if not begun and conn.broken:
             raise _Stale() from exc

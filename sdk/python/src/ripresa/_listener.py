@@ -37,6 +37,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from ._conn import PROTOCOL, log
+from ._dberrors import no_answer_code
 from ._failure import describe
 from ._hello import CLIENT, HELLO
 from ._sql import (
@@ -197,8 +198,7 @@ class Listener:
         """Whether a call's error is a refusal, an answer (step 8): an SQLSTATE outside classes 58
         (system error) and XX (internal error), which count as no answer whatever their severity
         (STATUS, "Session-ending errors by class"), on a session that goes on (not broken)."""
-        code = exc.sqlstate
-        return code is not None and code[:2] not in ("58", "XX") and self.conn is not None and not self.conn.broken
+        return not no_answer_code(exc.sqlstate) and self.conn is not None and not self.conn.broken
 
     def holding(self) -> list[str]:
         return [c for c, s in self.shards.items() if s.key is not None]

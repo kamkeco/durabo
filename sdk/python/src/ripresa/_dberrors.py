@@ -118,19 +118,29 @@ def earlier_unanswered(exc: BaseException) -> BaseException | None:
     return found if isinstance(found, BaseException) else None
 
 
+def no_answer_code(sqlstate: str | None) -> bool:
+    """Whether an engine call's error code alone makes it no answer, whatever its severity: none at
+    all, or one of class ``58`` (system error) or ``XX`` (internal error), which a ``PANIC`` almost
+    always carries (core contract, section 6, item 19 (a); STATUS, "Session-ending errors by
+    class"). The listener's ``wake_*`` calls are judged so too (section 7, step 8)."""
+    return sqlstate is None or sqlstate[:2] in ("58", "XX")
+
+
 def answerless(exc: BaseException) -> bool:
     """Whether an engine call that failed with ``exc``, past the SDK's retries, failed without an
     answer, so it may still have done what it was asked (core contract, section 6, item 19 (a)): no
     connection to send it on (``PoolTimeout``), an error without an SQLSTATE (a lost connection,
-    psycopg's own), or one that ended the session (severity ``FATAL`` or ``PANIC``: a server process
-    can be ended after its statement committed, before the answer is sent); and any error at all of
-    a call one of whose earlier tries failed so (``unanswered``). Any other error with an SQLSTATE
-    rolled the call back on a session that goes on: a definite refusal, which wrote nothing."""
+    psycopg's own) or with one of class ``58`` or ``XX``, whatever its severity, or one that ended
+    the session (severity ``FATAL`` or ``PANIC``, the server's own word for it, not the localized
+    one: a server process can be ended after its statement committed, before the answer is sent);
+    and any error at all of a call one of whose earlier tries failed so (``unanswered``). Any other
+    error with an SQLSTATE rolled the call back on a session that goes on: a definite refusal,
+    which wrote nothing."""
     if earlier_unanswered(exc) is not None or isinstance(exc, PoolTimeout):
         return True
     if not isinstance(exc, psycopg.Error):
         return False
-    if exc.sqlstate is None:
+    if no_answer_code(exc.sqlstate):
         return True
     try:
         severity = exc.diag.severity_nonlocalized or exc.diag.severity
