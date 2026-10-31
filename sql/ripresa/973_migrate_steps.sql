@@ -148,6 +148,7 @@ declare
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
+  perform ripresa.migration_fresh_check('migrate_next');
   loop
     select * into s from ripresa.migration_steps as x where x.done_at is null order by x.version, x.step limit 1 for update;
     if not found then
