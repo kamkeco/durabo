@@ -124,18 +124,30 @@ test.describe('retention', () => {
     expect(await left(held)).toBe(false);
   });
 
-  test('queues cost nothing: with nothing expired, a pass is one probe of the first expiry, however many queues hold finished tasks (E17)', async ({ db, invariants }) => {
+  test('queues cost nothing: with nothing expired, a warm pass is one probe of the first expiry, however many queues hold finished tasks (E17)', async ({ db, invariants }) => {
     invariants.optOut('inserts its finished tasks directly, without the attempts the engine would write', ['I5']);
     const e = await Engine.open(db);
+    const s = await db.session();
+    await s.query(`set ripresa.fake_now = ${lit('2030-01-01T00:00:00.000Z')}`);
+    // Each measurement is of a warm call (review 3, N2). The first tick in a session reads
+    // thousands of catalog buffers, and the first after new statistics re-plans tick's statements
+    // inside itself: so autovacuum is off on the tables the test grows, they are vacuumed and
+    // analyzed after each growth, and ticks that plan and cache what the measured one runs go
+    // before it. A tick that read every queue fails the first bound (shown in round 4's report).
+    await e.query('alter table ripresa.queues set (autovacuum_enabled = off)');
+    await e.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    const warm = async (): Promise<number> => {
+      await s.query('vacuum analyze ripresa.queues, ripresa.tasks');
+      for (let i = 0; i < 6; i++) await s.query('select * from ripresa_v1.tick(null, 1)');
+      return callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+    };
     // 2,000 queues without finished tasks, then 10,000.
     await e.query(`insert into ripresa.queues (name, created_at, updated_at)
                    select 'cold-' || g, ripresa.now(), ripresa.now() from generate_series(1, 2000) as g`);
-    const s = await db.session();
-    await s.query(`set ripresa.fake_now = ${lit('2030-01-01T00:00:00.000Z')}`);
-    const few = await callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+    const few = await warm();
     await s.query(`insert into ripresa.queues (name, created_at, updated_at)
                    select 'cold2-' || g, ripresa.now(), ripresa.now() from generate_series(1, 8000) as g`);
-    const many = await callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+    const many = await warm();
     expect(many - few).toBeLessThanOrEqual(5);
 
     // 1,000 queues, each with a finished task that expires in a day (and a millisecond apart): the
@@ -150,8 +162,9 @@ test.describe('retention', () => {
                      '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms',
                      ripresa.now() + x.g * interval '1 ms' + interval '1 day', '{}'
                    from (select gen_random_uuid() as id, g from generate_series(1, 1000) as g) as x`);
-    const warm = await callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
-    expect(warm - many).toBeLessThanOrEqual(5);
+    const finished = await warm();
+    console.log(`retention: a warm tick reads ${few} buffers over 2,000 queues, ${many} over 10,000, ${finished} with 1,000 finished tasks`);
+    expect(finished - many).toBeLessThanOrEqual(5);
     const last = await e.tick(1);
     expect(last.report.retention).toMatchObject({ more: false, deleted: 0, batches: 0 });
     expect(last.next_due_at?.getTime()).toBe(Date.parse('2030-01-02T00:00:00.001Z'));
