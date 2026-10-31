@@ -275,6 +275,7 @@ declare
   v_history int;
   v_ids uuid[];
   v_items ripresa.tick_item[];
+  v_taken ripresa.tick_item[];
   v_c ripresa.retention_sweep;
   v_recheck timestamptz;
   v_after_at timestamptz;
@@ -288,18 +289,22 @@ begin
     return ripresa.tick_skipped(ripresa.retention_next_due(p_now));
   end if;
   -- First, the rows it deferred that are due again. One that isn't finished any more (resumed) is
-  -- done with; one another transaction holds waits another second.
+  -- done with, and so is one finished again since, whose expire_at, as its lock returns the row
+  -- (rule c), hasn't passed: the sweep meets it again when it does. One another transaction holds
+  -- waits another second.
   v_ids := case when v_clear then '{}' else ripresa.tick_deferred_due(4, p_now, 50) end;
   if cardinality(v_ids) > 0 then
     v_items := array(select row(t.expire_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
                      where t.id = any (v_ids) and t.state in ('succeeded', 'failed', 'cancelled')
                      order by t.id for update skip locked);
     delete from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = any (v_ids)
-      and (select t.id from ripresa.tasks as t
-           where t.id = d.task_id and t.state in ('succeeded', 'failed', 'cancelled')) is null;
+      and ((select t.id from ripresa.tasks as t
+            where t.id = d.task_id and t.state in ('succeeded', 'failed', 'cancelled')) is null
+           or d.task_id = any (array(select i.id from unnest(v_items) as i where i.due > p_now)));
     update ripresa.tick_deferrals as d set until = ripresa.add_ms_saturating(p_now, 1000)
     where d.job = 4 and d.task_id = any (v_ids) and d.until <= p_now
       and d.task_id <> all (array(select i.id from unnest(v_items) as i));
+    v_items := array(select i from unnest(v_items) as i where i.due <= p_now);
     -- Every id due counts a unit: one not taken has its deferral deleted or moved.
     v_history := (v_run.counts ->> 'history')::int;
     v_run := ripresa.retention_batch(v_run, array(select i.id from unnest(v_items) as i), null,
@@ -339,13 +344,18 @@ begin
       v_after_at := (v_items[cardinality(v_items)]).due;
       v_after_id := (v_items[cardinality(v_items)]).id;
       v_moved := true;
-      v_ids := array(select t.id from ripresa.tasks as t
-                     where t.id = any (array(select i.id from unnest(v_items) as i))
-                       and t.state in ('succeeded', 'failed', 'cancelled')
-                     order by t.id for update skip locked);
+      -- Each kept only while its expire_at, as its lock returns the row, has passed (rule c): one
+      -- resumed and finished again since the read above has a later one, and the sweep meets it
+      -- again when that passes.
+      v_taken := array(select row(t.expire_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
+                       where t.id = any (array(select i.id from unnest(v_items) as i))
+                         and t.state in ('succeeded', 'failed', 'cancelled')
+                       order by t.id for update skip locked);
+      v_ids := array(select i.id from unnest(v_taken) as i where i.due <= p_now);
       v_run.locked := v_run.locked + ripresa.tick_defer(4, array(
           select t.id from ripresa.tasks as t
-          where t.id = any (array(select i.id from unnest(v_items) as i)) and t.id <> all (v_ids)),
+          where t.id = any (array(select i.id from unnest(v_items) as i))
+            and t.id <> all (array(select i.id from unnest(v_taken) as i))),
         p_now, 1000, false, 'locked', null, 'task held');
       v_history := (v_run.counts ->> 'history')::int;
       v_run := ripresa.retention_batch(v_run, v_ids, (v_items[1]).due,
