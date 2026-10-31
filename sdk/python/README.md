@@ -53,6 +53,10 @@ the engine's answer) and `schema_version`.
 
 - It runs on a connection of its own, in autocommit, closed on every exit (an error, a deadline, a
   cancellation): that ends the session and releases the migration lock, however far it got.
+- Cancelled (an `asyncio` deadline included), the async `migrate()` cancels the statement in flight
+  and sends no other one, not even a batch's next run. It returns only once its session is closed
+  and its backend gone, terminating the session if it doesn't close within 5 s. Cancelling it again
+  meanwhile doesn't cut that short.
 - `role=` (`--role`): connect as a member of the owner and `SET ROLE` to it.
 - Another session holding the migration lock is waited for, the engine's advice logged, for up to
   `lock_wait` seconds (`--wait`, 60 by default), then `MigrationLockHeld` (with `.advice`).

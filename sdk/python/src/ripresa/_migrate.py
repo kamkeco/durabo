@@ -52,6 +52,11 @@ STEP_RETRYABLE: Final = frozenset({"55P03", "40001", "40P01"})
 """A step's errors after which the loop backs off and goes back to call 5 (call 6)."""
 STEP_RETRIES: Final = 20
 """Such errors in a row before the run gives up; a step reported resets the count."""
+CLOSE_BOUND: Final = 5.0
+"""Seconds a cancelled run has to close its session (its statement in flight cancelled, and no
+other statement sent) before the session is terminated from a connection of its own; also how long
+the cancellation then waits for the session's backend to be gone."""
+_CANCELLED: Final = "the run was cancelled: its session is closed, and the next run resumes"
 
 _LOCK: Final = "select pg_advisory_xact_lock(hashtext('ripresa.migrate'))"
 _STATE: Final = (
@@ -215,14 +220,17 @@ def migration_failed(exc: psycopg.Error) -> BaseException:
     return RipresaError(f"sql/ripresa/{name}: {db_message(exc)}; retried {TRANSIENT_RETRIES} times")
 
 
-def install(conn: psycopg.Connection[Any], directory: Path) -> bool:
+def install(conn: psycopg.Connection[Any], directory: Path, check: Callable[[], None] = lambda: None) -> bool:
     """The install (core contract, section 1), on the migration's session, in one transaction under
     a transaction-level advisory lock that a concurrent install waits for. True when it installed;
-    False when another client installed the engine first. Raises on a partial install."""
+    False when another client installed the engine first. Raises on a partial install. ``check``
+    runs before every statement, each file's included: a cancelled run raises there."""
     files = engine_files(directory)
+    check()
     with conn.transaction():
         cur = conn.cursor(row_factory=dict_row)
         cur.execute(_LOCK)
+        check()
         cur.execute("set local statement_timeout = 0")
         cur.execute(_STATE)
         state = cur.fetchone()
@@ -233,8 +241,10 @@ def install(conn: psycopg.Connection[Any], directory: Path) -> bool:
             records = cur.fetchall()
         if installed(state, records):
             return False
+        check()
         cur.execute("select set_config('ripresa.install_source_hash', %s, true)", (source_hash(files),))
         for name, text in files:
+            check()
             try:
                 cur.execute(text.encode())
             except psycopg.Error as exc:
@@ -293,8 +303,14 @@ class _Loop:
         return MigrationError(f"{call}: {exc.sqlstate}: {_primary(exc)}", sqlstate=exc.sqlstate, call=call)
 
     def stopped(self) -> None:
+        """Raises once the caller gave up on the run: checked before every statement (``execute``,
+        ``rows``), so a cancelled run sends none after it, not even a batch's next run."""
         if self.stop is not None and self.stop.is_set():
-            raise MigrationError("the run was cancelled: its session is closed, and the next run resumes")
+            raise MigrationError(_CANCELLED)
+
+    def execute(self, query: Any, params: Sequence[Any] | None = None) -> psycopg.Cursor[Any]:
+        self.stopped()
+        return self.conn.execute(query, params)
 
     def sleep(self, seconds: float) -> None:
         if self.stop is not None:
@@ -482,8 +498,8 @@ class _Loop:
     def step(
         self, version: int, step: int, kind: str, phase: str, statement: str, lock_ms: int, statement_ms: int
     ) -> None:
-        """Runs a row of ``migrate_next``; a database error goes to ``failed``, unreported."""
-        conn = self.conn
+        """Runs a row of ``migrate_next``; a database error goes to ``failed``, unreported. Each run
+        of a batch begins with a statement, which checks the stop first."""
         if phase == "run" and kind in ("tx", "batch", "check"):
             while True:
                 answer = self.transactional(version, step, statement, lock_ms, statement_ms)
@@ -491,35 +507,35 @@ class _Loop:
                 if answer != "again":
                     return
         if phase == "run" and kind == "nontx":
-            conn.execute("select ripresa.migrate_started(%s, %s)", (version, step))
+            self.execute("select ripresa.migrate_started(%s, %s)", (version, step))
             report = "select ripresa.migrate_done(%s, %s)"
         elif phase == "cleanup":
             report = "select ripresa.migrate_cleaned(%s, %s)"
         else:
             raise MigrationError(f"migrate_next handed out a step this client doesn't know: {kind}, {phase}")
         self.timeouts_set = True
-        conn.execute(sql.SQL("set lock_timeout = {}").format(sql.Literal(lock_ms)))
-        conn.execute(sql.SQL("set statement_timeout = {}").format(sql.Literal(statement_ms)))
-        conn.execute(statement.encode())  # outside any transaction
+        self.execute(sql.SQL("set lock_timeout = {}").format(sql.Literal(lock_ms)))
+        self.execute(sql.SQL("set statement_timeout = {}").format(sql.Literal(statement_ms)))
+        self.execute(statement.encode())  # outside any transaction
         self.reset_timeouts()
-        row = conn.execute(report, (version, step)).fetchone()
+        row = self.execute(report, (version, step)).fetchone()
         self.reported(StepRun(version, step, kind, phase, str(row[0] if row else None)))
 
     def reset_timeouts(self) -> None:
-        self.conn.execute("reset lock_timeout")
-        self.conn.execute("reset statement_timeout")
+        self.execute("reset lock_timeout")
+        self.execute("reset statement_timeout")
         self.timeouts_set = False
 
     def transactional(self, version: int, step: int, statement: str, lock_ms: int, statement_ms: int) -> str:
         """A tx, batch or check step's run: ``migrate_begin`` first in its transaction, and its report
         in it. A step whose lock blocks writes (``lock_ms`` above 0) sends its statement, its report
         and ``COMMIT`` as one simple query, so it holds the lock across no round trip."""
-        conn = self.conn
-        conn.execute("begin")
-        conn.execute("select ripresa.migrate_begin(%s, %s)", (version, step))
-        conn.execute(sql.SQL("set local lock_timeout = {}").format(sql.Literal(lock_ms)))
-        conn.execute(sql.SQL("set local statement_timeout = {}").format(sql.Literal(statement_ms)))
-        cur = conn.cursor()
+        self.execute("begin")
+        self.execute("select ripresa.migrate_begin(%s, %s)", (version, step))
+        self.execute(sql.SQL("set local lock_timeout = {}").format(sql.Literal(lock_ms)))
+        self.execute(sql.SQL("set local statement_timeout = {}").format(sql.Literal(statement_ms)))
+        cur = self.conn.cursor()
+        self.stopped()
         if lock_ms > 0:
             cur.execute(f"{statement}\n;\nselect ripresa.migrate_done({int(version)}, {int(step)});\ncommit".encode())
             results: list[list[tuple[Any, ...]] | None] = []
@@ -533,25 +549,26 @@ class _Loop:
         count = cur.rowcount
         while cur.nextset():  # the row count is the last statement's, from its command tag
             count = cur.rowcount
-        row = conn.execute("select ripresa.migrate_done(%s, %s, %s)", (version, step, max(count, 0))).fetchone()
-        conn.execute("commit")
+        row = self.execute("select ripresa.migrate_done(%s, %s, %s)", (version, step, max(count, 0))).fetchone()
+        self.execute("commit")
         return str(row[0] if row else None)
 
     def failed(self, where: str, version: int, step: int, exc: psycopg.Error) -> None:
         """Call 6: ``ROLLBACK`` if a transaction is open, ``RESET`` both timeouts if they were set for
-        the session, and the error recorded with ``migrate_failed``; nothing when the session ended.
-        When this cleanup fails, the run stops naming the step's error, the cleanup's added to it."""
+        the session, and the error recorded with ``migrate_failed``; nothing when the session ended
+        or the run was cancelled (a cancellation is no step's error: ``execute`` raises first). When
+        this cleanup fails, the run stops naming the step's error, the cleanup's added to it."""
         if self.conn.closed or self.conn.broken or exc.sqlstate is None:
             raise self.ended(exc)
         call = "rollback"
         try:
             if self.conn.info.transaction_status != TransactionStatus.IDLE:
-                self.conn.execute("rollback")
+                self.execute("rollback")
             call = "reset"
             if self.timeouts_set:
                 self.reset_timeouts()
             call = "migrate_failed"
-            self.conn.execute(
+            self.execute(
                 "select ripresa.migrate_failed(%s, %s, %s)", (version, step, f"{exc.sqlstate}: {_primary(exc)}")
             ).fetchone()
         except psycopg.Error as cleanup:
@@ -562,14 +579,17 @@ class _Loop:
             ) from None  # fmt: skip
 
 
-def machinery(conn: psycopg.Connection[Any]) -> int | None:
-    """Call 1: the machinery's version, or None when nothing is installed (``3F000``)."""
+def machinery(conn: psycopg.Connection[Any], check: Callable[[], None] = lambda: None) -> int | None:
+    """Call 1: the machinery's version, or None when nothing is installed (``3F000``). ``check`` runs
+    before each of its statements."""
+    check()
     try:
         row = conn.execute("select ripresa.machinery_version()").fetchone()
     except psycopg.Error as exc:
         if exc.sqlstate == "3F000":
             return None
         if exc.sqlstate == "42883":
+            check()
             cur = conn.cursor(row_factory=dict_row)
             state = cur.execute(_STATE).fetchone()
             assert state is not None
@@ -603,27 +623,29 @@ def run(
     """The loop on ``conn``, an autocommit connection of its own, idle, which the caller closes on
     every exit: that ends the session and releases whatever it holds, both advisory keys included.
     ``install_dir`` is where the install files are (None: the package's), read only for a database
-    without Ripresa."""
-    conn.execute("set client_connection_check_interval = '1s'")  # a statement whose client is gone ends
+    without Ripresa. Once ``stop`` is set (an async caller cancelled), the next statement raises
+    instead of starting (``_Loop.stopped``): the setup's, the install's files and every run of a
+    batch alike."""
+    loop = _Loop(conn, bundle, takeover=takeover, lock_wait=lock_wait, stop=stop)
+    loop.execute("set client_connection_check_interval = '1s'")  # a statement whose client is gone ends
     if role is not None:
         try:
-            conn.execute("select set_config('role', %s, false)", (role,))
+            loop.execute("select set_config('role', %s, false)", (role,))
         except psycopg.Error as exc:
             raise MigrationError(
                 f"set role: {exc.sqlstate}: {_primary(exc)}", sqlstate=exc.sqlstate, call="set role"
             ) from None
     fresh = False
-    if machinery(conn) is None:
+    if machinery(conn, loop.stopped) is None:
         if dry_run:
             return MigrateResult(False, False, (), (), None, dry_run=True, plan=(), needs_install=True)
         directory = install_dir or sql_dir()
         try:
-            fresh = call_sync(lambda: install(conn, directory))
+            fresh = call_sync(lambda: install(conn, directory, loop.stopped))
         except psycopg.Error as exc:
             raise migration_failed(exc) from None
-        if machinery(conn) is None:
+        if machinery(conn, loop.stopped) is None:
             raise MigrationError("machinery_version: the install left no schema ripresa", call="machinery_version")
-    loop = _Loop(conn, bundle, takeover=takeover, lock_wait=lock_wait, stop=stop)
     loop.lock()
     if dry_run:
         loop.rows("begin", "begin")
@@ -637,6 +659,7 @@ def run(
     states = loop.load()
     loop.steps()
     version = loop.finish()
+    loop.stopped()
     check_protocol(conn.cursor(row_factory=dict_row).execute(PROTOCOL_RANGE).fetchone())
     return MigrateResult(fresh, adopted, states, tuple(loop.ran), version)
 
@@ -656,41 +679,107 @@ def migrate_dsn(
     """``migrate()``: the loop on a connection of its own, opened for the run in autocommit and closed
     on every exit (a stop, an error, a deadline, a cancellation, ``KeyboardInterrupt``), which ends the
     session and so releases the migration's advisory keys, however far it got (decided after E17's
-    review, S2). ``opened`` hears of the connection, for a caller that may cancel the run."""
+    review, S2). ``opened`` hears of the connection, for a caller that may cancel the run: a run
+    whose ``stop`` is set before it connects never does, and one set later sends no other statement.
+    On an error the connection is closed at once, with no ``ROLLBACK`` first: the session's end
+    rolls back whatever it began."""
     if not 0 <= float(lock_wait) < float("inf"):
         raise RipresaError("lock_wait: a number of seconds, 0 or more")
     text = bundle_text(bundle)
     kwargs = connect_kwargs(dsn, Limits.for_producer(), "ripresa-migrate")
+    if stop is not None and stop.is_set():
+        raise MigrationError(_CANCELLED)
     with psycopg.connect(dsn, autocommit=True, prepare_threshold=None, **kwargs) as conn:
         if opened is not None:
             opened(conn)
-        return run(
-            conn,
-            bundle=text,
-            install_dir=install_dir,
-            takeover=takeover,
-            lock_wait=lock_wait,
-            role=role,
-            dry_run=dry_run,
-            stop=stop,
-        )
+        try:
+            return run(
+                conn,
+                bundle=text,
+                install_dir=install_dir,
+                takeover=takeover,
+                lock_wait=lock_wait,
+                role=role,
+                dry_run=dry_run,
+                stop=stop,
+            )
+        except BaseException:
+            conn.close()
+            raise
 
 
 async def migrate_dsn_async(dsn: str, **options: Any) -> MigrateResult:
-    """``migrate_dsn`` in a thread of the loop's executor. Cancelled, it stops the run (the statement
-    in flight is cancelled, and no other call starts) and returns only once the run's session is
-    closed, so no advisory key outlives the cancellation."""
+    """``migrate_dsn`` in a thread of the loop's executor. Cancelled, a deadline's cancellation
+    included, it stops the run and returns only once nothing of it is left (``_settle``): its thread
+    joined, its session closed (or terminated) and the session's backend gone, so no statement and
+    no advisory key outlives the cancellation. A cancellation repeated meanwhile skips none of it."""
     stop = threading.Event()
-    held: list[psycopg.Connection[Any]] = []
-    call = functools.partial(migrate_dsn, dsn, stop=stop, opened=held.append, **options)
+    held: list[tuple[psycopg.Connection[Any], int]] = []
+
+    def opened(conn: psycopg.Connection[Any]) -> None:
+        held.append((conn, conn.info.backend_pid))
+
+    call = functools.partial(migrate_dsn, dsn, stop=stop, opened=opened, **options)
     future = asyncio.get_running_loop().run_in_executor(None, call)
     try:
         return await asyncio.shield(future)
     except asyncio.CancelledError:
         stop.set()
-        for conn in held:
-            with contextlib.suppress(Exception):
-                conn.cancel_safe()
-        with contextlib.suppress(BaseException):
-            await asyncio.wait_for(asyncio.shield(future), 60.0)
+        settling = asyncio.ensure_future(_settle(future, held, dsn))
+        while not settling.done():
+            try:
+                await asyncio.shield(settling)
+            except asyncio.CancelledError:
+                continue  # cancelled again: the cleanup still runs to its end
+            except Exception as exc:  # noqa: BLE001 - the caller gets its cancellation; the log says the rest
+                mlog.warning("cleaning up after a cancelled migration failed: %s", type(exc).__name__)
         raise
+
+
+async def _settle(
+    future: asyncio.Future[MigrateResult], held: list[tuple[psycopg.Connection[Any], int]], dsn: str
+) -> None:
+    """After a cancellation: the statement in flight is cancelled, and the run's thread, which sends
+    no other statement (``_Loop.stopped``), closes its session. A thread that hasn't within
+    ``CLOSE_BOUND`` (its statement still running: a cancel request lost, say) has its session
+    terminated from a connection of its own, which ends that statement. Then the thread is joined,
+    and the session's backend waited for until it's gone, which releases the advisory keys."""
+    for conn, _ in list(held):
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(conn.cancel_safe, timeout=CLOSE_BOUND)
+    await asyncio.wait({future}, timeout=CLOSE_BOUND)
+    if not future.done():
+        for _, pid in list(held):
+            await _gone(dsn, pid, terminate=True)
+    await asyncio.wait({future})
+    if not future.cancelled():
+        future.exception()  # retrieved: the run's stop, or whatever else it ended with, gives way to the cancellation
+    for _, pid in list(held):
+        await _gone(dsn, pid, terminate=False)
+
+
+async def _gone(dsn: str, pid: int, *, terminate: bool) -> None:
+    """Waits, on a connection of its own, for at most ``CLOSE_BOUND``, until backend ``pid`` (a
+    session of this login) is gone, terminating it first with ``terminate``; logs when it can't."""
+    kwargs: dict[str, Any] = {
+        **connect_kwargs(dsn, Limits.for_producer(), "ripresa-migrate"),
+        "application_name": "ripresa-migrate-cleanup",  # not the session's, whatever the DSN names
+    }
+    deadline = time.monotonic() + CLOSE_BOUND
+    try:
+        async with await psycopg.AsyncConnection.connect(dsn, autocommit=True, **kwargs) as conn:
+            if terminate:
+                mlog.warning(
+                    "the cancelled migration's session %d didn't close within %.0f s: terminating it", pid, CLOSE_BOUND
+                )
+                await conn.execute(
+                    "select pg_terminate_backend(pid) from pg_stat_activity where pid = %s and usename = session_user",
+                    (pid,),
+                )
+            while await (await conn.execute("select 1 from pg_stat_activity where pid = %s", (pid,))).fetchone():
+                if time.monotonic() >= deadline:
+                    mlog.warning("the cancelled migration's session %d is still there after %.0f s", pid, CLOSE_BOUND)
+                    return
+                await asyncio.sleep(0.05)
+    except psycopg.Error as exc:
+        mlog.warning("could not make sure the cancelled migration's session %d ended: %s", pid, db_message(exc))
