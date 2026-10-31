@@ -8,7 +8,10 @@
 -- (b) 40001 and 40P01 are never caught: they abort the tick, and the caller reruns it. Only a row's
 --     own deterministic errors (tick_error_kind 'data') isolate and quarantine it;
 -- (c) a job never waits on a lock: it takes every row it will touch, related rows included, with
---     SKIP LOCKED before changing anything, and skips and reschedules what it can't take;
+--     SKIP LOCKED before changing anything, and skips and reschedules what it can't take. Every
+--     row a unit's transition and its triggers write counts: a lock on a task's row doesn't cover
+--     a row of another table that names it (its wait, its messages), which another transaction
+--     can hold alone;
 -- (d) locked or failing rows never starve the others: they are skipped or deferred, and the job goes
 --     on past them;
 -- (e) a job reports when its next item falls due even when it is skipped;
@@ -203,11 +206,44 @@ begin
   raise warning 'ripresa: tick job % could not process task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
 end $$;
 
+-- Takes, without waiting, the wait rows a transition of p_ids deletes (rule c), besides the task
+-- rows the caller holds: each task's own, which every way out of waiting deletes (the trigger in
+-- 500_waits.sql), and with p_parents its parent's, which a child's final transition resolves when
+-- it satisfies it. A lock on a wait row alone doesn't conflict with its task's row lock, and a
+-- caller's own transaction can hold one, so the task's lock doesn't cover it. Returns the ids whose
+-- waits are all held now, or don't exist, in p_ids' order; the others are left for a later pass.
+-- Each wait is probed by its key (rule g). Nothing else can make a wait for a task whose row the
+-- caller holds: registration holds it too.
+create function ripresa.tick_lock_waits(p_ids uuid[], p_parents boolean) returns uuid[]
+language plpgsql
+as $$
+declare
+  v_ids uuid[];
+begin
+  v_ids := array(
+    select k.id from unnest(p_ids) as k(id)
+    left join lateral (select w.task_id from ripresa.waits as w where w.task_id = k.id offset 0
+                       for update skip locked) as h on true
+    where h.task_id is not null
+       or (select w.task_id from ripresa.waits as w where w.task_id = k.id) is null);
+  if p_parents then
+    v_ids := array(
+      select k.id from unnest(v_ids) as k(id)
+      left join lateral (select t.parent_id from ripresa.tasks as t where t.id = k.id offset 0) as t on true
+      left join lateral (select w.task_id from ripresa.waits as w where w.task_id = t.parent_id offset 0
+                         for update skip locked) as h on true
+      where t.parent_id is null or h.task_id is not null
+         or (select w.task_id from ripresa.waits as w where w.task_id = t.parent_id) is null);
+  end if;
+  return v_ids;
+end $$;
+
 -- Takes, without waiting, the rows a transition of p_ids touches besides the task rows the caller
--- holds (rule c): for running tasks their lease and current attempt, and with p_parents the parent
--- a trigger (E06) writes when a child finishes, child before parent. Returns the ids whose rows are
--- all held now, or don't exist; the others are left for a later pass. Whether a row that isn't held
--- exists is a probe by its key for each id (rule g).
+-- holds (rule c): for running tasks their lease and current attempt, with p_parents the parent a
+-- trigger (E06) writes when a child finishes, child before parent, and the waits it deletes
+-- (tick_lock_waits). Returns the ids whose rows are all held now, or don't exist; the others are
+-- left for a later pass. Whether a row that isn't held exists is a probe by its key for each id
+-- (rule g).
 create function ripresa.tick_lock_related(p_ids uuid[], p_running boolean, p_parents boolean)
 returns uuid[]
 language plpgsql
@@ -242,7 +278,7 @@ begin
                      and (t.parent_id is null or h.id is not null
                           or (select p.id from ripresa.tasks as p where p.id = t.parent_id) is null));
   end if;
-  return v_ids;
+  return ripresa.tick_lock_waits(v_ids, p_parents);
 end $$;
 
 -- Quarantines a row that made a maintenance job fail (T13), from whatever state it's in. The caller

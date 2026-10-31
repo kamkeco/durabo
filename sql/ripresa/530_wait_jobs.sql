@@ -8,8 +8,9 @@
 --     row the job may quarantine; nothing else here opens one (maintenance_error is a plain insert);
 -- (b) every handler re-raises 40001 and 40P01 and whatever tick_error_kind calls fatal;
 -- (c) every row a statement writes is taken SKIP LOCKED first, the parent a cancelled child's
---     trigger writes included (child before parent); what can't be taken is passed over and stays
---     due;
+--     trigger writes included (child before parent), and the waits a transition deletes, its own
+--     and its parent's (tick_lock_waits, 400_tick.sql), which another transaction can hold alone;
+--     what can't be taken is passed over and stays due;
 -- (d) the rows a job set aside (tick_deferrals, job 10 or 11) are passed over by its selectors and
 --     taken first once due again; the cascade examines at most 33 queue entries and 25 abandoned
 --     rows a batch, held or not, and its cursor (cascade_cursor) resumes past them, so held tasks
@@ -106,8 +107,8 @@ end $$;
 -- a batch, admitted by the rows they'll write, 300 at most: three a timeout (the wait, its task,
 -- its checkpoint), a fourth for a child wait's abandoned row, which the cascade expands later
 -- however many children it names, and in the batch of rows it deferred one more each, its
--- deferral's delete (rule f). Waking a task never finishes it, so no parent is written: nothing
--- related to take.
+-- deferral's delete (rule f). Waking a task never finishes it, so no parent is written: the one
+-- related row to take is the wait itself, which a lock on its task doesn't cover (rule c).
 create function ripresa.tick_waits(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -181,8 +182,11 @@ begin
     end if;
     v_pass := v_pass + 1;
     continue when cardinality(v_items) = 0;
-    v_run := ripresa.tick_batch(v_run, array(select i.id from unnest(v_items) as i),
+    -- Their waits too, without waiting (rule c): one another transaction holds stays due, passed
+    -- over until the next tick.
+    v_run := ripresa.tick_batch(v_run, ripresa.tick_lock_waits(array(select i.id from unnest(v_items) as i), false),
       (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
     loop
       v_run := ripresa.tick_next(v_run);
       exit when v_run.lo is null;
@@ -362,9 +366,11 @@ begin
   v_held := array(select p.id from ripresa.tasks as p
                   where p.id = any (array(select t.parent_id from ripresa.tasks as t where t.id = any (v_ids)))
                   order by p.id for no key update skip locked);
-  v_ids := array(select t.id from ripresa.tasks as t
-                 left join lateral (select p.id from ripresa.tasks as p where p.id = t.parent_id offset 0) as p on true
-                 where t.id = any (v_ids) and (p.id is null or p.id = any (v_held)))
+  -- Then the waits their cancellations delete, each task's own and its parent's (tick_lock_waits).
+  v_ids := ripresa.tick_lock_waits(array(
+             select t.id from ripresa.tasks as t
+             left join lateral (select p.id from ripresa.tasks as p where p.id = t.parent_id offset 0) as p on true
+             where t.id = any (v_ids) and (p.id is null or p.id = any (v_held))), true)
            || v_gone;
   o_locked := o_locked - cardinality(v_ids);
   v_ids := array(select k.id from unnest(v_keys) with ordinality as k(id, n) where k.id = any (v_ids) order by k.n);
@@ -728,6 +734,8 @@ declare
   v_ids uuid[];
   v_reasons text[];
   v_alone boolean := false;
+  v_held uuid[];
+  v_set_aside int;
   v_parents ripresa.tick_item[];
   v_ab record;
   v_ab_examined int;
@@ -782,7 +790,19 @@ begin
     -- A task both queued and a child of a final parent is cancelled once, as a queue entry.
     v_victims := array(select i from unnest(v_victims) as i
                        where i.id <> all (array(select q.id from unnest(v_queue.o_items) as q)));
-    v_prefix := ripresa.cancel_prefix(array(select i.id from unnest(v_victims) as i), v_room - v_queue.o_rows, 0, false);
+    -- The waits their cancellations delete, each child's own and its parent's, taken without
+    -- waiting too (rule c): a child whose wait another transaction holds is set aside for a
+    -- second, its deferral one of (A)'s rows, so that the selectors pass over it.
+    v_held := ripresa.tick_lock_waits(array(select i.id from unnest(v_victims) as i), true);
+    v_set_aside := 0;
+    if cardinality(v_held) < cardinality(v_victims) then
+      v_set_aside := ripresa.tick_defer(11, array(select i.id from unnest(v_victims) as i where i.id <> all (v_held)),
+        p_now, 1000, false, 'locked', null, 'wait held');
+      v_run.locked := v_run.locked + v_set_aside;
+      v_victims := array(select i from unnest(v_victims) as i where i.id = any (v_held));
+    end if;
+    v_prefix := ripresa.cancel_prefix(array(select i.id from unnest(v_victims) as i),
+      v_room - v_queue.o_rows - v_set_aside, 0, false);
     v_kids := v_prefix.o_ids;
     v_ids := array(select i.id from unnest(v_queue.o_items) as i) || v_kids;
     v_reasons := array_fill('abandoned'::text, array[cardinality(v_queue.o_items)])

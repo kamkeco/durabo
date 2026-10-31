@@ -11,9 +11,10 @@
 --   past what it deleted or set aside, and resumes where the previous tick's budget stopped it. One
 --   probe of the first expiry past the cursor says whether anything is due, so an idle pass reads
 --   that alone; it is also the next due time.
--- - History first: a task's checkpoints and attempts are deleted in bounded chunks, without waiting,
---   before the task row, every row counted against the batch's bound, so a long history spans
---   several batches or ticks and the foreign-key cascades of the task row find nothing to lock.
+-- - History first: a task's checkpoints, attempts, messages and recorded child results (E06) are
+--   deleted in bounded chunks, without waiting, before the task row, every row counted against the
+--   batch's bound, so a long history or a full mailbox spans several batches or ticks, and the task
+--   row goes only once nothing names it: its delete finds nothing else to lock.
 -- - The keep rule, ripresa.retention_keeps, asked for each candidate after its row is taken. A
 --   kept task is deferred and asked again later; the cursor passes over what the job set aside, so
 --   kept tasks don't cost a rescan every tick. It restarts from the start every
@@ -54,12 +55,13 @@ create table ripresa.purge_expiry (
 );
 
 -- retention's set-based statement for one slice of finished tasks the caller holds, reservations
--- included: deletes at most p_room rows of their history, without waiting, then the tasks whose
--- history is all gone, keeping their key reserved for the retention fixed into the task
--- (expire_at - finished_at) past now, or past expire_at for a task gone before it, so a later
--- change of the queue's retention doesn't move it either (nor a purge: purge_expiry). A row
--- another transaction holds keeps its task for a later pass. Counts what a guard trigger lets it
--- delete, never more. Whether a task has history left is a probe by its id (rule g).
+-- included: deletes at most p_room rows of their history (checkpoints, attempts, messages, then
+-- recorded child results), without waiting, then the tasks of which nothing is left in any table
+-- that names them (a wait or a lease too), keeping their key reserved for the retention fixed
+-- into the task (expire_at - finished_at) past now, or past expire_at for a task gone before it,
+-- so a later change of the queue's retention doesn't move it either (nor a purge: purge_expiry). A
+-- row another transaction holds keeps its task for a later pass. Counts what a guard trigger lets
+-- it delete, never more. Whether a task has history left is a probe by its id (rule g).
 create function ripresa.retention_rows(p_ids uuid[], p_now timestamptz, p_room int) returns jsonb
 language plpgsql
 as $$
@@ -80,6 +82,16 @@ begin
     limit greatest(p_room - v_history, 0) for update skip locked));
   get diagnostics v_n = row_count;
   v_history := v_history + v_n;
+  delete from ripresa.messages as m where m.ctid = any (array(
+    select m2.ctid from ripresa.messages as m2 where m2.task_id = any (p_ids)
+    limit greatest(p_room - v_history, 0) for update skip locked));
+  get diagnostics v_n = row_count;
+  v_history := v_history + v_n;
+  delete from ripresa.wait_results as r where r.ctid = any (array(
+    select r2.ctid from ripresa.wait_results as r2 where r2.task_id = any (p_ids)
+    limit greatest(p_room - v_history, 0) for update skip locked));
+  get diagnostics v_n = row_count;
+  v_history := v_history + v_n;
   with gone as (
     select t.id, t.queue, t.idempotency_key, t.finished_at,
            case when v_moved and t.idempotency_key is not null
@@ -90,6 +102,9 @@ begin
     where t.id = any (p_ids) and t.state in ('succeeded', 'failed', 'cancelled')
       and (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1) is null
       and (select 1 from ripresa.attempts as a where a.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.messages as m where m.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.wait_results as r where r.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.waits as w where w.task_id = t.id) is null
       and (select 1 from ripresa.leases as l where l.task_id = t.id) is null
   ), reserved as (
     update ripresa.idempotency_keys as k
