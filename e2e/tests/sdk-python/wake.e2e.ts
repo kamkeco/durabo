@@ -7,7 +7,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { enqueue, taskRow, taskState, waitForEffect } from './support.ts';
-import { failHandovers, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
+import { failHandovers, holdReleaseUntilClaimed, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 test.describe('python sdk: wake-ups', () => {
   test('an idle worker wakes on an enqueue well before its poll interval (30 s): the handler starts within 2 s', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -97,6 +97,24 @@ test.describe('python sdk: wake-ups', () => {
     expect(a.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend`));
     // The pool sees the session it names (no warning that it can't).
     expect(a.output()).not.toMatch(/can't see the listener's session/);
+  });
+
+  // Step 5 sends a flagged shard's release on the listener and its claim on the pool at once (round
+  // 10), and the task the claim took starts only once both have answered (step 3). The test's
+  // wake_release holds its answer while the task is ready, up to 3 s: sent in series, the claim would
+  // wait for the release, which would find the task still ready.
+  test('a woken sentinel sends its release beside its claim: the claim takes the task while the release is out, and the handler starts once the release has answered', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const [q] = await onShards(db, 1);
+    await holdReleaseUntilClaimed(db, q!.queue);
+    const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+    await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+    const id = await enqueue(db, q!.queue, 'wake_job', {});
+    const started = await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+    await worker.waitForLine(new RegExp(`wake_release: armed \\['${q!.channel}'\\]`));
+    const seen = await db.query<{ claimed: boolean; answered: Date }>('select claimed, answered from public.release_seen order by answered');
+    expect(seen.map((s) => s.claimed)).toEqual([true]);
+    expect(started.at.getTime()).toBeGreaterThanOrEqual(seen[0]!.answered.getTime());
+    await expect.poll(async () => (await taskRow(db, id)).state, { timeout: 20_000 }).toBe('succeeded');
   });
 
   test("a sentinel drops another's handover: the covered worker acts on it and is covered again", { timeout: 60_000 }, async ({ db, python }) => {

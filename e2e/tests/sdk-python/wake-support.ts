@@ -90,6 +90,39 @@ export async function failHandovers(db: TestDb): Promise<() => Promise<void>> {
 }
 
 /**
+ * Makes `wake_release` hold its answer while a task of `queue` is ready, up to 3 s (inside the
+ * listener's 5 s deadline), and record in `public.release_seen` whether the task was claimed by then
+ * and when the release answered (its last statement). A release that finds no ready task of `queue`
+ * runs as the engine's does, and records nothing.
+ */
+export async function holdReleaseUntilClaimed(db: TestDb, queue: string): Promise<void> {
+  await db.query('create table public.release_seen (claimed boolean not null, answered timestamptz not null)');
+  await db.query('alter function ripresa_v1.wake_release(text[], text[]) rename to wake_release_real');
+  await db.query(
+    `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+     language plpgsql volatile security definer set search_path = pg_catalog, ripresa, pg_temp as $$
+     declare
+       ready boolean := exists (select 1 from ripresa.tasks where queue = ${quoteLiteral(queue)} and state = 'ready');
+       waited boolean := ready;
+     begin
+       for i in 1..150 loop
+         exit when not ready;
+         perform pg_sleep(0.02);
+         ready := exists (select 1 from ripresa.tasks where queue = ${quoteLiteral(queue)} and state = 'ready');
+       end loop;
+       return query select * from ripresa_v1.wake_release_real(p_armed, p_covered);
+       if waited then
+         insert into public.release_seen values (not ready, clock_timestamp());
+       end if;
+     end $$`,
+  );
+}
+
+function quoteLiteral(text: string): string {
+  return `'${text.replaceAll("'", "''")}'`;
+}
+
+/**
  * Login roles named `<database>_<suffix>` (password `secret`), each mapped as a worker by
  * configure_grants, with a URL for each; none can see or signal another's sessions. Dropped
  * afterwards, pass or fail: stop the processes that use them inside `fn`.

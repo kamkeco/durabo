@@ -438,6 +438,7 @@ class Worker:
         giveup_run: set[str] = set()
         giveup_wait: set[str] = set()
         poll_at, start, failing = 0.0, 0, 0.0
+        releasing: set[str] = set()  # flagged shards whose keys go beside the next claim (step 5)
         while not self._stopping:
             if lst.lost is not None:
                 await lst.lose(lst.lost, "its connection")
@@ -450,6 +451,9 @@ class Worker:
                 # are still paid (step 6): this worker holds no key now, and a covered worker may be
                 # idle beside new work. So the wait ends at a freed slot or at the debt's next try,
                 # or at the reconnect that brings a session to pay it on, whichever comes first.
+                if releasing:
+                    await lst.release(sorted(releasing))
+                    releasing = set()
                 due = lst.debt_due()
                 await self._wait(None if due is None else max(0.0, due - time.monotonic()))
                 if lst.conn is not None:
@@ -466,8 +470,9 @@ class Worker:
                 )  # fmt: skip
                 start = (start + 1) % len(self.queues)
                 self._wake.clear()
+                beside, releasing = releasing, set[str]()
                 try:
-                    got = await self._claim(free, queues)
+                    got = await self._claim_beside(free, queues, lst, beside)
                     failing = 0.0
                 except ProtocolMismatch:
                     raise  # a claimed row this SDK refuses: the worker stops (_refuse)
@@ -537,11 +542,12 @@ class Worker:
             await self._wait_any(lst, max(0.0, deadline - time.monotonic()))
             if self._stopping:
                 break
-            # Step 5: act on what ended it.
+            # Step 5: act on what ended it. A flagged shard's key goes beside its claim (a sentinel
+            # unlocks first, then hands over), and every other shard keeps its own.
             now = time.monotonic()
             for channel in lst.take_flags():
                 if lst.shards[channel].key is not None:
-                    await lst.release([channel])  # a sentinel unlocks first, then hands over
+                    releasing.add(channel)
                 todo.add(channel)
             todo.update(lst.ended_back_offs(now))
             if giveup_at is not None and now >= giveup_at:
@@ -549,6 +555,21 @@ class Worker:
                 giveup_wait, giveup_at = set[str](), None
             if self._wake.is_set() or now >= poll_at or _ALL in todo:
                 todo = None  # a freed slot, or the safety poll: claim everything
+
+    async def _claim_beside(self, free: int, queues: Sequence[str], lst: Listener, releasing: set[str]) -> _Claimed:
+        """Step 5's claim, with the release of the flagged shards' keys sent at once beside it: the
+        release on the listener, the claim on the pool, so a wake-up costs the slower round trip
+        instead of both in series, and either may answer first (``WakeArmingParallel``,
+        ``WakeArmingClaimFirst``). It returns once both have answered: a task the claim took starts
+        only after the release (step 3), whatever the release's outcome (a failure is step 8's)."""
+        if not releasing:
+            return await self._claim(free, queues)
+        claim = asyncio.ensure_future(self._claim(free, queues))
+        try:
+            await lst.release(sorted(releasing))
+        finally:
+            got = await claim
+        return got
 
     @staticmethod
     def _wake_state(lst: Listener, channel: str, state: str, todo: set[str], after_work: set[str]) -> None:
