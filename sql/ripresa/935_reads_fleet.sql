@@ -110,13 +110,17 @@ begin
     'next', case when v_more then v_items[v_n] ->> 'queue' end, 'capped', v_capped);
 end $$;
 
--- A page of workers, most recently seen first: by default the live ones, seen within p_live_ms
--- (1,000 to 3,600,000; workers heartbeat every 5 s), with p_all every registration. Each has what
--- register_worker and heartbeat_worker recorded, live, seen_ms_ago and running: its running tasks
--- among the running set's entries the budget has left after the page (running_capped says the
--- running set has more, so each running is a lower bound). p_limit is 1 to 1,000; p_after is the
--- previous page's next. Returns {"workers": [...], "next": cursor or null, "running_capped":
--- boolean}.
+-- A page of workers. By default the live ones, seen within p_live_ms (1,000 to 3,600,000; workers
+-- heartbeat every 5 s), most recently seen first (key [last_seen_at, id]). That key moves with each
+-- heartbeat, so a worker not yet shown that heartbeats between two pages moves ahead of the cursor
+-- and the walk misses it (CLI review 2, N2): the complete live list is one page, p_limit up to
+-- 1,000. With p_all, every registration by id (key [id]), the one column of a registration that
+-- never changes (heartbeats move last_seen_at, a re-registration registered_at), so its pages miss
+-- and repeat no registration. Each has what register_worker and heartbeat_worker recorded, live,
+-- seen_ms_ago and running: its running tasks among the running set's entries the budget has left
+-- after the page (running_capped says the running set has more, so each running is a lower bound).
+-- p_limit is 1 to 1,000; p_after is the previous page's next. Returns {"workers": [...], "next":
+-- cursor or null, "running_capped": boolean}.
 create function ripresa_v1.list_workers(p_all boolean default false, p_live_ms int default 30000,
   p_after jsonb default null, p_limit int default 50)
 returns jsonb
@@ -151,29 +155,30 @@ begin
     perform ripresa.invalid('all', 'must not be null');
   end if;
   v_since := case when p_all then '-infinity'::timestamptz else v_now - p_live_ms * interval '1 millisecond' end;
-  if v_after is not null then
+  if v_after is not null and p_all then
+    v_key := ripresa.cli_after(v_after, jsonb_build_object('all', p_all), 1);
+    k_id := ripresa.json_uuid('after', v_key -> 0);
+  elsif v_after is not null then
     v_key := ripresa.cli_after(v_after, jsonb_build_object('all', p_all), 2);
     k_at := ripresa.json_timestamp('after', v_key -> 0);
     k_id := ripresa.json_uuid('after', v_key -> 1);
   end if;
-  if v_after is null then
-    for w in select * from ripresa.workers as x where x.last_seen_at >= v_since
-             order by x.last_seen_at desc, x.id desc limit p_limit + 1 loop
-      v_n := v_n + 1;
-      exit when v_n > p_limit;
-      v_page := v_page || w;
-      v_ids := v_ids || w.id;
-    end loop;
+  -- One worker more than the page shows tells there are more.
+  if p_all and v_after is null then
+    v_page := array(select x from ripresa.workers as x order by x.id limit p_limit + 1);
+  elsif p_all then
+    v_page := array(select x from ripresa.workers as x where x.id > k_id order by x.id limit p_limit + 1);
+  elsif v_after is null then
+    v_page := array(select x from ripresa.workers as x where x.last_seen_at >= v_since
+                    order by x.last_seen_at desc, x.id desc limit p_limit + 1);
   else
-    for w in select * from ripresa.workers as x where x.last_seen_at >= v_since
-               and (x.last_seen_at, x.id) < (k_at, k_id)
-             order by x.last_seen_at desc, x.id desc limit p_limit + 1 loop
-      v_n := v_n + 1;
-      exit when v_n > p_limit;
-      v_page := v_page || w;
-      v_ids := v_ids || w.id;
-    end loop;
+    v_page := array(select x from ripresa.workers as x where x.last_seen_at >= v_since
+                      and (x.last_seen_at, x.id) < (k_at, k_id)
+                    order by x.last_seen_at desc, x.id desc limit p_limit + 1);
   end if;
+  v_n := cardinality(v_page);
+  v_page := v_page[1:p_limit];
+  v_ids := array(select x.id from unnest(v_page) as x);
   v_left := greatest(v_left - v_n, 0);
   -- Running tasks per worker of the page, from the running set (which worker concurrency bounds),
   -- reading at most what the budget has left: one entry more tells there are more.
@@ -186,8 +191,10 @@ begin
   foreach w in array v_page loop
     v_items := v_items || ripresa.cli_worker_item(w, v_now, p_live_ms, v_running);
   end loop;
-  return jsonb_build_object('workers', to_jsonb(v_items), 'next', case when v_n > p_limit then
-    jsonb_build_object('all', p_all, 'key', jsonb_build_array(ripresa.iso(v_page[p_limit].last_seen_at), v_page[p_limit].id)) end,
+  return jsonb_build_object('workers', to_jsonb(v_items), 'next', case
+      when v_n > p_limit and p_all then jsonb_build_object('all', true, 'key', jsonb_build_array(v_page[p_limit].id))
+      when v_n > p_limit then jsonb_build_object('all', false,
+        'key', jsonb_build_array(ripresa.iso(v_page[p_limit].last_seen_at), v_page[p_limit].id)) end,
     'running_capped', v_read > v_left);
 end $$;
 

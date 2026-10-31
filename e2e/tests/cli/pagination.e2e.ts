@@ -65,6 +65,42 @@ test('counts stop at their cap and say so: 10,000+ tasks ready', async ({ db, pr
   expect((await cli(procs, db, ['queues'])).stdout).toMatch(/bulk\s+no\s+1,000\+/);
 });
 
+test('workers: --all walks every registration by id, so a heartbeat between pages loses no one; the live list is one page of up to 1,000 and says when it is capped (CLI review 2, N2)', async ({ db, procs }) => {
+  const WORKERS = 1_001;
+  const idOf = (n: number) => `00000000-0000-4000-8000-${n.toString(16).padStart(12, '0')}`;
+  const registered = Array.from({ length: WORKERS }, (_, i) => idOf(i + 1));
+  // One after another, in id order, so each is seen a little later than the one before.
+  await db.query(`do $$ begin for g in 1 .. ${WORKERS} loop
+    perform ripresa_v1.register_worker(('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, '{"queues": ["q"]}');
+  end loop; end $$`);
+  type WorkersPage = { workers: Array<{ worker_id: string }>; next: string | null; capped: boolean };
+
+  // Every registration, 1,000 a page: a worker the first page didn't show heartbeats before the
+  // second, and the second still shows it, once.
+  const first = json<WorkersPage>(await cli(procs, db, ['workers', '--all', '--limit', '1000', '--json']));
+  const shown = new Set(first.workers.map((w) => w.worker_id));
+  const unseen = registered.find((id) => !shown.has(id)) as string;
+  await db.query('select ripresa_v1.heartbeat_worker($1)', [unseen]);
+  const second = first.next === null ? null : json<WorkersPage>(await cli(procs, db, ['workers', '--all', '--limit', '1000', '--after', first.next, '--json']));
+  const walked = [...first.workers, ...(second?.workers ?? [])].map((w) => w.worker_id);
+  expect({
+    pages: [first.workers.length, second?.workers.length, second?.next],
+    byId: walked.every((id, i) => i === 0 || (walked[i - 1] as string) < id),
+    heartbeatShown: walked.filter((id) => id === unseen).length,
+    missing: registered.filter((id) => !walked.includes(id)),
+    repeated: walked.length - new Set(walked).size,
+  }).toEqual({ pages: [1000, 1, null], byId: true, heartbeatShown: 1, missing: [], repeated: 0 });
+  const human = await cli(procs, db, ['workers', '--all']);
+  expect(human.stdout).toMatch(/\nmore: ripresa workers --all --after [A-Za-z0-9_-]+\n?$/);
+
+  // The live list is one page, up to 1,000 by default, and says when more workers are live.
+  const live = json<WorkersPage>(await cli(procs, db, ['workers', '--live-ms', '3600000', '--json']));
+  expect({ n: live.workers.length, capped: live.capped }).toEqual({ n: 1000, capped: true });
+  const liveText = await cli(procs, db, ['workers', '--live-ms', '3600000']);
+  expect(liveText.stdout).toContain('more than 1,000 workers are live');
+  expect(liveText.stdout).toContain('ripresa workers --all');
+});
+
 test('a filter the index can\'t apply ends a page at its scan bound, and the cursor carries on', async ({ db, procs }) => {
   const rare = await enqueue(db, 'rare', 'job', 3);
   await enqueue(db, 'bulk', 'job', TASKS);

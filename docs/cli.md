@@ -59,7 +59,9 @@ command that succeeded). With `--json`, stderr is empty or exactly one JSON obje
 
 Lists are pages by keyset over an index. A page ends with `more: ripresa ... --after <cursor>`
 (`"next"` in JSON, `null` on the last page); the cursor is opaque and belongs to the listing that
-printed it (the same state, queue and task filters). Every call the CLI makes reads at most 10,000
+printed it (the same state, queue and task filters). A row whose ordering doesn't change is never
+missed or repeated across pages; live workers move up their list with each heartbeat, so that list
+is one page (`workers`, below). Every call the CLI makes reads at most 10,000
 index entries, one budget for everything it lists and counts (contract, "Operator reads (E19)"):
 a filter the index can't apply, or counts that use the budget up, end a page early, with fewer rows
 (perhaps none), `"capped": true` and a cursor to go on from. Counts are bounded: each state is
@@ -131,13 +133,22 @@ first 1,111 of the running set, read once a page.
 
 ### `workers [--all] [--live-ms <ms>] [--limit <n>] [--after <cursor>]`
 
-Workers as `register_worker` and `heartbeat_worker` recorded them, most recently seen first: by
-default the live ones (seen within 30 s; workers heartbeat every 5 s), with `--all` every
-registration. Each shows its state (live, draining, gone), when it was last seen, its running tasks,
-host, pid, SDK, queues and task versions. JSON: `{"workers": [{"worker_id", "queues",
-"capabilities", "sdk", "host", "pid", "draining", "registered_at", "last_seen_at", "seen_ms_ago",
-"live", "running"}], "next", "running_capped", "live_ms"}`: with `running_capped`, the running set
-has more tasks than the call reads, and each `running` is a lower bound (`3+`).
+Workers as `register_worker` and `heartbeat_worker` recorded them: by default the live ones (seen
+within 30 s; workers heartbeat every 5 s), most recently seen first, and with `--all` every
+registration, the dead too, by worker id. Each shows its state (live, draining, gone), when it was
+last seen, its running tasks, host, pid, SDK, queues and task versions. A page has up to 1,000
+workers by default (`--limit`).
+
+Each heartbeat moves a live worker to the top of the live list, so a worker that heartbeats
+between two pages would move ahead of the cursor and be missed: the live list is one page. When
+more workers are live than it shows, `workers` says the list is capped (`"capped": true`) and
+prints no `more:` line; `--all` pages through every registration by worker id, which never
+changes, so its pages miss and repeat no one (`more: ripresa workers --all --after <cursor>`).
+
+JSON: `{"workers": [{"worker_id", "queues", "capabilities", "sdk", "host", "pid", "draining",
+"registered_at", "last_seen_at", "seen_ms_ago", "live", "running"}], "next", "capped",
+"running_capped", "live_ms"}`: with `running_capped`, the running set has more tasks than the call
+reads, and each `running` is a lower bound (`3+`).
 
 ### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--limit <n>] [--after <cursor>]`
 
