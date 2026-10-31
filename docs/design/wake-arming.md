@@ -453,7 +453,8 @@ its defaults.
   - The driver's own report of a broken connection: psycopg's `notifies()` raising or ending;
     node-postgres's `'error'` or `'end'` event on the client. A node-postgres client needs an
     `'error'` listener from the moment it's created, since an unhandled `'error'` event ends the
-    process. The claim loop acts on it at its next pass (step 4).
+    process. It ends step 4's wait at once, and the next pass acts on it (step 4); only a failed
+    claim's back-off holds through it (Claims).
   - A timeout, or a broken connection, counts as a lost connection (step 8).
   - Operators should set the server's `tcp_keepalives_idle`, `tcp_keepalives_interval`,
     `tcp_keepalives_count` and `tcp_user_timeout` (60, 10, 6 and 60000, say), so the server ends a
@@ -465,12 +466,11 @@ its defaults.
 its delay and due time; whether the worker is in poll-only mode; the old listener backends (PID,
 start time, and when each was lost) whose end the owed handovers wait for, and the owed
 handovers' back-off (steps 6 and 8). Per shard: the key it holds (none, `arm` or `cover`); a
-back-off (none, `retry` or `locked`, with its current delay and due time); two flags, *work* (a
+back-off (none, `retry` or `locked`, with its current delay and due time); its give-up back-off
+(whether its last claim gave up, its delay and its due time: Claims); two flags, *work* (a
 notification with an empty payload) and *handover* (payload `handover`); and *owed*, a handover
 this worker still owes the shard's covered workers. The claim loop's own: the next safety poll;
-the failed claim's back-off; the give-up row's back-off (its delay and due time, the shards whose
-last claim gave up, and those waiting to claim again); and the shards claimed right after a
-`work` answer.
+the failed claim's back-off; and the shards claimed right after a `work` answer.
 
 **Notifications.** A notification sets a flag only if its sender's PID differs from the listener's
 own backend PID, the one step 1 read with `pg_backend_pid()` (libpq `PGnotify.be_pid`;
@@ -491,29 +491,42 @@ its notifications holds back the server's notification queue for every database 
 section 6, item 3).
 
 **Claims.** Claiming shard `s` means claiming every queue of the claimable set (`p_work`) in `s`,
-on the pool (N1); claiming everything means every queue, starting one queue further at each round,
-so no queue always goes first. A round claims queue by queue, each for the slots still free, and
-stops once they're filled. After a claim on `s`:
+on the pool (N1); claiming everything means every queue but those of the shards on their give-up
+back-off (below), starting one queue further at each round, so no queue always goes first. A
+round claims queue by queue, each for the slots still free, and stops once they're filled. After
+a claim on `s`:
 
-- a task: take it (step 3);
-- the give-up row (`task_id` null, `more = true`): back off as the SDKs do for it (10 ms, doubling
-  to 1 s while every round of claims gives up: STATUS, "The give-up backoff"), keeping whatever key
-  `s` holds, and claim `s` again; no `wake_arm`. While that back-off runs, `s` is left out of
-  step 3's "everything" and isn't armed (step 2); a flag of `s`, a freed slot or the safety poll
-  claims it all the same (step 5), which ends that wait early and resets nothing by itself. The
-  delay resets when a round that claims `s` has no give-up row, or when a round fills every free
-  slot or returns a row that says `more`: a round on another shard that gives up says nothing
-  about it;
+- a task, a row whose `task_id` isn't null: take it (step 3);
+- the give-up row (`task_id` null, `more = true`): `s` takes its give-up back-off (below), keeping
+  whatever key it holds, and is claimed again at its due time; no `wake_arm`. The give-up row
+  never counts as a row that says `more`, though its `more` is true: it takes precedence, so it
+  neither resets a back-off nor repeats the round (review 5's A3);
 - nothing, right after a `work` answer on `s`: back off as `locked` (the claim lost the row the test
   found, or refused it; 6, N1);
 - nothing otherwise: after a flag of `s`, its release, then `wake_arm` `s` (step 5); else
   `wake_check` `s` if it holds a key, or `wake_arm` `s` (step 2).
 
-A round that fills every free slot, or returns a row that says `more`, claims everything again at
-once. A claim that fails (an error, not an answer) backs off 0.1 s, doubling to 5 s while claims
-keep failing and reset by one that answers, then claims everything. That back-off holds whatever
-the listener's flags say (review 10's L6): only a freed slot or a stop ends it early, and the
-flags, like a lost session, wait for the pass after it.
+**The give-up back-off is per shard** (review 5's S1; STATUS, "Section 7, both reviews of wake
+arming round 5"). Each shard whose last claim gave up has its own delay and due time: 10 ms at its
+first give-up, doubling up to 1 s while that shard's rounds keep giving up. A give-up on another
+shard leaves it alone, its delay and its due time both. Until its due time the shard is left out
+of every "claim everything" (step 3's, the repeat below, a failed claim's) and isn't armed (step
+2); at its due time it's claimed (step 5). A flag of the shard, a freed slot or the safety poll
+claims it early, which ends that wait without resetting its delay. The delay resets, so that the
+shard's next give-up waits 10 ms again, when a round that claims the shard has no give-up row from
+it, fills every free slot, or returns a real task row (`task_id` not null) that says `more`. A
+give-up in such a round still waits, from 10 ms: the round's repeat leaves its shard out. Until
+step 0 has answered, and in poll-only mode by configuration, which never asks for the shards, the
+worker knows none: its queues count as one shard for this rule.
+
+A round that fills every free slot, or returns a real task row (`task_id` not null) that says
+`more`, claims everything again at once. A claim that fails (an error, not an answer) ends its
+round. The tasks the round's earlier claims obtained are taken all the same, whatever the failed
+claim's error: the keys are released, then their handlers start (step 3). The failure backs off
+0.1 s, doubling to 5 s while claims keep failing and reset by one that answers, then claims
+everything. That back-off holds whatever the listener's flags say (review 10's L6): only a freed
+slot or a stop ends it early, and the flags, like a lost connection the driver reports, wait for
+the pass after it.
 
 **Steps.**
 
@@ -568,15 +581,22 @@ flags, like a lost session, wait for the pass after it.
    step 8's) and, with no session, outside poll-only mode, once the reconnect is due, connects:
    step 0 again if it never answered, then step 1.
    - **With a slot free and nothing left to claim:** first, when the safety poll is due, call
-     `tick` on the pool, and set the next safety poll at the poll interval, or at `tick`'s due
-     time if that's sooner (at the poll interval if `tick` fails); then the health ping (step 9)
-     and the owed handovers (step 6); then, on the listener, `wake_check` the shards a claim found
-     empty while they hold a key, and `wake_arm` those with neither a key nor a back-off (step 2),
+     `tick` on the pool, and set the next safety poll at the jittered poll interval (below), or at
+     `tick`'s due time if that's sooner (at the jittered interval if `tick` fails); then the
+     health ping (step 9) and the owed handovers (step 6); then, on the listener, `wake_check` the
+     shards a claim found empty while they hold a key, and `wake_arm` those with neither a key nor
+     a back-off (step 2),
      or, at a safety poll where neither call ran, `select 1` (step 5). A `work` answer claims at
      once. Then wait for a flag that counts (*work* on any shard, *handover* on a shard whose key
-     isn't the arm), the earliest back-off (a shard's or the give-up row's), the safety poll, a
-     freed slot, a stop, an owed handover's retry (step 6), the health ping's due time, and the
-     reconnect's.
+     isn't the arm), the earliest back-off (a shard's `locked` or `retry`, or its give-up
+     back-off's due time), the safety poll, a freed slot, a stop, a lost connection the driver
+     reports (step 8; review 5's S3), an owed handover's retry (step 6), the health ping's due
+     time, and the reconnect's.
+   - **Jitter.** The safety poll waits a uniformly random 0.8 to 1.2 times the poll interval,
+     drawn afresh each time, or until `tick`'s due time if that's sooner; so does poll-only mode's
+     wait when nothing was claimed (step 9), which is the same wait without a listener. So a
+     fleet restarted together doesn't poll in step (STATUS, "Wake arming round 5's open
+     questions").
    - **While every slot is busy:** wait for a freed slot or a stop and, while handovers are owed,
      for their next try: on the session, or, with none, at the reconnect that brings one (in
      poll-only mode, their next try from the pool: step 6). Notifications meanwhile only set
@@ -603,11 +623,12 @@ flags, like a lost session, wait for the pass after it.
      another, whose handover releases another worker's arm on the first, forever
      (`WakeArmingShardsReleaseAll`);
    - a `locked` or `retry` back-off of `s`: claim `s`;
-   - the give-up row's back-off: claim the shards waiting on it;
+   - a shard's give-up back-off, at its due time: claim the shard;
    - a freed slot: claim everything, the shards on the give-up back-off included (a freed slot ends
      that wait early, without resetting its delay: STATUS, "The give-up backoff");
-   - the safety poll (the SDK's poll interval, or `tick`'s `next_due_at` if sooner, as step 4 set
-     it): claim everything, the shards on the give-up back-off included, and make the listener's
+   - the safety poll (0.8 to 1.2 times the SDK's poll interval, or `tick`'s `next_due_at` if
+     sooner, as step 4 set it): claim everything, the shards on the give-up back-off included
+     (without resetting their delays), and make the listener's
      round trip: `wake_check` the shards that hold a key (as after a back-off: `locked` backs off
      again, `work` claims, `empty` sleeps); then `wake_arm` the shards with neither a key nor a
      back-off; and `select 1` only when neither call made that round's trip.
@@ -672,7 +693,8 @@ flags, like a lost session, wait for the pass after it.
    ping ends the session's freshness, resets the reconnect back-off and the count below, and gives
    the round trip readiness checks report. After three fresh sessions lost because their first
    ping never arrived, with no ping heard since, log a warning and only poll for the process's
-   life (poll-only mode: no more reconnects; the debts are step 6's): a single miss under load
+   life (poll-only mode: no more reconnects; the debts are step 6's; each wait jittered as step 4
+   says): a single miss under load
    would turn wake-ups off for good.
 
 The conformance tests of both SDKs drive a sentinel, a covered worker, a handover with its sender's
