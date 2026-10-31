@@ -143,7 +143,7 @@ async def checkout(ctx, order: Order) -> Receipt:
 
 **Retiring a patch.** Delete the `ctx.patched(id)` call and the old branch, keeping the new one. There is no `deprecate_patch` step: a recorded patch occupies no seq, so a run that took it replays the new-only code unchanged, and its record stays as history. It is safe once no live task can still replay the old path, which means no live task that passed the call site without taking the patch. Such a task was started (first claimed: `tasks.started_at`, which retries and `resume` keep and `continue_as_new` clears) before every worker ran the patched code. An operator knows it in two ways:
 
-1. The version inventory (section 2.5) shows, for each (queue, task, version), the oldest live task's `started_at`. Once it is later than the end of the patched code's rollout, every patch rolled out before then can go.
+1. The version inventory (section 2.5) shows, for each (queue, task, version), when its oldest live task was enqueued. Once that is later than the end of the patched code's rollout, every patch rolled out before then can go: a task enqueued after the rollout started after it. The signal is conservative: a task enqueued earlier but first claimed after the rollout, or a long-lived workflow whose current run began after it (`continue_as_new` keeps the task's id and enqueue time), took the patch too, and holds the signal back until it ends.
 2. Exactly, for the tasks exported: `ripresa export --live` and `python -m ripresa replay` with the retiring code (section 2.4). A task that still needs the old path diverges there instead of in production.
 
 A per-patch read for 1.1, `patch_status(queue, task, id, rolled_out_at)`, would count the live tasks started before the rollout without the patch recorded, within the reads' budget. Retired ids aren't reused: a later change takes a new id, since a run that recorded the old one would answer true.
@@ -254,3 +254,88 @@ Attempts come in epoch order, checkpoints in seq order (patches first, at their 
 Totals follow by status and by (task, version). The exit status is 0 when nothing diverged or was undecodable (and, with `--fail-on`, nothing raised or was unserved), 1 otherwise, and 2 for a usage error or a file it can't read. `--json` writes a line per task and a summary line. Finished tasks replay too: a corpus of recent histories shows that the new code still takes the paths the old one took, while live tasks are the ones it must replay exactly.
 
 **Time for 10,000 histories, estimated.** The file's lines decode at about 20 µs each for lines of a few hundred bytes. Each replayed durable call costs the SDK a coroutine, a dictionary lookup and a decode through the codec, about 50 to 100 µs. A history of 20 durable calls (about 25 lines) then takes about 2.5 ms, so 10,000 take about 25 s in one process, and about 8 s with `--workers 4` (a process each, tasks dealt in turn), plus the interpreter and the application's import, a second or two. The build round's heavy test measures it (section 2.9).
+
+### 2.5 Version inventory
+
+**Decision: a new operator read, `version_inventory`, counts each (queue, task, version)'s live tasks by state through one new partial index, shows the oldest, the live workers that register it and its drain, and keeps to the reads' rules; `ripresa versions` prints it.** `ready_versions` stays as it is (protocol 1).
+
+`version_inventory(p_queue text default null, p_live_ms int default 30000, p_after jsonb default null, p_limit int default 100)` returns one `jsonb` (file `860_inventory.sql`, observer and administrator):
+
+```
+{"versions": [{"queue", "task", "version",
+               "ready", "scheduled", "sleeping", "held", "waiting", "running", "quarantined",
+               "capped", "oldest": {"task_id", "state", "enqueued_at"}, "ready_since",
+               "workers", "stranded", "drain": null | {"state", "since"}}],
+ "next", "capped", "workers_capped", "running_capped"}
+```
+
+- **States.** `scheduled` is a scheduled task that hasn't run in its current run (a delayed enqueue, `started_at` null); `sleeping` one that has (a durable sleep or a retry's backoff), which needs this version's code to go on. `quarantined` counts too: a resumed task needs its version as much as any. Finished tasks don't.
+- **The index.** `tasks_versions (queue, task, handler_version, state, id) where state in ('scheduled', 'held', 'waiting', 'quarantined')`. Each key's tasks in those states are a range, counted to 1,000 each, and the range's first entry is its oldest by id (UUIDv7: enqueue order). Only the transitions into those states add an entry: a delayed enqueue, a sleep, a retry with a backoff, a wait, a hold and a quarantine, the same ones that add a `tasks_listed` entry today. Claims, completions, renewals and immediate enqueues never touch it. Splitting `scheduled` from `sleeping` reads the counted rows' `started_at` within the same budget.
+- **Ready and running.** Ready tasks come from `tasks_ready`, counted per key to 1,000 as `ready_versions` does, with the head's ready time (`ready_since`). Running tasks come from the running set, read once a page, at most an eighth of the budget, and counted per key (`running_capped` when the set is larger).
+- **Keys.** The page's keys are the union, in key order, of two skip scans (along `tasks_ready` and along `tasks_versions`, one probe per key), the running set's keys, and the drained keys (`version_drains`, section 2.6), so a drained key with nothing left still shows. `next` is `{"key": [queue, task, version]}`.
+- **Workers and stranded work.** `workers` counts the live workers (seen within `p_live_ms`, not draining) whose registration names the queue and the task at that version, read once a page, at most a quarter of the budget (`workers_capped`). A key is `stranded` when it has live tasks other than quarantined ones and no such worker.
+- **Bounds.** "Operator reads (E19)": plans that keep to indexes, one budget of `cli_scan_rows()` (10,000) index entries a call, each count capped at 1,000 (`capped` on the key), a key the budget can't finish left to the next page (`capped` on the page). `budget.e2e.ts` and `plans.e2e.ts` gain it.
+- **Cost.** One index entry on each transition into scheduled, held, waiting or quarantined (about 3 buffers). The bench gate gains `sleep_buffers` and keeps `enqueue_delayed_buffers`, and rebaselines both with the build. If E18's counters come per (queue, task, version, state) and exact for committed tasks, the counts read them, and the index serves only the oldest entry and the export's walk (an open question for E18's design).
+
+`ripresa versions [--queue Q] [--live-ms MS] [--json]` prints a row per key, `+` after a capped count, and says which keys are stranded:
+
+```
+QUEUE  TASK      VERSION  READY  SCHED  SLEEP  HELD  WAIT  RUN  QUAR  OLDEST            WORKERS  DRAIN
+shop   checkout  1        1000+      0     12     0    40    0     2  2030-01-01 09:12        0  settling since 10:02
+shop   checkout  2            3      0      0     0     1    2     0  2030-01-02 08:00        4  -
+stranded: shop checkout version 1 has 1,054+ live tasks and no live worker registers it
+```
+
+`ripresa doctor`'s `versions` check moves to the inventory, so a version with only sleeping or waiting tasks is reported too.
+
+**E11's last Done-when line.** The claims half holds today (section 1.1). The inventory half is a test that grows 10,000 ready tasks of version 1 (1,000,000 with `RIPRESA_E2E_HEAVY=1`) and one worker of version 2: `version_inventory` returns (q, job, 1) with `ready` 1,000 and `capped`, `workers` 0 and `stranded`, reading the same entries at both sizes, and `ripresa versions` prints the stranded line.
+
+**Alternatives.** Counting other states through `tasks_listed (state, queue, id)` row by row within the budget: with a million scheduled tasks of version 1 in the queue, version 2's count would read 10,000 of version 1's entries and say only `capped`. Widening `tasks_listed`'s key would change `list_tasks`' order, which is protocol 1. An index over every live state, `ready` included, would add an entry to every immediate enqueue and every promotion on the hot path. Exact counters per key and state are E18's to design (above).
+
+### 2.6 Draining
+
+**Decision: an administrator drains a (queue, task, version); every way of creating a task of it then refuses with a new SQLSTATE, `RP004`; the drain's report says `empty` only once no transaction that could have missed the drain is left and no live task of the version remains; and the drain can be undone.** No enqueue takes a lock for it.
+
+**The functions** (file `855_drains.sql`):
+
+| Function | Returns |
+|---|---|
+| `drain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `draining` (recorded now) or `already_draining`. Administrator. Options `on_behalf_of` and `reason`, as for `cancel`. Audited (`drain_version`, details `{"queue", "task", "version"}`). Records a row of `ripresa.version_drains (queue, task, version, drained_at, actor, on_behalf_of, reason, mark xid8, horizon xid8, settled_at)` and adds 1 to the queue's `drains` counter |
+| `undrain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `undrained` or `not_draining`. Administrator, audited (`undrain_version`). Deletes the row and takes 1 from the counter: enqueues whose snapshot sees it are accepted again, and one whose snapshot still sees the drain is refused, the safe direction |
+| `drain_status(p_queue text, p_task text, p_version int)` | one `jsonb`: `{"state": "draining" \| "settling" \| "empty" \| "not_draining", "live": {per state, as the inventory}, "capped", "waiting_for": null \| {"pid", "xid", "xmin"}, "schedules", "drained_at", "settled_at"}`. Administrator. It advances the drain's bookkeeping (below) and writes nothing else. `schedules` counts, to 100, the schedules whose definition still names the version |
+
+**What refuses.** Every way of creating a task of a drained key raises `RP004` (`version drained: queue <q> task <t> version <v> takes no new tasks`), with nothing written:
+
+- `enqueue`, `enqueue_many` (the whole batch), `spawn` and schedule occurrences, all through `ripresa.enqueue_checked`, after an idempotency key's reservation, so a repeat of an existing task still returns it with `created = false`, as admission's `RP001` does. The check reads the queue row's `drains` counter, which the enqueue reads already, and probes `version_drains` only when it is above 0: an enqueue on a queue without drains reads nothing more.
+- `continue_as_new` into the drained version, given or kept (`coalesce(p_options.handler_version, the task's)`), after its cancellation check. A continued run is a fresh history and needs no old code, so moving it to a new version is always safe, and a long-lived workflow that kept its version could keep a drained one alive for ever. The SDK raises its drained error in the handler (Python `VersionDrained`, stored type `version_drained`, not retryable), which may call `continue_as_new` again with another version (E06 rule 9 lets a spent attempt continue as new), or return, or raise.
+- A schedule's occurrence: the schedules job treats `RP004` as the schedule's own error and quarantines the schedule, with the drain's message, instead of aborting the tick (`tick_error_kind` calls class `RP` fatal today, so `820_schedule_tick.sql` gains the case beside `RP001`). A new definition lifts the quarantine, which is what the redeployed application's `reconcile_schedules` does when it declares the new version.
+- `spawn` on a replay finds its checkpoint and creates nothing, so it is never refused. A first-run spawn refused with `RP004` follows section 6 item 19 (b), like `RP003`.
+- On the application's own connection, inside its transaction, SDKs map `RP004` and raise without retrying (section 6 item 17).
+
+Claims aren't affected: workers of the drained version go on claiming its tasks until none is left. `resume` of a task of a drained version is allowed, since it creates no task: the task is live again, the drain's report goes back from `empty` to `settling` or `draining` until it's gone, and `ripresa tasks resume` warns.
+
+**The race between a drain and an enqueue in flight** (STATUS, "Stale snapshots"). An enqueue reads the counter and the drain table from its snapshot; a drain that commits after that snapshot is missed, and the enqueue commits a task of the drained version. Making the enqueue's read conflict with the drain would cost every enqueue a row lock or a write, so the enqueue doesn't; instead the drain's report waits until every transaction that could have missed the drain has ended, as `CREATE INDEX CONCURRENTLY` waits for older snapshots. A drain applies to the enqueues whose snapshot sees it, the exception the rule allows for a setting documented to apply from the next call, and its report is exact at every isolation level. Probe P1 (Part 3) checked what PostgreSQL shows every role:
+
+- *READ COMMITTED:* an engine call is one client statement, and its snapshot keeps the backend's `backend_xmin` set for the whole call, across the PL/pgSQL function's inner statements and their own snapshots. A call that missed the drain took its snapshot before the drain committed, so its `backend_xmin` is at or before the drain's xid until the call ends; the xid it assigned then stays running until its transaction ends.
+- *REPEATABLE READ and SERIALIZABLE:* the transaction's snapshot keeps `backend_xmin` set until the transaction ends.
+- *A prepared transaction* leaves its backend, and with it its xmin, but its xid stays running (`pg_prepared_xacts`) until `COMMIT PREPARED`.
+
+So `drain_status` advances the drain in three steps, each in its own call or several in one:
+
+1. **Mark.** A call whose transaction has no xid yet reads the drain as committed, then records a new xid of its own as `mark` (`pg_current_xact_id()`, assigned after that read).
+2. **Horizon.** Once no other backend of this database (autovacuum aside) has a `backend_xmin` at or before the mark, every call that took its snapshot before the drain has ended, and every xid such a call assigned was assigned before this moment. The call records `horizon`, the next xid to be assigned (`pg_snapshot_xmax(pg_current_snapshot())`, read after `pg_stat_activity`).
+3. **Settled.** Once no backend of this database has a `backend_xid` before the horizon and no prepared transaction of this database has one either (`pg_prepared_xacts`), every task an enqueue that missed the drain created is committed or gone. The call records `settled_at`.
+
+Then `empty` is a count, from a fresh snapshot, of the version's live tasks (as the inventory counts them) that finds none. Until then the report is `settling` and names the backend it waits for (`pid`, and its `xid` or `xmin`; a plain role sees both, though not `xact_start` or `state`), so an operator can see an idle-in-transaction session holding a drain up. `pg_stat_activity`'s columns are 32-bit xids, so they are compared with the 64-bit marks through `age()`, which is safe because every running xid is within 2^31 of the current one. `pg_stat_clear_snapshot()` comes before each read of `pg_stat_activity` in a call.
+
+The model `specs/VersionDrain.tla` (Part 3) checks the protocol at both isolation levels with prepared transactions, and fails without each step: without the settle (`NoSettle`), with the horizon's xmin wait alone (`XminOnly`), and with E17 P2's form, every condition against the one mark (`XidAtMark`): a REPEATABLE READ transaction that assigns its xid after the mark and then prepares is no longer in a backend and has no xid older than the mark, yet its task commits later.
+
+**Alternatives.**
+
+- *Each enqueue takes `FOR SHARE` on a row per version:* exact at once, but a tuple lock writes the row's header and WAL at every enqueue, and concurrent producers of one version share it through MultiXacts. The busiest producer path would pay for a rare administrative action.
+- *A shared advisory key per version, exclusive for the drain:* a lock-manager acquisition per enqueue, no help under REPEATABLE READ (an older snapshot still misses the row), and a drain waiting for the key queues every new enqueue of the version behind it.
+- *The CREATE INDEX CONCURRENTLY wait through `pg_locks`' virtualxid rows:* reading `pg_locks` takes every lock partition; `pg_stat_activity`'s `backend_xmin` and `backend_xid` are visible to every role and enough.
+- *No settle:* the report says `empty` while an enqueue that missed the drain is still open; it commits after the old workers are gone, and its task strands (`NoSettle`).
+- *A per-version flag that producers must refresh (polling):* still stale under REPEATABLE READ, and a cost per enqueue.
+
+**SQLSTATE.** `RP004`, beside `RP001` (queue full) and `RP003` (task bound): an expected state, not invalid input, so not `22023`; and Ripresa's own, so SDKs map it as they map the others. A new SQLSTATE on `enqueue` is something 1.x may not add (the contract's "Never" list), so `RP004` lands before 1.0, or behind a protocol version after it.
