@@ -242,12 +242,12 @@ An early return reads `at seq 7 the handler returned; the history has step 'noti
 
 - **Who:** the observer role, never the administrator alone: observers already read results, checkpoints and children's rows (`task`, `checkpoints`, `wait_results`), and operators act on tasks without reading the data in them (decided after CLI review 1). It writes nothing, so it runs on a hot standby, away from the primary's workload.
 - **What:** `p_filter` takes `queue`, `task`, `version`, `which` (`live`, the default: every state but the three final ones; `finished`; `all`), `task_ids` (up to 1,000), `before_id` and `no_results` (leave each task's own result out: a replay doesn't need it). Live tasks of a (queue, task) come through the version inventory's index, `tasks_ready` and the running set (section 2.5); any other selection walks ids downwards (newest first, UUIDv7), filtering row by row within the budget, as `list_tasks` does.
-- **Bounds:** the reads' rules ("Operator reads (E19)"): plans that keep to indexes, at most `cli_scan_rows()` (10,000) index entries a call, and at most 32 MiB of `jsonb` text, of which a single value takes at most 1 MiB, so a call always returns at least one whole line. A task whose history doesn't fit goes on in the next call: the cursor names the task, the part and the last seq or index written.
+- **Bounds:** the reads' rules ("Operator reads (E19)"): plans that keep to indexes, at most `cli_scan_rows()` (10,000) index entries a call, and at most 32 MiB of `jsonb` text, of which a single value takes at most 1 MiB, so a call always returns at least one whole line. A task whose history doesn't fit goes on in the next call, under the same snapshot (below): the cursor names the task, the part, the last seq or index written, and the snapshot.
 
 Each task's lines come together, in this order, and end with its `end` line; a file is the CLI's header line and the pages' lines without their `page` lines (format 1):
 
 ```
-{"type":"export","format":1,"protocol":1,"exported_at":"2030-01-01T00:00:00.000000Z","source_hash":"...","filter":{"queue":"shop","task":"checkout","which":"live"}}
+{"type":"export","format":1,"protocol":1,"exported_at":"2030-01-01T00:00:00.000000Z","source_hash":"...","snapshot":"task","filter":{"queue":"shop","task":"checkout","which":"live"}}
 {"type":"task","task_id":"01929d5e-...","queue":"shop","task":"checkout","version":2,"state":"waiting","run":1,"epoch":3,"failures":0,"payload":{"order":42},"headers":{},"enqueued_at":"...","started_at":"...","finished_at":null,"result":null,"error":null,"parent_id":null,"root_id":"01929d5e-..."}
 {"type":"attempt","task_id":"01929d5e-...","epoch":1,"outcome":"suspended","started_at":"...","ended_at":"...","error_type":null}
 {"type":"checkpoint","task_id":"01929d5e-...","seq":-1,"kind":"patch","name":"charge-in-cents","value":{"seq":1},"epoch":1,"written_by":"holder","created_at":"..."}
@@ -256,7 +256,30 @@ Each task's lines come together, in this order, and end with its `end` line; a f
 {"type":"end","task_id":"01929d5e-...","attempts":3,"checkpoints":5,"wait_results":1}
 ```
 
-Attempts come in epoch order, checkpoints in seq order (patches first, at their negative seqs), children's rows by seq and index. The replay ignores a task without its `end` line (a file cut short) and refuses a format it doesn't know. `ripresa export [--queue Q] [--task T] [--version V] [--live|--finished|--all] [--ids FILE] [--limit 10000] [--no-results] [--out FILE]` pages until its limit of tasks, writes the file, and reports tasks, lines, bytes and whether a page was capped on stderr.
+Attempts come in epoch order, checkpoints in seq order (patches first, at their negative seqs), children's rows by seq and index. The replay replays a task only when its lines end with its `end` line and that line's counts match the lines it read; otherwise the task is `skipped` (a file cut short, or spliced). It refuses a format it doesn't know. `ripresa export [--queue Q] [--task T] [--version V] [--live|--finished|--all] [--ids FILE] [--limit 10000] [--no-results] [--snapshot task|whole] [--out FILE]` pages until its limit of tasks, stopping only at a task's end, writes the file, and reports tasks, lines, bytes, tasks left out and whether a page was capped on stderr.
+
+**One snapshot per task.** Without one, ordinary READ COMMITTED pages can cross a write behind the cursor. Astra's probe exports step `base` at seq 0, then a worker takes patch `p` at `k = 1` (seq −1) and records step `compute` at seq 1, and the next page, reading seqs above 0, exports `compute` without `p`. Production answers `p` true, and the exported history answers false. So every line of a task is read under one snapshot, and a task whose history changed while it was exported never gets an `end` line:
+
+- *Within one call,* every line comes from one statement's snapshot, at any isolation level. Most tasks fit in one call.
+- *Across calls,* a task goes on only under the snapshot that began it. The `page` line's `next`, when it stops inside a task, carries `snapshot`: the SHA-256 of the call's `pg_current_snapshot()` as text (xmin, xmax and the running xids, sorted). A call given such a cursor computes its own snapshot's digest first, and if they differ it raises `25000` ("export continues a task only under the snapshot that began it") before it returns a line. Two equal snapshots see exactly the same rows, so the check is exact at every isolation level. In practice it means the continuation runs in the REPEATABLE READ transaction that read the task's first page: a READ COMMITTED client can export a task that fits in one call, and nothing longer.
+- *The CLI* reads every page in a `REPEATABLE READ READ ONLY` transaction. It commits whenever a page ends at a task boundary, so a snapshot lives for the pages of at most one task that runs across calls, never for the whole export. It holds each task's lines until their `end` line and writes them then: in memory up to 64 MiB, then in a temporary file. When a continuation fails (`25000`, or `40001` for a standby's recovery conflict, or a lost connection), it rolls back, drops the task's held lines and starts the task again from its first line in a new transaction, at most three times. After that it leaves the task out, writes none of its lines, names it on stderr and counts it as `incomplete` in its summary, and exits 7 when any task was left out.
+- *The engine refuses, the CLI restarts.* So a client that ignores the protocol gets an error, not an `end` line, and the replay skips the task's partial lines.
+
+What that gives the three cases Astra named, for a task read across two calls:
+
+| Between the pages | Under the CLI's snapshot | A continuation under another snapshot |
+|---|---|---|
+| a patch is inserted (the probe) | the history as of the snapshot, without the patch, and its `end` line: the replay decides `p` as production would have at that point | `25000`, no `end` line |
+| `continue_as_new` replaces the run | the old run, whole | `25000` |
+| retention deletes the task | the task as of the snapshot, whole | `25000` |
+
+The export as a whole isn't one point in time: each task is read under its own snapshot. A selection that walks several structures (the live tasks of a key, section 2.5) across pages can therefore miss a task that moves between them between two pages, or meet it twice. The replay keeps the first complete copy of a task id, and the CLI's summary says the export isn't a point in time. `--snapshot whole` keeps one REPEATABLE READ transaction for the whole export (`"snapshot": "whole"` in the header): one point in time, no task missed or met twice.
+
+The costs that decided between the options:
+
+- *A snapshot per task* (the default). The snapshot holds back vacuum's horizon for the pages of one task: usually one call, at most a task's history divided by 32 MiB. On a hot standby, a recovery conflict cancels a query only after `max_standby_streaming_delay` (30 s by default), and the CLI restarts that one task.
+- *One snapshot for the whole export* (`--snapshot whole`). On a primary it holds back vacuum for the export's whole run: minutes for 10,000 tasks, longer for more, with dead tuples piling up in the busiest tables (`tasks`, `checkpoints`) meanwhile. On a standby its queries are cancelled after `max_standby_streaming_delay` unless `hot_standby_feedback` is on, which moves the same bloat to the primary. The CLI says so when the flag is given.
+- *A validation protocol* (a history generation that each task's last page checks, restarting or marking the task). It needs a generation that every change to a task's history moves: patches, checkpoints, attempts, children's rows and the task row itself. `put_checkpoint` writes no task tuple, so that is a witness write on every checkpoint, B2's rejected hot-path cost. The alternative, a summary compared at the end (run, epoch, counts and highest and lowest seq), is complete only as long as the summary keeps up with every kind of change to every table a history spans. Rejected.
 
 **Privacy.** The file holds payloads, step values, children's results, messages and, unless `--no-results`, results: it is production data, and the CLI says so when it writes one. Redaction can't keep a replay exact in general, because a replay hands the recorded values to the handler and the handler branches on them. So 1.0 offers `--no-results`, and E20's encryption codec (section 2.7) keeps values encrypted in the file, the replay decrypting them with the application's codec where its keys are. 1.1 may add `--redact <path>`, replacing values with placeholders of the same JSON type, valid only where the code doesn't branch on them, with the report naming the tasks redacted.
 
@@ -285,7 +308,7 @@ Attempts come in epoch order, checkpoints in seq order (patches first, at their 
 | `undecodable` | a payload or recorded value the application's codec can't read, naming the codec id (section 2.7) or the field, never the value |
 | `raised` | the handler raised, outside a replayed step failure, before the end of its history |
 | `unserved` | the application registers no handler for the task's (task, version) |
-| `skipped` | the task's lines end without its `end` line |
+| `skipped` | the task's lines end without its `end` line, or with one whose counts don't match them |
 
 Totals follow by status and by (task, version). The exit status is 0 when nothing diverged or was undecodable (and, with `--fail-on`, nothing raised or was unserved), 1 otherwise, and 2 for a usage error or a file it can't read. `--json` writes a line per task and a summary line. Finished tasks replay too: a corpus of recent histories shows that the new code still takes the paths the old one took, while live tasks are the ones it must replay exactly.
 
@@ -481,6 +504,7 @@ GPT-6 Astra's review of round 1 (`.empryo/rv_e11_design_astra1.md`) and where ea
 |---|---|
 | B1, the drain's horizon | a real allocation barrier, `ripresa.xact_barrier` (section 2.6), shared with E17: a new xid as the horizon, taken after the snapshot step by a transaction that held none; backends' xids read before prepared transactions'; `drain_status` at READ COMMITTED on a primary, holding no xid when it starts; VersionDrain with the SQL's horizon and the variants `SnapshotXmax`, `PreparedFirst` and `OwnXid`; probe P3 |
 | B2, `patched`'s guard and a stale snapshot | the Snapshots rule's restriction (section 2.1): `patched` refuses REPEATABLE READ and SERIALIZABLE (`25000`), locks the task row in one statement and reads in later ones at READ COMMITTED; every writer of a checkpoint at seq ≥ 0 locks the task row first (all eight in `main` checked, none doesn't); the witness row and a uniqueness mechanism weighed with their hot-path cost; `specs/PatchGuard.tla`; tests at READ COMMITTED, REPEATABLE READ and SERIALIZABLE with `progress_ms` unset |
+| B3, a coherent export per task | one snapshot per task (section 2.4): a cursor inside a task carries its snapshot's SHA-256 and a continuation under another snapshot is refused (`25000`); the CLI reads pages in REPEATABLE READ READ ONLY transactions committed at task boundaries, holds a task's lines until its `end` line and restarts a task whose continuation fails; the `end` line's counts checked by the replay; `--snapshot whole` for one point in time; the validation protocol weighed and rejected; tests for a patch between pages, `continue_as_new` and retention |
 
 ## Part 3: models and probes
 
