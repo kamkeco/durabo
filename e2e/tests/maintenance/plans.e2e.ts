@@ -11,7 +11,7 @@ import type pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
-import { growBacklog, lit, planProblems, rolledBack, type StatementPlan, statementPlans, T0, WORKER } from '../claims/helpers.ts';
+import { growBacklog, lit, type PlanNode, planProblems, rolledBack, type StatementPlan, statementPlans, T0, WORKER } from '../claims/helpers.ts';
 
 const TICK = 'select * from ripresa_v1.tick(null, 60000)';
 const AT = `${lit(T0)}::timestamptz`;
@@ -92,6 +92,123 @@ async function growBase(s: pg.Client): Promise<void> {
   // Every job has 1,500 rows set aside for an hour, so a statement that reads all of a job's
   // deferrals reads more rows than the guard allows.
   for (const job of [1, 2, 3, 4]) await defer(s, job, 1, 1, 1500, `${AT} + interval '1 hour'`);
+}
+
+/** Autovacuum off on every table of the engine, so their statistics stay as the test took them. */
+async function freezeStatistics(s: pg.Client): Promise<void> {
+  const { rows } = await s.query<{ t: string }>(
+    "select format('%I.%I', n.nspname, c.relname) as t from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'ripresa' and c.relkind = 'r'",
+  );
+  for (const { t } of rows) await s.query(`alter table ${t} set (autovacuum_enabled = off)`);
+}
+
+/**
+ * The indexes through which tick_deferrals was searched for a task by its id: a probe of whether a
+ * row is set aside reads its one key, never the job's range of tick_deferrals_due (rule g). An index
+ * condition on a later key column isn't counted as rows removed, so planProblems can't see that.
+ */
+function deferralProbes(plans: StatementPlan[]): string[] {
+  const found = new Set<string>();
+  const visit = (n: PlanNode): void => {
+    if (n['Relation Name'] === 'tick_deferrals' && /task_id = /.test(`${String(n['Index Cond'] ?? '')} ${String(n['Filter'] ?? '')}`)) {
+      found.add(String(n['Index Name'] ?? n['Node Type']));
+    }
+    for (const child of n.Plans ?? []) visit(child);
+  };
+  for (const p of plans) visit(p.plan);
+  return [...found].sort();
+}
+
+/** Rows read and buffers touched by the scans of each of `relations`, over all of `plans`. */
+function scanCosts(plans: StatementPlan[], relations: string[]): Record<string, { rows: number; buffers: number }> {
+  const costs = Object.fromEntries(relations.map((r) => [r, { rows: 0, buffers: 0 }]));
+  const visit = (n: PlanNode): void => {
+    const c = costs[String(n['Relation Name'])];
+    if (c !== undefined) {
+      c.rows += Number(n['Actual Loops'] ?? 1) * (Number(n['Actual Rows'] ?? 0) + Number(n['Rows Removed by Filter'] ?? 0));
+      c.buffers += Number(n['Shared Hit Blocks'] ?? 0) + Number(n['Shared Read Blocks'] ?? 0);
+    }
+    for (const child of n.Plans ?? []) visit(child);
+  };
+  for (const p of plans) visit(p.plan);
+  return costs;
+}
+
+/** What each job reports when it did its work. */
+const DID: Record<string, string> = {
+  running: 'processed',
+  promote: 'promoted',
+  deadlines: 'failed',
+  waits: 'resolved',
+  cascade: 'cancelled',
+  retention: 'deleted',
+  schedules: 'fired',
+};
+
+/**
+ * Due work for every job of a tick, beside growBase's tables, with 1,500 deferrals of E06's jobs too:
+ * running tasks whose lease ran out, tasks past their start deadline, due scheduled tasks, waits past
+ * their deadline among 2,000 that aren't, a finished parent whose children the cascade cancels,
+ * queued cancellations and abandoned children, finished tasks past their expire_at with history
+ * and keys, reservations run out, and 5 due schedules among 1,000 (995 of the others parked until later).
+ */
+async function growDue(s: pg.Client): Promise<void> {
+  await tasks(s, 4, 20, { ...RUNNING, max_attempts: '3', retry: `'{"kind": "fixed", "delay_ms": 1000}'` });
+  await attempts(s, 4, 1, 20);
+  await leases(s, 4, 1, 20, `${AT} - interval '1 second'`);
+  await tasks(s, 6, 20, { start_deadline_at: `${AT} - interval '1 second'` });
+  await tasks(s, 7, 50, { state: "'scheduled'", run_at: `${AT} - interval '1 minute'` });
+  // Waits: 50 due, 2,000 due tomorrow.
+  await tasks(s, 15, 2050, { state: "'waiting'", epoch: '1' });
+  await s.query(`insert into ripresa.waits (task_id, seq, kind, name, epoch, topic, deadline_at, created_at)
+                 select ${id(15, 'g')}, 0, 'receive', 'r', 1, 't',
+                        case when g <= 50 then ${AT} - interval '1 second' else ${AT} + interval '1 day' end, ${AT} - interval '1 hour'
+                 from generate_series(1, 2050) as g`);
+  // The cascade: a finished parent with 30 children, 20 queued cancellations, 10 abandoned rows.
+  await tasks(s, 17, 1, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '1 minute'`, expire_at: `${AT} + interval '7 days'`, result: "'{}'", cascade_pending: 'true' });
+  await tasks(s, 18, 30, { parent_id: id(17, '1'), root_id: id(17, '1') });
+  await tasks(s, 19, 20);
+  await s.query(`insert into ripresa.cancel_queue (task_id, reason, owner_id, queued_at)
+                 select ${id(19, 'g')}, 'abandoned', ${id(17, '1')}, ${AT} - interval '1 minute' from generate_series(1, 20) as g`);
+  await tasks(s, 20, 10, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '1 minute'`, expire_at: `${AT} + interval '7 days'`, result: "'{}'" });
+  await tasks(s, 21, 10);
+  await s.query(`insert into ripresa.abandoned (id, owner_id, children, queued_at)
+                 select ${id(22, 'g')}, ${id(20, 'g')}, array[${id(21, 'g')}], ${AT} - interval '1 minute' from generate_series(1, 10) as g`);
+  // Retention: 50 finished tasks past their expire_at, two attempts and two checkpoints each, 25
+  // with a key; 20 reservations of tasks gone, run out.
+  await tasks(s, 8, 50, {
+    state: "'succeeded'",
+    epoch: '2',
+    finished_at: `${AT} - interval '8 days'`,
+    expire_at: `${AT} - interval '1 day'`,
+    result: "'{}'",
+    idempotency_key: "case when g <= 25 then 'key-' || g end",
+  });
+  await s.query(`insert into ripresa.attempts (task_id, epoch, worker_id, started_at, ended_at, outcome)
+                 select ${id(8, 'g')}, e, ${lit(WORKER)}, ${AT} - interval '9 days', ${AT} - interval '8 days', 'failed'
+                 from generate_series(1, 50) as g, generate_series(1, 2) as e`);
+  await s.query(`insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
+                 select ${id(8, 'g')}, c, 'step', 's', '1', 2, ${AT} - interval '9 days' from generate_series(1, 50) as g, generate_series(0, 1) as c`);
+  await s.query(`insert into ripresa.idempotency_keys (queue, key, task_id, created_at, expires_at)
+                 select 'q', 'key-' || g, ${id(8, 'g')}, ${AT} - interval '9 days', null from generate_series(1, 25) as g
+                 union all
+                 select 'q', 'gone-' || g, ${id(14, 'g')}, ${AT} - interval '9 days', ${AT} - interval '1 hour' from generate_series(1, 20) as g`);
+  for (const job of [10, 11]) await defer(s, job, 1, 1, 1500, `${AT} + interval '1 hour'`);
+  // Schedules: 1,000, of which 5 are due, and 995 of the others parked until later.
+  await s.query(`select * from ripresa_v1.put_schedule('template', '{"every_ms": 1000, "queue": "q", "task": "job"}')`);
+  await s.query(
+    `insert into ripresa.schedules (name, owner, spec, cron, every_ms, anchor, time_zone, queue, task, payload, options,
+                                    missed, catch_up_max, grace_ms, overlap, state, next_fire_at, due_at, created_at, updated_at)
+     select format('s%s', lpad(i::text, 6, '0')), t.owner, t.spec, t.cron, t.every_ms, t.anchor, t.time_zone, t.queue,
+            t.task, t.payload, t.options, t.missed, t.catch_up_max, t.grace_ms, t.overlap, 'active', f.at, f.at, t.created_at, t.updated_at
+     from ripresa.schedules as t, generate_series(1, 1000) as i,
+          lateral (select case when i <= 5 then ${AT} - interval '1 second' else ${AT} + interval '1 day' end as at) as f
+     where t.name = 'template'`,
+  );
+  await s.query("delete from ripresa.schedules where name = 'template'");
+  await s.query(`insert into ripresa.schedule_parked (name, until, failures, sqlstate, message)
+                 select format('s%s', lpad(i::text, 6, '0')), ${AT} + interval '1 hour', 1, 'P0001', 'parked by the test'
+                 from generate_series(6, 1000) as i`);
 }
 
 async function vacuum(s: pg.Client): Promise<void> {
@@ -227,6 +344,46 @@ test.describe("tick's jobs plan every statement as index probes over grown table
     expect(ran(plans, statements)).toEqual(Object.fromEntries(statements.map((f) => [f, true])));
     expect(planProblems(plans)).toEqual([]);
   });
+
+  for (const skew of ['grown after statistics taken small', 'shrunk after statistics taken large'] as const) {
+    test(`every job's statements, after ANALYZE on tables ${skew}: running, promote, deadlines, waits, cascade, retention and schedules (rule g)`, { timeout: 180_000 }, async ({
+      db,
+      invariants,
+    }) => {
+      invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5', 'S']);
+      const s = await db.session();
+      await freezeStatistics(s);
+      if (skew === 'grown after statistics taken small') {
+        // Statistics of a nearly empty install: a few rows of each kind, one job's deferrals.
+        await s.query("select ripresa_v1.put_queue('q', '{}')");
+        await tasks(s, 30, 5);
+        await defer(s, 1, 30, 1, 5, `${AT} + interval '1 hour'`);
+        await s.query('analyze');
+        await growBase(s);
+        await growDue(s);
+      } else {
+        // Statistics of a far larger install, which then shrank: 20,000 more finished tasks, and
+        // 5,000 more deferrals of every job, all due, deleted after the ANALYZE.
+        await growBase(s);
+        await growDue(s);
+        await tasks(s, 31, 20_000, { state: "'succeeded'", epoch: '1', finished_at: `${AT} - interval '8 days'`, expire_at: `${AT} - interval '1 day'`, result: "'{}'" });
+        for (const job of [1, 2, 3, 4, 10, 11]) await defer(s, job, 31, 1, 5000, `${AT} - interval '1 minute'`);
+        await s.query('analyze');
+        await s.query(`delete from ripresa.tick_deferrals where task_id = any (${ids(31, 1, 5000)})`);
+        await s.query(`delete from ripresa.tasks where id = any (${ids(31, 1, 20_000)})`);
+      }
+      const report = await tickReport(db);
+      const plans = await tickPlans(db);
+      console.log(`plans (${skew}): ${JSON.stringify(scanCosts(plans, ['tick_deferrals', 'schedules', 'schedule_parked', 'purge_expiry']))}`);
+      // Not vacuous: every job had work, and did it.
+      const did = Object.fromEntries(
+        Object.entries(DID).map(([job, key]) => [job, Number((report[job] as Record<string, number> | undefined)?.[key] ?? 0) > 0]),
+      );
+      expect(did).toEqual(Object.fromEntries(Object.keys(DID).map((job) => [job, true])));
+      expect(planProblems(plans)).toEqual([]);
+      expect(deferralProbes(plans)).toEqual(['tick_deferrals_pkey']);
+    });
+  }
 
   test("a tick whose jobs another caller is running: each job's probe of when it falls due", async ({ db }) => {
     const s = await db.session();

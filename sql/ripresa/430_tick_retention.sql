@@ -99,7 +99,8 @@ begin
     where gone.idempotency_key is not null
       and k.queue = gone.queue and k.key = gone.idempotency_key and k.task_id = gone.id
   ), moved as (
-    delete from ripresa.purge_expiry as p using gone where v_moved and p.task_id = gone.id
+    -- By key, never a join, which stale statistics turn into a scan of the whole index (rule g).
+    delete from ripresa.purge_expiry as p where v_moved and p.task_id = any (array(select g.id from gone as g))
   )
   delete from ripresa.tasks as t using gone where t.id = gone.id;
   get diagnostics v_deleted = row_count;

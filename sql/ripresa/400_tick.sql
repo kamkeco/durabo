@@ -118,7 +118,13 @@ create table ripresa.tick_deferrals (
   message text,
   primary key (job, task_id)
 );
-create index tick_deferrals_due on ripresa.tick_deferrals (job, until, task_id);
+-- A job's deferrals by when they are due again, for the three statements below that read them in
+-- that order, which name the job as job::int. No probe of one task's deferral can use it (rule g):
+-- its key is that expression and until, and task_id is only carried. With job as its first column,
+-- statistics that call a job's range small (taken before the job deferred much) made the planner
+-- answer `job = $1 and task_id = $2` from the job's whole range here instead of from the primary
+-- key, task_id a key column or not, reading every deferral of the job for each probe.
+create index tick_deferrals_due on ripresa.tick_deferrals ((job::int), until) include (task_id);
 
 -- The halving a job's budget cut short (rule d), at most one a job: the rows left of the slice that
 -- raised last, none of which has run since, so they are known to raise together. tick_next
@@ -164,15 +170,15 @@ declare
   v_ids uuid[];
 begin
   delete from ripresa.tick_deferrals as d
-  where d.job = p_job and d.until <= p_now
+  where d.job::int = p_job and d.until <= p_now
     and (select t.id from ripresa.tasks as t where t.id = d.task_id) is null;
   v_ids := array(select i.id from ripresa.tick_bisections as b cross join lateral unnest(b.ids) as i(id)
                  where b.job = p_job
                    and (select d.until from ripresa.tick_deferrals as d where d.job = p_job and d.task_id = i.id) <= p_now
                  limit p_limit);
   return v_ids || array(select d.task_id from ripresa.tick_deferrals as d
-                        where d.job = p_job and d.until <= p_now and d.task_id <> all (v_ids)
-                        order by d.until, d.task_id limit p_limit - cardinality(v_ids));
+                        where d.job::int = p_job and d.until <= p_now and d.task_id <> all (v_ids)
+                        order by d.until limit p_limit - cardinality(v_ids));
 end $$;
 
 -- When a job's earliest deferred row is due again.
@@ -180,7 +186,7 @@ create function ripresa.tick_deferred_next(p_job int) returns timestamptz
 language plpgsql stable
 as $$
 begin
-  return (select d.until from ripresa.tick_deferrals as d where d.job = p_job order by d.until, d.task_id limit 1);
+  return (select d.until from ripresa.tick_deferrals as d where d.job::int = p_job order by d.until limit 1);
 end $$;
 
 -- Records a row a job could neither process nor quarantine (design rule 6), and warns. A plain

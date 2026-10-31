@@ -274,16 +274,19 @@ declare
   v_used int := 0;
 begin
   -- Ordered aggregates of one input, in p_names's order, each sorting its own input (no Sort node
-  -- reads a table): the rows, their plans and their places in p_names pair up by position.
-  select coalesce(array_agg(s order by n.i), '{}'),
-         coalesce(array_agg(ripresa.plan_schedule(s,
-           t.id is null or t.state in ('succeeded', 'failed', 'cancelled'), p_now) order by n.i), '{}'),
+  -- reads a table): the rows, their plans and their places in p_names pair up by position. Each
+  -- schedule, and its last task, probed by its key through a lateral subquery the planner can't
+  -- flatten (rule g): left to it, a join reads the whole primary key in a merge join when the
+  -- statistics are older than the table.
+  select coalesce(array_agg(x.s order by n.i), '{}'),
+         coalesce(array_agg(ripresa.plan_schedule(x.s,
+           l.id is null or l.state in ('succeeded', 'failed', 'cancelled'), p_now) order by n.i), '{}'),
          coalesce(array_agg(n.i order by n.i), '{}')
   into v_rows, v_plans, v_places
   from unnest(p_names) with ordinality as n (name, i)
-  join ripresa.schedules as s on s.name = n.name
-  left join ripresa.tasks as t on t.id = s.last_task_id
-  where s.state = 'active';
+  cross join lateral (select s from ripresa.schedules as s where s.name = n.name offset 0) as x
+  left join lateral (select t.id, t.state from ripresa.tasks as t where t.id = (x.s).last_task_id offset 0) as l on true
+  where (x.s).state = 'active';
 
   -- Admitted while their rows fit.
   for i in 1 .. cardinality(v_plans) loop
@@ -333,9 +336,9 @@ begin
   -- Fired: no longer parked. The job took the batch's parking records before firing it; one
   -- written since and held by another transaction is left, not waited for (E05's rule c).
   delete from ripresa.schedule_parked as k
-  where k.name in (select p.name from ripresa.schedule_parked as p
-                   where p.name = any (array(select x.name from unnest(v_plans) as x))
-                   order by p.name for update skip locked);
+  where k.name = any (array(select p.name from ripresa.schedule_parked as p
+                            where p.name = any (array(select x.name from unnest(v_plans) as x))
+                            order by p.name for update skip locked));
 
   return (
     select jsonb_build_object(
@@ -372,7 +375,7 @@ as $$
 begin
   begin
     delete from ripresa.schedule_parked as k
-    where k.name in (select p.name from ripresa.schedule_parked as p where p.name = p_name for update skip locked);
+    where k.name = any (array(select p.name from ripresa.schedule_parked as p where p.name = p_name for update skip locked));
     if p_sqlstate = '22023' and not ripresa.zone_resolves((select s.time_zone from ripresa.schedules as s where s.name = p_name)) then
       p_message := format('time_zone %s no longer resolves in PostgreSQL''s time-zone data (%s): give the schedule a zone that does, '
         || 'after ripresa.refresh_time_zones() if the data changed', quote_literal(
