@@ -119,8 +119,8 @@ of live workers and of schedules (by state); and how far tick is behind. JSON: `
 {"live", "capped", "live_ms"}, "schedules": {"count", "capped", "by_state"}, "maintenance": [{"job",
 "due_at", "lag_ms", "item", "capped"}]}` (a maintenance row whose probe the budget stopped before it
 found anything has `due_at` and `lag_ms` null). With every task in a few states, `status` reads the
-budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,925+`,
-`2,962+` and `1,111+`.
+budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,926+`,
+`2,963+` and `1,111+`; with every state over its share, each is counted to at least 1,111.
 
 ### `queues [--limit <n>] [--after <cursor>]`
 

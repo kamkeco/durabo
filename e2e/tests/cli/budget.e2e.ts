@@ -71,6 +71,40 @@ async function pages<T>(s: pg.Client, sql: string, cursor: (next: unknown) => un
   return out;
 }
 
+test('task_counts counts each state to at least 1,111 when all nine are over the cap: the entry that tells a count it has more is on top of the budget (CLI review 2, N6)', { timeout: 120_000 }, async ({ db, invariants }) => {
+  invariants.optOut('sets a queue\'s tasks waiting by UPDATE, without the open waits the engine would write behind them', ['I3']);
+  const s = await db.session();
+  const n = 1_200;
+  await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["n6"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
+  // Running, ready and scheduled tasks, and cancelled ones, through the engine.
+  await enqueueMany(s, 'n6', n);
+  for (let running = 0; running < n;) {
+    const { rows } = await s.query<{ n: string }>(`select count(*) as n from ripresa_v1.claim($1, 'n6', '[{"task": "job", "version": 1}]', 1000, 3600000)`, [WORKER_ID]);
+    expect(Number(rows[0]?.n)).toBeGreaterThan(0);
+    running += Number(rows[0]?.n);
+  }
+  await enqueueMany(s, 'n6', n);
+  await enqueueMany(s, 'n6', n, { run_at: '2031-01-01T00:00:00Z' });
+  await enqueueMany(s, 'n6c', n);
+  await s.query("select count(ripresa_v1.cancel(t.id)) from ripresa.tasks as t where t.queue = 'n6c'");
+  // Waiting, held, quarantined and failed ones, a queue of each, set from ready by UPDATE.
+  for (const [queue, set] of [
+    ['n6w', "state = 'waiting'"],
+    ['n6h', "state = 'held'"],
+    ['n6q', `state = 'quarantined', error = '{"type": "Undecodable", "message": "x"}'`],
+    ['n6f', `state = 'failed', error = '{"type": "Boom", "message": "x"}', finished_at = now(), expire_at = now() + interval '7 days'`],
+  ] as const) {
+    await enqueueMany(s, queue, n);
+    await s.query(`update ripresa.tasks set ${set} where queue = $1`, [queue]);
+  }
+  await s.query('vacuum analyze ripresa.tasks');
+  const counts = (await s.query<{ state: string; count: number; capped: boolean }>('select * from ripresa_v1.task_counts(null, 10000)')).rows;
+  // The review's numbers: running and quarantined to 1,111, the other seven to 1,110.
+  expect(counts.filter((c) => !c.capped || c.count < 1_111), JSON.stringify(counts)).toEqual([]);
+  expect(counts.reduce((sum, c) => sum + c.count, 0)).toBeLessThanOrEqual(BUDGET);
+  expect(await entriesRead(s, 'select * from ripresa_v1.task_counts(null, 10000)')).toBeLessThanOrEqual(BUDGET + 9);
+});
+
 test('every read function reads at most its budget of index entries a call, at two backlog sizes', { timeout: 240_000 }, async ({ db }) => {
   const s = await db.session();
   await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["busy", "b1"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
