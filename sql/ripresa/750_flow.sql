@@ -6,7 +6,9 @@
 -- or ripresa.flow_slots, a holder owned by the attempt (task_id, epoch) that took it. Every
 -- transaction that moves a slot deletes it from one table and inserts it into the other, so for
 -- each limit, tokens + holders - owed = max_running at every commit (ripresa.flow_owed: what a
--- lowered limit still owes). Nobody locks a limit's row to use it:
+-- lowered limit still owes). Under READ COMMITTED nobody locks a limit's row to use it (under
+-- REPEATABLE READ and SERIALIZABLE a free and a take share-lock it first, without waiting:
+-- ripresa.flow_fresh):
 -- - a claim takes a token with SKIP LOCKED, so claims on one hot key spread over its tokens, and
 --   parks the task as held (T20) when it can't lock one, which takes it out of the ready structure;
 -- - a holder row is locked only by its own task's transactions, which hold the task's row first,
@@ -96,6 +98,38 @@ create table ripresa.flow_counts (
 create function ripresa.flow_lock_space() returns int
 language sql immutable parallel safe
 as $$ select 1380536403 $$; -- 'RIPS'
+
+-- Whether a free or a take may decide from what this transaction reads of limit p_key_id: its
+-- debts, its tokens, whether it still exists (contract section 3, "Snapshots"). Under READ
+-- COMMITTED, always: each statement reads what committed before it, so a free sees every debt a
+-- lowering committed before it, and a lowering that commits meanwhile is in force only from then
+-- (FlowSlots). Under REPEATABLE READ and SERIALIZABLE the transaction reads its snapshot, which may
+-- predate a lowering committed since (review B1). So it takes the queue's flow lock shared, without
+-- waiting: false while put_queue, which holds it exclusively from before it touches a limit until
+-- it commits, is changing the queue's limits. Held, it keeps any change from starting before this
+-- transaction ends, and no stream of these starves put_queue. Then it locks the limit's row FOR
+-- SHARE, which every change writes: a change committed since the snapshot raises 40001. Only a
+-- change locks that row otherwise, so this never waits. True for a limit the snapshot doesn't
+-- have: a removed one, which takes no slot.
+create function ripresa.flow_fresh(p_key_id bigint) returns boolean
+language plpgsql
+as $$
+declare
+  v_queue text;
+begin
+  if current_setting('transaction_isolation') in ('read committed', 'read uncommitted') then
+    return true;
+  end if;
+  select k.queue into v_queue from ripresa.flow_keys as k where k.id = p_key_id;
+  if v_queue is null then
+    return true;
+  end if;
+  if not pg_try_advisory_xact_lock_shared(ripresa.flow_lock_space(), hashtext(v_queue)) then
+    return false;
+  end if;
+  perform 1 from ripresa.flow_keys as k where k.id = p_key_id for share skip locked;
+  return found;
+end $$;
 
 create function ripresa.final_state(p_state text) returns boolean
 language sql immutable parallel safe
@@ -190,11 +224,16 @@ end $$;
 
 -- A holder of limit p_key_id was deleted: the limit is paid one slot it owes, or gets the slot back
 -- as a token and admits one held task. Never waits: owed rows are taken with SKIP LOCKED, the token
--- can't conflict (its slot was held), and admission skips locked tasks.
+-- can't conflict (its slot was held), and admission skips locked tasks. It sees the debts as
+-- committed (flow_fresh): under REPEATABLE READ or SERIALIZABLE a lowering committed since the
+-- snapshot raises 40001. One still under way is invisible to it, as to a free under READ COMMITTED
+-- that overlaps it, so the token it returns lies beside that lowering's owed rows, and the next
+-- claim pays one with it; a claim in this transaction finds the change under way (flow_claim).
 create function ripresa.flow_release(p_key_id bigint, p_slot bigint) returns void
 language plpgsql
 as $$
 begin
+  perform ripresa.flow_fresh(p_key_id);
   delete from ripresa.flow_owed as o
   where o.ctid = (select o2.ctid from ripresa.flow_owed as o2 where o2.key_id = p_key_id
                   limit 1 for update skip locked);

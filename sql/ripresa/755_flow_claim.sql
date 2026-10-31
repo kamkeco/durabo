@@ -17,8 +17,10 @@ begin
     return null;
   end if;
   -- The queue's settings after the locks: a change committed since the claim read them shows here,
-  -- or under REPEATABLE READ raises 40001.
-  select * into v_queue from ripresa.queues as q where q.name = p_queue for key share;
+  -- or under REPEATABLE READ and SERIALIZABLE raises 40001. FOR SHARE, since FOR KEY SHARE would
+  -- return the version the snapshot has: put_queue's update changes no key. put_queue, the only
+  -- writer of the row, holds the queue's flow lock while it does, so this never waits.
+  select * into v_queue from ripresa.queues as q where q.name = p_queue for share;
   if v_queue.max_running_per_key is null then
     return 0;
   end if;
@@ -52,7 +54,10 @@ end $$;
 -- can lock, or owes rows it can't lock, and the caller parks the task as held by it (the tokens
 -- locked so far stay as they are) for the next free or tick's flow job to admit; -1 when a key's
 -- limit is being created or changed, or its transaction paid its 100 debts, and the caller leaves
--- the task ready. Every statement is an index probe, with LIMIT only as the constant 1
+-- the task ready. A limit it takes a token of, it reads as committed (flow_fresh): under REPEATABLE
+-- READ or SERIALIZABLE a change committed since the snapshot raises 40001, and one under way leaves
+-- the task ready, so a free in this transaction that missed a lowering never lends its token to a
+-- take here (review B1). Every statement is an index probe, with LIMIT only as the constant 1
 -- (200_claim.sql).
 create function ripresa.flow_claim(
   p_task_id uuid, p_epoch bigint, p_queue text, p_own boolean, p_per_key boolean, p_key text,
@@ -97,6 +102,9 @@ begin
     if v_slot is not null then
       v_slots := v_slots || 0::bigint;
     else
+      if not ripresa.flow_fresh(v_limits[i]) then
+        return -1;
+      end if;
       loop
         -- Whether the limit owes, rows other transactions hold included.
         v_debt := exists (select 1 from ripresa.flow_owed as o where o.key_id = v_limits[i]);
