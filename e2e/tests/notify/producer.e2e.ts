@@ -10,6 +10,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, armShards, countByChannel, Listener, shardOf, wakeChannels } from './helpers.ts';
+import { WakeListener } from './wake.ts';
 
 /** Whether `client` can take the shard's arm right now (and gives it back at once if so). */
 async function canArm(client: pg.Client, channel: string): Promise<boolean> {
@@ -74,6 +75,45 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   await worker.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
   await e.enqueue(armed, 'job', { n: 4 });
   expect(await listener.drain(worker)).toEqual([]);
+
+  // S-1: a session that holds the arm without being a worker (any session can, T29) is a sentinel
+  // that never hands over. A worker that finds it armed covers; when that session lets go, nothing
+  // hands over and the producers stay silent, so the covered worker's work waits for its safety
+  // poll, as behind a dead sentinel (wake-arming.md, section 5).
+  const covered = await WakeListener.open(db, [{ queue: armed, capabilities: [{ task: 'mail', version: 1 }] }], [channel]);
+  expect(await armShards(worker, [channel])).toBe(true);
+  expect(await covered.arm([channel])).toEqual([{ channel, key: 'cover', state: 'covered' }]);
+  await worker.query('select pg_advisory_unlock(ripresa.lock_space(), 1000 + $1)', [shardOf(channel)]);
+  await e.enqueue(armed, 'mail', {});
+  await covered.settle(e.client);
+  expect(covered.take(channel)).toEqual({ work: false, handover: false });
+  expect(await listener.drain(worker)).toEqual([]);
+  // The safety poll's check finds the work.
+  expect(await covered.check([channel])).toEqual([{ channel, state: 'work' }]);
+  expect(await covered.release()).toEqual([]);
+});
+
+test("N-1: marks a session sets itself skip none of its decisions: ripresa.wake_marks counts only after its transaction's id", async ({ db }) => {
+  const e = await Engine.open(db);
+  await e.putQueue('q7', {});
+  const channel = (await wakeChannels(db, ['q7'])).get('q7') ?? '';
+  const s = shardOf(channel) ?? -1;
+  const listener = await Listener.open(db, [channel]);
+  // The review's probe H, in every shape a mark has had (round 3's per shard, round 4's per queue,
+  // and another transaction's id before it), set at session level.
+  const earlier = (await e.one<{ x: string }>('select pg_current_xact_id()::text as x')).x;
+  for (const marks of [`,${s},`, `,q7=${s},`, `${earlier},q7=${s},`]) {
+    await e.query("select set_config('ripresa.wake_marks', $1, false)", [marks]);
+    await e.enqueue('q7', 'job', { marks });
+    expect(await listener.drain(e.client), marks).toEqual([{ channel, payload: '' }]);
+  }
+  // Set in the transaction before its first row, with another transaction's id, too.
+  await e.query('begin');
+  await e.query("select set_config('ripresa.wake_marks', $1, true)", [`${earlier},q7=${s},`]);
+  await e.enqueue('q7', 'job', {});
+  await e.query('commit');
+  expect(await listener.drain(e.client)).toEqual([{ channel, payload: '' }]);
+  await e.query('reset ripresa.wake_marks');
 });
 
 test('a producer holds its shard key from its decision to its end, and a rollback sends nothing', async ({ db }) => {

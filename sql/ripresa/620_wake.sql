@@ -44,7 +44,8 @@ end $$;
 
 -- A worker's claimable set, what its claims pass: a JSON array of at most 1,000
 -- {"queue", "capabilities"}, capabilities as claim takes them. One row per distinct
--- (queue, task, version), with the queue's shard.
+-- (queue, task, version), with the queue's stored shard (600_notify.sql); none for a queue name
+-- that has no shard, which no queue has ever had, as a claim skips an unknown queue.
 create function ripresa.wake_work(p_field text, p_value jsonb)
 returns table (shard int, queue text, task text, version int)
 language plpgsql stable
@@ -54,6 +55,7 @@ declare
   v_item jsonb;
   v_field text;
   v_queue text;
+  v_shard int;
   v_caps ripresa.capability[];
 begin
   if p_value is null or jsonb_typeof(p_value) <> 'array' or jsonb_array_length(p_value) > 1000 then
@@ -68,8 +70,10 @@ begin
     perform ripresa.check_options(v_field, v_item, array['queue', 'capabilities']);
     v_queue := ripresa.json_name(v_field || '.queue', v_item -> 'queue');
     v_caps := ripresa.parse_capabilities(v_field || '.capabilities', v_item -> 'capabilities');
-    return query
-      select distinct ripresa.wake_shard(v_queue), v_queue, c.task, c.version from unnest(v_caps) as c;
+    v_shard := ripresa.wake_shard(v_queue);
+    if v_shard is not null then
+      return query select distinct v_shard, v_queue, c.task, c.version from unnest(v_caps) as c;
+    end if;
   end loop;
 end $$;
 
@@ -321,6 +325,14 @@ begin
   end;
 end $$;
 
+-- wake_release and wake_handover commit with synchronous_commit off, set for their own transaction
+-- (STATUS, "The wake-up path's latency"): nothing they do must survive a crash, which ends every
+-- session and its keys. set_config in the body, not a SET clause, which would end with the call,
+-- before the commit. PostgreSQL already skips the flush for a commit that wrote no WAL
+-- (RecordTransactionCommit), which is theirs as a rule: the NOTIFY takes an XID, but neither it
+-- nor the advisory locks write WAL; the setting covers a call whose reads pruned a page. The
+-- listener's session runs nothing else, in autocommit, so the setting reaches no other write.
+
 -- Gives up the keys wake_arm gave this session: the arm of each of p_armed, then its handover;
 -- the cover of each of p_covered. Returns the channels it handed over; in autocommit they're
 -- delivered when the call returns, after the unlocks. On an error every key passed is given up
@@ -331,6 +343,7 @@ language plpgsql volatile security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 begin
+  perform set_config('synchronous_commit', 'off', true);
   return query select * from ripresa.wake_give_up(
     ripresa.wake_shards_of('armed', p_armed), ripresa.wake_shards_of('covered', p_covered), true);
 end $$;
@@ -344,5 +357,6 @@ language plpgsql volatile security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 begin
+  perform set_config('synchronous_commit', 'off', true);
   return query select * from ripresa.wake_give_up(ripresa.wake_shards_of('channels', p_channels), '{}', false);
 end $$;

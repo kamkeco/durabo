@@ -383,21 +383,29 @@ test.describe('python sdk: idempotency keys and started markers', () => {
   // SDK wrote with a string epoch (node-postgres returns bigint as text) is still the step's marker,
   // so the reconcile function runs instead of the step's function.
   test("a started marker's epoch is a JSON number, and readers check only its step: a marker with a string epoch still runs the reconcile function", { timeout: 60_000 }, async ({ db, fx, python, invariants }) => {
-    invariants.optOut('inserts the string-epoch marker directly, as another SDK would have written it, before the attempt that finds it starts', ['I2']);
-    const written = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
+    invariants.optOut('inserts the string-epoch marker directly, as another SDK\'s attempt at epoch 1 would have written it', ['I2']);
+    // Another SDK's attempt at epoch 1 claims the task, leaves the marker with a string epoch and
+    // gives the task back, so the Python worker's attempt, at epoch 2, loads it. (An attempt at epoch
+    // 1 loads no history: none can exist before a task's first attempt, section 6 item 10.)
     const foreign = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
+    const lease = await db.one<{ task_id: string; epoch: string; lease_token: string }>(
+      `select task_id, epoch, lease_token from ripresa_v1.claim(gen_random_uuid(), 'tx', '[{"task": "reconciled", "version": 1}]', 1, 30000)`,
+    );
+    expect(lease).toMatchObject({ task_id: foreign, epoch: '1' });
     await db.query(
       `insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at) values ($1, 1, 'step', 'ripresa:started', '{"ok": {"step": "charge", "epoch": "1"}}', 1, clock_timestamp())`,
       [foreign],
     );
+    expect((await db.one<{ status: string }>('select ripresa_v1.release($1, $2, $3) as status', [foreign, lease.epoch, lease.lease_token])).status).toBe('ok');
+    const written = await enqueue(db, 'tx', 'reconciled', { how: 'none' });
     await python.worker(WORKER);
     for (const id of [written, foreign]) await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
     const epochType = async (id: string) => (await db.one<{ type: string }>("select jsonb_typeof(value #> '{ok,epoch}') as type from ripresa.checkpoints where task_id = $1 and seq = 1", [id])).type;
     expect(await epochType(written)).toBe('number');
     expect(await epochType(foreign)).toBe('string');
     const key = `${foreign}:0:charge`;
-    expect(await taskRow(db, foreign)).toMatchObject({ result: { result: `found ${key}`, after: 1, epoch: 2 }, epoch: '2' });
-    expect(await fxSummary(fx, foreign)).toEqual({ 'charge/reconcile@1': 1, 'after/done@1': 1 });
+    expect(await taskRow(db, foreign)).toMatchObject({ result: { result: `found ${key}`, after: 1, epoch: 3 }, epoch: '3' });
+    expect(await fxSummary(fx, foreign)).toEqual({ 'charge/reconcile@2': 1, 'after/done@2': 1 });
   });
 
   test('a sync handler reconciles the same way', { timeout: 60_000 }, async ({ db, fx, python }) => {

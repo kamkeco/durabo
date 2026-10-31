@@ -90,6 +90,37 @@ test("a sentinel's handover reaches its covered worker, and its own copy, which 
   expect(await b.locks(db)).toEqual([]);
 });
 
+test('claim first (section 7, step 5): a woken sentinel claims holding the arm, so an enqueue meanwhile still notifies; its release after the claim hands over', async ({ db }) => {
+  const { e, ch } = await setup(db);
+  const arm = `${1000 + Number(ch.replace('ripresa_wake_', ''))}:ExclusiveLock`;
+  const a = await WakeListener.open(db, Q, [ch]);
+  expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
+  const first = await e.enqueue('q', 'job', {});
+  await a.settle(e.client);
+  expect(a.take(ch)).toEqual({ work: true, handover: false });
+  // A claims on its pool before it releases: it gets the task with the arm still its own.
+  const pool = await Engine.open(db);
+  expect((await pool.claim('q')).map((t) => t.task_id)).toEqual([first]);
+  expect(await a.locks(db)).toEqual([arm]);
+  // B arms meanwhile and covers. A producer that commits before A's release finds the arm held and
+  // notifies, so B hears it.
+  const b = await WakeListener.open(db, Q, [ch]);
+  expect(await b.arm([ch])).toEqual([{ channel: ch, key: 'cover', state: 'covered' }]);
+  const second = await e.enqueue('q', 'job', {});
+  await b.settle(e.client);
+  expect(b.take(ch)).toEqual({ work: true, handover: false });
+  // Then A releases, before its handler: the handover reaches B, still covered.
+  expect(await a.release([ch])).toEqual([ch]);
+  await b.settle(e.client);
+  expect(b.heard.at(-1)).toEqual({ channel: ch, payload: 'handover', pid: a.pid });
+  expect(b.take(ch)).toEqual({ work: false, handover: true });
+  // B gives up its cover and claims the second task; nobody holds a key.
+  expect(await b.release([ch])).toEqual([]);
+  expect((await e.claim('q')).map((t) => t.task_id)).toEqual([second]);
+  expect(await a.locks(db)).toEqual([]);
+  expect(await b.locks(db)).toEqual([]);
+});
+
 test("a covered worker acts on a handover, and a worker that took the arm meanwhile drops it", async ({ db }) => {
   const { e, ch } = await setup(db);
   const a = await WakeListener.open(db, Q, [ch]);
@@ -268,4 +299,29 @@ test('wake_arm, wake_check and wake_release validate their input', async ({ db }
       "select 1 from pg_locks where locktype = 'advisory' and classid = ripresa.lock_space()::oid and database = (select oid from pg_database where datname = current_database())",
     ),
   ).toEqual([]);
+});
+
+test("wake_release and wake_handover commit with synchronous_commit off, for their own transaction only", async ({ db }) => {
+  const { e, ch } = await setup(db);
+  const a = await WakeListener.open(db, Q, [ch]);
+  const b = await WakeListener.open(db, Q, [ch]);
+  const setting = async () => (await a.client.query<{ s: string }>("select current_setting('synchronous_commit') as s")).rows[0]?.s;
+  await a.client.query('set synchronous_commit = on'); // the session's own setting, whatever the server's
+  expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
+  expect(await b.arm([ch])).toEqual([{ channel: ch, key: 'cover', state: 'covered' }]);
+  // Each call in a transaction of its own, to read the setting its commit uses.
+  for (const call of [() => a.release([ch]), () => a.handOver([ch])]) {
+    await a.client.query('begin');
+    expect(await call()).toEqual([ch]);
+    expect(await setting()).toBe('off');
+    await a.client.query('commit');
+    // The handover is delivered at that commit, and the session keeps its setting.
+    await b.settle(e.client);
+    expect(b.heard.at(-1)).toEqual({ channel: ch, payload: 'handover', pid: a.pid });
+    expect(await setting()).toBe('on');
+  }
+  // In autocommit, as the SDK calls them, the setting ends with the call.
+  expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
+  expect(await a.release([ch])).toEqual([ch]);
+  expect(await setting()).toBe('on');
 });

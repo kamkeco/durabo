@@ -13,7 +13,8 @@
   connection the transaction is the caller's, so the error goes to the caller, who owns the retry.
 * An engine call that fails with no answer (``answerless``) may still have done what it was asked;
   one refused with an SQLSTATE on a session that goes on did nothing (core contract, section 6,
-  item 19).
+  item 19). A call is judged by all of its tries, not by its last one: when an earlier try failed
+  without an answer, that try may have done it, whatever a later try's error (``unanswered``).
 """
 
 from __future__ import annotations
@@ -69,15 +70,38 @@ def transient(exc: BaseException) -> bool:
     return isinstance(exc, psycopg.Error) and exc.sqlstate in TRANSIENT_SQLSTATES
 
 
+_UNANSWERED = "ripresa_unanswered"
+
+
+def unanswered(exc: BaseException, earlier: BaseException) -> BaseException:
+    """Marks ``exc``, the error an engine call finally failed with, as the error of a call one of
+    whose earlier tries, failing with ``earlier``, got no answer: that try may have done what it was
+    asked, so the call has no answer, whatever ``exc`` is (core contract, section 6, item 19 (a);
+    review 8, N1). A later try that answers makes the call succeed instead: it is never marked.
+    Returns ``exc``."""
+    if getattr(exc, _UNANSWERED, None) is None:
+        try:
+            setattr(exc, _UNANSWERED, earlier)
+        except AttributeError:  # every error an engine call raises takes one (psycopg's, PoolTimeout, ours)
+            pass
+    return exc
+
+
+def earlier_unanswered(exc: BaseException) -> BaseException | None:
+    """The error of an earlier try that got no answer, if ``unanswered`` marked ``exc`` so."""
+    found = getattr(exc, _UNANSWERED, None)
+    return found if isinstance(found, BaseException) else None
+
+
 def answerless(exc: BaseException) -> bool:
     """Whether an engine call that failed with ``exc``, past the SDK's retries, failed without an
     answer, so it may still have done what it was asked (core contract, section 6, item 19 (a)): no
     connection to send it on (``PoolTimeout``), an error without an SQLSTATE (a lost connection,
     psycopg's own), or one that ended the session (severity ``FATAL`` or ``PANIC``: a server process
-    can be ended after its statement committed, before the answer is sent). Any other error with an
-    SQLSTATE rolled the call back on a session that goes on: a definite refusal, which wrote
-    nothing."""
-    if isinstance(exc, PoolTimeout):
+    can be ended after its statement committed, before the answer is sent); and any error at all of
+    a call one of whose earlier tries failed so (``unanswered``). Any other error with an SQLSTATE
+    rolled the call back on a session that goes on: a definite refusal, which wrote nothing."""
+    if earlier_unanswered(exc) is not None or isinstance(exc, PoolTimeout):
         return True
     if not isinstance(exc, psycopg.Error):
         return False
