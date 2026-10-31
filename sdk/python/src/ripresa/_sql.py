@@ -69,14 +69,28 @@ WAKE_CHECK: Final = "select channel, state from ripresa_v1.wake_check(%s, %s)"
 WAKE_RELEASE: Final = "select * from ripresa_v1.wake_release(%s, %s) as handed_over"
 WAKE_HANDOVER: Final = "select * from ripresa_v1.wake_handover(%s) as handed_over"
 # The listener's own backend, on its own session (a session always sees its own row): the server's
-# PID, which behind a session pooler the driver's isn't, and its start time (section 7, step 1).
-OWN_BACKEND: Final = "select pg_backend_pid() as pid, backend_start from pg_stat_activity where pid = pg_backend_pid()"
-BACKEND_START: Final = "select backend_start from pg_stat_activity where pid = %s"
-# An old listener backend as the pool sees it: no row once its PID is gone; its start time, NULL when
-# the pool's role can't see it; and only while that start time is the one recorded, the signal that
-# ends it (never by the PID alone: a new session may have reused it).
+# PID, which behind a session pooler the driver's isn't, and its start time as an integer, microseconds
+# since the Unix epoch (section 7, step 1), kept exactly and compared in SQL against the same
+# expression: never a timestamp's text, which depends on the session's TimeZone and DateStyle, nor a
+# driver's timestamp type (STATUS, "Section 7, both reviews of wake arming round 5"; Astra's C1).
+OWN_BACKEND: Final = (
+    "select pg_backend_pid() as pid, (extract(epoch from backend_start) * 1000000)::bigint as started"
+    " from pg_stat_activity where pid = pg_backend_pid()"
+)
+# The pool's view of the listener's session (step 1): no row, a null or false when the pool's role can't
+# see it. Its start time first, then its PID.
+BACKEND_SEEN: Final = (
+    "select (extract(epoch from backend_start) * 1000000)::bigint = %s::bigint as same"
+    " from pg_stat_activity where pid = %s"
+)
+# An old listener backend as the pool sees it (step 8), its start time first, then its PID: no row once
+# its PID is gone; hidden when the pool's role can't see its start time; and only while that start
+# time is the one recorded, the signal that ends it (never by the PID alone: a new session may have
+# reused it). ended is null for another start time, true once signalled, false if it went just now.
 END_BACKEND: Final = (
-    "select backend_start, case when backend_start = %s then pg_terminate_backend(pid) end as ended"
+    "select backend_start is null as hidden,"
+    " case when (extract(epoch from backend_start) * 1000000)::bigint = %s::bigint"
+    " then pg_terminate_backend(pid) end as ended"
     " from pg_stat_activity where pid = %s"
 )
 

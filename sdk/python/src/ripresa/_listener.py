@@ -28,7 +28,6 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 import psycopg
@@ -41,7 +40,7 @@ from ._conn import PROTOCOL, log
 from ._failure import describe
 from ._hello import CLIENT, HELLO
 from ._sql import (
-    BACKEND_START,
+    BACKEND_SEEN,
     END_BACKEND,
     OWN_BACKEND,
     PING_LISTENER,
@@ -122,10 +121,11 @@ class Shard:
 @dataclass
 class OldBackend:
     """A lost listener session's backend, which may still hold its arms: owed handovers wait for it
-    to end (step 8). Named by its PID and its start time, which the session read itself."""
+    to end (step 8). Named by its PID and its start time, which the session read itself: an integer,
+    microseconds since the Unix epoch, kept exactly (step 1)."""
 
     pid: int
-    started: datetime
+    started: int
     since: float  # when it was lost (monotonic)
     hidden: bool = False  # the pool's role can't see its start time: logged once
 
@@ -144,7 +144,7 @@ class Listener:
         self.of_queue: dict[str, str] = {}
         self.conn: psycopg.AsyncConnection[Any] | None = None
         self.pid: int | None = None
-        self.started: datetime | None = None
+        self.started: int | None = None  # the backend's start time, in microseconds since the Unix epoch
         self.lost: BaseException | None = None  # what the reader found: the claim loop acts on it (step 8)
         self.event = asyncio.Event()  # a flag that counts, or the connection lost
         self.disabled = False  # wake-ups don't reach this worker: it only polls
@@ -228,10 +228,10 @@ class Listener:
             # Its PID and start time first, on its own session: a session always sees its own row
             # in pg_stat_activity, whatever its role and the pool's. The PID is pg_backend_pid(), the
             # server's: the notifications' filter and step 8 need it, and behind a session pooler the
-            # driver's (conn.info.backend_pid) is the pooler's (round 10). With the start time, it
-            # names this backend to the pool once it is old (step 8).
+            # driver's (conn.info.backend_pid) is the pooler's (round 10). With the start time, an
+            # integer compared only in SQL, it names this backend to the pool once it is old (step 8).
             own = (await self._call(OWN_BACKEND, None))[0]
-            started: datetime = own["backend_start"]
+            started = int(own["started"])
             self.pid, self.started = int(own["pid"]), started
             for channel in [*self.shards, self.ping_channel]:
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
@@ -245,8 +245,8 @@ class Listener:
         self._fresh = True
         self._ping_last, self._ping_sent = 0.0, None
         llog.info(
-            "listening for wake-ups on %s, backend pid %d (started %s)",
-            ",".join(sorted(self.shards, key=_shard_number)), self.pid, started.isoformat(),
+            "listening for wake-ups on %s, backend pid %d (started %d)",
+            ",".join(sorted(self.shards, key=_shard_number)), self.pid, started,
         )  # fmt: skip
         if not self._seen_checked:
             await self._check_seen()
@@ -258,12 +258,12 @@ class Listener:
         ``pg_read_all_stats``) can't tell an old listener backend from a new session that reused its
         PID, and may be unable to end it, so owed handovers then wait for the old PID to go."""
         try:
-            rows = await self.fetch(BACKEND_START, (self.pid,), retries=0)
+            rows = await self.fetch(BACKEND_SEEN, (self.started, self.pid), retries=0)
         except Exception as exc:  # noqa: BLE001 - the pool's trouble: checked again at the next session
             llog.debug("checking the pool's view of the listener: %s", describe(exc))
             return
         self._seen_checked = True
-        if not rows or rows[0]["backend_start"] != self.started:
+        if not rows or rows[0]["same"] is not True:  # no row, a null or false: it can't see the session
             llog.warning(
                 "the worker's pool can't see the listener's session (its start time), so it can't tell an old"
                 " listener backend from a new session that reused its PID, nor end it: owed handovers wait for"
@@ -514,15 +514,16 @@ class Listener:
             except Exception as exc:  # noqa: BLE001 - not allowed, say: the server ends it in time
                 llog.debug("ending old listener backend %d: %s", old.pid, describe(exc))
                 rows = None
-            started = rows[0]["backend_start"] if rows else None
-            if rows is not None and (not rows or (started is not None and started != old.started)):
+            row = rows[0] if rows else None
+            if rows is not None and (row is None or (row["hidden"] is False and row["ended"] is None)):
+                # No row, or another start time (a new session reused the PID): it has ended.
                 llog.info("old listener backend %d has ended", old.pid)
             elif now - old.since >= OLD_WAIT:
                 llog.warning(
                     "old listener backend %d still shows %g s after it was lost: its owed handovers are sent"
                     " all the same", old.pid, OLD_WAIT,
                 )  # fmt: skip
-            elif rows and started is None:
+            elif row is not None and row["hidden"] is True:
                 if not old.hidden:
                     old.hidden = True
                     llog.info(
@@ -531,7 +532,9 @@ class Listener:
                     )  # fmt: skip
                 left.append(old)
             else:
-                if rows:
+                # Signalled just now (ended true), gone between the read and the signal (false), or the
+                # lookup failed: look again at the next try.
+                if row is not None and row["ended"] is True:
                     llog.info("old listener backend %d still runs: ended it, before its owed handovers", old.pid)
                 left.append(old)
         self._ended = left

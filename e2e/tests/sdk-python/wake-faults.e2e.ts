@@ -376,7 +376,7 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
       const a = await python.worker(args, { name: 'worker-a', env: { RIPRESA_DSN: urls.pool } });
       try {
         const old = await listenerPid(a);
-        const started = (await db.one<{ at: string }>('select backend_start::text as at from pg_stat_activity where pid = $1', [old])).at;
+        const started = (await db.one<{ at: string }>('select (extract(epoch from backend_start) * 1000000)::bigint::text as at from pg_stat_activity where pid = $1', [old])).at;
         await holds(db, old, `arm ${q!.shard}`, "worker A's listener");
         const b = await python.worker(['--queues', q!.queue, ...IDLE], { name: 'worker-b' });
         const pb = await listenerPid(b);
@@ -413,14 +413,46 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
         }
         // The start time A recorded is the old backend's own, which its pool couldn't see; A said
         // so once, at its first session.
-        const logged = new RegExp(`backend pid ${old} \\(started (\\S+)\\)`).exec(a.output());
-        expect(logged).not.toBeNull();
-        expect((await db.one<{ same: boolean }>('select $1::timestamptz = $2::timestamptz as same', [started, logged?.[1]])).same).toBe(true);
+        const logged = new RegExp(`backend pid ${old} \\(started (\\d+)\\)`).exec(a.output());
+        expect(logged?.[1]).toBe(started); // microseconds since the Unix epoch, exactly
         expect(a.output().match(/the worker's pool can't see the listener's session/g)).toHaveLength(1);
       } finally {
         await a.terminate();
       }
     });
+  });
+
+  // Section 7, steps 1 and 8 (STATUS, "Section 7, both reviews of wake arming round 5"; Astra's C1):
+  // the listener's start time is an integer, microseconds since the Unix epoch, read on its own
+  // session and compared in SQL against the same expression, so the session's TimeZone and DateStyle
+  // don't matter. Here listener_dsn sets others than the pool's, and goes through a proxy, then
+  // directly (its second host). The proxy is blackholed, so the session is lost while its backend
+  // lives on with the arm: step 8 must recognise that backend by its start time and end it before
+  // the owed handover goes out, and the pool sees the session. Before, the start time was read as a
+  // timestamp, which psycopg can't parse in DateStyle SQL: the listener never started.
+  test('a listener session in another TimeZone and DateStyle: its start time, an integer, names its backend to the pool, which ends it before the owed handover', { timeout: 120_000 }, async ({ db, network, python }) => {
+    const [q] = await onShards(db, 1);
+    const proxy = await network.proxy({ name: 'listener' });
+    const via = new URL(proxy.url);
+    const direct = new URL(db.url);
+    const options = encodeURIComponent('-c datestyle=SQL,DMY -c timezone=Pacific/Chatham');
+    const dsn = `postgresql://${direct.username}:${direct.password}@${via.hostname}:${via.port},${direct.hostname}:${direct.port || '5432'}${direct.pathname}?options=${options}`;
+    const worker = await python.worker(['--queues', q!.queue, ...IDLE, '--listener-dsn', dsn]);
+    const old = await listenerPid(worker);
+    await holds(db, old, `arm ${q!.shard}`, 'the worker');
+    const mark = worker.cursor;
+    proxy.blackhole();
+    try {
+      await worker.waitForLine(/the listener is lost/, { after: mark, timeoutMs: 40_000 });
+      const ended = await worker.waitForLine(new RegExp(`old listener backend ${old} still runs: ended it`), { after: mark, timeoutMs: 30_000 });
+      const gone = await worker.waitForLine(new RegExp(`old listener backend ${old} has ended`), { after: mark, timeoutMs: 20_000 });
+      const sent = await worker.waitForLine(new RegExp(`owed handovers sent on ${q!.channel}`), { after: mark, timeoutMs: 20_000 });
+      expect(ended.seq).toBeLessThan(gone.seq);
+      expect(gone.seq).toBeLessThan(sent.seq);
+    } finally {
+      proxy.pass();
+    }
+    expect(worker.output()).not.toMatch(/the worker's pool can't see the listener's session|the listener couldn't start|Traceback/);
   });
 
   // Review 10, L6: a failed claim waited out its back-off in the wait that also ends at the
