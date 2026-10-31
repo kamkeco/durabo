@@ -116,6 +116,10 @@ function typed(type: string, text: string | null, ctx: TraceContext, leases: Map
     case 'uuid[]': // a child wait's children (E06)
       return text.replace(/^\{|\}$/g, '').split(',').filter((x) => x !== '').map((id) => typed('uuid', id.replace(/"/g, ''), ctx, leases));
     case 'uuid': {
+      // As PostgreSQL reads it: hyphens and braces optional, any case (psycopg writes an array's
+      // UUIDs as 32 hex digits), so compare the canonical text.
+      const hex = text.replace(/[{}-]/g, '').toLowerCase();
+      if (/^[0-9a-f]{32}$/.test(hex)) text = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
       const alias = ctx.aliases.get(text);
       if (alias !== undefined) return alias;
       const lease = leases.get(text);

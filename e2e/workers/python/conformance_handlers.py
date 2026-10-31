@@ -162,7 +162,10 @@ class Runtime:
 
 
 def applies(ins: dict[str, Any], ctx: ripresa.Context) -> bool:
-    return not (isinstance(ins.get("on_attempts"), list) and ctx.epoch not in ins["on_attempts"])
+    if isinstance(ins.get("on_attempts"), list) and ctx.epoch not in ins["on_attempts"]:
+        return False
+    # A handler that differs by run (E06's continue_as_new): the claim's run, 1 before the SDK has runs.
+    return not (isinstance(ins.get("on_runs"), list) and getattr(ctx, "run", 1) not in ins["on_runs"])
 
 
 async def _forever() -> None:
