@@ -42,7 +42,14 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   isn't serialized: nothing waits on these keys. A transaction holds at most 64 of them, one per
   shard it assigned, from PostgreSQL's shared lock table, until it ends. A REPEATABLE READ
   transaction chooses from its snapshot, so it can still share a shard with a name assigned
-  after it, which costs latency only; at SERIALIZABLE see 11, item 4.
+  after it, which costs latency only.
+- **At SERIALIZABLE** (round 6; 11, item 4) a transaction assigns a new name by its turn alone:
+  the turn's shard, and when another transaction holds that shard's assignment key, the next
+  shard whose key is free, in shard order. It reads no other assignment, so two such
+  transactions assigning at once both commit: reading the 63 latest, each read the other's new
+  row, and one of the two failed at commit with `40001` every time. Holes left by rolled-back
+  turns stay unfilled there: a name whose turn has come round to a committed name's shard shares
+  it while others are free, which costs latency only.
 - **Armed** means a session holds the key in exclusive mode at session level. Workers take it with
   `pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)` on their listener session, so at most one
   worker per shard is armed: the shard's *sentinel*.
@@ -905,13 +912,18 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
    finds until the call returns, and claims skip that row meanwhile. No lock-free read tells a
    locked row from an unlocked one; `FOR SHARE` would conflict with claims all the same. Fine
    unless (9) shows claims skipping rows because of it.
-4. **Assignments at SERIALIZABLE** (open, found in round 5). Two SERIALIZABLE transactions that
-   each give a new name a shard at once (`put_queue`, a first enqueue into a new queue,
-   `queue_channels`) read the latest assignments, where each other's row goes: one of the two
-   fails at commit with `40001`, every time (30 of 30 pairs of `put_queue` on PostgreSQL 17; on
-   `main` before round 4, 0 of 30). The lookup by name and the insert alone don't conflict; the
-   read of the 63 latest does (20 of 20 pairs with that read alone). It costs a retry, which a SERIALIZABLE
-   application makes for any `40001`, and a worker's `queue_channels` is asked again after its
-   reconnect back-off (7, step 0). Options: accept and document it; or assign by the turn alone
-   under SERIALIZABLE (no read, the assignment key still keeping concurrent ones apart), so
-   holes left by rolled-back turns aren't filled there.
+4. **Assignments at SERIALIZABLE** (found in round 5, decided: STATUS, "Wake arming round 5's
+   open questions"; round 6). Two SERIALIZABLE transactions that each gave a new name a shard at
+   once (`put_queue`, a first enqueue into a new queue, `queue_channels`) read the latest
+   assignments, where each other's row goes: one of the two failed at commit with `40001`, every
+   time (30 of 30 pairs of `put_queue` on PostgreSQL 17; on `main` before round 4, 0 of 30). The
+   read of the 63 latest was the conflict (20 of 20 pairs with that read alone). A SERIALIZABLE
+   transaction now assigns by the turn alone (1), reading no other assignment: 30 of 30 such
+   pairs commit (`shards.e2e.ts`), and holes left by rolled-back turns aren't filled there. What
+   remains is PostgreSQL's: its predicate locks on an index are per page, so when the two
+   transactions' statements run at the same moment, each lookup of its own name before the
+   other's insert of a name on that page, one can still fail with `40001` (12 of 60 pairs sent
+   at once, round 6), as two transactions that each look a key up and then insert it on one
+   index page can anywhere. That costs a retry, which a SERIALIZABLE application makes for any
+   `40001`, and a worker's `queue_channels` is asked again after its reconnect back-off (7,
+   step 0).

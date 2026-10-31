@@ -96,6 +96,11 @@ create index wake_queue_shards_turn on ripresa.wake_queue_shards (turn);
 -- commit is visible once its key is free, as with the arm key). Only when every candidate fails
 -- does it take the first. A REPEATABLE READ transaction reads from its snapshot, so it can still
 -- share a shard with a name assigned after the snapshot: a cost, never a lost wake-up.
+--   A SERIALIZABLE transaction assigns by the turn alone: the turn's shard, then the next shard
+-- whose assignment key is free, the first again when none is. It reads no other assignment, so
+-- two such transactions assigning at once don't fail one of them with 40001, which the read of
+-- the 63 latest did every time (each read the other's row): holes left by rolled-back turns stay
+-- unfilled there (docs/design/wake-arming.md, section 1).
 --   The name's row is written first (shard 0 until it's chosen), so an assignment of the same name
 -- running at once waits for this one and returns its shard.
 create function ripresa.wake_assign(p_queue text) returns int
@@ -104,6 +109,7 @@ as $$
 declare
   v_shard int;
   v_first int;
+  v_try int;
   v_turn bigint;
   v_n bigint;
   r record;
@@ -117,6 +123,19 @@ begin
   returning a.turn into v_turn;
   if v_turn is null then
     select a.shard into v_shard from ripresa.wake_queue_shards as a where a.queue = p_queue;
+    return v_shard;
+  end if;
+  if current_setting('transaction_isolation') = 'serializable' then
+    v_first := ((v_turn - 1) % ripresa.wake_shards())::int;
+    for i in 0 .. ripresa.wake_shards() - 1 loop
+      v_try := (v_first + i) % ripresa.wake_shards();
+      if pg_try_advisory_xact_lock(ripresa.lock_space(), ripresa.wake_assign_key(v_try)) then
+        v_shard := v_try;
+        exit;
+      end if;
+    end loop;
+    v_shard := coalesce(v_shard, v_first);
+    update ripresa.wake_queue_shards as a set shard = v_shard where a.queue = p_queue;
     return v_shard;
   end if;
   for r in
