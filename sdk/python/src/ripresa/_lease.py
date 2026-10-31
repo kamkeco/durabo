@@ -404,9 +404,11 @@ class Keeper:
         self._dropped = False
         self._in_flight_since: float | None = None
         self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
-        self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
+        self._watchdog = threading.Thread(target=self._watch_then_end_log, name="ripresa-watchdog", daemon=True)
         self._arm_lock: Any = _backstop.lock  # the backstop is computed and set under it (_rearm)
-        self._logs: queue.SimpleQueue[tuple[Lease | None, int, str, tuple[Any, ...]]] = queue.SimpleQueue()
+        # The watchdog's records, emitted by the logging thread; None, put once the watchdog has ended,
+        # ends that thread too (Astra's audit, PYA-S1: a stopped keeper left it blocked here for good).
+        self._logs: queue.SimpleQueue[tuple[Lease | None, int, str, tuple[Any, ...]] | None] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
     def start(self) -> None:
@@ -421,6 +423,10 @@ class Keeper:
         self._renewer.join(timeout)
         if not any(lease.running > 0 for lease in self.snapshot()):
             self._watchdog.join(timeout)
+            if not self._watchdog.is_alive():
+                # Bounded: a log handler that blocks holds up neither the stop nor any fencing, and
+                # the thread ends once it returns. A watchdog still fencing ends it when it ends.
+                self._logger.join(timeout)
         conn, self._conn = self._conn, None
         if conn is not None:
             conn.close()
@@ -677,9 +683,17 @@ class Keeper:
         event of ``lease``'s attempt when it is one (``Lease.log``)."""
         self._logs.put((lease, level, message, args))
 
+    def _watch_then_end_log(self) -> None:
+        """The watchdog thread: its loop, then the end of the logging thread, after its last record."""
+        _vital(self._watch_loop)
+        self._logs.put(None)
+
     def _log_loop(self) -> None:
         while True:
-            lease, level, message, args = self._logs.get()
+            item = self._logs.get()
+            if item is None:
+                return  # the watchdog has ended: nothing logs here any more
+            lease, level, message, args = item
             try:
                 if lease is not None:
                     lease.log(level, message, *args)

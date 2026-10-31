@@ -98,4 +98,13 @@ test.describe('python sdk: worker', () => {
     const retry = /WARNING ripresa\.worker: task \S+ failed on attempt 1; retry at [^\n]+:\nTraceback \(most recent call last\):\n[\s\S]*?\nRuntimeError: boom\n/;
     await waitUntil(() => (retry.test(worker.output()) ? true : undefined), 'the first failure and its traceback in the log', { timeoutMs: 10_000 });
   });
+
+  // Astra's audit, PYA-S1: a stopped keeper's logging thread waited on its queue for good, so each
+  // worker started and stopped in one process left one ripresa-watchdog-log thread behind.
+  test('workers started and stopped one after the other in one process leave no lease keeper thread behind', { timeout: 90_000 }, async ({ python }) => {
+    const run = await python.run('restarts.py', ['3'], { timeoutMs: 80_000 });
+    expect(run.code).toBe(0);
+    const rounds = run.stdout.split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line) as unknown);
+    expect(rounds).toEqual([0, 1, 2].map((round) => ({ round, alive: {} })));
+  });
 });
