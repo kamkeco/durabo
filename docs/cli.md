@@ -19,9 +19,14 @@ may hold a password. Every message about a connection names the host, port, data
 and where those settings came from; passwords are never shown.
 
 The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
-for a password and neither the URL nor `PGPASSWORD` gives one. A file that isn't a plain file, or
-that has group or world access, is ignored; one that can't be read gives no password. Each is a
-warning, and part of the fix when authentication then fails.
+for a password and neither the URL nor `PGPASSWORD` gives one (an empty `PGPASSWORD` counts as
+unset). Its lines match as libpq's do: the first whose host, port, database and user match gives
+the password; a field that is exactly `*` matches anything, and `\*` is a literal star; a
+`localhost` line matches no host, or a socket in a default socket directory (`/tmp`,
+`/var/run/postgresql`), and a socket elsewhere only a line naming its directory; the password ends
+at the first unescaped colon (write `\:` and `\\` for a colon and a backslash in it). A file that
+isn't a plain file, or that has group or world access, is ignored; one that can't be read gives no
+password. Each is a warning, and part of the fix when authentication then fails.
 
 Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
 client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
