@@ -19,7 +19,8 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   `queue_channels` is first asked for it, and keeps it for good, even through a deletion and a new
   creation (`ripresa.wake_queue_shards`, 6): the least used shard among the 63 latest
   assignments, and among those the next in turn, round-robin. So until more than 64 names have a
-  shard no two share one, and a busy queue's producers never hold back an idle queue's arm.
+  shard no two share one, but for the cases the next bullets name, each a cost in latency only,
+  and a busy queue's producers never hold back the arm of an idle queue on a shard of its own.
   Names, not queues: a name asked of `queue_channels` that never becomes a queue keeps its shard
   too, and counts, and the table only grows: nothing prunes it in 1.0, since a name's shard must
   not move while a worker arms it, and moving one after 0.1 needs a protocol bump (threat model,
@@ -38,11 +39,29 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   assignment key, `(ripresa.lock_space(), 1200 + s)`, for its transaction, with a try, and on
   failure tries the next candidate in the same order; with the key it reads again and passes the
   shard by if an assignment that held the key has committed it since (a commit is visible once
-  its keys are free). Only when every candidate fails does it take the first. Queue creation
-  isn't serialized: nothing waits on these keys. A transaction holds at most 64 of them, one per
-  shard it assigned, from PostgreSQL's shared lock table, until it ends. A REPEATABLE READ
-  transaction chooses from its snapshot, so it can still share a shard with a name assigned
-  after it, which costs latency only; at SERIALIZABLE see 11, item 4.
+  its keys are free). Queue creation isn't serialized: nothing waits on these keys. A transaction
+  holds one assignment key for each shard whose key it acquired, a candidate it then passed by
+  included (review 5, N1), from PostgreSQL's shared lock table, until it ends: at most 64, since
+  there are 64 keys, however many names it assigns. A REPEATABLE READ transaction chooses from
+  its snapshot, so it can still share a shard with a name assigned after it, which costs latency
+  only.
+- **Every candidate's key held** (review 5, A2): an assignment whose tries all fail takes its
+  first candidate without the key, so assignments at once may then share a shard while others are
+  free, and they keep it. A transaction that assigns 64 names or more holds every key, so the
+  names assigned beside it can share; and if it rolls back, its names go and theirs stay. A
+  committed name on shard 0, a transaction holding all 64 keys, and two names assigned beside it
+  whose first candidate is shard 1 leave three names on two shards, with 62 free, once it has
+  rolled back (`shards.e2e.ts`). A shared shard costs latency, never a wake-up, so an assignment
+  neither fails nor retries for it.
+- **At SERIALIZABLE** (round 6; 11, item 4) a transaction assigns a new name by its turn alone:
+  the turn's shard, and when another transaction holds that shard's assignment key, the next
+  shard whose key is free, in shard order, or the turn's shard when none is (as above). It reads
+  no other assignment, so two such transactions assigning at once both commit: reading the 63
+  latest, each read the other's new row, and one of the two failed at commit with `40001` every
+  time. (PostgreSQL's predicate locks on the name's own index are per page, so two whose
+  statements run at the same moment can still fail one: 11, item 4.) Holes left by rolled-back
+  turns stay unfilled there: a name whose turn has come round to a committed name's shard shares
+  it while others are free, which costs latency only.
 - **Armed** means a session holds the key in exclusive mode at session level. Workers take it with
   `pg_try_advisory_lock(ripresa.lock_space(), 1000 + s)` on their listener session, so at most one
   worker per shard is armed: the shard's *sentinel*.
@@ -193,7 +212,8 @@ notifications stop once nothing is left to do (the model's `Quiescence`).
    committed earlier, then the key is released. A rollback drops the rows and the notification
    together: there is nothing to wake for.
 
-**A NOTIFY-only transaction never waits for a flush** (round 5, review 4's F4). A transaction whose
+**A NOTIFY-only transaction doesn't wait for a flush, but for two exceptions** (round 5, review 4's
+F4; review 5's N2). A transaction whose
 only effect is to notify (`wake_release`, `wake_handover`, `ping_listener`) gets an XID at commit
 (`PreCommit_Notify`), so it writes a commit record; but its commit writes no WAL before its commit
 record, since neither the notification queue nor advisory locks are WAL-logged, so it isn't
@@ -306,15 +326,15 @@ clear survives a rollback that drops the notification: a lost wake-up.
 - **The shards** (1). `ripresa.wake_queue_shards` keeps each queue name's shard; an insert into
   `ripresa.queues` assigns one (`wake_assign`, from an `AFTER INSERT` trigger, so an existing
   queue that `put_queue`'s `ON CONFLICT DO NOTHING` skips takes no turn), and so does
-  `queue_channels` for a name that has none. The assignment takes the least used shard among the
-  63 latest assignments (all of them until there are 64 names; an index on the turn reads them),
-  and among those the first from its turn (an identity column) on: names fill the shards in turn,
-  a shard a rolled-back assignment left free is the next taken, and assignments running at once
-  take consecutive turns, so they pick different shards while two are least used. Reading the 63
-  latest keeps the cost of creating a queue flat: counting every name made a bulk insert of 8,000
-  queues beside 2,000 take 12 s, and slowed `maintenance/retention.e2e.ts`'s 8,000-queue insert
-  enough for autovacuum's statistics to change `tick`'s plans under it. A name's row is never
-  deleted.
+  `queue_channels` for a name that has none. How an assignment chooses, and what it promises, is
+  section 1's: the least used shard among the 63 latest assignments (an index on the turn, an
+  identity column, reads them), and among those the first from its turn on, through the
+  assignment keys; by the turn alone at SERIALIZABLE; and the cases in which names share a shard
+  before every shard has one (a rolled-back turn's hole, a REPEATABLE READ snapshot, every
+  candidate's key held). Reading the 63 latest keeps the cost of creating a queue flat: counting
+  every name made a bulk insert of 8,000 queues beside 2,000 take 12 s, and slowed
+  `maintenance/retention.e2e.ts`'s 8,000-queue insert enough for autovacuum's statistics to
+  change `tick`'s plans under it. A name's row is never deleted.
 - **`ripresa_v1.wake_arm(p_channels text[], p_work jsonb)`** returns
   `setof (channel text, key text, state text)`, in request order. Worker role; the listener
   session only, in autocommit.
@@ -374,15 +394,20 @@ clear survives a rollback that drops the notification: a lost wake-up.
   notification queue is above its limit. In autocommit the handovers are delivered when the call
   returns, after the unlocks. The SDK passes what `wake_arm` gave it: `pg_advisory_unlock` warns
   about a lock it doesn't hold, and reading `pg_locks` would touch every lock partition. **On an
-  error** it finishes the unlocks before it raises, so every key passed is given up, and the
-  handovers roll back with the error: none is sent (S2).
+  error** once its arguments are valid, it finishes the unlocks before it raises, so every key
+  passed is given up, and the handovers roll back with the error: none is sent (S2). An argument
+  it refuses (`22023`, checked before any unlock) gives up nothing, nor does an error raised
+  before its body runs (`42501` after a revoke, `42883`): step 8 counts every failed release as
+  losing the session.
 - **`ripresa_v1.wake_handover(p_channels text[])`** returns `setof text`: the handover alone, for
   shards whose arm this session gave up without one (after a `wake_release` that failed, or from a
   new listener for the shards an old one was the sentinel of, once it has ended).
 - **No flush.** `wake_release` and `wake_handover` commit with the session's
   `synchronous_commit`, and their commit isn't flushed all the same: it writes no WAL before its
-  commit record (3, "A NOTIFY-only transaction never waits for a flush"). Round 4 set the setting
-  off for their own transaction; it changed nothing (9), and round 5 took it out.
+  commit record, but for section 3's exceptions, which flush under `on`: a read that prunes a
+  page, and, with data checksums or `wal_log_hints`, a hint bit's first full-page image (3, "A
+  NOTIFY-only transaction doesn't wait for a flush"). Round 4 set the setting off for their own
+  transaction; it changed nothing but those exceptions (9), and round 5 took it out.
 - **check-sql.** `scripts/check-sql.allow` lists `pg_try_advisory_xact_lock_shared`,
   `pg_try_advisory_lock`, `pg_try_advisory_lock_shared`, `pg_advisory_unlock` and
   `pg_advisory_unlock_shared`, each with its reason.
@@ -392,20 +417,23 @@ clear survives a rollback that drops the notification: a lost wake-up.
 ## 7. The SDK listener
 
 What each SDK's worker implements (E12, E13), step by step, written so that an SDK can be built
-from this text alone (TypeScript's listener is built from it after round 5). A worker process
+from this text alone (the TypeScript SDK builds its listener from it in 1.1). A worker process
 serves queues on some shards (`queue_channels`), with a pool of connections for claims and
 everything else, and one listener session for the wake-ups. The Python SDK's listener implements
-it (`sdk/python/src/ripresa/_listener.py`, and the wake loop in `_worker.py`); the times below are
-its defaults.
+it (`sdk/python/src/ripresa/_listener.py`, and the wake loop in `_worker.py`; its round 11 aligns
+it with this round's changes); the times below are its defaults.
 
 **The listener session.**
 
 - A direct or session-pooled connection, never through a transaction pooler, in autocommit, opened
-  with `default_transaction_isolation=read committed` in its startup options, which win over a
-  role's or database's default (S1), added to any `options` the DSN already gives: libpq and
-  psycopg `options='-c default_transaction_isolation=read\ committed'`; node-postgres
-  `options: '-c default_transaction_isolation=read\\ committed'`. Its `application_name` is
-  `ripresa-listener` unless the DSN names one.
+  with `default_transaction_isolation=read committed` (S1) and `statement_timeout=0` (round 6) in
+  its startup options, appended after any `options` the DSN already gives: startup options win
+  over a role's or database's default, and the last value of a setting in them wins, so no
+  default applies, the DSN's included. libpq and psycopg
+  `options='-c default_transaction_isolation=read\ committed -c statement_timeout=0'`;
+  node-postgres `options: '-c default_transaction_isolation=read\\ committed -c
+  statement_timeout=0'`. A call on it ends only at the client-side deadline (below), never at a
+  server-side timeout. Its `application_name` is `ripresa-listener` unless the DSN names one.
 - Connecting is bounded: 5 s per host (libpq and psycopg `connect_timeout=5`; node-postgres
   `connectionTimeoutMillis: 5000`), and 20 s for the whole connect, every host of a multi-host DSN
   included. A connect that fails is tried again after the reconnect back-off (step 8).
@@ -421,7 +449,8 @@ its defaults.
     node-postgres: `keepAlive: true`, `keepAliveInitialDelayMillis: 10000` (`pg` can't set the
     interval, the count or `TCP_USER_TIMEOUT`; the call timeout and the poll's round trip cover
     what they would).
-  - A client-side deadline on every call, 5 s by default, and no statement timeout. At the
+  - A client-side deadline on every call, 5 s by default, and no statement timeout (the startup
+    options' `statement_timeout=0`). At the
     deadline, drop the socket first (close the connection), then give up the call: never wait for
     a cancel request, which a blackhole never answers. psycopg answers a cancelled `execute` by
     sending one and waiting up to 5 s more for the server, so `asyncio.wait_for` around it takes
@@ -432,7 +461,8 @@ its defaults.
   - The driver's own report of a broken connection: psycopg's `notifies()` raising or ending;
     node-postgres's `'error'` or `'end'` event on the client. A node-postgres client needs an
     `'error'` listener from the moment it's created, since an unhandled `'error'` event ends the
-    process. The claim loop acts on it at its next pass (step 4).
+    process. It ends step 4's wait at once, and the next pass acts on it (step 4); only a failed
+    claim's back-off holds through it (Claims).
   - A timeout, or a broken connection, counts as a lost connection (step 8).
   - Operators should set the server's `tcp_keepalives_idle`, `tcp_keepalives_interval`,
     `tcp_keepalives_count` and `tcp_user_timeout` (60, 10, 6 and 60000, say), so the server ends a
@@ -440,26 +470,29 @@ its defaults.
 
 **State.** The listener's backend PID and start time (step 1); whether its session is still fresh
 (its first health ping not yet heard), and how many fresh sessions lost their first ping (step
-9); the health ping's send time, the last one's and the last round trip; the reconnect back-off,
+9); the health ping's send time, the last one's and the last round trip; when the last
+`queue_usage` warning was logged, kept across sessions (step 9); the reconnect back-off,
 its delay and due time; whether the worker is in poll-only mode; the old listener backends (PID,
-start time, and when each was lost) whose end the owed handovers wait for, and the owed
+`started`, and when each was lost) whose end the owed handovers wait for, and the owed
 handovers' back-off (steps 6 and 8). Per shard: the key it holds (none, `arm` or `cover`); a
-back-off (none, `retry` or `locked`, with its current delay and due time); two flags, *work* (a
-notification with an empty payload) and *handover* (payload `handover`); and *owed*, a handover
+back-off (none, `retry` or `locked`, with its current delay and due time); its give-up back-off
+(whether its last claim gave up, its delay and its due time: Claims); two flags, *work* (a
+notification with any payload but `handover`, producers' empty one included) and *handover*
+(payload `handover`); and *owed*, a handover
 this worker still owes the shard's covered workers. The claim loop's own: the next safety poll;
-the failed claim's back-off; the give-up row's back-off (its delay and due time, the shards whose
-last claim gave up, and those waiting to claim again); and the shards claimed right after a
-`work` answer.
+the failed claim's back-off; and the shards claimed right after a `work` answer.
 
 **Notifications.** A notification sets a flag only if its sender's PID differs from the listener's
 own backend PID, the one step 1 read with `pg_backend_pid()` (libpq `PGnotify.be_pid`;
 node-postgres the notification's `processId`; psycopg `Notify.pid`), since a handover reaches its
 sender too. Never compare it with the PID the driver reports for its connection (libpq
 `PQbackendPID`, node-postgres `processID`, psycopg `conn.info.backend_pid`): behind a session
-pooler that one is the pooler's, not the server's (round 10). A *handover* sets its flag only
-while the shard's key isn't the arm. Taking the arm clears the shard's *handover*, whenever the
+pooler that one is the pooler's, not the server's (round 10). Any payload other than `handover`
+sets *work* (review 5's S6): producers send an empty one, and a payload a later protocol adds
+must still wake the worker, at the cost of a claim. A *handover* sets its flag only while the
+shard's key isn't the arm. Taking the arm clears the shard's *handover*, whenever the
 notification arrived. A notification on the worker's ping channel is its health ping (step 9);
-one on a channel the worker doesn't serve is ignored. A notification that arrives during a
+one on a channel the worker doesn't serve is ignored, whatever its payload. A notification that arrives during a
 `wake_*` call is judged once the call has answered, against the keys that call recorded: a
 handover that came during the `wake_arm` that took its shard's arm is dropped. psycopg keeps what
 arrives during a call for its next read; node-postgres emits `'notification'` at once, so queue
@@ -470,29 +503,42 @@ its notifications holds back the server's notification queue for every database 
 section 6, item 3).
 
 **Claims.** Claiming shard `s` means claiming every queue of the claimable set (`p_work`) in `s`,
-on the pool (N1); claiming everything means every queue, starting one queue further at each round,
-so no queue always goes first. A round claims queue by queue, each for the slots still free, and
-stops once they're filled. After a claim on `s`:
+on the pool (N1); claiming everything means every queue but those of the shards on their give-up
+back-off (below), starting one queue further at each round, so no queue always goes first. A
+round claims queue by queue, each for the slots still free, and stops once they're filled. After
+a claim on `s`:
 
-- a task: take it (step 3);
-- the give-up row (`task_id` null, `more = true`): back off as the SDKs do for it (10 ms, doubling
-  to 1 s while every round of claims gives up: STATUS, "The give-up backoff"), keeping whatever key
-  `s` holds, and claim `s` again; no `wake_arm`. While that back-off runs, `s` is left out of
-  step 3's "everything" and isn't armed (step 2); a flag of `s`, a freed slot or the safety poll
-  claims it all the same (step 5), which ends that wait early and resets nothing by itself. The
-  delay resets when a round that claims `s` has no give-up row, or when a round fills every free
-  slot or returns a row that says `more`: a round on another shard that gives up says nothing
-  about it;
+- a task, a row whose `task_id` isn't null: take it (step 3);
+- the give-up row (`task_id` null, `more = true`): `s` takes its give-up back-off (below), keeping
+  whatever key it holds, and is claimed again at its due time; no `wake_arm`. The give-up row
+  never counts as a row that says `more`, though its `more` is true: it takes precedence, so it
+  neither resets a back-off nor repeats the round (review 5's A3);
 - nothing, right after a `work` answer on `s`: back off as `locked` (the claim lost the row the test
   found, or refused it; 6, N1);
 - nothing otherwise: after a flag of `s`, its release, then `wake_arm` `s` (step 5); else
   `wake_check` `s` if it holds a key, or `wake_arm` `s` (step 2).
 
-A round that fills every free slot, or returns a row that says `more`, claims everything again at
-once. A claim that fails (an error, not an answer) backs off 0.1 s, doubling to 5 s while claims
-keep failing and reset by one that answers, then claims everything. That back-off holds whatever
-the listener's flags say (review 10's L6): only a freed slot or a stop ends it early, and the
-flags, like a lost session, wait for the pass after it.
+**The give-up back-off is per shard** (review 5's S1; STATUS, "Section 7, both reviews of wake
+arming round 5"). Each shard whose last claim gave up has its own delay and due time: 10 ms at its
+first give-up, doubling up to 1 s while that shard's rounds keep giving up. A give-up on another
+shard leaves it alone, its delay and its due time both. Until its due time the shard is left out
+of every "claim everything" (step 3's, the repeat below, a failed claim's) and isn't armed (step
+2); at its due time it's claimed (step 5). A flag of the shard, a freed slot or the safety poll
+claims it early, which ends that wait without resetting its delay. The delay resets, so that the
+shard's next give-up waits 10 ms again, when a round that claims the shard has no give-up row from
+it, fills every free slot, or returns a real task row (`task_id` not null) that says `more`. A
+give-up in such a round still waits, from 10 ms: the round's repeat leaves its shard out. Until
+step 0 has answered, and in poll-only mode by configuration, which never asks for the shards, the
+worker knows none: its queues count as one shard for this rule.
+
+A round that fills every free slot, or returns a real task row (`task_id` not null) that says
+`more`, claims everything again at once. A claim that fails (an error, not an answer) ends its
+round. The tasks the round's earlier claims obtained are taken all the same, whatever the failed
+claim's error: the keys are released, then their handlers start (step 3). The failure backs off
+0.1 s, doubling to 5 s while claims keep failing and reset by one that answers, then claims
+everything. That back-off holds whatever the listener's flags say (review 10's L6): only a freed
+slot or a stop ends it early, and the flags, like a lost connection the driver reports, wait for
+the pass after it.
 
 **Steps.**
 
@@ -505,28 +551,33 @@ flags, like a lost session, wait for the pass after it.
    (contract, "Notifications (E07)"). `enabled` is only logged: a switched-off queue's shard is
    armed all the same (another queue may share it, and switches change at runtime).
 1. **Connect.** Open the listener (bounded as above) and, on it, before anything else, read its own
-   backend's PID and start time: `select pg_backend_pid() as pid, backend_start from
-   pg_stat_activity where pid = pg_backend_pid()` (a session always sees its own row, whatever the
-   pool's role may see). That PID is the server's, which the notifications' filter and step 8 need:
-   behind a session pooler the driver's isn't (round 10). Keep the start time to the microsecond,
-   and compare start times in SQL: node-postgres parses a `timestamptz` into a `Date`, which drops
-   the microseconds, so read it as text (`backend_start::text`) and pass it back as text, which
-   the comparison casts. Then `LISTEN` on every channel and on the worker's ping channel,
-   `ripresa_ping_` and its worker id's 32 hex digits, each under the call deadline (each commits
-   at once in autocommit). If any of this fails, close the session and
+   backend's PID and start time: `select pg_backend_pid() as pid, (extract(epoch from
+   backend_start) * 1000000)::bigint as started from pg_stat_activity where pid =
+   pg_backend_pid()` (a session always sees its own row, whatever the pool's role may see). That
+   PID is the server's, which the notifications' filter and step 8 need: behind a session pooler
+   the driver's isn't (round 10). `started` is the start time as an integer, microseconds since
+   the Unix epoch (review 5's S2 and C1). Keep it exactly, as a string where the language's
+   numbers can't hold a 64-bit integer (node-postgres hands a `bigint` over as a string: keep the
+   string), and pass it to step 8's statement, which compares it in SQL against the same
+   expression. Never use the start time's text, whose form depends on the session's `TimeZone`
+   and `DateStyle`, which the pool's session needn't share, nor a driver's timestamp type
+   (node-postgres's `Date` drops the microseconds). Then `LISTEN` on every channel and on the
+   worker's ping channel, `ripresa_ping_` and its worker id's 32 hex digits, each under the call
+   deadline (each commits at once in autocommit). If any of this fails, close the session and
    connect again after the reconnect back-off: nothing was armed, so nothing is owed. Once it's
    done, clear every key, flag and back-off (the owed handovers stay), count the session as fresh,
-   so its first health ping goes at once (step 9), and claim everything.
+   so its first health ping goes at once (step 9), forget the old session's outstanding ping (its
+   timeout was the old session's), and claim everything.
    - **The pool's view, once.** At the first session that starts, read from the pool what the pool
-     sees of it: `select backend_start = $2 as same from pg_stat_activity where pid = $1`, with
-     step 1's PID and start time. No row, a null or `false` means the pool's role can't see the
-     listener's session (another role, without `pg_read_all_stats`), so step 8 could neither tell
-     its backend from a new session that reused the PID nor end it. Log a warning once: owed handovers will wait for an
-     old PID to go, up to 2 minutes, and `listener_dsn`'s role should be the pool's role, or one the
-     pool's role can see and signal (`pg_signal_backend`). A check that fails is made again at the
-     next session.
+     sees of it: `select (extract(epoch from backend_start) * 1000000)::bigint = $2::bigint as
+     same from pg_stat_activity where pid = $1`, with step 1's PID and `started`. No row, a null or
+     `false` means the pool's role can't see the listener's session (another role, without
+     `pg_read_all_stats`), so step 8 could neither tell its backend from a new session that reused
+     the PID nor end it. Log a warning once: owed handovers will wait for an old PID to go, up to
+     2 minutes, and `listener_dsn`'s role should be the pool's role, or one the pool's role can see
+     and signal (`pg_signal_backend`). A check that fails is made again at the next session.
 2. **Arm.** When claims return nothing and a slot is free, call `wake_arm` with the shards that hold
-   neither a key nor a back-off (the give-up row's included), and the claimable set. Record each
+   neither a key nor a back-off (a give-up back-off included), and the claimable set. Record each
    row's `key`, then per shard:
    - `armed` or `covered`: sleep on it (its back-off ends);
    - `work`: claim the shard (the recheck);
@@ -535,8 +586,10 @@ flags, like a lost session, wait for the pass after it.
 3. **Take a task.** Before a task's handler starts, give up every key: call `wake_release` with
    every shard that holds one, armed shards in `p_armed` and covered ones in `p_covered` (a
    sentinel's handover happens inside), and record them as holding none. A release sent beside
-   the claim (step 5) gives up its shard, and the handler waits for its answer too. The back-offs
-   and flags stay. Then run it, and claim everything (but the shards on the give-up back-off)
+   the claim (step 5) gives up its shard, and the handler waits for its answer too; this release
+   then gives up the keys that one didn't, after its answer, since a session runs one call at a
+   time (Python round 10). The back-offs
+   and flags stay. Then run it, and claim everything (but the shards on their give-up back-off)
    while a slot is free. The claimed tasks hold their slots, and their leases are renewed, from
    the claim on; their handlers start once the release has answered, so a release behind a
    blackhole delays them by up to its deadline (5 s), the cost of releasing before the handler. A
@@ -547,15 +600,22 @@ flags, like a lost session, wait for the pass after it.
    step 8's) and, with no session, outside poll-only mode, once the reconnect is due, connects:
    step 0 again if it never answered, then step 1.
    - **With a slot free and nothing left to claim:** first, when the safety poll is due, call
-     `tick` on the pool, and set the next safety poll at the poll interval, or at `tick`'s due
-     time if that's sooner (at the poll interval if `tick` fails); then the health ping (step 9)
-     and the owed handovers (step 6); then, on the listener, `wake_check` the shards a claim found
-     empty while they hold a key, and `wake_arm` those with neither a key nor a back-off (step 2),
+     `tick` on the pool, and set the next safety poll at the jittered poll interval (below), or at
+     `tick`'s due time if that's sooner (at the jittered interval if `tick` fails); then the
+     health ping (step 9) and the owed handovers (step 6); then, on the listener, `wake_check` the
+     shards a claim found empty while they hold a key, and `wake_arm` those with neither a key nor
+     a back-off (step 2),
      or, at a safety poll where neither call ran, `select 1` (step 5). A `work` answer claims at
      once. Then wait for a flag that counts (*work* on any shard, *handover* on a shard whose key
-     isn't the arm), the earliest back-off (a shard's or the give-up row's), the safety poll, a
-     freed slot, a stop, an owed handover's retry (step 6), the health ping's due time, and the
-     reconnect's.
+     isn't the arm), the earliest back-off (a shard's `locked` or `retry`, or its give-up
+     back-off's due time), the safety poll, a freed slot, a stop, a lost connection the driver
+     reports (step 8; review 5's S3), an owed handover's retry (step 6), the health ping's due
+     time, and the reconnect's.
+   - **Jitter.** The safety poll waits a uniformly random 0.8 to 1.2 times the poll interval,
+     drawn afresh each time, or until `tick`'s due time if that's sooner; so does poll-only mode's
+     wait when nothing was claimed (step 9), which is the same wait without a listener. So a
+     fleet restarted together doesn't poll in step (STATUS, "Wake arming round 5's open
+     questions").
    - **While every slot is busy:** wait for a freed slot or a stop and, while handovers are owed,
      for their next try: on the session, or, with none, at the reconnect that brings one (in
      poll-only mode, their next try from the pool: step 6). Notifications meanwhile only set
@@ -574,19 +634,22 @@ flags, like a lost session, wait for the pass after it.
      (`wake_release` `s` alone: a sentinel unlocks, then hands over), whatever the claim returns
      (the give-up row included). The two go in either order or at once: sent together, the
      release on the listener and the claim on the pool, the wake-up costs the slower round trip
-     instead of both in series, and the claim may answer first. The model checks every order (`WakeArmingParallel`; `WakeArmingClaimFirst`, the claim
-     first). A task the claim took waits for the release (step 3); when the claim went first and
-     took one, step 3's release, with every key, gives up `s`'s too. A claim that took nothing:
+     instead of both in series, and the claim may answer first. The model checks every order
+     (`WakeArmingParallel`; `WakeArmingClaimFirst`, the claim first). A task the claim took waits
+     for the release (step 3), and step 3's release gives up the keys that the release sent beside
+     the claim didn't: every key, `s`'s included, when the claim went first and none was sent. A
+     claim that took nothing:
      release `s`, then `wake_arm` `s` (step 2), without claiming again. Every other shard keeps
      its key: releasing them too would let a handover on one shard release this worker's arm on
      another, whose handover releases another worker's arm on the first, forever
      (`WakeArmingShardsReleaseAll`);
    - a `locked` or `retry` back-off of `s`: claim `s`;
-   - the give-up row's back-off: claim the shards waiting on it;
-   - a freed slot: claim everything, the shards on the give-up back-off included (a freed slot ends
-     that wait early, without resetting its delay: STATUS, "The give-up backoff");
-   - the safety poll (the SDK's poll interval, or `tick`'s `next_due_at` if sooner, as step 4 set
-     it): claim everything, the shards on the give-up back-off included, and make the listener's
+   - a shard's give-up back-off, at its due time: claim the shard;
+   - a freed slot: claim everything, the shards on their give-up back-off included (a freed slot
+     ends that wait early, without resetting their delays: Claims);
+   - the safety poll (0.8 to 1.2 times the SDK's poll interval, or `tick`'s `next_due_at` if
+     sooner, as step 4 set it): claim everything, the shards on their give-up back-off included
+     (without resetting their delays), and make the listener's
      round trip: `wake_check` the shards that hold a key (as after a back-off: `locked` backs off
      again, `work` claims, `empty` sleeps); then `wake_arm` the shards with neither a key nor a
      back-off; and `select 1` only when neither call made that round's trip.
@@ -601,43 +664,63 @@ flags, like a lost session, wait for the pass after it.
    Taking the arm of a shard doesn't settle its debt: its covered workers may serve work this
    worker can't claim (2). With no listener connected the debts wait for the next session. In
    poll-only mode (step 9) there is none: the debts are paid from the pool, once the old backends
-   have ended (step 8's bounded wait), with the same back-off until a call answers (round 10).
+   have ended (step 8's bounded wait), and any failure there, refused or unanswered, backs off as
+   `retry` until a call answers, since there's no session to close (round 10).
    `wake_handover` takes no key, and its NOTIFY is the same from any session.
-7. **Stop,** first thing in the shutdown, before any pool closes and before the handlers' grace:
+7. **Stop,** first thing in the shutdown, before any pool closes and before the handlers' grace,
+   once the claim loop is quiet (review 5's S8): it starts no new listener call, and the call in
+   flight, if any, is awaited within its deadline before the debts are paid and the keys released,
+   so that no call queued behind it (a `wake_arm`, say) can follow the release. Then:
    - pay the owed handovers: wait for the old backends to end (step 8), looking every 50 ms for at
      most 1 s, so the shutdown isn't held up; past that, log that they aren't sent, and the covered
      workers find their work at their poll. Send them on the listener if one is connected, and
      otherwise (lost, or poll-only mode) from the pool. One try: a stopping worker doesn't retry;
-   - then `wake_release` every shard that holds a key (a failure is only logged: the session ends
-     next);
+   - then `wake_release` every shard that holds a key. A release that fails goes through step 8,
+     as anywhere else, and only its log line is extra: the reconnect step 8 schedules never comes,
+     and the handovers it leaves owed are left to the covered workers' poll, since the stop has
+     made its one try;
    - then close the listener.
 8. **Errors.** A call is *refused* when its error carries an SQLSTATE outside classes `58` (system
    error) and `XX` (internal error), which count as no answer whatever their severity (STATUS,
    "Session-ending errors by class": node-postgres keeps only the localized severity), on a
    session that goes on: the driver still has the connection (psycopg: not `conn.broken`;
    node-postgres: no `'error'` or `'end'` event since the call began).
-   - `wake_release` refused, with an SQLSTATE other than `22023`: every key it was passed is given
-     up all the same, and no handover was sent. Record those shards as holding none, and owe a
-     handover on each one passed in `p_armed` (step 6).
-   - Every other failure of a `wake_*` call but a refused `wake_handover` (step 6): a `22023` (the
-     SDK passed what `wake_arm` didn't give it), no SQLSTATE, one of class `58` or `XX`, a broken
-     connection, the deadline: the server's state is unknown. Close the listener (drop the
-     socket). Owe a handover on every shard this session may have been the sentinel of: those
-     holding `arm`, and those passed to a `wake_arm` or a `wake_release` that didn't answer. A
-     lost connection (the driver's report, or a call's) or a health ping not heard (step 9) counts
-     the same. Reconnect after a back-off (0.1 s, doubling to 5 s, reset when a health ping comes
-     back) and start again at 1, claiming on the poll meanwhile.
+   - A refused `wake_handover` keeps the session: it takes no key, so the state is known (step 6).
+   - Every other failure of a `wake_*` call loses the session: a refused `wake_arm` or
+     `wake_check` (a `25000` or a `22023`, say); a `wake_release` that fails in any way, refusals
+     included (review 5's A4); no SQLSTATE, one of class `58` or `XX`, a broken connection, the
+     deadline. Close the listener (drop the socket). Owe a handover on every shard this session
+     may have been the sentinel of: those holding `arm`, those passed in `p_armed` to a
+     `wake_release` that failed, and those passed to a `wake_arm` that didn't answer. A release can't be
+     trusted to have unlocked: one refused before its body runs (`42501` after a revoke, `42883`)
+     unlocks nothing, so its shards stay possibly armed until the old backend has ended (below).
+     A refused `wake_arm` or `wake_check` adds no debt of its own: an error gives back every key
+     `wake_arm` took, and `wake_check` takes none. But it releases nothing either, so the arms the
+     session already held stay owed once it's closed (S4, C2). A lost connection (the driver's
+     report, or a call's) or a health ping not heard (step 9) counts the same. Reconnect after a
+     back-off (0.1 s, doubling to 5 s, reset when a health ping comes back) and start again at 1,
+     claiming on the poll meanwhile.
    - **The old backend.** Send the owed handovers only once the old backend has ended, or one could
      come before its arm is free. A loss that leaves handovers owed records the old backend, with
-     the PID and start time step 1 read and the time of the loss. At each try (step 6), the pool
-     looks it up and ends it in one statement, `select backend_start, case when backend_start =
-     $start then pg_terminate_backend(pid) end from pg_stat_activity where pid = $pid` (a role may
-     end its own backends):
-     - no row, or another start time (a new session reused the PID): it has ended;
-     - its start time: it was signalled just now, so look again at the next try;
-     - a row whose start time is null: the pool's role can't see it (another role's session,
-       without `pg_read_all_stats`). The pool never ends a backend matched by its PID alone, which
-       may have been reused: it waits for the PID to go, and logs that once;
+     the PID and `started` step 1 read and the time of the loss. At each try (step 6), the pool
+     looks it up and ends it in one statement (a role may end its own backends), with `started` as
+     `$1` and the PID as `$2`:
+
+     ```sql
+     select backend_start is null as hidden,
+            case when (extract(epoch from backend_start) * 1000000)::bigint = $1::bigint
+                 then pg_terminate_backend(pid) end as ended
+       from pg_stat_activity where pid = $2
+     ```
+
+     - no row: it has ended;
+     - `hidden` false and `ended` null (another start time: a new session reused the PID): it has
+       ended;
+     - `ended` true: it was signalled just now, so look again at the next try; `ended` false (it
+       went between the read and the signal, and PostgreSQL warned): look again too;
+     - `hidden` true (its start time is null): the pool's role can't see it (another role's
+       session, without `pg_read_all_stats`). The pool never ends a backend matched by its PID
+       alone, which may have been reused: it waits for the PID to go, and logs that once;
      - an error (the pool's role may see the backend but not signal it: another role, without
        `pg_signal_backend`): look again at the next try.
      Every one of these waits ends 2 minutes after the loss (the server's keepalives end a dead
@@ -645,14 +728,20 @@ flags, like a lost session, wait for the pass after it.
      session's LISTENs and keys with it.
 9. **Health** (the contract's "Listener health"): while idle (step 4's first case), `ping_listener`
    on the worker's own ping channel, from the pool: at once on a fresh session, then 10 s after
-   the last. Note the send time before the call, since its notification can reach the reader
-   before the call returns. A ping not heard within 10 s is a lost listener (step 8). A ping call
-   that fails is the pool's trouble, not the listener's: try again at the next interval. A heard
-   ping ends the session's freshness, resets the reconnect back-off and the count below, and gives
-   the round trip readiness checks report. After three fresh sessions lost because their first
-   ping never arrived, with no ping heard since, log a warning and only poll for the process's
-   life (poll-only mode: no more reconnects; the debts are step 6's): a single miss under load
-   would turn wake-ups off for good.
+   the last ping sent, a ping call that failed counting as sent (review 5's S5). Note the send
+   time before the call, since its notification can reach the reader before the call returns. A
+   ping not heard within 10 s of its send is a lost listener (step 8); a fresh session has none
+   outstanding (step 1). A ping call that fails is the pool's trouble, not the listener's: the
+   next is due 10 s after it. A heard ping ends the session's freshness, resets the reconnect
+   back-off and the count below, and gives the round trip readiness checks report. The ping's
+   answer carries `queue_usage`, the share of PostgreSQL's notification queue in use, which every
+   database on the server shares: while it's above 0.5 (`ripresa.notify_queue_limit()`, above
+   which producers stop notifying), log a warning at most once a minute (review 5's S7). The
+   minute runs across reconnects, so a listener that keeps reconnecting doesn't repeat it. After three
+   fresh sessions lost because their first ping never arrived, with no ping heard since, log a
+   warning and only poll for the process's life (poll-only mode: no more reconnects; the debts
+   are step 6's; each wait jittered as step 4 says): a single miss under load would turn wake-ups
+   off for good.
 
 The conformance tests of both SDKs drive a sentinel, a covered worker, a handover with its sender's
 copy dropped, a sentinel dropping another's handover, a back-off on a row an open transaction
@@ -905,13 +994,18 @@ The coordinator's, in `epics/STATUS.md` ("Wake arming"):
    finds until the call returns, and claims skip that row meanwhile. No lock-free read tells a
    locked row from an unlocked one; `FOR SHARE` would conflict with claims all the same. Fine
    unless (9) shows claims skipping rows because of it.
-4. **Assignments at SERIALIZABLE** (open, found in round 5). Two SERIALIZABLE transactions that
-   each give a new name a shard at once (`put_queue`, a first enqueue into a new queue,
-   `queue_channels`) read the latest assignments, where each other's row goes: one of the two
-   fails at commit with `40001`, every time (30 of 30 pairs of `put_queue` on PostgreSQL 17; on
-   `main` before round 4, 0 of 30). The lookup by name and the insert alone don't conflict; the
-   read of the 63 latest does (20 of 20 pairs with that read alone). It costs a retry, which a SERIALIZABLE
-   application makes for any `40001`, and a worker's `queue_channels` is asked again after its
-   reconnect back-off (7, step 0). Options: accept and document it; or assign by the turn alone
-   under SERIALIZABLE (no read, the assignment key still keeping concurrent ones apart), so
-   holes left by rolled-back turns aren't filled there.
+4. **Assignments at SERIALIZABLE** (found in round 5, decided: STATUS, "Wake arming round 5's
+   open questions"; round 6). Two SERIALIZABLE transactions that each gave a new name a shard at
+   once (`put_queue`, a first enqueue into a new queue, `queue_channels`) read the latest
+   assignments, where each other's row goes: one of the two failed at commit with `40001`, every
+   time (30 of 30 pairs of `put_queue` on PostgreSQL 17; on `main` before round 4, 0 of 30). The
+   read of the 63 latest was the conflict (20 of 20 pairs with that read alone). A SERIALIZABLE
+   transaction now assigns by the turn alone (1), reading no other assignment: 30 of 30 such
+   pairs commit (`shards.e2e.ts`), and holes left by rolled-back turns aren't filled there. What
+   remains is PostgreSQL's: its predicate locks on an index are per page, so when the two
+   transactions' statements run at the same moment, each lookup of its own name before the
+   other's insert of a name on that page, one can still fail with `40001` (12 of 60 pairs sent
+   at once, round 6), as two transactions that each look a key up and then insert it on one
+   index page can anywhere. That costs a retry, which a SERIALIZABLE application makes for any
+   `40001`, and a worker's `queue_channels` is asked again after its reconnect back-off (7,
+   step 0).
