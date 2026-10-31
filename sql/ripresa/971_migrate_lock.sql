@@ -37,6 +37,32 @@ begin
   end if;
 end $$;
 
+-- Refuses (42501) while a role other than the owner holds CREATE on ripresa or ripresa_v1, PUBLIC
+-- included (review S1: PUBLIC is grantee 0, which has no pg_roles row, so the join is a left
+-- join), naming each grant. migration_finish runs it before it changes anything (review R2), and
+-- migrate_lock before it takes the lock (review follow-up 1): every step runs as the owner, and a
+-- function of such a role that overloads one a statement calls, with a closer argument type,
+-- would run as the owner too. A grant made during the run is caught by the finish.
+create function ripresa.migration_create_check() returns void
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_open text;
+begin
+  select string_agg(format('schema %s to %s', n.nspname, coalesce(r.rolname::text, 'PUBLIC')), ', '
+                    order by n.nspname, coalesce(r.rolname::text, 'PUBLIC')) into v_open
+  from pg_namespace as n
+  cross join aclexplode(n.nspacl) as a
+  left join pg_roles as r on r.oid = a.grantee
+  where n.nspname in ('ripresa', 'ripresa_v1') and a.privilege_type = 'CREATE' and a.grantee <> n.nspowner;
+  if v_open is not null then
+    raise exception using errcode = '42501', message = format(
+      'migration: only the owner of Ripresa''s schemas (%s) may create objects in them, but CREATE is granted on %s: '
+      'revoke it (configure_grants does), then migrate again', ripresa.migration_owner(), v_open);
+  end if;
+end $$;
+
 -- Takes keys 70 and 71 for this session, without waiting: acquired, or held with the session
 -- that holds one and what to do about it. The client calls it again until it gets the lock or
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
@@ -48,6 +74,8 @@ end $$;
 -- held by your login role when this session logged in as that same role: the client itself
 -- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
 -- calls again. The engine never changes role, and never ends another login role's session.
+-- Before any of that it refuses (42501) while a role other than the owner holds CREATE on the
+-- schemas, as migration_finish does (review follow-up 1).
 create function ripresa.migrate_lock(p_takeover boolean default false)
 returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
 language plpgsql volatile
@@ -63,6 +91,7 @@ declare
   h record;
 begin
   perform ripresa.migration_owner_check();
+  perform ripresa.migration_create_check();
   foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
     continue when exists (select 1 from pg_locks as l
                           where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
@@ -148,6 +177,153 @@ begin
   return case when v_held then 'released' else 'not held' end;
 end $$;
 
+-- The transaction-control command a statement's first words (lower case, at most four) are, or null.
+create function ripresa.migration_tx_command(p_words text[]) returns text
+language sql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+  select case
+    when p_words[1] = 'begin' then 'BEGIN'
+    when p_words[1] = 'start' and p_words[2] = 'transaction' then 'START TRANSACTION'
+    when p_words[1] = 'commit' and p_words[2] = 'prepared' then 'COMMIT PREPARED'
+    when p_words[1] = 'commit' then 'COMMIT'
+    when p_words[1] = 'end' then 'END'
+    when p_words[1] = 'abort' then 'ABORT'
+    when p_words[1] = 'rollback' and p_words[2] = 'prepared' then 'ROLLBACK PREPARED'
+    when p_words[1] = 'rollback' and (p_words[2] = 'to' or (p_words[2] in ('work', 'transaction') and p_words[3] = 'to')) then null
+    when p_words[1] = 'rollback' then 'ROLLBACK'
+    -- PREPARE TRANSACTION 'id', not a prepared statement named transaction.
+    when p_words[1] = 'prepare' and p_words[2] = 'transaction' and p_words[3] is distinct from 'as'
+         and p_words[3] is distinct from '(' then 'PREPARE TRANSACTION'
+  end
+$$;
+
+-- The first transaction-control command that starts a statement of p_sql, or null (review S2):
+-- BEGIN, START TRANSACTION, COMMIT, END, ROLLBACK (but not ROLLBACK TO a savepoint), ABORT, PREPARE
+-- TRANSACTION, COMMIT PREPARED or ROLLBACK PREPARED. It looks after removing comments (nested block
+-- comments too), quoted strings (an E'' string with its backslash escapes), quoted identifiers and
+-- dollar-quoted bodies, and splits the text into statements at semicolons outside parentheses and
+-- outside the BEGIN ATOMIC body of a CREATE [OR REPLACE] FUNCTION or PROCEDURE, by psql's own
+-- heuristic: in such a statement BEGIN, and CASE within a BEGIN, open what END closes. Only
+-- top-level commands matter: one in a DO block or a procedure fails in the step's transaction
+-- block ("invalid transaction termination"). Strings are read as standard_conforming_strings = on
+-- reads them, the default since PostgreSQL 9.1.
+create function ripresa.migration_tx_control(p_sql text) returns text
+language plpgsql immutable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_rest text := coalesce(p_sql, '');
+  v_out text := '';
+  v_run text;
+  v_tag text;
+  v_ident boolean := false;
+  v_escape boolean;
+  v_i int;
+  v_j int;
+  v_depth int;
+  v_token text;
+  v_words text[] := '{}';
+  v_paren int := 0;
+  v_begin int := 0;
+  v_found text;
+begin
+  -- The skeleton: a comment becomes a space; a string, quoted identifier or dollar-quoted body a
+  -- placeholder word. Each turn copies the run up to the next character that may open one.
+  loop
+    v_run := substring(v_rest from '^[^''"$/-]*');
+    if v_run <> '' then
+      v_escape := v_run ~ '[^[:alnum:]_$][Ee]$' or (v_run ~ '^[Ee]$' and not v_ident);
+      v_ident := v_run ~ '[[:alnum:]_$]$';
+      v_out := v_out || v_run;
+      v_rest := substring(v_rest from length(v_run) + 1);
+    else
+      v_escape := false;
+    end if;
+    exit when v_rest = '';
+    if v_rest ~~ '--%' then
+      v_i := strpos(v_rest, E'\n');
+      exit when v_i = 0;
+      v_rest := substring(v_rest from v_i);
+      v_out := v_out || ' ';
+      v_ident := false;
+    elsif v_rest ~~ '/*%' then
+      v_rest := substring(v_rest from 3);
+      v_depth := 1;
+      while v_depth > 0 loop
+        v_i := strpos(v_rest, '/*');
+        v_j := strpos(v_rest, '*/');
+        exit when v_j = 0;
+        if v_i > 0 and v_i < v_j then
+          v_depth := v_depth + 1;
+          v_rest := substring(v_rest from v_i + 2);
+        else
+          v_depth := v_depth - 1;
+          v_rest := substring(v_rest from v_j + 2);
+        end if;
+      end loop;
+      exit when v_depth > 0;
+      v_out := v_out || ' ';
+      v_ident := false;
+    elsif v_rest ~~ '''%' or v_rest ~~ '"%' then
+      v_tag := case when v_rest ~~ '"%' then substring(v_rest from '^("(?:[^"]|"")*")')
+                    when v_escape then substring(v_rest from '^(''(?:[^''\\]|\\.|'''')*'')')
+                    else substring(v_rest from '^(''(?:[^'']|'''')*'')') end;
+      exit when v_tag is null;
+      v_rest := substring(v_rest from length(v_tag) + 1);
+      v_out := v_out || ' _ ';
+      v_ident := false;
+    elsif v_rest ~~ '$%' then
+      -- A dollar quote opens only where a token starts: in a$b$ the $ is part of the name, and $1
+      -- is a parameter.
+      v_tag := case when not v_ident then substring(v_rest from '^(\$(?:[[:alpha:]_][[:alnum:]_]*)?\$)') end;
+      if v_tag is null then
+        v_out := v_out || '$';
+        v_rest := substring(v_rest from 2);
+        v_ident := true;
+      else
+        v_i := strpos(substring(v_rest from length(v_tag) + 1), v_tag);
+        exit when v_i = 0;
+        v_rest := substring(v_rest from 2 * length(v_tag) + v_i);
+        v_out := v_out || ' _ ';
+        v_ident := false;
+      end if;
+    else
+      -- A - or / that opens no comment.
+      v_out := v_out || left(v_rest, 1);
+      v_rest := substring(v_rest from 2);
+      v_ident := false;
+    end if;
+  end loop;
+  -- The statements: the words of each, and parentheses and semicolons.
+  foreach v_token in array regexp_split_to_array(lower(regexp_replace(v_out, '([();])', ' \1 ', 'g')), '[^[:alnum:]_$();]+') loop
+    continue when v_token = '';
+    if v_token = ';' and v_paren = 0 and v_begin = 0 then
+      v_found := ripresa.migration_tx_command(v_words);
+      if v_found is not null then
+        return v_found;
+      end if;
+      v_words := '{}';
+      continue;
+    elsif v_token = '(' then
+      v_paren := v_paren + 1;
+    elsif v_token = ')' then
+      v_paren := greatest(v_paren - 1, 0);
+    elsif v_paren = 0 and v_words[1] = 'create'
+          and (v_words[2] in ('function', 'procedure') or (v_words[2] = 'or' and v_words[3] = 'replace' and v_words[4] in ('function', 'procedure'))) then
+      if v_token = 'begin' or (v_token = 'case' and v_begin > 0) then
+        v_begin := v_begin + 1;
+      elsif v_token = 'end' and v_begin > 0 then
+        v_begin := v_begin - 1;
+      end if;
+    end if;
+    if cardinality(v_words) < 4 then
+      v_words := v_words || v_token;
+    end if;
+  end loop;
+  return ripresa.migration_tx_command(v_words);
+end $$;
+
 -- What is wrong with a step of a bundle, or null (contract, "The bundle").
 create function ripresa.migration_step_problem(p_step jsonb, p_last boolean) returns text
 language plpgsql immutable
@@ -156,6 +332,7 @@ as $$
 declare
   v_kind text := p_step ->> 'kind';
   v_unknown text;
+  v_command text;
 begin
   if jsonb_typeof(p_step) is distinct from 'object' then
     return 'a step is an object';
@@ -169,6 +346,16 @@ begin
     return 'kind: tx, batch, check or nontx';
   elsif jsonb_typeof(p_step -> 'statement') is distinct from 'string' or btrim(p_step ->> 'statement') = '' then
     return 'statement: SQL text';
+  end if;
+  -- A tx, batch or check step's statement commits with its report, in the transaction migrate_begin
+  -- began (review S2): a command that ends that transaction would commit what ran before it
+  -- without the report, or run what follows it outside the step. migrate_begin's backstop fails
+  -- an early COMMIT or PREPARE TRANSACTION whatever this misses; a ROLLBACK followed by more
+  -- statements only this catches.
+  v_command := case when v_kind <> 'nontx' then ripresa.migration_tx_control(p_step ->> 'statement') end;
+  if v_command is not null then
+    return format('statement: a %s step''s statement commits with its report, in the transaction migrate_begin began, '
+                  'so it can''t run %s (a savepoint and ROLLBACK TO it are fine)', v_kind, v_command);
   elsif jsonb_typeof(p_step -> 'locks') is distinct from 'string' or (p_step ->> 'locks') <> all (ripresa.migration_lock_modes()) then
     return 'locks: the strongest lock the step takes on a table the workload uses, as pg_locks names it';
   elsif not ripresa.migration_int_ok(p_step -> 'timeout_ms', 1, 86400000) then

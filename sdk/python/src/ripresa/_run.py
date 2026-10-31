@@ -10,10 +10,13 @@ task is quarantined with the difference.
 The engine calls a durable call makes (its history reads, its record writes) follow one rule when
 they fail past the worker's retries (core contract, section 6, item 19): with no answer, the
 history may hold an outcome the handler would never see, so the attempt ends without recording
-anything (``abandon``) and the error never reaches user code; refused with an SQLSTATE, nothing was
-written, the error reaches the handler, and no durable call may follow (``spend``). A record write
-runs to its end whatever cancels the handler's code meanwhile, and the cancellation is delivered
-once its outcome is known (``shielded``).
+anything (``abandon``) and the error never reaches user code; a write refused with an SQLSTATE
+wrote nothing, the error reaches the handler, and no durable call may follow (``spend``). A history
+read that fails, refused or not, didn't return what the history holds, which may be the call's
+outcome: it ends the attempt as after no answer. A record write runs to its end whatever cancels
+the handler's code meanwhile, and the cancellation is delivered once its outcome is known
+(``shielded``). The handler's own cancellation of a durable call spends the attempt wherever it
+lands, in a record write, a step's function or a history read (``cancelled``).
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
 from ._codec import JSON, debug_values, encode, parse_datetime
 from ._conn import log
-from ._dberrors import answerless
+from ._dberrors import answerless, earlier_unanswered
 from ._errors import (
     NONDETERMINISM,
     UNDECODABLE_CHECKPOINT,
@@ -60,7 +63,6 @@ from ._transaction import EngineDatabase
 from ._work import current, untracked
 
 wlog = log.getChild("worker")
-C = TypeVar("C")
 T = TypeVar("T")
 # How an engine call fails past the worker's retries: a database error, no connection, or the
 # value profile's error that call_async maps a 22023 (or an input-decoding error) to.
@@ -143,7 +145,13 @@ class Run:
         self._failed: dict[int, tuple[str, str, dict[str, JSON], BaseException]] = {}
         self._flushing = asyncio.Lock()
         self._loaded_through = -1
-        self._more = True
+        # No checkpoint can exist before a task's first attempt: every holder checkpoint is written
+        # by a running attempt of its task (catalog I2), every resolver row resolves a wait an
+        # attempt registered (I2r), and only a claim raises the epoch. So an attempt at epoch 1
+        # starts with an empty history and loads nothing: no prefetch, no page (section 6, item 10).
+        # A run after continue_as_new starts empty too, but at a later epoch, and nothing in the
+        # claim says so: it loads.
+        self._more = claimed.epoch != 1
         self._report: tuple[BaseException, dict[str, JSON], str] | None = None
         # A durable call reached the handler with no record of what the handler saw: why. No
         # durable call may follow (``spend``).
@@ -221,9 +229,9 @@ class Run:
             after = self._loaded_through
             rows = await self.read(CHECKPOINTS, (self.task_id, after, page), "checkpoints", what, seq)
             for row in rows:
-                seq = int(row["seq"])
-                self._checkpoints[seq] = Checkpoint(seq, row["kind"], row["name"], row["value"])
-                self._loaded_through = max(self._loaded_through, seq)
+                at = int(row["seq"])  # not seq: that is the durable call's, for every page it loads
+                self._checkpoints[at] = Checkpoint(at, row["kind"], row["name"], row["value"])
+                self._loaded_through = max(self._loaded_through, at)
             if len(rows) < page:
                 self._more = False
             self.lease.log(logging.DEBUG, "task %s: loaded %d checkpoints after seq %d", self.task_id, len(rows), after)
@@ -241,13 +249,25 @@ class Run:
             self.seq += count
         return seq
 
-    def register(self, call: C, *, suspends: bool = False) -> C:
-        """Remembers the coroutine a durable call returns, so ``ctx.race`` can tell it from others,
-        and whether it suspends the run (a sleep), which a race can't take."""
-        self.calls.add(call)
+    def register(
+        self, call: Coroutine[Any, Any, T], seq: int, what: str, *, suspends: bool = False
+    ) -> Coroutine[Any, Any, T]:
+        """The coroutine a durable call returns: ``call``, the durable call ``what`` at ``seq``, in
+        a frame that spends the attempt when the handler's own cancellation reaches it, wherever it
+        lands (``cancelled``). Remembered, so ``ctx.race`` can tell it from others, with whether it
+        suspends the run (a sleep), which a race can't take."""
+        wrapped = self._spending(call, seq, what)
+        self.calls.add(wrapped)
         if suspends:
-            self.suspending.add(call)
-        return call
+            self.suspending.add(wrapped)
+        return wrapped
+
+    async def _spending(self, call: Coroutine[Any, Any, T], seq: int, what: str) -> T:
+        try:
+            return await call
+        except asyncio.CancelledError:
+            self.cancelled(seq, what)
+            raise
 
     async def lookup(self, seq: int, kind: str, name: str) -> Checkpoint | None:
         """Once the call reserved at ``seq`` runs: the checkpoint to replay, if there is one. The
@@ -457,9 +477,15 @@ class Run:
         over, and the attempt goes on under its lease (the work aborted for it stays aborted). A
         failure or a cancellation meanwhile: see ``write``; when the attempt goes on after one, it
         is renewed again, as after ``elapsed``."""
-        await self.quiesce("it suspends", line)
-        self.check()
         what = f"sleep {name!r}"
+        try:
+            await self.quiesce("it suspends", line)
+        except asyncio.CancelledError:  # the handler's own, while the attempt's other work ended
+            self.ending = None
+            self.lease.ending = None
+            self.cancelled(seq, what, " before it slept")
+            raise
+        self.check()
         try:
             rows, cancelled = await self.write(
                 SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms), "sleep", what, seq
@@ -552,11 +578,27 @@ class Run:
     async def read(
         self, sql: Any, params: tuple[Any, ...], call: str, what: str, seq: int | None
     ) -> list[dict[str, Any]]:
-        """An engine call that reads for ``what`` (the durable call at ``seq``): its rows. A failure
-        is handled as ``failed`` says."""
-        rows, failure = await self._fetch(sql, params)
+        """An engine call that reads for ``what`` (the durable call at ``seq``): its rows. Inside a
+        durable call (``seq`` given), a failure never reaches the handler, with an answer or
+        without: a refused read wrote nothing, but it didn't return what the history holds either,
+        and that may be the call's outcome, recorded by an earlier attempt. So the attempt ends
+        without recording anything (``abandon``), as after no answer (core contract, section 6,
+        item 19 (a); review 8, N2). The worker's own reads outside durable calls (the prefetch, the
+        look-ahead after the handler returns) follow ``failed``: no handler is left to reach, so a
+        refusal fails the attempt with its error."""
+        try:
+            rows, failure = await self._fetch(sql, params)
+        except asyncio.CancelledError:
+            if seq is not None:
+                self.cancelled(seq, what, " while it read the history")
+            raise
         if failure is not None:
-            self.failed(failure, call, what, seq)
+            if seq is None or answerless(failure):
+                self.failed(failure, call, what, seq)
+            self.abandon(
+                f"{call} for {what} at seq {seq} failed ({describe(failure, limit=300)}), so the history, which may"
+                " hold that call's outcome, can't be read"
+            )
         return rows
 
     async def write(
@@ -583,28 +625,39 @@ class Run:
         cancellation that came meanwhile), and no durable call may follow (``spend``)."""
         at = f" at seq {seq}" if seq is not None else ""
         if answerless(failure):
+            how = describe(failure, limit=300)
+            earlier = earlier_unanswered(failure)
+            if earlier is not None:  # a refusal after a try with no answer (review 8, N1)
+                how = f"an earlier try had none: {describe(earlier, limit=300)}; the last try: {how}"
             self.abandon(
-                f"{call} for {what}{at} failed with no answer ({describe(failure, limit=300)}), so the history may"
-                " hold an outcome the handler would never see"
+                f"{call} for {what}{at} failed with no answer ({how}), so the history may hold an outcome the handler"
+                " would never see"
             )
         self.spend(seq, what, f"{call} failed ({describe(failure, limit=300)}), leaving no record")
         raise cancelled if cancelled is not None else failure
 
     def deliver(self, cancelled: asyncio.CancelledError | None, what: str, seq: int) -> None:
         """Raises the cancellation that came while the record of ``what`` was written, now that the
-        write's outcome is known. Unless the SDK itself is aborting this code (an attempt that ends,
-        is stopped or lost its lease: its durable calls raise anyway), the cancellation is the
-        handler's own (``asyncio.timeout`` around ``ctx.step``), and the history may hold an outcome
-        the handler won't see: no durable call may follow (``spend``)."""
+        write's outcome is known, in place of what the call would have given (``cancelled``)."""
         if cancelled is None:
             return
-        if self.halt is None and self.ending is None and self.lease.state() is None:
-            self.spend(seq, what, "the handler's own code cancelled it while its record was written")
+        self.cancelled(seq, what, " while its record was written")
         raise cancelled
+
+    def cancelled(self, seq: int | None, what: str, where: str = "") -> None:
+        """A cancellation reached the durable call ``what`` at ``seq`` (``where`` it landed). Unless
+        the SDK itself is aborting this code (an attempt that ends, is stopped or lost its lease:
+        its durable calls raise anyway), it is the handler's own (``asyncio.timeout`` around
+        ``ctx.step``), and the call may have done part of what it does: run its function, recorded
+        its outcome, or read a history the handler won't see. So no durable call may follow
+        (``spend``), wherever it landed, and a retry replays the call (core contract, section 6,
+        item 19 (c))."""
+        if self.halt is None and self.ending is None and self.lease.state() is None:
+            self.spend(seq, what, f"the handler's own code cancelled it{where}")
 
     def spend(self, seq: int | None, what: str, why: str) -> None:
         """A durable call reached the handler without a record of what the handler saw there (a
-        definite refusal, or its own cancellation delivered after the write), so a replay could take
+        definite refusal, or its own cancellation, wherever it landed), so a replay could take
         another branch at it: every later durable call of the attempt fails at once, and the
         handler can only return or raise; a retry of the task replays the call (section 6, item 19
         (b)). The first reason stays."""

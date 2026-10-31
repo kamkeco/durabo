@@ -87,6 +87,19 @@
 (*                  sentinel, so with three workers the one that armed     *)
 (*                  while another handed over hands over in its turn,      *)
 (*                  forever (Quiescence)                                   *)
+(*   "laterelease"  as "claimfirst", but the handler starts as the claim   *)
+(*                  commits, before the release has run (ArmedMeansIdle)   *)
+(*                                                                         *)
+(* The wake-up's order, also correct (Variant): "correct" releases the     *)
+(* woken worker's key (a sentinel unlocks, then hands over), then claims;  *)
+(*   "claimfirst"   the woken worker claims first, keeping its key, and    *)
+(*                  releases once the claim has answered, whatever it      *)
+(*                  took; a task's handler starts after the release        *)
+(*   "parallel"     it sends the release and the claim at once, on the     *)
+(*                  listener and on the pool, so their steps interleave in *)
+(*                  any order; the handler starts once both have answered  *)
+(* After a claim that took nothing, both release, then arm (wake_arm's     *)
+(* recheck is the next claim).                                             *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -107,7 +120,8 @@ ASSUME Iso \in {"rc", "rr", "ser"}
 ASSUME Variant \in {"correct", "snapshotread", "norecheck", "earlyarm", "nolock",
                     "producerexclusive", "producerwaits", "workerwaits",
                     "keeparmed", "recheckhandover", "coverlate", "skiplocked",
-                    "nocoverrecheck", "ownhandover", "pidonly"}
+                    "nocoverrecheck", "ownhandover", "pidonly", "laterelease",
+                    "claimfirst", "parallel"}
 
 Items == Producers \X (1..MaxTx)
 
@@ -144,7 +158,8 @@ pvars == <<shared, ppc, ptx, pnotify, psnap, loudBusy>>
 TypeOK ==
     /\ wpc \in [Workers -> {"init", "claim", "tx", "busy", "arm", "cover",
                             "probe", "recheck", "check", "backoff", "handover",
-                            "disarm", "sleep", "blocked"}]
+                            "disarm", "sleep", "blocked", "pclaim", "ptx",
+                            "pclaimed", "pempty", "uclaim", "utx", "lbusy"}]
     /\ covered \subseteq Workers
     /\ listening \in [Workers -> BOOLEAN]
     /\ wmail \in [Workers -> BOOLEAN]
@@ -204,6 +219,8 @@ ReadyFor(w) == {i \in Ready : CanClaim(w, i)}
 SetPC(w, s) == wpc' = [wpc EXCEPT ![w] = s]
 \* w has a notification to act on.
 HasMail(w) == wmail[w] \/ hmail[w]
+\* A woken worker claims before its release, or beside it.
+ClaimFirst == Variant \in {"claimfirst", "parallel", "laterelease"}
 
 (* ---------------- worker w ---------------- *)
 
@@ -370,13 +387,16 @@ HandOver(w, from, to) ==
 
 \* Woken by a notification, asleep or backing off: a sentinel unlocks first,
 \* then hands over; a covered sleeper drops its cover; then claim.
-\* ("keeparmed" keeps the arm, so its next claim is a recheck.)
+\* ("keeparmed" keeps the arm, so its next claim is a recheck. The claim-first
+\* orders keep the key and claim: WokenClaim.)
 Wake(w) ==
     /\ wpc[w] \in {"sleep", "backoff"} /\ HasMail(w)
     /\ wmail' = [wmail EXCEPT ![w] = FALSE]
     /\ hmail' = [hmail EXCEPT ![w] = FALSE]
     /\ waited' = waited \ {w}
-    /\ CASE armHolder = w /\ Variant = "keeparmed" ->
+    /\ CASE ClaimFirst ->
+              armHolder' = armHolder /\ covered' = covered /\ SetPC(w, "pclaim")
+         [] armHolder = w /\ Variant = "keeparmed" ->
               armHolder' = armHolder /\ covered' = covered /\ SetPC(w, "recheck")
          [] armHolder = w ->
               armHolder' = NoOne /\ covered' = covered /\ SetPC(w, "disarm")
@@ -385,11 +405,80 @@ Wake(w) ==
     /\ UNCHANGED <<listening, held, aborts, work>>
     /\ UNCHANGED lvars /\ UNCHANGED pvars
 
+\* The claim-first orders. The woken worker's claim statement, its key still
+\* held and its release still to come ("pclaim"), or, in "parallel", its arm
+\* already unlocked and its handover not yet sent ("uclaim"). An item: its
+\* transaction is open ("ptx", "utx"). Nothing: release, then arm ("pempty";
+\* "disarm" once unlocked).
+WokenClaim(w) ==
+    /\ wpc[w] \in {"pclaim", "uclaim"}
+    /\ IF ClaimableBy(w) # {}
+       THEN \E i \in ClaimableBy(w) :
+              held' = [held EXCEPT ![w] = i]
+              /\ SetPC(w, IF wpc[w] = "pclaim" THEN "ptx" ELSE "utx")
+       ELSE held' = held /\ SetPC(w, IF wpc[w] = "pclaim" THEN "pempty" ELSE "disarm")
+    /\ UNCHANGED <<listening, mail, armHolder, covered, aborts, waited, work>>
+    /\ UNCHANGED lvars /\ UNCHANGED pvars
+
+\* The woken claim commits: the item is the worker's, and its handler starts
+\* once the release has run: "pclaimed" waits for it, "utx" only for its
+\* handover ("handover"). "laterelease" starts the handler at once ("lbusy").
+WokenCommit(w) ==
+    /\ wpc[w] \in {"ptx", "utx"}
+    /\ work' = [work EXCEPT ![held[w]] = "claimed"]
+    /\ held' = [held EXCEPT ![w] = NoOne]
+    /\ waited' = waited \ {w}
+    /\ SetPC(w, CASE wpc[w] = "utx" -> "handover"
+                  [] Variant = "laterelease" -> "lbusy"
+                  [] OTHER -> "pclaimed")
+    /\ UNCHANGED <<listening, mail, armHolder, covered, aborts>>
+    /\ UNCHANGED lvars /\ UNCHANGED pvars
+
+\* Or it rolls back: claim again; the release is where it was.
+WokenAbort(w) ==
+    /\ wpc[w] \in {"ptx", "utx"} /\ aborts < MaxAborts
+    /\ held' = [held EXCEPT ![w] = NoOne]
+    /\ aborts' = aborts + 1
+    /\ SetPC(w, IF wpc[w] = "ptx" THEN "pclaim" ELSE "uclaim")
+    /\ UNCHANGED <<listening, mail, armHolder, covered, waited, work>>
+    /\ UNCHANGED lvars /\ UNCHANGED pvars
+
+\* The woken worker's wake_release runs: a sentinel unlocks the arm, and its
+\* handover follows (HandOver); a covered worker unlocks the cover. It runs
+\* once the claim has answered ("claimfirst"), at any point of the claim
+\* ("parallel"), or once the handler has started ("laterelease"); after a
+\* claim that took nothing in every order.
+ReleaseFrom ==
+    CASE Variant = "parallel" -> {"pclaim", "ptx", "pclaimed", "pempty"}
+      [] Variant = "laterelease" -> {"pempty", "lbusy"}
+      [] OTHER -> {"pclaimed", "pempty"}
+Unlocked == [pclaim |-> "uclaim", ptx |-> "utx", pclaimed |-> "handover",
+             pempty |-> "disarm", lbusy |-> "handover"]
+Uncovered == [pclaim |-> "claim", ptx |-> "tx", pclaimed |-> "busy",
+              pempty |-> "arm", lbusy |-> "busy"]
+
+Release(w) ==
+    /\ ClaimFirst /\ wpc[w] \in ReleaseFrom
+    /\ IF armHolder = w
+       THEN armHolder' = NoOne /\ covered' = covered /\ SetPC(w, Unlocked[wpc[w]])
+       ELSE armHolder' = armHolder /\ covered' = covered \ {w}
+            /\ SetPC(w, Uncovered[wpc[w]])
+    /\ UNCHANGED <<listening, mail, held, aborts, waited, work>>
+    /\ UNCHANGED lvars /\ UNCHANGED pvars
+
+\* The handovers, from where to where: after a task's claim; after a
+\* notification (in the claim-first orders, after a claim that took nothing,
+\* and then to the arm); and "parallel"'s, with the woken claim still to
+\* answer.
+HandOvers == {<<"handover", "busy">>, <<"disarm", IF ClaimFirst THEN "arm" ELSE "claim">>,
+              <<"uclaim", "claim">>, <<"utx", "tx">>}
+
 Worker(w) ==
     \/ Listen(w) \/ ListenCommit(w) \/ Claim(w) \/ CommitClaim(w)
     \/ AbortClaim(w) \/ Finish(w) \/ Arm(w) \/ Cover(w) \/ Probe(w) \/ Check(w)
     \/ Retry(w) \/ Wake(w)
-    \/ HandOver(w, "handover", "busy") \/ HandOver(w, "disarm", "claim")
+    \/ WokenClaim(w) \/ WokenCommit(w) \/ WokenAbort(w) \/ Release(w)
+    \/ \E h \in HandOvers : HandOver(w, h[1], h[2])
 
 (* ---------------- locker l ---------------- *)
 
@@ -542,16 +631,17 @@ ReviewerSchedule == \A p \in Producers : ppc[p] = "decided" => pnotify[p]
 \* A worker in one of these steps claims again before it sleeps, or (handing
 \* over) wakes the covered sleepers.
 Active == {"init", "claim", "arm", "cover", "probe", "recheck", "check",
-           "backoff", "handover", "disarm"}
+           "backoff", "handover", "disarm", "pclaim", "uclaim", "pempty"}
 
 \* v will claim i, or wake those who can: v can claim i and is in an active
 \* step or asleep with a notification to read; or v gives up the arm, so the
-\* covered sleepers wake (it is handing over, its recheck holds an item, or
-\* it has a notification to read).
+\* covered sleepers wake (it is handing over, its recheck holds an item, it
+\* has a notification to read, or, woken, it claims before its release).
 Helps(v, i) ==
     \/ CanClaim(v, i) /\ (wpc[v] \in Active \/ (wpc[v] = "sleep" /\ HasMail(v)))
-    \/ wpc[v] \in {"handover", "disarm"}
-    \/ armHolder = v /\ (wpc[v] = "tx" \/ (wpc[v] \in {"sleep", "backoff"} /\ HasMail(v)))
+    \/ wpc[v] \in {"handover", "disarm", "uclaim", "utx"}
+    \/ armHolder = v /\ (\/ wpc[v] \in {"tx", "pclaim", "ptx", "pclaimed", "pempty"}
+                         \/ wpc[v] \in {"sleep", "backoff"} /\ HasMail(v))
 
 \* Every sleeper holds a key, the arm or the cover, and so does a worker
 \* backing off.
@@ -584,14 +674,16 @@ NoCrossWait ==
     /\ \A p \in Producers : ppc[p] = "blocked" => armHolder = NoOne
     /\ \A w \in Workers : wpc[w] = "blocked" => shared = {}
 
-\* R4, bounded notifications: the arm is held only while its worker is idle
-\* (rechecking, checking, backing off or asleep), and a notified sentinel
-\* unlocks at its next sleep or back-off, a few steps on, so an armed
-\* period's notifications come from the producer transactions that decide
-\* before then, at most one each (PostgreSQL coalesces a transaction's
-\* NOTIFYs per channel), plus at most one handover.
+\* R4, bounded notifications: the arm is held only while its worker runs no
+\* handler (rechecking, checking, backing off, asleep, or claiming before
+\* its release, in the claim-first orders), and a notified sentinel unlocks
+\* at its next sleep or back-off, or once its claim has answered, a few steps
+\* on, so an armed period's notifications come from the producer
+\* transactions that decide before then, at most one each (PostgreSQL
+\* coalesces a transaction's NOTIFYs per channel), plus at most one handover.
 ArmedMeansIdle ==
-    armHolder # NoOne => wpc[armHolder] \in {"recheck", "tx", "check", "backoff", "sleep"}
+    armHolder # NoOne => wpc[armHolder] \in {"recheck", "tx", "check", "backoff", "sleep",
+                                             "pclaim", "ptx", "pclaimed", "pempty"}
 
 \* A handover never reaches a sentinel: it would wake it, and its own
 \* handover would wake the next one ("pidonly").
@@ -605,9 +697,7 @@ Idle == (\A p \in Producers : ppc[p] = "done") /\ Ready = {}
 \* handover.
 Sends ==
     \/ \E p \in Producers : Commit(p) /\ pnotify[p]
-    \/ \E w \in Workers :
-          \/ HandOver(w, "handover", "busy") /\ Sending("handover")
-          \/ HandOver(w, "disarm", "claim") /\ Sending("disarm")
+    \/ \E w \in Workers, h \in HandOvers : HandOver(w, h[1], h[2]) /\ Sending(h[1])
 
 \* Quiescence: once nothing is left to do, notifications eventually stop;
 \* no handover answers another forever. (Idle, once true, stays true, so this
@@ -664,5 +754,13 @@ NeverCoveredRecheckFound ==
 
 \* A covered worker backing off on a locked row.
 NeverCoveredBackoff == ~\E w \in covered : wpc[w] = "backoff"
+
+\* A woken sentinel has claimed its task and still holds the arm: its
+\* release comes after the claim ("claimfirst", "parallel").
+NeverClaimedArmed == ~\E w \in Workers : wpc[w] = "pclaimed" /\ armHolder = w
+
+\* A woken sentinel's release has unlocked the arm before its claim answered
+\* ("parallel").
+NeverReleasedFirst == \A w \in Workers : wpc[w] \notin {"uclaim", "utx"}
 
 =============================================================================

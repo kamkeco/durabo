@@ -41,6 +41,10 @@ test('queue_channels maps every queue to one of 64 wake shards, in request order
   const shards = new Set(rows.map((r) => r.channel));
   console.log(`1000 queue names over ${shards.size} of 64 wake shards`);
   expect(shards.size).toBe(64);
+  // Names new to it take the shards in turn: 1,000 of them put 15 or 16 on each.
+  const perShard = new Map<string, number>();
+  for (const r of rows) perShard.set(r.channel, (perShard.get(r.channel) ?? 0) + 1);
+  expect(new Set(perShard.values())).toEqual(new Set([15, 16]));
   // Stable: the same name always maps to the same shard, and repeats are answered in place.
   const again = await db.query<{ channel: string }>('select channel from ripresa_v1.queue_channels($1)', [['tenant-7.orders', 'x', 'tenant-7.orders']]);
   expect(again[0]?.channel).toBe(rows[7]?.channel);

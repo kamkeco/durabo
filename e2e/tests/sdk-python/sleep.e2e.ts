@@ -32,11 +32,13 @@ test.describe('python sdk: durable sleep', () => {
     expect(await runAt()).toBe(WAKE);
     expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1 });
 
-    // Half an hour on, a new worker: still asleep, nothing claims it.
+    // Half an hour on, a new worker: still asleep, nothing claims it. This worker only polls, so
+    // its claims keep coming: an armed worker claims once, then waits for a wake-up, and its pool
+    // connection's next statement (a tick) can overwrite the claim this test looks for.
     await worker.terminate();
     await clock.advance(30 * 60_000);
     const since = new Date();
-    worker = await python.worker(WORKER);
+    worker = await python.worker([...WORKER, '--no-wake-ups']);
     // Its ticks (which make due tasks ready) and claims have run on the new instant.
     for (const call of ['tick', 'claim']) {
       await waitUntil(

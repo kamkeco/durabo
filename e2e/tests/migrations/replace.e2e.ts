@@ -23,6 +23,16 @@ const COLUMN: Step = {
 
 const gate = (statement: string): Step => ({ kind: 'check', statement, message: 'e17: the gate is not met', locks: 'AccessShareLock', lock_budget_ms: 0, timeout_ms: 5_000 });
 
+/** The steps the replacements of migration 2 kept, in order: the members the tests look at. */
+async function replacedSteps(db: TestDb): Promise<Record<string, unknown>[]> {
+  return db.query(
+    `select (e ->> 'step')::int as step, e ->> 'kind' as kind, e ->> 'statement' as statement, (e ->> 'attempts')::int as attempts,
+            (e ->> 'cleanups')::int as cleanups, e ->> 'last_error' as last_error
+       from ripresa.migration_replacements as r cross join jsonb_array_elements(r.replaced_steps) as e
+      where r.version = 2 order by r.replaced_at, 1`,
+  );
+}
+
 /** The release bundle and migration 2, checksummed, with its members as given. */
 async function bundleOf(db: TestDb, migration: Record<string, unknown>): Promise<{ bundle: string; sum: string }> {
   const bundle: Bundle = releaseBundle();
@@ -56,8 +66,22 @@ test('a release replaces a recorded migration that can never complete: the revie
   expect(await db.query('select version, old_checksum, new_checksum, replaced_at is not null as at from ripresa.migration_replacements')).toEqual([
     { version: 2, old_checksum: broken.sum, new_checksum: fixed.sum, at: true },
   ]);
-  // The broken release now meets the corrected checksum, and stops; the corrected one has nothing to do.
-  expect((await sqlError(migrate({ url: db.directUrl, bundle: broken.bundle })))?.code).toBe('22023');
+  // It keeps the steps it deleted, with their progress: the broken gate's failed run (review N2).
+  expect(await replacedSteps(db)).toEqual([
+    { step: 2, kind: 'check', statement: 'select 1 where false', attempts: 1, cleanups: 0, last_error: '55000: migration 2 step 2: e17: the gate is not met' },
+    { step: 3, kind: 'tx', statement: 'select ripresa.migration_finish()', attempts: 0, cleanups: 0, last_error: null },
+  ]);
+  expect(await db.query("select array(select jsonb_object_keys(replaced_steps -> 0) order by 1) as keys from ripresa.migration_replacements")).toEqual([
+    { keys: ['attempts', 'cleanup', 'cleanup_effect', 'cleanup_if', 'cleanups', 'estimate', 'kind', 'last_error', 'lock_budget_ms', 'locks', 'message', 'statement', 'step', 'timeout_ms', 'verify'] },
+  ]);
+  // The broken release now meets the corrected checksum, and is told it was replaced, by which
+  // checksum, and whose client to run (review N2); the corrected one has nothing to do.
+  const old = await sqlError(migrate({ url: db.directUrl, bundle: broken.bundle }));
+  expect([old?.code, old?.message]).toEqual([
+    '22023',
+    `migrate_load failed: 22023: migration 2 (gated column): this bundle's release of it (checksum ${broken.sum}) was replaced here by checksum ${fixed.sum}, ` +
+      `a later release's migration, and is recorded here with checksum ${fixed.sum}: migrate with the client of that later release, or a newer one`,
+  ]);
   expect((await migrate({ url: db.directUrl, bundle: fixed.bundle })).loaded.map((m) => m.status)).toEqual(['installed', 'applied']);
 });
 
@@ -124,4 +148,48 @@ test('a replacement is refused when it changes a step done or started here, does
     applied[2],
   ]);
   expect(await db.query('select old_checksum, new_checksum from ripresa.migration_replacements')).toEqual([{ old_checksum: broken.sum, new_checksum: fixed.sum }]);
+});
+
+test('a batch step with committed runs counts as not started: a replacement may change it, the history row keeps its runs, and the replacement\'s batch runs over the rows they changed (review N2)', async ({ db }) => {
+  const create: Step = {
+    kind: 'tx',
+    statement: 'create table ripresa.e17_items (k int primary key, v int); insert into ripresa.e17_items select g, null from generate_series(1, 10) as g',
+    locks: 'AccessShareLock',
+    lock_budget_ms: 0,
+    timeout_ms: 5_000,
+  };
+  const batch = (v: number): Step => ({
+    kind: 'batch',
+    statement: `update ripresa.e17_items set v = ${v} where k in (select k from ripresa.e17_items where v is null order by k limit 3)`,
+    locks: 'RowExclusiveLock',
+    lock_budget_ms: 0,
+    timeout_ms: 5_000,
+  });
+  const broken = await bundleOf(db, { name: 'backfill', steps: [create, batch(1), FINISH] });
+  // Step 1 done, and one run of the batch committed with its report (again): then the client is gone.
+  const s = await db.session();
+  await s.query('select ripresa.migrate_lock()');
+  await s.query('select * from ripresa.migrate_load($1::jsonb)', [broken.bundle]);
+  await s.query('begin');
+  await s.query('select ripresa.migrate_begin(2, 1)');
+  await s.query(create.statement as string);
+  expect((await s.query('select ripresa.migrate_done(2, 1) as status')).rows).toEqual([{ status: 'done' }]);
+  await s.query('commit');
+  await s.query('begin');
+  await s.query('select ripresa.migrate_begin(2, 2)');
+  const { rowCount } = await s.query(batch(1).statement as string);
+  expect((await s.query('select ripresa.migrate_done(2, 2, $1) as status', [rowCount])).rows).toEqual([{ status: 'again' }]);
+  await s.query('commit');
+  await s.query('select ripresa.migrate_unlock()');
+  expect((await steps(db, 2)).map((x) => [x.step, x.started, x.done, x.attempts])).toEqual([[1, false, true, 1], [2, false, false, 1], [3, false, false, 0]]);
+
+  // The release changes the batch: accepted, and its batch runs over what the first one changed.
+  const fixed = await bundleOf(db, { name: 'backfill', replaces: [broken.sum], steps: [create, batch(2), FINISH] });
+  const run = await migrate({ url: db.directUrl, bundle: fixed.bundle });
+  expect([run.loaded.map((m) => `${m.version} ${m.status}`), run.events.map((e) => `${e.step} ${e.status}`)]).toEqual([['1 installed', '2 replaced'], ['2 done', '3 applied']]);
+  expect(await db.query('select v, count(*)::int as n from ripresa.e17_items group by v order by v')).toEqual([{ v: 1, n: 3 }, { v: 2, n: 7 }]);
+  expect(await replacedSteps(db)).toEqual([
+    { step: 2, kind: 'batch', statement: batch(1).statement, attempts: 1, cleanups: 0, last_error: null },
+    { step: 3, kind: 'tx', statement: 'select ripresa.migration_finish()', attempts: 0, cleanups: 0, last_error: null },
+  ]);
 });
