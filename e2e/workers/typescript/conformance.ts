@@ -27,6 +27,9 @@ const CONFIG_DEFECTS: Record<string, (o: { concurrency: number }) => { concurren
   'serial-worker': () => ({ concurrency: 1 }),
   // leaky-*: diagnostics with the values they name (WorkerOptions.debugValues), which by default carry none.
   'debug-values': () => ({ debugValues: true }),
+  // leaky-logger (review B1): the logger the SDK is given adds the task's payload to each record
+  // naming a task, as an application logger adding its request context would (logger() below).
+  'leaky-logger': () => ({}),
 };
 const defect = process.argv[2];
 if (defect !== undefined && CONFIG_DEFECTS[defect] === undefined) throw new Error(`no configuration defect ${defect}`);
@@ -40,13 +43,34 @@ let running: Promise<void> | undefined;
 let url = '';
 const handles = new Map<string, TaskHandle<unknown, unknown>>();
 
+/** A log field as JSON: BigInts as their digits, errors with their name, message and own members, cycles cut. */
+function plain(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'function' || typeof value === 'symbol') return String(value);
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return '[circular]';
+  seen.add(value);
+  if (value instanceof Date) return value.toISOString();
+  if (Array.isArray(value)) return value.map((v) => plain(v, seen));
+  const own = Object.fromEntries(Object.entries(value).map(([k, v]) => [k, plain(v, seen)]));
+  if (value instanceof Error) return { name: value.name, message: value.message, stack: value.stack, ...(value.cause === undefined ? {} : { cause: plain(value.cause, seen) }), ...own };
+  return own;
+}
+
+/** Each running task's payload as its handler got it: only the leaky-logger defect reads it. */
+const payloads = new Map<string, unknown>();
+
 /**
- * The SDK's logs, on stderr; and where the SDK gives an attempt up without an engine call (a lost
- * lease it noticed itself, a claim it drops unrun, an outcome it couldn't report), the attempt's
- * handler_done, which no answer reports.
+ * The SDK's logs: every record as a `log` event, its message and every structured field, for the
+ * suite's log audit (runner-protocol.md, "Events"; review B1), and on stderr for people; and where
+ * the SDK gives an attempt up without an engine call (a lost lease it noticed itself, a claim it
+ * drops unrun, an outcome it couldn't report), the attempt's handler_done, which no answer reports.
  */
 function logger(): Logger {
-  const at = (level: string) => (message: string, fields?: LogFields): void => {
+  const at = (level: string) => (message: string, given?: LogFields): void => {
+    const leaked = defect === 'leaky-logger' && typeof given?.taskId === 'string' && payloads.has(given.taskId);
+    const fields = leaked ? { ...given, payload: payloads.get(String(given!.taskId)) } : given;
+    protocol.emit({ event: 'log', level, message, fields: plain(fields ?? {}) });
     process.stderr.write(`${level} ${message}\n`);
     const taskId = typeof fields?.taskId === 'string' ? fields.taskId : TASK_ID.exec(message)?.[1];
     const state = taskId === undefined ? undefined : observer.attempts.get(taskId);
@@ -59,6 +83,9 @@ function logger(): Logger {
 
 const runtime: Runtime = {
   emit: (event) => protocol.emit(event),
+  started: (taskId, payload) => {
+    if (defect === 'leaky-logger') payloads.set(taskId, payload);
+  },
   killPoint: (point, state, op, name) => protocol.killPoint(point, { task_id: state.taskId, attempt: state.epoch, op, name }),
   attempt: (taskId) => observer.attempts.get(taskId),
   afterClaim: (state) => observer.afterClaim(state),

@@ -52,8 +52,11 @@ With **`transaction`** (`commit` or `rollback`), the runner plays an application
 | `op_rejected` | `task_id`, `attempt`, `op`, `error`, `message`, `bound` | an instruction marked `rejected` was refused, as it should be; `bound` (`children` or `messages`) for `task_bound` |
 | `op_accepted` | `task_id`, `attempt`, `op` | an instruction marked `rejected` was accepted: a conformance failure |
 | `handler_done` | `task_id`, `attempt`, `outcome` | an attempt ended: the runner sends nothing more for it |
+| `log` | `level`, `message`, `fields` | the SDK logged a record: its level, its message as formatted, and every structured field it carries (TypeScript: the logger's `fields`; Python: the `LogRecord`'s `args`, its extra attributes and its exception), as JSON |
 | `enqueued`, `rejected`, `cancel_result`, `stopped` | `id`, ... | answers to commands |
 | `fatal` | `message` | the runner can't go on |
+
+An SDK runner reports **every record its SDK logs** as a `log` event, at every level, from the logger the SDK writes to, before anything formats it away (review B1): the suite's log audit reads them all (normalization.md, "The safety audit"). A field JSON can't hold goes as text: a big integer as its digits, an error as its type, message and stack. Its own lines go to stderr as before.
 
 `attempt` is the claim's epoch. `op` is the instruction's index in its handler's list (from 0), not the durable sequence number. `handler_done`'s `outcome` is one of `completed`, `failed`, `suspended` (a sleep or an E06 wait), `lease_lost`, `cancelled`, `released`, `quarantined`, `continued` (`continue_as_new`) and `aborted` (the runner itself failed).
 

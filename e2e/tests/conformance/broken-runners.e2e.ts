@@ -159,6 +159,11 @@ if (MISCONFIGURED !== undefined) {
       defect: 'debug-values', what: 'quotes an unreplayed operation (TypeScript: debugValues)', scenario: 'replay/unreplayed-checkpoint-quarantines',
       reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-reserve\)/, runner: MISCONFIGURED,
     },
+      // Review B1: the logger the SDK is given adds each task's payload to the records naming it.
+    {
+      defect: 'leaky-logger', what: "logs payloads through the SDK's own logger (TypeScript: a logger adding the payload)", scenario: 'codec/values-stay-out-of-logs',
+      reads: /runner A's SDK logged the leak marker \(.*s3cr3t-4242.*contract section 6, item 18/, runner: MISCONFIGURED,
+    },
   );
 }
 

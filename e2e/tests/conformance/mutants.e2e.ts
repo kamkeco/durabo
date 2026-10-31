@@ -30,6 +30,12 @@ const CONTROLS: Control[] = [
     what: 'completes a task a second time, in a scenario with a known discrepancy',
     reads: /complete sent for t-at@1 after the runner was told the attempt had ended \(complete answered "ok"\)/,
   },
+  // B1: the SDK logs each payload, in the message and as a structured field. Astra's scenario, whose
+  // payload carries no marker (the field equals it), and the one that seeds every value.
+  ...['lifecycle/two-steps', 'codec/values-stay-out-of-logs'].map((scenario) => ({
+    runner: 'typescript', mode: 'sdk-log', review: 'B1', scenario, what: `logs every payload, in ${scenario}`,
+    reads: /runner A's SDK logged .*(the value \{"order":42\} as a field|the leak marker \(.*s3cr3t-4242).*contract section 6, item 18/,
+  })),
 ];
 
 /** The runner with its mutation switched on: TypeScript's through the load hook, Python's through its own switch. */

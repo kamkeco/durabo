@@ -1,0 +1,81 @@
+{
+  "scenario": "waits/values-stay-out-of-logs",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": {"order":"s3cr3t-order-payload"},
+      "result": {"done":"s3cr3t-parent-result"},
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → waiting",
+        "waiting → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"waiting"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"receive","name":"order","value":{"outcome":"value","value":{"item":"s3cr3t-message"}},"attempt":1},
+        {"seq":1,"kind":"spawn","name":"c1","value":{"created":true,"task_id":"t1/c1"},"attempt":1},
+        {"seq":2,"kind":"wait","name":"all","value":{"outcome":"value","value":{"count":1,"mode":"all"}},"attempt":1,"written_by":"resolver"},
+        {"seq":3,"kind":"send","name":"receipt","value":{"delivery":"finished","task_id":"t1/c1"},"attempt":2}
+      ],
+      "wait_results": [
+        {"seq":2,"idx":0,"child":"t1/c1","state":"succeeded","result":{"receipt":"s3cr3t-child-result"}}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":60000},"payload":{"order":"s3cr3t-order-payload"},"queue":"q","task":"parent"},"result":"created"},
+        {"call":"send","args":{"payload":{"item":"s3cr3t-message"},"target":{"task_id":"t1"},"topic":"orders"},"result":"queued"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"receive","lease":"t1@1","args":{"name":"order","seq":0,"topic":"orders"},"result":"resolved"},
+        {"call":"spawn","lease":"t1@1","args":{"name":"c1","options":{},"payload":{"card":"s3cr3t-child-card"},"seq":1,"task":"child"},"result":"stored"},
+        {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/c1"],"mode":"all","name":"all","options":{},"seq":2},"result":"waiting"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"wait_results","args":{"seq":2}},
+        {"call":"send","lease":"t1@2","args":{"name":"receipt","payload":{"note":"s3cr3t-late-note"},"seq":3,"target":{"task_id":"t1/c1"},"topic":"late"},"result":"stored"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"done":"s3cr3t-parent-result"}},"result":"ok"}
+      ]
+    },
+    "t1/c1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"card":"s3cr3t-child-card"},
+      "result": {"receipt":"s3cr3t-child-result"},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"charge","value":{"ok":{"charged":"s3cr3t-charged"}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"charge","op":0,"attempt":1}
+      ],
+      "producer_calls": [],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1/c1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1/c1@1","args":{"kind":"step","name":"charge","seq":0,"value":{"ok":{"charged":"s3cr3t-charged"}}},"result":"stored"},
+        {"call":"complete","lease":"t1/c1@1","args":{"result":{"receipt":"s3cr3t-child-result"}},"result":"ok"}
+      ]
+    }
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "scenario": "codec/values-stay-out-of-logs",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 1,
+      "payload": {"card":"s3cr3t-4242-4242"},
+      "result": {"booked":"s3cr3t-result"},
+      "error": {"message":"try again: err0r-s33d","type":"Flaky"},
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"failed","error":{"message":"try again: err0r-s33d","type":"Flaky"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"s3cr3t-seat-12A"}},"attempt":1},
+        {"seq":1,"kind":"step","name":"charge","value":{"error":{"message":"card declined: err0r-s33d","type":"Declined"}},"attempt":1},
+        {"seq":2,"kind":"step","name":"notify","value":{"ok":"s3cr3t-receipt"},"attempt":1}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1},
+        {"step":"charge","op":1,"attempt":1},
+        {"step":"notify","op":2,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"card":"s3cr3t-4242-4242"},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"checkpoints"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"s3cr3t-seat-12A"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"error":{"message":"card declined: err0r-s33d","type":"Declined"}}},"result":"stored"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"notify","seq":2,"value":{"ok":"s3cr3t-receipt"}},"result":"stored"},
+        {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again: err0r-s33d","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},
+        {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t1@2","args":{"result":{"booked":"s3cr3t-result"}},"result":"ok"}
+      ]
+    }
+  }
+}

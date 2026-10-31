@@ -14,6 +14,8 @@ import type { AttemptState } from './conformance-observer.ts';
 
 export interface Runtime {
   emit(event: Record<string, unknown>): void;
+  /** The handler of a task started, with the payload it got. */
+  started(taskId: string, payload: unknown): void;
   killPoint(point: 'before_step' | 'after_effect', state: AttemptState, op: number, name: string): Promise<void>;
   attempt(taskId: string): AttemptState | undefined;
   /** The attempt's after_claim hold, if no call of the attempt reached it first. */
@@ -159,6 +161,7 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
     if (state === undefined || state.epoch !== ctx.epoch) throw new Error(`the runner has no claim of ${ctx.taskId} at epoch ${ctx.epoch}`);
     await rt.afterClaim(state);
     if (ctx.signal.aborted) throw ctx.signal.reason as Error;
+    rt.started(ctx.taskId, payload);
     const values: Array<[string, unknown]> = []; // each durable call's value by name, for "echo": "steps"
     const children = new Map<string, string>(); // each spawn's child id, by the spawn's name
     const attempt = ctx.epoch;

@@ -10,6 +10,7 @@ import { timestampText } from '../runners/protocol.ts';
 import { loadSignatures } from './calls.ts';
 import { type HoldPolicy, RunnerProcess, type RunnerEvent } from './driver.ts';
 import { attemptRewrites, type Effect, installTransitionLog, readHistory } from './history.ts';
+import { auditLogs, type LogRecord, logRecords } from './logs.ts';
 import { canonical, isObject, type Json, type JsonObject, Num, obj, summarizeLong, toPlain } from './json.ts';
 import type { RunnerSpec, Scenario } from './scenario.ts';
 import { auditCalls, buildTraces, ENGINE_ERROR_TYPES } from './trace.ts';
@@ -59,6 +60,8 @@ export interface PlayResult {
   events: Map<string, RunnerEvent[]>;
   /** Every runner's output as it kept it (stdout and stderr), by label: a mutation control reads it. */
   output: Map<string, string>;
+  /** Every record the runners' SDKs logged (their `log` events), as the log audit read them. */
+  logs: LogRecord[];
 }
 
 /** States a task leaves only by a script's own action (resume_task): an await for another one is over. */
@@ -622,8 +625,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     });
   }
   problems.push(...auditCalls(recording.calls, signatures, aliases, handlerDone));
+  // Review B1: every SDK log record, message and fields, before anything is normalized.
+  const logs = [...events].flatMap(([label, list]) => logRecords(label, list));
+  problems.push(...auditLogs(logs, scenario));
   const output = new Map([...runners].map(([label, { runner }]) => [label, runner.proc.output()]));
-  return { problems: [...problems, ...settled.map(settledLine), ...expectations], safety: problems, expectations, settled, actual, events, output };
+  return { problems: [...problems, ...settled.map(settledLine), ...expectations], safety: problems, expectations, settled, actual, events, output, logs };
 }
 
 /**

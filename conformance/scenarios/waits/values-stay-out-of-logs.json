@@ -1,0 +1,36 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/values-stay-out-of-logs",
+  "title": "the SDK's logs carry none of the values E06 hands it: a message received, a child's payload and result, a durable send's payload",
+  "description": "Review B1, for E06's values: every message, payload and result carries the leak marker (scenario-format.md, \"The leak marker\"), and the log audit scans every record the SDK logged, message and fields (contract section 6, item 18). The parent receives the producer's message, spawns a child and waits for it, then sends the finished child a message and completes; its second attempt replays the receive, the spawn and the wait.",
+  "guarantees": ["codec", "T8", "T9"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "receive", "name": "order", "topic": "orders" },
+      { "op": "spawn", "name": "c1", "task": "child", "payload": { "card": "s3cr3t-child-card" } },
+      { "op": "wait", "name": "all", "children": ["c1"] },
+      { "op": "send", "name": "receipt", "to": { "child": "c1" }, "topic": "late", "payload": { "note": "s3cr3t-late-note" } },
+      { "op": "complete", "result": { "done": "s3cr3t-parent-result" } }
+    ],
+    "child": [
+      { "op": "step", "name": "charge", "returns": { "charged": "s3cr3t-charged" } },
+      { "op": "complete", "result": { "receipt": "s3cr3t-child-result" } }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": { "order": "s3cr3t-order-payload" }, "options": { "delay_ms": 60000 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "send", "task": "t1", "topic": "orders", "message": { "item": "s3cr3t-message" } },
+    { "do": "advance_clock", "ms": 60000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1/c1", "state": "succeeded" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": { "state": "succeeded", "epoch": 2, "attempts": ["waiting", "succeeded"], "result": { "done": "s3cr3t-parent-result" } },
+    "t1/c1": { "state": "succeeded", "result": { "receipt": "s3cr3t-child-result" }, "attempts": ["succeeded"] }
+  }
+}
