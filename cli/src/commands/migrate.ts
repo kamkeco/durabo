@@ -62,6 +62,8 @@ export interface ApplyOptions {
   readonly role: string | undefined;
   readonly takeover: boolean;
   readonly lockWaitMs: number;
+  /** The first back-off after a retryable error (RIPRESA_MIGRATE_BACKOFF_MS, for tests). */
+  readonly backoffMs?: number;
   readonly log: (line: string) => void;
 }
 
@@ -193,7 +195,7 @@ export class EngineMigrator implements Migrator {
         installed = await install(db);
         o.log(installed ? `installed the Ripresa engine (protocol ${PROTOCOL}, sources ${plan.sources.hash}) into ${db.target.description}` : 'another session installed the engine meanwhile');
       }
-      const loop = await runLoop(db.client, db.target, { bundle: engineBundle().text, dryRun: o.dryRun, takeover: o.takeover, lockWaitMs: o.lockWaitMs, log: o.log });
+      const loop = await runLoop(db.client, db.target, { bundle: engineBundle().text, dryRun: o.dryRun, takeover: o.takeover, lockWaitMs: o.lockWaitMs, log: o.log, ...(o.backoffMs === undefined ? {} : { backoffMs: o.backoffMs }) });
       // A dry run's pending steps may add what the check looks for.
       if (!o.dryRun || loop.plan.length === 0) await checkEngine(db);
       const applied = loop.loaded.filter((m) => ['registered', 'in progress', 'replaced'].includes(m.status)).length;
@@ -215,6 +217,16 @@ export class EngineMigrator implements Migrator {
 
 const LIMITS = { connectMs: 10_000, statementMs: 0, queryMs: 0, keepAliveMs: 10_000, idleInTransactionMs: 0 };
 
+/** RIPRESA_MIGRATE_BACKOFF_MS: the first back-off after a retryable error, shorter for tests (like RIPRESA_BUNDLE, not for operators). */
+function backoffFromEnv(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  const value = env.RIPRESA_MIGRATE_BACKOFF_MS;
+  if (value === undefined || value === '') return undefined;
+  if (!/^\d{1,5}$/.test(value) || Number(value) > 60_000) {
+    throw usage('RIPRESA_MIGRATE_BACKOFF_MS must be an integer from 0 to 60000 (ms)', 'unset it: it is for tests, which shorten the back-off between a step\'s retries');
+  }
+  return Number(value);
+}
+
 export const migrateCommand: CommandSpec<Ctx> = {
   path: ['migrate'],
   summary: 'install the engine into an empty database, or run E17\'s migration loop over the bundle this CLI carries; --dry-run lists every step',
@@ -234,6 +246,7 @@ export const migrateCommand: CommandSpec<Ctx> = {
     const role = ctx.str('role');
     if (role !== undefined && (role === '' || Buffer.byteLength(role) > 63)) throw usage('--role must name a role, 1 to 63 bytes', 'pass the name of the role that owns the ripresa and ripresa_v1 schemas');
     const lockWaitMs = ctx.int('lock-wait-ms', 0, 3_600_000, 60_000);
+    const backoffMs = backoffFromEnv();
     const migrator: Migrator = new EngineMigrator();
     const db = await ctx.db({ hello: false });
     const plan = await migrator.plan(db);
@@ -255,7 +268,7 @@ export const migrateCommand: CommandSpec<Ctx> = {
     }
     if (!ctx.json && dryRun) ctx.out(`would ${plan.summary}, at ${db.target.description}:`);
     const result = await migrator.apply(plan, () => ctx.open({ limits: LIMITS, applicationName: 'ripresa-migrate' }),
-      { dryRun, role, takeover: ctx.bool('takeover'), lockWaitMs, log: ctx.json ? () => undefined : (line) => ctx.out(line) });
+      { dryRun, role, takeover: ctx.bool('takeover'), lockWaitMs, ...(backoffMs === undefined ? {} : { backoffMs }), log: ctx.json ? () => undefined : (line) => ctx.out(line) });
     if (ctx.json) return ctx.emit({ dry_run: dryRun, plan, result });
     if (dryRun) {
       if (result.plan.length > 0) {

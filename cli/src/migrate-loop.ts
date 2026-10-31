@@ -71,7 +71,9 @@ export interface LoopOptions {
   readonly lockWaitMs: number;
   /** Progress, a line at a time. */
   readonly log: (line: string) => void;
-  readonly maxRetries?: number;
+  /** Failed attempts in a row that stop the run (default 20). */
+  readonly maxFailures?: number;
+  /** The first back-off after a retryable error, doubled after each one in a row up to 25 times it (default 200 ms, so 5 s). */
   readonly backoffMs?: number;
 }
 
@@ -216,9 +218,10 @@ function rowCount(result: pg.QueryResult | pg.QueryResult[]): number {
 
 /**
  * Runs one row of migrate_next and reports it (call 5); returns the engine's last answer. A batch
- * step's runs are logged at most every 10 s, so a long backfill shows it is going on.
+ * step's runs are logged at most every 10 s, so a long backfill shows it is going on. `committed`
+ * runs after every report whose transaction committed, a batch's `again` included (call 6).
  */
-async function runStep(client: pg.Client, row: NextRow, log: (line: string) => void): Promise<{ answer: string; messageMs?: number }> {
+async function runStep(client: pg.Client, row: NextRow, log: (line: string) => void, committed: () => void): Promise<{ answer: string; messageMs?: number }> {
   const ms = (n: number): number => Math.max(0, Math.trunc(n));
   if (row.phase === 'run' && row.kind !== 'nontx') {
     // tx, batch, check: migrate_begin first in the transaction, which it marks as the step's; the
@@ -240,11 +243,14 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
           const results = (await client.query(
             `${row.statement}\n;\nselect ripresa.migrate_done(${int(row.version)}, ${int(row.step)}) as status;\ncommit`,
           )) as unknown as Array<pg.QueryResult<{ status: string }>>;
+          committed();
           return { answer: (results.at(-2)?.rows[0] as { status: string }).status, messageMs: performance.now() - t0 };
         }
         const rows = rowCount((await client.query(row.statement)) as unknown as pg.QueryResult | pg.QueryResult[]);
         const answer = await status(client, 'select ripresa.migrate_done($1, $2, $3) as status', [row.version, row.step, rows]);
         await client.query('commit');
+        // A committed report, a batch's again included: the errors in a row start again from none.
+        committed();
         if (answer !== 'again') return { answer };
         runs += 1;
         changed += rows;
@@ -269,11 +275,12 @@ async function runStep(client: pg.Client, row: NextRow, log: (line: string) => v
     await client.query('reset lock_timeout').catch(() => undefined);
     await client.query('reset statement_timeout').catch(() => undefined);
   }
-  return {
-    answer: row.phase === 'run'
-      ? await status(client, 'select ripresa.migrate_done($1, $2) as status', [row.version, row.step])
-      : await status(client, 'select ripresa.migrate_cleaned($1, $2) as status', [row.version, row.step]),
-  };
+  // Each report is its own autocommit statement: committed once it returns.
+  const answer = row.phase === 'run'
+    ? await status(client, 'select ripresa.migrate_done($1, $2) as status', [row.version, row.step])
+    : await status(client, 'select ripresa.migrate_cleaned($1, $2) as status', [row.version, row.step]);
+  committed();
+  return { answer };
 }
 
 const pick = (row: NextRow) => ({ version: row.version, step: row.step, kind: row.kind, phase: row.phase });
@@ -304,7 +311,13 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
     return { lock, adopt, loaded, plan, events: [], schemaVersion: version };
   }
   const events: StepEvent[] = [];
-  let retries = 0;
+  // Failed attempts in a row (call 6): every committed report sets it back to none, and the
+  // back-off with it; the run stops when the 20th attempt in a row fails, after 19 back-offs.
+  let failures = 0;
+  const committed = (): void => {
+    failures = 0;
+  };
+  const maxFailures = Math.max(1, o.maxFailures ?? 20);
   for (;;) {
     const row = await call('migrate_next', target, async () => (await client.query<NextRow>(
       'select version, step, kind, phase, statement, lock_timeout_ms, statement_timeout_ms from ripresa.migrate_next()')).rows[0]);
@@ -312,11 +325,10 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
     const label = `${row.version}.${row.step} ${row.kind} ${row.phase}`;
     const t0 = performance.now();
     try {
-      const { answer, messageMs } = await runStep(client, row, o.log);
+      const { answer, messageMs } = await runStep(client, row, o.log, committed);
       events.push({ ...pick(row), status: answer, ms: performance.now() - t0, ...(messageMs === undefined ? {} : { message_ms: messageMs }) });
       const held = messageMs === undefined ? '' : ` (its statement, report and COMMIT in one message of ${Math.round(messageMs)} ms, the longest it held its lock)`;
       o.log(`${label}: ${answer} in ${Math.round(performance.now() - t0)} ms${held}`);
-      retries = 0;
     } catch (error) {
       const code = sqlstate(error);
       if (code === undefined) throw lost(error, target);
@@ -328,17 +340,20 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
         if (sqlstate(failure) === undefined) throw lost(failure, target);
         throw callFailed(`migrate_failed (reporting migration ${row.version} step ${row.step}, ${row.kind}, ${row.phase}: ${message})`, failure, target);
       }
-      if (RETRYABLE.has(code) && retries < (o.maxRetries ?? 20)) {
-        const pause = Math.min((o.backoffMs ?? 200) * 2 ** retries, 5_000) * (0.5 + Math.random());
-        retries += 1;
-        o.log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms, again in ${Math.round(pause)} ms`);
-        await sleep(pause);
-        continue;
+      const stopped = `migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}) failed at ${target.description}: ${message}`;
+      if (!RETRYABLE.has(code)) {
+        throw new CliError('refused', stopped,
+          `fix what the message names (the step's data or the objects it needs), then ${RESUMES}; a migration that can never complete here needs a release that replaces it (docs/cli.md, migrate)`);
       }
-      throw new CliError('refused', `migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}) failed at ${target.description}: ${message}`,
-        RETRYABLE.has(code)
-          ? `it failed ${retries + 1} times in a row on a lock, a serialization failure or a deadlock: find what holds the tables it needs (pg_stat_activity), then ${RESUMES}`
-          : `fix what the message names (the step's data or the objects it needs), then ${RESUMES}; a migration that can never complete here needs a release that replaces it (docs/cli.md, migrate)`);
+      failures += 1;
+      if (failures >= maxFailures) {
+        throw new CliError('refused', `${stopped}, after ${failures} failed attempts in a row, so the run stops`,
+          `it failed ${failures} times in a row on a lock, a serialization failure or a deadlock: find what holds the tables it needs (pg_stat_activity), then ${RESUMES}`);
+      }
+      const first = o.backoffMs ?? 200;
+      const pause = Math.min(first * 2 ** (failures - 1), first * 25) * (0.5 + Math.random());
+      o.log(`${label}: ${code} after ${Math.round(performance.now() - t0)} ms, again in ${Math.round(pause)} ms`);
+      await sleep(pause);
     }
   }
   const version = await schemaVersion();

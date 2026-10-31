@@ -97,7 +97,7 @@ export interface CliOptions {
 
 /** Variables a developer's shell may set that would point the CLI elsewhere. */
 const CLEAN_ENV: Record<string, undefined> = Object.fromEntries(
-  ['RIPRESA_URL', 'PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGOPTIONS', 'PGSERVICE', 'RIPRESA_SQL_DIR', 'RIPRESA_BUNDLE', 'RIPRESA_ON_BEHALF_OF'].map((k) => [k, undefined]),
+  ['RIPRESA_URL', 'PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGSSLROOTCERT', 'PGSSLCERT', 'PGSSLKEY', 'PGOPTIONS', 'PGSERVICE', 'RIPRESA_SQL_DIR', 'RIPRESA_BUNDLE', 'RIPRESA_MIGRATE_BACKOFF_MS', 'RIPRESA_ON_BEHALF_OF'].map((k) => [k, undefined]),
 );
 
 /** Starts the CLI and returns its process, for a test that stops it or runs another beside it. */

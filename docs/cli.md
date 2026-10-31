@@ -227,7 +227,10 @@ the one session that holds the migration lock. A `tx`, `batch` or `check` step r
 transaction that `migrate_begin` marks as the step's, and commits with its report; a step whose
 lock blocks writes goes in one message with its report and `COMMIT`; a `nontx` step runs outside
 any transaction, recorded as started first; a step a lock timeout, serialization failure or
-deadlock stopped (55P03, 40001, 40P01) runs again after a back-off, up to 20 times in a row.
+deadlock stopped (55P03, 40001, 40P01) runs again after a back-off that starts at 200 ms and
+doubles with each failure in a row, up to 5 s. Every report that commits (`migrate_done`, a batch's
+`again` included, or `migrate_cleaned`) sets the count and the back-off back to none, and the run
+stops (exit 7) when 20 attempts in a row have failed, saying how many.
 
 Only the owner of the ripresa and ripresa_v1 schemas migrates: connect as the owner, or as a login
 that is a member of it with `--role <owner>`. A run stopped anywhere (killed, its connection lost, a
@@ -300,9 +303,10 @@ command list and exits 2; with `--json` it's a usage error like any other. With 
 
 The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it
 installs; with `--url` or `RIPRESA_URL`, the server's version and installed protocols too. Needs no
-database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's, and
-`RIPRESA_BUNDLE` the carried migration bundle with a file's (tests use them; an operator runs what
-the CLI carries).
+database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's,
+`RIPRESA_BUNDLE` the carried migration bundle with a file's, and `RIPRESA_MIGRATE_BACKOFF_MS`
+(0 to 60,000) `migrate`'s first back-off after a retryable error, its cap 25 times that (tests use
+them; an operator runs what the CLI carries, with the default back-off).
 
 ## The read functions
 
