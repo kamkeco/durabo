@@ -129,11 +129,13 @@ def spawn_request(task: Task[Any, Any] | str, payload: object, options: Mapping[
     unknown = sorted(set(options) - known)
     if unknown:
         raise ValueProfileError("options", f"unknown option {unknown[0]!r}")
-    defined = not isinstance(task, str)
+    defined: Task[Any, Any] | None = None if isinstance(task, str) else task
     version = (
-        task.version if defined else check_int("handler_version", options.get("handler_version", 1), 1, 2_147_483_647)
+        defined.version
+        if defined is not None
+        else check_int("handler_version", options.get("handler_version", 1), 1, 2_147_483_647)
     )
-    retry = options.get("retry", task.retry if defined else None)
+    retry = options.get("retry", defined.retry if defined is not None else None)
     if retry is not None and not isinstance(retry, RetryPolicy):
         raise ValueProfileError("retry", "must be a RetryPolicy")
     run_at = options.get("run_at")
@@ -147,14 +149,14 @@ def spawn_request(task: Task[Any, Any] | str, payload: object, options: Mapping[
         run_at=run_at,
         delay=delay,
         priority=options.get("priority"),
-        max_attempts=options.get("max_attempts", task.max_attempts if defined else None),
+        max_attempts=options.get("max_attempts", defined.max_attempts if defined is not None else None),
         retry=retry,
         idempotency_key=options.get("idempotency_key"),
         headers=options.get("headers"),
     )
-    if defined:
-        opts["queue"] = check_name("queue", options.get("queue", task.queue))
-        return SpawnRequest(task.name, encode(payload, "payload"), opts, task.result_type)
+    if defined is not None:
+        opts["queue"] = check_name("queue", options.get("queue", defined.queue))
+        return SpawnRequest(defined.name, encode(payload, "payload"), opts, defined.result_type)
     if options.get("queue") is not None:
         opts["queue"] = check_name("queue", options["queue"])
     return SpawnRequest(check_name("task", task), encode(payload, "payload"), opts, Any)
@@ -214,7 +216,8 @@ def child_ids(children: object) -> list[uuid.UUID]:
     for i, child in enumerate(found):
         if not isinstance(child, Child):
             raise ValueProfileError(f"children[{i}]", "must be a child ctx.spawn returned")
-        ids.append(cast("Child[Any]", child).task_id)
+        spawned: Child[Any] = child
+        ids.append(spawned.task_id)
     if len(set(ids)) != len(ids):
         raise ValueProfileError("children", "must not name a task twice")
     return ids

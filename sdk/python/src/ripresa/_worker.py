@@ -626,7 +626,7 @@ class Worker:
             if self._running.get(slot.claimed.task_id) is slot:
                 del self._running[slot.claimed.task_id]
             self._keeper.finish(slot.lease)
-        fences = [slot.claimed.fence for slot in slots]
+        fences: list[tuple[Any, Any, Any]] = [slot.claimed.fence for slot in slots]
         fences += [(row.get("task_id"), row.get("epoch"), row.get("lease_token")) for row in rows]
         for task_id, epoch, token in fences:
             try:
