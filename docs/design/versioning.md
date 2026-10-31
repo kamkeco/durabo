@@ -7,9 +7,8 @@ Scope: [E11](../../epics/E11-changing-workflow-code.md), for Ripresa 1.0's engin
 Contents:
 
 - Part 1, what exists: an inventory of E11's scope in `main` at b647037.
-- Part 2, the design: one section per question, each with the decision, the alternatives and why.
+- Part 2, the design: one section per question, each with the decision, the alternatives and why, ending with the build plan (2.9).
 - Part 3, models and probes.
-- Part 4, the build plan.
 
 ## Part 1: what exists
 
@@ -323,12 +322,12 @@ Claims aren't affected: workers of the drained version go on claiming its tasks 
 So `drain_status` advances the drain in three steps, each in its own call or several in one:
 
 1. **Mark.** A call whose transaction has no xid yet reads the drain as committed, then records a new xid of its own as `mark` (`pg_current_xact_id()`, assigned after that read).
-2. **Horizon.** Once no other backend of this database (autovacuum aside) has a `backend_xmin` at or before the mark, every call that took its snapshot before the drain has ended, and every xid such a call assigned was assigned before this moment. The call records `horizon`, the next xid to be assigned (`pg_snapshot_xmax(pg_current_snapshot())`, read after `pg_stat_activity`).
+2. **Horizon.** Once no other backend of this database has a `backend_xmin` at or before the mark, every call that took its snapshot before the drain has ended, and every xid such a call assigned was assigned before this moment. The call records `horizon`, the next xid to be assigned (`pg_snapshot_xmax(pg_current_snapshot())`, read after `pg_stat_activity`).
 3. **Settled.** Once no backend of this database has a `backend_xid` before the horizon and no prepared transaction of this database has one either (`pg_prepared_xacts`), every task an enqueue that missed the drain created is committed or gone. The call records `settled_at`.
 
 Then `empty` is a count, from a fresh snapshot, of the version's live tasks (as the inventory counts them) that finds none. Until then the report is `settling` and names the backend it waits for (`pid`, and its `xid` or `xmin`; a plain role sees both, though not `xact_start` or `state`), so an operator can see an idle-in-transaction session holding a drain up. `pg_stat_activity`'s columns are 32-bit xids, so they are compared with the 64-bit marks through `age()`, which is safe because every running xid is within 2^31 of the current one. `pg_stat_clear_snapshot()` comes before each read of `pg_stat_activity` in a call.
 
-The model `specs/VersionDrain.tla` (Part 3) checks the protocol at both isolation levels with prepared transactions, and fails without each step: without the settle (`NoSettle`), with the horizon's xmin wait alone (`XminOnly`), and with E17 P2's form, every condition against the one mark (`XidAtMark`): a REPEATABLE READ transaction that assigns its xid after the mark and then prepares is no longer in a backend and has no xid older than the mark, yet its task commits later.
+The model `specs/VersionDrain.tla` (Part 3) checks the protocol at both isolation levels with prepared transactions, and fails without each step: without the settle (`NoSettle`), with the horizon's xmin wait alone (`XminOnly`: a READ COMMITTED call that missed the drain has ended, and its transaction, still open, has no xmin), and with E17 P2's form, every condition against the one mark (`XidAtMark`). That form fails two ways. A READ COMMITTED call whose check comes before its first write assigns its xid after the mark; E17's transitions lock their task first, so this one doesn't reach E17. And a REPEATABLE READ transaction that assigns its xid after the mark and then prepares is no longer in a backend and has no xid older than the mark, yet its task commits later (`XidAtMarkRR`; without `PREPARE` the same producer is safe). The second does reach E17's sealing wait, which the report raises with the coordinator.
 
 **Alternatives.**
 
@@ -396,3 +395,30 @@ Rounds in order; each merges after Astra's review. All of it is for 1.0 except w
 | **1.1** | TypeScript's `patched`, codec rule, `VersionDrained` and replay, from the contract; `patch_status`; `--redact`; moving a drained version's never-claimed tasks to another version (`retarget_version`, for payloads the new version accepts); the web UI's versions page; the codec hook, if E20 lands it then | as each lands |
 
 Rounds 1 and 2 can overlap once round 1's contract section is agreed, since the SDK works from the contract; round 3 needs both; round 4 needs round 2.
+
+## Part 3: models and probes
+
+### 3.1 `specs/VersionDrain.tla`
+
+The drain race (section 2.6) is the interleaving that is easy to get wrong: E17's own sealing wait gets one case of it wrong. The model has producers, each one transaction making one enqueue call under READ COMMITTED or REPEATABLE READ, which may prepare; the administrator's drain; and `drain_status`'s three steps. Its invariant, `EmptyIsFinal`: once the report says `empty`, the drained version has no live task and no uncommitted one that could become live later. TLC on the host JDK, two workers, one check at a time (`scripts/check-tla.sh --module VersionDrain`):
+
+| Config | Expected | Result | States |
+|---|---|---|---|
+| `VersionDrain` (one READ COMMITTED and one REPEATABLE READ producer, both may prepare) | pass | ok | 2,533 |
+| witnesses `NeverEmpty`, `NeverRefused`, `NeverMissedThenEmpty`, `NeverMissedRR`, `NeverMissedPrepared` | reached | reached | 59 to 1,409 |
+| `VersionDrainPair` (two READ COMMITTED, one REPEATABLE READ) | pass | ok | 75,108 |
+| `VersionDrainNoSettle` | `EmptyIsFinal` | caught | 233 |
+| `VersionDrainXminOnly` | `EmptyIsFinal` | caught | 551 |
+| `VersionDrainXidAtMark` | `EmptyIsFinal` | caught (a READ COMMITTED call whose check precedes its first write) | 667 |
+| `VersionDrainXidAtMarkRR` (one REPEATABLE READ producer, which may prepare) | `EmptyIsFinal` | caught | 96 |
+| `VersionDrainXidAtMarkRRNoPrepare` (the same, never preparing) | pass | ok | 84 |
+
+`NeverMissedThenEmpty` shows that the correct protocol meets a producer that missed the drain, waits for it, counts its task and only then reports `empty`; `NeverMissedPrepared` that it meets one that prepared. The patch rule (section 2.1) needs no model: its consistency argument is sequential, one attempt at a time, and the one interleaving inside an attempt (a call reserved after `ctx.patched` recording before the pending patch) is what the engine's `conflict` turns into a quarantine, which the conformance suite's broken runner checks.
+
+### 3.2 Probes
+
+On the test server (127.0.0.1:55440, PostgreSQL 17.11), in scratch databases and roles named `e11_*`, each dropped at the end. The scripts and their logs are in `/tmp/e11-probes/`.
+
+- **P1, what a plain role sees of other sessions** (`p1_activity.sh`): a non-superuser owner reads another login role's `backend_xmin` and `backend_xid` in `pg_stat_activity`; `xact_start` and `state` read as hidden (null). Under READ COMMITTED, a session running one statement that calls a `VOLATILE` PL/pgSQL function keeps its xmin while an inner statement sleeps before the function's insert, and after it (`xmin=16704341 xid=null`, then `xmin=16704341 xid=16704341`); idle in its transaction after a write, it has an xid and no xmin (`xmin=null xid=16704380`). Under REPEATABLE READ, idle after its first statement with no write, it keeps its xmin (`xmin=16704406 xid=null`). Section 2.6's mark and horizon rest on these.
+- **P2, background processes** (`p2_backend_type.sh`): `backend_type` is hidden from a plain role for every session but its own, so `drain_status` can't tell an autovacuum worker from a client. Without `pg_read_all_stats` it waits for a vacuum that began before the mark too, conservatively, and names its pid; with the owner granted `pg_read_all_stats` it leaves autovacuum workers out. E17 P2's "autovacuum workers aside" needs the same grant.
+- **Not probed:** prepared transactions (`max_prepared_transactions` is 0 on the test server, which no agent may reconfigure). That a prepared transaction's xid stays running while its backend's xmin is gone is PostgreSQL's two-phase commit as documented, and the model covers it; the build round's test needs a server with `max_prepared_transactions` above 0, such as CI's.
