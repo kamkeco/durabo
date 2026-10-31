@@ -369,10 +369,12 @@ listener_dsn=None)`:
   (70).
 - **Failures:** a handler's exception fails the attempt (retried unless it is a `NonRetryable`, a
   `ValueProfileError` or a `CodecError`), reported as an error object with its type, message,
-  module and as much of its traceback as fits. Reports never fail: NUL and lone surrogates become
-  U+FFFD, the object is cut to the engine's 64 KiB (UTF-8 bytes of its JSON) with a "…" marker,
-  and should the engine still refuse it, a minimal one is reported. A result outside the value
-  profile (over 1 MiB, say) fails the task without a retry (spec issue OI-12).
+  module and as much of its traceback as fits. Reports never fail: the object is cut to the
+  engine's 64 KiB (UTF-8 bytes of its JSON) with a "…" marker, NUL and lone surrogates in the
+  module and traceback become U+FFFD, and should the engine still refuse it, a minimal one is
+  reported. A result outside the value profile (over 1 MiB, say) fails the task without a retry
+  (spec issue OI-12), and so does an exception whose type or message holds a NUL or a lone
+  surrogate: it's reported as `value_profile`, quoting nothing of it, never under its own type.
 - **Shutdown:** SIGTERM or SIGINT stops claiming, gives running handlers `shutdown_grace` seconds,
   renewing their leases meanwhile, then aborts them and releases their leases without using up
   attempts. A second signal skips the grace period. The release aborts the attempt's other tracked

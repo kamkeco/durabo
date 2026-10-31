@@ -40,6 +40,7 @@ from ._context import Context, SyncContext
 from ._dberrors import answerless, call_async, unanswered
 from ._errors import (
     UNKNOWN_TASK,
+    VALUE_PROFILE,
     Cancelled,
     CodecError,
     ControlFlow,
@@ -1009,6 +1010,8 @@ class Worker:
         retryable = not isinstance(exc, (NonRetryable, CodecError, ValueProfileError))
         retryable = retryable and not (isinstance(exc, StepError) and exc.retryable is False)
         report, trace = run.report(exc)  # described in the handler's frame: no user code runs now
+        # An exception the value profile refuses is reported as value_profile: never retried (PY-2).
+        retryable = retryable and report.get("type") != VALUE_PROFILE
         try:
             try:
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable), lease=run.lease)

@@ -2,7 +2,10 @@
 
 Error objects follow the engine's error profile (core contract, section 4): a JSON object with
 ``type`` and ``message`` strings, at most 64 KiB as jsonb text, in the JSON value profile, so no
-NUL and no lone surrogates anywhere. Step failures a replay raises again are ``_stepfail``'s.
+NUL and no lone surrogates anywhere. An exception whose own type or message holds such text is one
+the value profile refuses: it is reported as the SDK's ``value_profile``, quoting nothing of it, and
+fails the task without a retry (section 6, items 15 and 17; PY-2). The fields the SDK adds (module,
+traceback) are cleaned instead. Step failures a replay raises again are ``_stepfail``'s.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import psycopg
 
 from ._codec import JSON
 from ._dberrors import db_message
-from ._errors import DATABASE_ERROR, StepError, stored_type
+from ._errors import DATABASE_ERROR, VALUE_PROFILE, StepError, stored_type
 from ._profile import MAX_ERROR_BYTES, json_size
 
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
@@ -195,6 +198,9 @@ def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dic
         return stored
     cls = type(exc)
     message = db_message(exc) if isinstance(exc, psycopg.Error) else message_of(exc)
+    for field, text in (("type", stored_type(cls)), ("message", message)):
+        if _BAD_TEXT.search(text):
+            return refused_error(field)
     err: dict[str, JSON] = {
         "type": clean_text(stored_type(cls)),
         "message": clean_text(message or cls.__name__),
@@ -202,6 +208,16 @@ def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dic
         "traceback": clean_text(traceback_of(exc, durable=True)),
     }
     return bounded(err, limit)
+
+
+def refused_error(field: str) -> dict[str, JSON]:
+    """The ``value_profile`` error an exception the value profile refuses is reported as: the field
+    at fault named, nothing of its text quoted (the SDK's diagnostics carry no values)."""
+    return {
+        "type": VALUE_PROFILE,
+        "message": f"the exception's {field} holds a NUL or a lone surrogate, which the value profile refuses:"
+        " the task fails without a retry",
+    }
 
 
 def minimal_error(exc: BaseException, refused: BaseException) -> dict[str, JSON]:
