@@ -171,7 +171,9 @@ JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 The result is shown to a role mapped to observer or producer, the roles that read it through
 `task`; a role mapped to administrator alone sees its size (`result_bytes`, like `payload_bytes`)
 and `result` is absent from its JSON. Errors and audit entries are shown to both operator roles
-(contract, "Operator reads (E19)").
+(contract, "Operator reads (E19)"), and so is the idempotency key, which applications often build
+from business identifiers. Who may see a result is judged by the role the CLI logs in as
+(`session_user`), not by a role set after login.
 
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 

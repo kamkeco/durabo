@@ -4,7 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
-import { withRoles, withScratch } from '../security/helpers.ts';
+import { quoteIdent, withRoles, withScratch } from '../security/helpers.ts';
 import { claim, cli, enqueue, json, stackTraceIn, WORKER_ID, withLoginRoles } from './helpers.ts';
 
 /** Tasks in most states: 3 ready and 1 running in qa, 2 scheduled in qb, 1 failed, 1 quarantined. */
@@ -134,7 +134,7 @@ test('tasks show gives a result to the observer and producer roles and its size 
   const b = leases.get(broken);
   await db.query(`select ripresa_v1.complete($1, $2, $3, '{"answer": 42}')`, [d?.task_id, d?.epoch, d?.lease_token]);
   await db.query(`select ripresa_v1.fail($1, $2, $3, '{"type": "Boom", "message": "it broke"}', false)`, [b?.task_id, b?.epoch, b?.lease_token]);
-  await withLoginRoles(db, { watcher: ['observer'], admin: ['administrator'], both: ['observer', 'administrator'], maker: ['producer', 'administrator'] }, async (urls) => {
+  await withLoginRoles(db, { watcher: ['observer'], admin: ['administrator'], both: ['observer', 'administrator'], maker: ['producer', 'administrator'] }, async (urls, roles) => {
     const show = async (who: string, id: string): Promise<Record<string, unknown>> => {
       const run = await cli(procs, null, ['tasks', 'show', id, '--json'], { url: urls[who] as string });
       expect(run.code, run.stderr).toBe(0);
@@ -161,6 +161,13 @@ test('tasks show gives a result to the observer and producer roles and its size 
     expect(asAdmin.stdout).toMatch(/result:\s+14 bytes \(not shown: the observer or producer role shows results\)/);
     expect(asAdmin.stdout).not.toContain('answer');
     expect((await cli(procs, null, ['tasks', 'show', done], { url: urls.watcher as string })).stdout).toMatch(/result:\s+\{"answer":42\}/);
+    // Judged by the session's user (CLI review 2, follow-up): a session that may read results and
+    // sets its role to an administrator alone still gets them, as a UI switching roles per user would.
+    const s = await db.session();
+    await s.query(`set role ${quoteIdent(roles.admin as string)}`);
+    const switched = (await s.query<{ t: { result?: unknown } }>('select ripresa_v1.task_detail($1) as t', [done])).rows[0]?.t;
+    await s.query('reset role');
+    expect(switched?.result).toEqual({ answer: 42 });
   });
 });
 
