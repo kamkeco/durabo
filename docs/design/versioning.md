@@ -195,3 +195,62 @@ diverged:  at seq 4 the code ran step 'charge-cents'; the history has step 'char
 ```
 
 An early return reads `at seq 7 the handler returned; the history has step 'notify'`. `--json` keeps the object as stored. The version inventory counts quarantined tasks per version (section 2.5), and `task_detail` gains the run's patches (names, up to 20, with a count), since a patch is part of what a replay decides.
+
+### 2.4 Offline replay
+
+**Decision: the engine exports histories through an observer's read, the CLI writes them as JSON lines (`ripresa export`), and each SDK replays them with the application's own code (`python -m ripresa replay`). The CLI's `replay` is dropped from E19.**
+
+#### Export
+
+`export_page(p_filter jsonb, p_after jsonb default null, p_limit int default 100)` returns `setof jsonb`, one line each, the last a `{"type": "page", "next", "scanned", "bytes"}` line (file `870_export.sql`).
+
+- **Who:** the observer role, never the administrator alone: observers already read results, checkpoints and children's rows (`task`, `checkpoints`, `wait_results`), and operators act on tasks without reading the data in them (decided after CLI review 1). It writes nothing, so it runs on a hot standby, away from the primary's workload.
+- **What:** `p_filter` takes `queue`, `task`, `version`, `which` (`live`, the default: every state but the three final ones; `finished`; `all`), `task_ids` (up to 1,000), `before_id` and `no_results` (leave each task's own result out: a replay doesn't need it). Live tasks of a (queue, task) come through the version inventory's index, `tasks_ready` and the running set (section 2.5); any other selection walks ids downwards (newest first, UUIDv7), filtering row by row within the budget, as `list_tasks` does.
+- **Bounds:** the reads' rules ("Operator reads (E19)"): plans that keep to indexes, at most `cli_scan_rows()` (10,000) index entries a call, and at most 32 MiB of `jsonb` text, of which a single value takes at most 1 MiB, so a call always returns at least one whole line. A task whose history doesn't fit goes on in the next call: the cursor names the task, the part and the last seq or index written.
+
+Each task's lines come together, in this order, and end with its `end` line; a file is the CLI's header line and the pages' lines without their `page` lines (format 1):
+
+```
+{"type":"export","format":1,"protocol":1,"exported_at":"2030-01-01T00:00:00.000000Z","source_hash":"...","filter":{"queue":"shop","task":"checkout","which":"live"}}
+{"type":"task","task_id":"01929d5e-...","queue":"shop","task":"checkout","version":2,"state":"waiting","run":1,"epoch":3,"failures":0,"payload":{"order":42},"headers":{},"enqueued_at":"...","started_at":"...","finished_at":null,"result":null,"error":null,"parent_id":null,"root_id":"01929d5e-..."}
+{"type":"attempt","task_id":"01929d5e-...","epoch":1,"outcome":"suspended","started_at":"...","ended_at":"...","error_type":null}
+{"type":"checkpoint","task_id":"01929d5e-...","seq":-1,"kind":"patch","name":"charge-in-cents","value":{"seq":1},"epoch":1,"written_by":"holder","created_at":"..."}
+{"type":"checkpoint","task_id":"01929d5e-...","seq":0,"kind":"step","name":"reserve","value":{"ok":"12A"},"epoch":1,"written_by":"holder","created_at":"..."}
+{"type":"wait_result","task_id":"01929d5e-...","seq":3,"idx":0,"child_id":"01929d60-...","state":"succeeded","result":{"ok":true},"error":null}
+{"type":"end","task_id":"01929d5e-...","attempts":3,"checkpoints":5,"wait_results":1}
+```
+
+Attempts come in epoch order, checkpoints in seq order (patches first, at their negative seqs), children's rows by seq and index. The replay ignores a task without its `end` line (a file cut short) and refuses a format it doesn't know. `ripresa export [--queue Q] [--task T] [--version V] [--live|--finished|--all] [--ids FILE] [--limit 10000] [--no-results] [--out FILE]` pages until its limit of tasks, writes the file, and reports tasks, lines, bytes and whether a page was capped on stderr.
+
+**Privacy.** The file holds payloads, step values, children's results, messages and, unless `--no-results`, results: it is production data, and the CLI says so when it writes one. Redaction can't keep a replay exact in general, because a replay hands the recorded values to the handler and the handler branches on them. So 1.0 offers `--no-results`, and E20's encryption codec (section 2.7) keeps values encrypted in the file, the replay decrypting them with the application's codec where its keys are. 1.1 may add `--redact <path>`, replacing values with placeholders of the same JSON type, valid only where the code doesn't branch on them, with the report naming the tasks redacted.
+
+#### Replay
+
+`python -m ripresa replay --app module:app --histories FILE [--task NAME] [--workers N] [--json] [--fail-on raised,unserved]`. It is Python's because the handlers are; the TypeScript SDK ships its own in 1.1. The CLI can't run handlers: a wrapper would need the application's Python environment and import path, which is where the SDK's command already runs. So E19's `replay` goes (an open question for the coordinator, who owns E19), and `export` stays in the CLI.
+
+**What "no side effects" means.** The replay runs each handler through the SDK's own replay machinery against a history read from the file: no database connection, no lease, no engine call. Every durable call is answered from the history exactly as a worker's prefetched history answers it, so the checks are the worker's own (sections 2.1 and 2.3).
+
+- *Steps and transactional steps:* `{"ok"}` is returned and `{"error"}` raised (rebuilt as in production); the step's function and its transaction never run.
+- *Sleeps:* a recorded sleep with history after it is over; one that ends the history ends the replay there (the task is asleep in production).
+- *Waits and receives:* a recorded outcome is replayed, children's rows from the `wait_result` lines; a wait with no recorded outcome ends the replay (the task is waiting).
+- *Spawns and sends:* the recorded handle or delivery is returned; nothing is created or sent.
+- *`ctx.patched`:* decided by section 2.1's rule from the file's patches and highest seq.
+- *`continue_as_new`:* ends the replay; the next run starts empty.
+- *The end of the recorded history:* the first durable call with no checkpoint at its seq ends the replay. With nothing recorded after it, production would run on live from there; with checkpoints after it (a gap: a call the recorded attempt didn't finish), running past it would need the call's live result. Both are `compatible` up to that seq, and the report gives it.
+- *Code outside durable calls* runs, as on every replay in production; handlers keep their effects in steps.
+- Leases, deadlines, cancellation and the database clock aren't simulated: the replay checks histories, not timing.
+
+**The report.** One status per task:
+
+| Status | Meaning |
+|---|---|
+| `compatible` | the code replayed the whole recorded history: it returned at the end of a finished history, or reached the end of a live one (or a gap), whose seq the report gives |
+| `diverged` | the first diverging seq, with `replayed` and `recorded` as in section 2.3 |
+| `undecodable` | a payload or recorded value the application's codec can't read, naming the codec id (section 2.7) or the field, never the value |
+| `raised` | the handler raised, outside a replayed step failure, before the end of its history |
+| `unserved` | the application registers no handler for the task's (task, version) |
+| `skipped` | the task's lines end without its `end` line |
+
+Totals follow by status and by (task, version). The exit status is 0 when nothing diverged or was undecodable (and, with `--fail-on`, nothing raised or was unserved), 1 otherwise, and 2 for a usage error or a file it can't read. `--json` writes a line per task and a summary line. Finished tasks replay too: a corpus of recent histories shows that the new code still takes the paths the old one took, while live tasks are the ones it must replay exactly.
+
+**Time for 10,000 histories, estimated.** The file's lines decode at about 20 µs each for lines of a few hundred bytes. Each replayed durable call costs the SDK a coroutine, a dictionary lookup and a decode through the codec, about 50 to 100 µs. A history of 20 durable calls (about 25 lines) then takes about 2.5 ms, so 10,000 take about 25 s in one process, and about 8 s with `--workers 4` (a process each, tasks dealt in turn), plus the interpreter and the application's import, a second or two. The build round's heavy test measures it (section 2.9).
