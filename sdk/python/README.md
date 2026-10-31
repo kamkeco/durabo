@@ -98,6 +98,9 @@ the engine's answer) and `schema_version`.
   ±(2^53 − 1), fractions too (send larger exact numbers as strings); nesting depth 64; and sizes
   measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
   Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
+- Durations are seconds (an int, a float or a timedelta): delays, sleeps, leases, receive and wait
+  timeouts, deadlines, retry delays and step timeouts. They become whole milliseconds, a fraction
+  rounded up, on the decimal you wrote: `0.0015` is 2 ms and `2.007` is 2007 ms.
 - A stored value read back outside that profile (written into the rows by other means) quarantines
   its task as `undecodable_checkpoint` before your code sees it, whether it's a payload, a
   checkpoint, a received message or a child's outcome. Numbers are read exactly: a fraction beyond

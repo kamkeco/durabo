@@ -81,10 +81,19 @@ def check_int(field: str, value: object, lo: int, hi: int) -> int:
     return value
 
 
+def whole_ms(seconds: float) -> int:
+    """``seconds`` (finite, 0 or more) as whole milliseconds, a fraction rounded up (STATUS, an API
+    in seconds rounds up to whole milliseconds), on the decimal the float is written as, its shortest
+    repr, which is what the caller typed: 1.1 s is 1100 ms, though 1.1 * 1000 is 1100.0000000000002
+    in binary floating point."""
+    return math.ceil(decimal.Decimal(repr(float(seconds))) * 1000)
+
+
 def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS) -> int:
     """A duration given in seconds (int or float) or as a timedelta, as whole milliseconds, rounded
-    up. The range is checked before any conversion, so a negative duration never rounds to zero and
-    a huge one raises ``ValueProfileError``, not ``OverflowError``."""
+    up (``whole_ms``; a timedelta's microseconds likewise). The range is checked before any
+    conversion, so a negative duration never rounds to zero and a huge one raises
+    ``ValueProfileError``, not ``OverflowError``."""
     outside = f"must be from 0 to {hi} ms"
     if isinstance(value, timedelta):
         if value < timedelta(0) or value > timedelta(milliseconds=hi):
@@ -100,7 +109,7 @@ def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS)
         raise ValueProfileError(field, "must be finite")
     if value < 0 or value > hi / 1000:
         raise ValueProfileError(field, outside)
-    ms = math.ceil(value * 1000)
+    ms = whole_ms(value)
     if ms > hi:
         raise ValueProfileError(field, outside)
     return ms

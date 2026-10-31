@@ -38,7 +38,7 @@ from ._errors import (
 )
 from ._failure import describe
 from ._lease import Work
-from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
+from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms, whole_ms
 from ._run import Run
 from ._sql import RECEIVE, SEND_DURABLE, SPAWN, WAIT_TASKS
 from ._stepfail import deliver, rebuild
@@ -200,10 +200,11 @@ class _Base:
 
     def _step_args(
         self, name: str, max_attempts: int, reconcile: object = None, what: str = "step", timeout: object = None
-    ) -> None:
+    ) -> float | None:
         """A step's or a transaction's arguments, checked before it takes a sequence number, so a
         refused call takes none: its name, ``max_attempts``, ``reconcile`` and ``timeout``, a positive
-        finite number of seconds (not a bool) or None (Astra's audit, PYA-S2)."""
+        finite number of seconds (not a bool) or None (Astra's audit, PYA-S2). Returns the timeout
+        in whole milliseconds, a fraction rounded up, as every duration in seconds is (round 12)."""
         self._outside_step(f"ctx.{what}")
         check_text(f"{what} name", name, 255)
         if name.startswith(RESERVED_PREFIX):
@@ -215,14 +216,15 @@ class _Base:
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf")
         ):
             raise ValueProfileError("timeout", "must be a positive number of seconds, or None for none")
+        return None if timeout is None else whole_ms(cast("float", timeout)) / 1000
 
     def _transaction_args(
         self, name: str, max_attempts: int, connection: object, cls: type, isolation: object, timeout: object
-    ) -> IsolationLevel:
-        self._step_args(name, max_attempts, what="transaction", timeout=timeout)
+    ) -> tuple[IsolationLevel, float | None]:
+        rounded = self._step_args(name, max_attempts, what="transaction", timeout=timeout)
         if connection is not None and not isinstance(connection, cls):
             raise TypeError(f"ctx.transaction: connection must be a {cls.__module__}.{cls.__qualname__}")
-        return isolation_level(isolation)
+        return isolation_level(isolation), rounded
 
     async def _started(self, seq: int, name: str) -> bool:
         """For a step with a reconcile function, whose started marker is at ``seq + 1``: True when an
@@ -464,7 +466,7 @@ class Context(_Base):
         The call itself checks its arguments and takes the step's sequence number, in program
         order; the coroutine it returns runs the step when awaited (or scheduled as a task).
         """
-        self._step_args(name, max_attempts, reconcile, timeout=timeout)
+        timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout)
         seq = self._run.reserve(1 if reconcile is None else 2)
         return self._run.register(
             self._step(seq, name, fn, max_attempts, retry, timeout, returns, reconcile), seq, f"step {name!r}"
@@ -605,7 +607,9 @@ class Context(_Base):
         durable call, it takes its sequence number when called; durable calls inside ``fn`` are
         refused.
         """
-        level = self._transaction_args(name, max_attempts, connection, psycopg.AsyncConnection, isolation, timeout)
+        level, timeout = self._transaction_args(
+            name, max_attempts, connection, psycopg.AsyncConnection, isolation, timeout
+        )
         seq = self._run.reserve()
         return self._run.register(
             self._transaction(seq, name, fn, connection, max_attempts, retry, returns, level, timeout),
@@ -1022,7 +1026,7 @@ class SyncContext(_Base):
         """Runs ``fn`` once and checkpoints its result; replays return the checkpoint. See
         ``Context.step``, ``reconcile`` included. ``fn`` must be synchronous; with ``timeout`` it
         runs in a helper thread that is abandoned (not killed) when it times out."""
-        self._step_args(name, max_attempts, reconcile, timeout=timeout)
+        timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout)
         run = self._run
         seq = run.reserve(1 if reconcile is None else 2)
         found = self._call(run.lookup(seq, "step", name))
@@ -1098,7 +1102,7 @@ class SyncContext(_Base):
         in an open transaction, and its SQL commits together with the step's checkpoint, or neither.
         See ``Context.transaction``; ``fn`` and ``connection`` are synchronous here. With ``timeout``
         ``fn`` runs in a helper thread, abandoned (not killed) when it times out."""
-        level = self._transaction_args(name, max_attempts, connection, psycopg.Connection, isolation, timeout)
+        level, timeout = self._transaction_args(name, max_attempts, connection, psycopg.Connection, isolation, timeout)
         run = self._run
         seq = run.reserve()
         found = self._call(run.lookup(seq, "transaction", name))
