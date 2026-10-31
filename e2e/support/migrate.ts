@@ -109,7 +109,7 @@ export interface MigrateOptions {
    * A session the caller owns (a pooled or caller-owned connection), connected as `url` would be.
    * The loop runs on it, and every exit runs the loop's finalizer instead of closing it: `ROLLBACK`,
    * `migrate_unlock()` once the lock was asked for, and the settings the loop changes (the role,
-   * both timeouts, client_connection_check_interval) set back as they were. When any of that fails,
+   * both timeouts, client_connection_check_interval, default_transaction_isolation) set back as they were. When any of that fails,
    * the session is closed, and must not go back to a pool. Without it the client opens a session
    * for the run and closes it on every exit, which releases the lock with the session.
    */
@@ -331,6 +331,7 @@ interface Saved {
   readonly lock_timeout: string;
   readonly statement_timeout: string;
   readonly check_interval: string;
+  readonly isolation: string;
 }
 
 /** Adds a cleanup error to the error that ended the run, never in its place. */
@@ -354,8 +355,8 @@ async function finalize(client: pg.Client, saved: Saved | undefined, asked: bool
     if (asked) await client.query('select ripresa.migrate_unlock()');
     if (saved !== undefined) {
       await client.query(
-        "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('client_connection_check_interval', $3, false)",
-        [saved.lock_timeout, saved.statement_timeout, saved.check_interval],
+        "select set_config('lock_timeout', $1, false), set_config('statement_timeout', $2, false), set_config('client_connection_check_interval', $3, false), set_config('default_transaction_isolation', $4, false)",
+        [saved.lock_timeout, saved.statement_timeout, saved.check_interval, saved.isolation],
       );
       await client.query("select set_config('role', $1, false)", [saved.role]);
     }
@@ -414,13 +415,15 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   if (!owned) {
     state.saved = (
       await client.query<Saved>(
-        "select current_setting('role') as role, current_setting('lock_timeout') as lock_timeout, current_setting('statement_timeout') as statement_timeout, current_setting('client_connection_check_interval') as check_interval",
+        "select current_setting('role') as role, current_setting('lock_timeout') as lock_timeout, current_setting('statement_timeout') as statement_timeout, current_setting('client_connection_check_interval') as check_interval, current_setting('default_transaction_isolation') as isolation",
       )
     ).rows[0]!;
   }
   if (options.role !== undefined) await client.query("select set_config('role', $1, false)", [options.role]);
-  // The server aborts a statement whose client has gone, so a killed client leaves no orphan.
+  // The server aborts a statement whose client has gone, so a killed client leaves no orphan; the
+  // engine's calls are designed at READ COMMITTED, which the session runs at (STATUS.md's decision).
   await client.query("set client_connection_check_interval = '1s'");
+  await client.query("set default_transaction_isolation = 'read committed'");
   log(`machinery ${await machinery(client)}`);
   await hook('lock', client);
   state.asked = true;
