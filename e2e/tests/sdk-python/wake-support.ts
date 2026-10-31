@@ -68,15 +68,16 @@ export async function wokenIn(db: TestDb, fx: Parameters<typeof waitForEffect>[0
 
 /**
  * Makes every handover fail: `notify_enabled(null, 'wake')`, which only a handover asks (inside
- * `wake_release` and `wake_handover`), raises as a full lock table would (53200). Returns the
- * function that puts the real one back; calling it again does nothing.
+ * `wake_release` and `wake_handover`), raises as a full lock table would (53200), or with
+ * `errcode`. Returns the function that puts the real one back; calling it again does nothing.
  */
-export async function failHandovers(db: TestDb): Promise<() => Promise<void>> {
+export async function failHandovers(db: TestDb, errcode = '53200'): Promise<() => Promise<void>> {
+  if (!/^[0-9A-Z]{5}$/.test(errcode)) throw new Error(`not an SQLSTATE: ${errcode}`);
   await db.query('alter function ripresa.notify_enabled(text, text) rename to notify_enabled_real');
   await db.query(
     `create function ripresa.notify_enabled(p_queue text, p_kind text) returns boolean language plpgsql as $$
      begin
-       if p_queue is null then raise exception 'out of shared memory' using errcode = '53200'; end if;
+       if p_queue is null then raise exception 'out of shared memory' using errcode = '${errcode}'; end if;
        return ripresa.notify_enabled_real(p_queue, p_kind);
      end $$`,
   );

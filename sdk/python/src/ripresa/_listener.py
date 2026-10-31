@@ -189,10 +189,12 @@ class Listener:
     def connected(self) -> bool:
         return self.conn is not None
 
-    def _goes_on(self) -> bool:
-        """Whether the session goes on after a call's error: an error with an SQLSTATE on it is a
-        refusal, an answer; one on a broken or closed session is no answer (step 8)."""
-        return self.conn is not None and not self.conn.broken
+    def _refused(self, exc: psycopg.Error) -> bool:
+        """Whether a call's error is a refusal, an answer (step 8): an SQLSTATE outside classes 58
+        (system error) and XX (internal error), which count as no answer whatever their severity
+        (STATUS, "Session-ending errors by class"), on a session that goes on (not broken)."""
+        code = exc.sqlstate
+        return code is not None and code[:2] not in ("58", "XX") and self.conn is not None and not self.conn.broken
 
     def holding(self) -> list[str]:
         return [c for c, s in self.shards.items() if s.key is not None]
@@ -397,7 +399,7 @@ class Listener:
         try:
             rows = await self._call(WAKE_RELEASE, (armed, covered))
         except psycopg.Error as exc:
-            if exc.sqlstate is None or exc.sqlstate == "22023" or not self._goes_on():
+            if exc.sqlstate == "22023" or not self._refused(exc):
                 await self.lose(exc, "wake_release", unanswered=armed)
                 return
             # Raised on a session that goes on: every key passed was given up all the same, and no
@@ -418,10 +420,11 @@ class Listener:
     async def pay(self) -> None:
         """Step 6: while shards are owed a handover, ``wake_handover`` them, once the old backends
         they were armed on have ended (step 8), again after each back-off, until a call succeeds.
-        ``wake_handover`` takes no key, so a refusal (an SQLSTATE, on a session that goes on) leaves
-        a known state: they stay owed, and are tried again on the same session after the ``retry``
-        back-off (5 to 20 ms, doubling to 1 s). Only no answer (no SQLSTATE, a broken connection, the
-        deadline) loses the listener (step 8). In poll-only mode no session will come, so they're
+        ``wake_handover`` takes no key, so a refusal (an SQLSTATE outside classes 58 and XX, on a
+        session that goes on) leaves a known state: they stay owed, and are tried again on the same
+        session after the ``retry`` back-off (5 to 20 ms, doubling to 1 s). Only no answer (no
+        SQLSTATE, one of class 58 or XX, a broken connection, the deadline) loses the listener (step
+        8). In poll-only mode no session will come, so they're
         paid from the pool, with the same back-off until a call answers (round 10): ``wake_handover``
         takes no key, and its NOTIFY is the same from any session."""
         owed = [c for c, s in self.shards.items() if s.owed]
@@ -437,7 +440,7 @@ class Listener:
         try:
             rows = await self._call(WAKE_HANDOVER, (owed,))
         except psycopg.Error as exc:
-            if exc.sqlstate is None or not self._goes_on():
+            if not self._refused(exc):
                 await self.lose(exc, "wake_handover")
                 return
             self._owed_back_off()

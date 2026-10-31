@@ -169,6 +169,33 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     }
   });
 
+  // Section 7 at 1fa056c, step 8: an error of class 58 (system error) or XX (internal error) is no
+  // answer whatever its severity, also on a session that goes on: the server's state is unknown. A
+  // wake_release raising XX000 closes the listener, which owes the handover of the shard it passed
+  // as armed; each later session's wake_handover raises it too and closes it again, until the
+  // failure is gone and a session pays the debt.
+  test('a wake_release or wake_handover failing with class XX is no answer: the listener is closed and owes the handover, which a later session pays once it can', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const [one, two] = await onShards(db, 2);
+    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE], { name: 'worker-a' });
+    const pa = await listenerPid(a);
+    await holds(db, pa, `arm ${one!.shard}`, 'worker A');
+    await holds(db, pa, `arm ${two!.shard}`, 'worker A');
+    const b = await python.worker(['--queues', one!.queue, ...IDLE], { name: 'worker-b' });
+    await holds(db, await listenerPid(b), `cover ${one!.shard}`, 'worker B');
+    const restore = await failHandovers(db, 'XX000');
+    const mark = a.cursor;
+    try {
+      const id = await enqueue(db, two!.queue, 'wake_job', {});
+      await a.waitForLine(/the listener is lost \(wake_release: .*SQLSTATE XX000/, { after: mark, timeoutMs: 20_000 });
+      await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+      await a.waitForLine(/the listener is lost \(wake_handover: .*SQLSTATE XX000/, { after: mark, timeoutMs: 30_000 });
+      expect(a.lines.filter((l) => l.seq >= mark && /wake_release failed|wake_handover failed/.test(l.text)).map((l) => l.text)).toEqual([]);
+    } finally {
+      await restore();
+    }
+    await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { after: mark, timeoutMs: 30_000 });
+  });
+
   // Interpretation 7, as decided after review 9: wake_handover takes no key, so a refusal on a live
   // session leaves a known state, and closing the listener only dropped this worker's arms on every
   // other shard and churned while the refusal lasted (reconnect, pay, fail, close).
