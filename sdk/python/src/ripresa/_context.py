@@ -57,6 +57,8 @@ from ._waits import (
     child_wait,
     message_json,
     spawn_request,
+    profile_problem,
+    row_problem,
     stored_child,
     stored_send,
     target_json,
@@ -344,6 +346,9 @@ class _Base:
         outcomes: list[ChildOutcome[Any]] = []
         for row in rows:
             at = int(row["idx"])
+            problem = row_problem(row)  # read defensively before anything of it reaches the handler (PYA-B2)
+            if problem is not None:
+                await run.undecodable(results, CodecError(problem))
             if row.get("task_id") != ids[at]:
                 note = f"the history recorded task {row.get('task_id')} at position {at}, the code passes {ids[at]}"
                 await run.diverged(seq, "wait", name, differs(note))
@@ -363,7 +368,10 @@ class _Base:
         for a timeout; a recorded cancellation raises ``WaitCancelled`` (E06 rule 10). A timeout the
         call didn't ask for is nondeterminism; anything else, undecodable (rule 3)."""
         run = self._run
-        outcome = wait_outcome(stored)
+        problem = profile_problem(stored, "outcome")  # from the history or the engine (PYA-B2)
+        outcome = wait_outcome(stored) if problem is None else None
+        if problem is not None:
+            await run.undecodable(f"checkpoint {seq} ({kind} {name!r})", CodecError(problem))
         if outcome is None:
             not_outcome = CodecError(
                 'not a wait outcome: {"outcome": "value", "value"}, {"outcome": "timeout"} or {"outcome": "cancelled"}'

@@ -209,6 +209,61 @@ test.describe('python sdk: engine answers', () => {
   });
 });
 
+// Astra's audit, PYA-B2: a stored value is read back exactly or not at all. Each task makes a durable
+// call of one kind, records an effect, and waits for "go"; the test then corrupts what the call stored
+// (its checkpoint in the prefetched history, or the child's row its wait recorded) and sends "go". The
+// replay must quarantine the task as undecodable, naming no value, before the handler sees the value:
+// no effect in that attempt. Before the fix each finished `succeeded`, with the handler's effects.
+const nested = (depth: number): unknown => (depth === 0 ? 0 : [nested(depth - 1)]);
+const CORRUPT: readonly (readonly [string, string, unknown])[] = [
+  ['a step holding an integer beyond 2^53 - 1', 'step', { ok: 9007199254740992 }],
+  ['a step 65 containers deep, its envelope counted', 'step', { ok: nested(64) }],
+  ['a sleep with a member beside wake_at', 'sleep', { wake_at: '2000-01-01T00:00:00Z', extra: 1 }],
+  ['a sleep dated 1960', 'sleep', { wake_at: '1960-01-01T00:00:00Z' }],
+  ['a receive outcome holding an integer beyond 2^53 - 1', 'receive', { outcome: 'value', value: 9007199254740992 }],
+  ["a child's recorded result holding an integer beyond 2^53 - 1", 'child', { n: 9007199254740992 }],
+];
+
+test.describe('python sdk: stored values read back', () => {
+  for (const [what, kind, corrupt] of CORRUPT) {
+    test(`${what} is quarantined as undecodable before the handler sees it`, { timeout: 60_000 }, async ({ db, fx, python, invariants }) => {
+      invariants.optOut('stores values outside the profile straight into the rows, to see them quarantined', ['I4', 'I8', 'I8w']);
+      await python.worker(WORKER);
+      const id = await enqueue(db, 'flow', 'stored_corrupt', { kind });
+      const target = JSON.stringify({ task_id: id });
+      if (kind === 'receive') await db.query("select * from ripresa_v1.send($1::jsonb, 'first', '1')", [target]);
+      await waitForEffect(fx, id, 'saw');
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('waiting');
+      const before = await fxSummary(fx, id);
+      if (kind === 'child') {
+        expect((await db.query('update ripresa.wait_results set result = $2::jsonb where task_id = $1 returning idx', [id, JSON.stringify(corrupt)])).length).toBe(1);
+      } else {
+        const name = kind === 'receive' ? 'first' : 'saved';
+        const changed = await db.query('update ripresa.checkpoints set value = $4::jsonb where task_id = $1 and kind = $2 and name = $3 returning seq', [id, kind, name, JSON.stringify(corrupt)]);
+        expect(changed.length).toBe(1);
+      }
+      await db.query("select * from ripresa_v1.send($1::jsonb, 'go', '1')", [target]);
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+      const error = (await taskRow(db, id)).error as Record<string, unknown>;
+      expect(error).toMatchObject({ type: 'undecodable_checkpoint' });
+      expect(JSON.stringify(error)).not.toMatch(/9007199254740992|2000-01-01|1960/);
+      expect(await fxSummary(fx, id)).toEqual(before);
+    });
+  }
+
+  test('a payload holding an integer beyond 2^53 - 1 is quarantined as undecodable before the handler starts', { timeout: 60_000 }, async ({ db, fx, python, invariants }) => {
+    invariants.optOut('stores a payload outside the profile straight into its row, to see it quarantined', ['I4', 'I8', 'I8w']);
+    const id = await enqueue(db, 'flow', 'stored_corrupt', { kind: 'step' });
+    await db.query(`update ripresa.tasks set payload = '{"kind": "step", "n": 9007199254740992}' where id = $1`, [id]);
+    await python.worker(WORKER);
+    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('quarantined');
+    const error = (await taskRow(db, id)).error as Record<string, unknown>;
+    expect(error).toMatchObject({ type: 'undecodable_checkpoint' });
+    expect(JSON.stringify(error)).not.toContain('9007199254740992');
+    expect(await fxSummary(fx, id)).toEqual({});
+  });
+});
+
 test.describe('python sdk: StepError retryability', () => {
   test('a NonRetryable a replay could not raise again stays non-retryable as a StepError', { timeout: 60_000 }, async ({ db, fx, python }) => {
     await python.worker(WORKER);

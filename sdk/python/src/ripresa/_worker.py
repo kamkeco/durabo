@@ -75,6 +75,7 @@ from ._sql import (
 )  # fmt: skip
 from ._task import Task
 from ._transaction import EngineDatabase, engine_database
+from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
 
 if TYPE_CHECKING:
@@ -1100,7 +1101,7 @@ async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -
     work = begin(run.lease, None)
     try:
         try:
-            payload = decode(raw, task.payload_type, "payload")
+            payload = _payload(raw, task.payload_type)
         except CodecError as exc:
             await run.undecodable("payload", exc)
         return run.returning(await task.fn(ctx, payload))
@@ -1116,7 +1117,7 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
     work = begin(run.lease, None)
     try:
         try:
-            payload = decode(raw, task.payload_type, "payload")
+            payload = _payload(raw, task.payload_type)
         except CodecError as exc:
             ctx.undecodable_payload(exc)
         return run.returning(task.fn(ctx, payload))
@@ -1125,6 +1126,15 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
         raise
     finally:
         run.lease.end(work)
+
+
+def _payload(raw: Any, tp: Any) -> Any:
+    """The payload, decoded exactly or not at all: a stored value outside the profile (an integer
+    beyond 2^53 - 1, too deep a nesting) is undecodable before user code sees it (PYA-B2)."""
+    problem = profile_problem(raw, "payload")
+    if problem is not None:
+        raise CodecError(problem)
+    return decode(raw, tp, "payload")
 
 
 def _create(lease: Lease, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:

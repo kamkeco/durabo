@@ -322,6 +322,33 @@ async def checkpoint_corrupt(ctx: Context, p: dict[str, Any]) -> str:
         return f"caught {type(exc).__name__}"
 
 
+@app.task("stored_child_task", queue="flow")
+async def stored_child_task(ctx: Context, p: dict[str, Any]) -> dict[str, int]:
+    return {"n": 1}
+
+
+@app.task("stored_corrupt", queue="flow")
+async def stored_corrupt(ctx: Context, p: dict[str, Any]) -> str:
+    """A durable call of the kind the test corrupts (``p["kind"]``: step, sleep, receive or child),
+    its effect, then a receive of "go" that holds the run while the test corrupts what the call
+    stored (its checkpoint, or the child's row its wait recorded) and sends "go". The replay must
+    quarantine the task (undecodable_checkpoint) before the handler sees the value: no effect after
+    the call in that attempt (Astra's audit, PYA-B2)."""
+    kind = p["kind"]
+    if kind == "step":
+        await ctx.step("saved", lambda: 1, returns=Any)
+    elif kind == "sleep":
+        await ctx.sleep(0.05, name="saved")
+    elif kind == "receive":
+        await ctx.receive("first", returns=Any)
+    else:
+        await ctx.wait_all([await ctx.spawn(stored_child_task, {})])
+    fx(ctx, "saw", "done", fenced=False)
+    await ctx.receive("go")
+    fx(ctx, "after", "done", fenced=False)
+    return "done"
+
+
 @app.task("sleep_elapsed", queue="flow")
 async def sleep_elapsed(ctx: Context, p: dict[str, Any]) -> int:
     """Sleeps. Claimed again before its wake time (the test makes it due early), it holds past that

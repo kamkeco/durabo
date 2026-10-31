@@ -78,6 +78,7 @@ from ._sql import (
 )
 from ._stepfail import survived
 from ._transaction import EngineDatabase
+from ._waits import stored_problem
 from ._work import current, untracked
 
 wlog = log.getChild("worker")
@@ -390,6 +391,11 @@ class Run:
         found = self._checkpoints.pop(seq, None)  # replayed once: keep only the unreplayed page
         if found is not None and (found.kind != kind or found.name != name):
             await self.diverged(seq, kind, name, {"kind": found.kind, "name": found.name})
+        # Read defensively before anything of it reaches user code: exactly the engine's form for its
+        # kind, in the value profile, or the task is quarantined (section 6, item 14; PYA-B2).
+        problem = None if found is None else stored_problem(found.kind, found.value)
+        if problem is not None:
+            await self.undecodable(f"checkpoint {seq} ({kind} {name!r})", CodecError(problem))
         return found
 
     async def returned(self) -> None:

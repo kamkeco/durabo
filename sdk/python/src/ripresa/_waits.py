@@ -7,15 +7,28 @@ checkpoints of their kinds, decoded strictly: anything but exactly the engine's 
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, TypeVar, cast
 
-from ._codec import JSON, decode, encode
+from ._codec import JSON, decode, encode, parse_datetime
 from ._errors import ValueProfileError
-from ._profile import MAX_BATCH, MAX_JSON_BYTES, RetryPolicy, check_int, check_json, check_name, check_text
+from ._profile import (
+    EPOCH,
+    LAST,
+    MAX_BATCH,
+    MAX_ERROR_BYTES,
+    MAX_JSON_BYTES,
+    RetryPolicy,
+    check_int,
+    check_json,
+    check_name,
+    check_text,
+    json_size,
+)
 from ._sql import enqueue_options
 
 if TYPE_CHECKING:
@@ -311,3 +324,80 @@ def _error_object(value: object) -> bool:
         return False
     error = cast("dict[str, object]", value)
     return isinstance(error.get("type"), str) and isinstance(error.get("message"), str)
+
+
+# -- stored values, read defensively (Astra's audit, PYA-B2) ---------------------------------------
+
+_SQLSTATE = re.compile(r"[0-9A-Z]{5}")
+_NOT_ENVELOPE = 'not a step envelope: exactly one member, {"ok": value} or {"error": error object}'
+
+
+def profile_problem(value: JSON, what: str) -> str | None:
+    """Why a stored JSON value isn't one value of the profile (core contract, section 4: 64 nested
+    containers, every number finite and within ±(2^53-1), strings and keys without NUL or lone
+    surrogates, at most 1 MiB as jsonb text), in words that quote nothing of it; None when it is."""
+    try:
+        check_json(what, value)
+    except ValueProfileError as exc:
+        return str(exc)
+    return None
+
+
+def error_problem(error: JSON) -> str | None:
+    """Why a stored error isn't the profile's error object: a JSON object with ``type`` and
+    ``message`` strings, at most 64 KiB as jsonb text, and a five-character SQLSTATE of digits and
+    capital letters when it carries one (a database error's record); None when it is."""
+    if not _error_object(error):
+        return "not an error object: a JSON object with type and message strings"
+    found = cast("dict[str, JSON]", error)
+    if json_size(found) > MAX_ERROR_BYTES:
+        return f"an error object of more than {MAX_ERROR_BYTES} bytes"
+    code = found.get("sqlstate")
+    if ("sqlstate" in found or found.get("type") == "DatabaseError") and not (
+        isinstance(code, str) and _SQLSTATE.fullmatch(code)
+    ):
+        return "an error object whose sqlstate isn't five digits or capital letters"
+    return None
+
+
+def stored_problem(kind: str, value: JSON) -> str | None:
+    """Why a stored checkpoint isn't exactly the engine's form for its kind, before anything of it
+    reaches user code; None when it is. Every kind is one value of the profile, the envelope counted
+    as a level; a step's or a transaction's value has exactly one member, ``ok`` or ``error`` (an
+    error object); a sleep's is ``wake_at`` alone, an ISO 8601 time with an offset from 1970-01-01
+    to 9999-12-31. E06's kinds are held to their schemas where they are replayed (rules 3 and 7)."""
+    problem = profile_problem(value, "checkpoint")
+    if problem is not None:
+        return problem
+    if kind in ("step", "transaction"):
+        if not isinstance(value, dict) or len(cast("dict[str, JSON]", value)) != 1:
+            return _NOT_ENVELOPE
+        envelope = cast("dict[str, JSON]", value)
+        if "ok" in envelope:
+            return None
+        return error_problem(envelope["error"]) if "error" in envelope else _NOT_ENVELOPE
+    if kind == "sleep":
+        found = _exactly(value, frozenset({"wake_at"}))
+        raw = found["wake_at"] if found is not None else None
+        if not isinstance(raw, str):
+            return 'not {"wake_at": an ISO 8601 time with an offset}, alone'
+        try:
+            wake = parse_datetime(raw)
+        except ValueError:
+            return "wake_at isn't an ISO 8601 time"
+        if wake.utcoffset() is None:
+            return "wake_at has no offset"
+        if not EPOCH <= wake <= LAST:
+            return "wake_at is outside 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z"
+    return None
+
+
+def row_problem(row: Mapping[str, Any]) -> str | None:
+    """Why a child's row of a wait (``wait_results``) can't be read: its result or error outside the
+    profile, or an error that isn't an error object; None when it can (E06 rule 7)."""
+    for key in ("result", "error"):
+        problem = profile_problem(row.get(key), f"a child's {key}")
+        if problem is not None:
+            return problem
+    error = row.get("error")
+    return None if error is None else error_problem(error)

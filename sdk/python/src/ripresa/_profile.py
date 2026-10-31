@@ -43,6 +43,7 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LAST = datetime(9999, 12, 31, tzinfo=timezone.utc)  # inclusive: every time zone still shows year 9999
+EPOCH, LAST = _EPOCH, _LAST  # the profile's timestamp range, for values read back (stored_problem)
 MAX_BATCH = 1000  # enqueue_many items, renew leases, claim limit and capabilities
 
 
