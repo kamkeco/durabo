@@ -25,7 +25,7 @@ Run Ripresa without writing SQL: a CLI for migrations, diagnosis and administrat
   - `doctor`, which checks the PostgreSQL version, privileges, schema version, pooler mode, whether LISTEN works, worker health, retention settings, stranded versions and quarantined tasks;
   - `status`, `queues`, `schedules` and `workers`;
   - `tasks`: list, search by idempotency key, inspect, explain, and cancel, retry or rerun, one at a time or by filter;
-  - `versions`, for the inventory and draining, and `replay` ([E11](E11-changing-workflow-code.md));
+  - `versions`, for the inventory and draining, and `export`, which writes recorded histories for each SDK's replay ([E11](E11-changing-workflow-code.md): replay runs the application's own handler code, so it lives in each SDK, not in the CLI);
   - `ui`.
 - **UI pages:**
   - an overview of queues, throughput, backlog, failures and quarantine;

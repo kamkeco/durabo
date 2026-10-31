@@ -1,10 +1,10 @@
-// The engine's SQL files that `migrate` installs: RIPRESA_SQL_DIR when set (as the SDKs read it),
-// else the files build.mjs embedded in the bundle, else, running from source, the repository's
-// sql/ripresa. The SDK's migrate reads a directory, so embedded files are written to a temporary
-// one for the length of the install.
+// What `migrate` carries: the engine's SQL files, which install it into an empty database, and the
+// migration bundle (sql/migrations/bundle.json), whose text E17's loop hands the engine as is. The
+// files: RIPRESA_SQL_DIR when set (as the SDKs read it), else those build.mjs embedded in the
+// executable, else, running from source, the repository's sql/ripresa. The bundle: RIPRESA_BUNDLE
+// (a file) when set, else the embedded text, else the repository's.
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { engineFiles, sourceHash, sqlDir } from 'ripresa/admin';
@@ -12,6 +12,7 @@ import { engineFiles, sourceHash, sqlDir } from 'ripresa/admin';
 import { usage } from './errors.ts';
 
 declare const __RIPRESA_ENGINE_SQL__: ReadonlyArray<{ name: string; text: string }> | undefined;
+declare const __RIPRESA_BUNDLE__: string | undefined;
 
 export interface EngineSql {
   readonly files: ReadonlyArray<{ readonly name: string; readonly text: string }>;
@@ -52,15 +53,24 @@ export function engineSql(): EngineSql {
   return cached;
 }
 
-/** Runs `fn` with a directory holding the engine's files. */
-export async function withSqlDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
-  const sql = engineSql();
-  if (sql.dir !== undefined) return fn(sql.dir);
-  const dir = mkdtempSync(join(tmpdir(), 'ripresa-sql-'));
-  try {
-    for (const file of sql.files) writeFileSync(join(dir, file.name), file.text);
-    return await fn(dir);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+export interface EngineBundle {
+  /** The bundle file's text, byte for byte: the engine checks it, the CLI never parses it. */
+  readonly text: string;
+  /** Where it comes from, for messages. */
+  readonly origin: string;
+}
+
+export function engineBundle(): EngineBundle {
+  const env = process.env.RIPRESA_BUNDLE;
+  if (env) {
+    try {
+      return { text: readFileSync(env, 'utf8'), origin: `RIPRESA_BUNDLE (${env})` };
+    } catch (err) {
+      throw usage(`RIPRESA_BUNDLE (${env}) can't be read: ${err instanceof Error ? err.message : String(err)}`,
+        'point RIPRESA_BUNDLE at a migration bundle file, or unset it to use the bundle this CLI carries');
+    }
   }
+  if (typeof __RIPRESA_BUNDLE__ === 'string') return { text: __RIPRESA_BUNDLE__, origin: 'this CLI' };
+  const file = join(engineSql().dir ?? sqlDir(), '..', 'migrations', 'bundle.json');
+  return { text: readFileSync(file, 'utf8'), origin: file };
 }
