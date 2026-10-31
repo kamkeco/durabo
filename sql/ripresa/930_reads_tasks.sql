@@ -28,7 +28,10 @@ as $$ select 10000 $$;
 -- state in turn may read an equal share of what the states before it left (so each gets at least
 -- p_budget / 9, and one behind small states gets what they didn't need), the bounded states first
 -- and ready last, so the backlog gets what's left. A count stops at p_cap or at its share, and
--- capped says it stopped: one more entry than the count tells. No index leads the running set by
+-- capped says it stopped: one more entry than the count tells, which is on top of the budget, as
+-- the contract's rule has it, so what a state leaves the others is the budget less what the
+-- states before it counted (CLI review 2, N6: taking that entry out of the later shares left seven
+-- of nine states over the cap 1,110 each). No index leads the running set by
 -- queue, so a queue's running tasks are counted among the running set's first entries, as many as
 -- the share: capped when there are more. read is the entries a count read, that one included.
 -- Without p_running, running isn't counted (list_queues reads the running set once a page) and
@@ -55,6 +58,7 @@ declare
   v_left int := greatest(p_budget, 0);
   v_todo int := case when p_running then 9 else 8 end;
   v_state text;
+  v_share int;
   v_limit int;
   v_n int;
   v_scan int;
@@ -65,7 +69,8 @@ begin
     j := v_order[i];
     v_state := v_states[j];
     continue when v_state = 'running' and not p_running;
-    v_limit := least(p_cap, v_left / v_todo) + 1;
+    v_share := v_left / v_todo;
+    v_limit := least(p_cap, v_share) + 1;
     v_todo := v_todo - 1;
     v_scan := null;
     -- No OR on p_queue anywhere: a generic plan of one couldn't use the queue as an index condition.
@@ -81,7 +86,7 @@ begin
         select 1 from ripresa.tasks as t where t.state = 'running' limit v_limit) as x;
     elsif v_state = 'running' then
       select count(*) filter (where x.queue = p_queue), count(*) into v_n, v_scan from (
-        select t.queue from ripresa.tasks as t where t.state = 'running' limit least(v_left / (v_todo + 1), 2147483646) + 1) as x;
+        select t.queue from ripresa.tasks as t where t.state = 'running' limit least(v_share, 2147483646) + 1) as x;
     elsif v_state = 'finished' and p_queue is null then
       select count(*) into v_n from (
         select 1 from ripresa.tasks as t
@@ -111,10 +116,11 @@ begin
       v_read[j] := v_n;
     else
       v_counts[j] := least(v_n, p_cap);
-      v_capped[j] := v_n > p_cap or v_scan > v_left / (v_todo + 1);
+      v_capped[j] := v_n > p_cap or v_scan > v_share;
       v_read[j] := v_scan;
     end if;
-    v_left := greatest(v_left - v_read[j], 0);
+    -- Less the entry past the share or the cap, which only told the count it has more.
+    v_left := greatest(v_left - least(v_read[j], case when v_scan is null then v_limit - 1 else v_share end), 0);
   end loop;
   for j in 1 .. 9 loop
     continue when j = 3 and not p_running;
@@ -128,7 +134,8 @@ end $$;
 
 -- How many tasks are in each state, in one queue or in all, counting at most p_cap (1 to 10,000)
 -- of each, within the call's budget (ripresa.cli_counts shares it: every state is counted to at
--- least 1,111); capped is true when the count stopped and there are more. finished counts
+-- least 1,111, plus the entry that tells it has more); capped is true when the count stopped and
+-- there are more. finished counts
 -- succeeded, failed and cancelled tasks together, as tasks_finished holds them; failed and
 -- cancelled are also counted alone.
 create function ripresa_v1.task_counts(p_queue text default null, p_cap int default 10000)

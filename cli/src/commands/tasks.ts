@@ -38,7 +38,7 @@ const ADMIN_FLAGS: readonly FlagSpec[] = [
 
 const ORDER = [
   'Order: without --state, newest first (ids are UUIDv7); ready tasks in claim order; running ones by id;',
-  'succeeded ones by queue, most recently finished first; any other state by queue, newest first.',
+  'succeeded ones by queue descending, most recently finished first; any other state by queue descending, newest first.',
   'A page reads at most 10,000 index entries: a filter the index can\'t apply (a --task without a --queue,',
   'a --queue without a --state...) can end a page early with a cursor to go on from.',
 ].join('\n');
