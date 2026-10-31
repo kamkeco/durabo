@@ -13,7 +13,7 @@ Documentation that teaches the failure model before the happy path, and links ev
 
 ## Scope
 
-- **A documentation site** with tutorials for Python and TypeScript, concepts, how-to guides, API references generated from the code, and the SQL protocol reference.
+- **A documentation site** with tutorials for Python (TypeScript's come with 1.1), concepts, how-to guides, API references generated from the code, and the SQL protocol reference.
 - **A failure-model page:** every guarantee and every non-guarantee, with measured behaviour and a link to the workbench test that proves it.
 - **Guides:**
   - transactional outbox, approval with a timeout, fan-out and fan-in, and sagas with compensation;
