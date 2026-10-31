@@ -84,6 +84,103 @@ test('queues created at once take distinct shards, even once a rolled-back assig
   ).toEqual({ n: 0 });
 });
 
+test('assignments at SERIALIZABLE go by the turn alone: 30 pairs that each assign a new name at once all commit, a shard a name, and a turn on a held key takes the next free shard (section 1)', async ({ db }) => {
+  const [s1, s2, s3] = [await db.session(), await db.session(), await db.session()];
+  const failed: string[] = [];
+  // Runs one statement of a transaction; false, with the failure noted, once one has failed.
+  const step = async (s: typeof s1, tag: string, text: string, params: unknown[] = []) => {
+    try {
+      await s.query(text, params);
+      return true;
+    } catch (err) {
+      failed.push(`${tag}: ${(err as { code?: string }).code ?? String(err)}`);
+      await s.query('rollback');
+      return false;
+    }
+  };
+  // A pair: both transactions open at SERIALIZABLE, each assigns a new name (put_queue, or
+  // queue_channels, a worker's first call), then both commit. When each read the 63 latest
+  // assignments, it read the other's row, and one of the two failed with 40001 every time.
+  for (let i = 0; i < 30; i++) {
+    const assign = i % 2 === 0 ? 'select * from ripresa_v1.put_queue($1)' : 'select * from ripresa_v1.queue_channels(array[$1])';
+    await s1.query('begin isolation level serializable');
+    await s2.query('begin isolation level serializable');
+    const ok1 = await step(s1, `pair ${i} a`, assign, [`ser-a${i}`]);
+    const ok2 = await step(s2, `pair ${i} b`, assign, [`ser-b${i}`]);
+    if (ok1) await step(s1, `pair ${i} a commit`, 'commit');
+    if (ok2) await step(s2, `pair ${i} b commit`, 'commit');
+  }
+  expect(failed).toEqual([]);
+  // Each name has one row and one shard, and no two share one: the turns ran 1 to 60.
+  const pairs = await db.query<{ queue: string; shard: number }>(`select queue, shard from ripresa.wake_queue_shards where queue like 'ser-%'`);
+  expect(pairs).toHaveLength(60);
+  expect(new Set(pairs.map((r) => r.shard)).size).toBe(60);
+
+  // 63 turns rolled back between two assignments at once bring the second's turn round to the
+  // first's shard, whose assignment key the first holds: the second takes the next shard.
+  await s1.query('begin isolation level serializable');
+  expect(await step(s1, 'x', 'select * from ripresa_v1.put_queue($1)', ['ser-x'])).toBe(true);
+  await s3.query('begin');
+  await s3.query('select * from ripresa_v1.queue_channels($1)', [names(63, 'gone')]);
+  await s3.query('rollback');
+  await s2.query('begin isolation level serializable');
+  expect(await step(s2, 'y', 'select * from ripresa_v1.put_queue($1)', ['ser-y'])).toBe(true);
+  expect(await step(s1, 'x commit', 'commit')).toBe(true);
+  expect(await step(s2, 'y commit', 'commit')).toBe(true);
+  const xy = await db.query<{ queue: string; shard: number; turn: string }>(
+    `select queue, shard, turn from ripresa.wake_queue_shards where queue in ('ser-x', 'ser-y') order by turn`,
+  );
+  const [x, y] = xy.map((r) => ({ shard: r.shard, turn: Number(r.turn) }));
+  expect(x?.shard).toBe(((x?.turn ?? 0) - 1) % 64);
+  expect((y?.turn ?? 0) - (x?.turn ?? 0)).toBe(64);
+  expect(y?.shard).toBe(((x?.shard ?? 0) + 1) % 64);
+  expect(failed).toEqual([]);
+});
+
+test('A2: an assignment that finds every candidate key held takes its first candidate without waiting, so two at once share a shard while 62 are free, and keep it after the key holder rolls back (section 1)', async ({ db }) => {
+  const [a, b, c, e] = [await db.session(), await db.session(), await db.session(), await db.session()];
+  const assign = (s: typeof a, queues: string[]) =>
+    s.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [queues]);
+  const keysOf = async (s: typeof a) =>
+    (
+      await s.query<{ n: number }>(
+        `select count(*)::int as n from pg_locks
+          where pid = pg_backend_pid() and locktype = 'advisory' and granted
+            and classid::bigint = ripresa.lock_space() and objid::bigint between 1200 and 1263`,
+      )
+    ).rows[0]?.n;
+  // Astra's case (review 5, A2): 'seed' commits on shard 0 at turn 1. A transaction assigning 1,000
+  // names holds all 64 assignment keys; 87 names rolled back bring the turns to 1,089, whose shard
+  // is seed's.
+  await assign(e, ['seed']);
+  await a.query('begin');
+  await assign(a, names(1000, 'bulk'));
+  expect(await keysOf(a)).toBe(64);
+  await e.query('begin');
+  await assign(e, names(87, 'burn'));
+  await e.query('rollback');
+  // b and c each find every candidate's key held, and take their first candidate, shard 1: b's turn
+  // is on seed's shard, so its first is the next, and c's turn is on shard 1. A lock_timeout turns
+  // any wait for a key into an error: nothing waits.
+  for (const s of [b, c]) {
+    await s.query('begin');
+    await s.query(`set local lock_timeout = '2s'`);
+  }
+  expect((await assign(b, ['b'])).rows).toEqual([{ queue: 'b', channel: 'ripresa_wake_1' }]);
+  expect((await assign(c, ['c'])).rows).toEqual([{ queue: 'c', channel: 'ripresa_wake_1' }]);
+  expect(await keysOf(b)).toBe(0);
+  // The key holder rolls back, and both commit: three names on two shards, 62 free. A shared shard
+  // costs latency, never a wake-up, so neither failed nor retried.
+  await a.query('rollback');
+  await b.query('commit');
+  await c.query('commit');
+  expect(await db.query('select queue, shard, turn::int as turn from ripresa.wake_queue_shards order by turn')).toEqual([
+    { queue: 'seed', shard: 0, turn: 1 },
+    { queue: 'b', shard: 1, turn: 1089 },
+    { queue: 'c', shard: 1, turn: 1090 },
+  ]);
+});
+
 test('two queue_channels calls at once that name the same new queues in opposite orders never deadlock, and each answers in its request order (review 4, F5)', async ({ db }) => {
   const [s1, s2] = [await db.session(), await db.session()];
   const channels = (s: typeof s1, queues: string[]) =>
