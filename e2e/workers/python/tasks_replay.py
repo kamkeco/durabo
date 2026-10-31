@@ -73,6 +73,36 @@ async def nested_durable(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+_BAD_TIMEOUTS: list[Any] = [-1, 0, float("nan"), float("inf"), True, "1"]
+
+
+@app.task("bad_timeouts", queue="flow")
+async def bad_timeouts(ctx: Context, p: dict[str, Any]) -> list[str]:
+    """A step's and a transaction's timeout that isn't a positive finite number of seconds is refused
+    at the call, before it takes a number, so the step after takes seq 0 (Astra's audit, PYA-S2)."""
+    out = [_refused(functools.partial(ctx.step, "x", lambda: 1, timeout=t)) for t in _BAD_TIMEOUTS]
+    out += [_refused(functools.partial(ctx.transaction, "t", lambda c: 1, timeout=t)) for t in _BAD_TIMEOUTS]
+    await ctx.step("after", lambda: "after")
+    return out
+
+
+@app.task("bad_timeouts_sync", queue="flow")
+def bad_timeouts_sync(ctx: SyncContext, p: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for kind in ("step", "transaction"):
+        for t in _BAD_TIMEOUTS:
+            try:
+                if kind == "step":
+                    ctx.step("x", lambda: 1, timeout=t)
+                else:
+                    ctx.transaction("t", lambda c: 1, timeout=t)
+                out.append("took a number")
+            except ripresa.ValueProfileError as exc:
+                out.append(f"ValueProfileError({exc.field})")
+    ctx.step("after", lambda: "after")
+    return out
+
+
 @app.task("nested_durable_sync", queue="flow")
 def nested_durable_sync(ctx: SyncContext, p: dict[str, Any]) -> dict[str, str]:
     out = {"sync": ctx.step("outer_sync", lambda: _refused(lambda: ctx.step("inner", lambda: 1)))}

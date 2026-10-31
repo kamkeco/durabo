@@ -58,6 +58,18 @@ test.describe('python sdk: replay', () => {
     expect((await taskRow(db, sync)).result).toEqual({ sync: inside('ctx.step', 'outer_sync'), reserved: 'ValueProfileError(step name)', next: 'ran' });
     expect((await checkpoints(db, sync)).map((c) => `${c.seq} ${c.name}`)).toEqual(['0 outer_sync', '1 next']);
   });
+
+  // Astra's audit, PYA-S2: a step took a number with a negative, zero, NaN, infinite, boolean or
+  // string timeout (a transaction already refused them); both are refused at the call, on both facades.
+  test('a step or transaction timeout that is not a positive finite number of seconds is refused before taking a number', { timeout: 60_000 }, async ({ db, python }) => {
+    await python.worker(WORKER);
+    for (const task of ['bad_timeouts', 'bad_timeouts_sync']) {
+      const id = await enqueue(db, 'flow', task, {});
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      expect((await taskRow(db, id)).result).toEqual(Array(12).fill('ValueProfileError(timeout)'));
+      expect((await checkpoints(db, id)).map((c) => `${c.seq} ${c.name}`)).toEqual(['0 after']);
+    }
+  });
 });
 
 test.describe('python sdk: ctx.race', () => {

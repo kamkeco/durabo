@@ -198,7 +198,12 @@ class _Base:
                 " handler, and a replay returns the step's checkpoint without running its function"
             )
 
-    def _step_args(self, name: str, max_attempts: int, reconcile: object = None, what: str = "step") -> None:
+    def _step_args(
+        self, name: str, max_attempts: int, reconcile: object = None, what: str = "step", timeout: object = None
+    ) -> None:
+        """A step's or a transaction's arguments, checked before it takes a sequence number, so a
+        refused call takes none: its name, ``max_attempts``, ``reconcile`` and ``timeout``, a positive
+        finite number of seconds (not a bool) or None (Astra's audit, PYA-S2)."""
         self._outside_step(f"ctx.{what}")
         check_text(f"{what} name", name, 255)
         if name.startswith(RESERVED_PREFIX):
@@ -206,17 +211,17 @@ class _Base:
         check_int("max_attempts", max_attempts, 1, 1000)
         if reconcile is not None and not callable(reconcile):
             raise ValueProfileError("reconcile", "must be a function")
-
-    def _transaction_args(
-        self, name: str, max_attempts: int, connection: object, cls: type, isolation: object, timeout: object
-    ) -> IsolationLevel:
-        self._step_args(name, max_attempts, what="transaction")
-        if connection is not None and not isinstance(connection, cls):
-            raise TypeError(f"ctx.transaction: connection must be a {cls.__module__}.{cls.__qualname__}")
         if timeout is not None and (
             isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf")
         ):
             raise ValueProfileError("timeout", "must be a positive number of seconds, or None for none")
+
+    def _transaction_args(
+        self, name: str, max_attempts: int, connection: object, cls: type, isolation: object, timeout: object
+    ) -> IsolationLevel:
+        self._step_args(name, max_attempts, what="transaction", timeout=timeout)
+        if connection is not None and not isinstance(connection, cls):
+            raise TypeError(f"ctx.transaction: connection must be a {cls.__module__}.{cls.__qualname__}")
         return isolation_level(isolation)
 
     async def _started(self, seq: int, name: str) -> bool:
@@ -459,7 +464,7 @@ class Context(_Base):
         The call itself checks its arguments and takes the step's sequence number, in program
         order; the coroutine it returns runs the step when awaited (or scheduled as a task).
         """
-        self._step_args(name, max_attempts, reconcile)
+        self._step_args(name, max_attempts, reconcile, timeout=timeout)
         seq = self._run.reserve(1 if reconcile is None else 2)
         return self._run.register(
             self._step(seq, name, fn, max_attempts, retry, timeout, returns, reconcile), seq, f"step {name!r}"
@@ -1011,7 +1016,7 @@ class SyncContext(_Base):
         """Runs ``fn`` once and checkpoints its result; replays return the checkpoint. See
         ``Context.step``, ``reconcile`` included. ``fn`` must be synchronous; with ``timeout`` it
         runs in a helper thread that is abandoned (not killed) when it times out."""
-        self._step_args(name, max_attempts, reconcile)
+        self._step_args(name, max_attempts, reconcile, timeout=timeout)
         run = self._run
         seq = run.reserve(1 if reconcile is None else 2)
         found = self._call(run.lookup(seq, "step", name))
