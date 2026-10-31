@@ -194,7 +194,11 @@ test.describe('flow decisions and snapshots', () => {
       await admin.query(`begin isolation level ${levelB}`);
       await admin.putQueue(queue, { max_running: 1 });
       // While the lowering runs, a worker's free returns its slot as a token: it can't see the debt.
+      // At READ COMMITTED whatever the database's default (RIPRESA_E2E_ISOLATION): under
+      // SERIALIZABLE, SSI may abort this free or the lowering instead, which proves nothing here.
+      await worker.query('begin isolation level read committed');
       expect(await worker.complete(lease(held[0] as Claimed))).toBe('ok');
+      await worker.query('commit');
       const { first, result } = await staleThenRetried(
         a,
         levelA,
