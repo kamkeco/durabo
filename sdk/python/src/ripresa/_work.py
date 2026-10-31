@@ -49,8 +49,9 @@ def untracked() -> Generator[None, None, None]:
     Never use it for the attempt's own work. What starts inside isn't tracked: it isn't aborted when
     the attempt ends, the attempt's outcome doesn't wait for it, and the lease-deadline exit doesn't
     fence it, so it can outlive the lease and act beside another worker's attempt of the same task.
-    It changes nothing else: the code inside is still the handler's, and its durable calls are the
-    handler's. Works in async and sync code; outside a worker it does nothing.
+    It changes nothing else: the code inside is still the handler's, and so are the durable calls it
+    makes itself; never make one from a task or job started inside the block. Works in async and
+    sync code; outside a worker it does nothing.
 
     ``with ripresa.untracked(): client = await Client.connect(...)``
     """

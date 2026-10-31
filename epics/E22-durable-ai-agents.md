@@ -21,7 +21,7 @@ A first-rate backend for durable AI agents: cached model and tool calls, long co
 - **Human approval** as a message wait with a recorded timeout ([E06](E06-durable-waits-and-child-workflows.md)), with approve and reject actions in the UI.
 - **Integrations:**
   - a Pydantic AI durable-execution backend for Python;
-  - one agent framework for TypeScript: the Vercel AI SDK or the OpenAI Agents SDK;
+  - one agent framework for TypeScript, the Vercel AI SDK or the OpenAI Agents SDK, in 1.1 with E13;
   - step names that accept any text, so frameworks never hit a character-set error.
 
   Publishing the integration packages is public, so it waits for Duy.

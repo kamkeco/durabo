@@ -114,12 +114,41 @@ begin
   end loop;
 end $$;
 
+-- The backstop migrate_begin arms (review S2): at the COMMIT or PREPARE TRANSACTION that ends a
+-- step's transaction, its marker must be used up, by migrate_done. Format 1 refuses a statement
+-- that ends its transaction (migration_tx_control); this fails any early COMMIT whatever the parser
+-- missed, so the statement's effect never commits without its report. It costs migrate_begin one
+-- update of a one-row table (a HOT update) and this call at COMMIT. SET CONSTRAINTS ALL IMMEDIATE
+-- in a statement runs it early too, and fails there: a statement names its constraints instead.
+create function ripresa.migration_begun_check() returns trigger
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_marker text := coalesce(current_setting('ripresa.step', true), '');
+begin
+  if v_marker <> '' then
+    raise exception using errcode = '2D000', message = format(
+      'migrations: migration %s step %s: its transaction is ending before migrate_done reported the step, so it fails and '
+      'its statement''s effect is rolled back: a tx, batch or check step''s statement must not end its transaction (COMMIT, '
+      'END, PREPARE TRANSACTION, or SET CONSTRAINTS ALL IMMEDIATE, which runs this check early), and the client commits '
+      'only after migrate_done', substring(v_marker from '^([0-9]+)\.'), substring(v_marker from '\.([0-9]+)$'));
+  end if;
+  return null;
+end $$;
+
+create constraint trigger migration_begun_commit
+after update on ripresa.migration_begun
+deferrable initially deferred
+for each row execute function ripresa.migration_begun_check();
+
 -- The first statement of a tx, batch or check step's transaction, right after BEGIN (review R3):
 -- marks the transaction as that step's with a transaction-local setting, ripresa.step =
 -- '<version>.<step>', which ends with the transaction. migrate_done records such a step only
 -- where the marker names it: so a report in any other transaction (after a ROLLBACK, say, or in
 -- autocommit) is refused, and a report in the step's own transaction never is, whatever messages
--- the client sends it in. Each run of a batch step begins again. Returns begun.
+-- the client sends it in. And it arms the backstop above, so the transaction can't commit before
+-- the report (review S2). Each run of a batch step begins again. Returns begun.
 create function ripresa.migrate_begin(p_version int, p_step int) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -136,6 +165,7 @@ begin
       p_version, p_step);
   end if;
   perform set_config('ripresa.step', format('%s.%s', p_version, p_step), true);
+  update ripresa.migration_begun as b set version = p_version, step = p_step where b.one;
   return 'begun';
 end $$;
 

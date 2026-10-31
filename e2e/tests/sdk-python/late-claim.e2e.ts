@@ -42,9 +42,18 @@ test.describe('python sdk: late claims', () => {
       const b = await python.worker(ARGS, { name: 'worker-b' });
       await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
       proxy.pass();
-      await a.waitForLine(new RegExp(`task ${id}: attempt 1 abandoned after losing its lease: .* dropped without running it`), { timeoutMs: 15_000 });
+      // A ends the attempt one of two ways, both before any user code: the half-lease check drops
+      // the claim, or the local deadline's abort (or a renewal answering lost) gets there first,
+      // before the handler's first line could run that check. What matters is the ledger below.
+      await a.waitForLine(
+        new RegExp(`task ${id}: attempt 1 abandoned after losing its lease: .*(dropped without running it|the lease is lost \\((deadline|lost)\\))`),
+        { timeoutMs: 15_000 },
+      );
 
-      expect((await taskEffects(fx, id)).map((e) => `${e.phase}@${e.attempt}/${e.pid}`)).toEqual([`start@2/${b.pid}`]);
+      // No user code ran in A: the handler records `start` as its first line, and only B's is there.
+      const effects = await taskEffects(fx, id);
+      expect(effects.filter((e) => e.pid === a.pid)).toEqual([]);
+      expect(effects.map((e) => `${e.phase}@${e.attempt}/${e.pid}`)).toEqual([`start@2/${b.pid}`]);
       expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', result: 2, failures: 1 });
       expect(a.running).toBe(true);
     });

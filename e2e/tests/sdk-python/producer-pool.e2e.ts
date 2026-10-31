@@ -33,13 +33,12 @@ test.describe('python sdk: long-lived objects a handler starts', () => {
     expect(pool?.pool_tasks).toBeGreaterThan(0);
     expect(pool?.still_running).toBe(pool?.pool_tasks);
     expect((lines.find((line) => 'terminated' in line)?.terminated as number[]).length).toBeGreaterThan(0);
-    // The first call on each dead connection fails (psycopg_pool hands out what it holds); the pool
-    // then connects again, so a later try succeeds well before any PoolTimeout.
+    // psycopg_pool hands out what it holds, dead or not. A connection the server ended while it was
+    // idle is found so before the call is sent, without a round trip, and the call goes to another
+    // (the stale-connection decision, round 8): each handler's first enqueue succeeds. Before, the
+    // first call on each dead connection failed with AdminShutdown and the handler had to try again.
     expect(after).toMatchObject({ states: ['succeeded', 'succeeded'], errors: [null, null] });
-    for (const result of after?.results ?? []) {
-      expect(result?.tries).not.toBeNull();
-      expect(result?.errors).not.toContain('PoolTimeout');
-    }
+    expect(after?.results.map((r) => [r?.tries, r?.errors])).toEqual([[1, []], [1, []]]);
     expect(lines.find((line) => 'stop' in line)?.stop).toBe('returned');
     expect(lines.find((line) => 'close' in line)?.close).toBe('returned');
     expect(run.code).toBe(0);

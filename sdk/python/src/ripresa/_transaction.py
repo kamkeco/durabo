@@ -299,7 +299,8 @@ async def guarded(
     A cancellation of the calling code (the handler's own ``asyncio.timeout``, say) reaches it at
     once while the step's function runs or before, as it would in the calling task; once the try's
     checkpoint call is sent, it waits until the transaction's outcome is known, then is delivered
-    in place of the step's result or failure (core contract, section 6, item 19 (c))."""
+    in place of the step's result or failure. Either way the attempt is spent (core contract,
+    section 6, item 19 (c))."""
     phase = _Phase()
     inner = asyncio.ensure_future(transact(run, seq, name, fn, connection, level, phase))
     adopt(inner, run.lease, current())  # a piece of the attempt, whatever the task factory is
@@ -311,6 +312,8 @@ async def guarded(
             break
         except asyncio.CancelledError as exc:
             if inner.cancelled():
+                if cancelled is not None:  # it reached the step's function, before its checkpoint call
+                    run.cancelled(seq, f"transaction {name!r}", " while its function ran")
                 raise
             cancelled = exc
             if not phase.writing:

@@ -13,8 +13,8 @@
 //   - I7's checks that hold only while no limit was set after the running tasks' claims, or only
 //     between a free and the next claim (invariants.md, I7);
 // I2r, I3 and I8w are E06's, checked against main's E06 (merged in 7e510b7), and skipped (requires)
-// on an engine without its tables. Columns that only a later engine has (written_by, reset_epoch)
-// are read through to_jsonb, so every query also runs on the core engine.
+// on an engine without its tables. Columns that only a later engine has (written_by, reset_epoch,
+// E17's expire_at) are read through to_jsonb, so every query also runs on the core engine.
 // Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
 // lock, so they hold on a database clock that doesn't run backwards, with every session of a
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
@@ -454,6 +454,22 @@ export const INVARIANTS: readonly Invariant[] = [
     ],
     requires: ['ripresa.flow_keys', 'ripresa.flow_free', 'ripresa.flow_slots', 'ripresa.flow_owed', 'ripresa.tasks', 'ripresa.attempts'],
     source: `${spec}#i7--flow-control-slots`,
+  },
+  {
+    // expire_at is E17's column: read through to_jsonb, once a row (OFFSET 0 keeps the subquery
+    // from being pulled up), and checked only where the row has it, so the query also runs, and
+    // finds nothing, on an engine from before it.
+    id: 'I9',
+    title: 'a final task has expire_at = finished_at + some retention >= 0, and a task that isn\'t final has none',
+    violations: `
+      SELECT t.id AS task_id, t.state, t.finished_at, x.expire_at
+        FROM ripresa.tasks t
+        CROSS JOIN LATERAL (SELECT to_jsonb(t) -> 'expire_at' AS expire_at OFFSET 0) x
+       WHERE x.expire_at IS NOT NULL
+         AND ((t.state IN ('succeeded', 'failed', 'cancelled')) <> (jsonb_typeof(x.expire_at) = 'string')
+              OR (x.expire_at #>> '{}')::timestamptz < t.finished_at)`,
+    requires: ['ripresa.tasks'],
+    source: `${spec}#i9--retention-is-fixed-when-a-task-finishes-e17`,
   },
   {
     id: 'S',

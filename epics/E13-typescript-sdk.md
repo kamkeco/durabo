@@ -2,6 +2,8 @@
 
 **Size:** L · **Wave:** 2 · **Depends on:** [E12](E12-python-sdk.md), [E14](E14-conformance-suite.md)
 
+**Moved to 1.1** (Duy, 2026-10-31): 1.0.0 ships with the Python SDK only. Rounds 1 to 7 are in `main`, and their tests run with every suite. Rounds 8 to 10 wait on `ws/ts-r6`. The open items are listed in [STATUS](STATUS.md).
+
 ## Goal
 
 The second complete SDK, workers included, on the same SQL and passing the same conformance suite. It's the proof that Ripresa's workers aren't tied to one language.

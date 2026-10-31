@@ -125,6 +125,9 @@ begin
         else 'scheduled' end,
       run_at = coalesce(h.retry_at, t.run_at),
       finished_at = case when h.retry_at is null then p_now end,
+      -- Retention fixed at the final transition (E17): the queue's retention now, probed per row.
+      expire_at = case when h.retry_at is null
+                       then ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)) end,
       failures = h.failures_after,
       error = h.error,
       worker_id = null,

@@ -147,10 +147,11 @@ test('a tx step\'s report counts only in the transaction migrate_begin marked as
   const begun = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
   await s.query('rollback');
   expect([autocommit?.code, begun?.code]).toEqual(['55000', '55000']);
-  // The marker ends with the transaction migrate_begin ran in.
+  // The marker ends with the transaction migrate_begin ran in, and that transaction can't commit
+  // before its report (review S2): its COMMIT fails, and rolls it back.
   await s.query('begin');
   expect((await s.query('select ripresa.migrate_begin(2, 1) as status')).rows).toEqual([{ status: 'begun' }]);
-  await s.query('commit');
+  expect((await sqlError(s.query('commit')))?.code).toBe('2D000');
   await s.query('begin');
   const later = await sqlError(s.query('select ripresa.migrate_done(2, 1, 0)'));
   await s.query('rollback');

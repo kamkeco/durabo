@@ -10,8 +10,10 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   claim_buffers_growth           that over the same on S: 1.0 is constant cost
   claim_locked10_buffers         buffers of a claim on L past 10 heads another transaction holds
   claim_p50_ratio                claim p50 on L over p50 on S, measured interleaved
-  enqueue_buffers                buffers of one enqueue
+  enqueue_buffers                buffers of one enqueue into a queue that exists
   enqueue_delayed_buffers        buffers of one enqueue with delay_ms: a scheduled task
+  enqueue_new_queue_buffers      buffers of the first enqueue under a new queue name: it also creates
+                                 the queue and assigns its wake shard
   enqueue_many_buffers_per_task  buffers of enqueue_many(100), per task
   heartbeat_buffers              buffers of one heartbeat_worker among 500 registered workers
   tick_idle_buffers              buffers of an idle tick on L
@@ -62,6 +64,7 @@ GATES = {
     "claim_p50_ratio": (False, 1.5),
     "enqueue_buffers": (True, None),
     "enqueue_delayed_buffers": (True, None),
+    "enqueue_new_queue_buffers": (True, None),
     "enqueue_many_buffers_per_task": (True, None),
     "heartbeat_buffers": (True, None),
     "tick_idle_buffers": (True, None),
@@ -106,7 +109,15 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
         numbers["claim_locked10_buffers"] = call_buffers(l_, claims.CLAIM, claims.claim_params(1))
     numbers["claim_p50_ratio"] = claim_p50_ratio(s, l_)
 
+    # Enqueues into a queue that exists, as in production: its row and its wake shard are there
+    # already. Each measured call rolls back, so without this every call would also create the
+    # queue and assign its shard (E07), which a name pays once. That first enqueue is measured apart,
+    # under a name no call ever commits.
+    s.execute("select ripresa_v1.put_queue('other', '{}')")
     numbers["enqueue_buffers"] = call_buffers(s, "select * from ripresa_v1.enqueue('other', 'job', '{}')", None)
+    numbers["enqueue_new_queue_buffers"] = call_buffers(
+        s, "select * from ripresa_v1.enqueue('first_of_its_name', 'job', '{}')", None
+    )
     # A scheduled task: tasks_scheduled and the CLI's tasks_listed (E19) each take an entry.
     numbers["enqueue_delayed_buffers"] = call_buffers(
         s, "select * from ripresa_v1.enqueue('other', 'job', '{}', '{\"delay_ms\": 3600000}')", None

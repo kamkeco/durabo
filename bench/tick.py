@@ -10,8 +10,8 @@
                  after the build is expected to end.
   reap           --backlog/5 running tasks whose 1 s leases have expired; tick runs until it has
                  reaped them all (the queue retries at once, so they go back to ready).
-  retention      the --backlog/5 finished tasks pass their retention (set to 0); tick runs until it
-                 has deleted them all.
+  retention      the --backlog/5 finished tasks pass their retention (their expire_at moved back
+                 to their finished_at, then vacuumed); tick runs until it has deleted them all.
 
 Every tick is ripresa_v1.tick(null, 100), autocommit, timed on the client, as an SDK's ticker calls
 it. For the idle shapes, buffers are the shared buffers one tick touches, nested statements
@@ -42,7 +42,7 @@ def until_done(run, conn, shape: str, job: str, expected: int, labels: dict, que
     """Ticks as an SDK's ticker would, at once while there's work and at next_due_at otherwise,
     until `queue` has no tasks left in `states`. The time to clear the backlog includes the
     engine's own waits: a batch the tick's budget cut short leaves its rest deferred, and
-    retention's sweep reports a queue it left behind as due now. Records the ticks that did work
+    retention's sweep reports what its budget left behind as due now. Records the ticks that did work
     and, apart, how many did none."""
     samples, job_ms, rows = [], [], []
     idle_ticks = 0
@@ -131,7 +131,11 @@ def body(run, url: str, backlog: int, reps: int) -> None:
     time.sleep(max(0.0, float(wait)) + 0.2)
     until_done(run, conn, "reap", "running", small, {"rows": small}, "reap", ["running"])
 
-    conn.execute("""select ripresa_v1.put_queue('ret', '{"retention_ms": 0}')""")
+    # A task's retention is fixed when it finishes (E17): a put_queue now would only change the
+    # tasks that finish afterwards. So the finished tasks get the expire_at a retention of 0 would
+    # have given them, and a vacuum clears the dead entries that leaves.
+    conn.execute("update ripresa.tasks set expire_at = finished_at where queue = 'ret'")
+    conn.execute("vacuum (analyze) ripresa.tasks")
     until_done(run, conn, "retention", "retention", small, {"rows": small}, "ret", FINISHED)
     conn.close()
 

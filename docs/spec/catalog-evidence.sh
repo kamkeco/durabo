@@ -107,6 +107,8 @@ inject() { # label check sql: check returns rows, nothing raises
 }
 
 enq() { local o=${2:-}; [[ -n $o ]] || o='{}'; sql "select task_id from ripresa_v1.enqueue('$1', 'test', '{}', '$o')"; }
+# Whether the engine has E17's expire_at (I9 finds nothing on one without it: nothing to corrupt).
+has_expire_at() { [[ $(sql "select count(*) from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'expire_at' and not attisdropped") == 1 ]]; }
 claim() { sql "select task_id || ' ' || epoch || ' ' || lease_token from ripresa_v1.claim('$worker', '$1', '$caps', 1, 30000)"; }
 lease() { echo "'$1', $2, '$3'"; } # task epoch token, as SQL arguments
 
@@ -122,6 +124,10 @@ core_workload() {
   sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 2, 'step', 'after', '{\"ok\": 2}')" >/dev/null
   sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '1')" >/dev/null
   legal 'sleep, reclaim, complete'
+  if has_expire_at; then
+    inject 'final task without expire_at' I9.1 "update ripresa.tasks set expire_at = null where id = '$t'"
+    inject 'expire_at before finished_at' I9.1 "update ripresa.tasks set expire_at = finished_at - interval '1 millisecond' where id = '$t'"
+  fi
   # F11: a corrupt stored wake time is a violation row, and no query raises.
   inject 'sleep wake_at not a timestamp' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"not-a-timestamp\"}' where task_id = '$t' and kind = 'sleep'"
   inject 'sleep wake_at without a zone' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"2026-10-29\"}' where task_id = '$t' and kind = 'sleep'"
@@ -133,6 +139,9 @@ core_workload() {
   sql "select ripresa_v1.resume('$t')" >/dev/null
   read -r t e k <<<"$(claim r)"
   legal 'fail, resume, reclaim'
+  if has_expire_at; then
+    inject 'expire_at kept by a resumed task' I9.1 "update ripresa.tasks set expire_at = clock_timestamp() where id = '$t'"
+  fi
   inject 'failures after resume' I5.2 "update ripresa.tasks set failures = 2 where id = '$t'"
   inject 'resume audit without its count' I5.2 "update ripresa.audit set details = details - 'failures' where task_id = '$t'"
   # A lease reaped after a cancellation request, before tick enforces it (one lease after the
