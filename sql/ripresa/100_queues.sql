@@ -247,7 +247,7 @@ begin
     end if;
     if v_changes is not null then
       raise exception 'put_queue: changing % must run at READ COMMITTED, not %', array_to_string(v_changes, ' and '),
-          upper(current_setting('transaction_isolation'))
+          current_setting('transaction_isolation')
         using errcode = 'invalid_transaction_state',
           detail = format('Queue %s copies the setting into the limit each concurrency key''s first claim makes, '
             'and only under READ COMMITTED does put_queue see the limits made by claims that commit while it '

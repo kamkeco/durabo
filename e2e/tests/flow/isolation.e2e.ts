@@ -68,7 +68,7 @@ test.describe('put_queue and isolation levels', () => {
         const what = `${c.name} at ${level}`;
         expect({ code: err?.code, message: err?.message }, what).toEqual({
           code: '25000',
-          message: `put_queue: changing ${c.settings} must run at READ COMMITTED, not ${level.toUpperCase()}`,
+          message: `put_queue: changing ${c.settings} must run at READ COMMITTED, not ${level}`,
         });
         expect(await footprint(e, queue), what).toEqual(before);
       }
