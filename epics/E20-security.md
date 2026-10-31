@@ -25,7 +25,7 @@ Least privilege by default: each component gets only the database rights it need
 - **No dynamic SQL** built from user input anywhere, and identifiers are never interpolated.
 - **No payloads** in notifications, logs or telemetry by default, with hooks for redaction.
 - **An encryption hook:** SDK codecs can encrypt payloads, results and checkpoints end to end, with key rotation.
-- **Authentication** for remote use of the UI and CLI (OIDC and static tokens), and an audit log of administrative actions that records who acted.
+- **Authentication** for remote use of the CLI, and of the UI in 1.1 (OIDC and static tokens), and an audit log of administrative actions that records who acted.
 - **A threat model and a security review** before 1.0, on top of the supply-chain work in [E01](E01-project-foundation.md). An external review costs money, so that part waits for Duy.
 
 ## Not in this epic

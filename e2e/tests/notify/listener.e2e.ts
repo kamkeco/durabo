@@ -7,7 +7,8 @@
 import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
-import { sqlError } from '../security/helpers.ts';
+import { waitUntil } from '../../support/wait.ts';
+import { quoteIdent, sqlError, withRoles } from '../security/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
 import { wakeChannels } from './helpers.ts';
 import { failing, JOB, WakeListener } from './wake.ts';
@@ -301,7 +302,53 @@ test('wake_arm, wake_check and wake_release validate their input', async ({ db }
   ).toEqual([]);
 });
 
-test("wake_release and wake_handover commit with synchronous_commit off, for their own transaction only", async ({ db }) => {
+test("section 7, step 8: the pool ends an old listener backend by its PID and start time only, and tells every other case apart", async ({ db }) => {
+  // The statement of step 8, as an SDK sends it, with the start time as text: node-postgres would
+  // parse it into a Date, which drops the microseconds the comparison needs.
+  const end = async (client: pg.Client, start: string, pid: number) =>
+    (
+      await client.query<{ backend_start: string | null; ended: string | null }>({
+        text: `select backend_start, case when backend_start = $1 then pg_terminate_backend(pid) end as ended
+                 from pg_stat_activity where pid = $2`,
+        values: [start, pid],
+        types: { getTypeParser: () => (value: string) => value },
+      })
+    ).rows;
+  const old = await db.session();
+  old.on('error', () => {}); // ended below
+  // Step 1's read, on the listener's own session.
+  const own = (
+    await old.query<{ pid: number; start: string }>(
+      'select pg_backend_pid() as pid, backend_start::text as start from pg_stat_activity where pid = pg_backend_pid()',
+    )
+  ).rows[0];
+  if (own === undefined) throw new Error("the listener's session can't see its own row");
+  const pool = await db.session();
+  const start = (await pool.query<{ s: string }>('select $1::timestamptz::text as s', [own.start])).rows[0]?.s ?? '';
+  await withRoles(db, ['blind', 'seer'], async (roles) => {
+    await pool.query(`grant pg_read_all_stats to ${quoteIdent(roles.seer ?? '')}`);
+    // A pool whose role can't see the session: a null start time, and nothing ended (never by the
+    // PID alone): the SDK waits for the PID to go.
+    await pool.query(`set role ${quoteIdent(roles.blind ?? '')}`);
+    expect(await end(pool, start, own.pid)).toEqual([{ backend_start: null, ended: null }]);
+    // One that sees it but can't signal it: an error, and the SDK looks again at its next try.
+    await pool.query(`set role ${quoteIdent(roles.seer ?? '')}`);
+    expect(await sqlError(pool.query(`select backend_start, case when backend_start = $1 then pg_terminate_backend(pid) end
+                                         from pg_stat_activity where pid = $2`, [start, own.pid]))).toMatchObject({ code: '42501' });
+    await pool.query('reset role');
+  });
+  // Another start time, as after a new session reused the PID: the row's own, and nothing ended.
+  const other = (await pool.query<{ s: string }>("select ($1::timestamptz - interval '1 microsecond')::text as s", [start])).rows[0]?.s ?? '';
+  expect(await end(pool, other, own.pid)).toEqual([{ backend_start: start, ended: null }]);
+  // Its PID and its start time: ended, and soon no row has the PID.
+  expect(await end(pool, start, own.pid)).toEqual([{ backend_start: start, ended: 't' }]);
+  await waitUntil(async () => ((await end(pool, start, own.pid)).length === 0 ? true : undefined), 'the old backend to end', {
+    timeoutMs: 20_000,
+    intervalMs: 20,
+  });
+});
+
+test("wake_release and wake_handover commit with the session's synchronous_commit, and write no WAL before their commit record", async ({ db }) => {
   const { e, ch } = await setup(db);
   const a = await WakeListener.open(db, Q, [ch]);
   const b = await WakeListener.open(db, Q, [ch]);
@@ -309,19 +356,30 @@ test("wake_release and wake_handover commit with synchronous_commit off, for the
   await a.client.query('set synchronous_commit = on'); // the session's own setting, whatever the server's
   expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
   expect(await b.arm([ch])).toEqual([{ channel: ch, key: 'cover', state: 'covered' }]);
-  // Each call in a transaction of its own, to read the setting its commit uses.
+  // Each call in a transaction of its own, to read the setting its commit uses: round 4 set it off
+  // for their transaction, which changed nothing (review 4), and round 5 took it out.
   for (const call of [() => a.release([ch]), () => a.handOver([ch])]) {
     await a.client.query('begin');
     expect(await call()).toEqual([ch]);
-    expect(await setting()).toBe('off');
+    expect(await setting()).toBe('on');
     await a.client.query('commit');
-    // The handover is delivered at that commit, and the session keeps its setting.
+    // The handover is delivered at that commit.
     await b.settle(e.client);
     expect(b.heard.at(-1)).toEqual({ channel: ch, payload: 'handover', pid: a.pid });
-    expect(await setting()).toBe('on');
   }
-  // In autocommit, as the SDK calls them, the setting ends with the call.
+  // Why: neither writes WAL before its commit record (the NOTIFY takes an XID at commit, but
+  // neither it nor the advisory locks write WAL), and PostgreSQL flushes only a commit that did
+  // (wake-arming.md, section 3). The calls above warmed the session, whose first reads may prune.
+  const wal = async (sql: string) => {
+    const [plan] = (await a.client.query<{ 'QUERY PLAN': { Plan: { 'WAL Records': number } }[] }>(`explain (analyze, wal, format json) ${sql}`)).rows[0]?.['QUERY PLAN'] ?? [];
+    return plan?.Plan['WAL Records'];
+  };
   expect(await a.arm([ch])).toEqual([{ channel: ch, key: 'arm', state: 'armed' }]);
-  expect(await a.release([ch])).toEqual([ch]);
-  expect(await setting()).toBe('on');
+  expect(await wal(`select * from ripresa_v1.wake_release(array['${ch}'], '{}')`)).toBe(0);
+  expect(await wal(`select * from ripresa_v1.wake_handover(array['${ch}'])`)).toBe(0);
+  await b.settle(e.client);
+  expect(b.heard.slice(-2)).toEqual([
+    { channel: ch, payload: 'handover', pid: a.pid },
+    { channel: ch, payload: 'handover', pid: a.pid },
+  ]);
 });
