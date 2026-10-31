@@ -10,7 +10,9 @@
 -- (c) every row a statement writes is taken SKIP LOCKED first, the parent a cancelled child's
 --     trigger writes included (child before parent), and the waits a transition deletes, its own
 --     and its parent's (tick_lock_waits, 400_tick.sql), which another transaction can hold alone;
---     what can't be taken is passed over and stays due;
+--     what can't be taken is passed over and stays due; a row is qualified by the version its lock
+--     returns, never by another read of it in the statement, which keeps the statement's snapshot
+--     where a lock at READ COMMITTED follows a committed update;
 -- (d) the rows a job set aside (tick_deferrals, job 10 or 11) are passed over by its selectors and
 --     taken first once due again; the cascade examines at most 33 queue entries and 25 abandoned
 --     rows a batch, held or not, and its cursor (cascade_cursor) resumes past them, so held tasks
@@ -327,8 +329,9 @@ begin
 end $$;
 
 -- Children to cancel because their parent is final and still has cascade_pending, at most 50, each
--- taken SKIP LOCKED with its parent (child before parent) before the limit counts it: cancelling a
--- child writes its parent (500_waits.sql), which must not wait. p_ids: those among the job's
+-- taken SKIP LOCKED with its parent (child before parent), the parent qualified by the version its
+-- lock returns (rule c), before the limit counts it: cancelling a child writes its parent
+-- (500_waits.sql), which must not wait. p_ids: those among the job's
 -- deferred rows due again. p_parents: the previous batch's frontier, the children it cancelled that
 -- have children of their own, final parents in turn, which this transaction holds already;
 -- following it takes a deep tree one level per batch without going back to the index, never by
@@ -343,7 +346,11 @@ language plpgsql
 as $$
 begin
   if p_ids is not null then
-    -- In p_ids' order: each child taken, then its parent read and, final with its flag, taken.
+    -- In p_ids' order: each child taken, then its parent taken, and the child kept when the parent
+    -- is final with its flag as the lateral that locks it returns it: at READ COMMITTED a lock that
+    -- follows a concurrent committed update returns the version it locked, which a read of the row
+    -- beside the lock doesn't (a parent resumed after the statement's snapshot keeps its children).
+    -- The finish time comes from that version too. Its filters stay outside the probe (rule g).
     return array(
       select row(p.finished_at, c.id, 'parent_finished')::ripresa.tick_item
       from unnest(p_ids) with ordinality as k(id, n)
@@ -351,9 +358,8 @@ begin
                           where c.id = k.id
                             and c.state not in ('succeeded', 'failed', 'cancelled') and not (c.state = 'running' and c.cancel_requested)
                           offset 0 for no key update skip locked) as c
-      cross join lateral (select p.id, p.finished_at, p.cascade_pending, p.state from ripresa.tasks as p
-                          where p.id = c.parent_id offset 0) as p
-      cross join lateral (select from ripresa.tasks as h where h.id = p.id offset 0 for no key update skip locked) as h
+      cross join lateral (select p.finished_at, p.cascade_pending, p.state from ripresa.tasks as p
+                          where p.id = c.parent_id offset 0 for no key update skip locked) as p
       where p.cascade_pending and p.state in ('succeeded', 'failed', 'cancelled')
       order by k.n);
   elsif p_parents is not null then
