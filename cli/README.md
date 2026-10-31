@@ -1,11 +1,11 @@
 # ripresa-cli
 
-The Ripresa command line: install the engine, diagnose a deployment, and inspect and administer
+The Ripresa command line: install and upgrade the engine, diagnose a deployment, and inspect and administer
 tasks, queues, workers and schedules on PostgreSQL 15 to 18, without writing SQL.
 
 ```sh
 export RIPRESA_URL=postgresql://user:password@host:5432/app
-ripresa migrate --dry-run   # what installing the engine would run
+ripresa migrate --dry-run   # what installing or upgrading the engine would run, step by step
 ripresa migrate
 ripresa doctor              # PostgreSQL, the engine, privileges, LISTEN, poolers, tick, quarantine...
 ripresa status

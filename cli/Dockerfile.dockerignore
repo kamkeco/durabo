@@ -10,3 +10,4 @@
 !sdk/typescript/tsconfig.json
 !sdk/typescript/src
 !sql/ripresa
+!sql/migrations
