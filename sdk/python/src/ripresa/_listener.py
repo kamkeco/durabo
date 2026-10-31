@@ -4,7 +4,7 @@ core contract, "Notifications (E07)".
 One listener session per worker, of its own: autocommit, opened with
 ``default_transaction_isolation=read committed`` in its startup options (which win over a role's or
 a database's default: S1), TCP keepalives and a user timeout, and a client-side timeout of 5 s on
-every call (S3). Nothing runs on it but the read of its own start time, ``LISTEN``, the ``wake_*``
+every call (S3). Nothing runs on it but the read of its own backend, ``LISTEN``, the ``wake_*``
 calls and the safety poll's round trip; claims, ``tick``, ``ping_listener`` and the checks of step 8
 run on the worker's pool, and so do a stopping worker's owed handovers when it has no session.
 A task reads its notifications whenever no call runs on it, so a busy worker's backend never holds
@@ -41,7 +41,7 @@ from ._failure import describe
 from ._sql import (
     BACKEND_START,
     END_BACKEND,
-    OWN_START,
+    OWN_BACKEND,
     PING_LISTENER,
     QUEUE_CHANNELS,
     WAKE_ARM,
@@ -204,8 +204,8 @@ class Listener:
     # -- the session -------------------------------------------------------------------------------
 
     async def connect(self) -> bool:
-        """Step 1: opens the listener, LISTENs on every channel and on its ping channel, notes the
-        backend's PID and start time, and clears every key, flag and back-off. The owed handovers
+        """Step 1: opens the listener, notes its backend's PID and start time, LISTENs on every
+        channel and on its ping channel, and clears every key, flag and back-off. The owed handovers
         stay. Then the worker claims everything."""
         try:
             # Each host of the DSN gets its connect timeout (5 s); this bounds them all.
@@ -213,16 +213,19 @@ class Listener:
         except Exception as exc:  # noqa: BLE001 - logged; the worker polls and connects again later
             self._retry_connect(f"the listener couldn't connect ({describe(exc)})")
             return False
-        self.conn, self.lost, self.pid = conn, None, conn.info.backend_pid
+        self.conn, self.lost, self.pid, self.started = conn, None, None, None
         for shard in self.shards.values():
             shard.key, shard.backoff, shard.delay, shard.due = None, None, 0.0, None
             shard.work = shard.handover = False
         try:
-            # Its start time first, on its own session: a session always sees its own row in
-            # pg_stat_activity, whatever its role and the pool's. With the PID, it names this
-            # backend to the pool once it is old (step 8).
-            started: datetime = (await self._call(OWN_START, None))[0]["backend_start"]
-            self.started = started
+            # Its PID and start time first, on its own session: a session always sees its own row
+            # in pg_stat_activity, whatever its role and the pool's. The PID is pg_backend_pid(), the
+            # server's: the notifications' filter and step 8 need it, and behind a session pooler the
+            # driver's (conn.info.backend_pid) is the pooler's (round 10). With the start time, it
+            # names this backend to the pool once it is old (step 8).
+            own = (await self._call(OWN_BACKEND, None))[0]
+            started: datetime = own["backend_start"]
+            self.pid, self.started = int(own["pid"]), started
             for channel in [*self.shards, self.ping_channel]:
                 await self._call(sql.SQL("LISTEN {}").format(sql.Identifier(channel)), None, rows=False)
         except Exception as exc:  # noqa: BLE001 - nothing was armed yet: drop it and try again later

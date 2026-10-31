@@ -68,8 +68,9 @@ WAKE_ARM: Final = "select channel, key, state from ripresa_v1.wake_arm(%s, %s)"
 WAKE_CHECK: Final = "select channel, state from ripresa_v1.wake_check(%s, %s)"
 WAKE_RELEASE: Final = "select * from ripresa_v1.wake_release(%s, %s) as handed_over"
 WAKE_HANDOVER: Final = "select * from ripresa_v1.wake_handover(%s) as handed_over"
-# The listener's own start time, on its own session: a session always sees its own row.
-OWN_START: Final = "select backend_start from pg_stat_activity where pid = pg_backend_pid()"
+# The listener's own backend, on its own session (a session always sees its own row): the server's
+# PID, which behind a session pooler the driver's isn't, and its start time (section 7, step 1).
+OWN_BACKEND: Final = "select pg_backend_pid() as pid, backend_start from pg_stat_activity where pid = pg_backend_pid()"
 BACKEND_START: Final = "select backend_start from pg_stat_activity where pid = %s"
 # An old listener backend as the pool sees it: no row once its PID is gone; its start time, NULL when
 # the pool's role can't see it; and only while that start time is the one recorded, the signal that

@@ -15,6 +15,7 @@ import time
 from types import FrameType
 from typing import Any
 
+import psycopg
 import ripresa
 
 import tasks_diag  # noqa: F401 - registers its tasks on the app
@@ -92,8 +93,14 @@ def main() -> None:
     parser.add_argument("--faults", action="store_true", help="the faults tasks_faults.py's tasks arm")
     parser.add_argument("--no-wake-ups", action="store_true", help="the worker's wake_ups option off: it only polls")
     parser.add_argument("--listener-dsn", default=None, help="the worker's listener_dsn option")
+    parser.add_argument("--pooled-pid", type=int, default=None, help="every connection reports this backend PID")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.pooled_pid is not None:
+        # As behind a session pooler (PgBouncer in session mode), which sends the client its own
+        # BackendKeyData: the PID the driver reports for a connection isn't the server's.
+        pooled: int = args.pooled_pid
+        psycopg.ConnectionInfo.backend_pid = property(lambda _info: pooled)  # type: ignore[assignment,method-assign]
     if args.faults:
         tasks_faults.install()
     if args.hostile_log:

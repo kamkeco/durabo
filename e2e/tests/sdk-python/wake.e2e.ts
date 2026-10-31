@@ -75,6 +75,30 @@ test.describe('python sdk: wake-ups', () => {
     expect([handovers(a.output()), handovers(b.output())]).toEqual(before);
   });
 
+  // Behind a session pooler the driver's backend PID (psycopg's conn.info.backend_pid) is the
+  // pooler's, so step 1 reads the listener's own with pg_backend_pid(), on its session, and both the
+  // notifications' filter and the pool's view of the session use it (round 10). Worker A stands in
+  // for one behind a pooler: every connection it opens reports PID 2147483000.
+  test("behind a session pooler (the driver reports another PID), the listener names its backend by pg_backend_pid(): its keys, its own handover dropped, the pool's view of it", { timeout: 60_000 }, async ({ db, fx, python }) => {
+    const pooled = 2147483000;
+    const [one, two] = await onShards(db, 2);
+    const a = await python.worker(['--queues', `${one!.queue},${two!.queue}`, ...IDLE, '--pooled-pid', String(pooled)], { name: 'worker-a' });
+    const pa = await listenerPid(a);
+    expect(pa).not.toBe(pooled);
+    await holds(db, pa, `arm ${one!.shard}`, 'worker A');
+    await holds(db, pa, `arm ${two!.shard}`, 'worker A');
+    const b = await python.worker(['--queues', one!.queue, ...IDLE], { name: 'worker-b' });
+    await holds(db, await listenerPid(b), `cover ${one!.shard}`, 'worker B');
+    // A's task on the second shard: A hands the first over, and drops its own copy by the PID.
+    const id = await enqueue(db, two!.queue, 'wake_job', {});
+    await waitForEffect(fx, id, 'start', { timeoutMs: 20_000 });
+    await b.waitForLine(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend ${pa}`));
+    await a.waitForLine(new RegExp(`own notification on ${one!.channel} \\(handover\\) dropped`));
+    expect(a.output()).not.toMatch(new RegExp(`notification on ${one!.channel} \\(handover\\) from backend`));
+    // The pool sees the session it names (no warning that it can't).
+    expect(a.output()).not.toMatch(/can't see the listener's session/);
+  });
+
   test("a sentinel drops another's handover: the covered worker acts on it and is covered again", { timeout: 60_000 }, async ({ db, python }) => {
     const [q] = await onShards(db, 1);
     const a = await python.worker(['--queues', q!.queue, ...IDLE], { name: 'worker-a' });
