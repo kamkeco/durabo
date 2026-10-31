@@ -43,6 +43,7 @@ from ._errors import (
     VALUE_PROFILE,
     Cancelled,
     CodecError,
+    ContinuedAsNew,
     ControlFlow,
     LeaseLost,
     NonRetryable,
@@ -79,6 +80,7 @@ from ._task import Task
 from ._transaction import EngineDatabase, engine_database
 from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
+from .testing import Boundary, BoundaryInfo, BoundarySignal, hold
 
 if TYPE_CHECKING:
     from ._app import App
@@ -137,7 +139,9 @@ class Worker:
       attempt's local lease deadline, after it was aborted. ``"exit"`` (the default) logs CRITICAL
       and ends the process at once with exit status ``EXIT_STUCK_HANDLER`` (70), so no code of an
       attempt runs once another worker can take its task over; every other attempt in the process
-      ends with it. ``"warn"`` only logs, and the handler may act after another worker took over.
+      ends with it. ``"warn"`` only logs, and the handler may act after another worker took over;
+    * ``boundary``: the testing observer (``ripresa.testing``), awaited at fixed points of each
+      attempt; for tests only, and free when absent.
     """
 
     def __init__(
@@ -158,8 +162,12 @@ class Worker:
         debug_values: bool = False,
         wake_ups: bool = True,
         listener_dsn: str | None = None,
+        boundary: Boundary | None = None,
     ) -> None:
         self.app = app
+        if boundary is not None and not callable(boundary):
+            raise ValueProfileError("boundary", "must be a function: boundary(point, info, signal)")
+        self.boundary = boundary
         names = list(queues) if queues else sorted({task.queue for task in app.tasks.values()}) or ["default"]
         self.queues = [check_name("queue", q) for q in names]
         # The engine takes at most 1,000 leases per renew and 1,000 tasks per claim.
@@ -266,6 +274,8 @@ class Worker:
             )  # fmt: skip
             await self._open_transaction_pools()
             ticker = asyncio.ensure_future(self._tick_loop())
+            if self.boundary is not None:
+                await self._ready(self.boundary)
             await self._claim_loop()
         finally:
             await self._shutdown(ticker)
@@ -320,6 +330,14 @@ class Worker:
         if self._wake is not None and not self._stopping:
             wlog.error("%s; the worker stops (%s)", exc, where)
             self._request_stop()
+
+    async def _ready(self, observer: Boundary) -> None:
+        """The testing observer's ``worker_ready``: registered, before the first claim. Its signal
+        aborts once the worker is stopping; what it raises is logged."""
+        signal = BoundarySignal(lambda: "stopping" if self._stopping else None)
+        raised = await hold(observer, "worker_ready", BoundaryInfo(), signal)
+        if raised is not None:
+            wlog.warning("the testing observer raised at worker_ready (%s)", self._describe(raised))
 
     async def _listen(self, lst: Listener) -> bool:
         """Step 1, ``lst.connect()``: a database that refuses this SDK's protocol on the listener's
@@ -844,13 +862,19 @@ class Worker:
         claimed, lease = slot.claimed, slot.lease
         codec_debug.set(self.debug_values)  # this task's context, and the handler's
         run = Run(self, claimed, lease)
+        if self.boundary is not None:  # the testing observer: its signal also aborts once the worker stops
+            run.observer = self.boundary
+            run.signal = BoundarySignal(lambda: lease.state() or ("stopping" if self._stopping else None))
         task = self.app.tasks.get(claimed.task)
         loop = asyncio.get_running_loop()
         final = False  # the reported outcome ended the task: nobody can take it over
         try:
             try:
+                if run.observer is not None:
+                    await run.observe("after_claim")
                 if task is None:
                     await self._quarantine_unknown(claimed, lease)
+                    run.outcome = "quarantined"
                     return
                 await run.load(0)
                 self._watch_hooks(loop)
@@ -878,6 +902,8 @@ class Worker:
                     raise returned.error  # the result couldn't be encoded: that fails the task
                 result = returned.plain
                 await run.flush()  # the failures it survived, before the completion
+                if run.observer is not None:
+                    await run.observe("before_complete")
             except ControlFlow as flow:
                 final = await self._after(run, flow)
                 return
@@ -922,8 +948,11 @@ class Worker:
                 )
                 status = None
             final = status == "ok"
+            run.outcome = "completed" if final else "lease_lost" if status == "lease_lost" else run.outcome
             if status is not None:
                 self._reported(lease, final)
+                if run.observer is not None:
+                    await run.observe("after_complete", outcome=str(status), go_on=False)
             if status == "lease_lost":
                 lease.log(
                     logging.WARNING,
@@ -939,6 +968,8 @@ class Worker:
             if self._running.get(claimed.task_id) is slot:
                 del self._running[claimed.task_id]
             self._wake.set()
+            if run.observer is not None:  # last: every call of the attempt answered or abandoned
+                await run.observe("attempt_ended", outcome=run.outcome, go_on=False)
 
     def _watch_hooks(self, loop: asyncio.AbstractEventLoop) -> None:
         """Installs the worker's task factory again if the application replaced it: tasks created
@@ -952,23 +983,30 @@ class Worker:
         """Reports what ended the attempt; True when that ended the task."""
         tid, log = run.task_id, run.lease.log
         if isinstance(flow, Suspended):
+            run.outcome = "completed" if isinstance(flow, ContinuedAsNew) else "suspended"
             log(logging.DEBUG, "task %s suspended: %s", tid, flow)
         elif isinstance(flow, Cancelled):
             if flow.acknowledged:
+                run.outcome = "cancelled"
                 log(logging.INFO, "task %s cancelled", tid)
                 return True
             if await self._quiesced(run) and await self._finish_call(run, ACKNOWLEDGE_CANCEL, ()) == "cancelled":
+                run.outcome = "cancelled"
                 log(logging.INFO, "task %s cancelled", tid)
                 return True
         elif isinstance(flow, WorkerStopping):
             if not await self._quiesced(run):
+                run.outcome = "lease_lost"
                 return False
             status = await self._finish_call(run, RELEASE, ())
             if status == "ok":
+                run.outcome = "released"
                 log(logging.INFO, "task %s released for another worker (shutdown)", tid)
             elif status == "cancelled":
+                run.outcome = "cancelled"
                 log(logging.INFO, "task %s cancelled while shutting down (a cancellation was pending)", tid)
         elif isinstance(flow, LeaseLost):
+            run.outcome = "lease_lost"
             log(
                 logging.WARNING,
                 "task %s: attempt %d abandoned after losing its lease: %s",
@@ -977,9 +1015,11 @@ class Worker:
                 flow,
             )
             if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
+                run.outcome = "released"
                 log(logging.INFO, "task %s: released, its lease still held: another worker can start it at once", tid)
         elif isinstance(flow, Quarantined):
             # Decided by a durable call; recorded here, once none of the attempt's code runs (PYA-B4).
+            run.outcome = "quarantined"
             await run.record_quarantine()
         else:
             log(logging.ERROR, "task %s: unexpected control flow %r", tid, flow)
@@ -1012,6 +1052,12 @@ class Worker:
         report, trace = run.report(exc)  # described in the handler's frame: no user code runs now
         # An exception the value profile refuses is reported as value_profile: never retried (PY-2).
         retryable = retryable and report.get("type") != VALUE_PROFILE
+        if run.observer is not None and not await run.observe("before_fail", go_on=False):
+            try:
+                run.check()
+            except ControlFlow as flow:
+                return await self._after(run, flow)
+            return False
         try:
             try:
                 rows = await self.fetch(FAIL, (*run.claimed.fence, Jsonb(report), retryable), lease=run.lease)
@@ -1035,6 +1081,11 @@ class Worker:
         status, retry_at = row.get("status", first(row)), row.get("retry_at")
         tid, attempt, log = run.task_id, run.claimed.epoch, run.lease.log
         self._reported(run.lease, status in ("failed", "cancelled"))
+        run.outcome = {"retry_scheduled": "failed", "failed": "failed", "cancelled": "cancelled"}.get(
+            str(status), "lease_lost"
+        )
+        if run.observer is not None:
+            await run.observe("after_fail", outcome=str(status), go_on=False)
         if status == "retry_scheduled":
             log(logging.WARNING, "task %s failed on attempt %d; retry at %s:\n%s", tid, attempt, retry_at, trace)
         elif status == "failed":

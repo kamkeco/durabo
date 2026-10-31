@@ -81,6 +81,7 @@ from ._stepfail import survived
 from ._transaction import EngineDatabase
 from ._waits import stored_problem
 from ._work import current, untracked
+from .testing import Boundary, BoundaryInfo, BoundaryPoint, BoundarySignal, hold
 
 wlog = log.getChild("worker")
 T = TypeVar("T")
@@ -191,10 +192,38 @@ class Run:
         self.handler_settled = False  # the handler has returned or raised
         self.pending_quarantine: dict[str, JSON] | None = None  # decided, for the worker to record
         self.quarantined_at = 0.0  # when it was decided (monotonic)
+        # The testing observer (ripresa.testing) and this attempt's signal, set by the worker when it
+        # has one; and the attempt's outcome as attempt_ended reports it.
+        self.observer: Boundary | None = None
+        self.signal: BoundarySignal | None = None
+        self.outcome = "aborted"
 
     @property
     def task_id(self) -> uuid.UUID:
         return self.claimed.task_id
+
+    async def observe(self, point: BoundaryPoint, *, go_on: bool = True, **where: Any) -> bool:
+        """The testing observer at ``point``, awaited on this attempt's own path until it returns or
+        the signal aborts. True when it returned; False when the hold was aborted or the observer
+        raised (logged: the attempt then stops as at a shutdown). An abort by the worker's stop marks
+        the lease ``stopping``, so the stop handling follows. With ``go_on`` an abort raises the
+        attempt's control flow, and the operation that came next never runs. Called only when
+        ``observer`` is set: absent, it costs nothing."""
+        observer, signal = self.observer, self.signal
+        assert observer is not None and signal is not None
+        info = BoundaryInfo(task_id=self.task_id, epoch=self.claimed.epoch, **where)
+        raised = await hold(observer, point, info, signal)
+        if raised is not None:
+            self.lease.log(logging.WARNING, "task %s: the testing observer raised at %s (%s); the attempt stops",
+                           self.task_id, point, describe(raised))  # fmt: skip
+            self.lease.mark("stopping")
+        if not signal.aborted:
+            return True
+        if self.lease.state() is None:
+            self.lease.mark("stopping")  # the worker is stopping: its stop handling, now
+        if go_on:
+            self.check()
+        return False
 
     def settled(self, _: object = None) -> None:
         """The handler has returned or raised (a done callback of its task or job)."""
@@ -576,6 +605,8 @@ class Run:
         if status in ("stored", "exists"):
             if "value" not in row:
                 raise RipresaError(f"{call} answered {status!r} without the stored value")
+            if self.observer is not None:
+                await self.observe("after_checkpoint", seq=seq, kind=kind, name=name)
             self.deliver(cancelled, what, seq)
             return row["value"]
         if status == "conflict":
@@ -590,7 +621,13 @@ class Run:
         raise RipresaError(f"{call} returned {status!r}")
 
     async def suspend(
-        self, seq: int, name: str, wake_at: datetime | None, delay_ms: int | None, line: frozenset[Work]
+        self,
+        seq: int,
+        name: str,
+        wake_at: datetime | None,
+        delay_ms: int | None,
+        line: frozenset[Work],
+        replayed: bool = False,
     ) -> None:
         """Durable sleep, a suspending call: once drained (``drain``: nothing is aborted), the
         engine writes the checkpoint, schedules the task and drops the lease, and the attempt ends
@@ -598,13 +635,18 @@ class Run:
         time has come by its clock is over, and the attempt goes on under its lease, the calls held
         meanwhile too. A failure or a cancellation meanwhile: see ``write``."""
         what = f"sleep {name!r}"
+        where: dict[str, Any] = {"seq": seq, "kind": "sleep", "name": name, "replayed": replayed}
         try:
             await self.drain(seq, what)
+            if self.observer is not None:
+                await self.observe("before_sleep", **where)
             rows, cancelled = await self.write(
                 SLEEP, (*self.claimed.fence, seq, name, wake_at, delay_ms), "sleep", what, seq
             )
             row: Mapping[str, Any] = rows[0] if rows else {}
             status = row.get("status", first(row))
+            if self.observer is not None:
+                await self.observe("after_sleep", **where, outcome=str(status), go_on=status == "elapsed")
             if status == "suspended":
                 self._ended(Suspended(f"task {self.task_id} sleeps until {row.get('wake_at')}"), line)
             if status == "cancelled":
@@ -767,7 +809,7 @@ class Run:
             logging.INFO,
             "task %s: sleep %r wakes at %s, after this claim: sleeping again until then", self.task_id, name, wake,
         )  # fmt: skip
-        await self.suspend(seq, name, wake, None, line)
+        await self.suspend(seq, name, wake, None, line, replayed=True)
 
     def abandon(self, why: str) -> NoReturn:
         """Ends the attempt without recording anything, as after a lost lease, when it can't tell

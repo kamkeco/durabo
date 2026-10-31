@@ -662,6 +662,8 @@ class Context(_Base):
             _current_step.reset(token)
         if substitute is not None:
             deliver(substitute)  # with no context or cause, as on replay
+        if run.observer is not None:  # its transaction committed (or a try's was found committed)
+            await run.observe("after_checkpoint", seq=seq, kind="transaction", name=name)
         return await self._replay(seq, name, stored, tp, "transaction")
 
     def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> Coroutine[Any, Any, None]:
@@ -1137,6 +1139,8 @@ class SyncContext(_Base):
             _current_step.reset(token)
         if substitute is not None:
             deliver(substitute)  # with no context or cause, as on replay
+        if run.observer is not None:  # its transaction committed (or a try's was found committed)
+            self._call(run.observe("after_checkpoint", seq=seq, kind="transaction", name=name))
         return self._replay(seq, name, stored, tp, "transaction")  # type: ignore[no-any-return]
 
     def sleep(self, duration: float | timedelta, *, name: str = "sleep") -> None:

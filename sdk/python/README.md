@@ -440,6 +440,23 @@ What the logs say, by default:
 - `app.worker(..., debug_values=True)` shows what's otherwise held back: database errors in full
   and validators' messages. For debugging only: they may carry payload values.
 
+## Testing observer
+
+`app.worker(..., boundary=observer)` awaits `observer(point, info, signal)` at fixed points of
+each attempt, on that attempt's own path, so a test can hold an attempt at a point (and let its
+lease run out, say). It's for tests only; without it the worker awaits and allocates nothing.
+`ripresa.testing` types it (`Boundary`, `BoundaryPoint`, `BoundaryInfo`, `BoundarySignal`) and
+lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `before_sleep`,
+`after_sleep`, `before_complete`, `after_complete`, `before_fail`, `after_fail` and
+`attempt_ended`.
+
+- `info` has the task id and epoch, and where they apply the operation's `seq`, `kind`, `name`,
+  `replayed` and an `outcome`. It never holds a payload, a value, a result or an error's content.
+- `signal` aborts when the attempt may no longer act: its lease is lost, its task's cancellation
+  reaches the worker, or the worker stops. The hold then ends at once, and the worker goes on
+  with its stop handling, never with the operation that came next.
+- An observer that raises is logged, and the attempt stops as at a shutdown: its task is released.
+
 ## Known limits of this slice
 
 - An async handler that blocks the event loop (or spins the CPU) can't be interrupted until it
