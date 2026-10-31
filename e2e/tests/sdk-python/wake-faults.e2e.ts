@@ -196,6 +196,30 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     await a.waitForLine(new RegExp(`owed handovers sent on ${one!.channel} \\(to covered workers on ${one!.channel}\\)`), { after: mark, timeoutMs: 30_000 });
   });
 
+  // Wake arming's review 5 (Astra, item 3): stop waits at most 1 s for old backends to end (step 7),
+  // their lookups included. Every lookup of the lost session's backend fails, so it stays recorded
+  // with its debt, and at stop each lookup takes 5 s: the debt is given up about a second after the
+  // stop request, not once the lookup ends.
+  test("stop's one-second wait for an old backend bounds its lookups too", { timeout: 90_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    const a = await python.worker(['--queues', q!.queue, ...IDLE, '--slow-stop-lookup', '5'], { name: 'worker-a' });
+    const first = await listenerPid(a);
+    await holds(db, first, `arm ${q!.shard}`, 'worker A');
+    const mark = a.cursor;
+    await db.query('select pg_terminate_backend($1)', [first]);
+    await a.waitForLine(/the listener is lost/, { after: mark, timeoutMs: 20_000 });
+    await listenerPid(a, mark);
+    // A few failed lookups, so the claim loop is in the debt's back-off, not in a lookup of its own.
+    let seen = mark;
+    for (let i = 0; i < 3; i++) seen = (await a.waitForLine(new RegExp(`ending old listener backend ${first}: RuntimeError`), { after: seen, timeoutMs: 20_000 })).seq;
+    const stopMark = a.cursor;
+    a.signal('SIGTERM');
+    const stopping = await a.waitForLine(/stopping: no more claims/, { after: stopMark, timeoutMs: 20_000 });
+    const given = await a.waitForLine(/the owed handovers of \S+ aren't sent: old listener backend/, { after: stopMark, timeoutMs: 20_000 });
+    expect(given.at - stopping.at).toBeLessThan(3_000);
+    expect((await a.waitForExit({ timeoutMs: 20_000 })).code).toBe(0);
+  });
+
   // Wake arming's review 5 (Astra, item 2): a fresh session's first ping goes at once (step 9). The
   // first session is ended while its own first ping is unheard (ping_listener logs each call and,
   // while silenced, notifies nobody); pings then work again. The next session must send its own

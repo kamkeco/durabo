@@ -7,6 +7,7 @@ Logs go to stderr at INFO (DEBUG with --debug); the fixture keeps them, and test
 from __future__ import annotations
 
 import argparse
+import asyncio
 import logging
 import re
 import signal
@@ -74,6 +75,23 @@ def _report_cpu(signum: int, frame: FrameType | None) -> None:
     print(f"cpu seconds {time.process_time():.3f}", file=sys.stderr, flush=True)
 
 
+def _slow_stop_lookup(secs: float) -> None:
+    """Every lookup of an old listener backend from the pool fails, so it stays recorded, and once
+    the worker is stopping each first takes ``secs``."""
+    from ripresa import _sql, _worker
+
+    fetch = _worker.Worker.fetch
+
+    async def slow(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+        if query is _sql.END_BACKEND:
+            if self._stopping:
+                await asyncio.sleep(secs)
+            raise RuntimeError("the test fails this lookup")
+        return await fetch(self, query, *args, **kwargs)
+
+    _worker.Worker.fetch = slow  # type: ignore[method-assign]
+
+
 def main() -> None:
     signal.signal(signal.SIGUSR1, _report_cpu)
     parser = argparse.ArgumentParser()
@@ -94,8 +112,13 @@ def main() -> None:
     parser.add_argument("--no-wake-ups", action="store_true", help="the worker's wake_ups option off: it only polls")
     parser.add_argument("--listener-dsn", default=None, help="the worker's listener_dsn option")
     parser.add_argument("--pooled-pid", type=int, default=None, help="every connection reports this backend PID")
+    parser.add_argument(
+        "--slow-stop-lookup", type=float, default=None, help="old backends' lookups fail, at stop slowly"
+    )
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.slow_stop_lookup is not None:
+        _slow_stop_lookup(args.slow_stop_lookup)
     if args.pooled_pid is not None:
         # As behind a session pooler (PgBouncer in session mode), which sends the client its own
         # BackendKeyData: the PID the driver reports for a connection isn't the server's.

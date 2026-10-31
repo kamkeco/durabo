@@ -580,20 +580,29 @@ class Listener:
 
     async def _pay_at_stop(self) -> None:
         """Step 7's owed handovers: sent once the old backends they wait for have ended, which is
-        waited for ``STOP_WAIT`` at most, so the shutdown isn't held up (past it they aren't sent,
-        and the covered workers find their work at their poll). On the session if there is one;
-        without one (lost, or wake-ups off), from the pool: ``wake_handover`` takes no key, and the
-        handover is the same NOTIFY from any session. One try: a stopping worker doesn't retry."""
+        waited for ``STOP_WAIT`` at most, their lookups included, so the shutdown isn't held up (past
+        it they aren't sent, and the covered workers find their work at their poll). On the session
+        if there is one; without one (lost, or wake-ups off), from the pool: ``wake_handover`` takes
+        no key, and the handover is the same NOTIFY from any session. One try: a stopping worker
+        doesn't retry."""
         owed = [c for c, s in self.shards.items() if s.owed]
         give_up = time.monotonic() + STOP_WAIT
-        while self._ended and not await self._old_ended():
+        while self._ended:
+            left = give_up - time.monotonic()
+            try:
+                # Each lookup gets what is left of the bound (wake arming's review 5, item 3).
+                ended = left > 0 and await asyncio.wait_for(self._old_ended(), left)
+            except asyncio.TimeoutError:
+                ended = False
+            if ended:
+                break
             if time.monotonic() >= give_up:
                 llog.warning(
                     "the owed handovers of %s aren't sent: old listener backend %s still runs after %g s, and the"
                     " worker is stopping", ",".join(owed), ",".join(str(old.pid) for old in self._ended), STOP_WAIT,
                 )  # fmt: skip
                 return
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(min(0.05, max(0.0, give_up - time.monotonic())))
         on = "the listener" if self.conn is not None else "the pool"
         try:
             if self.conn is not None:
