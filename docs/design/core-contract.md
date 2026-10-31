@@ -956,7 +956,7 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 
 ## Changing workflow code (E11)
 
-**Draft** (E11's design round 1, for review; nothing in this section is built yet). Design and alternatives: [versioning](versioning.md); decisions: [ADR 0011](../../adr/0011-changing-workflow-code.md). Files `850`–`899`. When it's built, `RP004` joins section 1's table, `patched` and `replay_outline` section 5, and the reads "Operator reads (E19)".
+**Draft** (E11's design round 2, for review; nothing in this section is built yet). Design and alternatives: [versioning](versioning.md); decisions: [ADR 0011](../../adr/0011-changing-workflow-code.md). Files `850`–`899`. When it's built, `RP004` joins section 1's table, `patched` and `replay_outline` section 5, and the reads "Operator reads (E19)".
 
 ### Patches
 
@@ -987,10 +987,18 @@ A value an SDK stores for the application (a payload, a result, a step's or tran
 
 | Function | Returns |
 |---|---|
-| `drain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `draining` or `already_draining`. Administrator; options `on_behalf_of`, `reason`; audited (`drain_version`) |
+| `drain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `draining` or `already_draining`. Administrator; options `on_behalf_of`, `reason`; audited (`drain_version`). Records its own transaction's xid (`pg_current_xact_id()`) as the drain's mark |
 | `undrain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')` | `undrained` or `not_draining`. Administrator; audited (`undrain_version`) |
-| `drain_status(p_queue text, p_task text, p_version int)` | `jsonb`: `{"state": "draining" \| "settling" \| "empty" \| "not_draining", "live", "capped", "waiting_for", "schedules", "drained_at", "settled_at"}`. Administrator; refuses REPEATABLE READ and SERIALIZABLE (`25000`). It advances the drain's bookkeeping: a mark (a new xid, taken after reading the drain as committed), a horizon (the next xid, once no backend of the database has an xmin at or before the mark) and the settle (once no backend's xid and no prepared transaction of the database is older than the horizon); `empty` once settled and a count finds no live task of the version |
+| `drain_status(p_queue text, p_task text, p_version int)` | `jsonb`: `{"state": "settling" \| "draining" \| "empty" \| "not_draining", "live", "waiting_for", "schedules", "drained_at", "settled_at"}`. Administrator. Refuses, before it reads anything, REPEATABLE READ and SERIALIZABLE (`25000`), a transaction that already holds an xid (`25000`) and a hot standby (`25006`). It runs the barrier below against the drain's mark, `drain_version`'s own xid, and records its horizon and `settled_at`; `settling` until the barrier has passed, then `empty` once a later statement's exact check finds no live task of the version, else `draining` |
 | `version_inventory(p_queue text default null, p_live_ms int default 30000, p_after jsonb default null, p_limit int default 100)` | `jsonb`, by routing key: each key's live tasks per state (`ready`, `scheduled`, `sleeping`, `held`, `waiting`, `running`, `quarantined`, each to 1,000), the oldest, the live workers that register it, `stranded`, and its drain. Observer and administrator; the rules of "Operator reads (E19)" |
 | `export_page(p_filter jsonb, p_after jsonb default null, p_limit int default 100)` | `setof jsonb`: export format 1's lines (versioning.md, section 2.4), the last a `page` line with `next`. Observer only; writes nothing |
+
+The barrier, `ripresa.xact_barrier(p_mark xid8, p_horizon xid8 default null, p_xids boolean default true)`, is internal, shared by `drain_status` and E17's sealing, and runs at READ COMMITTED (`25000` otherwise). Its steps, each read leaving out the caller's backend:
+
+1. **Snapshots:** no backend of the database (autovacuum workers aside when `backend_type` is visible) has a `backend_xmin` at or before `p_mark`, an xid assigned no earlier than the change's own.
+2. **Horizon:** then a new xid, `pg_current_xact_id()`, in a transaction that held none when step 1 passed (`25000` if it holds one). Not `pg_snapshot_xmax(pg_current_snapshot())`, which is `latestCompletedXid + 1` and can equal a running xid.
+3. **Xids:** no backend of the database has a `backend_xid` older than the horizon (`pg_stat_activity`, after `pg_stat_clear_snapshot()`), and then no prepared transaction of the database has one (`pg_prepared_xacts`, read second, because `PREPARE` adds the prepared transaction before it clears the backend's xid).
+
+Xids are compared through `age()`. The caller records the horizon in its own row and decides with a later statement. With `p_xids` false it stops after step 1.
 
 `RP004` (version drained): `enqueue`, `enqueue_many`, `spawn` and a schedule's occurrence of a drained `(queue, task, version)`, and `continue_as_new` into a drained version, given or kept, raise it with nothing written. A repeated idempotency key still returns its task. The schedules job quarantines a schedule whose occurrence meets it. SDKs map it to their drained error (stored type `version_drained`, not retryable); on the application's own connection, inside its transaction, they raise it without retrying. A drain applies to the enqueues whose snapshot sees it; its report waits for the others.
