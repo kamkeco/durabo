@@ -53,7 +53,7 @@ export interface PlayResult {
    * brings a retry due). The script went on, and the difference is the history's (a known entry's
    * `state`).
    */
-  settled: Array<{ task: string; want: string; got: string }>;
+  settled: Settled[];
   /** The normalized history and trace of every task: what goldens hold. */
   actual: JsonObject;
   /** Every runner's events, for failure messages. */
@@ -67,9 +67,22 @@ export interface PlayResult {
 /** States a task leaves only by a script's own action (resume_task): an await for another one is over. */
 const SETTLED = new Set(['succeeded', 'failed', 'cancelled', 'quarantined']);
 
-/** An `await_state` that found its task settled elsewhere, as a problem line. */
-export function settledLine(s: { task: string; want: string; got: string }): string {
-  return `task ${s.task} is ${s.got}, not ${s.want}, and stays so unless the script acts`;
+/**
+ * A script step that met another outcome than the scenario's, which the script can go on from: an
+ * `await_state` whose task is settled elsewhere (`what` absent: the history's `state`), or an
+ * `enqueue` refused with another error than expected (`what: "rejected"`, no task made either way).
+ */
+export interface Settled {
+  task: string;
+  want: string;
+  got: string;
+  what?: 'state' | 'rejected';
+  line?: string;
+}
+
+/** A settled script step as a problem line. */
+export function settledLine(s: Settled): string {
+  return s.line ?? `task ${s.task} is ${s.got}, not ${s.want}, and stays so unless the script acts`;
 }
 
 /** Scenario values in the tagged encoding, as the JSON an exact codec writes. */
@@ -381,9 +394,13 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         }, awaitMs);
       }
       if (expect.rejected !== undefined) {
-        if (reply.event !== 'rejected' || reply.error !== expect.rejected) {
-          throw new Error(`enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`);
+        const said = `enqueue ${alias}: expected a ${String(expect.rejected)} rejection, got ${JSON.stringify(reply)}`;
+        // Refused with another error: no task either way, so the script goes on (a known entry's `rejected`).
+        if (reply.event === 'rejected' && reply.error !== expect.rejected) {
+          settled.push({ task: alias, want: String(expect.rejected), got: String(reply.error), what: 'rejected', line: said });
+          return;
         }
+        if (reply.event !== 'rejected') throw new Error(said);
         return;
       }
       if (reply.event !== 'enqueued') throw new Error(`enqueue ${alias}: ${JSON.stringify(reply)}`);

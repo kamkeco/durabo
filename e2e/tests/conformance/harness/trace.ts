@@ -188,6 +188,8 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
   const leases = new Map<string, Lease>();
   /** Each claimed task's queue, by alias, from its claim's `p_queue`: a spawn's default queue (rule 6). */
   const queues = new Map<string, string>();
+  /** Each task's sleeps by seq, `alias:seq`: a later call at the same seq is a replay (rule 13). */
+  const sleeps = new Map<string, string>();
   const push = (alias: string, entry: JsonObject): void => {
     const lists = traces.get(alias) ?? { producer: [], worker: [] };
     // The producer's send (E06) has no lease; a workflow's durable send has one.
@@ -212,6 +214,23 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
           if (queue !== null) queues.set(alias, queue);
           push(alias, obj([['call', 'claim'], ['args', obj([['queue', queue]])], ['result', `${alias}@${row[ep!]}`]]));
         }
+        continue;
+      }
+      if (fn === 'enqueue_many') {
+          // Rule 12: an enqueue_many of N items is N enqueue calls, each its task's, its arguments as
+        // the item gave them and its answer the row in the same position: an SDK may enqueue one
+        // task through either (the Python SDK's Task.enqueue sends one item).
+        const items = parseJson(textOf(parsed.args.get('p_items')) ?? '[]');
+        const [id, created] = ['task_id', 'created'].map((c) => result?.columns.indexOf(c) ?? -1) as [number, number];
+        (Array.isArray(items) ? items : []).forEach((item, k) => {
+          if (!isObject(item)) return;
+          const row = call.error === undefined ? result?.rows[k] : undefined;
+          const alias = ctx.aliases.get(row?.[id] ?? '') ?? '<unknown task>';
+          const options = instantsCanonical('enqueue', withoutDefaults('enqueue', withoutNulls(item.options ?? null), undefined));
+          const args = obj([['options', options], ['payload', aliasIds(item.payload ?? null, ctx.aliases)], ['queue', item.queue ?? null], ['task', item.task ?? null]]);
+          const said: Json = call.error !== undefined ? obj([['error', call.error.code]]) : row === undefined ? null : row[created] === 't' ? 'created' : 'exists';
+          push(alias, obj([['call', 'enqueue'], ['args', args], ['result', said], ['rolled_back', call.rolledBack === true ? true : undefined]]));
+        });
         continue;
       }
       const args: Array<[string, Json]> = [];
@@ -254,9 +273,12 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         entry.push(['lease', genuine ? `${alias}@${epoch}` : `${alias}@${epoch} with a token no claim returned`]);
       }
       if (fn === 'checkpoints') {
-        // Rule 4: page size and prefetching vary; one entry per run of reads.
+        // Rule 4: page size and prefetching vary; one entry per run of reads. A first attempt's
+        // reads straight after its claim are left out: an SDK may skip them, since no checkpoint
+        // can exist before a task's first attempt (contract section 6, item 10).
         const last = traces.get(alias)?.worker.at(-1);
         if (isObject(last) && last.call === 'checkpoints') continue;
+        if (isObject(last) && last.call === 'claim' && last.result === `${alias}@1`) continue;
         push(alias, obj([['call', 'checkpoints']]));
         continue;
       }
@@ -272,6 +294,15 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         const short = name.replace(/^p_/, '');
         const sig = ctx.signatures.get(fn)?.[0];
         if (sig?.params.some((p) => p.name === name) && !args.some(([k]) => k === short)) args.push([short, obj([])]);
+      }
+      if (fn === 'sleep') {
+          // Rule 13: a replayed sleep's time is the stored one, whatever the call says (contract
+        // section 6, item 13): an SDK may repeat the duration or send the stored wake time.
+        // Only a later attempt's: a repeat within the attempt (a lost reply's) must be exact, and keeps them.
+        const at = `${alias}:${canonical(args.find(([k]) => k === 'seq')?.[1] ?? null)}`;
+        const first = sleeps.get(at);
+        if (first !== undefined && first !== epoch) args.splice(0, args.length, ...args.filter(([k]) => k !== 'wake_at' && k !== 'delay_ms'));
+        if (first === undefined) sleeps.set(at, epoch ?? '');
       }
       args.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       entry.push(['args', obj(args)], ['result', answer(call, fn)]);

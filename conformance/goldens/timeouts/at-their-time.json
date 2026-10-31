@@ -61,7 +61,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-due@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t-due@1","args":{"result":"ran"},"result":"ok"}
       ]
     },
@@ -98,11 +97,10 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-at@1"},
-        {"call":"checkpoints"},
         {"call":"sleep","lease":"t-nap-at@1","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-at@2"},
         {"call":"checkpoints"},
-        {"call":"sleep","lease":"t-nap-at@2","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"elapsed"},
+        {"call":"sleep","lease":"t-nap-at@2","args":{"name":"nap","seq":0},"result":"elapsed"},
         {"call":"put_checkpoint","lease":"t-nap-at@2","args":{"kind":"step","name":"after","seq":1,"value":{"ok":1}},"result":"stored"},
         {"call":"complete","lease":"t-nap-at@2","args":{"result":{"after":1}},"result":"ok"}
       ]
@@ -144,11 +142,10 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@1"},
-        {"call":"checkpoints"},
         {"call":"sleep","lease":"t-nap-early@1","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@2"},
         {"call":"checkpoints"},
-        {"call":"sleep","lease":"t-nap-early@2","args":{"delay_ms":1000,"name":"nap","seq":0},"result":"suspended"},
+        {"call":"sleep","lease":"t-nap-early@2","args":{"name":"nap","seq":0},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t-nap-early@3"},
         {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t-nap-early@3","args":{"kind":"step","name":"after","seq":1,"value":{"ok":1}},"result":"stored"},

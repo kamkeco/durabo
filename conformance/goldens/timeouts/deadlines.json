@@ -57,7 +57,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-total-century@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t-total-century@1","args":{"result":"ran"},"result":"ok"}
       ]
     },

@@ -30,7 +30,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"receive","lease":"t1@1","args":{"name":"order","seq":0,"topic":"orders"},"result":"waiting"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

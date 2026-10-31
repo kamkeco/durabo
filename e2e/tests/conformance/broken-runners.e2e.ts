@@ -170,6 +170,24 @@ if (MISCONFIGURED !== undefined) {
   );
 }
 
+// Item 7: the Python SDK's counterparts, through its own options and its logging configuration
+// (CONFIG_DEFECTS in e2e/workers/python/conformance.py).
+const PYTHON = loadRunners().find((r) => r.name === 'python');
+if (PYTHON !== undefined) {
+  const runner: RunnerSpec = { ...PYTHON, name: 'python-misconfigured', known: [] };
+  cases.push(
+    { defect: 'serial-worker', what: 'runs one handler at a time (Python: concurrency=1)', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true, runner },
+    // No debug-values case: the Python SDK's debug_values reaches database errors' descriptions only,
+    // and its nondeterminism and undecodable_checkpoint diagnostics name operations, debug or not
+    // (run here, both of the leaky-diagnostic scenarios passed with it), so no configuration of the
+    // Python SDK gives those defects.
+    {
+      defect: 'leaky-logger', what: "logs payloads through the SDK's own logger (Python: a logging filter adding the payload)", scenario: 'codec/values-stay-out-of-logs',
+      reads: /runner A's SDK logged .*s3cr3t-4242.*contract section 6, item 18/, runner,
+    },
+  );
+}
+
 for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);

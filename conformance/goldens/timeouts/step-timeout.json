@@ -34,7 +34,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-caught@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"before","seq":0,"value":{"ok":"s3cr3t-before"}},"result":"stored"},
         {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"slow","seq":1,"value":{"error":{"type":"step_timeout"}}},"result":"stored"},
         {"call":"put_checkpoint","lease":"t-caught@1","args":{"kind":"step","name":"after","seq":2,"value":{"ok":"s3cr3t-after"}},"result":"stored"},
@@ -74,7 +73,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-uncaught@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t-uncaught@1","args":{"kind":"step","name":"before","seq":0,"value":{"ok":"s3cr3t-before"}},"result":"stored"},
         {"call":"fail","lease":"t-uncaught@1","args":{"error":{"type":"step_timeout"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t-uncaught@2"},

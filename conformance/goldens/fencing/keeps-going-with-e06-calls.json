@@ -20,7 +20,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1@1","args":{"name":"c1","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"leaf"},"result":"stored"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

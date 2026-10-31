@@ -33,7 +33,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1@1","args":{"name":"c1","options":{},"payload":null,"seq":0,"task":"kid"},"result":"stored"},
         {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/c1"],"mode":"all","name":"wait","options":{},"seq":1},"result":"waiting"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
@@ -61,7 +60,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1/c1@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t1/c1@1","args":{"result":"s3cr3t-kid"},"result":"ok"}
       ]
     }

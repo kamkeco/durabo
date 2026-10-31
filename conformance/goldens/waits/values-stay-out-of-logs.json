@@ -37,7 +37,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"receive","lease":"t1@1","args":{"name":"order","seq":0,"topic":"orders"},"result":"resolved"},
         {"call":"spawn","lease":"t1@1","args":{"name":"c1","options":{},"payload":{"card":"s3cr3t-child-card"},"seq":1,"task":"child"},"result":"stored"},
         {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/c1"],"mode":"all","name":"all","options":{},"seq":2},"result":"waiting"},
@@ -72,7 +71,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1/c1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1/c1@1","args":{"kind":"step","name":"charge","seq":0,"value":{"ok":{"charged":"s3cr3t-charged"}}},"result":"stored"},
         {"call":"complete","lease":"t1/c1@1","args":{"result":{"receipt":"s3cr3t-child-result"}},"result":"ok"}
       ]

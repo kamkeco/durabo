@@ -56,6 +56,27 @@ const CONTROLS: Control[] = [
     runner: 'typescript', mode: 'sdk-error-replay', review: 'B4', scenario: 'replay/caught-error-rebuilt', what: 'replays a caught step failure as another error, retryable or not',
     reads: /t1: attempt 2's catch at op 1 \(charge\) received \{"message":"wrong replayed error","retryable":true,"type":"Error"\}, expected \{"message":"card declined","retryable":false,"type":"Declined"\}/,
   },
+  // The replay's kind and name check gone: a renamed step replays another's checkpoint and completes.
+  { runner: 'typescript', mode: 'sdk-replay', review: 'B1-B4 audit', scenario: 'replay/renamed-step-quarantines', what: "replays a renamed step from another step's checkpoint", reads: /t1: state is "succeeded", expected "quarantined"/ },
+  // Item 7: the same controls on the Python SDK, patched by monkeypatching in the runner's process
+  // (e2e/workers/python/conformance_mutants.py).
+  {
+    runner: 'python', mode: 'sdk-fence', review: 'B3', scenario: 'fencing/keeps-going-after-lost-lease', what: 'goes on with operations after it was told its lease is lost',
+    reads: /(put_checkpoint|sleep|complete|fail) sent for t-(return|raise)@1 after the runner was told the attempt had ended \(renew answered lost\), \d+ ms after it was told, past the 1000 ms grace|t-(return|raise): step late ran 1 time\(s\), expected 0/,
+  },
+  { runner: 'python', mode: 'sdk-replay', review: 'B1-B4 audit', scenario: 'replay/renamed-step-quarantines', what: "replays a renamed step from another step's checkpoint", reads: /t1: state is "succeeded", expected "quarantined"/ },
+  {
+    runner: 'python', mode: 'sdk-error-replay', review: 'B4', scenario: 'retries/caught-step-failure', what: 'replays a caught step failure as another exception',
+    reads: /t1: attempt 2's catch at op 0 \(lookup\) received \{"message":"wrong replayed error","retryable":true,"type":"Exception"\}, expected \{"message":"no such customer","retryable":true,"type":"NotFound"\}/,
+  },
+  {
+    runner: 'python', mode: 'sdk-error-replay', review: 'B4', scenario: 'replay/caught-error-rebuilt', what: 'replays a caught step failure as another exception, retryable or not',
+    reads: /t1: attempt 2's catch at op 1 \(charge\) received \{"message":"wrong replayed error","retryable":true,"type":"Exception"\}, expected \{"message":"card declined","retryable":false,"type":"Declined"\}/,
+  },
+  ...['lifecycle/two-steps', 'codec/values-stay-out-of-logs'].map((scenario) => ({
+    runner: 'python', mode: 'sdk-log', review: 'B1', scenario, what: `logs every payload, in ${scenario}`,
+    reads: /runner A's SDK logged .*(the value \{"order":42\} as a field|the leak marker \(.*s3cr3t-4242).*contract section 6, item 18/,
+  })),
 ];
 
 /** The runner with its mutation switched on: TypeScript's through the load hook, Python's through its own switch. */

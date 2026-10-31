@@ -36,7 +36,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"lookup","seq":0,"value":{"error":{"message":"no such customer","type":"NotFound"}}},"result":"stored"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"create","seq":1,"value":{"ok":{"customer":7}}},"result":"stored"},
         {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},

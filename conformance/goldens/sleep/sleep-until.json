@@ -33,7 +33,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"sleep","lease":"t1@1","args":{"name":"until-past","seq":0,"wake_at":"2029-12-31T00:00:00.000000Z"},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

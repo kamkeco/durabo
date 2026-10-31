@@ -1,0 +1,43 @@
+{
+  "scenario": "timeouts/fractional-milliseconds",
+  "tasks": {
+    "t-sleep": {
+      "state": "succeeded",
+      "epoch": 2,
+      "failures": 0,
+      "payload": null,
+      "result": "awake",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → ready",
+        "ready → running (attempt 2)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"zero","value":{"wake_at":"2030-01-01T00:00:00.000000Z"},"attempt":1}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-sleep@1"},
+        {"call":"sleep","lease":"t-sleep@1","args":{"delay_ms":0,"name":"zero","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-sleep@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-sleep@2","args":{"result":"awake"},"result":"ok"}
+      ]
+    },
+    "t-fraction": {
+      "state": "never enqueued",
+      "producer_calls": [],
+      "worker_calls": []
+    }
+  }
+}

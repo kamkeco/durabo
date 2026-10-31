@@ -23,7 +23,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-offset@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t-offset@1","args":{"result":"ran"},"result":"ok"}
       ]
     },
@@ -49,7 +48,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t-epoch@1"},
-        {"call":"checkpoints"},
         {"call":"complete","lease":"t-epoch@1","args":{"result":"ran"},"result":"ok"}
       ]
     },

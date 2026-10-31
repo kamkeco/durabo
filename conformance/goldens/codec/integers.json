@@ -22,7 +22,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"copy","seq":0,"value":{"ok":{"half":0.5,"list":[1,2.25,-3],"max":9007199254740991,"min":-9007199254740991,"minus_one":-1,"scaled":9007199254740991,"tiny":0.0000001,"zero":0}}},"result":"stored"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

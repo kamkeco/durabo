@@ -1,0 +1,93 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/fractional-milliseconds",
+  "title": "a fraction of a millisecond is refused by an SDK's millisecond API, as an enqueue delay and as a sleep, and the refused sleep takes no sequence number",
+  "description": "Durations on the wire are integer milliseconds, and a scenario's *_ms goes to the SDK's millisecond API, which must refuse a fraction; an SDK whose API takes other units rounds up to whole milliseconds instead (runner-protocol.md; STATUS, conformance conventions). The fractions are here, apart from timeouts/enqueue-delay and timeouts/sleep-durations, so an SDK whose API is in seconds runs those (the Python SDK: pending here until the coordinator decides how a seconds API meets this scenario).",
+  "guarantees": [
+    "timeouts"
+  ],
+  "queues": {
+    "q": {}
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "sleep",
+        "name": "fraction",
+        "delay_ms": 1.5,
+        "rejected": "value_profile"
+      },
+      {
+        "op": "sleep",
+        "name": "zero",
+        "delay_ms": 0
+      },
+      {
+        "op": "complete",
+        "result": "awake"
+      }
+    ],
+    "plain": [
+      {
+        "op": "complete",
+        "result": "ran"
+      }
+    ]
+  },
+  "tasks": {
+    "t-sleep": {
+      "queue": "q",
+      "task": "job"
+    },
+    "t-fraction": {
+      "queue": "q",
+      "task": "plain",
+      "options": {
+        "delay_ms": 1.5
+      }
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "enqueue",
+      "task": "t-fraction",
+      "expect": {
+        "rejected": "value_profile"
+      }
+    },
+    {
+      "do": "enqueue",
+      "task": "t-sleep"
+    },
+    {
+      "do": "await_state",
+      "task": "t-sleep",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t-fraction": {
+      "state": "never enqueued"
+    },
+    "t-sleep": {
+      "state": "succeeded",
+      "result": "awake",
+      "attempts": [
+        "suspended",
+        "succeeded"
+      ],
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "sleep",
+          "name": "zero"
+        }
+      ]
+    }
+  }
+}

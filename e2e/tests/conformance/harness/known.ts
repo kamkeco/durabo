@@ -93,6 +93,13 @@ export function judge(scenario: Scenario, result: PlayResult, entries: readonly 
   const tasks = corrected.tasks as JsonObject;
   for (const entry of entries) {
     for (const d of entry.differences) {
+      if (d.path === 'rejected') {
+        // Not in the history: the error an enqueue the scenario expects refused was refused with.
+        if (!result.settled.some((s) => s.what === 'rejected' && s.task === entry.task && s.got === d.actual && s.want === d.expected)) {
+          problems.push(`${entry.id} doesn't show as conformance/runners.json describes it: enqueue ${entry.task} wasn't refused as ${String(d.actual)}. Once the SDK is fixed, remove the entry`);
+        }
+        continue;
+      }
       const path = parsePath(d.path);
       const got = at(tasks[entry.task], path);
       const said = fromPlain(d.actual);
@@ -106,7 +113,7 @@ export function judge(scenario: Scenario, result: PlayResult, entries: readonly 
   }
   // A script's wait that found its task settled elsewhere is the entry's own `state` difference, or a problem.
   for (const s of result.settled) {
-    const covered = entries.some((e) => e.task === s.task && e.differences.some((d) => d.path === 'state' && d.actual === s.got && d.expected === s.want));
+    const covered = entries.some((e) => e.task === s.task && e.differences.some((d) => d.path === (s.what ?? 'state') && d.actual === s.got && d.expected === s.want));
     if (!covered) problems.push(settledLine(s));
   }
   problems.push(...checkExpectations(scenario, corrected), ...compareGolden(scenario.id, corrected, { update: false }));
