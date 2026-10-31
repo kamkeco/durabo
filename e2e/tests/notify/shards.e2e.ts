@@ -8,6 +8,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers } from '../claims/helpers.ts';
 import { Engine } from '../engine/helpers.ts';
+import { sqlError } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, Listener, shardOf, wakeChannels } from './helpers.ts';
 import { JOB, WakeListener } from './wake.ts';
 
@@ -33,6 +34,101 @@ test('each new queue takes the next of the 64 shards: 64 queues on 64 distinct s
   const last = queues[64] ?? '';
   await e.enqueue(last, 'job', {});
   expect((await wakeChannels(db, [last])).get(last)).toBe(map.get(queues[0] ?? ''));
+});
+
+test('queues created at once take distinct shards, even once a rolled-back assignment has run the turns past the names (review 4, F1)', async ({ db }) => {
+  const shard = async (name: string) =>
+    (await db.one<{ shard: number }>('select shard from ripresa.wake_queue_shards where queue = $1', [name])).shard;
+  const [s1, s2] = [await db.session(), await db.session()];
+  // Two sessions each create a queue in an open transaction, then both commit: neither reads the
+  // other's assignment, which isn't committed when it chooses.
+  const atOnce = async (a: string, b: string) => {
+    await s1.query('begin');
+    await s2.query('begin');
+    await s1.query('select * from ripresa_v1.put_queue($1)', [a]);
+    await s2.query('select * from ripresa_v1.put_queue($1)', [b]);
+    await s1.query('commit');
+    await s2.query('commit');
+    return [await shard(a), await shard(b)];
+  };
+  const rolledBack = async (names: string[]) => {
+    await s1.query('begin');
+    const rows = (await s1.query<{ channel: string }>('select channel from ripresa_v1.queue_channels($1)', [names])).rows;
+    await s1.query('rollback');
+    return rows.map((r) => shardOf(r.channel));
+  };
+
+  // P1: on a fresh install, two at once take shards 0 and 1.
+  expect(await atOnce('a1', 'b1')).toEqual([0, 1]);
+  // P3: a name asked of queue_channels in a transaction that rolled back had shard 2 and leaves it
+  // free, but the next name takes the shard at its own turn, past the hole.
+  expect(await rolledBack(['r1'])).toEqual([2]);
+  await db.query(`select * from ripresa_v1.put_queue('e1')`);
+  expect(await shard('e1')).toBe(3);
+  // P2: 63 names rolled back run the turns round to e1's shard, which is taken. The first of two
+  // queues created at once passes it for the next free shard, 4, which is the second's own turn's:
+  // without the assignment key both took 4. Now the second finds 4's key held and takes 5.
+  expect(await rolledBack(names(63, 'gone'))).toHaveLength(63);
+  expect(await atOnce('c1', 'c2')).toEqual([4, 5]);
+  // P2b: one after the other, the next two take the next free shards.
+  await db.query(`select * from ripresa_v1.put_queue('c3')`);
+  await db.query(`select * from ripresa_v1.put_queue('c4')`);
+  expect([await shard('c3'), await shard('c4')]).toEqual([6, 7]);
+  // Nothing holds an assignment key once its transaction has ended.
+  expect(
+    await db.one<{ n: number }>(
+      `select count(*)::int as n from pg_locks
+        where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database())
+          and classid::bigint = ripresa.lock_space() and objid::bigint between 1200 and 1263`,
+    ),
+  ).toEqual({ n: 0 });
+});
+
+test('two queue_channels calls at once that name the same new queues in opposite orders never deadlock, and each answers in its request order (review 4, F5)', async ({ db }) => {
+  const [s1, s2] = [await db.session(), await db.session()];
+  const channels = (s: typeof s1, queues: string[]) =>
+    s.query<{ queue: string; channel: string }>('select queue, channel from ripresa_v1.queue_channels($1)', [queues]);
+  // Each call is autocommit, as a worker's first call is. Every assignment's row stays locked to
+  // the end of its call, and the other call's assignment of that name waits for it: in request
+  // order the two calls each held a name the other waited for, and one failed with 40P01 after
+  // deadlock_timeout, once in every round.
+  const deadlocks: string[] = [];
+  for (let round = 0; round < 40; round++) {
+    const queues = Array.from({ length: 50 }, (_, i) => `n${round}_${i}`);
+    const reversed = [...queues].reverse();
+    const [a, b] = await Promise.allSettled([channels(s1, queues), channels(s2, reversed)]);
+    for (const r of [a, b]) {
+      if (r.status === 'rejected') deadlocks.push(`round ${round}: ${(r.reason as { code?: string }).code ?? String(r.reason)}`);
+    }
+    if (a.status === 'fulfilled' && b.status === 'fulfilled') {
+      expect(a.value.rows.map((r) => r.queue)).toEqual(queues);
+      expect(b.value.rows.map((r) => r.queue)).toEqual(reversed);
+      const fromA = new Map(a.value.rows.map((r) => [r.queue, r.channel]));
+      expect(b.value.rows.every((r) => fromA.get(r.queue) === r.channel)).toBe(true);
+    }
+  }
+  expect(deadlocks).toEqual([]);
+  // 2,000 names on 64 shards, still in turn: the 64 latest hold every shard.
+  expect(
+    await db.one<{ n: number }>(
+      'select count(distinct shard)::int as n from (select shard from ripresa.wake_queue_shards order by turn desc limit 64) as l',
+    ),
+  ).toEqual({ n: 64 });
+});
+
+test('T30: names asked of queue_channels keep their rows and shards for good, at most 1,000 a call, and a refused call adds none', async ({ db }) => {
+  const rows = async () => (await db.one<{ n: number }>('select count(*)::int as n from ripresa.wake_queue_shards')).n;
+  const asked = names(1000, 'never');
+  const first = await wakeChannels(db, asked);
+  expect(await rows()).toBe(1000);
+  expect(await sqlError(db.query('select * from ripresa_v1.queue_channels($1)', [names(1001, 'more')]))).toMatchObject({
+    code: '22023',
+  });
+  expect(await rows()).toBe(1000);
+  // None became a queue, and nothing prunes their names: asked again, each answers its shard.
+  expect(await db.one<{ n: number }>('select count(*)::int as n from ripresa.queues')).toEqual({ n: 0 });
+  expect(await wakeChannels(db, asked)).toEqual(first);
+  expect(await rows()).toBe(1000);
 });
 
 test("a busy queue never holds back an idle queue's arm: two names the old hash put on one shard now have two", async ({ db }) => {
@@ -129,12 +225,20 @@ test('an assignment reads the 63 latest, not every name: a queue created beside 
   const add = (from: number, to: number) =>
     db.query(`insert into ripresa.queues (name, created_at, updated_at)
               select 'bulk-' || g, ripresa.now(), ripresa.now() from generate_series(${from}, ${to}) as g`);
-  await add(1, 100);
   const s = await db.session();
-  await callBuffers(s, "select ripresa.wake_assign('warm-up')");
-  const few = await callBuffers(s, "select ripresa.wake_assign('probe-a')");
+  // An assignment's steady cost: the least of three calls, each rolled back, once the statistics
+  // are fresh. A call that plans again (after an autoanalyze, or a cache flush under load) pays
+  // catalog reads once: 57 more buffers after an ANALYZE, and once 805 in the full suite.
+  const cost = async (name: string) => {
+    await db.query('analyze ripresa.wake_queue_shards');
+    const runs: number[] = [];
+    for (let i = 0; i < 3; i++) runs.push(await callBuffers(s, `select ripresa.wake_assign('${name}-${i}')`));
+    return Math.min(...runs);
+  };
+  await add(1, 100);
+  const few = await cost('probe-a');
   await add(101, 3000);
-  const many = await callBuffers(s, "select ripresa.wake_assign('probe-b')");
+  const many = await cost('probe-b');
   // Deeper indexes add a few buffers (10 here); counting every name read all its pages (44).
   expect(many - few).toBeLessThanOrEqual(20);
   // Still in turn: the 64 latest names hold the 64 shards.

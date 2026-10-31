@@ -27,6 +27,6 @@ A suite of scenarios, independent of any language, that every SDK must pass with
 ## Done when
 
 - [ ] Every guarantee in the traceability table names at least one scenario.
-- [ ] Python and TypeScript pass every scenario with identical golden traces.
+- [ ] Python passes every scenario with the golden traces. TypeScript, whose runner already exists, joins in 1.1 with [E13](E13-typescript-sdk.md).
 - [ ] Adding a scenario needs no SDK code beyond what the runners already map.
 - [ ] A guide for SDK authors explains how to write a runner, using the SQL runner as its example.

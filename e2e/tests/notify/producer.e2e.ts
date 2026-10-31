@@ -10,7 +10,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import { Engine } from '../engine/helpers.ts';
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 import { ALL_WAKE_CHANNELS, armShards, countByChannel, Listener, shardOf, wakeChannels } from './helpers.ts';
-import { WakeListener } from './wake.ts';
+import { JOB, WakeListener } from './wake.ts';
 
 /** Whether `client` can take the shard's arm right now (and gives it back at once if so). */
 async function canArm(client: pg.Client, channel: string): Promise<boolean> {
@@ -93,7 +93,7 @@ test('an armed shard is notified at the commit, once per transaction, and no oth
   expect(await covered.release()).toEqual([]);
 });
 
-test("N-1: marks a session sets itself skip none of its decisions: ripresa.wake_marks counts only after its transaction's id", async ({ db }) => {
+test("N-1: marks of another transaction, or a session's leftover, skip none of its decisions: ripresa.wake_marks counts only after its transaction's id", async ({ db }) => {
   const e = await Engine.open(db);
   await e.putQueue('q7', {});
   const channel = (await wakeChannels(db, ['q7'])).get('q7') ?? '';
@@ -114,6 +114,27 @@ test("N-1: marks a session sets itself skip none of its decisions: ripresa.wake_
   await e.query('commit');
   expect(await listener.drain(e.client)).toEqual([{ channel, payload: '' }]);
   await e.query('reset ripresa.wake_marks');
+});
+
+test('F2: a transaction that writes marks with its own id skips its own decision, deliberately, and only the poll recovers it', async ({ db }) => {
+  const e = await Engine.open(db);
+  await e.putQueue('q7', {});
+  const channel = (await wakeChannels(db, ['q7'])).get('q7') ?? '';
+  const s = shardOf(channel) ?? -1;
+  const w = await WakeListener.open(db, [{ queue: 'q7', capabilities: JOB }], [channel]);
+  expect(await w.arm([channel])).toEqual([{ channel, key: 'arm', state: 'armed' }]);
+  await e.query('begin');
+  const own = (await e.one<{ x: string }>('select pg_current_xact_id()::text as x')).x;
+  await e.query("select set_config('ripresa.wake_marks', $1, true)", [`${own},q7=${s},`]);
+  await e.enqueue('q7', 'job', {});
+  await e.query('commit');
+  // The armed sentinel hears nothing, and its safety poll's check finds the work.
+  await w.settle(e.client);
+  expect(w.take(channel)).toEqual({ work: false, handover: false });
+  expect(await w.check([channel])).toEqual([{ channel, state: 'work' }]);
+  expect(await w.release()).toEqual([]);
+  // Arming again finds the work at once, as the worker's poll does.
+  expect(await w.arm([channel])).toEqual([{ channel, key: 'arm', state: 'work' }]);
 });
 
 test('a producer holds its shard key from its decision to its end, and a rollback sends nothing', async ({ db }) => {
