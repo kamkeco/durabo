@@ -113,7 +113,7 @@ That is E11's promise: tasks already past the point keep the old path, new ones 
 | `patched(p_task_id uuid, p_epoch bigint, p_lease_token uuid, p_seq int, p_name text)` | `(status text, seq int, kind text, name text)`. Lease-owned, fenced like `put_checkpoint` (section 3): the task row locked, the lease checked against `fence_now()` read after the lock. `p_seq` is `k`, 0–2,147,483,647; `p_name` follows the queue-name rule (`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`), and names starting `ripresa:` are the SDK's. Status, in this order: `lease_lost`; `exists` (the run already recorded `p_name`; `seq` is the `k` it was taken at, its stored value checked first: a value that isn't `{"seq": <int>}` quarantines the task with `corrupt_checkpoint`, status `quarantined`); `conflict` (the run holds a checkpoint at `p_seq` or later; `seq`, `kind` and `name` are the lowest one's, and nothing is written); `stored` (recorded at the next negative seq; counts as progress for `progress_ms`). A run already holding 1,000 patches raises `RP003` with CONSTRAINT `max_task_patches`. It ends no attempt, so it records no response: a repeat after a lost reply gets `exists` |
 | `replay_outline(p_task_id uuid)` | `(last_seq int, patches text[])`: the run's highest seq of 0 or more (−1 when it has none) and its patches' names in the order taken. Read without a lease, like `checkpoints`; two index probes |
 
-**SDK rules** (the contract's draft section gives them as rules 1 to 6):
+**SDK rules** (the contract's draft section gives them as rules 1 to 5):
 
 - `ctx.patched(id) -> bool` is synchronous, in async and sync handlers alike: its answer comes from the outline loaded before the handler started, so it can sit in an `if`. The outline is read with the first page of checkpoints (an SDK may pipeline the two) at every attempt above epoch 1; at epoch 1, `last_seq` is −1 and there are no patches.
 - The id is checked first (the name rule, the `ripresa:` prefix); an invalid one is the SDK's value-profile error. Like every durable call, `ctx.patched` is refused inside a step's function, and fails at once in an attempt that a refused call has spent (section 6 item 19 (b)).
@@ -131,6 +131,8 @@ async def checkout(ctx, order: Order) -> Receipt:
 ```
 
 **The cases.**
+
+- *Does a patch take a seq only when it's recorded?* Never, recorded or not. *What does a replay do when the checkpoint at the current seq isn't a patch, or is a different patch?* A replay never meets a patch at a seq. The checkpoint at `k` matters only through rule 3: any checkpoint at `k` or later means the run passed the point, whatever its kind.
 
 - *Two patches in a row:* independent ids, each decided by the rule; neither occupies a seq, so their order, or a later deploy adding a third between them, aligns nothing.
 - *A patch around a removed operation:* `if not ctx.patched("drop-audit"): await ctx.step("audit", ...)`. An old history holds `audit` at `k`: false, and the step replays. A new run records the patch and makes no `audit` step.
