@@ -1,5 +1,5 @@
-# The Ripresa CLI as a container image. Build it from the repository root, which holds the SDK and
-# the engine's SQL the CLI bundles:
+# The Ripresa CLI as a container image. Build it from the repository root, which holds the SDK, the
+# engine's SQL and the migration bundle the CLI carries:
 #
 #   docker build -f cli/Dockerfile -t ripresa-cli .
 #   docker run --rm -e RIPRESA_URL=postgresql://user:password@host:5432/db ripresa-cli doctor
@@ -17,6 +17,7 @@ RUN cd cli && npm ci --no-audit --no-fund
 COPY sdk/typescript/tsconfig.json sdk/typescript/
 COPY sdk/typescript/src sdk/typescript/src
 COPY sql/ripresa sql/ripresa
+COPY sql/migrations sql/migrations
 COPY cli/tsconfig.json cli/build.mjs cli/
 COPY cli/src cli/src
 RUN cd cli && npm run build && node dist/ripresa.cjs version

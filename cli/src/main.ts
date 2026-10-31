@@ -34,7 +34,8 @@ export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
 
 const EXITS = [
   'exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection · 4 no or incompatible engine ·',
-  '             5 permission denied · 6 not found · 7 refused in the current state · 70 internal error',
+  '             5 permission denied · 6 not found (migrate: the migration lock is held) ·',
+  '             7 refused in the current state (migrate: a step failed) · 70 internal error',
 ].join('\n');
 
 let json = process.argv.includes('--json');

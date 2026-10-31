@@ -1,6 +1,6 @@
 # The Ripresa CLI
 
-`ripresa` installs, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
+`ripresa` installs, upgrades, diagnoses, inspects and administers Ripresa without SQL (epic E19, first slice;
 the web UI comes later). It's written in TypeScript on the TypeScript SDK's client (connection
 limits, protocol negotiation, SQLSTATE mapping, the value profile), and ships as one executable, as
 an npm package and as a container image.
@@ -19,9 +19,14 @@ may hold a password. Every message about a connection names the host, port, data
 and where those settings came from; passwords are never shown.
 
 The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
-for a password and neither the URL nor `PGPASSWORD` gives one. A file that isn't a plain file, or
-that has group or world access, is ignored; one that can't be read gives no password. Each is a
-warning, and part of the fix when authentication then fails.
+for a password and neither the URL nor `PGPASSWORD` gives one (an empty `PGPASSWORD` counts as
+unset). Its lines match as libpq's do: the first whose host, port, database and user match gives
+the password; a field that is exactly `*` matches anything, and `\*` is a literal star; a
+`localhost` line matches no host, or a socket in a default socket directory (`/tmp`,
+`/var/run/postgresql`), and a socket elsewhere only a line naming its directory; the password ends
+at the first unescaped colon (write `\:` and `\\` for a colon and a backslash in it). A file that
+isn't a plain file, or that has group or world access, is ignored; one that can't be read gives no
+password. Each is a warning, and part of the fix when authentication then fails.
 
 Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
 client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
@@ -54,7 +59,9 @@ command that succeeded). With `--json`, stderr is empty or exactly one JSON obje
 
 Lists are pages by keyset over an index. A page ends with `more: ripresa ... --after <cursor>`
 (`"next"` in JSON, `null` on the last page); the cursor is opaque and belongs to the listing that
-printed it (the same state, queue and task filters). Every call the CLI makes reads at most 10,000
+printed it (the same state, queue and task filters). A row whose ordering doesn't change is never
+missed or repeated across pages; live workers move up their list with each heartbeat, so that list
+is one page (`workers`, below). Every call the CLI makes reads at most 10,000
 index entries, one budget for everything it lists and counts (contract, "Operator reads (E19)"):
 a filter the index can't apply, or counts that use the budget up, end a page early, with fewer rows
 (perhaps none), `"capped": true` and a cursor to go on from. Counts are bounded: each state is
@@ -69,11 +76,11 @@ nothing counts a whole backlog.
 | 0 | done; `doctor` found no problem (warnings allowed) |
 | 1 | `doctor` found at least one problem |
 | 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704) |
-| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command, a read-only server |
-| 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing |
-| 5 | permission denied (42501): the role's Ripresa mapping |
-| 6 | the task or schedule doesn't exist |
-| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled |
+| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
+| 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
+| 5 | permission denied (42501): the role's Ripresa mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
+| 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
+| 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
 | 130 | interrupted |
 
@@ -112,8 +119,8 @@ of live workers and of schedules (by state); and how far tick is behind. JSON: `
 {"live", "capped", "live_ms"}, "schedules": {"count", "capped", "by_state"}, "maintenance": [{"job",
 "due_at", "lag_ms", "item", "capped"}]}` (a maintenance row whose probe the budget stopped before it
 found anything has `due_at` and `lag_ms` null). With every task in a few states, `status` reads the
-budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,925+`,
-`2,962+` and `1,111+`.
+budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks show as `5,926+`,
+`2,963+` and `1,111+`; with every state over its share, each is counted to at least 1,111.
 
 ### `queues [--limit <n>] [--after <cursor>]`
 
@@ -126,19 +133,29 @@ first 1,111 of the running set, read once a page.
 
 ### `workers [--all] [--live-ms <ms>] [--limit <n>] [--after <cursor>]`
 
-Workers as `register_worker` and `heartbeat_worker` recorded them, most recently seen first: by
-default the live ones (seen within 30 s; workers heartbeat every 5 s), with `--all` every
-registration. Each shows its state (live, draining, gone), when it was last seen, its running tasks,
-host, pid, SDK, queues and task versions. JSON: `{"workers": [{"worker_id", "queues",
-"capabilities", "sdk", "host", "pid", "draining", "registered_at", "last_seen_at", "seen_ms_ago",
-"live", "running"}], "next", "running_capped", "live_ms"}`: with `running_capped`, the running set
-has more tasks than the call reads, and each `running` is a lower bound (`3+`).
+Workers as `register_worker` and `heartbeat_worker` recorded them: by default the live ones (seen
+within 30 s; workers heartbeat every 5 s), most recently seen first, and with `--all` every
+registration, the dead too, by worker id. Each shows its state (live, draining, gone), when it was
+last seen, its running tasks, host, pid, SDK, queues and task versions. A page has up to 1,000
+workers by default (`--limit`).
+
+Each heartbeat moves a live worker to the top of the live list, so a worker that heartbeats
+between two pages would move ahead of the cursor and be missed: the live list is one page. When
+more workers are live than it shows, `workers` says the list is capped (`"capped": true`) and
+prints no `more:` line; `--all` pages through every registration by worker id, which never
+changes, so its pages miss and repeat no one (`more: ripresa workers --all --after <cursor>`).
+
+JSON: `{"workers": [{"worker_id", "queues", "capabilities", "sdk", "host", "pid", "draining",
+"registered_at", "last_seen_at", "seen_ms_ago", "live", "running"}], "next", "capped",
+"running_capped", "live_ms"}`: with `running_capped`, the running set has more tasks than the call
+reads, and each `running` is a lower bound (`3+`).
 
 ### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--limit <n>] [--after <cursor>]`
 
 A page of tasks, 50 by default (at most 1,000). Without `--state`, newest first (ids are UUIDv7);
 ready tasks in claim order (queue, task, version, claim rank); running ones by id; succeeded ones by
-queue, most recently finished first; any other state by queue, newest first. With a state, the
+queue descending (z to a), most recently finished first; any other state by queue descending,
+newest first. With a state, the
 queue is an index condition; `--task` is one for ready tasks of a queue; any other filter is checked
 row by row within the page's bound. JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
@@ -154,7 +171,9 @@ JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 The result is shown to a role mapped to observer or producer, the roles that read it through
 `task`; a role mapped to administrator alone sees its size (`result_bytes`, like `payload_bytes`)
 and `result` is absent from its JSON. Errors and audit entries are shown to both operator roles
-(contract, "Operator reads (E19)").
+(contract, "Operator reads (E19)"), and so is the idempotency key, which applications often build
+from business identifiers. Who may see a result is judged by the role the CLI logs in as
+(`session_user`), not by a role set after login.
 
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
@@ -171,14 +190,19 @@ attempt budget. Exit 0 resumed, 7 not resumable (its state is shown), 6 not foun
 ### `schedules [list] [--limit <n>] [--after <cursor>]`
 
 Schedules by name: state, when (cron or interval and time zone), the task it enqueues, next and last
-fire, how many fired, owner. JSON: `{"schedules": [{"name", "owner", "state", "spec",
-"next_fire_at", "pending_fire_at", "last_fire_at", "last_task_id", "fired", "overlapped", "dropped",
-"missed_through", "handled_through", "error", "created_at", "updated_at"}], "next"}`.
+fire, how many fired, owner. Like the task lists it carries no values: each `spec` is the
+schedule's timing, policies and options without the payload and the headers (`payload_bytes`
+instead), and of an error only its type. `schedules show` has the whole definition. JSON:
+`{"schedules": [{"name", "owner", "state", "spec", "payload_bytes", "next_fire_at",
+"pending_fire_at", "last_fire_at", "last_task_id", "fired", "overlapped", "dropped",
+"missed_through", "handled_through", "error_type", "created_at", "updated_at"}], "next"}`.
 
 ### `schedules show <name>`
 
 One schedule with its policies, counters, error and next five fire times (UTC and local). Exit 6
-when it doesn't exist. JSON: `{"schedule": {...}, "next_fire_times": [{"fire_at", "local_time"}]}`.
+when it doesn't exist. JSON: `{"schedule": {...}, "next_fire_times": [{"fire_at", "local_time"}]}`,
+the schedule as `ripresa_v1.schedule` returns it: its whole definition, payload and headers
+included, and its whole error.
 
 ### `schedules pause <name>` and `schedules resume <name>` `[--reason <text>] [--on-behalf-of <who>]`
 
@@ -191,19 +215,77 @@ from now, a quarantined one from where it stopped). Exit 0 done or already so, 6
 The next fire times (10 by default, at most 1,000) of a stored schedule, or of a definition as
 `put_schedule` takes it, storing nothing. JSON: `{"fire_times": [{"fire_at", "local_time"}]}`.
 
-### `migrate [--dry-run]`
+### `migrate [--dry-run] [--role <owner>] [--takeover] [--lock-wait-ms <ms>]`
 
-Installs the engine the CLI carries (the SQL files are in the executable), the way the SDKs'
-`migrate` does: every file of sql/ripresa in one transaction under the SDKs' advisory lock, recording
-the source hash. Before 0.1 there are no upgrades: a compatible engine is left alone (a different
-source hash is noted), and a partial, foreign or incompatible one is refused with exit 4. `--dry-run`
-lists the steps it would run and changes nothing. The role that runs it owns the engine. JSON:
-`{"dry_run", "plan": {"action": "install"|"none"|"refuse", "summary", "steps": [{"id",
-"description"}], "installed", "sources", "notes", "fix"?}, "result": {"action", "summary"} | null}`.
+Runs E17's migration loop (contract, "Upgrades and history (E17)"), of which the CLI is the default
+runner. A database without Ripresa is first installed from the SQL files the CLI carries, in one
+transaction under an advisory lock; the role that runs it (or `--role`'s) owns the engine, and the
+install records the bundle's base migration. Then, as on any install, the loop runs over the
+migration bundle the CLI carries (sql/migrations/bundle.json, byte for byte; `RIPRESA_BUNDLE`
+replaces it with a file's): the engine plans and records every step, and the CLI runs each one on
+the one session that holds the migration lock. A `tx`, `batch` or `check` step runs in a
+transaction that `migrate_begin` marks as the step's, and commits with its report; a step whose
+lock blocks writes goes in one message with its report and `COMMIT`; a `nontx` step runs outside
+any transaction, recorded as started first; a step a lock timeout, serialization failure or
+deadlock stopped (55P03, 40001, 40P01) runs again after a back-off, up to 20 times in a row.
 
-`migrate` sits behind a `Migrator` interface (`plan`, then `apply`), so E17's engine-driven migration
-loop can replace today's installer: the engine plans and records each step, and the CLI runs them,
-as the default runner and the partition maintainer's sidecar.
+Only the owner of the ripresa and ripresa_v1 schemas migrates: connect as the owner, or as a login
+that is a member of it with `--role <owner>`. A run stopped anywhere (killed, its connection lost, a
+step failing) resumes with the next run: a `nontx` step that was interrupted gets its cleanup
+first. An install from before migrations is refused (exit 4) with how to adopt it: run the release's
+sql/ripresa/970 to 974 on it once, as the owner, in one transaction.
+
+It prints what happens as it happens: the migrations by status (`installed`, `adopted`, `applied`,
+`in progress`, `replaced`, `registered`, then `newer` for those the database has beyond the bundle),
+each statement's outcome (`2.1 tx run: done in 12 ms`; for a step sent in one message, how long
+that message held its lock), a batch's progress, each retry (`2.1 tx run: 55P03 after 301 ms, again in
+250 ms`), then the schema version it reached. `--dry-run` lists every step not done, in the order
+the run takes them, with its kind, what the run would do with it now (`run`, `cleanup` or `done`),
+the locks it takes, its lock budget (`-` when its lock lets writes through), its statement timeout,
+its estimate, its earlier attempts and its statement, and writes nothing: it loads the bundle in a
+transaction it rolls back, and releases the lock. For a database without Ripresa it lists the
+install's files.
+
+JSON: `{"dry_run", "plan": {"action": "install"|"migrate"|"refuse", "summary", "steps": [{"id",
+"description"}], "sources": {"hash", "files", "origin", "bundle"}, "notes", "fix"?}, "result":
+{"action": "installed"|"migrated"|"none"|"planned", "summary", "lock": {"status", "from"},
+"migrations": [{"version", "name", "status"}], "plan": [{"version", "step", "kind", "next", "locks",
+"lock_budget_ms", "lock_timeout_ms", "statement_timeout_ms", "estimate_ms", "attempts", "cleanups",
+"last_error", "statement"}], "steps": [{"version", "step", "kind", "phase", "status", "ms",
+"message_ms"?}], "schema_version"} | null}`: `result` is null for a refusal and for an install's dry
+run, `plan` holds the dry run's steps, and `steps` what the run did, a retry being a step whose
+`status` is the SQLSTATE.
+
+Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
+(a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or
+`CREATE` on the schemas granted to another role: revoke it, as `configure_grants('{}')` does), 6 the
+migration lock is held, 7 a step failed.
+
+**When the migration lock is held.** Another session holds it: another migration, the owner's
+maintenance pass, a client that lost its connection, or a session of a role that isn't a migrator.
+`migrate` prints the engine's advice, which names the session (its pid, role and application) and
+who can end it, checks again about once a second for `--lock-wait-ms` (60 s by default), then exits
+6. Run it again once that session is done. A stuck session of the owner's own login is ended by
+`migrate --takeover`, as the owner may end its own sessions; a stuck client that logged in as your
+own login role and set its role to the owner is ended by `migrate --takeover --role <owner>` run as
+that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
+another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
+the `pg_terminate_backend` the advice gives.
+
+**When a migration can never complete.** A step that fails on every run (exit 7, naming the
+migration, step, kind, SQLSTATE and message) keeps the database at the migration before it, while
+the previous release's workers keep running. When its cause can be fixed (data a check gates on,
+disk space, a lock held for good), fix it and run `migrate` again. When it can't (a gate on data
+that never clears, a unique index meeting duplicates), the fix is a release whose migration
+`replaces` the broken one's checksum: run that release's `ripresa migrate`, which reports the
+migration `replaced` and runs the new steps (those done or started here must be the same, member for
+member). An applied migration is never replaced: a release fixes it forward with a new one. A
+bundle whose migration a later release replaced here is refused (exit 4): use that release's CLI
+or a newer one.
+
+`migrate` sits behind a `Migrator` interface (`plan`, read from the catalog, then `apply`, on a
+session of its own), the engine's install and loop being one implementation: the partition
+maintainer's sidecar will drive the same loop.
 
 ### `help [<command>]`, `--help`
 
@@ -218,14 +300,17 @@ command list and exits 2; with `--json` it's a usage error like any other. With 
 
 The CLI's version, its protocol, the SDK and Node versions, and the source hash of the engine it
 installs; with `--url` or `RIPRESA_URL`, the server's version and installed protocols too. Needs no
-database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's.
+database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a directory's, and
+`RIPRESA_BUNDLE` the carried migration bundle with a file's (tests use them; an operator runs what
+the CLI carries).
 
 ## The read functions
 
 The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
 observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
-search_path, keeps to its indexes whatever the statistics say (sequential scans, bitmap scans, sorts
-and incremental sorts off), and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
+search_path; every one but `role_map`, which reads only the role map and the catalogs, keeps to its
+indexes whatever the statistics say (sequential scans, bitmap scans, sorts and incremental sorts
+off) and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
 guards their plans and e2e/tests/cli/budget.e2e.ts counts what each call reads. Their signatures,
 roles, bounds, cursors, orderings and caps are public interface, stated in the contract's
 [Operator reads (E19)](design/core-contract.md#operator-reads-e19), with who sees a task's result.
