@@ -154,7 +154,8 @@ reads, and each `running` is a lower bound (`3+`).
 
 A page of tasks, 50 by default (at most 1,000). Without `--state`, newest first (ids are UUIDv7);
 ready tasks in claim order (queue, task, version, claim rank); running ones by id; succeeded ones by
-queue, most recently finished first; any other state by queue, newest first. With a state, the
+queue descending (z to a), most recently finished first; any other state by queue descending,
+newest first. With a state, the
 queue is an index condition; `--task` is one for ready tasks of a queue; any other filter is checked
 row by row within the page's bound. JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
@@ -245,8 +246,9 @@ database otherwise. `RIPRESA_SQL_DIR` replaces the carried SQL files with a dire
 
 The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
 observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
-search_path, keeps to its indexes whatever the statistics say (sequential scans, bitmap scans, sorts
-and incremental sorts off), and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
+search_path; every one but `role_map`, which reads only the role map and the catalogs, keeps to its
+indexes whatever the statistics say (sequential scans, bitmap scans, sorts and incremental sorts
+off) and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
 guards their plans and e2e/tests/cli/budget.e2e.ts counts what each call reads. Their signatures,
 roles, bounds, cursors, orderings and caps are public interface, stated in the contract's
 [Operator reads (E19)](design/core-contract.md#operator-reads-e19), with who sees a task's result.

@@ -4,6 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { Processes, TestDb } from '../../fixtures/index.ts';
+import { sqlError } from '../security/helpers.ts';
 import { cli, enqueue, json } from './helpers.ts';
 
 const TASKS = 10_050;
@@ -99,6 +100,27 @@ test('workers: --all walks every registration by id, so a heartbeat between page
   const liveText = await cli(procs, db, ['workers', '--live-ms', '3600000']);
   expect(liveText.stdout).toContain('more than 1,000 workers are live');
   expect(liveText.stdout).toContain('ripresa workers --all');
+});
+
+test('listings by state go by queue descending; a name cursor resumes after any name, and a cursor object of another listing fails with 22023 (CLI review 2, N3 and N4)', async ({ db, procs }) => {
+  await enqueue(db, 'a1', 'job', 2, { delay_ms: 3_600_000 });
+  await enqueue(db, 'z9', 'job', 2, { delay_ms: 3_600_000 });
+  const scheduled = json<Page>(await cli(procs, db, ['tasks', 'list', '--state', 'scheduled', '--json']));
+  expect(scheduled.tasks.map((t) => t.queue)).toEqual(['z9', 'z9', 'a1', 'a1']);
+  // Name cursors: any name will do, a queue's or schedule's or not.
+  const page = async (sql: string, args: unknown[]) => (await db.query<{ page: Record<string, unknown> }>(`${sql} as page`, args))[0]?.page;
+  expect(await page('select ripresa_v1.list_queues($1, 5)', ['zz-not-a-queue'])).toEqual({ queues: [], next: null, capped: false });
+  expect(((await page('select ripresa_v1.list_queues($1, 5)', ['b-not-a-queue']))?.queues as Array<{ queue: string }>).map((q) => q.queue)).toEqual(['z9']);
+  expect(await page('select ripresa_v1.list_schedules($1, 5)', ['zz-not-a-schedule'])).toEqual({ schedules: [], next: null });
+  // Cursor objects: one of another listing is refused.
+  const workers = '{"all": false, "key": ["2030-01-01T00:00:00.000000Z", "00000000-0000-4000-8000-000000000001"]}';
+  for (const [sql, after] of [
+    ['select ripresa_v1.list_tasks(null, null, null, $1::jsonb, 5)', workers],
+    ['select ripresa_v1.list_workers(true, 30000, $1::jsonb, 5)', workers],
+    ['select ripresa_v1.ready_versions(30000, 5, $1::jsonb)', workers],
+  ] as const) {
+    expect(await sqlError(db.query(sql, [after])), sql).toMatchObject({ code: '22023' });
+  }
 });
 
 test('a filter the index can\'t apply ends a page at its scan bound, and the cursor carries on', async ({ db, procs }) => {

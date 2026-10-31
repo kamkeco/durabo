@@ -77,3 +77,15 @@ test('every read function reaches growing tables by index and reads a bounded nu
   }
   expect(problems).toEqual([]);
 });
+
+test('the one rule\'s settings: every read function sets them but role_map, which reads only the role map and the catalogs (CLI review 2, N5)', async ({ db }) => {
+  const reads = ['task_counts', 'list_tasks', 'task_detail', 'list_queues', 'list_workers', 'list_schedules', 'ready_versions', 'maintenance_lag', 'role_map'];
+  const rows = await db.query<{ name: string; definer: boolean; config: string[] }>(
+    `select p.proname as name, p.prosecdef as definer, coalesce(p.proconfig, '{}') as config from pg_proc as p
+      where p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = any ($1) order by p.proname`, [reads]);
+  const searchPath = 'search_path=pg_catalog, ripresa, pg_temp';
+  const rule = [searchPath, 'jit=off', 'enable_seqscan=off', 'enable_bitmapscan=off', 'enable_sort=off', 'enable_incremental_sort=off'].sort();
+  expect(rows.map((r) => ({ name: r.name, definer: r.definer, config: [...r.config].sort() }))).toEqual([...reads].sort().map((name) => ({
+    name, definer: true, config: name === 'role_map' ? [searchPath] : rule,
+  })));
+});
