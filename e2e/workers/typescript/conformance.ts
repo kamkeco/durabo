@@ -5,7 +5,8 @@
 // through the Context (conformance-handlers.ts). Kill points and handler_done come from
 // conformance-observer.ts until the SDK has its testing observer.
 //
-//   node e2e/workers/typescript/conformance.ts        (the suite starts it, from the repository root)
+//   node e2e/workers/typescript/conformance.ts           (the suite starts it, from the repository root)
+//   node e2e/workers/typescript/conformance.ts <defect>  (broken-runners.e2e.ts: the SDK misconfigured, CONFIG_DEFECTS)
 
 import {
   App, connect, type LogFields, type Logger, TaskBoundError, type TaskHandle, ValueProfileError, type Worker,
@@ -17,6 +18,18 @@ import { enqueueOptions, handlerFor, native, registerErrors, type Runtime } from
 import { Observer, pg } from './conformance-observer.ts';
 
 const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
+/**
+ * The SQL broken runners' defects (runners/broken.ts) that a TypeScript application gets from the
+ * SDK's own options, with no patch to the SDK (item 9): its worker options as a user could set them.
+ */
+const CONFIG_DEFECTS: Record<string, (o: { concurrency: number }) => { concurrency?: number; debugValues?: boolean }> = {
+  // serial-worker: one handler at a time, whatever concurrency the suite asked for.
+  'serial-worker': () => ({ concurrency: 1 }),
+  // leaky-*: diagnostics with the values they name (WorkerOptions.debugValues), which by default carry none.
+  'debug-values': () => ({ debugValues: true }),
+};
+const defect = process.argv[2];
+if (defect !== undefined && CONFIG_DEFECTS[defect] === undefined) throw new Error(`no configuration defect ${defect}`);
 const TASK_ID = /task ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/;
 
 const protocol = new Protocol();
@@ -64,7 +77,7 @@ async function start(command: StartCommand): Promise<void> {
   const o = command.worker;
   worker = app.worker({
     queues: o.queues, concurrency: o.concurrency, leaseMs: o.lease_ms, pollIntervalMs: o.poll_ms, shutdownGraceMs: o.shutdown_grace_ms,
-    handleSignals: false, logger: logger(),
+    handleSignals: false, logger: logger(), ...(defect === undefined ? {} : CONFIG_DEFECTS[defect]!(o)),
   });
   running = worker.run();
   running.catch((error: unknown) => {

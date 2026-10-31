@@ -5,7 +5,10 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { compareGolden } from './harness/golden.ts';
 import { play } from './harness/play.ts';
-import { CATALOG_OPT_OUTS, loadScenarios, type RunnerSpec } from './harness/scenario.ts';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { CATALOG_OPT_OUTS, loadRunners, loadScenarios, ROOT, type RunnerSpec } from './harness/scenario.ts';
 
 const BROKEN: RunnerSpec = {
   name: 'broken',
@@ -13,6 +16,14 @@ const BROKEN: RunnerSpec = {
   command: ['node', 'e2e/tests/conformance/runners/broken.ts'],
   reference: false,
 };
+/**
+ * The TypeScript SDK's runner, misconfigured by its argument (CONFIG_DEFECTS in its conformance.ts):
+ * an SDK counterpart of a SQL broken runner, where the SDK's own options give the same defect (item 9).
+ */
+const TYPESCRIPT = loadRunners().find((r) => r.name === 'typescript');
+const MISCONFIGURED: RunnerSpec | undefined = TYPESCRIPT === undefined || (TYPESCRIPT.requires !== undefined && !existsSync(join(ROOT, TYPESCRIPT.requires)))
+  ? undefined
+  : { ...TYPESCRIPT, name: 'typescript-misconfigured', known: {} };
 
 // Every wait gets the scenarios' own 30 s on the wall clock, room for a loaded machine (the review
 // saw rerun-step miss a 10 s one). A case marked `timesOut` fails on a wait for something the broken
@@ -20,7 +31,7 @@ const BROKEN: RunnerSpec = {
 // scenario's own longer ones (60 s for a cancellation a renewal delivers) included.
 // A case marked `corrupts` leaves rows the specification's catalog flags, by its defect: those
 // invariants are opted out of at teardown (its scenario's own opt-outs apply too).
-const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true; corrupts?: string[] }> = [
+const cases: Array<{ defect: string; what: string; scenario: string; reads?: RegExp; passes?: true; timesOut?: true; corrupts?: string[]; runner?: RunnerSpec }> = [
   { defect: 'no-lease-token', what: 'writes checkpoints without its lease token', scenario: 'lifecycle/two-steps', reads: /with a token no claim returned/ },
   { defect: 'rerun-step', what: 'runs a step again after its checkpoint', scenario: 'recovery/kill-after-checkpoint', reads: /step reserve ran 2 time\(s\), expected 1/ },
   { defect: 'reorder-steps', what: 'reorders steps', scenario: 'lifecycle/two-steps', reads: /t1: checkpoints is/ },
@@ -133,6 +144,24 @@ for (const scenario of [
   'waits/children-first-with-failure', 'waits/wait-timeout-cancels-children', 'waits/wait-timeout-keeps-children',
 ]) cases.push({ defect: 'sends-defaults', what: `(control) sends the option members the engine defaults, in ${scenario}`, scenario, passes: true });
 
+// Item 9: the SQL broken runners an SDK reproduces through its own options alone. The TypeScript
+// SDK's concurrency and debugValues give serial-worker and the leaky diagnostics; no option turns
+// off its fence, its numbering, its replay, its codec or its outcome calls, which every other
+// defect is about, so those have no counterpart without patching the SDK.
+if (MISCONFIGURED !== undefined) {
+  cases.push(
+    { defect: 'serial-worker', what: 'runs one handler at a time (TypeScript: concurrency 1)', scenario: 'lifecycle/concurrent-tasks', reads: /no kill point after_claim of t2/, timesOut: true, runner: MISCONFIGURED },
+    {
+      defect: 'debug-values', what: 'puts checkpoint values in its nondeterminism diagnostic (TypeScript: debugValues)', scenario: 'replay/renamed-step-quarantines',
+      reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-marker\)/, runner: MISCONFIGURED,
+    },
+    {
+      defect: 'debug-values', what: 'quotes an unreplayed operation (TypeScript: debugValues)', scenario: 'replay/unreplayed-checkpoint-quarantines',
+      reads: /nondeterminism diagnostic carries a checkpoint value \(s3cr3t-reserve\)/, runner: MISCONFIGURED,
+    },
+  );
+}
+
 for (const c of cases) {
   test(c.passes ? `conformance: the suite passes a runner that ${c.what}` : `conformance: the suite fails a runner that ${c.what}`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
@@ -140,7 +169,7 @@ for (const c of cases) {
     const out = CATALOG_OPT_OUTS[scenario.id];
     if (out !== undefined) invariants.optOut(out.why, out.ids);
     if (c.corrupts !== undefined) invariants.optOut(`the broken runner ${c.what}, which the catalog flags too`, c.corrupts);
-    const result = await play(scenario, { db, procs, network, clock }, { runner: BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
+    const result = await play(scenario, { db, procs, network, clock }, { runner: c.runner ?? BROKEN, args: [c.defect], ...(c.timesOut ? { awaitTimeoutMs: 10_000, waitCapMs: 10_000 } : { awaitTimeoutMs: 30_000 }) });
     const problems = [...result.problems, ...compareGolden(scenario.id, result.actual, { update: false })].join('\n\n');
     if (c.passes) expect(problems).toBe('');
     else expect(problems).toMatch(c.reads!);
