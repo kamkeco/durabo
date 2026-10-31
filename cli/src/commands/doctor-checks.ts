@@ -73,7 +73,7 @@ export function checkVersion(f: Facts): CheckResult {
 }
 
 export async function checkEngine(db: Db, f: Facts): Promise<CheckResult> {
-  const reinstall = 'drop the ripresa and ripresa_v1 schemas and run `ripresa migrate` (before 0.1 there are no upgrades)';
+  const reinstall = 'drop the ripresa and ripresa_v1 schemas and run `ripresa migrate`, which installs the engine into a database without them';
   if (!f.hasRipresa && !f.hasV1) return result('engine', 'problem', 'no Ripresa engine in this database', [], 'install it with `ripresa migrate` (`--dry-run` lists what it runs)');
   if (!f.hasRipresa || !f.hasV1) return result('engine', 'problem', 'only one of the ripresa and ripresa_v1 schemas exists: a partial or foreign install', [], reinstall);
   if (!f.functions.includes('hello')) return result('engine', 'problem', 'ripresa_v1 has no hello(): a partial or foreign install', [], reinstall);
@@ -84,13 +84,13 @@ export async function checkEngine(db: Db, f: Facts): Promise<CheckResult> {
   } catch (err) {
     const e = toCliError(err, db.target);
     if (e.kind === 'permission') return result('engine', 'skip', `role ${f.role} can't call hello(), so the engine can't be asked (see privileges)`);
-    if (e.kind === 'schema') return result('engine', 'problem', e.message, [], 'use a CLI of the engine\'s release, or install this one\'s into a fresh database');
+    if (e.kind === 'schema') return result('engine', 'problem', e.message, [], 'an older engine: run `ripresa migrate` as its owner, which upgrades it; a newer one: use the CLI of its release');
     throw e;
   }
   const missing = [...new Set([...REQUIRED_FUNCTIONS, ...CLI_FUNCTIONS])].filter((name) => !f.functions.includes(name));
   if (missing.length > 0) {
     return result('engine', 'problem', `the engine lacks functions this CLI and the SDKs call: ripresa_v1.${missing.join(', ripresa_v1.')}`, [],
-      `a partial install, or an older release: ${reinstall}`);
+      `an older release: run \`ripresa migrate\` as the engine's owner, which upgrades it; a partial install: ${reinstall}`);
   }
   f.engine = true;
   return result('engine', 'ok', `installed, protocols ${hello.min} to ${hello.max} (this CLI speaks ${PROTOCOL}), sources ${hello.source_hash ?? 'unrecorded'}${hello.test_install ? ', a test install' : ''}`);
