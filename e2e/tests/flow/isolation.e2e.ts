@@ -122,10 +122,13 @@ test.describe('put_queue and isolation levels', () => {
     const [j] = await enqueueKeyed(e, 1, 'j');
     await worker.query('begin isolation level read committed');
     expect(await worker.claim('q', { limit: 1, leaseMs: 3_600_000, caps: [{ task: 'job', version: 1 }] })).toHaveLength(1);
-    // Under REPEATABLE READ or SERIALIZABLE the change is refused at once, without waiting.
+    // Under REPEATABLE READ or SERIALIZABLE the change is refused at once, without waiting (a wait
+    // would end in 55P03).
+    await admin.query("set lock_timeout = '2s'");
     for (const level of STRONG) {
       expect((await putAt(admin, level, 'q', { max_running_per_key: 1 }))?.code, level).toBe('25000');
     }
+    await admin.query('reset lock_timeout');
     const adminPid = await admin.pid();
     const change = admin.putQueue('q', { max_running_per_key: 1 });
     await waitUntil(
