@@ -281,6 +281,88 @@ begin
   return ripresa.tick_lock_waits(v_ids, p_parents);
 end $$;
 
+-- The longest prefix of p_ids, the units of a batch in order, which the caller holds with their
+-- related rows, whose transitions write at most p_budget rows (rule f), each counted by what it
+-- will really write, its triggers' rows included (E06's, 500_waits.sql; flow control's,
+-- 750_flow.sql):
+-- - p_extra rows of the job's own a unit (the delete of its deferral or of its queue entry);
+-- - nothing more for a task that's gone or final; for p_kind 'cancel' (the cascade) and a running
+--   task, its request, unless it was asked already;
+-- - otherwise its row, and for p_kind 'running' (the task leaves running) its lease and attempt,
+--   for 'final' (deadlines: it fails) a waiting task's wait, for 'cancel' a waiting task's wait and
+--   its checkpoint; the slots it holds, three rows each (the holder, the token or debt it pays, a
+--   held task the token admits), and its place in its queue's count;
+-- - and, since it may end final (a task leaving running may), its parent's row and, once per
+--   parent wait, for the unit that satisfies it, the resolution: the wait, its checkpoint, the
+--   parent's row and the rows it records (every child for mode all, the winner for first).
+-- When even the first doesn't fit, it's taken alone if p_alone: a unit can't be split, so it makes
+-- a batch of its own, the one exception to the bound (contract section 8, rule f): a child's
+-- transition with the resolution of its parent's wait of up to 1,000 children writes at most
+-- 1,015 rows, its deferral, its two slots and its count included. o_rows: what the prefix writes.
+create function ripresa.tick_prefix(p_ids uuid[], p_kind text, p_budget int, p_extra int, p_alone boolean,
+  out o_ids uuid[], out o_rows int)
+language plpgsql
+as $$
+declare
+  v_id uuid;
+  v_task record;
+  -- A row of ripresa.waits (500_waits.sql, created after this file).
+  v_wait record;
+  v_cost int;
+  -- Per parent wait met so far: the children it still waits for, those of the prefix not counted.
+  v_parents uuid[] := '{}';
+  v_left int[] := '{}';
+  v_at int;
+begin
+  o_ids := '{}';
+  o_rows := 0;
+  foreach v_id in array coalesce(p_ids, '{}') loop
+    -- The task, its parent and its slots, each probed by its key (rule g).
+    select t.state, t.cancel_requested, t.parent_id, t.counted, p.state as parent_state,
+           (select count(*)::int from ripresa.flow_slots as s where s.task_id = t.id) as slots
+    into v_task
+    from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
+    where t.id = v_id;
+    v_cost := p_extra;
+    if not found or v_task.state in ('succeeded', 'failed', 'cancelled') then
+      null;
+    elsif p_kind = 'cancel' and v_task.state = 'running' then
+      v_cost := v_cost + case when v_task.cancel_requested then 0 else 1 end;
+    else
+      v_cost := v_cost + 1 + 3 * v_task.slots + case when v_task.counted then 1 else 0 end
+        + case when p_kind = 'running' then 2
+               when v_task.state = 'waiting' then case when p_kind = 'cancel' then 2 else 1 end
+               else 0 end;
+      if v_task.parent_state is not null then
+        v_cost := v_cost + 1;
+        if v_task.parent_state = 'waiting' then
+          select * into v_wait from ripresa.waits as w where w.task_id = v_task.parent_id;
+          if found and v_wait.kind = 'wait' and v_id = any (v_wait.children) then
+            v_at := array_position(v_parents, v_task.parent_id);
+            if v_at is null then
+              v_parents := v_parents || v_task.parent_id;
+              v_left := v_left || case when v_wait.mode = 'first' then 1 else
+                (select count(*)::int from unnest(v_wait.children) as k(id)
+                 cross join lateral (select ct.state from ripresa.tasks as ct where ct.id = k.id offset 0) as ct
+                 where ct.state not in ('succeeded', 'failed', 'cancelled')) end;
+              v_at := cardinality(v_parents);
+            end if;
+            v_left[v_at] := v_left[v_at] - 1;
+            if v_left[v_at] = 0 then
+              v_cost := v_cost + 3 + case when v_wait.mode = 'all' then cardinality(v_wait.children) else 1 end;
+            end if;
+          end if;
+        end if;
+      end if;
+    end if;
+    if o_rows + v_cost > p_budget and (cardinality(o_ids) > 0 or not p_alone) then
+      exit;
+    end if;
+    o_ids := o_ids || v_id;
+    o_rows := o_rows + v_cost;
+  end loop;
+end $$;
+
 -- Quarantines a row that made a maintenance job fail (T13), from whatever state it's in. The caller
 -- holds the task row and has reserved one exception scope for this. Returns 'held' when a row the
 -- quarantine touches is held before it starts: it opened no scope. Otherwise it opened its scope,

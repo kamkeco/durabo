@@ -17,11 +17,12 @@
 --     and owners never starve the rest;
 -- (e) each reports when its next item falls due, deferred, held and skipped work included;
 -- (f) a batch writes at most 300 rows, counting what the triggers write (a cancelled child's
---     parent, its wait and checkpoint, a parent wait the cancellation resolves) and the job's
---     bookkeeping: the deferrals it deletes and the cascade's cursor.
+--     parent, its wait and checkpoint, a parent wait the cancellation resolves, the slots it frees:
+--     tick_prefix, 400_tick.sql) and the job's bookkeeping: the deferrals it deletes and the
+--     cascade's cursor.
 -- The one exception to (f) is a cancellation that resolves its parent's child wait: the child's
 -- final transition and the resolution its trigger performs are one unit, which records up to 1,000
--- rows (a wait covers at most 1,000 tasks) and writes at most 1,008 in all; it runs alone in its
+-- rows (a wait covers at most 1,000 tasks) and writes at most 1,015 in all; it runs alone in its
 -- batch, which writes nothing else, the job's cursor and its deferral included (contract section
 -- "Waits, mailboxes and child workflows (E06)"). A row that fails is no exception: the runner
 -- halves its batch down to the row, whose handling runs alone and writes at most 4 rows (a running
@@ -247,76 +248,13 @@ begin
   return jsonb_build_object('cancelled', v_cancelled, 'cancel_requested', v_requested);
 end $$;
 
--- The longest prefix of p_ids (tasks to cancel, in order, which the caller locked with their
--- parents) whose cancellation writes at most p_budget rows, counting what the triggers write:
--- each task, its parent's row, a waiting task's wait and checkpoint, p_extra per entry (a queue
--- entry's delete), and, once per parent wait, for the cancellation that satisfies it, its
--- resolution: the wait, its checkpoint, the parent's row and the rows it records (every child for
--- mode all, the winner for first). A task that's gone or final costs p_extra, a running one one
--- row more (request_cancel's write) unless it was asked already. When even the first doesn't fit,
--- it's taken alone if p_alone: a cancellation can't be split, so it makes a batch of its own.
--- o_rows: what the prefix writes.
-create function ripresa.cancel_prefix(p_ids uuid[], p_budget int, p_extra int, p_alone boolean,
-  out o_ids uuid[], out o_rows int)
-language plpgsql
-as $$
-declare
-  v_id uuid;
-  v_task record;
-  v_wait ripresa.waits;
-  v_cost int;
-  -- Per parent wait met so far: the children it still waits for, those of the prefix not counted.
-  v_parents uuid[] := '{}';
-  v_left int[] := '{}';
-  v_at int;
-begin
-  o_ids := '{}';
-  o_rows := 0;
-  foreach v_id in array coalesce(p_ids, '{}') loop
-    select t.state, t.cancel_requested, t.parent_id, p.state as parent_state into v_task
-    from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
-    where t.id = v_id;
-    v_cost := p_extra;
-    if not found or v_task.state in ('succeeded', 'failed', 'cancelled') then
-      null;
-    elsif v_task.state = 'running' then
-      v_cost := v_cost + case when v_task.cancel_requested then 0 else 1 end;
-    else
-      v_cost := v_cost + 1 + case when v_task.state = 'waiting' then 2 else 0 end
-        + case when v_task.parent_state is not null then 1 else 0 end;
-      if v_task.parent_state = 'waiting' then
-        select * into v_wait from ripresa.waits as w where w.task_id = v_task.parent_id;
-        if found and v_wait.kind = 'wait' and v_id = any (v_wait.children) then
-          v_at := array_position(v_parents, v_task.parent_id);
-          if v_at is null then
-            v_parents := v_parents || v_task.parent_id;
-            v_left := v_left || case when v_wait.mode = 'first' then 1 else
-              (select count(*)::int from unnest(v_wait.children) as k(id)
-               cross join lateral (select ct.state from ripresa.tasks as ct where ct.id = k.id offset 0) as ct
-               where ct.state not in ('succeeded', 'failed', 'cancelled')) end;
-            v_at := cardinality(v_parents);
-          end if;
-          v_left[v_at] := v_left[v_at] - 1;
-          if v_left[v_at] = 0 then
-            v_cost := v_cost + 3 + case when v_wait.mode = 'all' then cardinality(v_wait.children) else 1 end;
-          end if;
-        end if;
-      end if;
-    end if;
-    if o_rows + v_cost > p_budget and (cardinality(o_ids) > 0 or not p_alone) then
-      exit;
-    end if;
-    o_ids := o_ids || v_id;
-    o_rows := o_rows + v_cost;
-  end loop;
-end $$;
-
 -- Entries of cancel_queue to handle now: those of the tasks in p_ids (the job's deferred rows due
 -- again), or the next 33 after p_after in task id order, examined whether or not they can be taken
 -- (rule f bounds what a batch examines), past the tasks the job set aside. Each is taken only once
 -- its entry, its task and its task's parent (when they exist) are all held SKIP LOCKED (rule c);
 -- the others are passed over and stay due. Then the longest prefix within p_budget rows, a row
--- more each for the dequeue (cancel_prefix, alone if it doesn't fit: the batch's first unit).
+-- more each for the dequeue (tick_prefix, 400_tick.sql, alone if it doesn't fit: the batch's
+-- first unit).
 -- o_items: the entries taken, in task id order (key 'abandoned', the reason); o_rows: what they
 -- write; o_last: the cursor, past every examined entry before the first one it could take and
 -- didn't; o_end: the sweep reached the queue's end.
@@ -374,7 +312,7 @@ begin
            || v_gone;
   o_locked := o_locked - cardinality(v_ids);
   v_ids := array(select k.id from unnest(v_keys) with ordinality as k(id, n) where k.id = any (v_ids) order by k.n);
-  v_prefix := ripresa.cancel_prefix(v_ids, p_budget, 1, true);
+  v_prefix := ripresa.tick_prefix(v_ids, 'cancel', p_budget, 1, true);
   o_rows := v_prefix.o_rows;
   o_items := array(select row(q.queued_at, q.task_id, 'abandoned')::ripresa.tick_item
                    from ripresa.cancel_queue as q where q.task_id = any (v_prefix.o_ids) order by q.task_id);
@@ -801,7 +739,7 @@ begin
       v_run.locked := v_run.locked + v_set_aside;
       v_victims := array(select i from unnest(v_victims) as i where i.id = any (v_held));
     end if;
-    v_prefix := ripresa.cancel_prefix(array(select i.id from unnest(v_victims) as i),
+    v_prefix := ripresa.tick_prefix(array(select i.id from unnest(v_victims) as i), 'cancel',
       v_room - v_queue.o_rows - v_set_aside, 0, false);
     v_kids := v_prefix.o_ids;
     v_ids := array(select i.id from unnest(v_queue.o_items) as i) || v_kids;
