@@ -40,9 +40,11 @@ cluster-wide NOTIFY lock; an idle shard is woken at its producer's commit.
   failure tries the next candidate in the same order; with the key it reads again and passes the
   shard by if an assignment that held the key has committed it since (a commit is visible once
   its keys are free). Queue creation isn't serialized: nothing waits on these keys. A transaction
-  holds at most 64 of them, one per shard it assigned, from PostgreSQL's shared lock table, until
-  it ends. A REPEATABLE READ transaction chooses from its snapshot, so it can still share a shard
-  with a name assigned after it, which costs latency only.
+  holds one assignment key for each shard whose key it acquired, a candidate it then passed by
+  included (review 5, N1), from PostgreSQL's shared lock table, until it ends: at most 64, since
+  there are 64 keys, however many names it assigns. A REPEATABLE READ transaction chooses from
+  its snapshot, so it can still share a shard with a name assigned after it, which costs latency
+  only.
 - **Every candidate's key held** (review 5, A2): an assignment whose tries all fail takes its
   first candidate without the key, so assignments at once may then share a shard while others are
   free, and they keep it. A transaction that assigns 64 names or more holds every key, so the
@@ -322,18 +324,15 @@ clear survives a rollback that drops the notification: a lost wake-up.
 - **The shards** (1). `ripresa.wake_queue_shards` keeps each queue name's shard; an insert into
   `ripresa.queues` assigns one (`wake_assign`, from an `AFTER INSERT` trigger, so an existing
   queue that `put_queue`'s `ON CONFLICT DO NOTHING` skips takes no turn), and so does
-  `queue_channels` for a name that has none. The assignment takes the least used shard among the
-  63 latest assignments (all of them until there are 64 names; an index on the turn reads them),
-  and among those the first from its turn (an identity column) on: names fill the shards in turn,
-  a shard a rolled-back assignment left free is the next taken, and assignments running at once
-  take consecutive turns, so they pick different shards while two are least used and a
-  candidate's assignment key is free (1: with every key held, an assignment takes its first
-  candidate, which may share a shard while others are free; latency only, so it neither fails
-  nor retries). Reading the 63
-  latest keeps the cost of creating a queue flat: counting every name made a bulk insert of 8,000
-  queues beside 2,000 take 12 s, and slowed `maintenance/retention.e2e.ts`'s 8,000-queue insert
-  enough for autovacuum's statistics to change `tick`'s plans under it. A name's row is never
-  deleted.
+  `queue_channels` for a name that has none. How an assignment chooses, and what it promises, is
+  section 1's: the least used shard among the 63 latest assignments (an index on the turn, an
+  identity column, reads them), and among those the first from its turn on, through the
+  assignment keys; by the turn alone at SERIALIZABLE; and the cases in which names share a shard
+  before every shard has one (a rolled-back turn's hole, a REPEATABLE READ snapshot, every
+  candidate's key held). Reading the 63 latest keeps the cost of creating a queue flat: counting
+  every name made a bulk insert of 8,000 queues beside 2,000 take 12 s, and slowed
+  `maintenance/retention.e2e.ts`'s 8,000-queue insert enough for autovacuum's statistics to
+  change `tick`'s plans under it. A name's row is never deleted.
 - **`ripresa_v1.wake_arm(p_channels text[], p_work jsonb)`** returns
   `setof (channel text, key text, state text)`, in request order. Worker role; the listener
   session only, in autocommit.

@@ -377,7 +377,7 @@ Every lock the engine takes is the two-key form `(1380536402, n)` (`ripresa.lock
 | 5–9 | reserved | E05 |
 | 1000–1063 | wake arming: shard `s`'s arm, `1000 + s`, held exclusively by its sentinel and tried shared by producers (section "Notifications (E07)") | E07 |
 | 1100–1163 | wake arming: shard `s`'s cover, `1100 + s`, held shared by covered workers | E07 |
-| 1200–1263 | wake arming: shard `s`'s assignment, `1200 + s`, tried exclusively for its transaction by a shard assignment that chose `s`, so assignments running at once pick different shards; nothing waits on it | E07 |
+| 1200–1263 | wake arming: shard `s`'s assignment, `1200 + s`, tried exclusively for its transaction by a shard assignment that considers `s`, and held to the transaction's end, also when it then passes `s` by, so assignments running at once pick different shards; nothing waits on it | E07 |
 | 10–19 | 10 `waits` (wait timeouts), 11 `cascade` (the cancellation cascade) | E06 |
 | 20–29 | | E07 |
 | 30–39 | | E08 |
