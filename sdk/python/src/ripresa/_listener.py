@@ -185,9 +185,6 @@ class Listener:
     def shard_of(self, queue: str) -> str | None:
         return self.of_queue.get(queue)
 
-    def queues_of(self, channels: Iterable[str]) -> list[str]:
-        return [q for c in channels for q in self.shards[c].queues]
-
     @property
     def connected(self) -> bool:
         return self.conn is not None

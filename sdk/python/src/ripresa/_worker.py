@@ -102,10 +102,12 @@ class _Slot:
 @dataclass
 class _Claimed:
     """What a round of claims took: its slots, not started yet, whether a claimed row said ``more``,
-    and the queues whose claim gave up (the row without a task) or took a task."""
+    the queues whose claim answered (those the round got to), and those whose claim gave up (the row
+    without a task) or took a task."""
 
     slots: list[_Slot] = field(default_factory=list[_Slot])
     more: bool = False
+    answered: set[str] = field(default_factory=set[str])
     gave_up: set[str] = field(default_factory=set[str])
     took: set[str] = field(default_factory=set[str])
     # A later queue's claim that failed once the round held tasks: they're dispatched all the same,
@@ -425,17 +427,20 @@ class Worker:
                 continue
             backoff = 0.0
             start = (start + 1) % len(self.queues)
-            if len(got.slots) >= free or got.more:
-                again = 0.0
-                continue  # every slot taken, or a claim that stopped early: more may be waiting
+            filled = len(got.slots) >= free or got.more  # every slot taken, or a real task row's more
             if got.gave_up:
                 # A claim stopped at its bound of heads it couldn't take (locked, or parked by flow
-                # control) with nothing taken: work may be waiting behind them. Claim again soon,
-                # 10 ms doubling to 1 s while that repeats, or once a slot frees.
-                again = min(max(0.01, again * 2), 1.0)
+                # control): work may be waiting behind them. Every queue counts as one shard here
+                # (section 7, Claims): claim again after the give-up back-off, 10 ms doubling to 1 s
+                # while rounds keep giving up, or once a slot frees. The give-up row takes precedence
+                # over the immediate repeat: a round that also filled every slot or said more resets
+                # the delay, and still waits 10 ms.
+                again = 0.01 if filled else min(max(0.01, again * 2), 1.0)
                 await self._wait(again)
                 continue
             again = 0.0
+            if filled:
+                continue  # every slot taken, or a claim that stopped early: more may be waiting
             # Every queue gave fewer than asked, so none has more ready now: tick, then wait for a
             # freed slot, the next due time or the poll interval.
             await self._wait(await self._idle_tick())
@@ -450,13 +455,24 @@ class Worker:
         assert self._wake is not None
         if await lst.resolve(self.queues):
             await lst.connect()  # step 1
-        todo: set[str] | None = None  # the shards to claim now; None claims everything
+        todo: set[str] | None = None  # the shards to claim now; None claims every one, back-offs included
         after_work: set[str] = set()  # claimed right after a 'work' answer: nothing found backs off
-        # The give-up row's back-off (STATUS, "The give-up backoff"): its delay, the shards whose last
-        # claim gave up (the run it doubles in), and those waiting until giveup_at to claim again.
-        giveup, giveup_at = 0.0, None
-        giveup_run: set[str] = set()
-        giveup_wait: set[str] = set()
+        # The give-up back-off, per shard (section 7, Claims; STATUS, "Section 7, both reviews of wake
+        # arming round 5"): a shard whose last claim gave up waits its own delay, 10 ms doubling to 1 s
+        # while its rounds keep giving up, and a give-up on another shard leaves it alone. Until its due
+        # time it's left out of every "claim everything" and isn't armed; a flag of it, a freed slot or
+        # the safety poll claims it early, which ends the wait without resetting its delay.
+        giveup_delay: dict[str, float] = {}  # a shard's delay, while its rounds give up
+        giveup_due: dict[str, float] = {}  # when a shard on its back-off is claimed again (monotonic)
+
+        def everything() -> set[str]:
+            """Claiming everything (step 1's, step 3's, the repeat, a failed claim's): every shard but
+            those on their give-up back-off. One whose due time has passed is claimed again."""
+            now = time.monotonic()
+            for shard in [shard for shard, at in giveup_due.items() if at <= now]:
+                del giveup_due[shard]
+            return (set(lst.shards) or {_ALL}) - set(giveup_due)
+
         poll_at, start, failing = 0.0, 0, 0.0
         releasing: set[str] = set()  # flagged shards whose keys go beside the next claim (step 5)
         while not self._stopping:
@@ -464,7 +480,7 @@ class Worker:
                 await lst.lose(lst.lost, "its connection")
             reconnect = lst.conn is None and not lst.disabled and time.monotonic() >= lst.reconnect_at
             if reconnect and (lst.shards or await lst.resolve(self.queues)) and await lst.connect():
-                todo = None
+                todo = everything()  # step 1
             free = self.concurrency - len(self._running)
             if free <= 0:
                 # Every slot busy: a notification meanwhile only sets its flag. The owed handovers
@@ -481,13 +497,16 @@ class Worker:
                 todo = None
                 continue
             to_check: set[str] = set()
-            every = set(lst.shards) or {_ALL}  # without the engine's shards, every queue is one
+            every = set(lst.shards) or {_ALL}  # until step 0 answers, every queue counts as one shard
+            if lst.shards and _ALL in giveup_delay:
+                del giveup_delay[_ALL]  # step 0 answered: each shard has its own back-off from now on
+                giveup_due.pop(_ALL, None)
             if todo is None or todo:
                 claimed_shards = every if todo is None else set(todo)
-                queues = (
-                    self._rotated(start) if todo is None or _ALL in claimed_shards
-                    else lst.queues_of(sorted(claimed_shards))
-                )  # fmt: skip
+                # The claimed shards' queues, from one further at each round: no queue always goes first.
+                queues = [
+                    q for q in self._rotated(start) if _ALL in claimed_shards or lst.shard_of(q) in claimed_shards
+                ]
                 start = (start + 1) % len(self.queues)
                 self._wake.clear()
                 beside, releasing = releasing, set[str]()
@@ -497,7 +516,7 @@ class Worker:
                     raise  # a claimed row this SDK refuses: the worker stops (_refuse)
                 except Exception as exc:  # noqa: BLE001 - logged, then retried with backoff
                     failing = await self._claim_failed(exc, failing)
-                    todo = None
+                    todo = everything()
                     continue
                 todo = set[str]()
                 if got.slots:
@@ -505,25 +524,32 @@ class Worker:
                         await lst.release(lst.holding())  # step 3: before a task runs, every key goes
                     finally:
                         self._start(got.slots)
+                # The give-up back-off: a shard's delay resets when the round got to it and had no
+                # give-up row from it, filled every free slot, or returned a real task row that says
+                # more (the give-up row never counts as more). Each shard that gave up then waits its
+                # own delay, doubled, or 10 ms after a reset, keeping its key (no wake_arm meanwhile).
+                gave: set[str] = {lst.shard_of(q) or _ALL for q in got.gave_up}
+                reached: set[str] = {lst.shard_of(q) or _ALL for q in got.answered}
+                filled = len(got.slots) >= free or got.more
+                for shard in reached if filled else reached - gave:
+                    giveup_delay.pop(shard, None)
+                    giveup_due.pop(shard, None)
+                now = time.monotonic()
+                for shard in gave:
+                    giveup_delay[shard] = min(max(0.01, giveup_delay.get(shard, 0.0) * 2), 1.0)
+                    giveup_due[shard] = now + giveup_delay[shard]
                 if got.failed is not None:
                     # A later queue's claim failed: the tasks the round held run, and it backs off.
                     failing = await self._claim_failed(got.failed, failing)
-                    todo = None
+                    todo = everything()
                     continue
                 failing = 0.0
-                if len(got.slots) >= free or got.more:
-                    giveup, todo = 0.0, None
-                    continue  # every slot taken, or a claim that stopped early: more may be waiting
-                gave: set[str] = {lst.shard_of(q) or _ALL for q in got.gave_up}
+                if filled:
+                    # More may be waiting: again at once, but a shard that gave up waits for its
+                    # back-off first (the give-up row takes precedence over the immediate repeat).
+                    todo = everything()
+                    continue
                 took: set[str] = {lst.shard_of(q) or _ALL for q in got.took}
-                if gave:
-                    # Those shards are claimed again after the back-off, keeping their keys; no wake_arm.
-                    giveup = min(max(0.01, giveup * 2), 1.0)
-                    giveup_at = time.monotonic() + giveup
-                    giveup_wait.update(gave)
-                elif claimed_shards & giveup_run:
-                    giveup = 0.0  # a round that claimed them again had no give-up
-                giveup_run = (giveup_run - claimed_shards) | gave
                 for channel in claimed_shards - gave - took - {_ALL}:
                     if channel in after_work:
                         lst.back_off(channel, "locked")  # the claim lost the row the test found, or refused it
@@ -531,7 +557,7 @@ class Worker:
                         to_check.add(channel)
                 after_work -= claimed_shards
                 if got.slots:
-                    todo = every - giveup_wait  # claim everything while a slot is free
+                    todo = everything()  # step 3: claim everything while a slot is free
                     if todo:
                         continue
             # Nothing left to claim now.
@@ -545,7 +571,7 @@ class Worker:
                 for channel, state in (await lst.check(sorted(to_check))).items():
                     self._wake_state(lst, channel, state, todo, after_work)
             if lst.conn is not None:
-                idle = lst.idle(exclude=giveup_wait)
+                idle = lst.idle(exclude=set(giveup_due))
                 if idle:
                     for channel, state in (await lst.arm(idle)).items():  # step 2
                         self._wake_state(lst, channel, state, todo, after_work)
@@ -554,7 +580,7 @@ class Worker:
             if todo:
                 continue
             # Step 4: wait for a flag that counts, a back-off, the safety poll or a freed slot.
-            dues = [poll_at, lst.next_due(), giveup_at, lst.owed_due(), lst.ping_due()]
+            dues = [poll_at, lst.next_due(), min(giveup_due.values(), default=None), lst.owed_due(), lst.ping_due()]
             if lst.conn is None and not lst.disabled:
                 dues.append(lst.reconnect_at)
             deadline = min(due for due in dues if due is not None)
@@ -569,10 +595,9 @@ class Worker:
                     releasing.add(channel)
                 todo.add(channel)
             todo.update(lst.ended_back_offs(now))
-            if giveup_at is not None and now >= giveup_at:
-                todo = todo | giveup_wait
-                giveup_wait.clear()
-                giveup_at = None
+            for shard in [shard for shard, at in giveup_due.items() if now >= at]:
+                todo.add(shard)  # its back-off is over: claimed again, its delay kept until a round resets it
+                del giveup_due[shard]
             if self._wake.is_set() or now >= poll_at or _ALL in todo:
                 todo = None  # a freed slot, or the safety poll: claim everything
 
@@ -655,6 +680,7 @@ class Worker:
                     raise
                 got.failed = exc
                 break
+            got.answered.add(queue)
             if any(row.get("task_id") is None for row in rows):
                 got.gave_up.add(queue)
                 rows = [row for row in rows if row.get("task_id") is not None]
