@@ -539,6 +539,27 @@ test.describe('python sdk: wake-ups when the listener fails', () => {
     expect(sent.match[1]).toBe(one!.channel);
   });
 
+  // Section 7, step 7 (wake arming round 6): a release that fails at stop goes through step 8, and
+  // only its log line is extra: the reconnect step 8 schedules never comes, and the handovers it
+  // leaves owed fall to the covered workers' poll. Before, the worker logged that it would poll
+  // meanwhile and connect again.
+  test('a wake_release that fails at stop: the worker says the handovers are left to the covered workers\' poll, and never that it connects again', { timeout: 90_000 }, async ({ db, python }) => {
+    const [q] = await onShards(db, 1);
+    await renameFunction(db, 'wake_release', 'wake_release_real');
+    await db.query(
+      `create function ripresa_v1.wake_release(p_armed text[], p_covered text[]) returns setof text
+       language plpgsql as $$ begin raise exception 'the test fails every release' using errcode = 'XX000'; end $$`,
+    );
+    const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
+    await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
+    const mark = worker.cursor;
+    worker.signal('SIGTERM');
+    expect((await worker.waitForExit({ timeoutMs: 30_000 })).code).toBe(0);
+    const lines = worker.lines.filter((l) => l.seq >= mark).map((l) => l.text);
+    expect(lines.filter((l) => /the listener is lost while stopping \(wake_release: .*XX000.*: the handovers of \S+ aren't sent, and the covered workers find their work at their poll/.test(l))).toHaveLength(1);
+    expect(lines.filter((l) => /connecting again/.test(l))).toEqual([]);
+  });
+
   // Review 10, L6: a failed claim waited out its back-off in the wait that also ends at the
   // listener's event, which only step 5 clears, after a claim succeeds. With the event set (the
   // listener's session lost, here), every pass made one failing claim and logged one warning, with

@@ -161,6 +161,7 @@ class Listener:
         self._dead_starts = 0
         self.ping_rtt: float | None = None
         self._usage_warned: float | None = None  # the last queue_usage warning: kept across sessions
+        self._stopping = False  # step 7 has begun: a loss schedules no reconnect
 
     # -- shards ------------------------------------------------------------------------------------
 
@@ -566,6 +567,13 @@ class Listener:
             self._ended.append(OldBackend(self.pid, self.started, time.monotonic()))
         await self._drop()
         self.lost = None
+        if self._stopping:
+            # Step 7 made its one try: the reconnect never comes, and the handovers left owed fall to
+            # the covered workers' poll.
+            owed = ",".join(c for c, s in self.shards.items() if s.owed)
+            left = f": the handovers of {owed} aren't sent, and the covered workers find their work at their poll"
+            llog.warning("the listener is lost while stopping (%s: %s)%s", what, describe(exc), left if owed else "")
+            return
         if self._fresh and isinstance(exc, ListenerSilent):
             self._dead_starts += 1
             if self._dead_starts >= DEAD_STARTS:
@@ -580,7 +588,9 @@ class Listener:
 
     async def stop(self) -> None:
         """Step 7: the owed handovers first, then ``wake_release`` of every shard that holds a key,
-        then the session closes."""
+        then the session closes. A call that fails meanwhile goes through step 8, but for the
+        reconnect."""
+        self._stopping = True
         if any(s.owed for s in self.shards.values()):
             await self._pay_at_stop()
         if self.conn is not None and self.holding():
