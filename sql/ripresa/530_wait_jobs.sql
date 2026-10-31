@@ -126,6 +126,7 @@ declare
   v_pass int := 0;
   v_next timestamptz;
   v_item ripresa.tick_item;
+  v_held uuid[];
   v_sel int;
   v_rows int;
   v_n int;
@@ -168,9 +169,22 @@ begin
         for no key update of t skip locked);
       exit when cardinality(v_items) = 0;
     end if;
+    -- Their waits too, without waiting (rule c): one another transaction holds stays due, passed
+    -- over until the next tick. Then what each held one's timeout writes, from its wait as held: the
+    -- selector read the waits from its snapshot, and at READ COMMITTED its lock on a task follows a
+    -- committed update, after which the task may wait on another wait (a child wait handing its
+    -- children to the cascade writes a row more). Each wait probed by its task (rule g).
+    v_sel := cardinality(v_items);
+    v_held := ripresa.tick_lock_waits(array(select i.id from unnest(v_items) as i), false);
+    v_items := array(select row(i.due, i.id, case when i.id = any (v_held) and w.task_id is not null
+                                                    then case when w.kind = 'wait' and w.cancel_on_timeout then '4' else '3' end
+                                                    else i.key end)::ripresa.tick_item
+                     from unnest(v_items) with ordinality as i(due, id, key, n)
+                     left join lateral (select w.task_id, w.kind, w.cancel_on_timeout from ripresa.waits as w
+                                        where w.task_id = i.id offset 0) as w on true
+                     order by i.n);
     -- The prefix within 300 rows, by what each timeout writes (its key) and, for a row it deferred,
     -- its deferral's delete; the rest, which this transaction holds now, starts the next batch.
-    v_sel := cardinality(v_items);
     v_rows := 0;
     v_n := 0;
     foreach v_item in array v_items loop
@@ -185,9 +199,8 @@ begin
     end if;
     v_pass := v_pass + 1;
     continue when cardinality(v_items) = 0;
-    -- Their waits too, without waiting (rule c): one another transaction holds stays due, passed
-    -- over until the next tick.
-    v_run := ripresa.tick_batch(v_run, ripresa.tick_lock_waits(array(select i.id from unnest(v_items) as i), false),
+    v_run := ripresa.tick_batch(v_run, array(select i.id from unnest(v_items) with ordinality as i(due, id, key, n)
+                                             where i.id = any (v_held) order by i.n),
       (select min(i.due) from unnest(v_items) as i), v_pass = 1);
     v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
     loop
