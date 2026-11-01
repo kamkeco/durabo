@@ -1,10 +1,13 @@
 # Observability (E18): design
 
-> **Design round 2, 2026-11-01. Draft for Astra's review: nothing here is built.** Round 2 answers
-> the review of round 1 (B1 to B5, S1 to S5): provenance in the row (2.1), repairs behind a witness
-> row (2.1), rounds that publish a consistent cut and reads with a physical bound (2.2), `explain`'s
-> order (2.5), value-free spans (2.6), and the should-fix items where they belong. Its decisions
-> are proposals until the coordinator takes them. Measurements are on the shared development
+> **Design round 3, 2026-11-02. Draft for Astra's review: nothing here is built.** Round 3 answers
+> the review of round 2 (R2-B1 to R2-B4): the fold's seal counts its own transaction (2.2), every
+> read runs at READ COMMITTED (2.2), one live pending row per key (2.2), and due work past the
+> demand walk's cap is unknown, never an exact 0 (2.4). Round 2 answered round 1's (B1 to B5, S1 to
+> S5): provenance in the row (2.1), repairs behind a witness row (2.1), rounds that publish a
+> consistent cut and reads with a physical bound (2.2), `explain`'s order (2.5), value-free spans
+> (2.6), and the should-fix items where they belong. Its decisions are proposals until the
+> coordinator takes them. Measurements are on the shared development
 > machine (Apple M2, PostgreSQL 17, load average 7 to 15), so they are indicative; buffers are
 > exact.
 
@@ -277,9 +280,14 @@ It stays for what counters can't give: the oldest ready task's age and the deman
   as for any table both read and write, which SDKs, running their own calls at READ COMMITTED,
   never do.
 - *The fold* decides that some deltas are now in the totals, in rounds (2.2): it locks the deltas a
-  batch folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and inserts exactly their sums
-  as the round's pending rows, in one statement; it later applies them into cut rows and publishes
-  the round. A delta in flight is invisible and stays. The job runs at READ COMMITTED only, where
+  batch folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and folds their sums into the
+  round's pending rows, in one statement; it later applies them into cut rows and publishes the
+  round. A delta in flight is invisible and stays. The folding transaction can be a writer too: the
+  job runs last in a tick whose earlier jobs write tasks, and an application may call `tick` twice
+  in one transaction. So its seal counts its own transaction among those that must end before the
+  low-water mark moves, and its round passes over its own deltas, which wait for a later round that
+  sees it committed (2.2, R2-B1). E11's barrier can leave its own backend out only because
+  `drain_status` refuses a transaction that already holds an xid and writes no task. The job runs at READ COMMITTED only, where
   each statement takes a fresh snapshot: called inside a REPEATABLE READ or SERIALIZABLE
   transaction it skips, as for another caller's lock, since a transaction snapshot older than the
   round's seal would hide deltas the seal sees.
@@ -404,18 +412,32 @@ pinning deleted deltas, an ordered `LIMIT 20001` returned no row over 1, 165 and
 seals a snapshot, folds exactly the deltas visible in it, over as many batches and ticks as that
 takes, applies them and publishes; a default read reads the published cut alone.
 
-1. *Seal.* The round's first statement reads the last delta id allocated so far (`last`) and checks
-   the low-water mark's condition (below); its second takes the snapshot `S_r`
+1. *Seal.* The round's first statement reads the last delta id allocated so far (`last`,
+   `pg_sequence_last_value()` of the deltas' sequence, 0 while it is null: a fresh sequence's
+   `last_value` reads 1 before any id is allocated, which a prototype round took for an id and
+   passed) and checks the low-water mark's condition (below); its second takes the snapshot `S_r`
    (`pg_current_snapshot()`), the greatest delta id visible in it (`seal_max`), and the ids of this
    database's transactions running at it, read as E11's barrier reads them (contract, "Changing
    workflow code (E11)", step 3: each backend's `backend_xid` in `pg_stat_activity` after
-   `pg_stat_clear_snapshot()`, then `pg_prepared_xacts`), recorded in the fold's own row.
+   `pg_stat_clear_snapshot()`, then `pg_prepared_xacts`), which leave out the caller's backend, with
+   its own transaction's xid when it holds one (`pg_current_xact_id_if_assigned()`, read when the
+   job starts: the job writes no delta, so an xid its own first write assigns covers none),
+   recorded in the fold's own row with the sealing transaction's xid (`seal_xid`).
 2. *Fold.* Batches take, in id order from `low` up to `seal_max`, the deltas `S_r` sees
    (`pg_visible_in_snapshot(xact, S_r)`: `xact` is the writer's top-level transaction id, which the
    delta records, since a row's `xmin` is a subtransaction's id when the writer ran in a savepoint
-   and a snapshot lists only top-level ids), lock them `FOR UPDATE SKIP LOCKED`, delete them and
-   insert their sums as the round's pending rows, one statement a batch. A delta in flight at the
-   seal is passed over; it commits later, the next seal sees it, and that round folds it.
+   and a snapshot lists only top-level ids) other than the sealing transaction's own (`xact <>
+   seal_xid`), lock them `FOR UPDATE SKIP LOCKED`, delete them and fold their sums into the round's
+   pending rows (one live row per key, below), one statement a batch. A delta in flight at the seal
+   is passed over; it commits later, the next seal sees it, and that round folds it. The sealing
+   transaction's own deltas are passed over the same way, explicitly: a snapshot leaves its own
+   transaction's xid out of its in-progress list (`GetSnapshotData`, procarray.c 15:2364–2369,
+   16:2315–2320, 17:2291–2296, 18:2289–2294), so once any later xid has ended,
+   `pg_visible_in_snapshot` calls them visible (probe `/tmp/e18r3/probe_ownvis.py`: false before
+   another session's later xid commits, true after), and a round that folded them would publish part
+   of a transaction that no snapshot sees (probe `probe_b1.py`, "own visible": a transaction that
+   enqueued, folded a round and then claimed and completed its task published a `ready` of 2 when no
+   committed state ever had more than 1).
 3. *Apply.* Batches take the queues and routing keys with pending rows, in key order, and write
    each one new cut row of generation `r`: its newest earlier cut row plus the pending sums (per
    routing key, its six gauges; per queue, its six gauges summed over its keys, its transitions
@@ -459,15 +481,28 @@ held, running, waiting, quarantined, as_of)`, `answered` false past the bound: E
 drain count (E18's build round 7) take it as "can't say".
 
 **The low-water mark.** A round's seal records `last` and the ids of this database's running
-transactions. When a later seal finds that every one of them has ended (none is a backend's
-`backend_xid` or a prepared transaction's any more, read the same way before that seal's snapshot),
-every delta with an id up to the recorded `last` is
+transactions, its own included when it holds one. When a later seal finds that every one of them
+has ended (none is another backend's `backend_xid`, a prepared transaction's, or the checking
+transaction's own xid any more, read the same way before that seal's snapshot), every delta with an
+id up to the recorded `last` is
 visible to the later snapshot or aborted: a delta's transaction has its id before the delta does
 (the delta is written after the task row, or, for a repair, after its witness row), and the id was
-allocated before `last` was read. That round folds them all and publishes `low = last + 1`. Under
-load `low` trails by about two rounds. A write transaction of this database that runs longer holds
-`low` back, and past `K` deltas exact-now says it can't answer until it ends; the default read is
-unaffected. Only this database's transactions count: transaction ids are server-wide, and with the
+allocated before `last` was read. That round folds them all and publishes `low = last + 1`.
+**The sealing transaction counts** (R2-B1). Left out, as E11's reads leave out the caller's backend,
+it let a second round in the same transaction find the first round's set ended and publish `low`
+past its own delta, which its rounds had passed over and which, once it committed, stayed below
+`low` forever (Astra's `own_writer_seal`: default 0, exact-now 0, tasks 1). Counted on both sides,
+recorded at the seal and still running when the same transaction checks, its deltas wait: the
+first round whose seal sees it committed folds them and moves `low` past them (probe
+`/tmp/e18r3/probe_b1.py` on the round-3 prototype: Astra's case, enqueue and two rounds in one READ
+COMMITTED transaction, then three rounds, gives default 1, exact-now 1, tasks 1, no delta left
+below `low`; round 2's seal as the control gives 0, 0, 1 with the delta stuck below `low`; a late
+READ COMMITTED writer, an older REPEATABLE READ one, a released savepoint and one rolled back
+before the commit all end exact, nothing below `low`). So `low` moves at most once per transaction
+that held an xid when its `metrics` job started, a tick whose earlier jobs wrote; later rounds in it
+publish without moving `low`. Under load `low` trails by about a tick's deltas. A write transaction
+of this database that runs longer holds `low` back, and past `K` deltas exact-now says it can't
+answer until it ends; the default read is unaffected. Only this database's transactions count: transaction ids are server-wide, and with the
 snapshot's `xmin` instead, a long transaction in another database on the shared server stopped
 every exact-now read of the prototype.
 
@@ -1270,6 +1305,9 @@ E11's barrier does, the same set of top-level ids).
 | `specs/MetricRounds.tla` (committed) | TLC, host JDK 21 | rounds, cut, low-water mark, repair: 10 checks, the three broken variants caught (2.2) |
 | `probe_s5.py` | :55440, `e18r2_s5` | a one-queue read at 0, 10,000 and 100,000 other queues' keys: 24, 35, 46 buffers (2.9) |
 | `probe_b2.py` | :55440, `e18r2_b2` | two REPEATABLE READ repairs without the witness (gauge 2 for 1 task) and with it (`40001`, sequential and overlapping; gauge 1), a repair racing a writer and a round (2 for 2), `25000` at READ COMMITTED (2.1) |
+| round 3 (`/tmp/e18r3/`): `make_r3.py`, `906_metric_fold_r3.sql`, `common.py` | | round 2's prototype engine with round 3's protocols: the seal's own xid, READ COMMITTED reads, one live pending row per key, `demand`'s unknown; the controls `own_out`, `own_visible`, `pending_per_batch` and `no_witness` through the setting `e18r3.variant` (results in `results.jsonl`) |
+| `probe_ownvis.py` | :55440, `e18r3_ownvis` | a transaction's own xid in its own `pg_current_snapshot()`: not visible before another session's later xid commits, visible after (2.2) |
+| `probe_b1.py` | :55440, `e18r3_b1*` | R2-B1: Astra's own-writer case (1, 1, 1; control 0, 0, 1), the own-visible case (published `ready` 1; control 2), Astra's four late and savepoint writers, all exact (2.2) |
 
 ## Part 4: open questions for the coordinator
 

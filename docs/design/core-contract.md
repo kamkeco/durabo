@@ -1063,12 +1063,17 @@ functions below.
 (at SERIALIZABLE, predicate locks can still fail a cycle of SERIALIZABLE readers and writers of the
 deltas, as for any table). The `metrics` job folds in rounds. A round's seal reads the last delta id
 allocated, then takes a snapshot, the greatest delta id it sees and this database's running
-transactions (read as "Changing workflow code (E11)"'s barrier reads them, step 3); its batches lock, in id order, the deltas that snapshot sees (by the top-level
-transaction id each delta records) `FOR UPDATE SKIP LOCKED`, delete exactly those and insert
-exactly their sums as pending rows, in one statement; then it applies the pending rows into cut
-rows of the round's generation, each written once and never updated, and publishes the generation
-in `ripresa.metric_published` with the seal's time and the low-water mark, below which every delta
-is folded or aborted. The published cut is the counts of the seal's snapshot. A default read reads
+transactions (read as "Changing workflow code (E11)"'s barrier reads them, step 3), with its own
+transaction's xid when it held one as the job started; its batches lock, in id order, the deltas
+that snapshot sees (by the top-level transaction id each delta records) other than the sealing
+transaction's own, `FOR UPDATE SKIP LOCKED`, delete exactly those and fold exactly their sums into
+the round's pending rows, in one statement; then it applies the pending rows into cut rows of the
+round's generation, each written once and never updated, and publishes the generation in
+`ripresa.metric_published` with the seal's time and the low-water mark, below which every delta is
+folded or aborted. A later seal moves that mark only once every recorded transaction has ended, the
+checking transaction's own counted as running, so a tick's own writes, or an application's before
+it calls `tick` in the same transaction, wait for a round that sees them committed. The published
+cut is the counts of the seal's snapshot. A default read reads
 the newest published generation and, per queue and routing key, the newest cut row at or below it,
 in one statement; an exact-now read adds the open round's pending rows and the deltas from the
 low-water mark, in one statement, and answers only while fewer than 20,000 ids were allocated since

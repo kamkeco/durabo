@@ -1,6 +1,6 @@
 # ADR 0012 · Observability: transitions counted in an insert-only table, a one-statement scrape, explain over task_detail, OpenTelemetry from the SDK
 
-**Status:** proposed, design round 2 (round 1's review answered), for GPT-6 Astra's design review · **Date:** 2026-11-01 · **Epic:** E18 · **Design:** [observability](../docs/design/observability.md) · **Contract:** "Observability (E18)" (draft)
+**Status:** proposed, design round 3 (round 2's review answered), for GPT-6 Astra's design review · **Date:** 2026-11-02 · **Epic:** E18 · **Design:** [observability](../docs/design/observability.md) · **Contract:** "Observability (E18)" (draft)
 
 ## Context
 
@@ -38,7 +38,9 @@ first.
 - **The fold works in rounds and publishes consistent cuts.** A round seals a snapshot, folds exactly
   the deltas visible in it (by the top-level transaction id each delta records) over as many
   batches as it takes, applies them into cut rows of its generation, each written once, and
-  publishes the generation. A late commit goes to the next round.
+  publishes the generation. A late commit goes to the next round. The folding transaction counts
+  among those in flight, since a tick's earlier jobs write tasks: its own deltas wait for a round
+  that sees it committed, and the low-water mark never passes them before.
 - **One scrape, `ripresa_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
   PL/pgSQL with a cached generic plan and the operator reads' planner settings. By default it reads
   the published cut alone, one index entry per queue and routing key whatever snapshots are pinned,
@@ -78,7 +80,8 @@ first.
   can't answer once 20,000 deltas wait, as it does while a write transaction of the database older
   than those deltas runs, and the demand read falls back to counting.
 - Each delta records its writer's top-level transaction id (8 bytes), and each round reads this
-  database's running transactions once, as E11's barrier reads them.
+  database's running transactions once, as E11's barrier reads them, adding its own. The low-water
+  mark moves at most once per tick transaction that wrote before the job ran.
 - Finished counts are monotonic totals: retention and `purge` delete without touching a counter.
 - E11's version inventory can read exact per-version gauges for every live state but "sleeping".
 - Counts drift only if a transition bypasses the trigger (owner or superuser actions); the repair is
