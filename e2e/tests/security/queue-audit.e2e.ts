@@ -54,7 +54,11 @@ test.describe('the queue-settings audit', () => {
       const value = SETTINGS.find(([name]) => name === setting)?.[1];
       await e.putQueue(queue, { [setting]: value });
       await e.putQueue(queue, { [setting]: null });
-      expect(await audited(e, queue), setting).toEqual([{ [setting]: { from: null, to: value } }, { [setting]: { from: value, to: null } }]);
+      // Two calls within one millisecond share `at` and order by UUIDv7 ids at random, so the records
+      // are compared as a set: what this test pins is that the removal is recorded, to null.
+      const records = await audited(e, queue);
+      expect(records, setting).toHaveLength(2);
+      expect(records, setting).toEqual(expect.arrayContaining([{ [setting]: { from: null, to: value } }, { [setting]: { from: value, to: null } }]));
     }
   });
 
