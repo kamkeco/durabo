@@ -12,7 +12,7 @@ import { schedulesList, schedulesListAlias, schedulesPause, schedulesPreview, sc
 import { tasksCancel, tasksList, tasksResume, tasksShow } from './commands/tasks.ts';
 import { Ctx } from './context.ts';
 import { redact } from './db.ts';
-import { type CliError, EXIT, toCliError, usage } from './errors.ts';
+import { CliError, EXIT, toCliError, usage } from './errors.ts';
 import { captureProcessWarnings, takeWarnings } from './warnings.ts';
 
 captureProcessWarnings();
@@ -35,10 +35,15 @@ export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
 const EXITS = [
   'exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection · 4 no or incompatible engine ·',
   '             5 permission denied · 6 not found (migrate: the migration lock is held) ·',
-  '             7 refused in the current state (migrate: a step failed) · 70 internal error',
+  '             7 refused in the current state (migrate: a step failed) · 70 internal error ·',
+  '             130 SIGINT · 143 SIGTERM (the command\'s sessions closed first)',
 ].join('\n');
 
 let json = process.argv.includes('--json');
+/** The command running, whose sessions a signal closes. */
+let running: Ctx | undefined;
+/** A signal came: the handler below reports and exits, nothing else does. */
+let stopping = false;
 
 /** The warnings not yet printed: a `ripresa: warning:` line each, or the "warnings" of stderr's JSON object. */
 function pendingWarnings(): { lines: string; list: string[] } {
@@ -98,6 +103,7 @@ async function main(argv: readonly string[]): Promise<number> {
   if (invocation.help) return showCommand(command);
   checkArgs(command, args);
   const ctx = new Ctx(invocation, args);
+  running = ctx;
   try {
     return (await command.run(ctx)) ?? EXIT.ok;
   } finally {
@@ -106,6 +112,7 @@ async function main(argv: readonly string[]): Promise<number> {
 }
 
 function fail(err: unknown, done?: () => void): void {
+  if (stopping) return;
   const e = toCliError(err);
   process.exitCode = e.exit;
   report(e, done);
@@ -118,10 +125,27 @@ const failNow = (err: unknown): void => {
 };
 process.on('uncaughtException', failNow);
 process.on('unhandledRejection', failNow);
-process.on('SIGINT', () => {
-  process.exitCode = EXIT.interrupted;
-  process.exit();
-});
+/**
+ * SIGINT and SIGTERM: every session the command opened is closed first, then the CLI says so and
+ * exits 130 or 143. Closing a migration's session ends its statement, rolls back what it had open
+ * and releases the migration lock, so the next run resumes (contract, "The loop", "Every exit
+ * cleans up"). The close is bounded at 3 s; a second signal exits at once.
+ */
+function interrupt(signal: 'SIGINT' | 'SIGTERM'): void {
+  const exit = signal === 'SIGINT' ? EXIT.interrupted : EXIT.terminated;
+  if (stopping) process.exit(exit);
+  stopping = true;
+  process.exitCode = exit;
+  setTimeout(() => process.exit(exit), 3000).unref();
+  const closed = running === undefined ? Promise.resolve() : running.close();
+  void closed.then(() => {
+    report(new CliError(signal === 'SIGINT' ? 'interrupted' : 'terminated',
+      `${signal === 'SIGINT' ? 'interrupted' : 'stopped'} by ${signal}: the command's database sessions were closed first (a migration's statement ends with its session, what it had open rolls back, and the migration lock is released)`,
+      'run the command again: a stopped `ripresa migrate` resumes where it stopped'), () => process.exit(exit));
+  });
+}
+process.on('SIGINT', () => interrupt('SIGINT'));
+process.on('SIGTERM', () => interrupt('SIGTERM'));
 // `ripresa tasks list | head` closes stdout early: stop quietly.
 process.stdout.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EPIPE') process.exit(process.exitCode ?? 0);
@@ -130,6 +154,7 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
 
 main(process.argv.slice(2)).then(
   (code) => {
+    if (stopping) return;
     reportWarnings();
     process.exitCode = code;
     // Every connection is closed by now; this only bounds a stuck socket's teardown.

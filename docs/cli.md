@@ -82,7 +82,8 @@ nothing counts a whole backlog.
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
 | 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
-| 130 | interrupted |
+| 130 | interrupted (SIGINT, Ctrl-C), the command's sessions closed first |
+| 143 | stopped by SIGTERM, the command's sessions closed first |
 
 Every error prints `ripresa: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
 ever printed: a top-level handler maps every error, rejected promise and uncaught exception.
@@ -262,7 +263,16 @@ run, `plan` holds the dry run's steps, and `steps` what the run did, a retry bei
 Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a database it can't migrate
 (a partial install, one from before migrations, a bundle the engine refuses), 5 not the owner (or
 `CREATE` on the schemas granted to another role: revoke it, as `configure_grants('{}')` does), 6 the
-migration lock is held, 7 a step failed.
+migration lock is held, 7 a step failed, 130 or 143 SIGINT or SIGTERM.
+
+**Every exit cleans up.** `migrate` runs the loop on a session it opens for the run, in autocommit,
+and closes it on every exit: success, a stop, an error before or during a step, a failed dry run,
+the lock's deadline, a lock taken in part, and SIGINT or SIGTERM, on which it closes every session of
+the command before it says so and exits 130 or 143 (a second signal exits at once). Closing ends the
+session: the server ends a statement still running within a second
+(`client_connection_check_interval`), rolls back what it had open and releases the migration lock,
+so the next run resumes. The error that ended the run is the one reported; a failure to close is
+added to it.
 
 **When the migration lock is held.** Another session holds it: another migration, the owner's
 maintenance pass, a client that lost its connection, or a session of a role that isn't a migrator.
@@ -273,7 +283,12 @@ who can end it, checks again about once a second for `--lock-wait-ms` (60 s by d
 own login role and set its role to the owner is ended by `migrate --takeover --role <owner>` run as
 that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
 another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
-the `pg_terminate_backend` the advice gives.
+the `pg_terminate_backend` the advice gives. One deadline, `--lock-wait-ms` from the first try on a
+monotonic clock, covers every retry while the lock is held, the takeover's wait for the old session
+to end, and the tries after it. The own-login takeover calls `pg_terminate_backend` without a
+timeout, whose answer proves nothing, and looks for the session in `pg_stat_activity` every 50 ms: a
+session that is still there at the deadline (a backend blocked in a write or a program handles the
+signal only once that returns) stops the run with exit 6, naming its pid.
 
 **When a migration can never complete.** A step that fails on every run (exit 7, naming the
 migration, step, kind, SQLSTATE and message) keeps the database at the migration before it, while

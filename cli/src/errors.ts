@@ -27,12 +27,14 @@ export const EXIT = {
   refused: 7,
   /** A bug in the CLI: anything unexpected. */
   internal: 70,
-  /** Interrupted (Ctrl-C). */
+  /** Interrupted (Ctrl-C, SIGINT), its connections closed first. */
   interrupted: 130,
+  /** Stopped by SIGTERM, its connections closed first. */
+  terminated: 143,
 } as const;
 
 export type ExitCode = (typeof EXIT)[keyof typeof EXIT];
-export type ErrorKind = 'usage' | 'connection' | 'schema' | 'permission' | 'not_found' | 'held' | 'refused' | 'internal';
+export type ErrorKind = 'usage' | 'connection' | 'schema' | 'permission' | 'not_found' | 'held' | 'refused' | 'internal' | 'interrupted' | 'terminated';
 
 const EXIT_OF: Record<ErrorKind, ExitCode> = {
   usage: EXIT.usage,
@@ -43,6 +45,8 @@ const EXIT_OF: Record<ErrorKind, ExitCode> = {
   held: EXIT.held,
   refused: EXIT.refused,
   internal: EXIT.internal,
+  interrupted: EXIT.interrupted,
+  terminated: EXIT.terminated,
 };
 
 export class CliError extends Error {

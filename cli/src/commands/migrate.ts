@@ -19,6 +19,7 @@ import { engineBundle, engineSql } from '../engine-sql.ts';
 import { CliError, EXIT, toCliError, usage } from '../errors.ts';
 import { type LoadRow, type LoopResult, type PlanRow, runLoop, type StepEvent } from '../migrate-loop.ts';
 import { duration, int, table } from '../output.ts';
+import { warn } from '../warnings.ts';
 
 export interface MigrationStep {
   /** A file the install runs (000_schemas.sql). */
@@ -185,9 +186,18 @@ export class EngineMigrator implements Migrator {
     return { action: 'migrate', summary: `migrate the Ripresa engine with ${from}`, steps: [], sources, notes: [] };
   }
 
+  /**
+   * Every exit closes the session the run opened (contract, "The loop", "Every exit cleans up"):
+   * success, a stop, an error before or during a step, a failed dry run, the lock's deadline, a
+   * lock taken in part, all through the one `finally` below; SIGINT and SIGTERM through main.ts,
+   * which closes every session of the command and exits 130 or 143. Closing ends the session,
+   * which rolls back what is open and releases its advisory locks. The error that ended the run is
+   * the one reported, a failure to close added to it.
+   */
   async apply(plan: MigrationPlan, open: () => Promise<Db>, o: ApplyOptions): Promise<MigrationResult> {
     if (plan.action === 'refuse') throw new CliError('schema', plan.summary, plan.fix);
     const db = await open();
+    let failure: unknown;
     try {
       if (o.role !== undefined) await setRole(db, o.role);
       let installed = false;
@@ -209,8 +219,16 @@ export class EngineMigrator implements Migrator {
         action: o.dryRun ? 'planned' : installed ? 'installed' : applied > 0 ? 'migrated' : 'none',
         summary, lock: loop.lock, migrations: loop.loaded, plan: loop.plan, steps: loop.events, schema_version: loop.schemaVersion,
       };
+    } catch (error) {
+      failure = error;
+      throw error;
     } finally {
-      await db.close();
+      const closing = await db.close();
+      if (closing !== undefined) {
+        const what = `closing the migration's session failed too (${closing instanceof Error ? closing.message : String(closing)}); the server ends it with the connection`;
+        if (failure instanceof Error) failure.message += `; ${what}`;
+        else warn(what);
+      }
     }
   }
 }

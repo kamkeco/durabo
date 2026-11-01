@@ -76,8 +76,18 @@ export class Db {
     return row;
   }
 
-  async close(): Promise<void> {
-    await this.client.end().catch(() => undefined);
+  /**
+   * Ends the session: a statement in flight is cut off with the socket (node-postgres destroys it),
+   * which the server notices at once when idle, or within client_connection_check_interval while
+   * it runs. Returns what failed, if anything, for the caller to add to its own error.
+   */
+  async close(): Promise<unknown> {
+    try {
+      await this.client.end();
+      return undefined;
+    } catch (error) {
+      return error;
+    }
   }
 }
 
