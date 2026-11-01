@@ -45,6 +45,7 @@ from ._errors import (
     WorkerStopping,
     WrongDatabase,
 )
+from ._health import Health
 from ._lease import EXIT_KEEPER_FAILED, EXIT_STUCK_HANDLER
 from ._migrate import MigrateResult, MigrationState, PlannedStep, StepRun
 from ._profile import Deadlines, RetryPolicy
@@ -90,6 +91,7 @@ __all__ = [
     "EnqueueOptions",
     "FencingToken",
     "FirstDone",
+    "Health",
     "LeaseLost",
     "MigrateResult",
     "MigrationError",

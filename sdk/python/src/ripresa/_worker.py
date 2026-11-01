@@ -56,6 +56,8 @@ from ._errors import (
     WorkerStopping,
 )
 from ._failure import describe, minimal_error
+from ._health import Health
+from ._health import serve as serve_health
 from ._hello import greet
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
@@ -141,7 +143,12 @@ class Worker:
       attempt runs once another worker can take its task over; every other attempt in the process
       ends with it. ``"warn"`` only logs, and the handler may act after another worker took over;
     * ``boundary``: the testing observer (``ripresa.testing``), awaited at fixed points of each
-      attempt; for tests only, and free when absent.
+      attempt; for tests only, and free when absent;
+    * ``health_port``: serve ``GET /livez`` and ``GET /readyz`` on this port (0: any free one, then
+      ``health_address``), on ``health_host`` (default 127.0.0.1), from the start of ``run()`` to its
+      end: 200 or 503 with ``health()`` as JSON. None (the default) serves nothing;
+    * ``liveness_bound``: the seconds one pass of the claim loop may take outside its waits before
+      the worker isn't live (default: 60, or twice the lease if longer).
     """
 
     def __init__(
@@ -163,6 +170,9 @@ class Worker:
         wake_ups: bool = True,
         listener_dsn: str | None = None,
         boundary: Boundary | None = None,
+        health_port: int | None = None,
+        health_host: str = "127.0.0.1",
+        liveness_bound: float | None = None,
     ) -> None:
         self.app = app
         if boundary is not None and not callable(boundary):
@@ -209,6 +219,18 @@ class Worker:
         self._tx_pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._tx_sync_pool: ConnectionPool[psycopg.Connection[Any]] | None = None
         self._engine_db: EngineDatabase | None = None
+        # health(): what it reads (Python round 12, item 9).
+        self.health_port = None if health_port is None else check_int("health_port", health_port, 0, 65_535)
+        self.health_host = health_host
+        if liveness_bound is not None and not (isinstance(liveness_bound, (int, float)) and liveness_bound > 0):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueProfileError("liveness_bound", "must be a number of seconds above 0")
+        self.liveness_bound = float(liveness_bound or max(60.0, 2 * self.lease_ms / 1000))
+        self.health_address: tuple[str, int] | None = None  # where the endpoint listens, once run() started it
+        self._phase = "new"  # then starting, running, stopped
+        self._registered = False
+        self._answered: float | None = None  # monotonic: when the pool last answered a statement
+        self._claim_since: float | None = None  # monotonic: the claim loop's stretch outside a wait began; None in one
+        self._ticker: asyncio.Task[None] | None = None
 
     # -- public --------------------------------------------------------------------------------
 
@@ -226,7 +248,68 @@ class Worker:
                 pass
 
     async def run(self) -> None:
-        self._loop = loop = asyncio.get_running_loop()
+        """Runs the worker until SIGTERM/SIGINT or ``stop()``. With ``health_port``, the health
+        endpoint answers from the start, while the pool connects, to the end of the shutdown."""
+        self._loop = asyncio.get_running_loop()
+        self._phase = "starting"
+        server: asyncio.Server | None = None
+        try:
+            if self.health_port is not None:
+                server = await serve_health(self.health_host, self.health_port, self.health, str(self.worker_id))
+                host, port = server.sockets[0].getsockname()[:2]
+                self.health_address = (str(host), int(port))
+                wlog.info("health endpoint listening on http://%s:%d (GET /livez, GET /readyz)", host, port)
+            await self._run()
+        finally:
+            self._phase = "stopped"
+            if server is not None:
+                server.close()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server.wait_closed(), 1.0)
+
+    def health(self) -> Health:
+        """Whether the worker is live and whether it's ready, with the reasons (``Health``). Cheap
+        and thread-safe: it reads the worker's state and asks the database nothing."""
+        now = time.monotonic()
+        live: list[str] = []
+        ready: list[str] = []
+        if self._phase == "new":
+            live.append("the worker isn't running: run() hasn't started")
+        elif self._phase == "stopped":
+            live.append("the worker has stopped")
+        elif self._phase == "running" and not self._stopping:
+            ticker = self._ticker
+            if ticker is not None and ticker.done():
+                live.append("the tick loop has ended")
+            if self._keeper is not None and not self._keeper.alive():
+                live.append("lease renewal's threads have ended")
+            since = self._claim_since
+            if since is not None and now - since > self.liveness_bound:
+                live.append(
+                    f"the claim loop has been in one pass for {now - since:.1f} s, past its bound of"
+                    f" {self.liveness_bound:g} s"
+                )
+        if not self._registered:
+            ready.append("not registered yet")
+        if self._stopping:
+            running = len(self._running)
+            ready.append(
+                f"draining: a stop was asked for, and {running} running handlers get their grace period"
+                if running and not self._forced
+                else "stopping"
+            )
+        answered, recent = self._answered, max(5.0, self.lease_ms / 3000)
+        if answered is None:
+            ready.append("the pool hasn't answered yet")
+        elif now - answered > recent:
+            ready.append(f"the pool hasn't answered for {now - answered:.1f} s")
+        problem = self._keeper.problem() if self._keeper is not None else None
+        if problem is not None:
+            ready.append(problem)
+        return Health(not live, not live and not ready, tuple(live), tuple(live + ready))
+
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
         self._wake, self._force = asyncio.Event(), asyncio.Event()
         self._executor = ThreadPoolExecutor(self.threads, thread_name_prefix="ripresa-handler")
         kwargs = {"autocommit": True, **self._kwargs}
@@ -254,6 +337,7 @@ class Worker:
             info = {"queues": self.queues, "capabilities": self._caps, "sdk": f"{SDK_NAME}/{SDK_VERSION}",
                     "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
             await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
+            self._registered = True
             self._keeper = Keeper(
                 self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
                 on_refused=lambda exc: self.refused(exc, "the renewal connection"),
@@ -273,9 +357,10 @@ class Worker:
                 "+1" if self.wake_ups else "", self.stuck_handler,
             )  # fmt: skip
             await self._open_transaction_pools()
-            ticker = asyncio.ensure_future(self._tick_loop())
+            ticker = self._ticker = asyncio.ensure_future(self._tick_loop())
             if self.boundary is not None:
                 await self._ready(self.boundary)
+            self._phase, self._claim_since = "running", time.monotonic()
             await self._claim_loop()
         finally:
             await self._shutdown(ticker)
@@ -376,7 +461,9 @@ class Worker:
                 cur = conn.cursor(row_factory=dict_row)
                 sent = time.monotonic()
                 await cur.execute(sql, params)
-                return await cur.fetchall(), sent
+                rows = await cur.fetchall()
+                self._answered = time.monotonic()  # health(): the pool answered
+                return rows, sent
 
         while True:
             try:
@@ -726,15 +813,19 @@ class Worker:
         handlers, the stop request and the SDK's own tasks in; each due in ``timeout`` is one the
         loop then acts on, so a due in the past is cleared or moved, never waited on again."""
         assert self._wake is not None
-        if self._wake.is_set() or lst.event.is_set() or timeout <= 0:
-            await asyncio.sleep(0)
-            return
-        waits = [asyncio.ensure_future(self._wake.wait()), asyncio.ensure_future(lst.event.wait())]
+        self._claim_since = None  # health(): the claim loop waits
         try:
-            await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if self._wake.is_set() or lst.event.is_set() or timeout <= 0:
+                await asyncio.sleep(0)
+                return
+            waits = [asyncio.ensure_future(self._wake.wait()), asyncio.ensure_future(lst.event.wait())]
+            try:
+                await asyncio.wait(waits, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiting in waits:
+                    waiting.cancel()
         finally:
-            for waiting in waits:
-                waiting.cancel()
+            self._claim_since = time.monotonic()
 
     def _rotated(self, start: int) -> list[str]:
         """Every queue, from the ``start``-th on: no queue always goes first."""
@@ -815,11 +906,16 @@ class Worker:
             slot.runner = _create(slot.lease, self._execute(slot))
 
     async def _wait(self, timeout: float | None) -> None:
+        """The claim loop's wait for a freed slot (or a stop), up to ``timeout``: a back-off, the
+        poll, or no bound while every slot is busy. ``health()`` counts none of it in a pass."""
         assert self._wake is not None
+        self._claim_since = None
         try:
             await asyncio.wait_for(self._wake.wait(), timeout)
         except asyncio.TimeoutError:
             pass
+        finally:
+            self._claim_since = time.monotonic()
         self._wake.clear()
 
     async def _tick(self) -> float | None:

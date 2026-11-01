@@ -129,6 +129,25 @@ def _name_transactions(name: str) -> None:
     _worker.ConnectionPool = _Sync  # type: ignore[misc]
 
 
+def _stuck_claims(after: int) -> None:
+    """The claim loop's claims after the first ``after`` never answer, as a claim stuck for good
+    would hang it: ``health()`` must then say the worker isn't live (Python round 12, item 9)."""
+    from ripresa import _worker
+
+    claim = _worker.Worker._claim
+    made = 0
+
+    async def stuck(self: Any, free: int, queues: Any) -> Any:
+        nonlocal made
+        made += 1
+        if made > after:
+            logging.getLogger("e2e").warning("the claim loop is stuck now")
+            await asyncio.Event().wait()
+        return await claim(self, free, queues)
+
+    _worker.Worker._claim = stuck  # type: ignore[method-assign]
+
+
 def main() -> None:
     signal.signal(signal.SIGUSR1, _report_cpu)
     parser = argparse.ArgumentParser()
@@ -154,6 +173,9 @@ def main() -> None:
     )
     parser.add_argument("--renewal-name", default=None, help="the renewal connection's application_name")
     parser.add_argument("--transactions-name", default=None, help="the transaction pools' application_name")
+    parser.add_argument("--health-port", type=int, default=None, help="the worker's health_port option (0: any)")
+    parser.add_argument("--liveness-bound", type=float, default=None, help="the worker's liveness_bound option")
+    parser.add_argument("--stuck-claims-after", type=int, default=None, help="claims after the first N never answer")
     args = parser.parse_args()
     ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
     if args.renewal_name is not None:
@@ -167,6 +189,8 @@ def main() -> None:
         # BackendKeyData: the PID the driver reports for a connection isn't the server's.
         pooled: int = args.pooled_pid
         psycopg.ConnectionInfo.backend_pid = property(lambda _info: pooled)  # type: ignore[assignment,method-assign]
+    if args.stuck_claims_after is not None:
+        _stuck_claims(args.stuck_claims_after)
     if args.faults:
         tasks_faults.install()
     if args.hostile_log:
@@ -185,6 +209,8 @@ def main() -> None:
         stuck_handler=args.stuck_handler,
         wake_ups=not args.no_wake_ups,
         listener_dsn=args.listener_dsn,
+        health_port=args.health_port,
+        liveness_bound=args.liveness_bound,
     )
     worker.run_sync()
 

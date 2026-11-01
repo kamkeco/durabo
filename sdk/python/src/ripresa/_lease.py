@@ -458,6 +458,19 @@ class Keeper:
         with self._lock:
             return list(self._leases.values())
 
+    def alive(self) -> bool:
+        """Whether the renewal thread and the watchdog run (``Worker.health()``). Either dying ends
+        the process (``EXIT_KEEPER_FAILED``), so this is a last line of defence."""
+        return self._renewer.is_alive() and self._watchdog.is_alive()
+
+    def problem(self) -> str | None:
+        """Why lease renewal isn't connected (``Worker.health()``), or None. Its connection opens at
+        the first renewal, so a worker that has held no lease yet has nothing wrong with it; after a
+        failed renewal, it is wrong until a renewal connects again, while there is a lease to renew."""
+        if self._dropped and any(lease.renewable for lease in self.snapshot()):
+            return "lease renewal isn't connected: its last renewal failed, and it is connecting again"
+        return None
+
     def _forget(self, lease: Lease) -> None:
         if self._leases.get((lease.task_id, lease.epoch)) is lease:
             del self._leases[(lease.task_id, lease.epoch)]

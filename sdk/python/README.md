@@ -414,6 +414,29 @@ listener_dsn=None)`:
   setting the step gives back as it found it). A transactional step's level is its `isolation`
   option, stated in its `BEGIN`.
 
+### Health
+
+`worker.health()` returns a `ripresa.Health`: `live` and `ready`, with `live_reasons` and
+`ready_reasons` saying why not (empty when all is well). It reads the worker's state and asks the
+database nothing, so it is cheap and thread-safe.
+
+- **Live:** the worker's loops run (the claim loop, the tick loop and lease renewal's threads), and
+  no pass of the claim loop has spent more than `liveness_bound` seconds outside its waits (for
+  work, a free slot, the poll or a back-off). The default bound is 60 s, or twice the lease if
+  that's longer. A worker that is starting, draining or stopping is live. A supervisor restarts a
+  worker that isn't live.
+- **Ready:** live, registered, its pool answered within the last `max(5 s, lease / 3)` (the tick
+  loop calls it every second), lease renewal connected (it connects at the first lease, and after a
+  failed renewal it isn't ready until it connects again), and not draining or stopping (after
+  SIGTERM or `stop()`).
+- **`health_port=`** (0: any free port, then `worker.health_address`) serves both over HTTP, on
+  127.0.0.1 unless `health_host=` says otherwise, from the start of `run()` to the end of its
+  shutdown. It uses the standard library on the worker's event loop. `GET /livez` and `GET /readyz`
+  answer 200 or 503 with `health()` as JSON, plus the worker's id. The body holds no payload value:
+  the reasons are fixed words and durations. For Kubernetes, point the liveness probe at `/livez`
+  and the readiness probe at `/readyz`. An event loop blocked by a handler doesn't answer at all,
+  which a probe's timeout counts as a failure.
+
 ## Logging
 
 Through the standard `logging` module, under `ripresa` (`ripresa.worker`, `ripresa.client`,
