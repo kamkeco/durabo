@@ -373,24 +373,28 @@ class _Loop:
     def end_own_session(self, pid: int, deadline: float) -> None:
         """Ends a session of this client's login role that holds the lock with its role set to the
         owner, as the login role (only a role with its privileges may), while that pid is still a
-        session of it; then sets the role back."""
+        session of it; then sets the role back. ``pg_terminate_backend`` gets no timeout, so it
+        answers once the signal is sent, and ``pg_stat_activity`` is polled every 50 ms until the
+        session is gone: a backend slow to end is given up at the deadline, never up to 5 s past it
+        (decided, Python round 12, item 10)."""
         role = self.scalar("current_user", "select current_user")
         self.rows("set role", "set role none")
         try:
             self.rows(
                 "pg_terminate_backend",
-                "select pg_terminate_backend(a.pid, 5000) from pg_stat_activity as a"
+                "select pg_terminate_backend(a.pid) from pg_stat_activity as a"
                 " where a.pid = %s and a.usename = session_user",
                 (pid,),
             )
             while self.rows("pg_stat_activity", "select 1 from pg_stat_activity where pid = %s", (pid,)):
-                if time.monotonic() >= deadline:  # the same deadline as every held retry's
+                left = deadline - time.monotonic()  # the same deadline as every held retry's
+                if left <= 0:
                     raise MigrationLockHeld(
                         f"session {pid}, which holds the migration lock, didn't end before the deadline",
                         advice="",
                         pid=pid,
                     )
-                self.sleep(0.05)
+                self.sleep(min(0.05, left))
         finally:
             self.rows("set role", "select set_config('role', %s, false)", (role,))
 

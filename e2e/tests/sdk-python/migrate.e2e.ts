@@ -225,6 +225,97 @@ test.describe('python sdk: migrate (E17)', () => {
     });
   });
 
+  // Python round 12, item 10 (decided): the own-login takeover sends pg_terminate_backend without
+  // its 5,000 ms timeout and polls pg_stat_activity every 50 ms, so lock_wait's deadline holds. The
+  // stuck session runs COPY TO PROGRAM with a program that ignores SIGTERM for 3 s: its backend
+  // waits in pclose() for the program, so it outlives the signal (which PostgreSQL sends to the
+  // backend's process group, the program included) by about 3 s. At f9ba44e
+  // pg_terminate_backend(pid, 5000) waited for that end, 2 s past the deadline, and the run then
+  // took the lock and migrated.
+  test('a takeover of a stuck client of the same login keeps the deadline: a session that outlives its termination is given up at lock_wait, within about 100 ms', { timeout: 180_000 }, async ({ python }) => {
+    await withScratch(async (scratch) => {
+      await scratch.install();
+      const admin = await scratch.session();
+      const migration = { version: 2, name: 'noop', steps: [FINISH] };
+      const sum = (await admin.query<{ sum: string }>('select ripresa.migration_checksum($1::jsonb) as sum', [JSON.stringify(migration)])).rows[0]!.sum;
+      const bundle: Bundle = releaseBundle();
+      bundle.migrations.push({ ...migration, checksum: sum });
+      const file = bundleFile(bundle);
+      try {
+        await withLoginRoles(scratch, ['member'], async ({ member }) => {
+          await admin.query(`grant "${scratch.owner}" to "${member!.name}"`);
+          await admin.query(`grant pg_execute_server_program to "${member!.name}"`);
+          const stuck = new pg.Client({ connectionString: member!.url });
+          stuck.on('error', () => {});
+          await stuck.connect();
+          try {
+            await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
+            const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
+            expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+            await stuck.query('reset role');
+            const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 3'").catch(() => {});
+            await expect.poll(async () => (await admin.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).rows.length, { timeout: 10_000 }).toBe(1);
+            const options = { bundle: file.path, role: scratch.owner, takeover: true, lock_wait: 1 };
+            const own = await migrator(python, member!.url, ['--time-lock', '--options', JSON.stringify(options)]);
+            expect(own.out, own.log).toMatchObject({ error: 'MigrationLockHeld', pid });
+            expect(String(own.out.message)).toContain(`session ${pid}, which holds the migration lock, didn't end before the deadline`);
+            expect(own.log).toContain(`ending session ${pid} of this client's login role`);
+            const past = Number(own.out.lock_s) - options.lock_wait;
+            console.log(`the takeover gave up ${(past * 1000).toFixed(0)} ms past its deadline`);
+            expect(past).toBeGreaterThanOrEqual(0);
+            expect(past).toBeLessThan(0.15);
+            // The signal was sent: the session ends once its program does, and nobody took the lock.
+            await copying;
+            await expect.poll(async () => (await admin.query('select 1 from pg_stat_activity where pid = $1', [pid])).rows.length, { timeout: 10_000 }).toBe(0);
+            expect((await admin.query('select version from ripresa.migrations order by version')).rows).toEqual([{ version: 1 }]);
+          } finally {
+            await stuck.end().catch(() => {});
+          }
+        });
+      } finally {
+        file.cleanup();
+      }
+    });
+  });
+
+  // Python round 12, item 11 (decided): migrate() installs on 3F000, then runs the loop. Two runs
+  // racing on an empty database both pass call 1 while the install's transaction-level advisory
+  // lock is held here; once it is free, one installs and the other, waiting on that lock, finds the
+  // install committed and only runs the loop.
+  test('two migrate() calls racing on an empty database: both find no Ripresa, and only one installs; the other finds the install and runs the loop', { timeout: 180_000 }, async ({ db, python }) => {
+    const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
+    try {
+      await withEmptyDatabase(async (url) => {
+        const gate = new pg.Client({ connectionString: url });
+        gate.on('error', () => {});
+        await gate.connect();
+        try {
+          await gate.query('begin');
+          await gate.query("select pg_advisory_xact_lock(hashtext('ripresa.migrate'))");
+          const runs = [1, 2].map((n) => migrator(python, urlWith(url, `py-e17-race-${n}`), ['--options', JSON.stringify({ bundle: file.path })]));
+          const waiting = "select count(*)::int as n from pg_locks where locktype = 'advisory' and not granted"
+            + ' and database = (select oid from pg_database where datname = current_database())';
+          await expect.poll(async () => (await gate.query<{ n: number }>(waiting)).rows[0]!.n, { timeout: 60_000 }).toBe(2);
+          expect((await gate.query("select count(*)::int as n from pg_namespace where nspname in ('ripresa', 'ripresa_v1')")).rows).toEqual([{ n: 0 }]);
+          await gate.query('commit');
+          const done = await Promise.all(runs);
+          for (const run of done) {
+            expect(run.code, run.log).toBe(0);
+            expect(run.out).toMatchObject({ schema_version: 2, migrations: [{ version: 1, status: 'installed' }, { version: 2 }] });
+          }
+          expect(done.map((run) => run.out.installed).sort()).toEqual([false, true]);
+          expect(done.filter((run) => run.log.includes('installed the Ripresa engine'))).toHaveLength(1);
+          const rows = await gate.query('select version, recorded_by from ripresa.migrations order by version');
+          expect(rows.rows).toEqual([{ version: 1, recorded_by: 'install' }, { version: 2, recorded_by: 'load' }]);
+        } finally {
+          await gate.end().catch(() => {});
+        }
+      });
+    } finally {
+      file.cleanup();
+    }
+  });
+
   test('a role that isn\'t the owner is refused at the first call, and a tampered bundle at the call that checks its migrations; neither writes anything', { timeout: 120_000 }, async ({ db, python }) => {
     const bundle = await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]);
     const file = bundleFile(bundle);

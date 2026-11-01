@@ -46,7 +46,9 @@ producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.res
 `await app.migrate()` (or `app.sync.migrate()`, or `python -m ripresa migrate [DSN]` from the
 command line) runs the migration loop of the core contract's "Upgrades and history (E17)" as the
 owner of Ripresa's schemas: the engine plans and records every step, and the SDK runs what it hands
-out. A database without Ripresa gets the install first. The bundle (`sql/migrations/bundle.json`)
+out. A database without Ripresa gets the install first, in one transaction under a lock, so of two
+`migrate()` calls racing on an empty database one installs and the other only runs the loop. The
+bundle (`sql/migrations/bundle.json`)
 and the install files ship inside the package, byte for byte. It returns a `MigrateResult`:
 `installed`, `adopted`, `migrations` (each `(version, name, status)`), `ran` (each step it ran and
 the engine's answer) and `schema_version`.
@@ -61,7 +63,8 @@ the engine's answer) and `schema_version`.
 - Another session holding the migration lock is waited for, the engine's advice logged, for up to
   `lock_wait` seconds (`--wait`, 60 by default), then `MigrationLockHeld` (with `.advice`).
   `takeover=True` (`--takeover`) ends a stuck session of the owner, or one of this same login role
-  that set its role to the owner, instead; never another login's.
+  that set its role to the owner, instead; never another login's. The deadline holds while such a
+  session takes its time to end: `migrate()` gives up on it at `lock_wait`.
 - `dry_run=True` (`--dry-run`) writes nothing and returns the plan, `migrate_plan()`'s rows.
 - A step that fails is recorded by the engine; a lock timeout, serialization failure or deadlock is
   tried again after a back-off, up to 20 in a row. Anything else raises `MigrationError`, naming

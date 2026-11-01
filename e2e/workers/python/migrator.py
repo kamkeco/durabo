@@ -9,6 +9,7 @@ migrator.py [--options JSON] [--async] [--fast-backoff] [--cancel-after S] [--cl
 --cancel-after   App.migrate(), cancelled after S seconds: prints {"outcome": "cancelled" or "finished"}
 --cli            python -m ripresa with the arguments that follow, as the README documents it
 --packaged DIR   import ripresa from DIR (a wheel's contents) instead of the SDK's source tree
+--time-lock      adds "lock_s": how long call 2's loop (_Loop.lock, which sets the deadline first) ran
 
 RIPRESA_DSN names the database, as the owner (or a member of it, with "role").
 """
@@ -22,6 +23,7 @@ import json
 import os
 import runpy
 import sys
+import time
 from typing import Any
 
 
@@ -40,6 +42,7 @@ def main() -> int:
     parser.add_argument("--fast-backoff", action="store_true")
     parser.add_argument("--cancel-after", type=float, default=None)
     parser.add_argument("--packaged", default=None)
+    parser.add_argument("--time-lock", action="store_true")
     parser.add_argument("--cli", nargs=argparse.REMAINDER, default=None)
     args = parser.parse_args()
     if args.packaged:
@@ -57,6 +60,18 @@ def main() -> int:
         return 0
     if args.fast_backoff:
         migrate_module._pause = lambda errors: 0.01  # type: ignore[assignment]
+    timed: dict[str, float] = {}
+    if args.time_lock:
+        lock = migrate_module._Loop.lock
+
+        def timed_lock(loop: Any) -> None:
+            start = time.monotonic()  # lock() sets its deadline first: start + lock_wait
+            try:
+                lock(loop)
+            finally:
+                timed["lock_s"] = time.monotonic() - start
+
+        migrate_module._Loop.lock = timed_lock  # type: ignore[method-assign]
     app = ripresa.App(os.environ["RIPRESA_DSN"])
     options = json.loads(args.options)
     if args.cancel_after is not None:
@@ -77,9 +92,9 @@ def main() -> int:
     try:
         result = asyncio.run(app.migrate(**options)) if args.use_async else app.sync.migrate(**options)
     except ripresa.RipresaError as exc:
-        print(json.dumps(_error(exc)))
+        print(json.dumps({**_error(exc), **timed}))
         return 1
-    print(json.dumps({**dataclasses.asdict(result), "module": migrate_module.__file__}))
+    print(json.dumps({**dataclasses.asdict(result), "module": migrate_module.__file__, **timed}))
     return 0
 
 
