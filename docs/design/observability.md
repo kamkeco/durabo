@@ -442,8 +442,9 @@ names in 1.1 through `@opentelemetry/api`.
 
 **Convention version.** The messaging conventions are still at "development" status, so Ripresa
 pins one release: the newest semantic-conventions release when the SDK round is built, and no older
-than 1.27.0, the first with `messaging.operation.type` values `create`, `send`, `receive`, `process`
-and `settle` and with `messaging.operation.name`, the shape Ripresa's operations take. The tracer
+than 1.27.0, whose `messaging.operation.type` values (`create`, `send`, `receive`, `process`,
+`settle`) and `messaging.operation.name` fit Ripresa's operations. The SDK round checks the pinned
+release's text for every `messaging.*` name used here and records the version in the SDK. The tracer
 and meter carry its schema URL (`https://opentelemetry.io/schemas/<version>`), so a collector can
 translate. Ripresa's span names and `ripresa.*` attributes are the 1.0 promise; when a later
 convention renames a `messaging.*` attribute, a minor release emits both until the next major, as
@@ -467,6 +468,9 @@ add `messaging.operation.type` and `messaging.operation.name` (`send`, `process`
 a task's name are code identifiers, bounded by the application, so they may name spans; a wait's
 topic can carry business identifiers, so it is an attribute (`ripresa.wait.topic`), never a name.
 
+- **Batches.** `enqueue_many` makes one `send` span for the batch, with
+  `messaging.batch.message_count`, and every task of it carries that span's context; the
+  conventions' per-message `create` spans would add a span per task to the producer's trace.
 - **Trace context in headers.** The producer writes the W3C headers `traceparent` and `tracestate`
   (the names W3C defines; they don't start with `ripresa-`, so producers may set them) from the
   current context, unless the caller set them itself. Ripresa uses W3C's propagator itself, not the
