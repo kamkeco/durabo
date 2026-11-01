@@ -4,7 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
-import { checkpointAt, childWaitAt, receive, send, sendDurable, spawn, waitResults, waitTasks } from './helpers.ts';
+import { checkpointAt, childWaitAt, deleteTask, receive, send, sendDurable, spawn, waitResults, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -62,7 +62,7 @@ test.describe('stored values of waits and child workflows', () => {
     expect((await waitResults(e, root, 2))[0]).toMatchObject({ task_id: a, state: 'succeeded', result: big });
     // A later wait on a child deleted after the parent recorded it uses the record.
     const p2 = ready.find((c) => c.task_id === root)!;
-    await e.query('delete from ripresa.tasks where id = $1', [b]);
+    await deleteTask(e, b);
     expect(await e.query('select 1 from ripresa.tasks where id = $1', [b])).toEqual([]);
     expect(await waitTasks(e, p2, 3, 'first', [b], 'first')).toMatchObject({ status: 'resolved' });
     expect(await childWaitAt(e, root, 3)).toEqual({ outcome: 'value', value: { index: 0, task_id: b, state: 'succeeded', result: big, error: null } });
