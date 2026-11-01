@@ -576,3 +576,70 @@ major one renames or removes any of them, changes a unit, type, kind or meaning,
 propagation headers (W3C's `traceparent` and `tracestate`). Every label's values are bounded by the
 installation (queues, routing keys, fixed vocabularies), never by tasks or payloads: a design rule
 for any label added later.
+
+### 2.9 Tests and conformance
+
+**E18's Done-when** (`e2e/tests/metrics/` for the engine, `e2e/tests/sdk-python/` for the SDK):
+
+- *One connected trace* (`sdk-python/otel.e2e.ts`): a producer process enqueues, inside a span, a
+  workflow whose first step fails once, which then sleeps (the clock fixture moves `fake_now`),
+  spawns a child and waits for it; two worker processes run it, each with `opentelemetry-sdk` (test
+  dependency only) exporting to a JSON-lines file. Every span has one trace id; the `send` span is
+  the parent of every attempt's `process` span, across both processes; the child's `process` spans
+  are children of the spawn's `send` span; the steps replayed after the retry and after the sleep
+  carry `ripresa.step.replayed = true`, and their first runs `false`; no span, attribute or event
+  holds the canary payload. It fails today (no span at all).
+- *The scrape's budget* (`metrics/scrape.e2e.ts`): `metrics()` reads the same buffers with 10,000
+  pending and 100,000 finished tasks as with none, and with 1M and 10M under `RIPRESA_E2E_HEAVY=1`;
+  its plan reaches every growing table through an index (the operator reads' plan guard). Timing is
+  never asserted in the suite (rules); the 5 ms target is the bench's (below).
+- *`explain` per state* (`metrics/explain.e2e.ts`): one test per reason of 2.5's table, each built
+  through the API and the clock fixture (an overdue sleep without `tick`; a lease past its expiry; a
+  worker registered for version 1 and a task of version 2; a held task behind a full key and behind
+  a removed limit; each quarantine type; each final cause), asserting `reason` and `facts`; one more
+  per state that no reason is missing (a property over the state machine's transitions); the entry
+  budget at two backlog sizes; the canary in no output; the role matrix.
+
+**The rest of the engine's behaviour** (`metrics/counts.e2e.ts`, `metrics/fold.e2e.ts`):
+
+- a randomized workload of every transition (E06's waits, E09's holds, E10's fires, `resume`,
+  `continue_as_new`, lost leases through `fake_now`, retention's and `purge`'s deletes): every gauge
+  equals the table, read in one statement, before any fold, after a partial fold and after all;
+- the same at REPEATABLE READ: a scrape transaction reads the same answer around other sessions'
+  transitions and a fold; and the prototype's concurrency check (8 writers, a folder, 300 one-statement
+  comparisons, `/tmp/e18/probe_full.py`);
+- a rolled-back enqueue leaves no delta; a `tick` row quarantined after its scope rolled back keeps
+  only the quarantine's delta;
+- no wait: with an enqueue left open in another session, `enqueue`, `claim`, `complete` and the
+  fold run under `lock_timeout = 1ms` without error, and the fold leaves the open delta;
+- `recount_metrics` repairs a drift made by hand (a delta deleted as the owner) and raises `25000`
+  at READ COMMITTED before reading; the `metrics` job's plans, its `subxacts` (0), its idle
+  `next_due_at` (null) and its report when skipped.
+
+**Conformance across SDKs** (E14; the Python runner in 1.0, TypeScript's in 1.1): the runner reports
+the spans its SDK made, without values (name, kind, trace and parent ids, attribute keys and the
+values of Ripresa's own attributes), and cases check: a producer of SDK A with a current span makes a
+task whose attempt in SDK B is its child (`traceparent` and `tracestate` by those names, a
+caller's own `traceparent` kept, an invalid one ignored); after a retry, replayed steps are marked
+and first runs aren't; span names and attribute keys are exactly 2.8's lists; no value in any span.
+The SQL reference runner runs no user code and makes no span, so these cases skip it.
+
+**bench/gate.py adds** `complete_buffers` and `fail_buffers` (every counter design touches them),
+`metrics_buffers` on the 100,000-task database and `metrics_buffers_growth` (over the 2,000-task one:
+1.0 is constant cost), `explain_buffers`, and `fold_buffers_per_delta` (folding 1,000 deltas); the
+idle tick it already measures covers the idle fold. The 5 ms target needs a 10M-task database, too
+slow to build per merge: a new `bench/metrics.py` (the measurement of Part 3.2) runs in E16's
+envelope on the reference machine.
+
+### 2.10 The build plan
+
+| Round | Owner | Files | Tests | 1.0 |
+|---|---|---|---|---|
+| **1. Engine: counts, scrape, demand, repair** | a new `ws/observability` builder | `sql/ripresa/900_metrics_counts.sql` (deltas, trigger, totals, fold, the `metrics` job), `905_metrics_read.sql` (`metrics`, `demand`), `915_metrics_repair.sql` (`recount_metrics`); one line in `490_tick_api.sql`; `960_roles.sql`; with the engine core's owner, `tasks.claimed_at` set by the claim (Part 4, Q5); `scripts/check-sql.allow` (`pg_notification_queue_usage`, `width_bucket`); the contract's "Observability (E18)" made final; `docs/versioning.md`'s five lines | `metrics/counts`, `fold`, `scrape` (default and heavy), plans, budget, the access matrix; `bench/gate.py`'s new numbers and baseline | yes |
+| **2. Engine: `explain`** | the same builder, after round 1 (it reads the gauges' routing keys and `maintenance_lag`'s probes) | `910_explain.sql`; `task_detail`'s reads moved into internal helpers both share (`932`, with the CLI's owner) | `metrics/explain` (a test per reason), budget, canary, access | yes |
+| **3. Python SDK** | the Python SDK's builder | `ripresa[otel]` extra; spans in `_worker.py`, `_run.py`, `_context.py`, `_waits.py`, `_transaction.py`; header propagation in the producer (`_app.py`, `_task.py`); metrics; `Lease.log`'s attributes and the `otel*` filter; `enable_logging(json=True)`; README sections | `sdk-python/otel` (the connected trace), logs, zero cost without the package (the import graph has no `opentelemetry`) | yes |
+| **4. CLI** | `ws/cli` | `tasks show`'s `why:` line and `--json` `explain`; `ripresa metrics [--queue] [--json]` printing `metrics()` as OpenMetrics text or a table; `doctor` reading `ripresa_metrics_unfolded`, the `tick` lag and suggesting `recount_metrics` | `cli/explain`, `cli/metrics`, `cli/doctor` | yes |
+| **5. Conformance** | `ws/conformance` | span reporting in the runner protocol; the cases of 2.9 | the Python runner | yes (TypeScript's runner in 1.1) |
+| **6. Bench** | the engine builder or `ws/perf` | `bench/metrics.py` (1M pending, 10M finished); gate numbers (round 1) | the envelope run | yes |
+| **7. E11's inventory** | E11's engine round | `version_inventory` reads `metric_gauges`; its index dropped if the coordinator agrees (Part 4, Q3) | E11's inventory tests | with E11 |
+| 1.1 | | TypeScript SDK spans, metrics and logs under the same names; attempt-to-attempt links (protocol 2, Part 4, Q4); `baggage` as an opt-in; `ripresa metrics --listen` as an exporter | | no |
