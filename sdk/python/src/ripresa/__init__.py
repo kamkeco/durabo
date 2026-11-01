@@ -49,6 +49,7 @@ from ._health import Health
 from ._lease import EXIT_KEEPER_FAILED, EXIT_STUCK_HANDLER
 from ._migrate import MigrateResult, MigrationState, PlannedStep, StepRun
 from ._profile import Deadlines, RetryPolicy
+from ._schedules import Reconciled, Schedule
 from ._sql import CancelOutcome, TaskInfo, TaskState
 from ._task import EnqueueItem, EnqueueOptions, SyncTask, SyncTaskRef, Task, TaskRef
 from ._waits import (
@@ -103,9 +104,11 @@ __all__ = [
     "PlannedStep",
     "ProtocolMismatch",
     "Received",
+    "Reconciled",
     "ResultTimeout",
     "RetryPolicy",
     "RipresaError",
+    "Schedule",
     "SendResult",
     "StepError",
     "StepRun",

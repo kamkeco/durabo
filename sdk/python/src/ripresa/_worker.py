@@ -64,6 +64,8 @@ from ._listener import Listener
 from ._migrate import check_protocol
 from ._profile import MAX_BATCH, check_int, check_name, check_seconds, lease_ms
 from ._run import Returned, Run
+from ._schedules import items as schedule_items
+from ._schedules import log_reconciled, reconciled
 from ._sql import (
     ACKNOWLEDGE_CANCEL,
     CLAIM,
@@ -72,6 +74,7 @@ from ._sql import (
     HEARTBEAT_WORKER,
     PROTOCOL_RANGE,
     QUARANTINE,
+    RECONCILE_SCHEDULES,
     REGISTER_WORKER,
     RELEASE,
     TICK,
@@ -174,8 +177,12 @@ class Worker:
         health_port: int | None = None,
         health_host: str = "127.0.0.1",
         liveness_bound: float | None = None,
+        reconcile_schedules: bool = True,
     ) -> None:
         self.app = app
+        if not isinstance(reconcile_schedules, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueProfileError("reconcile_schedules", "must be True or False")
+        self.reconcile_schedules = reconcile_schedules
         if boundary is not None and not callable(boundary):
             raise ValueProfileError("boundary", "must be a function: boundary(point, info, signal)")
         self.boundary = boundary
@@ -341,6 +348,8 @@ class Worker:
                     "host": socket.gethostname(), "pid": os.getpid()}  # fmt: skip
             await self.fetch(REGISTER_WORKER, (self.worker_id, Jsonb(info)))
             self._registered = True
+            if self.reconcile_schedules and self.app.owner is not None:
+                await self._reconcile(self.app.owner)
             self._keeper = Keeper(
                 self.app.dsn, self._kwargs, self.worker_id, self.lease_ms, self._abort_threadsafe, self.stuck_handler,
                 on_refused=lambda exc: self.refused(exc, "the renewal connection"),
@@ -418,6 +427,13 @@ class Worker:
         if self._wake is not None and not self._stopping:
             wlog.error("%s; the worker stops (%s)", exc, where)
             self._request_stop()
+
+    async def _reconcile(self, owner: str) -> None:
+        """The app's schedules as its code declares them made the owner's set, before the first
+        claim (core contract, "Schedules (E10)"; ``ripresa._schedules``). A definition the engine
+        refuses stops the worker: the code declares something the database can't hold."""
+        listed = schedule_items(owner, self.app.schedules)
+        log_reconciled(owner, reconciled(await self.fetch(RECONCILE_SCHEDULES, (owner, Jsonb(listed)))))
 
     async def _ready(self, observer: Boundary) -> None:
         """The testing observer's ``worker_ready``: registered, before the first claim. Its signal

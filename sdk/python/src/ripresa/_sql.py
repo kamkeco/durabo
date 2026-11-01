@@ -58,6 +58,8 @@ WAIT_TASKS: Final = "select * from ripresa_v1.wait_tasks(%s, %s, %s, %s, %s, %s:
 WAIT_RESULTS: Final = "select * from ripresa_v1.wait_results(%s, %s, %s, %s)"
 CONTINUE_AS_NEW: Final = "select * from ripresa_v1.continue_as_new(%s, %s, %s, %s, %s)"
 SEND: Final = "select * from ripresa_v1.send(%s, %s, %s)"  # the producer's, from outside any workflow
+# Schedules declared in code (core contract, "Schedules (E10)"): the owner's set made the list.
+RECONCILE_SCHEDULES: Final = "select name, status, next_fire_at from ripresa_v1.reconcile_schedules(%s, %s)"
 TRANSACTION_CHECKPOINT: Final = "select * from ripresa_v1.transaction_checkpoint(%s, %s, %s, %s, %s, %s, %s::xid8)"
 ENGINE_DATABASE: Final = "select id, database from ripresa_v1.engine_database()"
 # Wake-ups (E07): the shards come from the engine, on the pool; the wake_* calls run on the listener

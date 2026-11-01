@@ -31,7 +31,8 @@ from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
 from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
 from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_text
-from ._sql import CANCEL, ENQUEUE_MANY, SEND, TASK, CancelOutcome, TaskInfo, first
+from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
+from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
 from ._waits import SendResult, message_json, target_json, task_uuid
 from ._work import untracked
@@ -53,15 +54,24 @@ class App:
     """
 
     def __init__(
-        self, dsn: str | None = None, *, pool_size: int = 4, sql_dir: str | os.PathLike[str] | None = None
+        self,
+        dsn: str | None = None,
+        *,
+        pool_size: int = 4,
+        sql_dir: str | os.PathLike[str] | None = None,
+        owner: str | None = None,
     ) -> None:
+        """``owner`` names the application for the schedules it declares (``schedule``): the set
+        ``reconcile_schedules`` makes the database's, which another application's never touches."""
         resolved = dsn or os.environ.get("RIPRESA_DSN")
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
         self.dsn: str = resolved
         self.pool_size = check_int("pool_size", pool_size, 1, MAX_BATCH)
+        self.owner = owner_name(owner)
         self._sql_dir = Path(sql_dir) if sql_dir is not None else None
         self._tasks: dict[str, Task[Any, Any]] = {}
+        self._schedules: dict[str, Schedule] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
         self._sync: SyncApp | None = None
 
@@ -91,6 +101,34 @@ class App:
     @property
     def tasks(self) -> Mapping[str, Task[Any, Any]]:
         return self._tasks
+
+    def schedule(self, name: str, task: Task[Any, Any], **definition: Any) -> Schedule:
+        """Declares schedule ``name``, which runs ``task`` on ``cron`` or ``every`` (see
+        ``Schedule`` for the rest); ``task.schedule(name, ...)`` says the same. Checked now, as far as
+        the SDK can. Workers reconcile the declared set at startup, and so does
+        ``reconcile_schedules``: what the code no longer declares is deleted, and an operator's pause
+        stays. Needs ``App(owner=...)``."""
+        if self.owner is None:
+            raise RipresaError("declaring schedules needs the application's name: App(owner=...)")
+        if name in self._schedules:
+            raise RipresaError(f"schedule {name!r} is already declared")
+        if task.name not in self._tasks or self._tasks[task.name] is not task:
+            raise RipresaError(f"schedule {name!r}: its task must be one of this app's (@app.task)")
+        declared = Schedule(name, task, **definition)
+        declared.item()  # refused now rather than at the next start
+        self._schedules[name] = declared
+        return declared
+
+    @property
+    def schedules(self) -> Mapping[str, Schedule]:
+        """The schedules this application declares, by name."""
+        return self._schedules
+
+    async def reconcile_schedules(self) -> list[Reconciled]:
+        """Makes this application's schedules in the database exactly the declared ones (core
+        contract, "Schedules (E10)"), as a worker does at startup; returns what happened to each."""
+        listed = items(self.owner, self._schedules)
+        return reconciled(await self._rows(RECONCILE_SCHEDULES, (self.owner, Jsonb(listed))))
 
     def worker(self, **settings: Any) -> Worker:
         """A worker for this app's tasks; see ``Worker`` for the settings."""
@@ -331,6 +369,11 @@ class SyncApp:
 
     def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         return cast("CancelOutcome", first(self._rows(CANCEL, (_uuid(task_id),))[0]))
+
+    def reconcile_schedules(self) -> list[Reconciled]:
+        """See ``App.reconcile_schedules``."""
+        listed = items(self.app.owner, self.app.schedules)
+        return reconciled(self._rows(RECONCILE_SCHEDULES, (self.app.owner, Jsonb(listed))))
 
     def info(self, task_id: uuid.UUID | str) -> TaskInfo | None:
         rows = self._rows(TASK, (_uuid(task_id),))

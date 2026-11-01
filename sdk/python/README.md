@@ -281,11 +281,45 @@ the engine's answer) and `schema_version`.
   or raise, and the task's retry replays the call. To bound a step's time, give it a `timeout`: its
   failure is recorded, and a replay raises it again.
 
+## Schedules
+
+Recurring tasks, declared in code beside the tasks they run (core contract, "Schedules (E10)"). The
+engine computes every fire time, with PostgreSQL's time-zone database, and `tick` creates each
+occurrence once, as an ordinary task.
+
+```python
+app = ripresa.App(dsn, owner="billing")  # the application's name for its schedules
+
+@app.task("report", queue="reports")
+async def report(ctx: ripresa.Context, payload: dict) -> None: ...
+
+report.schedule("nightly-report", cron="0 3 * * *", time_zone="Europe/Paris", payload={"kind": "daily"})
+report.schedule("hourly-sync", every=3600, overlap="skip", missed="latest")
+```
+
+- `task.schedule(name, ...)` (or `app.schedule(name, task, ...)`) takes exactly one of `cron` and
+  `every` (seconds or a timedelta, from `anchor`), and `time_zone`, `payload`, the policies
+  (`missed`: `skip`, `latest` or `catch_up` with `catch_up_max`; `grace`; `overlap`: `allow`,
+  `skip` or `queue_one`) and each occurrence's options (`priority`, `max_attempts`, `retry`,
+  `headers`, `deadlines`). It's checked when declared; what only the engine knows (a cron
+  expression it refuses) raises `ValueProfileError` at the reconcile, naming its place.
+- Every worker reconciles the declared schedules at startup, before its first claim
+  (`reconcile_schedules=False` opts one out), and so does `await app.reconcile_schedules()` (or
+  `app.sync.reconcile_schedules()`), which returns what happened to each (`Reconciled`). The
+  owner's schedules in the database become exactly the declared ones: a new one is created, a
+  changed one updated, and one the code no longer declares is deleted (its occurrences stay, as
+  tasks). Every process of the application must declare the same set.
+- An operator's pause stays: a reconcile changes definitions, never states, so a paused schedule
+  stays paused, through a definition change too, until it's resumed. A name another owner holds is
+  left alone, and the worker logs it as an error.
+- Workers starting at once reconcile one after the other (the engine serializes on the owner's row):
+  the first creates, the others find the schedules unchanged, and nothing is created twice.
+
 ## Workers
 
 `app.worker(queues=None, concurrency=10, lease=30.0, poll_interval=1.0, shutdown_grace=30.0,
 pool_size=None, threads=None, stuck_handler="exit", debug_values=False, wake_ups=True,
-listener_dsn=None)`:
+listener_dsn=None, reconcile_schedules=True)`:
 
 - **Claims:** free slots are filled with one batch claim per queue, a freed slot is refilled at
   once, and one worker serves several queues. When nothing is claimed it calls `tick` and waits

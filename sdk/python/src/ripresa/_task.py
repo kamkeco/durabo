@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
     from ._app import App
     from ._context import Context, SyncContext
+    from ._schedules import Schedule
 
 P = TypeVar("P")
 R = TypeVar("R")
@@ -123,6 +124,12 @@ class Task(Generic[P, R]):
         transaction: rolling it back removes the task."""
         refs = await self.app.enqueue_many([self.item(payload, **options)], conn=conn)
         return refs[0]
+
+    def schedule(self, name: str, **definition: Any) -> Schedule:
+        """Declares schedule ``name``, which runs this task: ``app.schedule(name, task, ...)``, with
+        ``cron`` or ``every`` and the rest of ``ripresa.Schedule``'s fields (core contract,
+        "Schedules (E10)"). Workers reconcile the app's declared schedules at startup."""
+        return self.app.schedule(name, self, **definition)
 
     @property
     def sync(self) -> SyncTask[P, R]:
