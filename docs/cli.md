@@ -101,7 +101,10 @@ a filter the index can't apply, or counts that use the budget up, end a page ear
 (perhaps none), `"capped": true` and a cursor to go on from. Counts are bounded: each state is
 counted up to a cap (10,000 in `status`, 1,000 per queue in `queues`) or its share of the budget,
 and shown as `10,000+` when it stopped there. Exact backlog metrics come with E18; until then
-nothing counts a whole backlog.
+nothing counts a whole backlog. The budget counts the entries a call can see: the index entries of
+dead row versions (tasks claimed, finished or deleted since the last vacuum) are passed over
+uncounted, each a physical read, so a call reads more than 10,000 entries physically until vacuum
+removes them; on a busy table, keep autovacuum keeping up.
 
 ## Exit status
 
