@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import decimal
 import logging
 import re
 import signal
@@ -179,6 +180,12 @@ def main() -> None:
     parser.add_argument(
         "--default-logging", action="store_true", help="no logging configured: what Python's last resort shows"
     )
+    parser.add_argument(
+        "--decimal-context",
+        default=None,
+        choices=["prec2", "floor"],
+        help="the worker runs inside decimal.localcontext() with precision 2, or with ROUND_FLOOR",
+    )
     args = parser.parse_args()
     if args.default_logging:
         # Nothing configured, as in an application that never touches logging: records reach
@@ -224,7 +231,17 @@ def main() -> None:
         health_port=args.health_port,
         liveness_bound=args.liveness_bound,
     )
-    worker.run_sync()
+    if args.decimal_context is None:
+        worker.run_sync()
+        return
+    # As an application that changed its decimal context would: every task of the worker's loop
+    # starts from it, the claim loop's and the handlers' (PY12-B2).
+    with decimal.localcontext() as context:
+        if args.decimal_context == "prec2":
+            context.prec = 2
+        else:
+            context.rounding = decimal.ROUND_FLOOR
+        worker.run_sync()
 
 
 if __name__ == "__main__":

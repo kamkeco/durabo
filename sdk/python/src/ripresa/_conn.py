@@ -80,6 +80,7 @@ READ_COMMITTED = "-c default_transaction_isolation=read\\ committed"
 """The startup option that makes a session's transactions READ COMMITTED (section 6, item 21)."""
 
 _BOUND = float(MAX_SAFE_INT)  # 2^53 - 1, a double exactly
+_EXACT_BOUND = Decimal(MAX_SAFE_INT)
 
 
 def _exact_float(text: str) -> float:
@@ -87,9 +88,14 @@ def _exact_float(text: str) -> float:
     beyond ±(2^53 - 1) whose nearest double is the bound itself (``9007199254740991.4``) decodes to
     the first double beyond it, which the profile's checks refuse, as they refuse every number beyond
     the bound (PY-1). Within the bound a fraction is the nearest double, as JSON parsers make it:
-    the contract lets a round trip change its digits (section 4)."""
+    the contract lets a round trip change its digits (section 4).
+
+    The test is exact whatever the application's decimal context (PY12-B2; STATUS, numbers never
+    depend on it): a ``Decimal`` made from a string keeps every digit, ``copy_abs`` is exact, and so
+    is comparing two decimals. ``abs()`` isn't: it rounds to the context's precision, so at the
+    default 28 digits ``9007199254740991.0000000000001`` came back as the bound itself."""
     value = float(text)
-    if abs(value) == _BOUND and abs(Decimal(text)) > MAX_SAFE_INT:
+    if abs(value) == _BOUND and Decimal(text).copy_abs() > _EXACT_BOUND:
         return math.copysign(_BOUND + 1, value)
     return value
 

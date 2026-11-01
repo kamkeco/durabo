@@ -284,6 +284,53 @@ test.describe('python sdk: stored values read back', () => {
       expect(await fxSummary(fx, id)).toEqual({});
     });
   }
+
+  // Astra's PY12-B2: at da65435 the guard took abs(Decimal(text)), which rounds in the application's
+  // decimal context. At its default precision, 28 digits, a fraction beyond the bound with more
+  // significant digits rounded back to the bound and decoded as 9007199254740991.0 in every read
+  // path, both signs; at precision 2 so did ±9007199254740991.4. Now the test is exact whatever the
+  // context. Each worker runs inside decimal.localcontext(): unchanged, precision 2, ROUND_FLOOR.
+  const BEYOND = ['9007199254740991.0000000000001', '-9007199254740991.0000000000001', '9007199254740991.4', '-9007199254740991.4'];
+  for (const context of ['unchanged', 'prec2', 'floor'] as const) {
+    test(`fractions beyond 2^53 - 1 with 29 significant digits, and .4, both signs, are quarantined as undecodable in every read path (decimal context: ${context})`, { timeout: 120_000 }, async ({ db, fx, python, invariants }) => {
+      invariants.optOut('stores values outside the profile straight into the rows, to see them quarantined', ['I4', 'I8', 'I8w']);
+      const cases: { id: string; kind: string; n: string }[] = [];
+      for (const n of BEYOND) {
+        const id = await enqueue(db, 'flow', 'stored_corrupt', { kind: 'step' });
+        await db.query(`update ripresa.tasks set payload = ('{"kind": "step", "n": ' || $2 || '}')::jsonb where id = $1`, [id, n]);
+        cases.push({ id, kind: 'payload', n });
+        for (const kind of ['step', 'receive', 'child']) {
+          const stored = await enqueue(db, 'flow', 'stored_corrupt', { kind });
+          if (kind === 'receive') await db.query("select * from ripresa_v1.send($1::jsonb, 'first', '1')", [JSON.stringify({ task_id: stored })]);
+          cases.push({ id: stored, kind, n });
+        }
+      }
+      const flags = context === 'unchanged' ? [] : ['--decimal-context', context];
+      await python.worker(['--queues', 'flow', '--lease', '10', '--concurrency', '8', '--poll', '0.1', ...flags]);
+      const before = new Map<string, Record<string, number>>();
+      for (const { id, kind, n } of cases.filter((c) => c.kind !== 'payload')) {
+        await waitForEffect(fx, id, 'saw', { timeoutMs: 30_000 });
+        await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('waiting');
+        before.set(id, await fxSummary(fx, id));
+        if (kind === 'child') {
+          expect((await db.query('update ripresa.wait_results set result = $2::jsonb where task_id = $1 returning idx', [id, `{"n": ${n}}`])).length).toBe(1);
+        } else {
+          const text = kind === 'step' ? `{"ok": ${n}}` : `{"outcome": "value", "value": ${n}}`;
+          const name = kind === 'receive' ? 'first' : 'saved';
+          const changed = await db.query('update ripresa.checkpoints set value = $4::jsonb where task_id = $1 and kind = $2 and name = $3 returning seq', [id, kind, name, text]);
+          expect(changed.length).toBe(1);
+        }
+        await db.query("select * from ripresa_v1.send($1::jsonb, 'go', '1')", [JSON.stringify({ task_id: id })]);
+      }
+      for (const { id, kind, n } of cases) {
+        await expect.poll(() => taskState(db, id), { timeout: 30_000, message: `${kind} holding ${n}` }).toBe('quarantined');
+        const error = (await taskRow(db, id)).error as Record<string, unknown>;
+        expect(error, `${kind} holding ${n}`).toMatchObject({ type: 'undecodable_checkpoint' });
+        expect(JSON.stringify(error)).not.toMatch(LEAKS);
+        expect(await fxSummary(fx, id), `${kind} holding ${n}: no effect after the corruption`).toEqual(before.get(id) ?? {});
+      }
+    });
+  }
 });
 
 test.describe('python sdk: StepError retryability', () => {
