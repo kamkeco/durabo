@@ -961,3 +961,48 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 ### Retention fixed when a task finishes, in 0.1
 
 0.1 keeps today's layout, finished tasks and their history in the same tables as live ones, with retention's final semantics (design: [upgrades-and-history](upgrades-and-history.md), C): every final transition stores the task's `expire_at`, `finished_at` plus its queue's `retention_ms` at that moment, `resume` clears it, and `retention` deletes a task once its `expire_at` has passed, keep rules allowing (section 8, **Retention**; invariant I9). A change of a queue's retention applies to the tasks that finish afterwards, and a deleted task's key stays reserved for the task's own retention after it goes. The beta's history layout (design, B) keeps finished tasks in partitions by that same `expire_at`, and comes as a migration from 0.1 through this section's loop, so nothing a 0.1 install stored changes meaning. Not in 0.1: the other policies of the design's C (`occurrence_retention_ms`, `idempotency_retention_ms`, `unreceived_messages`) and partitions.
+
+## Observability (E18)
+
+> **Draft, from E18's design round (2026-11-01), for Astra's review: nothing here is built.** The
+> design and its measurements: [observability](observability.md); the decision: ADR 0012. Names
+> below are the 1.0 names of [observability](observability.md), 2.8.
+
+**Counts.** Every transition of a task writes one row to `ripresa.metric_deltas` in its own
+transaction and subtransaction, from an `AFTER ... FOR EACH ROW` trigger on `ripresa.tasks`: an
+insert (`-` → state), an update of `state`, and the delete of a task that isn't final (state → `-`).
+The row holds the routing key, the two states, a cause (`''`; `continued` when `run` grows; for a
+transition that charges a failure or enters `failed`, `cancelled` or `quarantined` with a new error,
+the error's type when it is one of `lease_expired`, `deadline_exceeded`, `cancel_enforced`,
+`maintenance_error`, `cancelled`, `nondeterminism`, `undecodable_checkpoint`, `value_profile`,
+`step_timeout`, `unknown_task`, else `error`) and a latency in milliseconds (`ready` → `running`:
+from `run_at` to the claim; out of `running`: the attempt's duration). A stream that adds a
+transition needs nothing more: any write of `tasks.state` is counted. The delete of a final task
+isn't counted (retention and `purge` cost nothing), so finished counts are monotonic totals. The
+tables are internal; their numbers reach clients only through the functions below.
+
+**Snapshots.** The writer decides nothing and never waits or raises `40001`. The `metrics` job locks
+the deltas it folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their
+sums to the totals, in one statement. Every read of the counts reads the totals and the visible
+deltas in one statement, so it is exact for its snapshot at every isolation level.
+
+**The `metrics` job** (number 80, after `retention`, section 8): batches of 150 deltas, oldest
+first, until none is left or the time budget ends (the first batch always); no exception scope;
+`next_due_at` now when it stopped with deltas left, else `null`; report `folded`.
+
+| Function | Returns | Bounds | Roles |
+|---|---|---|---|
+| `metrics(p_queue text default null, p_histograms boolean default true)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics | the totals (queues × transitions, routing keys × states, queues × histogram rows), one `tasks_ready` probe per routing key with ready tasks, and at most 20,001 unfolded deltas; past 20,000 every count is inexact and `ripresa_metrics_unfolded` says 20,001 | observer (Part 4, Q1 of the design asks about administrator) |
+| `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, oldest_ready_age_ms bigint, exact boolean)` for one queue | the counts as `metrics(p_queue)` reads them; when those are inexact, `tasks_ready` counted to `p_cap` and the running set | observer |
+| `explain(p_task_id uuid)` | `jsonb` or `NULL`: `{"task_id", "state", "reason", "since", "facts", "next", "message"}`, `reason` one of [observability](observability.md) 2.5's codes | `task_detail`'s reads plus live workers (to 1,000), tasks ahead (to 1,000), open children (to 1,000) and one job's due head: within `cli_scan_rows()`; the operator reads' planner settings | observer |
+| `recount_metrics(p_queue text, p_options jsonb default '{}')` | `setof (task text, version int, state text, was bigint, now bigint)`, the corrections it inserted | the queue's live tasks; raises `25000` at READ COMMITTED before reading anything; options `on_behalf_of`, `reason`; audited | administrator |
+
+None of them returns a payload, header, result or checkpoint value; `explain` gives an error's type,
+its value-free fields and its message cut at 500 characters.
+
+**SDK rules.** An SDK with OpenTelemetry present writes the W3C `traceparent` and `tracestate`
+headers of the current span on every task it creates (unless the caller set them), makes each
+attempt's span a child of the context in those headers, marks a step answered from its checkpoint
+with `ripresa.step.replayed = true`, and puts no value in any span, attribute, event or metric; with
+OpenTelemetry absent it does nothing at all. Its log records carry `ripresa_task_id`,
+`ripresa_epoch`, `ripresa_worker_id` and, under a recording span, `otelTraceID` and `otelSpanID`.
