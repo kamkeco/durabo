@@ -549,9 +549,9 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 - **Reading:** an envelope is decrypted with the key it names. One the keys can't decrypt (a key
   the application doesn't have, another key under that id, a changed ciphertext) is undecodable:
   the worker quarantines its task (`undecodable_checkpoint`), and `ref.result()` raises
-  `CodecError`. An application with encryption reads encrypted values only, unless
-  `App(..., read_plaintext=True)`, for the values stored before encryption was turned on; one
-  without it refuses envelopes. Every process of the application, producers included, needs the
+  `CodecError`. An application with encryption reads encrypted values only (so a task enqueued or
+  a message sent from SQL, in plaintext, is undecodable too), unless `App(..., read_plaintext=True)`,
+  for the values stored before encryption was turned on; one without it refuses envelopes. Every process of the application, producers included, needs the
   keys. `info()` shows the stored value: `TaskInfo.result` is the envelope.
 - **Rotation:** `AesGcmSiv` encrypts with the key named `current` and decrypts with whichever key a
   value names. Add the new key to every process first, then make it current, and drop the old one
