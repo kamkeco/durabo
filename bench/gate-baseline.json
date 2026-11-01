@@ -14,6 +14,7 @@
     "tick_idle_buffers": 72,
     "tick_idle_buffers_growth": 1.0141,
     "tick_promote_buffers_per_task": 14.9224,
+    "complete_buffers": 48,
     "burst_fresh_keys_ratio": 1.0045
   }
 }

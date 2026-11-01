@@ -7,11 +7,15 @@
 // TRANSACTION while the step's marker is unused, so an early COMMIT the parser missed takes the
 // statement's effect with it. The client sends a step in one of two forms: the statement, its
 // report and COMMIT in one message (a step whose lock blocks writes), or the statement as a message
-// of its own. Contract: "Upgrades and history (E17)", "The bundle" and "The loop", call 5.
+// of its own. Format 1 reads the text as the server's lexer does with standard_conforming_strings
+// on, which migrate_begin sets for the step's transaction before the client sends the statement's
+// message (review 3, N1). Contract: "Upgrades and history (E17)", "The bundle" and "The loop",
+// call 5.
 
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { migrate } from '../../support/migrate.ts';
+import type { MigrateOptions } from '../../support/migrate.ts';
 import { sqlError } from '../security/helpers.ts';
 import { FINISH, bundleWith, steps } from './helpers.ts';
 import type { Step } from './helpers.ts';
@@ -42,15 +46,19 @@ async function tables(db: TestDb): Promise<string[]> {
 /** Forgets migration 2 and drops what a case created, so the next case starts from the base. */
 async function reset(db: TestDb): Promise<void> {
   await db.query('drop table if exists ripresa.e17_a, ripresa.e17_b, ripresa.e17_x, ripresa.e17_y');
-  await db.query('drop function if exists ripresa.e17_f()');
+  await db.query('drop function if exists ripresa.e17_f(), ripresa.begin()');
   await db.query('delete from ripresa.migration_steps where version > 1');
   await db.query('delete from ripresa.migrations where version > 1');
 }
 
 /** Runs a migration of `first` and the finish step through the client, then resets. */
-async function run(db: TestDb, first: Step): Promise<{ code: string | null; message: string | null; tables: string[]; done: boolean[] }> {
+async function run(
+  db: TestDb,
+  first: Step,
+  hook?: MigrateOptions['hook'],
+): Promise<{ code: string | null; message: string | null; tables: string[]; done: boolean[] }> {
   const bundle = JSON.stringify(await bundleWith(db, [{ name: 'tx control', steps: [first, FINISH] }]));
-  const error = await sqlError(migrate({ url: db.directUrl, bundle }));
+  const error = await sqlError(migrate({ url: db.directUrl, bundle, ...(hook === undefined ? {} : { hook }) }));
   const result = { code: error?.code ?? null, message: error?.message ?? null, tables: await tables(db), done: (await steps(db, 2)).map((x) => x.done) };
   await reset(db);
   return result;
@@ -76,7 +84,33 @@ const REFUSED: readonly (readonly [string, string])[] = [
   // Found past everything that can hide a semicolon or a word.
   ["select 'a;' as \"b;\", $q$ ; $q$ /* ; /* nested */ ; */ -- ;\n;\n\tCommit Work", 'COMMIT'],
   ['create function ripresa.e17_f() returns int language sql begin atomic select case when true then 1 end; end; end', 'END'],
+  // As the server reads them (review 3, N1): a regular string goes on as one, so its backslash
+  // ends nothing; a byte above 0x80 makes an identifier, which a $ goes on, so no dollar quote
+  // opens; a parameter named begin, or a schema named begin, opens no body; a body's statements
+  // are statements too.
+  ["select 'a'\n'\\'; commit", 'COMMIT'],
+  ['select €$a$; commit', 'COMMIT'],
+  ['create function ripresa.e17_f(begin int) returns int language sql return begin; commit', 'COMMIT'],
+  ['create function begin.atomic() returns int language sql return 1; end', 'END'],
+  ['create function ripresa.e17_f() returns int language sql begin atomic select 1; end; rollback', 'ROLLBACK'],
+  ['create function ripresa.e17_f() returns int language sql begin atomic select 1; rollback; end', 'ROLLBACK'],
 ];
+
+// Review 3's four texts (N1), which format 1 read otherwise than the server: a line comment the
+// server ends at a carriage return, a dollar-quote tag with a byte above 0x80, a function named
+// begin, and (in a session whose standard_conforming_strings is off) a backslash before a quote.
+// Sent in the plain form, each committed what followed its ROLLBACK without the step's report.
+const N1_TEXTS: readonly string[] = [
+  'create table ripresa.e17_a (k int); -- c\rrollback; create table ripresa.e17_b (k int)',
+  "create table ripresa.e17_a (k int); select $€$ it's $€$; rollback; create table ripresa.e17_b (k int); select 'x'",
+  'create table ripresa.e17_a (k int); create function ripresa.begin() returns int language sql return 1; rollback; create table ripresa.e17_b (k int)',
+];
+const N1_OFF = "create table ripresa.e17_a (k int); select 'a\\', ' ; rollback ; create table ripresa.e17_b (k int) ; select ''";
+
+/** A client whose session has standard_conforming_strings off, as an old application's may. */
+const OFF: NonNullable<MigrateOptions['hook']> = async (point, client) => {
+  if (point === 'lock') await client.query('set standard_conforming_strings = off');
+};
 
 const ACCEPTED: readonly string[] = [
   'savepoint s; create table ripresa.e17_x (k int); rollback to savepoint s; create table ripresa.e17_y (k int)',
@@ -88,6 +122,10 @@ const ACCEPTED: readonly string[] = [
   'select $tag$ ; commit $$ ; $tag$',
   'create function ripresa.e17_f() returns int language sql begin atomic select 1; select case when true then 2 end; end',
   'prepare e17_p as select 1',
+  // An E'' string goes on across a newline with its escapes; a body's column labelled end, or
+  // case, closes nothing.
+  "select E'a'\n'\\'; commit'",
+  'create function ripresa.e17_f() returns int language sql begin atomic select 1 as end, 2 case; select 3 end; end',
 ];
 
 test('format 1 refuses a tx, batch or check step whose statement begins or ends a transaction, naming the command it found (review S2)', async ({ db }) => {
@@ -140,6 +178,55 @@ test("the review's table in both client forms: what format 1 accepts commits wit
     expect({ form, ...kept }).toEqual({ form, code: null, message: null, tables: ['e17_y'], done: [true, true] });
     const quoted = await run(db, step(form, "do $$ begin raise notice 'COMMIT'; create table ripresa.e17_a (k int); end $$"));
     expect({ form, ...quoted }).toEqual({ form, code: null, message: null, tables: ['e17_a'], done: [true, true] });
+  }
+});
+
+test("review 3's four texts in the plain form: format 1 reads each as the server does, so it is refused at migrate_load or commits nothing without its report (review 3, N1)", async ({ db }) => {
+  // Every text runs before the comparison, so a failure shows each outcome.
+  const outcomes: Record<string, unknown>[] = [];
+  // Format 1 finds the ROLLBACK each hid: refused when the bundle is loaded, so nothing runs.
+  for (const statement of N1_TEXTS) {
+    const r = await run(db, step('plain', statement));
+    outcomes.push({ statement, code: r.code, message: r.message, tables: r.tables, done: r.done });
+  }
+  // The fourth, from a session whose standard_conforming_strings is off: the server lexes the
+  // statement's message with the setting on, as format 1 reads it, so 'a\' is a string and the
+  // next one is unterminated. Nothing runs, in either client form.
+  for (const form of ['plain', 'one message'] as const) {
+    const r = await run(db, step(form, N1_OFF), OFF);
+    outcomes.push({ form, code: r.code, tables: r.tables, done: r.done });
+  }
+  expect(outcomes).toEqual([
+    ...N1_TEXTS.map((statement) => ({ statement, code: '22023', message: `migrate_load failed: 22023: ${refusal('tx', 'ROLLBACK')}`, tables: [], done: [] })),
+    { form: 'plain', code: '42601', tables: [], done: [false, false] },
+    { form: 'one message', code: '42601', tables: [], done: [false, false] },
+  ]);
+});
+
+test("migrate_begin sets standard_conforming_strings on for the step's transaction alone, before the client sends the statement's message, in both client forms (review 3, N1)", async ({ db }) => {
+  for (const form of ['one message', 'plain'] as const) {
+    // 'a\\b' is a\\b lexed with the setting on and a\b with it off, so the row shows how the server
+    // lexed the statement's message. The setting is recorded before each migrate_next and each
+    // statement: off in the session, on in the step's transaction.
+    const seen: string[] = [];
+    const statement = "create table ripresa.e17_a as select 'a\\\\b'::text as v";
+    const bundle = JSON.stringify(await bundleWith(db, [{ name: 'tx control', steps: [step(form, statement), FINISH] }]));
+    await migrate({
+      url: db.directUrl,
+      bundle,
+      hook: async (point, client) => {
+        await OFF(point, client);
+        if (point === 'next' || point === 'statement') {
+          seen.push(`${point} ${(await client.query<{ s: string }>("select current_setting('standard_conforming_strings') as s")).rows[0]!.s}`);
+        }
+      },
+    });
+    expect({ form, rows: await db.query('select v from ripresa.e17_a'), seen }).toEqual({
+      form,
+      rows: [{ v: 'a\\\\b' }],
+      seen: ['next off', 'statement on', 'next off', 'statement on', 'next off'],
+    });
+    await reset(db);
   }
 });
 

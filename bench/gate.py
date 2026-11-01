@@ -10,6 +10,7 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   claim_buffers_growth           that over the same on S: 1.0 is constant cost
   claim_locked10_buffers         buffers of a claim on L past 10 heads another transaction holds
   claim_p50_ratio                claim p50 on L over p50 on S, measured interleaved
+  complete_buffers               buffers of one complete of a claimed task, in a queue that exists
   enqueue_buffers                buffers of one enqueue into a queue that exists
   enqueue_delayed_buffers        buffers of one enqueue with delay_ms: a scheduled task
   enqueue_new_queue_buffers      buffers of the first enqueue under a new queue name: it also creates
@@ -67,6 +68,7 @@ GATES = {
     "claim_buffers_growth": (True, 1.5),
     "claim_locked10_buffers": (True, None),
     "claim_p50_ratio": (False, 1.5),
+    "complete_buffers": (True, None),
     "enqueue_buffers": (True, None),
     "enqueue_delayed_buffers": (True, None),
     "enqueue_new_queue_buffers": (True, None),
@@ -245,6 +247,16 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     numbers["tick_promote_buffers_per_task"] = (
         call_buffers(s, "select * from ripresa_v1.tick(null, 60000)", None, reps=3, warmup=1) / promoted
     )
+    # A final transition: one complete of a task claimed in a queue that exists, the same claim each
+    # time, since each measured call rolls back; then completed for good, so no lease runs out under
+    # what is measured next.
+    s.execute("select * from ripresa_v1.enqueue('other', 'job', '{}')")
+    claimed = s.execute(
+        "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+        (claims.WORKER, claims.CAPS),
+    ).fetchone()
+    numbers["complete_buffers"] = call_buffers(s, claims.COMPLETE, claimed)
+    s.execute(claims.COMPLETE, claimed)
     extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
 
     numbers["recovery_overshoot_ms"] = recovery_overshoot(s, url_s)
