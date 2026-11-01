@@ -948,7 +948,9 @@ and either may crash, or fail with an error it retries through `migrate_next`, a
 client may also report a tx step after its transaction rolled back, in a new one (review R3).
 The third step is a batch: each run that changes rows is reported `again` and commits, and the
 client begins the step again at once; every report converges the privileges in its own transaction
-(Astra's E17 B2), the batch's first run creating a function; and a client counts its failed
+(Astra's E17 B2), the batch's first run creating a function; a batch run may also, as a fault
+bounded with the others, give an object of the schemas away or change a role membership, which the
+report refuses (the owner and membership checks, round 6), rolling the step back; and a client counts its failed
 attempts in a row, sets the count back at every committed report, `again` included, and stops when
 the `MaxErrors`-th fails (Astra's E17 S1).
 
@@ -957,14 +959,16 @@ twice without its cleanup in between, nor after its effect is in place); no two 
 at once (`MutualExclusion`); a step is done only with its effect in place, in order
 (`DoneInPlace`), and when the migration is recorded applied every step's effect is in place, the
 batch committed once for each of its runs (`AppliedOnce`); no committed step leaves a function
-callable beyond its roles (`NoOpenFunction`); a client stops on retried errors only once `MaxErrors`
+callable beyond its roles (`NoOpenFunction`), nor an object of the schemas owned by another role or
+a role membership changed (`RoleMapExact`); a client stops on retried errors only once `MaxErrors`
 attempts in a row have failed since its last committed report (`RetryStop`); with crashes bounded
 the migration is applied (`EventuallyApplied`). The model has one migration of an undone step
 (`CREATE INDEX CONCURRENTLY`), a completed one (`DETACH ... CONCURRENTLY`) and a batch of 2 runs
-that change rows; with 2 clients, 3 runs each, 3 faults in all and `MaxErrors` = 2 it has 39,498
+that change rows; with 2 clients, 3 runs each, 3 faults in all and `MaxErrors` = 2 it has 42,129
 states, and reaches an interrupted cleanup, both kinds of cleanup, a skipped one, a race, a stray
-report, and a retried error after an `again` that the client goes on from. It doesn't model the two
-keys or a lock taken in part, roles beyond that function, bundle validation, adoption, dry runs,
+report, a retried error after an `again` that the client goes on from, and a run that gave an
+object away before its report. It doesn't model the two keys or a lock taken in part, roles beyond
+that function, that object and that membership, the gate's counts, bundle validation, adoption, dry runs,
 snapshots, protocol ranges or timing (specs/README.md). Broken variants TLC catches: the cleanup handed out with
 `started` cleared, so a client killed during it leaves the statement to be handed out again without
 its cleanup (the prototype, review F3; `CleanStart`); the statement handed out after a cleanup
@@ -973,7 +977,9 @@ place (`CleanStart`); no lock (`MutualExclusion`); a completing cleanup handed o
 `cleanup_if`, so FINALIZE fails on every run (`EventuallyApplied`); a tx step's report taken
 outside the transaction `migrate_begin` marked, as the first build's timing check took one after
 `BEGIN` (`DoneInPlace`); privileges converged only by `migration_finish` (round 4; `NoOpenFunction`);
-the client's count reset only when a step is done (round 4's reference client; `RetryStop`).
+the client's count reset only when a step is done (round 4's reference client; `RetryStop`); owners
+checked only by a report that changed privileges, and memberships not at all (round 5;
+`RoleMapExact`, each).
 
 ## Decisions needed from the coordinator
 
