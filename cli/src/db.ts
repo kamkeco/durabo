@@ -1,0 +1,141 @@
+// Connections: settings from --url, RIPRESA_URL or the PG* variables, the TypeScript SDK's limits
+// (connect, statement and query timeouts, keepalives), `hello` with the protocol this CLI speaks,
+// and every statement run as an SDK-owned transaction: rerun after 40001 or 40P01, mapped to a
+// CliError otherwise.
+
+import { userInfo } from 'node:os';
+
+import pg from 'pg';
+import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripresa/admin';
+
+import { CliError, type Target, toCliError, usage } from './errors.ts';
+import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
+
+declare const __RIPRESA_CLI_VERSION__: string | undefined;
+
+/** The CLI's version: package.json's, written into the bundle by build.mjs. */
+export const CLI_VERSION = typeof __RIPRESA_CLI_VERSION__ === 'string' ? __RIPRESA_CLI_VERSION__ : '0.0.0-dev';
+
+const PG_VARIABLES = ['PGHOST', 'PGHOSTADDR', 'PGPORT', 'PGDATABASE', 'PGUSER', 'PGPASSWORD', 'PGSSLMODE', 'PGOPTIONS'];
+
+export interface Settings {
+  /** Undefined: node-postgres reads the PG* variables, then its defaults. */
+  readonly url: string | undefined;
+  readonly source: string;
+}
+
+export function settingsFrom(flagUrl: string | undefined, env: NodeJS.ProcessEnv = process.env): Settings {
+  if (flagUrl !== undefined) return { url: flagUrl, source: '--url' };
+  if (env.RIPRESA_URL) return { url: env.RIPRESA_URL, source: 'RIPRESA_URL' };
+  const set = PG_VARIABLES.filter((name) => env[name]);
+  return { url: undefined, source: set.length > 0 ? `the PG* variables (${set.join(', ')})` : 'the defaults (no --url, RIPRESA_URL or PG* variable)' };
+}
+
+/** A URL's password, hidden, for messages. */
+export function redact(text: string): string {
+  return text.replace(/(postgres(?:ql)?:\/\/[^:/?#@\s]*:)[^@/?#\s]*@/gi, '$1***@').replace(/(password=)[^&\s]*/gi, '$1***');
+}
+
+export interface Hello {
+  readonly min: number;
+  readonly max: number;
+  readonly source_hash: string | null;
+  readonly test_install: boolean;
+}
+
+export class Db {
+  readonly client: pg.Client;
+  readonly target: Target;
+
+  constructor(client: pg.Client, target: Target) {
+    this.client = client;
+    this.target = target;
+  }
+
+  /** One statement, its own transaction: rerun after 40001 or 40P01, mapped to a CliError. */
+  async query<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<R[]> {
+    try {
+      return (await owned(() => this.client.query<R>(text, params))).rows;
+    } catch (err) {
+      throw toCliError(err, this.target, 'command');
+    }
+  }
+
+  async one<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params: unknown[] = []): Promise<R> {
+    const rows = await this.query<R>(text, params);
+    if (rows[0] === undefined) throw new CliError('internal', `expected one row from: ${text}`);
+    return rows[0];
+  }
+
+  /** `hello`: the engine's protocol range, which must include this CLI's (RP002 otherwise). */
+  async hello(): Promise<Hello> {
+    const row = await this.one<Hello>('select min, max, source_hash, test_install from ripresa_v1.hello($1, $2::jsonb)', [
+      PROTOCOL,
+      JSON.stringify({ sdk: 'ripresa-cli', version: CLI_VERSION }),
+    ]);
+    return row;
+  }
+
+  async close(): Promise<void> {
+    await this.client.end().catch(() => undefined);
+  }
+}
+
+export interface ConnectOptions {
+  readonly limits?: Limits;
+  readonly applicationName?: string;
+}
+
+/** A pg.Client for the settings, not yet connected; a URL node-postgres can't read is a usage error. */
+export function newClient(settings: Settings, options: ConnectOptions = {}): { client: pg.Client; target: Target } {
+  // node-postgres reads any other string as a path on host "base" (a keyword=value string becomes a
+  // database name, password and all), so only URLs reach it. The value isn't shown: it may hold a
+  // password.
+  if (settings.url !== undefined && !/^postgres(?:ql)?:\/\//i.test(settings.url)) {
+    throw usage(`${settings.source} isn't a PostgreSQL URL: it must start with postgresql:// or postgres://`,
+      'write it as postgresql://user:password@host:5432/database (keyword=value connection strings aren\'t accepted)');
+  }
+  let client: pg.Client;
+  try {
+    client = new pg.Client(clientConfig(settings.url ?? '', options.limits ?? producerLimits(), options.applicationName ?? 'ripresa-cli'));
+  } catch (err) {
+    throw usage(`${settings.source}: not a PostgreSQL URL (${err instanceof Error ? err.message : String(err)})`,
+      'write it as postgresql://user:password@host:5432/database');
+  }
+  // A connection that fails later must not crash the process: the pending query reports it.
+  client.on('error', () => undefined);
+  // No password of its own (the URL's, or PGPASSWORD): the password file, read by pgpass.ts, which
+  // reports its problems through the CLI's output, rather than by node-postgres's pgpass module.
+  const auth = client as unknown as { password: unknown };
+  if (auth.password === null || auth.password === undefined) auth.password = (params: PassFileQuery) => passwordFromFile(params);
+  const host = String(client.host ?? 'localhost');
+  const where = host.startsWith('/') ? `socket ${host}/.s.PGSQL.${client.port}` : `${host}:${client.port}`;
+  const target: Target = {
+    description: `${where}, database ${client.database ?? '?'}, user ${client.user ?? '?'}`,
+    role: String(client.user ?? '?'),
+    source: settings.source,
+  };
+  return { client, target };
+}
+
+export async function connect(settings: Settings, options: ConnectOptions = {}): Promise<Db> {
+  const { client, target } = newClient(settings, options);
+  try {
+    await client.connect();
+  } catch (err) {
+    await client.end().catch(() => undefined);
+    throw toCliError(err, target, 'connect');
+  }
+  return new Db(client, target);
+}
+
+/** Who an administrative action is for, unless --on-behalf-of says: RIPRESA_ON_BEHALF_OF, else the OS user. */
+export function defaultOnBehalfOf(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (env.RIPRESA_ON_BEHALF_OF) return env.RIPRESA_ON_BEHALF_OF;
+  try {
+    const name = userInfo().username;
+    return name ? name : undefined;
+  } catch {
+    return undefined;
+  }
+}

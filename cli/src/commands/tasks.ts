@@ -1,0 +1,229 @@
+// tasks list, show, cancel and resume. Cancel and resume go through the engine's administrative
+// functions, which audit who acted: the connecting role, and --on-behalf-of.
+
+import type { CommandSpec, FlagSpec } from '../args.ts';
+import type { Ctx } from '../context.ts';
+import { CliError, EXIT, usage } from '../errors.ts';
+import { duration, encodeCursor, excerpt, int, table, text, time } from '../output.ts';
+
+const STATES = ['scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined', 'succeeded', 'failed', 'cancelled'];
+
+interface TaskItem {
+  readonly task_id: string;
+  readonly queue: string;
+  readonly task: string;
+  readonly state: string;
+  readonly version: number;
+  readonly priority: number;
+  readonly run_at: string;
+  readonly enqueued_at: string;
+  readonly finished_at: string | null;
+  readonly failures: number;
+  readonly max_attempts: number;
+  readonly cancel_requested: boolean;
+  readonly error_type: string | null;
+}
+
+interface TaskPage {
+  readonly tasks: TaskItem[];
+  readonly next: unknown;
+  readonly scanned: number;
+  readonly capped: boolean;
+}
+
+const ADMIN_FLAGS: readonly FlagSpec[] = [
+  { name: 'reason', type: 'string', value: '<text>', help: 'why, for the audit log (1 to 1,000 bytes)' },
+  { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
+];
+
+const ORDER = [
+  'Order: without --state, newest first (ids are UUIDv7); ready tasks in claim order; running ones by id;',
+  'succeeded ones by queue descending, most recently finished first; any other state by queue descending, newest first.',
+  'A page reads at most 10,000 index entries: a filter the index can\'t apply (a --task without a --queue,',
+  'a --queue without a --state...) can end a page early with a cursor to go on from.',
+].join('\n');
+
+export const tasksList: CommandSpec<Ctx> = {
+  path: ['tasks', 'list'],
+  summary: 'a page of tasks, filtered by queue, state and task name',
+  flags: [
+    { name: 'queue', type: 'string', value: '<queue>', help: 'only this queue' },
+    { name: 'state', type: 'string', value: '<state>', help: `only this state: ${STATES.join(', ')}` },
+    { name: 'task', type: 'string', value: '<name>', help: 'only tasks of this name' },
+    { name: 'limit', type: 'int', value: '<n>', help: 'tasks per page, 1 to 1000 (default 50)' },
+    { name: 'after', type: 'string', value: '<cursor>', help: 'the next page, from the cursor the previous page printed' },
+  ],
+  details: ORDER,
+  async run(ctx) {
+    const state = ctx.str('state');
+    if (state !== undefined && !STATES.includes(state)) throw usage(`--state ${JSON.stringify(state)} is not a task state`, `states: ${STATES.join(', ')}`);
+    const db = await ctx.db();
+    const page = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5) as page', [
+      ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50),
+    ])).page;
+    const next = page.next === null ? null : encodeCursor(page.next);
+    if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned, capped: page.capped });
+    if (page.tasks.length > 0) {
+      ctx.out(table(page.tasks, [
+        { header: 'TASK ID', value: (t) => t.task_id },
+        { header: 'QUEUE', value: (t) => t.queue },
+        { header: 'TASK', value: (t) => `${t.task}@${t.version}` },
+        { header: 'STATE', value: (t) => (t.cancel_requested && t.state === 'running' ? 'running (cancelling)' : t.state) },
+        { header: 'FAILURES', value: (t) => `${t.failures}/${t.max_attempts}`, right: true },
+        { header: 'ENQUEUED', value: (t) => time(t.enqueued_at) },
+        { header: 'RUN AT / FINISHED', value: (t) => time(t.finished_at ?? t.run_at) },
+        { header: 'ERROR', value: (t) => text(t.error_type) },
+      ]));
+    } else {
+      ctx.out(next === null ? 'no tasks match' : 'no matching tasks in the entries this page read');
+    }
+    if (next !== null) {
+      const filters = ['queue', 'state', 'task', 'limit'].flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${String(ctx.invocation.flags.get(f))}`] : []));
+      if (page.capped) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
+      ctx.out(`more: ripresa tasks list ${[...filters, `--after ${next}`].join(' ')}`);
+    }
+  },
+};
+
+interface Attempt {
+  readonly epoch: number;
+  readonly worker_id: string;
+  readonly started_at: string;
+  readonly ended_at: string | null;
+  readonly outcome: string;
+  readonly error_type: string | null;
+  readonly error_message: string | null;
+}
+
+interface TaskDetail extends TaskItem {
+  readonly idempotency_key: string | null;
+  readonly started_at: string | null;
+  readonly epoch: number;
+  readonly worker_id: string | null;
+  readonly lease_expires_at: string | null;
+  readonly cancel_requested_at: string | null;
+  readonly start_deadline_at: string | null;
+  readonly total_deadline_at: string | null;
+  readonly parent_id: string | null;
+  readonly root_id: string | null;
+  /** Absent for a caller that can't read results through `task`: an administrator alone. */
+  readonly result?: unknown;
+  readonly result_bytes: number | null;
+  readonly error: unknown;
+  readonly payload_bytes: number;
+  readonly wait: { kind: string; name: string; topic: string | null; children: number | null; mode: string | null; deadline_at: string | null; since: string } | null;
+  readonly attempts: Attempt[];
+  readonly checkpoints: { count: number; capped: boolean };
+  readonly audit: Array<{ at: string; actor: string; on_behalf_of: string | null; action: string; details: unknown }>;
+}
+
+export const tasksShow: CommandSpec<Ctx> = {
+  path: ['tasks', 'show'],
+  summary: 'one task in detail: state, timing, lease, wait, attempts, result or error, audit',
+  args: [{ name: 'task-id', help: 'the task\'s id' }],
+  details: [
+    'The payload isn\'t shown, only its size. The result is shown to a role mapped to observer or producer, the roles',
+    'that read it through `task`; an administrator alone sees its size. Errors and audit entries are shown to both.',
+    'Exit 6 when the task doesn\'t exist (or retention deleted it).',
+  ].join('\n'),
+  async run(ctx) {
+    const id = ctx.uuid(0);
+    const db = await ctx.db();
+    const { task } = await db.one<{ task: TaskDetail | null }>('select ripresa_v1.task_detail($1) as task', [id]);
+    if (task === null) throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
+    if (task.audit.length > 1) task.audit.sort((a, b) => a.at.localeCompare(b.at));
+    if (ctx.json) return ctx.emit({ task });
+    const lines: Array<[string, string]> = [
+      ['task', `${task.task_id}  ${task.task}@${task.version} in queue ${task.queue}`],
+      ['state', `${task.state}${task.cancel_requested ? ` (cancellation requested ${time(task.cancel_requested_at)})` : ''}`],
+      ['attempts', `${task.failures} failed of ${task.max_attempts}, epoch ${task.epoch}`],
+      ['enqueued', time(task.enqueued_at)],
+      ['run at', time(task.run_at)],
+      ['started', time(task.started_at)],
+      ['finished', time(task.finished_at)],
+      ['priority', String(task.priority)],
+    ];
+    if (task.idempotency_key !== null) lines.push(['key', task.idempotency_key]);
+    if (task.worker_id !== null) lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}`]);
+    if (task.start_deadline_at !== null || task.total_deadline_at !== null) lines.push(['deadlines', `start ${time(task.start_deadline_at)}, total ${time(task.total_deadline_at)}`]);
+    if (task.wait !== null) {
+      const w = task.wait;
+      const what = w.kind === 'receive' ? `a message on ${w.topic ?? '?'}` : `${w.mode === 'first' ? 'the first' : 'all'} of ${w.children ?? '?'} children`;
+      lines.push(['waiting', `for ${what} (${w.name}) since ${time(w.since)}${w.deadline_at ? `, until ${time(w.deadline_at)}` : ''}`]);
+    }
+    if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
+    lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);
+    if (!('result' in task)) {
+      if (task.result_bytes !== null) lines.push(['result', `${int(task.result_bytes)} bytes (not shown: the observer or producer role shows results)`]);
+    } else if (task.result !== null) {
+      lines.push(['result', excerpt(task.result)]);
+    }
+    if (task.error !== null) lines.push(['error', excerpt(task.error)]);
+    const width = Math.max(...lines.map(([k]) => k.length)) + 2;
+    ctx.out(lines.map(([k, v]) => `${`${k}:`.padEnd(width)}${v}`).join('\n'));
+    if (task.attempts.length > 0) {
+      ctx.out('\nattempts (newest first, at most 20):');
+      ctx.out(table(task.attempts, [
+        { header: 'EPOCH', value: (a) => String(a.epoch), right: true },
+        { header: 'OUTCOME', value: (a) => a.outcome },
+        { header: 'STARTED', value: (a) => time(a.started_at) },
+        { header: 'TOOK', value: (a) => (a.ended_at ? duration(Date.parse(a.ended_at) - Date.parse(a.started_at)) : '-'), right: true },
+        { header: 'WORKER', value: (a) => a.worker_id },
+        { header: 'ERROR', value: (a) => (a.error_type ? `${a.error_type}: ${a.error_message ?? ''}` : '-') },
+      ]));
+    }
+    if (task.audit.length > 0) {
+      ctx.out('\naudit:');
+      for (const a of task.audit) ctx.out(`  ${time(a.at)}  ${a.action} by ${a.actor}${a.on_behalf_of ? ` for ${a.on_behalf_of}` : ''}  ${JSON.stringify(a.details)}`);
+    }
+  },
+};
+
+const CANCEL: Record<string, { readonly message: string; readonly exit: number }> = {
+  cancelled: { message: 'cancelled', exit: EXIT.ok },
+  cancel_requested: { message: 'running: cancellation requested; its worker stops it at its next renewal, or tick cancels it a lease from now', exit: EXIT.ok },
+  already_finished: { message: 'already finished: nothing to cancel', exit: EXIT.refused },
+};
+
+export const tasksCancel: CommandSpec<Ctx> = {
+  path: ['tasks', 'cancel'],
+  summary: 'cancel a task: at once, or for a running one at its next renewal (audited)',
+  args: [{ name: 'task-id', help: 'the task\'s id' }],
+  flags: ADMIN_FLAGS,
+  details: 'Needs the administrator role. Exit 0 cancelled or requested, 7 already finished, 6 no such task.',
+  async run(ctx) {
+    const id = ctx.uuid(0);
+    const db = await ctx.db();
+    const { status } = await db.one<{ status: string }>('select ripresa_v1.cancel($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
+    return report(ctx, id, status, CANCEL);
+  },
+};
+
+const RESUME: Record<string, { readonly message: string; readonly exit: number }> = {
+  resumed: { message: 'resumed: ready now, with its checkpoints and a fresh attempt budget', exit: EXIT.ok },
+  not_resumable: { message: 'not resumable: only quarantined, failed and cancelled tasks resume', exit: EXIT.refused },
+};
+
+export const tasksResume: CommandSpec<Ctx> = {
+  path: ['tasks', 'resume'],
+  summary: 'resume a quarantined, failed or cancelled task, keeping its checkpoints (audited)',
+  args: [{ name: 'task-id', help: 'the task\'s id' }],
+  flags: ADMIN_FLAGS,
+  details: 'Needs the administrator role. Exit 0 resumed, 7 not resumable (its state is shown), 6 no such task.',
+  async run(ctx) {
+    const id = ctx.uuid(0);
+    const db = await ctx.db();
+    const { status } = await db.one<{ status: string }>('select ripresa_v1.resume($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
+    if (status !== 'not_resumable') return report(ctx, id, status, RESUME);
+    const { state } = await db.one<{ state: string | null }>("select ripresa_v1.task_detail($1) ->> 'state' as state", [id]);
+    return report(ctx, id, status, { not_resumable: { message: `not resumable: it is ${state ?? 'gone'}; only quarantined, failed and cancelled tasks resume`, exit: EXIT.refused } }, { state });
+  },
+};
+
+function report(ctx: Ctx, id: string, status: string, outcomes: Record<string, { readonly message: string; readonly exit: number }>, extra: Record<string, unknown> = {}): number {
+  if (status === 'not_found') throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
+  const outcome = outcomes[status] ?? { message: status, exit: EXIT.internal };
+  if (ctx.json) ctx.emit({ task_id: id, status, ...extra });
+  else ctx.out(`task ${id}: ${outcome.message}`);
+  return outcome.exit;
+}

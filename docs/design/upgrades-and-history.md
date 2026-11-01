@@ -1,6 +1,8 @@
 # Upgrades and history (E17): design
 
-**Status:** proposed, for the coordinator's decisions at the end · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), both proposed
+**Status in `main`:** section A (the migration mechanism) and protocol P4 are built (`sql/ripresa/970`–`974`, ADR 0009, the contract's "Upgrades and history (E17)"), and so are section C's retention semantics for `retention_ms`, in today's layout: `expire_at` fixed at the final transition, and retention deleting by it (the contract's section 8, Retention, and its subsection "Retention fixed when a task finishes, in 0.1"). Sections B to F, protocols P1 to P3, D and the decisions list are the first design round's text: its review asked for changes (four blockers in the history layout's protocols), the decisions are in [epics/STATUS.md](../../epics/STATUS.md) ("E17's design, decided after its review"), and the second round revising them is on `ws/e17-design`. Read them as superseded until it merges.
+
+**Status of the first round:** proposed, for the coordinator's decisions at the end · **Epic:** [E17](../../epics/E17-schema-upgrades-and-retention.md) · **ADRs:** [0009](../../adr/0009-migrations.md) (migrations), [0010](../../adr/0010-history-layout.md) (history layout), both proposed
 
 E17 is the last large change to the engine's storage before 1.0. This note settles its design and
 measures it: one section per question of the design round (A to F), the concurrency protocols to
@@ -53,58 +55,108 @@ PostgreSQL 15 offers: `DETACH ... CONCURRENTLY` and `client_connection_check_int
 Design rule 1 keeps logic in SQL, but `CREATE INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY` and
 `DETACH PARTITION ... CONCURRENTLY` can run neither in a transaction block nor in a function or
 procedure. So the engine holds the plan and the state, and the client only executes. The engine
-side is a few tables and functions installed with the engine (prototype:
-[`migrate/machinery.sql`](../../research/e17/migrate/machinery.sql)):
+side is a few tables and functions installed with the engine, `sql/ripresa/970`–`974` (prototype:
+[`migrate/machinery.sql`](../../research/e17/migrate/machinery.sql)); the contract section
+"Upgrades and history (E17)" specifies every call, and `e2e/support/migrate.ts` is the reference
+client:
 
 | Object | Role |
 |---|---|
-| `ripresa.migrations (version, name, checksum, steps, loaded_at, applied_at, adopted)` | one row per migration registered in this database |
-| `ripresa.migration_steps (version, step, kind, statement, verify, cleanup, locks, lock_budget_ms, timeout_ms, estimate, started_at, attempts, done_at, last_error)` | the steps and their progress |
-| `migrate_load(bundle jsonb)` | registers the bundle's migrations; refuses a registered migration whose checksum differs, and a gap |
-| `migrate_next()` | the next thing to run: `(version, step, kind, phase, statement, lock_timeout_ms, timeout_ms)`, or no row |
+| `ripresa.migrations (version, name, checksum, steps, recorded_by, registered_at, applied_at)` | one row per migration this database has: recorded by its install, by `migrate_adopt`, or registered from a bundle |
+| `ripresa.migration_steps (version, step, kind, statement, verify, cleanup, cleanup_effect, cleanup_if, message, locks, lock_budget_ms, timeout_ms, estimate, started_at, attempts, cleanups, done_at, last_error)` | the steps and their progress |
+| `migrate_lock(takeover)`, `migrate_unlock()` | take keys 70 and 71 for the session without waiting, or name the session holding one and what to do; release them |
+| `migrate_adopt(bundle jsonb)` | records an install from before E17 as the bundle's base, after checking it is the install the base describes |
+| `migrate_load(bundle jsonb)` | registers the bundle's migrations; refuses a missing or wrong checksum, a registered migration whose checksum differs, a gap, and an older bundle while a newer one's migration is unfinished |
+| `migrate_next()` | the next thing to run: `(version, step, kind, phase, statement, lock_timeout_ms, statement_timeout_ms)`, phase `run` or `cleanup`, or no row |
+| `migrate_begin(version, step)` | the first statement of a tx, batch or check step's transaction: marks it as the step's, with a transaction-local setting that ends with it |
 | `migrate_started(version, step)` | before a step outside a transaction, committed on its own |
-| `migrate_done(version, step, rows)` | after the statement; in the step's own transaction when it has one. Checks the postcondition; for a batch step answers `again` until a run changes no row |
-| `migrate_failed(version, step, error)` | records an error the client gave up on |
+| `migrate_done(version, step, rows)` | after the statement; for a tx, batch or check step only in the transaction `migrate_begin` marked as the step's. Checks the postcondition; for a batch step answers `again` until a run changes no row; a check fails with its message when its query returns no row |
+| `migrate_cleaned(version, step)` | after a cleanup ran to its end: `undone`, or `done` for a cleanup that completes the step |
+| `migrate_failed(version, step, error)` | records an error before the client backs off and asks again, or stops |
 | `migrate_plan()` | the dry run |
 | `migration_finish()` | the end of every migration, as `990_finish.sql` ends every install |
-| `schema_version()`, `machinery_version()` | what is applied; which machinery is installed |
+| `schema_version()`, `machinery_version()`, `migration_base()` | what is applied; which machinery is installed; the base migration the install records |
 
 Step kinds:
 
-- **`tx`**: the statement and `migrate_done` in one transaction under the step's `lock_timeout` and
-  `statement_timeout`. A crash rolls back both.
+- **`tx`**: `migrate_begin`, the statement and `migrate_done` in one transaction under the step's
+  `lock_timeout` and `statement_timeout`. A crash rolls back both. `migrate_begin` marks the
+  transaction as the step's (`ripresa.step`, a transaction-local setting), and `migrate_done`
+  refuses where the mark doesn't name the step, so a report never commits apart from its
+  statement, whatever messages the client splits the transaction into (review R3: the first
+  build compared the transaction's and the statement's start times, which caught a report in
+  autocommit only). The statement itself must not end the transaction (review S2: a `COMMIT` in
+  it committed what ran before it without the report): format 1 refuses a statement in which a
+  statement starts with a transaction-control command, found after removing comments, strings,
+  quoted identifiers and dollar-quoted bodies, and `migrate_begin` arms an exact backstop, a
+  deferred constraint trigger on a one-row table it updates, which fails a `COMMIT` or `PREPARE
+  TRANSACTION` while the mark is unused. The backstop costs `migrate_begin` 5 more shared buffer
+  hits (15 instead of 10, warm) and one 78-byte WAL record, a HOT update; only the parser stops a
+  `ROLLBACK` followed by more statements, which would run them outside the step.
 - **`batch`**: the same, repeated until a run changes no row (a backfill of 500 rows at a time,
   taking rows `FOR UPDATE SKIP LOCKED` so it never waits for a worker). Each run commits its
   progress with its record, so a crash loses at most one batch's work.
+- **`check`**: a query in a transaction that must return a row, or the run stops with the step's
+  message: it gates contract phases on data (D below).
 - **`nontx`**: `migrate_started` commits; the statement runs outside any transaction; `migrate_done`
-  checks the step's postcondition. After a crash, `migrate_next` finds the step started and not
-  done: if the postcondition holds (the index is valid, the partition is gone) it records it done;
-  otherwise it hands out the step's cleanup first (`DROP INDEX CONCURRENTLY IF EXISTS` the invalid
-  index, `ALTER TABLE ... DETACH PARTITION ... FINALIZE`), then the statement again.
+  checks the step's postcondition. The step stays started until it is done, or until the client
+  reports a cleanup that undoes it (`migrate_cleaned`). For a started step, `migrate_next` reads
+  the postcondition: when it holds (the index is valid, the partition detached) the step is done;
+  otherwise it hands out the step's cleanup, and the step declares what that does. A cleanup that
+  **undoes** the step (`DROP INDEX CONCURRENTLY IF EXISTS` the invalid index) leaves it not
+  started, and the postcondition is read again before the statement goes out; one that
+  **completes** it (`ALTER TABLE ... DETACH PARTITION ... FINALIZE`) must leave the postcondition
+  true, and the step is done. `cleanup_if` skips a cleanup the interruption left nothing for:
+  FINALIZE fails on a detach whose first transaction never committed, so a detach step's cleanup
+  runs only while `detach_pending` holds, and otherwise the statement runs again.
 
-Postconditions (`index_valid`, `no_index`, `no_relation`, `column`, `function`) and duration
-estimates (`rows_of` a table times microseconds per row, plus fixed milliseconds) are a fixed
-vocabulary the engine checks from the catalogs with static SQL. The engine never executes SQL text
-it is given: only the client runs statements, as the owner, so ADR 0002 and `check-sql` stand.
-A fourth kind, `check`, a query the client runs that must return true or the run stops with the
-step's message, gates contract phases on data (D below).
+The prototype handed the cleanup out with `started` cleared, and the statement next without
+reading the postcondition (review F3): a client killed during the cleanup's `DROP INDEX
+CONCURRENTLY` left a step that looked never started and rebuilt over the invalid index ("already
+exists"), and a `DETACH` finished by `FINALIZE` was run again, on a table no longer a partition,
+on every later run. Both reproductions are e2e tests (`e2e/tests/migrations/recovery.e2e.ts`), and
+both fail with the prototype's handling put back in `973_migrate_steps.sql`.
 
-The client ([`migrate/client.py`](../../research/e17/migrate/client.py), about 100 lines with
-its retries) is the same in Python, TypeScript and the CLI:
+Postconditions and `cleanup_if` are conditions from a fixed vocabulary (`relation`, `index_valid`,
+`column`, `function`, each with its negation, `detached` and `detach_pending`), and duration
+estimates (`rows_of` a table times microseconds per row, plus fixed milliseconds) another; the
+engine checks both from the catalogs with static SQL, every name schema-qualified in `ripresa` or
+`ripresa_v1`, never through `search_path` (review F12). The engine never executes SQL text it is
+given: only the client runs statements, as the owner, so ADR 0002 and `check-sql` stand.
+
+The client (prototype [`migrate/client.py`](../../research/e17/migrate/client.py); reference
+[`e2e/support/migrate.ts`](../../e2e/support/migrate.ts), under 300 lines with its retries and
+logging) is the same in Python, TypeScript and the CLI:
 
 ```text
-connect as the owner; set client_connection_check_interval = 1s
-take pg_try_advisory_lock(lock_space, 70), session level; else report the holder and wait
-install or upgrade the machinery if older than this client's
-migrate_adopt(first migration)       -- an install from before E17
-migrate_load(bundle)
+connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s
+machinery_version()                 -- 42883: an install from before E17 (below); 3F000: nothing
+                                    -- installed: a client carrying the install files installs
+                                    -- them in one transaction and starts again here
+migrate_lock(): acquired; held: show the holder and the advice, ask again each second
+  (takeover, held by your login role: set role none; pg_terminate_backend(pid), no timeout;
+   look for it every 50 ms until it is gone or the deadline passes; set role to the owner; ask again)
+migrate_adopt(bundle)               -- adopted, or not needed
+migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress,
+                                    -- replaced, registered
 loop: row := migrate_next(); stop when none
-  tx/batch: begin; set local lock_timeout, statement_timeout; run; migrate_done(rows); commit
-            (batch: again while migrate_done answers again)
-  nontx:    migrate_started; set lock_timeout, statement_timeout; run; reset; migrate_done
-  on lock_not_available, 40001, 40P01: roll back, back off (0.2 s doubling to 5 s, jittered), retry
-  on anything else: migrate_failed; stop with the step, its SQLSTATE and message
+  tx/batch/check run: begin; migrate_begin; set local lock_timeout, statement_timeout; run;
+                      migrate_done(rows); commit (batch: again while it answers again;
+                      a lock that blocks writes: run, migrate_done and commit in one message)
+  nontx run:          migrate_started; set lock_timeout, statement_timeout; run; reset; migrate_done
+  cleanup:            set lock_timeout, statement_timeout; run; reset; migrate_cleaned
+  on any error: roll back, reset, migrate_failed;
+    on 55P03, 40001, 40P01: back off (0.2 s doubling to 5 s, jittered), then migrate_next again
+      (at most 20 in a row; a step reported resets the count)
+    on anything else: stop with the step, its SQLSTATE and message
+a call outside a step fails: stop with the call, its SQLSTATE and message
+schema_version(); migrate_unlock()
+-- every call, statement and cleanup on the one session that holds the lock
 ```
+
+The client never reruns a statement itself: after a retried error it asks `migrate_next`, which
+may hand out the cleanup first (the prototype's client reran the statement in place, which TLC
+catches as `MigrationLoopRetryInPlace`).
 
 Because the client decides nothing, the three implementations can't drift: the conformance suite
 (E14) runs the same scenario against each (the prototype's probe is that scenario). The loop holds
@@ -114,28 +166,67 @@ or through a pooler in session mode, never in transaction mode; workers are unaf
 ### The bundle and checksums
 
 A bundle is JSON: `{"format": 1, "migrations": [{"version", "name", "checksum", "steps": [...]}]}`,
-built at release time from `sql/migrations/` and shipped byte for byte in each SDK and the CLI. A
-migration's checksum is the SHA-256 of its name and steps as `jsonb` text, computed by the engine,
-so no SDK's JSON encoder can change it. `migrate_load` refuses a bundle whose stated checksum
-doesn't match its steps (damaged), a registered migration whose checksum differs (this database
-was migrated by a different bundle: the prototype's tampered bundle was refused, naming both
-checksums), and a migration the database lacks below its highest (a gap). A database ahead of the
-bundle is fine: an older SDK has nothing to run, and works if the protocol range allows it.
+`sql/migrations/bundle.json` for the engine, built at release time from `sql/migrations/` and
+shipped byte for byte in each SDK and the CLI, which pass its text to the engine as it is. The
+engine reads it strictly: format 1, and no member it doesn't know, so a newer format is refused
+rather than half understood. A migration's checksum is mandatory (review F11: the prototype passed
+a bundle without one as undamaged, edits and all): the SHA-256 of the migration without its
+checksum, as `jsonb` text, computed by the engine at release time, so no SDK's JSON encoder can
+change it, and covering every member, `version` and `name` included. `migrate_load` refuses a bundle
+whose stated checksum doesn't match its content (damaged), a registered migration whose checksum
+differs (this database was migrated by a different bundle), a migration the database lacks below
+its highest (a gap), and, while a migration a newer bundle registered is unfinished, any older
+bundle: only the newer release's client may run steps it ships. A database ahead of the bundle is
+fine: an older SDK has nothing to run, and works if the protocol range allows it.
 
-A fresh install runs `sql/ripresa` as today and records every migration up to its own version as
-applied; `migrate_adopt` records an install from before E17 as migration 1 without running it. The
-upgrade CI job (E) checks that a migrated schema and a fresh install of the same version are the
-same, so the two paths can't drift.
+A recorded migration that can never complete (a gate on data that never clears, a unique index
+meeting duplicates, a `DETACH` of a table an operator renamed) stops every later one, since steps
+run in order, and a repair path added to a later machinery couldn't reach it, since the machinery is
+upgraded only by migrations. So format 1 has it (review R5, decided by the coordinator): a release
+replaces such a migration with a corrected one whose optional `replaces` member lists the recorded
+checksum, and which its own checksum covers. `migrate_load` accepts it only while the recorded
+migration isn't applied and every step done or started is the same, member for member, at the same
+position in the replacement; it takes the replacement's steps for the rest, and its checksum and
+name, and keeps a row in `ripresa.migration_replacements`, with the deleted steps as they were
+recorded, attempts and last errors included (review N2). A batch step with committed runs is
+neither done nor started: a replacement may change it, and its step at that position runs over the
+rows those runs changed (counting it started would leave a stuck batch unrepairable). An older
+bundle refused afterwards is told which checksum replaced its migration, and to run that later
+release's client. An applied migration is never replaced: a release fixes it forward with a new
+migration. Only a release, which vouches for the replacement by naming the old checksum, repairs: no
+operator edits the records, and no call is added.
+
+A bundle's first migration may be a **base**: no steps, and an `adopt` member describing the install
+it stands for (its protocol, and conditions that must hold). A fresh install runs `sql/ripresa` as
+today and records itself as the base (`migration_base()`, which `bundle.json` repeats, checksum
+included), and a release that adds a migration adds it to the install and to what the install
+records. The upgrade CI job (E) checks that a migrated schema and a fresh install of the same
+version are the same, so the two paths can't drift.
+
+Clients install no machinery (review F11: the prototype's client installed `machinery.sql` when it
+found none, outside every checksum and lock budget, and never upgraded it). A later machinery ships
+as a migration's steps and keeps every call of the contract's loop. An install from before E17 is
+adopted by running `970`–`974` on it once, as the owner, which records nothing on a database that
+already has an installation row; the next client run's `migrate_adopt` then records it as the base,
+but only after checking that it is the install the base describes: its installation record's
+protocol and `protocol_range()` against `adopt.protocol`, and every condition of `adopt.requires`
+(the prototype adopted any install).
 
 ### Locks and budgets
 
 Every step declares the strongest lock it takes on a table the workload uses, as `pg_locks` names
-it, and its lock budget: the longest it may make the workload wait. When that lock conflicts with
-`RowExclusiveLock`, which every enqueue, claim and transition takes (`ShareLock` and stronger),
-the step runs with `lock_timeout` = its budget, so a statement queued behind a long reader gives
-up before the workload queued behind it has waited longer than the budget, and the client retries
-after a back-off. A step whose lock lets writes through (`ShareUpdateExclusiveLock`: building or
-dropping an index concurrently, `VALIDATE CONSTRAINT`, `DETACH ... CONCURRENTLY`) gets no
+it, and its lock budget. When that lock conflicts with `RowExclusiveLock`, which every enqueue,
+claim and transition takes (`ShareLock` and stronger), the step runs with `lock_timeout` = its
+budget, so a statement queued behind a long reader gives up before the workload queued behind it
+has waited longer than the budget, and the client retries after a back-off. What `lock_timeout`
+bounds is the wait for the lock; once the step has it, the workload also waits out its hold. So a
+step that blocks writes is a `tx` step and a catalog-only change (no table rewrite, no scan; the
+engine refuses a batch, check or nontx step whose lock blocks writes), and the client sends its
+statement, `migrate_done` and `COMMIT` in one message, so the lock is held across no round trip
+(review R4). The budget bounds the lock queue: the workload then waits at most the budget, plus
+how late `lock_timeout`'s timer fires on a loaded server, plus the step's hold, which such a step
+keeps to milliseconds. A step whose lock lets writes through (`ShareUpdateExclusiveLock`: building
+or dropping an index concurrently, `VALIDATE CONSTRAINT`, `DETACH ... CONCURRENTLY`) gets no
 `lock_timeout`: those statements wait for older transactions by design and must not give up
 because of it. Its `statement_timeout` bounds it.
 
@@ -143,14 +234,44 @@ Measured ([`results/migrate_probe.json`](../../research/e17/results/migrate_prob
 `ALTER TABLE ripresa.tasks ADD COLUMN` with a 300 ms budget, against an analytics reader holding
 `ripresa.tasks` for 1.2 s in every 2 s, timed out twice (303 and 306 ms) and passed on the third try
 in 92 ms. The slowest enqueue of the whole run took 292 ms, the slowest claim 297 ms: within the
-budget. Lowering the budget lowers both and raises the retries.
+budget. Lowering the budget lowers both and raises the retries. The e2e suite holds it
+(`e2e/tests/migrations/online.e2e.ts`): with the reader holding the table until the ALTER has timed
+out twice, each enqueue first takes its lock on `ripresa.tasks`, timed on the server apart from its
+work, and that wait must stay within the budget plus the ALTER's hold plus 50 ms for the timer's
+lateness under load. The hold is its successful attempt's one message (statement, `migrate_done`
+and `COMMIT`), timed alone on the migrator's side: the BEGIN, `migrate_begin` and `SET LOCAL` round
+trips come before the lock request (review N1). In review 2's five runs on the shared machine, with
+the hold still timed from BEGIN, the slowest lock wait was 296.7 to 315.0 ms; the 315.0 ms run was
+8.1 ms past the budget plus its 6.9 ms hold, the timer firing late under load. A second test checks
+that the client holds no lock that blocks writes at any point between its messages, and that the
+hold counts nothing before the message. A lock that
+blocks writes needs a budget of at least 1 ms, since a `lock_timeout` of 0 would wait for ever.
 
 ### Who may migrate, and how grants and the role map survive
 
 Only the owner of Ripresa's schemas migrates, as it is the only role that may install
 (contract, "Roles, privileges and audit"): every `migrate_*` function checks `current_user` against
-the schema's owner and raises `42501`, and no other role has any privilege in `ripresa`, so a
-worker connecting with the CLI fails at the schema (the probe: `permission denied for schema ripresa`).
+the schema's owner and raises `42501`, even for a role someone granted the schema and every
+function in it (review F12: the prototype's `migrate_started`, `migrate_done` and `migrate_failed`
+didn't check), and no other role has any privilege in `ripresa`, so a worker connecting with the
+CLI fails at the schema (`permission denied for schema ripresa`). Every call that changes something
+also checks that its session holds the migration lock, so a client that skipped it can't race
+another.
+
+Any role that can connect can take the lock's advisory key, though, and block migrations (review
+F12): advisory locks need no privilege. The engine doesn't try to prevent it. PostgreSQL has no
+session-level lock a privilege guards; revoking `pg_advisory_lock` from PUBLIC takes a superuser and
+breaks other users of advisory locks; the locks a privilege does guard last a transaction, which a
+`nontx` step can't run in; and any role that can connect can stop a migration anyway with an old
+snapshot, which `CREATE INDEX CONCURRENTLY` waits for. So `migrate_lock()` never waits and, when a
+key is held, names the session holding it and says what to do: for a session of the owner, wait,
+end it, or take over (`migrate_lock(true)`: the owner may end its own sessions); for one whose login
+role is a member of the owner, that it is likely a migration client that set its role to the owner,
+which its login role itself, a superuser or a member of `pg_signal_backend` can end, and a client
+logged in as that same role takes over on the client, as its login role (`held by your login
+role`: `SET ROLE NONE`, `pg_terminate_backend`, `SET ROLE` again; review R1); for another role's,
+that it isn't a migrator and its own role, a superuser or a member of `pg_signal_backend` can end
+it (ADR 0009, "Who may hold the lock").
 
 Grants survive because every migration ends with `migration_finish()`, the same lock-down every
 install ends with: revoke everything from PUBLIC on both schemas, run the convergence of
@@ -166,6 +287,78 @@ administrator's concurrent `configure_grants` runs wholly before or after it. So
 The probe checked it: after the migration the mapped worker role called the new function, both
 mapped roles kept calling the old ones, and PUBLIC held no `EXECUTE` on any of Ripresa's functions.
 
+The finish alone isn't enough (Astra's E17 B2): a migration's steps commit one by one, and a
+function a step creates has PUBLIC `EXECUTE` (PostgreSQL's default, which stays the operator's
+choice: a schema's `ALTER DEFAULT PRIVILEGES` can't take it away), while every mapped role holds
+`USAGE` on `ripresa_v1`. So every report converges too, in the step's own transaction
+(`migration_converge`, 973): `migrate_done`, a batch's `again` included, and `migrate_cleaned`.
+It refuses while another role holds `CREATE`, takes `configure_grants`' lock (a write-blocking
+step's report waits for it only within the step's `lock_timeout`, and at REPEATABLE READ or
+SERIALIZABLE a `configure_grants` committed after the step's snapshot fails it with `40001`, which
+the loop retries), and runs `apply_grants` when `privilege_changes` isn't empty. A nontx statement
+or cleanup commits before its report, so format 1 allows there only one statement that can't create
+or alter a routine, a type or a privilege: `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX
+CONCURRENTLY`, `REINDEX ... CONCURRENTLY` and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
+or `FINALIZE` (`migration_nontx_problem`, 971, which reads the text with the transaction-control
+lexer), and `migrate_next` hands one out only where `standard_conforming_strings` is on, as the
+lexer read it. `REINDEX` is allowed in a cleanup only (round 6): it changes nothing a condition
+reads but an invalid index's validity, so as a statement its postcondition would hold before it ran
+wherever its indexes are valid, and `migrate_next` would record the step done without running it.
+Every other allowed form changes what its postcondition reads: `CREATE INDEX` makes `relation` and
+`index_valid` true, `DROP INDEX` `no_relation` and `no_index`, `DETACH ... CONCURRENTLY` and
+`FINALIZE` `detached`.
+
+Converging costs: on the timing server (round 5), a report with nothing to change read about 1,050
+buffers in 3 to 6 ms, against 13 to 17 before, and one that granted a new function about 4,200 in
+20 to 50 ms. Each run of a 500-row backfill took about 10 ms, so converging at every `again` would
+make a long batch about half again as slow. A batch's `again` report therefore converges only when
+its transaction wrote a row in `pg_proc`, `pg_class`, `pg_attribute`, `pg_type`, `pg_namespace`,
+`pg_authid`, `ripresa.role_functions` or `ripresa.role_grantees`, by the backend's own counts for the
+transaction (`pg_stat_get_xact_tuples_*`), which include subtransactions, committed or not, and which
+nothing flushes inside a transaction; `TRUNCATE` of the role map rewrites `pg_class`. Such counts
+can be dodged only by turning `track_counts` off, so where it is off, or the owner or a role it can
+become may set it (a superuser, or one granted `SET` or `ALTER SYSTEM` on it), every report
+converges. Every other report
+converges always.
+
+Two more facts hold after every committed step (round 6), so the database after it matches the role
+map exactly. **Every object in `ripresa` and `ripresa_v1` belongs to the schemas' owner.** A step
+that gives an object away (`ALTER ... OWNER TO`) can leave every ACL as it found it, and the object
+is then the other role's to replace or alter. So every converging report runs `owner_check` (960)
+before `privilege_changes`' fast path, over every kind of object a schema holds that has an owner,
+and fails with `42501` naming each object another role owns: the step's transaction rolls back.
+**Role memberships are what they were before the step.** They are the operator's, through its own
+`GRANT`s of roles (`configure_grants` maps Ripresa's roles onto the roles it chose), and a release
+never changes them. `migrate_begin` records how many rows of `pg_auth_members` its transaction has
+written, by the backend's own counts, and a report in that transaction whose count is higher fails
+with `42501` ("a migration step changed role memberships"). The counts are the backend's own, so an
+operator's `GRANT` in another session during the step never counts against it, and an earlier
+transaction's unflushed counts are in the recorded start; comparing the memberships themselves
+would instead charge the step with an operator's concurrent change at READ COMMITTED. They are kept
+only while `track_counts` is on, so `migrate_begin` refuses (`55000`) where it is off, and the report
+refuses (`55000`) a step that turned it off. The `again` gate counts every catalog these checks read:
+`pg_auth_members`, and the catalogs recording the owners of operators, operator classes and
+families, collations, conversions, text search configurations and dictionaries, statistics objects
+and extensions, besides those above.
+
+The other catalogs that record who may execute or use something, and what a report does about each:
+
+| Catalog | The gate counts it | Can a change to it alone change who may execute or use an object in the schemas? | The report |
+|---|---|---|---|
+| `pg_default_acl` | no | no: default privileges reach only objects created later, and the `CREATE` that applies them writes `pg_proc`, `pg_class`, `pg_type` or `pg_namespace`, which the gate counts | converges the new object, at the `CREATE`'s report |
+| `pg_init_privs` | no | no: only `pg_dump` reads it (an extension object's initial privileges); access checks read the object's own ACL | nothing |
+| `pg_cast` | no | no: a cast has no owner and no ACL; one with a function runs it only for a caller that may execute it, checked as for a direct call, and a binary-coercible or `WITH INOUT` cast runs no function `EXECUTE` guards | nothing |
+| `pg_operator` | yes, for the owner check | no: an operator has no ACL, and running one checks the caller's `EXECUTE` on its function; the planner runs its estimators unchecked, but an estimator takes `internal`, which no SQL or PL/pgSQL function can | checks that an operator in the schemas belongs to the owner |
+| `pg_aggregate` | through `pg_proc`, which every change to an aggregate writes too | not alone. An aggregate runs its support functions under its owner's `EXECUTE`, not its caller's, so whoever may call it runs them: one in the schemas is converged as a function | converges and owner-checks an aggregate in the schemas, as any function |
+| `pg_language` | no | no: `USAGE` on a language lets a role create functions in it, and calling one needs none | nothing |
+| `pg_largeobject_metadata` | no | no: large objects belong to no schema, and Ripresa has none | nothing |
+| `pg_seclabel` | no | only under a label provider (`sepgsql`), whose labels add a mandatory check to the privileges, so a relabeling can narrow or restore access within what the role map grants, never beyond it; without one, `SECURITY LABEL` fails and no label means anything | nothing: the provider checks every relabeling against the operator's policy itself (`sepgsql`'s `relabelfrom` and `relabelto`), and labels every object a step creates, so refusing a step that writes labels would refuse every step that creates an object there |
+
+The role map covers the objects in the two schemas. An object a step created elsewhere that runs a
+function of the schemas under its owner's rights, a `SECURITY DEFINER` function or an aggregate,
+would let its callers run that function; a release creates nothing outside its schemas, and no
+report looks there.
+
 ### Crash recovery
 
 | Where it stops | What happens next |
@@ -173,14 +366,18 @@ mapped roles kept calling the old ones, and PUBLIC held no `EXECUTE` on any of R
 | between steps | the next run continues with `migrate_next` |
 | inside a `tx` step | the transaction rolls back with its record; the step runs again |
 | inside a `batch` run | that run rolls back; the step continues from the rows not yet done |
-| inside a `nontx` step | the next run finds it started: postcondition true, recorded done; false, cleanup then rerun |
+| inside a `nontx` step | the next run finds it started: postcondition true, recorded done; false, the cleanup (unless `cleanup_if` says there is nothing to clean), then the statement again or, for a cleanup that completes it, done |
+| inside a cleanup | the step is still started: the next run reads the postcondition and hands the cleanup out again |
+| after a cleanup, before `migrate_cleaned` | the same: an undoing cleanup runs again (and finds nothing), a completing one finds the postcondition true |
 | the client dies mid-statement | `client_connection_check_interval` (PostgreSQL 14 and later) aborts the statement; the session's advisory lock goes with it |
 | a server-side session lingers (network partition) | the next client finds the lock held, names the holder's pid and statement, and waits; `--takeover` terminates it (a role may signal its own sessions) |
 
 Measured: the index build's backend terminated on the server left an invalid index and its step
 started; a client SIGKILLed while its next build waited for an old snapshot lost its server session
 within 0.34 s, which released the lock and left an invalid index again; the run after that dropped
-it (737 ms, waiting for the workload's transactions) and built it again (16 ms).
+it (737 ms, waiting for the workload's transactions) and built it again (16 ms). The e2e suite
+kills the reference client before and after every call, and while statements wait, at a step of
+each kind and at a cleanup (`e2e/tests/migrations/loop.e2e.ts`), and resumes it each time.
 
 ### Workers on the previous release keep working
 
@@ -189,7 +386,10 @@ either the old or the new function body, each self-consistent: a replaced functi
 for every call that starts after the step commits. That's what makes the history layout's change
 an online one: the new bodies read what the old ones wrote (D). In the probe, three old-release
 workers and a producer ran through every step and both kills: 1,532 tasks completed, none twice,
-no attempt lost, no error.
+no attempt lost, no error. `e2e/tests/migrations/online.e2e.ts` holds the same: mapped workers
+calling `hello(1)`, `claim` and `complete` and a producer enqueueing through every expand step of
+the demo migration, no call failing, no task run twice, then the new function reaching the mapped
+worker, `hello(2)` answered and `hello(3)` refused with `RP002`.
 
 ### What 1.x may change
 
@@ -223,10 +423,15 @@ rises only in a major release. An SDK supports a range of its own, and on every 
 
 ### Dry runs
 
-`migrate_plan()` lists every step not yet done: its kind, its declared lock, its lock budget, an
-estimated duration from the planner's row counts, and its attempts so far. The CLI's
-`ripresa migrate --dry-run` loads the bundle in a transaction it rolls back, so a dry run writes
-nothing. The upgrade guide (Done-when 4) prints each release's plan against a reference dataset.
+`migrate_plan()` lists every step not yet done: its kind, what `migrate_next` would do with it now
+(for the first, run it, clean up first, or record it done; for every later one, run it, since its
+postcondition is read only once the steps before it have run: review N1 found a detach shown done
+before the step creating its tables had run), its declared lock, its lock budget (none for a lock
+that lets writes through) and `lock_timeout`, its `statement_timeout`, an estimated duration from
+the planner's row counts, and its attempts, cleanups and last error so far. The CLI's
+`ripresa migrate --dry-run` takes the lock, then adopts and loads the bundle in a transaction it
+rolls back, so a dry run writes nothing, and releases the lock after (a `ROLLBACK` doesn't). The upgrade guide (Done-when 4) prints each release's plan
+against a reference dataset.
 
 ### Alternatives rejected
 
@@ -238,6 +443,8 @@ nothing. The upgrade guide (Done-when 4) prints each release's plan against a re
 | Migration logic in each SDK | three implementations of the same decisions drift, and design rule 1 keeps logic in SQL |
 | An external tool (Flyway, Sqitch, pgroll) | a dependency in every SDK's install path, paid features (Flyway's dry runs), and none knows Ripresa's lock budgets, role map or protocol range |
 | One checksum for the whole bundle | can't say which migration differs, or let an older bundle run against a newer database |
+| A migration lock no other role can take | PostgreSQL has none at session level; see "Who may migrate" |
+| The client installing the machinery it carries | outside every checksum and lock budget (review F11); the install has it, and a later one ships as migration steps |
 
 ## B. The history layout
 
@@ -801,13 +1008,51 @@ never retired while one of its tasks is pending (P2 step 1 checks).
 
 ### P4. The migration loop
 
-A session-level advisory lock serializes migrators; a `tx` step commits with its record; a `nontx`
-step commits `started`, runs, then commits `done` only if its postcondition holds; after a crash,
-a started step is verified, or cleaned up and run again. Invariants: every step's effect is in
-place exactly once when the migration is recorded applied; no two clients run steps at once; a
-`nontx` statement never runs twice without its cleanup in between. Broken variant: no `started`
-mark, so an interrupted `CREATE INDEX CONCURRENTLY` leaves an invalid index that the rerun trips
-over ("relation already exists"), or worse, a postcondition that only checks the index exists.
+Modelled: [`specs/MigrationLoop.tla`](../../specs/MigrationLoop.tla), checked by
+`scripts/check-tla.sh --module MigrationLoop`. A session-level advisory lock serializes migrators,
+and every engine call checks it; a `tx` step commits with its record, in the transaction
+`migrate_begin` marked as the step's, and a report in a later transaction is refused; a `nontx` step commits
+`started`, runs, then commits `done` only if its postcondition holds, and stays started until then
+or until a cleanup that undoes it is reported; for a started step `migrate_next` reads the
+postcondition, and otherwise hands out the cleanup (when `cleanup_if` holds), which is itself an
+interruptible action; after an undoing cleanup the postcondition is read again before the
+statement goes out, and a completing cleanup must leave it true. Two clients race for the lock,
+and either may crash, or fail with an error it retries through `migrate_next`, at any point; a
+client may also report a tx step after its transaction rolled back, in a new one (review R3).
+The third step is a batch: each run that changes rows is reported `again` and commits, and the
+client begins the step again at once; every report converges the privileges in its own transaction
+(Astra's E17 B2), the batch's first run creating a function; a batch run may also, as a fault
+bounded with the others, give an object of the schemas away or change a role membership, which the
+report refuses (the owner and membership checks, round 6), rolling the step back; and a client counts its failed
+attempts in a row, sets the count back at every committed report, `again` included, and stops when
+the `MaxErrors`-th fails (Astra's E17 S1).
+
+Invariants: a `nontx` statement begins only where no earlier run left anything (`CleanStart`: never
+twice without its cleanup in between, nor after its effect is in place); no two clients run steps
+at once (`MutualExclusion`); a step is done only with its effect in place, in order
+(`DoneInPlace`), and when the migration is recorded applied every step's effect is in place, the
+batch committed once for each of its runs (`AppliedOnce`); no committed step leaves a function
+callable beyond its roles (`NoOpenFunction`), nor an object of the schemas owned by another role or
+a role membership changed (`RoleMapExact`); a client stops on retried errors only once `MaxErrors`
+attempts in a row have failed since its last committed report (`RetryStop`); with crashes bounded
+the migration is applied (`EventuallyApplied`). The model has one migration of an undone step
+(`CREATE INDEX CONCURRENTLY`), a completed one (`DETACH ... CONCURRENTLY`) and a batch of 2 runs
+that change rows; with 2 clients, 3 runs each, 3 faults in all and `MaxErrors` = 2 it has 42,129
+states, and reaches an interrupted cleanup, both kinds of cleanup, a skipped one, a race, a stray
+report, a retried error after an `again` that the client goes on from, and a run that gave an
+object away before its report. It doesn't model the two keys or a lock taken in part, roles beyond
+that function, that object and that membership, the gate's counts, bundle validation, adoption, dry runs,
+snapshots, protocol ranges or timing (specs/README.md). Broken variants TLC catches: the cleanup handed out with
+`started` cleared, so a client killed during it leaves the statement to be handed out again without
+its cleanup (the prototype, review F3; `CleanStart`); the statement handed out after a cleanup
+without the postcondition read again (F3's `DETACH`; `CleanStart`); a failed statement retried in
+place (`CleanStart`); no lock (`MutualExclusion`); a completing cleanup handed out without
+`cleanup_if`, so FINALIZE fails on every run (`EventuallyApplied`); a tx step's report taken
+outside the transaction `migrate_begin` marked, as the first build's timing check took one after
+`BEGIN` (`DoneInPlace`); privileges converged only by `migration_finish` (round 4; `NoOpenFunction`);
+the client's count reset only when a step is done (round 4's reference client; `RetryStop`); owners
+checked only by a report that changed privileges, and memberships not at all (round 5;
+`RoleMapExact`, each).
 
 ## Decisions needed from the coordinator
 

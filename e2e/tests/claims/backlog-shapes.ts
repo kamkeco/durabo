@@ -15,6 +15,7 @@ import {
   claimSql,
   growBacklog,
   HEAVY,
+  HEAVY_I5,
   lit,
   p50,
   planProblems,
@@ -70,11 +71,20 @@ const SHAPES: Shape[] = [
   { name: 'waiting', backlog: { state: 'waiting', version: 2, runAt: at("- interval '1 hour'") }, due10: true },
 ];
 
+/**
+ * The catalog invariants a backlog grown with generate_series inserts breaks on purpose, opted out of
+ * at teardown: its finished tasks have no attempts behind them, its waiting ones no wait.
+ */
+const CATALOG_OPT_OUTS: Readonly<Record<string, readonly string[]>> = { 'of finished history': ['I5'], waiting: ['I3'] };
+
 /** Defines one test per named shape. */
 export function backlogTests(names: readonly string[]): void {
   for (const shape of SHAPES.filter((s) => names.includes(s.name))) {
     const sizes = HEAVY ? '0, 1k, 10k and 1M' : '0, 1k and 10k';
-    test(`a claim costs the same over ${sizes} tasks ${shape.name}`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({ db }) => {
+    test(`a claim costs the same over ${sizes} tasks ${shape.name}`, { timeout: HEAVY ? 600_000 : 120_000 }, async ({ db, invariants }) => {
+      const out = CATALOG_OPT_OUTS[shape.name];
+      if (out !== undefined) invariants.optOut('grows its backlog with generate_series inserts, without the attempts or waits the engine would write', out);
+      if (HEAVY && !(out ?? []).includes('I5')) invariants.optOut(HEAVY_I5, ['I5']);
       const s = await db.session();
       await s.query(`set ripresa.fake_now = ${lit(T0)}`);
       await s.query("select ripresa_v1.put_queue('cp', '{}')");

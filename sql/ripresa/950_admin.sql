@@ -74,43 +74,42 @@ end $$;
 -- put_queue (100_queues.sql) changes queue settings; this trigger audits every change, so the
 -- function needn't know about auditing. Only settings count: creating a queue with defaults (as
 -- enqueue does) or a call that changes nothing isn't recorded, and neither will be columns added
--- later that aren't settings.
+-- later that aren't settings. Every setting put_queue accepts is one, the flow-control limits
+-- (contract: "Flow control (E09)") included: the record names each one that changed, with its old
+-- and new value (JSON null for a limit removed or not set).
 create function ripresa.audit_queue_settings() returns trigger
 language plpgsql
 as $$
 declare
+  v_old jsonb := to_jsonb(old);
+  v_new jsonb := to_jsonb(new);
   v_changes jsonb := '{}';
+  v_setting text;
 begin
-  if old.paused is distinct from new.paused then
-    v_changes := v_changes || jsonb_build_object('paused', jsonb_build_object('from', old.paused, 'to', new.paused));
+  foreach v_setting in array array['paused', 'retention_ms', 'default_max_attempts', 'default_retry',
+    'default_lease_ms', 'max_running', 'max_running_per_key', 'keep_slots', 'keep_slots_per_key',
+    'max_outstanding'] loop
+    if v_old -> v_setting is distinct from v_new -> v_setting then
+      v_changes := v_changes || jsonb_build_object(v_setting,
+        jsonb_build_object('from', v_old -> v_setting, 'to', v_new -> v_setting));
+    end if;
+  end loop;
+  if v_changes <> '{}' then
+    perform ripresa.audit('put_queue', null, null, jsonb_build_object('queue', new.name, 'changes', v_changes));
   end if;
-  if old.retention_ms is distinct from new.retention_ms then
-    v_changes := v_changes || jsonb_build_object('retention_ms',
-      jsonb_build_object('from', old.retention_ms, 'to', new.retention_ms));
-  end if;
-  if old.default_max_attempts is distinct from new.default_max_attempts then
-    v_changes := v_changes || jsonb_build_object('default_max_attempts',
-      jsonb_build_object('from', old.default_max_attempts, 'to', new.default_max_attempts));
-  end if;
-  if old.default_retry is distinct from new.default_retry then
-    v_changes := v_changes || jsonb_build_object('default_retry',
-      jsonb_build_object('from', old.default_retry, 'to', new.default_retry));
-  end if;
-  if old.default_lease_ms is distinct from new.default_lease_ms then
-    v_changes := v_changes || jsonb_build_object('default_lease_ms',
-      jsonb_build_object('from', old.default_lease_ms, 'to', new.default_lease_ms));
-  end if;
-  perform ripresa.audit('put_queue', null, null, jsonb_build_object('queue', new.name, 'changes', v_changes));
   return null;
 end $$;
 
+-- The same settings as above.
 create trigger queues_audit_settings
   after update on ripresa.queues
-  for each row when (old.paused is distinct from new.paused
-                     or old.retention_ms is distinct from new.retention_ms
-                     or old.default_max_attempts is distinct from new.default_max_attempts
-                     or old.default_retry is distinct from new.default_retry
-                     or old.default_lease_ms is distinct from new.default_lease_ms)
+  for each row when ((old.paused, old.retention_ms, old.default_max_attempts, old.default_retry,
+                      old.default_lease_ms, old.max_running, old.max_running_per_key, old.keep_slots,
+                      old.keep_slots_per_key, old.max_outstanding)
+                     is distinct from
+                     (new.paused, new.retention_ms, new.default_max_attempts, new.default_retry,
+                      new.default_lease_ms, new.max_running, new.max_running_per_key, new.keep_slots,
+                      new.keep_slots_per_key, new.max_outstanding))
   execute function ripresa.audit_queue_settings();
 
 -- A task's status; no row when the task is unknown.
@@ -174,7 +173,8 @@ begin
     v_status := 'cancel_requested';
   else
     perform ripresa.request_cancel(p_task_id, v_now);
-    update ripresa.tasks as t set state = 'cancelled', finished_at = v_now
+    update ripresa.tasks as t set state = 'cancelled', finished_at = v_now,
+      expire_at = ripresa.add_ms(v_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue))
     where t.id = p_task_id;
     v_status := 'cancelled';
   end if;
@@ -224,7 +224,7 @@ begin
   v_now := ripresa.fence_now();
   update ripresa.tasks as t set
     state = 'ready', run_at = v_now, failures = 0, cancel_requested = false, result = null,
-    finished_at = null, start_deadline_at = null, total_deadline_at = null
+    finished_at = null, expire_at = null, start_deadline_at = null, total_deadline_at = null
   where t.id = p_task_id;
   -- A resumed task holds its idempotency key again.
   update ripresa.idempotency_keys as k set expires_at = null

@@ -19,9 +19,9 @@ Deploy new workflow code while old workflows are still running, without strandin
   - tasks already past that point keep the old path, and new ones take the new path;
   - the choice is recorded, so replays stay consistent;
   - a patch can be retired once no old task remains.
-- **Step identity** as a structured name plus an automatic sequence per name, so there are no string suffixes to collide (Absurd's `x`, `x`, `x#2` returned `[1, 2, 2]`). Explicit keys remain possible.
+- **Step identity** as one sequence per run, taken in program order, with each operation's kind and name recorded and compared on replay, so there are no string suffixes to collide (Absurd's `x`, `x`, `x#2` returned `[1, 2, 2]`) and a reorder is caught, which a sequence per name would accept ([versioning.md](../docs/design/versioning.md), section 2.2). Explicit keys remain possible.
 - **Nondeterminism detection:** the kind, name and sequence of every durable operation is recorded. A replay that diverges quarantines the task with a diff, instead of carrying on down a different path.
-- **Offline replay:** `ripresa replay` runs new handler code against recorded histories exported from production, with no side effects, and reports which tasks would diverge. It runs in CI before a deploy.
+- **Offline replay:** `ripresa export` writes recorded histories from production, and each SDK's own replay (`python -m ripresa replay`) runs the new handler code against them, with no side effects, and reports which tasks would diverge. It runs in CI before a deploy.
 - **Version inventory and draining:**
   - which versions have live tasks, how many, the oldest, and whether any live worker can run them;
   - a drain command that stops new enqueues for an old version and reports when it's empty.
@@ -29,7 +29,7 @@ Deploy new workflow code while old workflows are still running, without strandin
 
 ## Done when
 
-- [ ] Reordering, renaming or removing a step in a deployed handler is caught by nondeterminism detection in both SDKs ([E14](E14-conformance-suite.md)).
+- [ ] Reordering, renaming or removing a step in a deployed handler is caught by nondeterminism detection in the Python SDK, and in TypeScript's with 1.1 ([E14](E14-conformance-suite.md)).
 - [ ] A patched change sends old tasks down the old path and new ones down the new path, through replays.
-- [ ] In a CI job, `ripresa replay` flags a diverging change and passes a compatible one, against 10,000 recorded histories.
+- [ ] In a CI job, `python -m ripresa replay` flags a diverging change and passes a compatible one, against 10,000 histories recorded with `ripresa export`.
 - [ ] With a million tasks of an old version and no worker for it, claims for the new version stay within the [E04](E04-constant-cost-claims.md) targets, and the inventory shows the stranded work.

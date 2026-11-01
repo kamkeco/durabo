@@ -247,6 +247,21 @@ async def pause(ctx: Context, p: dict[str, Any]) -> int:
     return ctx.epoch
 
 
+@app.task("outcome_held", queue="work")
+async def outcome_held(ctx: Context, p: dict[str, Any]) -> int:
+    """Records that it runs, then returns once the test has signalled (a row in public.work_signal),
+    which it does after locking the task's row: the completion then times out on that lock, and the
+    worker logs that it retries it."""
+    fx(ctx, "outcome", "waiting", fenced=False)
+    async with await psycopg.AsyncConnection.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
+        for _ in range(600):
+            cur = await conn.execute("select 1 from public.work_signal where task_id = %s", (ctx.task_id,))
+            if await cur.fetchone():
+                break
+            await asyncio.sleep(0.05)
+    return ctx.epoch
+
+
 class SlowToValidate(BaseModel):
     """Its validator blocks the event loop past the lease, then records an unfenced effect."""
 

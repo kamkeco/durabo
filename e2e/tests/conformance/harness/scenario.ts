@@ -11,6 +11,21 @@ import { checkPlainNumbers, expandRepeats, isObject, type Json, type JsonObject,
 export const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 export const CONFORMANCE = join(ROOT, 'conformance');
 
+/** The clock-step limitation of I2's time comparisons (docs/spec/invariant-catalog.ts, header). */
+const CLOCK_BACK = "the scenario steps the database clock back, and I2's time comparisons assume a clock that doesn't run backwards";
+/**
+ * Scenarios that leave data the specification's invariant catalog flags, on purpose: the invariants
+ * each opts out of at the test's teardown, and why (e2e/README.md, invariants).
+ */
+export const CATALOG_OPT_OUTS: Readonly<Record<string, { readonly ids: readonly string[]; readonly why: string }>> = {
+  'codec/malformed-stored-values': {
+    ids: ['I2', 'I8'],
+    why: 'the scenario stores values outside the profile behind the engine, with no attempt behind them, to see each runner quarantine them',
+  },
+  'fencing/clock-back-after-takeover': { ids: ['I2'], why: CLOCK_BACK },
+  'fencing/clock-jumps-back': { ids: ['I2'], why: CLOCK_BACK },
+};
+
 export interface Worker {
   queues: string[];
   concurrency: number;
@@ -140,11 +155,13 @@ export function loadScenario(file: string): Scenario {
   const worker = (raw.worker ?? {}) as JsonObject;
   const queues = [...new Set(Object.values(tasks).map((t) => t.queue))].sort();
   const script = raw.script as JsonObject[];
+  // A child a handler spawned is <parent alias>/<spawn name>: its root must be a task of the scenario.
+  const known = (alias: string): boolean => alias.split('/')[0]! in tasks;
   for (const [k, action] of script.entries()) {
     const task = action.task;
-    if (typeof task === 'string' && !(task in tasks)) problems.push(`$.script[${k}]: unknown task ${task}`);
+    if (typeof task === 'string' && !known(task)) problems.push(`$.script[${k}]: unknown task ${task}`);
   }
-  for (const alias of Object.keys(raw.expect as JsonObject)) if (!(alias in tasks)) problems.push(`$.expect: unknown task ${alias}`);
+  for (const alias of Object.keys(raw.expect as JsonObject)) if (!known(alias)) problems.push(`$.expect: unknown task ${alias}`);
   const errorTypes = (raw.error_types ?? []) as string[];
   for (const [task, list] of Object.entries(raw.handlers as JsonObject)) {
     for (const [k, ins] of (list as JsonObject[]).entries()) {

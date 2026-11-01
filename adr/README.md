@@ -12,5 +12,6 @@ One record per founding choice (epic E02). Each has its context, the decision, i
 | [0006](0006-history-layout.md) | Current state in one row, history in narrow append-only tables | accepted |
 | [0007](0007-no-extensions.md) | No extensions | accepted |
 | [0008](0008-workers-in-any-language.md) | Workers in any language | accepted |
-| [0009](0009-migrations.md) | Migrations: the engine decides, a thin client executes | proposed (E17) |
+| [0009](0009-migrations.md) | Migrations: the engine decides, a thin client executes | accepted (E17) |
 | [0010](0010-history-layout.md) | Finished tasks partitioned by expiry, dropped by the owner's maintenance loop (supersedes the retention part of 0006) | proposed (E17) |
+| [0011](0011-changing-workflow-code.md) | Changing workflow code: patches outside the numbering, drains without locks, encodings in the value | proposed (E11) |

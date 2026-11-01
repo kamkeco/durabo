@@ -19,7 +19,11 @@ alter table ripresa.tasks
   add constraint tasks_attempt_deadline_at_in_profile
     check (attempt_deadline_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
   add constraint tasks_progress_at_in_profile
-    check (progress_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00');
+    check (progress_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00'),
+  -- E17: a retention that runs past the profile's last instant saturates there, which retention
+  -- treats as never (430_tick_retention.sql).
+  add constraint tasks_expire_at_in_profile
+    check (expire_at between '1970-01-01 00:00:00+00' and '9999-12-31 00:00:00+00');
 -- tasks.run_at has had the same CHECK since 050.
 
 alter table ripresa.leases

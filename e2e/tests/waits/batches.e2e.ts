@@ -161,24 +161,26 @@ test.describe("a held prefix never starves tick's E06 jobs", () => {
 });
 
 test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
-  test('a batch admits work by the rows it will write: 100 timeouts of three rows, 75 of four, the open children of an abandoned row', async ({ db }) => {
+  test('a batch admits work by the rows it will write: 100 timeouts of three rows, 75 of four, the open children of an abandoned row', async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
     // 100 tasks waiting on a message, then 100 waiting on a child of their own, all due; and an owner
     // whose abandoned row names 100 children, the first 60 of them cancelled already.
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at)
-       select ${id(1, 'g')}, 'q', 'job', 'waiting', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 1, $1::timestamptz, null::uuid, ${id(1, 'g')}, null::timestamptz
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at)
+       select ${id(1, 'g')}, 'q', 'job', 'waiting', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 1, $1::timestamptz, null::uuid, ${id(1, 'g')}, null::timestamptz, null::timestamptz
        from generate_series(1, 200) as g
        union all
-       select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, 'g + 100')}, ${id(1, 'g + 100')}, null::timestamptz
+       select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, 'g + 100')}, ${id(1, 'g + 100')}, null::timestamptz, null::timestamptz
        from generate_series(1, 100) as g
        union all
-       select ${id(3, '1')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(3, '1')}, null::timestamptz
+       select ${id(3, '1')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(3, '1')}, null::timestamptz, null::timestamptz
        union all
        select ${id(4, 'g')}, 'q', 'job', case when g <= 60 then 'cancelled' else 'ready' end, $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0,
-              $1::timestamptz, ${id(3, '1')}, ${id(3, '1')}, case when g <= 60 then $1::timestamptz end
+              $1::timestamptz, ${id(3, '1')}, ${id(3, '1')}, case when g <= 60 then $1::timestamptz end,
+              case when g <= 60 then $1::timestamptz + interval '7 days' end
        from generate_series(1, 100) as g`,
       [T0],
     );
@@ -215,7 +217,8 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     }
   });
 
-  test("a batch of the waits job's deferred rows counts each deferral's delete: 75 timeouts and their deferrals, then the rest", async ({ db }) => {
+  test("a batch of the waits job's deferred rows counts each deferral's delete: 75 timeouts and their deferrals, then the rest", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (g: string) => `('00000000-0000-7000-0001-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -249,13 +252,15 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     expect(await e.query('select 1 from ripresa.tick_deferrals')).toEqual([]);
   });
 
-  test("a full batch of the cascade keeps its cursor's row within 300: 200 rows of cancellations, 50 parents' flags, 49 rows of abandoned children", async ({ db }) => {
+  test("a full batch of the cascade keeps its cursor's row within 300: 200 rows of cancellations, 50 parents' flags, 49 rows of abandoned children", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I2r', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
     const task = (series: number, state: string, epoch: number, parent: string | null, pending: boolean, n: number) =>
       `select ${id(series, 'g')}, 'q', 'job', '${state}', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, ${epoch}, $1::timestamptz,
-              ${parent ?? 'null::uuid'}, ${parent ?? id(series, 'g')}, ${state === 'succeeded' ? '$1::timestamptz' : 'null::timestamptz'}, ${pending}
+              ${parent ?? 'null::uuid'}, ${parent ?? id(series, 'g')}, ${state === 'succeeded' ? '$1::timestamptz' : 'null::timestamptz'},
+              ${state === 'succeeded' ? "$1::timestamptz + interval '7 days'" : 'null::timestamptz'}, ${pending}
        from generate_series(1, ${n}) as g`;
     // A finished parent (series 1) with 50 children waiting on a message (series 2), four rows each
     // to cancel (the child, its wait, its checkpoint, its parent's row): (A)'s 200. 49 more finished
@@ -263,7 +268,7 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     // (series 5) of two owners (series 4), the older naming 49 open children (series 6), the other
     // one (series 7): (C) queues as many of them as fit beside the cursor's row.
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, cascade_pending)
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, cascade_pending)
        ${task(1, 'succeeded', 0, null, true, 1)}
        union all ${task(2, 'waiting', 1, id(1, '1'), false, 50)}
        union all ${task(3, 'succeeded', 0, null, true, 49)}
@@ -316,10 +321,11 @@ test.describe("a batch of tick's E06 jobs writes at most 300 rows", () => {
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
     // A finished parent with 50 open children; cancelling the first, whose id sorts first, raises.
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, cascade_pending)
-       select ${id(1, '1')}, 'q', 'job', 'succeeded', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(1, '1')}, $1::timestamptz, true
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, cascade_pending)
+       select ${id(1, '1')}, 'q', 'job', 'succeeded', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, null::uuid, ${id(1, '1')}, $1::timestamptz,
+              $1::timestamptz + interval '7 days', true
        union all
-       select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, '1')}, ${id(1, '1')}, null, false
+       select ${id(2, 'g')}, 'q', 'job', 'ready', $1::timestamptz, '{}'::jsonb, 5, '{"kind": "none"}'::jsonb, 0, $1::timestamptz, ${id(1, '1')}, ${id(1, '1')}, null, null, false
        from generate_series(1, 50) as g`,
       [T0],
     );

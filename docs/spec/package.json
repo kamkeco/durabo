@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Marks docs/spec/invariant-catalog.ts an ES module, as e2e/tsconfig.json typechecks it with the harness that imports it.",
+  "type": "module"
+}

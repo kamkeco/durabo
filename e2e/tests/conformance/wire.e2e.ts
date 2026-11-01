@@ -173,6 +173,39 @@ test('conformance wire: a clock step waits for a statement the server is still r
   }
 });
 
+test("conformance wire: a statement still running past the clock step's wait fails the step, naming the statement (review 3 N3)", async ({ db }) => {
+  // The wait for a statement in flight has a bound (3 s; 300 ms here): one that outlasts it runs on
+  // the old time, and the scenario must not go on as if the step had completed.
+  const recording = new RecordingProxy({ host: new URL(db.url).hostname, port: Number(new URL(db.url).port || 5432) });
+  await recording.start();
+  const url = new URL(recording.route(db.url));
+  url.searchParams.set('application_name', 'wire-outlasts');
+  const client = new pg.Client({ connectionString: url.toString() });
+  const direct = new pg.Client({ connectionString: db.url });
+  client.on('error', () => {});
+  await client.connect();
+  await direct.connect();
+  try {
+    await recording.setClock('2030-01-01T00:00:01.000Z');
+    const slow = client.query("select pg_sleep(1.5), current_setting('ripresa.fake_now') as at");
+    slow.catch(() => {});
+    const active = async (): Promise<boolean> =>
+      (await direct.query("select 1 from pg_stat_activity where application_name = 'wire-outlasts' and state = 'active'")).rows.length > 0;
+    while (!(await active())) await new Promise((r) => setTimeout(r, 5));
+    const outcome = await recording.setClock('2030-01-01T00:00:02.000Z', 10_000, 300).then(
+      () => 'the step returned',
+      (error: Error) => error.message,
+    );
+    expect(outcome).toMatch(/^a statement was still running 300 ms into the clock step, on the old time: connection \d+: select pg_sleep\(1\.5\), current_setting/);
+    // It did run on the old time.
+    expect((await slow).rows[0]?.at).toBe('2030-01-01T00:00:01.000Z');
+  } finally {
+    await client.end().catch(() => {});
+    await direct.end().catch(() => {});
+    await recording.close();
+  }
+});
+
 /** A proxy, a client through it with its raw protocol connection, and a direct client for checks. */
 async function through(url: string): Promise<{ recording: RecordingProxy; client: pg.Client; direct: pg.Client; con: RawConnection; close: () => Promise<void> }> {
   const u = new URL(url);

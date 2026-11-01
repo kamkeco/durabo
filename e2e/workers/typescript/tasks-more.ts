@@ -4,6 +4,7 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { spinThenLate } from './spin.ts';
 import { app, fx } from './tasks.ts';
 
 import { rethrowControlFlow, StepTimeoutError } from '../../../sdk/typescript/src/index.ts';
@@ -73,8 +74,9 @@ export const sdkTypes = app.task<Record<string, never>, never>('sdk_types', { qu
 
 /**
  * A step the handler starts and doesn't await (STATUS, SDK round 3), waiting on its signal for 5 s
- * on epoch 1 (10 ms later): once it runs, the handler sleeps 100 ms (`sleep`) or returns at once
- * (`return`). Each run of the step records its start, and its abort with the abort's reason.
+ * on epoch 1 (10 ms later): once it runs (or is replayed), the handler sleeps 100 ms (`sleep`: the
+ * sleep waits for it) or returns at once (`return`: the completion aborts it). Each run of the step
+ * records its start, and its abort with the abort's reason.
  */
 export const leftRunning = app.task<{ then: 'sleep' | 'return' }, string>('left_running', { queue: 'flow' }, async (ctx, p) => {
   let started = (): void => undefined;
@@ -90,6 +92,7 @@ export const leftRunning = app.task<{ then: 'sleep' | 'return' }, string>('left_
     }
     return 'bg';
   });
+  void bg.then(started, started); // a replay returns the step's record without running it
   await ready;
   if (p.then === 'return') return 'returned';
   await ctx.sleep(100);
@@ -144,16 +147,6 @@ export const slowResult = app.task<{ ms: number; marker: string }, unknown>('slo
     },
   };
 });
-
-/** Writes `marker`, spins the CPU for `ms` without yielding, then writes `<marker>.late`. */
-export function spinThenLate(marker: string, ms: number): void {
-writeFileSync(marker, 'spinning');
-const end = performance.now() + ms;
-while (performance.now() < end) {
-  // spin
-}
-writeFileSync(`${marker}.late`, 'late');
-}
 
 /**
  * A payload codec whose decode throws, until `marker` exists, an error whose `name` getter (user code
@@ -236,5 +229,20 @@ export const signalListener = app.task<{ ms: number; marker: string; go: string 
     rethrowControlFlow(err);
   }
   while (ctx.epoch === 1 && !existsSync(p.go)) await delay(20);
+  return 'returned';
+});
+
+/**
+ * On epoch 1, reads its own task through the app's producer API, so the app's producer pool keeps
+ * an idle connection, then records `handler/start`, and returns once the file `go` exists, recording
+ * `handler/returning` first (S1: the test makes that idle connection fail while the outcome is
+ * written). Later epochs return at once.
+ */
+export const producerThenWait = app.task<{ go: string }, string>('producer_then_wait', { queue: 'stuck' }, async (ctx, p) => {
+  if (ctx.epoch === 1) await app.info(ctx.taskId); // before `start`: once the test sees it, the connection is idle
+  await fx(ctx, 'handler', 'start', { fenced: false });
+  if (ctx.epoch > 1) return 'done';
+  while (!existsSync(p.go)) await delay(20);
+  await fx(ctx, 'handler', 'returning', { fenced: false });
   return 'returned';
 });

@@ -1,10 +1,16 @@
 -- Push wake-ups, continued: what SDKs call. Contract: docs/design/core-contract.md, "Notifications".
 
--- The wake channel to LISTEN on for each queue, in request order (a queue may repeat), and
--- whether wake-ups are on for it now. Queues needn't exist yet. At most 1,000 names.
+-- The wake channel to LISTEN on for each queue, its stored shard's (600_notify.sql), in request
+-- order (a queue may repeat), and whether wake-ups are on for it now. Queues needn't exist yet: a
+-- name with no shard gets one now, the one a queue created now would get, and keeps it when the
+-- queue is created. New names are assigned in name order, whatever the request's: each
+-- assignment's row stays locked to the end of the call's transaction, and an assignment of the
+-- same name waits for it, so two calls at once that named new queues in opposite orders deadlocked
+-- (40P01). An application transaction that creates queues in another order can still meet a call,
+-- as it can meet another such transaction on ripresa.queues. At most 1,000 names.
 create function ripresa_v1.queue_channels(p_queues text[])
 returns table (queue text, channel text, enabled boolean)
-language plpgsql stable security definer
+language plpgsql volatile security definer
 set search_path = pg_catalog, ripresa, pg_temp
 as $$
 #variable_conflict use_column
@@ -17,8 +23,11 @@ begin
   for r in select u.name, u.ord from unnest(p_queues) with ordinality as u (name, ord) loop
     perform ripresa.check_name(format('queues[%s]', r.ord - 1), r.name);
   end loop;
+  for r in select u.name from unnest(p_queues) as u (name) order by u.name loop
+    perform ripresa.wake_assign(r.name);
+  end loop;
   return query
-    select u.name, ripresa.wake_channel(u.name), ripresa.notify_enabled(u.name, 'wake')
+    select u.name, 'ripresa_wake_' || ripresa.wake_shard(u.name)::text, ripresa.notify_enabled(u.name, 'wake')
     from unnest(p_queues) with ordinality as u (name, ord)
     order by u.ord;
 end $$;

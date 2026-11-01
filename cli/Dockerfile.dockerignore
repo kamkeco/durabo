@@ -1,0 +1,13 @@
+# The build context of cli/Dockerfile (built from the repository root): only what the build copies.
+*
+!cli/package.json
+!cli/package-lock.json
+!cli/tsconfig.json
+!cli/build.mjs
+!cli/src
+!sdk/typescript/package.json
+!sdk/typescript/package-lock.json
+!sdk/typescript/tsconfig.json
+!sdk/typescript/src
+!sql/ripresa
+!sql/migrations

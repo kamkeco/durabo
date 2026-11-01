@@ -44,7 +44,8 @@ end $$;
 
 -- A worker's claimable set, what its claims pass: a JSON array of at most 1,000
 -- {"queue", "capabilities"}, capabilities as claim takes them. One row per distinct
--- (queue, task, version), with the queue's shard.
+-- (queue, task, version), with the queue's stored shard (600_notify.sql); none for a queue name
+-- that has no shard, which no queue has ever had, as a claim skips an unknown queue.
 create function ripresa.wake_work(p_field text, p_value jsonb)
 returns table (shard int, queue text, task text, version int)
 language plpgsql stable
@@ -54,6 +55,7 @@ declare
   v_item jsonb;
   v_field text;
   v_queue text;
+  v_shard int;
   v_caps ripresa.capability[];
 begin
   if p_value is null or jsonb_typeof(p_value) <> 'array' or jsonb_array_length(p_value) > 1000 then
@@ -68,8 +70,10 @@ begin
     perform ripresa.check_options(v_field, v_item, array['queue', 'capabilities']);
     v_queue := ripresa.json_name(v_field || '.queue', v_item -> 'queue');
     v_caps := ripresa.parse_capabilities(v_field || '.capabilities', v_item -> 'capabilities');
-    return query
-      select distinct ripresa.wake_shard(v_queue), v_queue, c.task, c.version from unnest(v_caps) as c;
+    v_shard := ripresa.wake_shard(v_queue);
+    if v_shard is not null then
+      return query select distinct v_shard, v_queue, c.task, c.version from unnest(v_caps) as c;
+    end if;
   end loop;
 end $$;
 
@@ -321,10 +325,21 @@ begin
   end;
 end $$;
 
+-- wake_release and wake_handover commit with the session's synchronous_commit. Their commit isn't
+-- flushed all the same: it writes no WAL before its commit record (the NOTIFY takes an XID at
+-- commit, but neither it nor the advisory locks write WAL), and RecordTransactionCommit flushes
+-- only a commit that did (docs/design/wake-arming.md, section 3). But for section 3's exceptions,
+-- which do write WAL first and so flush under 'on': a read that prunes a page, and, with data
+-- checksums or wal_log_hints, a hint bit's first full-page image after a checkpoint. Round 4 set
+-- synchronous_commit off for their own transaction; review 4 found it changed nothing but those
+-- exceptions, so it's gone (round 5).
+
 -- Gives up the keys wake_arm gave this session: the arm of each of p_armed, then its handover;
 -- the cover of each of p_covered. Returns the channels it handed over; in autocommit they're
--- delivered when the call returns, after the unlocks. On an error every key passed is given up
--- all the same, and no handover is sent: the SDK repeats them with wake_handover.
+-- delivered when the call returns, after the unlocks. Once its arguments are valid, an error gives
+-- up every key passed all the same, and no handover is sent: the SDK repeats them with
+-- wake_handover. An argument it refuses (22023, from wake_shards_of, before any unlock) gives up
+-- nothing, so an SDK counts any failed release as losing its session (wake-arming.md, section 7).
 create function ripresa_v1.wake_release(p_armed text[], p_covered text[])
 returns setof text
 language plpgsql volatile security definer

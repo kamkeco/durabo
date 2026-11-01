@@ -1,15 +1,20 @@
 {
   "postgres_major": 17,
-  "engine_sql_hash": "82074442ee89b794",
+  "engine_sql_hash": "e161742984f87e33",
   "measured_on": "Apple M2, PostgreSQL 17.11 (Homebrew)",
   "numbers": {
-    "claim_buffers": 48,
-    "claim_buffers_growth": 1.1429,
+    "claim_buffers": 49,
+    "claim_buffers_growth": 1.1395,
     "claim_locked10_buffers": 160,
-    "enqueue_buffers": 20,
-    "enqueue_many_buffers_per_task": 11.19,
-    "tick_idle_buffers": 41,
-    "tick_idle_buffers_growth": 1.0,
-    "tick_promote_buffers_per_task": 13.681
+    "enqueue_buffers": 15,
+    "enqueue_new_queue_buffers": 40,
+    "enqueue_delayed_buffers": 11,
+    "enqueue_many_buffers_per_task": 11.15,
+    "heartbeat_buffers": 12,
+    "tick_idle_buffers": 72,
+    "tick_idle_buffers_growth": 1.0141,
+    "tick_promote_buffers_per_task": 14.9224,
+    "complete_buffers": 48,
+    "burst_fresh_keys_ratio": 1.0045
   }
 }

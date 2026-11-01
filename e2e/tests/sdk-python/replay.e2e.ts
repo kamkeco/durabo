@@ -6,7 +6,7 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, fxSummary, taskRow, taskState, waitForEffect } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '5', '--concurrency', '2', '--poll', '0.1'];
+const WORKER = ['--queues', 'flow', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
 
 interface CheckpointRow {
   readonly seq: number;
@@ -158,7 +158,8 @@ test.describe('python sdk: exact step failures', () => {
 });
 
 test.describe('python sdk: engine answers', () => {
-  test("a sleep the engine answers 'quarantined' stops the handler like any quarantine", { timeout: 60_000 }, async ({ db, fx, python }) => {
+  test("a sleep the engine answers 'quarantined' stops the handler like any quarantine", { timeout: 60_000 }, async ({ db, fx, python, invariants }) => {
+    invariants.optOut('stores a sleep checkpoint with a malformed wake time directly, to see it quarantined', ['I4']);
     const worker = await python.worker(WORKER);
     const id = await enqueue(db, 'flow', 'sleep_corrupt', { hold: 1.5 });
     await waitForEffect(fx, id, 'started');

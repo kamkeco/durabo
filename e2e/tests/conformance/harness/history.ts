@@ -11,7 +11,7 @@
 import type pg from 'pg';
 
 import { isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
-import { normalizeError, normalizeValue } from './trace.ts';
+import { aliasIds, normalizeError, normalizeValue } from './trace.ts';
 
 type Sql = pg.Client | pg.Pool;
 
@@ -78,9 +78,10 @@ export async function installTransitionLog(sql: Sql): Promise<void> {
 }
 
 /**
- * T12: every attempt is created `running`, and its outcome then changes once, to how it ended, and
- * never again (state-machine section 7). One transaction's changes count as one, as for task states.
- * Returns a line for each attempt that broke it.
+ * T12: every attempt is created `running`, once, and its outcome then changes once, to how it ended,
+ * and never again (state-machine section 7). One transaction's changes count as one, as for task
+ * states. An attempt row inserted again, after a delete the log doesn't see, is created more than
+ * once (review 3 N4). Returns a line for each attempt that broke it.
  */
 export async function attemptRewrites(sql: Sql, aliases: ReadonlyMap<string, string>): Promise<string[]> {
   const { rows } = await sql.query<{ task_id: string; epoch: string; from_outcome: string | null; to_outcome: string; xact: string }>(
@@ -96,8 +97,9 @@ export async function attemptRewrites(sql: Sql, aliases: ReadonlyMap<string, str
   }
   const out: string[] = [];
   for (const [key, list] of changes) {
-    const path = [list[0]!.from ?? 'created', ...list.map((c) => c.to)].join(' → ');
+    const path = [list[0]!.from ?? 'created', ...list.flatMap((c, i) => (i > 0 && c.from === null ? ['created', c.to] : [c.to]))].join(' → ');
     if (list[0]!.from === null && list[0]!.to !== 'running') out.push(`attempt created ${list[0]!.to}, not running (T12): ${key} went ${path}`);
+    else if (list.slice(1).some((c) => c.from === null)) out.push(`attempt created more than once (T12): ${key} went ${path}`);
     else if (list.some((c) => c.from !== null && c.from !== 'running' && c.from !== c.to)) out.push(`attempt outcome written more than once (T12): ${key} went ${path}`);
   }
   return out;
@@ -116,6 +118,7 @@ const TASK_FIELDS = ['state', 'epoch', 'failures', 'losses', 'cancel_requested',
 /** One task's normalized history; `null` when the task doesn't exist (never enqueued, or deleted). */
 export async function readHistory(
   sql: Sql, id: string | undefined, alias: string, effects: readonly Effect[], known: ReadonlySet<string>,
+  aliases: ReadonlyMap<string, string> = new Map(),
 ): Promise<JsonObject> {
   if (id === undefined) return obj([['state', 'never enqueued']]);
   const task = await sql.query<{ row: string }>('select to_jsonb(t)::text as row from ripresa.tasks as t where t.id = $1', [id]);
@@ -131,8 +134,14 @@ export async function readHistory(
   }
   const attempts = await sql.query<{ epoch: string; outcome: string; error: string | null }>(
     'select epoch::text, outcome, error::text from ripresa.attempts where task_id = $1 order by epoch', [id]);
-  const checkpoints = await sql.query<{ seq: number; kind: string; name: string; value: string; epoch: string }>(
-    'select seq, kind, name, value::text, epoch::text from ripresa.checkpoints where task_id = $1 order by seq', [id]);
+  const checkpoints = await sql.query<{ seq: number; kind: string; name: string; value: string; epoch: string; resolver: boolean }>(
+    "select seq, kind, name, value::text, epoch::text, to_jsonb(c) ->> 'written_by' = 'resolver' as resolver from ripresa.checkpoints as c where task_id = $1 order by seq", [id]);
+  // E06: what each resolved child wait recorded, and the messages no receive has taken yet.
+  const results = await sql.query<{ seq: number; idx: number; child: string; state: string; result: string | null; error: string | null }>(
+    `select seq, idx, child_id::text as child, state, result::text, error::text from ripresa.wait_results where task_id = $1 order by seq, idx`, [id])
+    .catch(() => ({ rows: [] }));
+  const mailbox = await sql.query<{ topic: string; payload: string }>(
+    'select topic, payload::text from ripresa.messages where task_id = $1 order by position', [id]).catch(() => ({ rows: [] }));
 
   const entries: Array<[string, Json | undefined]> = [];
   const row = task.rows[0] === undefined ? undefined : parseJson(task.rows[0].row);
@@ -143,6 +152,7 @@ export async function readHistory(
       if (!(field in row)) continue;
       let value: Json = row[field] ?? null;
       if (field === 'error') value = normalizeError(value, known);
+      if (field === 'result' || field === 'payload') value = aliasIds(value, aliases);
       if (field === 'cancel_requested' && value === false) continue;
       entries.push([field, value]);
     }
@@ -164,9 +174,22 @@ export async function readHistory(
     ['seq', new Num(String(c.seq))],
     ['kind', c.kind],
     ['name', c.name],
-    ['value', normalizeValue(c.kind, parseJson(c.value), known)],
+    ['value', aliasIds(normalizeValue(c.kind, parseJson(c.value), known), aliases)],
     ['attempt', new Num(c.epoch)],
+    // Written after the registering attempt ended, by a send, a child's final transition, tick or cancel (T2).
+    ['written_by', c.resolver ? 'resolver' : undefined],
   ]))]);
+  if (results.rows.length > 0) {
+    entries.push(['wait_results', results.rows.map((r) => obj([
+      ['seq', new Num(String(r.seq))],
+      ['idx', new Num(String(r.idx))],
+      ['child', aliases.get(r.child) ?? '<unknown task>'],
+      ['state', r.state],
+      ['result', r.result === null ? undefined : parseJson(r.result)],
+      ['error', r.error === null ? undefined : normalizeError(parseJson(r.error), known)],
+    ]))]);
+  }
+  if (mailbox.rows.length > 0) entries.push(['mailbox', mailbox.rows.map((m) => obj([['topic', m.topic], ['payload', parseJson(m.payload)]]))]);
   entries.push(['effects', effects
     .filter((e) => e.alias === alias)
     .map((e) => obj([['step', e.name], ['op', new Num(String(e.op))], ['attempt', new Num(String(e.attempt))]]))]);

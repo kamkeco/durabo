@@ -94,8 +94,10 @@ test.describe('forced interleavings of the wait lock protocol', () => {
           const places = (want.outcome === VALUE ? 1 : 0) + want.queued.length;
           expect(places).toBe(sendRow.status === 'finished' ? 0 : 1);
         }
-        // Once woken, the task replays the recorded outcome.
+        // Once woken, the task replays the recorded outcome, claimed at tick's time: one database
+        // clock, so the claim never starts before the run_at a timeout wrote (review 4 N1).
         if (t.state === 'ready') {
+          await e.setNow(LATER);
           const c = await e.claimOne();
           expect(await receive(e, c, 0, 'w', 'topic', 1_000)).toMatchObject({ status: 'exists', outcome: want.outcome });
         }

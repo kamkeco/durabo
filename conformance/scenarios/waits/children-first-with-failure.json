@@ -1,0 +1,43 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/children-first-with-failure",
+  "title": "a parent waiting for the first of its children is woken by the first to finish, a failure, with its index; finished, the parent has its other child cancelled",
+  "description": "Mode first resolves with the first child to be final and records that winner only (contract, Child workflows); a failure wins like a success. The parent then completes without waiting for the other child, and tick's cascade job cancels it, which is still scheduled (Ownership; T10: finishing a task without waiting cancels its open descendants).",
+  "guarantees": ["T6", "T9", "T10"],
+  "error_types": ["card_declined"],
+  "queues": { "q": {} },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "slow", "task": "good", "payload": null, "options": { "delay_ms": 3600000 } },
+      { "op": "spawn", "name": "fast", "task": "bad", "payload": null },
+      { "op": "wait", "name": "first", "children": ["slow", "fast"], "mode": "first" },
+      { "op": "complete", "echo": "steps" }
+    ],
+    "good": [{ "op": "complete", "result": "unreached" }],
+    "bad": [{ "op": "fail", "error": { "type": "card_declined", "message": "declined" }, "retryable": false }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1/fast", "state": "failed" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1/slow", "state": "cancelled" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 2,
+      "attempts": ["waiting", "succeeded"],
+      "result": {
+        "slow": { "task_id": "t1/slow", "created": true },
+        "fast": { "task_id": "t1/fast", "created": true },
+        "first": { "outcome": "value", "index": 1, "child": { "state": "failed", "error": { "type": "card_declined", "message": "declined" } } }
+      }
+    },
+    "t1/fast": { "state": "failed" },
+    "t1/slow": { "state": "cancelled", "attempts": [] }
+  }
+}

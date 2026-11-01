@@ -75,7 +75,9 @@ test.describe('checkpoints', () => {
 
   test('a corrupt stored sleep quarantines its task with the reason, rather than raising or waking it at a wrong time', async ({
     db,
+    invariants,
   }) => {
+    invariants.optOut('stores corrupt sleep checkpoints directly, to see them quarantined', ['I2', 'I4']);
     const e = await Engine.open(db);
     const corrupt: unknown[] = [
       {},
@@ -143,7 +145,9 @@ test.describe('checkpoints', () => {
 
   test("put_checkpoint checks what's stored before returning it: a corrupt checkpoint quarantines the task, on the exists and conflict paths", async ({
     db,
+    invariants,
   }) => {
+    invariants.optOut('stores corrupt checkpoints directly, to see them quarantined', ['I2', 'I4', 'I8']);
     const e = await Engine.open(db);
     /** A task whose seq 0 holds this checkpoint, as a bug or a manual edit could leave it. */
     const claimedWith = async (kind: string, name: string, value: unknown) => {

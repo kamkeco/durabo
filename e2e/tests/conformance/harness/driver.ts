@@ -22,6 +22,8 @@ export type HoldPolicy = (runner: RunnerProcess, event: RunnerEvent) => 'hold' |
 
 export class RunnerProcess {
   readonly events: RunnerEvent[] = [];
+  /** When the suite read each event, `Date.now()`, index for index with `events` (review 3 N2: calls sent after handler_done). */
+  readonly arrivals: number[] = [];
   /** Kill points the runner is stopped at, waiting for `continue`. */
   readonly held = new Map<number, RunnerEvent>();
   readonly #undecided: RunnerEvent[] = [];
@@ -132,6 +134,7 @@ export class RunnerProcess {
       }
       if (typeof event.event !== 'string') continue;
       this.events.push(event);
+      this.arrivals.push(Date.now());
       if (event.event === 'kill_point') this.#decide(event);
       for (const listener of [...this.#listeners]) listener();
     }

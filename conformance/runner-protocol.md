@@ -16,6 +16,7 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 | `start` | `protocol` (1), `database_url`, `worker`, `handlers` | `ready`, or `fatal` and exit |
 | `enqueue` | `id`, `queue`, `task`, `payload`, `options`, `transaction` | `enqueued` or `rejected`, with the same `id` |
 | `cancel` | `id`, `task_id` | `cancel_result` with the same `id` |
+| `send` | `id`, `target`, `topic`, `payload` | `sent` or `rejected`, with the same `id` |
 | `continue` | `id` of a kill point | nothing: the runner goes on from that kill point |
 | `stop` | `id` | `stopped` with the same `id`, then exit with code 0 |
 
@@ -37,6 +38,8 @@ With **`transaction`** (`commit` or `rollback`), the runner plays an application
 
 **`cancel`** goes through the SDK's producer API: `{"event": "cancel_result", "id", "status"}` with the engine's status.
 
+**`send`** (E06) goes through the SDK's producer send: `target` is `{"task_id"}` or `{"queue", "idempotency_key"}`, `payload` is tagged. Answer `{"event": "sent", "id", "task_id", "delivery"}` with the delivery the engine answered (`delivered`, `queued`, `finished`, `not_found`), or `{"event": "rejected", "id", "error": "task_bound", "bound": "messages", "message"}` when the target is at its bound (RP003; the contract's SDK rules 8 and 12).
+
 **`stop`** is a graceful shutdown (contract section 6, step 8): stop claiming, give running handlers `shutdown_grace_ms`, release what is still running, close the connections, answer `{"event": "stopped", "id"}` and exit 0.
 
 ## Events (runner → suite)
@@ -46,15 +49,15 @@ With **`transaction`** (`commit` or `rollback`), the runner plays an application
 | `ready` | `runner`, `protocol`, `supports` | after `start` |
 | `kill_point` | `id`, `point`, `task_id`, `attempt`, `op`, `name` | at every kill point; then wait for `continue` |
 | `effect` | `task_id`, `attempt`, `op`, `name` | a step's body ran: the stand-in for an external side effect |
-| `op_rejected` | `task_id`, `attempt`, `op`, `error`, `message` | an instruction marked `rejected` was refused, as it should be |
+| `op_rejected` | `task_id`, `attempt`, `op`, `error`, `message`, `bound` | an instruction marked `rejected` was refused, as it should be; `bound` (`children` or `messages`) for `task_bound` |
 | `op_accepted` | `task_id`, `attempt`, `op` | an instruction marked `rejected` was accepted: a conformance failure |
 | `handler_done` | `task_id`, `attempt`, `outcome` | an attempt ended: the runner sends nothing more for it |
 | `enqueued`, `rejected`, `cancel_result`, `stopped` | `id`, ... | answers to commands |
 | `fatal` | `message` | the runner can't go on |
 
-`attempt` is the claim's epoch. `op` is the instruction's index in its handler's list (from 0), not the durable sequence number. `handler_done`'s `outcome` is one of `completed`, `failed`, `suspended`, `lease_lost`, `cancelled`, `released`, `quarantined` and `aborted` (the runner itself failed).
+`attempt` is the claim's epoch. `op` is the instruction's index in its handler's list (from 0), not the durable sequence number. `handler_done`'s `outcome` is one of `completed`, `failed`, `suspended` (a sleep or an E06 wait), `lease_lost`, `cancelled`, `released`, `quarantined`, `continued` (`continue_as_new`) and `aborted` (the runner itself failed).
 
-Report `handler_done` exactly once for **every attempt a claim hands the runner**, a task given back without running included (`released`), and only once every call of the attempt has been answered or abandoned (the observer's `attempt_ended`). The suite relies on it: when a script is over, it waits until each live runner has reported `handler_done` for every attempt it started, then stops the runner and waits for it to exit, and only then reads the record (review N1; scenario-format.md, "Script"). An attempt with no `handler_done` fails the scenario, and so does a call the runner sends for an attempt after the answer that ended it.
+Report `handler_done` exactly once for **every attempt a claim hands the runner**, a task given back without running included (`released`), and only once every call of the attempt has been answered or abandoned (the observer's `attempt_ended`). The suite relies on it: when a script is over, it waits until each live runner has reported `handler_done` for every attempt it started, then stops the runner and waits for it to exit, and only then reads the record (review N1; scenario-format.md, "Script"). An attempt with no `handler_done` fails the scenario, and so does a call the runner sends for an attempt after the answer that ended it, or after it reported the attempt's `handler_done` (renewals excepted; review 3 N2: the suite keeps a runner up 1.5 s past its last `handler_done`, but a call made after the runner exits is never seen, so report `handler_done` only when nothing more can be sent).
 
 ## Connections
 

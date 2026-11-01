@@ -1,0 +1,215 @@
+// `ripresa doctor` against a seeded broken setup for each check that a test database can have:
+// each problem is found, with its own fix, never with a stack trace. Not seeded: a PostgreSQL
+// version outside 15 to 18 (the suite runs on 15 to 18 only, where the check must say ok).
+
+import { ADMIN_URL, POOLER_URL } from '../../fixtures/db.ts';
+import { expect, test } from '../../fixtures/index.ts';
+import type { Processes, TestDb } from '../../fixtures/index.ts';
+import { T0 } from '../claims/helpers.ts';
+import { quoteIdent, withScratch } from '../security/helpers.ts';
+import { claim, cli, enqueue, json, stackTraceIn, WORKER_ID, withLoginRoles } from './helpers.ts';
+import { startTransactionPooler } from './pooler.ts';
+
+interface Check {
+  check: string;
+  status: 'ok' | 'warn' | 'problem' | 'skip';
+  summary: string;
+  details: string[];
+  fix?: string;
+}
+
+interface Report {
+  checks: Check[];
+  problems: number;
+  warnings: number;
+}
+
+/** doctor --json, its exit code, and its human rendering, which must agree. */
+async function doctor(procs: Processes, url: string, env: Record<string, string> = {}): Promise<{ code: number | null; report: Report; by: Record<string, Check>; text: string }> {
+  const run = await cli(procs, null, ['doctor', '--json'], { url, env });
+  const human = await cli(procs, null, ['doctor'], { url, env });
+  for (const r of [run, human]) expect(stackTraceIn(r.stdout + r.stderr), r.stdout + r.stderr).toBeNull();
+  const report = json<Report>(run);
+  expect(human.code).toBe(run.code);
+  for (const c of report.checks.filter((x) => x.status === 'problem')) {
+    expect(c.fix, c.check).toEqual(expect.any(String));
+    expect(human.stdout).toMatch(new RegExp(`^PROBLEM\\s+${c.check}\\s`, 'm'));
+  }
+  expect(run.code).toBe(report.problems > 0 ? 1 : 0);
+  return { code: run.code, report, by: Object.fromEntries(report.checks.map((c) => [c.check, c])), text: human.stdout };
+}
+
+const statuses = (by: Record<string, Check>) => Object.fromEntries(Object.entries(by).map(([k, v]) => [k, v.status]));
+
+test('a healthy engine: every check ok, the superuser connection a warning', async ({ db, procs }) => {
+  const { code, by, text } = await doctor(procs, db.directUrl);
+  expect(code).toBe(0);
+  expect(statuses(by)).toEqual({
+    postgres: 'ok', engine: 'ok', privileges: 'warn', listen: 'ok', pooler: 'ok', tick: 'ok', quarantine: 'ok', versions: 'ok', retention: 'ok',
+  });
+  expect(by.postgres?.summary).toMatch(/^PostgreSQL 1[5-8]\.\S* .*\(15 to 18 supported\)$/);
+  expect(by.engine?.summary).toMatch(/^installed, protocols 1 to 1 \(this CLI speaks 1\)/);
+  expect(text).toMatch(/\nno problems, 1 warning\n?$/);
+});
+
+test('no engine, a partial one, and one of another protocol are each found, with a fix', async ({ db, procs }) => {
+  await withScratch(async (scratch) => {
+    const empty = await doctor(procs, scratch.directUrl);
+    expect(empty.by.engine).toMatchObject({ status: 'problem', summary: 'no Ripresa engine in this database', fix: expect.stringContaining('ripresa migrate') });
+    expect(statuses(empty.by)).toMatchObject({ tick: 'skip', quarantine: 'skip', versions: 'skip', retention: 'skip' });
+  });
+  await db.query('drop function ripresa_v1.ready_versions(integer, integer, jsonb)');
+  const partial = await doctor(procs, db.directUrl);
+  expect(partial.by.engine).toMatchObject({ status: 'problem', summary: expect.stringContaining('lacks functions this CLI and the SDKs call: ripresa_v1.ready_versions') });
+  expect(partial.code).toBe(1);
+  await db.query(`create or replace function ripresa_v1.protocol_range() returns table (min int, max int)
+                  language sql stable security definer set search_path = pg_catalog, ripresa, pg_temp as $$ select 2, 2 $$`);
+  const other = await doctor(procs, db.directUrl);
+  expect(other.by.engine).toMatchObject({ status: 'problem', summary: expect.stringContaining('this installation speaks protocols 2 to 2, not 1'), fix: expect.stringContaining('release') });
+  await db.query('drop schema ripresa_v1 cascade');
+  expect((await doctor(procs, db.directUrl)).by.engine).toMatchObject({ status: 'problem', summary: expect.stringContaining('only one of the ripresa and ripresa_v1 schemas') });
+});
+
+test('the connecting role against the role map: unmapped, drifted, producer only, observer', async ({ db, procs }) => {
+  await withLoginRoles(db, { nobody: [], drift: ['observer'], app: ['producer'], watcher: ['observer'] }, async (urls, roles) => {
+    const nobody = await doctor(procs, urls.nobody as string);
+    expect(nobody.by.privileges).toMatchObject({
+      status: 'problem', summary: `role ${roles.nobody} can use nothing in ripresa_v1: it isn't mapped to any Ripresa role`,
+      fix: expect.stringContaining(`configure_grants('{"observer": ["${roles.nobody}"]}')`),
+    });
+    expect(statuses(nobody.by)).toMatchObject({ engine: 'skip', tick: 'skip', quarantine: 'skip' });
+
+    await db.query(`revoke execute on function ripresa_v1.list_tasks(text, text, text, jsonb, integer) from "${roles.drift}"`);
+    const drift = await doctor(procs, urls.drift as string);
+    expect(drift.by.privileges).toMatchObject({
+      status: 'problem', summary: `role ${roles.drift} lacks 1 function(s) its Ripresa roles give it`,
+      details: ['mapped to: observer', 'observer: ripresa_v1.list_tasks(text,text,text,jsonb,integer)'],
+      fix: expect.stringContaining("configure_grants('{}')"),
+    });
+
+    const app = await doctor(procs, urls.app as string);
+    expect(app.by.privileges).toMatchObject({ status: 'warn', summary: expect.stringContaining('need observer or administrator') });
+    expect(app.by.quarantine?.status).toBe('skip');
+
+    const watcher = await doctor(procs, urls.watcher as string);
+    expect(watcher.by.privileges).toMatchObject({ status: 'ok', details: ['mapped to: observer', expect.stringContaining('need administrator')] });
+    expect(statuses(watcher.by)).toMatchObject({ engine: 'ok', tick: 'ok', quarantine: 'ok', versions: 'ok', retention: 'ok' });
+    expect(watcher.code).toBe(0);
+  });
+});
+
+test('a mapped role dropped before configure_grants forgets it: every caller\'s own answer stays right, and the owner is told to re-run configure_grants', async ({ db, procs }) => {
+  // CLI review 1, F8: the mapping keeps a dropped role's name until configure_grants runs again.
+  await withLoginRoles(db, { watcher: ['observer'], gone: ['observer'] }, async (urls, roles) => {
+    await db.query(`drop owned by ${quoteIdent(roles.gone as string)}`);
+    await db.query(`drop role ${quoteIdent(roles.gone as string)}`);
+    const watcher = await doctor(procs, urls.watcher as string);
+    expect(watcher.by.privileges).toMatchObject({ status: 'ok', details: ['mapped to: observer', expect.stringContaining('need administrator')] });
+    expect(watcher.code).toBe(0);
+
+    // db.directUrl is a superuser's, which can read the mapping as the owner can.
+    const owner = await doctor(procs, db.directUrl);
+    expect(owner.by.privileges).toMatchObject({
+      status: 'problem', summary: `the role mapping names a role that no longer exists: ${roles.gone}`,
+      details: [`observer: ${roles.gone} (dropped)`, expect.stringContaining('which can call everything')],
+      fix: expect.stringContaining("configure_grants('{}'), which forgets dropped roles"),
+    });
+    expect(owner.code).toBe(1);
+    await db.query("select * from ripresa_v1.configure_grants('{}')");
+    expect((await doctor(procs, db.directUrl)).by.privileges?.status).toBe('warn');
+  });
+});
+
+/** A session on the database's virtual clock. */
+async function at(db: TestDb, instant: string) {
+  const s = await db.session();
+  await s.query("select set_config('ripresa.fake_now', $1, false)", [instant]);
+  return s;
+}
+
+test('tick not being called: its jobs fall behind, and doctor says by how much', async ({ db, procs }) => {
+  const s = await at(db, T0);
+  await s.query(`select ripresa_v1.enqueue('q', 'job', '{}', '{"delay_ms": 60000}')`);
+  const late = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:00Z' });
+  expect(late.by.tick).toMatchObject({
+    status: 'problem', summary: "tick isn't being called, or not often enough: its promote job is 9 min behind",
+    details: [expect.stringMatching(/^promote: scheduled task \S+, due 2030-01-01 00:01:00Z, 9 min ago$/)],
+    fix: expect.stringContaining('ripresa_v1.tick()'),
+  });
+  // A once-a-minute cron leaves its jobs up to a minute behind: unhealthy, since the contract says to
+  // call tick at least once a second, and the fix says so (decided after CLI review 1).
+  const cron = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:01:45Z' });
+  expect(cron.by.tick).toMatchObject({
+    status: 'problem', summary: expect.stringContaining('its promote job is 45 s behind'),
+    fix: expect.stringContaining("the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn't enough"),
+  });
+  // On time, the same task is no problem.
+  expect((await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:01:10Z' })).by.tick?.status).toBe('ok');
+});
+
+test('quarantined tasks, ready versions no live worker serves, and retention, each with a fix', async ({ db, procs }) => {
+  const [poisoned] = await enqueue(db, 'q', 'job', 1);
+  const [lease] = await claim(db, 'q', 'job', 1);
+  await db.query(`select ripresa_v1.quarantine($1, $2, $3, '{"type": "undecodable_checkpoint", "message": "bad"}')`, [lease?.task_id, lease?.epoch, lease?.lease_token]);
+  await db.query(`select ripresa_v1.register_worker($1, '{"queues": ["q"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
+  await enqueue(db, 'q', 'job', 2, { handler_version: 2 });
+  await db.query(`select * from ripresa_v1.put_queue('fleeting', '{"retention_ms": 0}')`);
+  const r = await doctor(procs, db.directUrl);
+  expect(r.by.quarantine).toMatchObject({
+    status: 'problem', summary: '1 quarantined task(s): an operator must look at them',
+    details: [`task ${poisoned} (job@1 in q): ripresa tasks show ${poisoned}`], fix: expect.stringContaining('ripresa tasks resume <id>'),
+  });
+  expect(r.by.versions).toMatchObject({
+    status: 'problem', summary: '1 version(s) have ready tasks and no live worker to claim them',
+    details: [expect.stringMatching(/^queue q: job@2, 2 ready since /)], fix: expect.stringContaining('ripresa workers'),
+  });
+  expect(r.by.retention).toMatchObject({ status: 'warn', summary: expect.stringContaining('fleeting deletes finished tasks at once') });
+  // The worker serving version 1 goes quiet: then version 1 has no live worker either... once
+  // there are ready tasks of it.
+  await enqueue(db, 'q', 'job', 1);
+  await db.query("update ripresa.workers set last_seen_at = now() - interval '5 minutes'");
+  expect((await doctor(procs, db.directUrl)).by.versions?.details).toEqual([expect.stringContaining('job@1'), expect.stringContaining('job@2')]);
+});
+
+test('retention falling behind: finished tasks outlive their queue\'s retention', async ({ db, procs }) => {
+  const s = await at(db, T0);
+  await s.query(`select ripresa_v1.enqueue('q', 'job', '{}', '{}')`);
+  const { rows } = await s.query<{ task_id: string; epoch: string; lease_token: string }>(
+    `select task_id, epoch, lease_token from ripresa_v1.claim($1, 'q', '[{"task": "job", "version": 1}]', 1, 30000)`, [WORKER_ID]);
+  await s.query("select ripresa_v1.complete($1, $2, $3, '{}')", [rows[0]?.task_id, rows[0]?.epoch, rows[0]?.lease_token]);
+  // Seven days of retention, and eight days later.
+  const r = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-09T00:00:00Z' });
+  expect(r.by.retention).toMatchObject({
+    status: 'problem', summary: "retention is 24 h behind: finished tasks outlive their queue's retention", fix: expect.stringContaining('tick runs retention'),
+  });
+  expect(r.by.retention?.details[0]).toMatch(/^oldest past retention: task \S+ of queue q, due 2030-01-08 00:00:00Z$/);
+});
+
+test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows, whether the pooler hands out server connections in turn or LIFO', async ({ db, procs }) => {
+  // In turn, one connection's transactions move between server processes. LIFO, PgBouncer's
+  // default, gives a client alone on the pooler the server connection it just used, which hides
+  // that (CLI review 1, F1); doctor's two connections then share it.
+  const signs = {
+    turn: [/^how: the server process changed between transactions on one connection/, /^how: a session setting didn't survive into the next transaction/],
+    lifo: [/^how: one server process served both of doctor's connections/, /^how: a session setting made on one of doctor's connections was seen on the other/],
+  };
+  for (const mode of ['turn', 'lifo'] as const) {
+    const pooler = await startTransactionPooler(ADMIN_URL, 2, mode);
+    try {
+      const r = await doctor(procs, pooler.url(db.name));
+      expect(r.by.listen, mode).toMatchObject({ status: 'problem', summary: expect.stringContaining('never arrived'), fix: expect.stringContaining('session-mode pool') });
+      expect(r.by.pooler, mode).toMatchObject({ status: 'problem', summary: 'a transaction-pooling pooler sits between this client and PostgreSQL', fix: expect.stringContaining('pool_mode = session') });
+      expect(r.by.pooler?.details, mode).toEqual(expect.arrayContaining(signs[mode].map((re) => expect.stringMatching(re))));
+      if (mode === 'lifo') expect(r.by.pooler?.details.filter((d) => signs.turn.some((re) => re.test(d))), 'LIFO hides the one-connection signs').toEqual([]);
+      expect(pooler.stats.transactions).toBeGreaterThan(10);
+    } finally {
+      await pooler.close();
+    }
+  }
+  // A run whose processes go through a real pooler (CI's PgBouncer job): db.url is its URL.
+  if (POOLER_URL !== undefined) {
+    const r = await doctor(procs, db.url);
+    expect(r.by.listen?.status).toBe('problem');
+    expect(['problem', 'warn']).toContain(r.by.pooler?.status);
+  }
+});

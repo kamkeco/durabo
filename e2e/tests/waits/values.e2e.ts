@@ -4,7 +4,7 @@
 
 import { expect, test } from '../../fixtures/index.ts';
 import { Engine, sqlError } from '../engine/helpers.ts';
-import { checkpointAt, childWaitAt, receive, send, sendDurable, spawn, waitResults, waitTasks } from './helpers.ts';
+import { checkpointAt, childWaitAt, deleteTask, receive, send, sendDurable, spawn, waitResults, waitTasks } from './helpers.ts';
 
 const CAPS = [
   { task: 'parent', version: 1 },
@@ -62,7 +62,7 @@ test.describe('stored values of waits and child workflows', () => {
     expect((await waitResults(e, root, 2))[0]).toMatchObject({ task_id: a, state: 'succeeded', result: big });
     // A later wait on a child deleted after the parent recorded it uses the record.
     const p2 = ready.find((c) => c.task_id === root)!;
-    await e.query('delete from ripresa.tasks where id = $1', [b]);
+    await deleteTask(e, b);
     expect(await e.query('select 1 from ripresa.tasks where id = $1', [b])).toEqual([]);
     expect(await waitTasks(e, p2, 3, 'first', [b], 'first')).toMatchObject({ status: 'resolved' });
     expect(await childWaitAt(e, root, 3)).toEqual({ outcome: 'value', value: { index: 0, task_id: b, state: 'succeeded', result: big, error: null } });
@@ -112,7 +112,8 @@ test.describe('stored values of waits and child workflows', () => {
     expect((await spawn(e, p, 3, 's3', 'child', {})).status).toBe('stored');
   });
 
-  test('a replay that finds a corrupt engine checkpoint quarantines the task instead of failing on a cast', async ({ db }) => {
+  test('a replay that finds a corrupt engine checkpoint quarantines the task instead of failing on a cast', async ({ db, invariants }) => {
+    invariants.optOut('stores corrupt engine checkpoints directly, to see replays quarantine them', ['I2', 'I3']);
     const e = await Engine.open(db);
     const forged: Array<[string, string, unknown, string]> = [
       ['spawn', 's', { task_id: 'not-a-uuid', created: true }, 'select * from ripresa_v1.spawn($1, $2, $3, 0, $4, \'child\', \'{}\')'],
@@ -138,7 +139,8 @@ test.describe('stored values of waits and child workflows', () => {
     }
   });
 
-  test('a replay checks the whole stored envelope, typed counts and the recorded rows, and quarantines what fails', async ({ db }) => {
+  test('a replay checks the whole stored envelope, typed counts and the recorded rows, and quarantines what fails', async ({ db, invariants }) => {
+    invariants.optOut('stores corrupt engine checkpoints and records directly, to see replays quarantine them', ['I2', 'I3', 'I8']);
     const e = await Engine.open(db);
     const kid = '00000000-0000-4000-8000-000000000000';
     const receiveSql = "select * from ripresa_v1.receive($1, $2, $3, 0, $4, 't')";
@@ -196,7 +198,8 @@ test.describe('stored values of waits and child workflows', () => {
     }
   });
 
-  test("whichever call meets a stored checkpoint checks it against its own kind's schema, the engine's calls and E06's alike", async ({ db }) => {
+  test("whichever call meets a stored checkpoint checks it against its own kind's schema, the engine's calls and E06's alike", async ({ db, invariants }) => {
+    invariants.optOut('stores corrupt engine checkpoints directly, to see each call quarantine them', ['I2', 'I4', 'I8']);
     const e = await Engine.open(db);
     // [the stored kind and value, the call at its seq, what the call answers]
     const cases: Array<[string, unknown, string, string]> = [

@@ -1,7 +1,7 @@
 // The invariants of docs/spec/invariants.md that a SQL query can check on one snapshot, written for
-// the workbench's `invariants` fixture (e2e/support/invariants.ts). This file is a drop-in
-// replacement for e2e/support/invariant-catalog.ts, which on main still exports an empty list:
-// copying it there, with every branch's suite passing, is an integration step not yet taken.
+// the workbench's `invariants` fixture (e2e/support/invariants.ts). This file is the one source of
+// truth: e2e/support/invariant-catalog.ts re-exports it, and the fixture checks every test's
+// database against it at teardown (a test that corrupts data on purpose opts out, saying why).
 //
 // Each query returns the violating rows, so no rows means the invariant holds, and none raises on
 // stored data, however corrupt: a malformed value is a violation row. Table and column names are
@@ -10,10 +10,11 @@
 //   - checks that need the workbench's own records (I2 immutability, I6, I1's call log);
 //   - checks that compare with the checking session's clock (a `ready` task's run_at), which give
 //     false alarms when the scenario runs on virtual time (ripresa.fake_now) and the checker doesn't;
-//   - I7, whose tables E09 hasn't designed yet.
-// I2r, I3 and I8w are E06's, provisional: written against ws/waits (2dbd74f), skipped (requires) on
-// an engine without its tables. Columns that only a later engine has (written_by, reset_epoch) are
-// read through to_jsonb, so every query also runs on the core engine.
+//   - I7's checks that hold only while no limit was set after the running tasks' claims, or only
+//     between a free and the next claim (invariants.md, I7);
+// I2r, I3 and I8w are E06's, checked against main's E06 (merged in 7e510b7), and skipped (requires)
+// on an engine without its tables. Columns that only a later engine has (written_by, reset_epoch,
+// E17's expire_at) are read through to_jsonb, so every query also runs on the core engine.
 // Timestamp comparisons (I2, I4) compare ripresa.fence_now() samples taken under each task's row
 // lock, so they hold on a database clock that doesn't run backwards, with every session of a
 // scenario on the same clock; a backward jump can make them report rows that were written correctly.
@@ -22,7 +23,7 @@
 //
 // Keep this file and the SQL in docs/spec/invariants.md in step: the ids and queries are the same.
 
-import type { Invariant } from './invariants.ts';
+import type { Invariant } from '../../e2e/support/invariants.ts';
 
 const spec = 'docs/spec/invariants.md';
 
@@ -67,7 +68,7 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
-    // E06, provisional: needs ripresa.waits, which holds a wait exactly while it is open. A partial
+    // E06: needs ripresa.waits, which holds a wait exactly while it is open. A partial
     // check: once a wait resolves, its registration's seq and name are kept nowhere but the row
     // itself, so this can't confirm the row sits at the registered seq under the registered name.
     // What it checks: a wait kind, written for the attempt of its epoch, which ended waiting on the
@@ -96,9 +97,13 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i2--checkpoints-are-fenced-or-resolve-one-registered-wait`,
   },
   {
-    // A sleep's wake time is read with jsonpath's datetime() in silent mode, which yields nothing
-    // for a malformed value instead of raising (PostgreSQL 13 and later, so 15 too): checks 2 and 3
-    // compare only well-formed values, and check 4 reports every malformed one as a violation.
+    // Checks 2 to 4 read a sleep's wake time with one expression, which yields NULL for a malformed
+    // value and never raises: it accepts the engine's reader's form (ripresa.json_timestamp: ISO 8601
+    // with a T or a space, Z or an offset) and checks each field's range before the cast. PostgreSQL's
+    // 24:00 and leap-second extensions, which the engine never writes, count as malformed. Not
+    // jsonpath's datetime(): before PostgreSQL 17 it doesn't read the engine's form, so on 15 and 16
+    // every stored sleep read as malformed and checks 2 and 3 compared nothing. Checks 2 and 3 compare
+    // only well-formed values, and check 4 reports every malformed one as a violation.
     // Check 1 is sound with a claim that samples started_at after its row lock, as main's has since
     // the hot path merged; the engine core's earlier claim used the statement's start (invariants.md I4).
     // Check 2 looks only at checkpoints of later attempts: durable calls made beside a sleep may
@@ -112,24 +117,45 @@ export const INVARIANTS: readonly Invariant[] = [
          JOIN ripresa.attempts a ON a.task_id = t.id AND a.epoch = t.epoch
         WHERE t.state = 'running' AND a.started_at < t.run_at`,
       `SELECT s.task_id, s.seq AS sleep_seq, s.epoch AS sleep_epoch, c.seq, c.epoch, c.created_at, s.wake_at
-         FROM (SELECT task_id, seq, epoch, (jsonb_path_query_first(value,
-                 'strict $.wake_at.datetime() ? (@.type() == "timestamp with time zone")', '{}', true)
-                 #>> '{}')::timestamptz AS wake_at
+         FROM (SELECT task_id, seq, epoch, (SELECT CASE
+                             WHEN r.m IS NULL THEN NULL
+                             WHEN r.m[1]::int < 1 OR r.m[2]::int NOT BETWEEN 1 AND 12 THEN NULL
+                             WHEN r.m[3]::int NOT BETWEEN 1
+                                  AND extract(day FROM make_date(r.m[1]::int, r.m[2]::int, 1) + interval '1 month' - interval '1 day') THEN NULL
+                             WHEN r.m[4]::int > 23 OR r.m[5]::int > 59 OR coalesce(r.m[6]::int, 0) > 59
+                                  OR coalesce(r.m[7]::int, 0) > 15 OR coalesce(r.m[8]::int, 0) > 59 THEN NULL
+                             ELSE (value ->> 'wake_at')::timestamptz END
+                        FROM regexp_match(CASE WHEN jsonb_typeof(value -> 'wake_at') = 'string' THEN value ->> 'wake_at' END,
+                               '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
                  FROM ripresa.checkpoints WHERE kind = 'sleep') s
          JOIN ripresa.checkpoints c ON c.task_id = s.task_id AND c.seq > s.seq AND c.epoch > s.epoch
         WHERE c.created_at < s.wake_at
           AND NOT EXISTS (SELECT 1 FROM ripresa.audit r WHERE r.task_id = s.task_id AND r.action = 'resume')`,
       `SELECT s.task_id, s.seq AS sleep_seq, t.finished_at, s.wake_at
-         FROM (SELECT task_id, seq, (jsonb_path_query_first(value,
-                 'strict $.wake_at.datetime() ? (@.type() == "timestamp with time zone")', '{}', true)
-                 #>> '{}')::timestamptz AS wake_at
+         FROM (SELECT task_id, seq, (SELECT CASE
+                             WHEN r.m IS NULL THEN NULL
+                             WHEN r.m[1]::int < 1 OR r.m[2]::int NOT BETWEEN 1 AND 12 THEN NULL
+                             WHEN r.m[3]::int NOT BETWEEN 1
+                                  AND extract(day FROM make_date(r.m[1]::int, r.m[2]::int, 1) + interval '1 month' - interval '1 day') THEN NULL
+                             WHEN r.m[4]::int > 23 OR r.m[5]::int > 59 OR coalesce(r.m[6]::int, 0) > 59
+                                  OR coalesce(r.m[7]::int, 0) > 15 OR coalesce(r.m[8]::int, 0) > 59 THEN NULL
+                             ELSE (value ->> 'wake_at')::timestamptz END
+                        FROM regexp_match(CASE WHEN jsonb_typeof(value -> 'wake_at') = 'string' THEN value ->> 'wake_at' END,
+                               '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
                  FROM ripresa.checkpoints WHERE kind = 'sleep') s
          JOIN ripresa.tasks t ON t.id = s.task_id
         WHERE t.state = 'succeeded' AND t.finished_at < s.wake_at`,
       `SELECT s.task_id, s.seq, s.value
-         FROM (SELECT task_id, seq, value, (jsonb_path_query_first(value,
-                 'strict $.wake_at.datetime() ? (@.type() == "timestamp with time zone")', '{}', true)
-                 #>> '{}')::timestamptz AS wake_at
+         FROM (SELECT task_id, seq, value, (SELECT CASE
+                             WHEN r.m IS NULL THEN NULL
+                             WHEN r.m[1]::int < 1 OR r.m[2]::int NOT BETWEEN 1 AND 12 THEN NULL
+                             WHEN r.m[3]::int NOT BETWEEN 1
+                                  AND extract(day FROM make_date(r.m[1]::int, r.m[2]::int, 1) + interval '1 month' - interval '1 day') THEN NULL
+                             WHEN r.m[4]::int > 23 OR r.m[5]::int > 59 OR coalesce(r.m[6]::int, 0) > 59
+                                  OR coalesce(r.m[7]::int, 0) > 15 OR coalesce(r.m[8]::int, 0) > 59 THEN NULL
+                             ELSE (value ->> 'wake_at')::timestamptz END
+                        FROM regexp_match(CASE WHEN jsonb_typeof(value -> 'wake_at') = 'string' THEN value ->> 'wake_at' END,
+                               '^([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt ]([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:[.][0-9]{1,9})?)?(?:[Zz]|[+-]([0-9]{2})(?::?([0-9]{2}))?)$') AS r(m)) AS wake_at
                  FROM ripresa.checkpoints WHERE kind = 'sleep') s
         WHERE s.wake_at IS NULL
            OR CASE WHEN jsonb_typeof(s.value) = 'object' THEN s.value - 'wake_at' <> '{}'::jsonb ELSE true END
@@ -150,6 +176,9 @@ export const INVARIANTS: readonly Invariant[] = [
       // Today: failures = the failed and lost attempts since the last continue_as_new (E06: its
       // attempt ends succeeded, records the operation continue_as_new, and resets failures), less
       // the counts that the resumes since then cleared (each resume's audit row records its count).
+      // A lease reaped after a cancellation request isn't charged (contract section 2, expire: the
+      // reaper ends the task cancelled), so a cancelled task's last attempt, lost with its request
+      // still set, isn't counted.
       // Audit rows carry the statement's time, not a post-lock sample, so which resumes came after
       // the continue_as_new isn't derived from time: a resume row that records the task's epoch is
       // placed by it; without one, the count is checked against the range every placement allows
@@ -165,7 +194,9 @@ export const INVARIANTS: readonly Invariant[] = [
                  FROM ripresa.tasks x) t
         CROSS JOIN LATERAL (
           SELECT (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                    AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)) AS counted,
+                    AND a.outcome IN ('failed', 'lost') AND a.epoch > coalesce(t.cut, 0)
+                    AND NOT (a.outcome = 'lost' AND a.epoch = t.epoch AND t.state = 'cancelled'
+                             AND t.cancel_requested)) AS counted,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NULL OR z.epoch >= t.cut), 0) AS sure,
                  coalesce(sum(z.cleared) FILTER (WHERE t.cut IS NOT NULL AND z.epoch IS NULL), 0) AS maybe,
                  coalesce(bool_or(z.cleared IS NULL), false) AS malformed
@@ -179,7 +210,8 @@ export const INVARIANTS: readonly Invariant[] = [
                 t.failures <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
                                 AND a.outcome = 'failed' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
                 OR (t.r ->> 'losses')::bigint <> (SELECT count(*) FROM ripresa.attempts a WHERE a.task_id = t.id
-                                AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint)
+                                AND a.outcome = 'lost' AND a.epoch > (t.r ->> 'reset_epoch')::bigint
+                                AND NOT (a.epoch = t.epoch AND t.state = 'cancelled' AND t.cancel_requested))
               ELSE t.failures > k.counted - k.sure OR t.failures < k.counted - k.sure - k.maybe
               END`,
       `SELECT id AS task_id, state, failures, max_attempts
@@ -192,7 +224,7 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i5--epochs-only-increase-suspensions-are-free`,
   },
   {
-    // E06, provisional: ripresa.waits holds a wait exactly while it is open; ripresa.messages the
+    // E06: ripresa.waits holds a wait exactly while it is open; ripresa.messages the
     // messages not yet received; ripresa.wait_results what each child wait recorded per child.
     // Message cardinality is a history check (docs/spec/invariants.md I3).
     id: 'I3',
@@ -285,7 +317,7 @@ export const INVARIANTS: readonly Invariant[] = [
     ],
     requires: ['ripresa.tasks', 'ripresa.attempts', 'ripresa.checkpoints', 'ripresa.audit', 'ripresa.waits',
                'ripresa.messages', 'ripresa.wait_results'],
-    source: `${spec}#i3--waits-resolve-at-most-once-e06-provisional`,
+    source: `${spec}#i3--waits-resolve-at-most-once-e06`,
   },
   {
     // The JSON rules are common to every JSON value: depth <= 64 containers; every number, integer
@@ -359,7 +391,7 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i8--whatever-the-engine-accepts-every-sdk-can-process`,
   },
   {
-    // E06, provisional: the values E06 stores outside checkpoints. A queued message must fit the
+    // E06: the values E06 stores outside checkpoints. A queued message must fit the
     // profile in the form a receive stores it, {"outcome": "value", "value": <payload>}: 31 bytes
     // and one level more, so at most 1,048,545 bytes and 63 levels. A recorded child's result and
     // error follow the task's own rules.
@@ -386,6 +418,58 @@ export const INVARIANTS: readonly Invariant[] = [
     ],
     requires: ['ripresa.messages', 'ripresa.wait_results'],
     source: `${spec}#i8--whatever-the-engine-accepts-every-sdk-can-process`,
+  },
+  {
+    // E09's flow control: checks 1 to 3 of invariants.md's I7. A limit is a row of flow_keys (a
+    // queue's own, key NULL, or one key's); each of its slots is a token (flow_free) or a holder
+    // (flow_slots), and flow_owed counts the slots a lowered limit still owes. A removed limit's
+    // leftover rows (flow_removed) have no flow_keys row and are left to the flow job's sweep.
+    id: 'I7',
+    title: "flow-control slots are conserved, held only by their task's current attempt, and never over-allocated",
+    violations: [
+      `SELECT k.id AS key_id, k.queue, k.key, k.max_running, f.n AS tokens, s.n AS holders, o.n AS owed
+         FROM ripresa.flow_keys k
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_free x WHERE x.key_id = k.id) f
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+        WHERE f.n + s.n - o.n <> k.max_running
+           OR EXISTS (SELECT 1 FROM ripresa.flow_free x JOIN ripresa.flow_slots y USING (key_id, slot)
+                       WHERE x.key_id = k.id)`,
+      `SELECT s.key_id, s.slot, s.task_id, s.epoch, t.state, t.epoch AS task_epoch
+         FROM ripresa.flow_slots s
+         JOIN ripresa.flow_keys k ON k.id = s.key_id
+         LEFT JOIN ripresa.tasks t ON t.id = s.task_id
+        WHERE t.id IS NULL
+           OR t.epoch <> s.epoch
+           OR NOT (t.state IN ('running', 'waiting')
+                   OR (t.state IN ('scheduled', 'ready', 'held')
+                       AND EXISTS (SELECT 1 FROM ripresa.attempts a
+                                    WHERE a.task_id = t.id AND a.epoch = t.epoch
+                                      AND a.outcome IN ('suspended', 'waiting'))))`,
+      `SELECT k.id AS key_id, k.queue, k.key, k.max_running, s.n AS holders, o.n AS owed
+         FROM ripresa.flow_keys k
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_slots x WHERE x.key_id = k.id) s
+        CROSS JOIN LATERAL (SELECT count(*) AS n FROM ripresa.flow_owed x WHERE x.key_id = k.id) o
+        WHERE s.n > k.max_running + o.n`,
+    ],
+    requires: ['ripresa.flow_keys', 'ripresa.flow_free', 'ripresa.flow_slots', 'ripresa.flow_owed', 'ripresa.tasks', 'ripresa.attempts'],
+    source: `${spec}#i7--flow-control-slots`,
+  },
+  {
+    // expire_at is E17's column: read through to_jsonb, once a row (OFFSET 0 keeps the subquery
+    // from being pulled up), and checked only where the row has it, so the query also runs, and
+    // finds nothing, on an engine from before it.
+    id: 'I9',
+    title: 'a final task has expire_at = finished_at + some retention >= 0, and a task that isn\'t final has none',
+    violations: `
+      SELECT t.id AS task_id, t.state, t.finished_at, x.expire_at
+        FROM ripresa.tasks t
+        CROSS JOIN LATERAL (SELECT to_jsonb(t) -> 'expire_at' AS expire_at OFFSET 0) x
+       WHERE x.expire_at IS NOT NULL
+         AND ((t.state IN ('succeeded', 'failed', 'cancelled')) <> (jsonb_typeof(x.expire_at) = 'string')
+              OR (x.expire_at #>> '{}')::timestamptz < t.finished_at)`,
+    requires: ['ripresa.tasks'],
+    source: `${spec}#i9--retention-is-fixed-when-a-task-finishes-e17`,
   },
   {
     id: 'S',

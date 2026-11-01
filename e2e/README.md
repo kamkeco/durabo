@@ -328,10 +328,31 @@ test('the invariants hold under faults', async ({ invariants }) => {
 ```
 
 An invariant is a query returning the rows that violate it. All the invariants of one check judge
-the same snapshot (one repeatable-read transaction). The registered set is
-`support/invariant-catalog.ts`, empty until the specification's invariants
-(`docs/spec/invariants.md`) are merged; `requires` skips an invariant while its tables don't
-exist. A watch still running at teardown fails the test if it saw a violation.
+the same snapshot (one repeatable-read transaction). The registered set is the specification's
+catalog, `docs/spec/invariant-catalog.ts` (the SQL form of `docs/spec/invariants.md`), which
+`support/invariant-catalog.ts` re-exports; during a test, `requires` skips an invariant while its
+tables don't exist. A watch still running at teardown fails the test if it saw a violation.
+
+**Every test is checked against the catalog at teardown.** Once every other fixture is torn down
+(processes stopped, sessions closed), the fixture runs the catalog on the test's database, and a
+violation fails the test, naming the invariant, where the spec states it, each query that returned
+rows, and the rows. The test's own invariants (`add`) aren't part of it. An invariant it can't
+check fails it too, as "could not be checked": a relation it reads is missing, say. A test that
+leaves such data on purpose (it writes corrupt rows to see them refused or quarantined, or drops
+engine relations, say) opts out, saying why, of the invariants it breaks or, failing that, of the
+whole catalog:
+
+```ts
+invariants.optOut('writes a sleep with a malformed wake_at to see it quarantined', ['I4']);
+invariants.optOut('installs a hand-edited engine whose tables the catalog does not know');
+```
+
+Each query of that check has 10 s, cut to what is left of a 25 s budget counted from the start of
+the fixture's teardown, and waits at most 5 s for a lock (a `db.session()` the test left holding one
+is closed only later, by the db fixture: the first query that waits fails, and the rest aren't
+run). So the check ends inside the framework's 30 s cleanup budget, and fails naming each invariant
+it couldn't check. `RIPRESA_E2E_CATALOG_LOG=<file>` appends each check's time to the file, one JSON
+line per test.
 
 Every query of a check has a deadline (`{ statementTimeoutMs }`, default 30 s): one still running
 after it, blocked on a lock say, makes its invariant fail as "could not be checked" instead of

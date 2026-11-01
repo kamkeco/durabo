@@ -5,7 +5,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { enqueue, fxSummary, seconds, taskEffects, taskRow, taskState } from './support.ts';
 
-const WORKER = ['--queues', 'flow', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
+const WORKER = ['--queues', 'flow', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
 
 test.describe('python sdk: control flow', () => {
   for (const task of ['swallow', 'swallow_sync']) {
@@ -132,9 +132,39 @@ test.describe('python sdk: control flow', () => {
 
     expect(await taskRow(db, id)).toMatchObject({ result: { total: 7140, last: 1 } });
     expect(await fxSummary(fx, id)).toEqual({ 's/done@1': 120, 'last/done@2': 1 });
-    // 121 checkpoints (120 steps and the sleep) replayed in pages of 50: 50, 50, 21.
+    // 121 checkpoints (120 steps and the sleep) replayed in pages of 50: 50, 50, 21. The first
+    // attempt loaded none: nothing can be recorded before it (section 6, item 10).
     const pages = [...worker.output().matchAll(new RegExp(`task ${id}: loaded (\\d+) checkpoints after seq (-?\\d+)`, 'g'))];
-    expect(pages.map((m) => `${m[1]}@${m[2]}`)).toEqual(['0@-1', '50@-1', '50@49', '21@99']);
+    expect(pages.map((m) => `${m[1]}@${m[2]}`)).toEqual(['50@-1', '50@49', '21@99']);
+  });
+
+  // Section 6 item 10: an SDK may skip loading for an attempt at epoch 1, since no checkpoint can
+  // exist before a task's first attempt (catalog I2 and I2r). ripresa_v1.checkpoints is wrapped by
+  // one that logs each call with the task's epoch at the time.
+  test('a first attempt makes no checkpoints call; the attempt after its sleep loads its history', { timeout: 60_000 }, async ({ db, fx, python }) => {
+    await db.query('create table public.checkpoint_calls (task_id uuid, epoch bigint, after_seq int, at timestamptz not null default clock_timestamp())');
+    await db.query('alter function ripresa_v1.checkpoints(uuid, int, int) rename to checkpoints_real');
+    await db.query(
+      `create function ripresa_v1.checkpoints(p_task_id uuid, p_after_seq int default -1, p_limit int default 1000)
+       returns table (seq int, kind text, name text, value jsonb, created_at timestamptz) language plpgsql as $$
+       begin
+         insert into public.checkpoint_calls (task_id, epoch, after_seq)
+           values (p_task_id, (select t.epoch from ripresa.tasks as t where t.id = p_task_id), p_after_seq);
+         return query select * from ripresa_v1.checkpoints_real(p_task_id, p_after_seq, p_limit);
+       end $$`,
+    );
+    try {
+      await python.worker(WORKER);
+      const id = await enqueue(db, 'flow', 'nap', { secs: 0.3 });
+      await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+      expect(await fxSummary(fx, id)).toEqual({ 'before/done@1': 1, 'after/done@2': 1 });
+      const calls = await db.query<{ epoch: string; after_seq: number }>('select epoch, after_seq from public.checkpoint_calls where task_id = $1 order by at', [id]);
+      expect(calls.map((c) => `epoch ${c.epoch} after ${c.after_seq}`)).toEqual(['epoch 2 after -1']);
+    } finally {
+      await db.query('drop function ripresa_v1.checkpoints(uuid, int, int)');
+      await db.query('alter function ripresa_v1.checkpoints_real(uuid, int, int) rename to checkpoints');
+      await db.query('drop table public.checkpoint_calls');
+    }
   });
 
   test('repeated step names get distinct identities, across a replay', { timeout: 60_000 }, async ({ db, fx, python }) => {

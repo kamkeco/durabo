@@ -26,9 +26,14 @@ setting the timer is one step under one lock, taken again after every change tha
 before the code making the change goes on (user code of an attempt starting when none ran, the
 last piece of it ending, a suspension, a step timeout giving a piece up, a finish), on every
 renewal and on every watchdog tick: no computation is applied after a newer one, so an idle
-tick's "nothing runs" can't cancel the timer armed for user code that started meanwhile. That
-takes over the process's one faulthandler timer while user code runs; every keeper of the process
-shares it, armed for the earliest moment any of them wants, and ``exit_now`` cancels it for good.
+tick's "nothing runs" can't cancel the timer armed for user code that started meanwhile. Every
+piece of user code starts under that lock too, so no start returns before the timer covers it,
+whichever thread made the first start. User code that starts past one of its attempt's limits (a
+callback of an attempt that suspended long ago) gets the watchdog's treatment at once, in the
+starting thread: the process ends with ``EXIT_STUCK_HANDLER``, never with faulthandler's status 1
+for a moment already past. That takes over the process's one faulthandler timer while user code
+runs; every keeper of the process shares it, armed for the earliest moment any of them wants, and
+``exit_now`` cancels it for good.
 
 A lease is renewed only while its attempt may go on: not once the attempt is aborted (a lost lease,
 a cancellation, a shutdown past its grace) or ending (it suspends, its handler has settled, it is
@@ -41,6 +46,7 @@ from __future__ import annotations
 
 import faulthandler
 import json
+import logging
 import os
 import queue
 import socket
@@ -194,6 +200,7 @@ class Lease:
         self._lock = threading.Lock()
         self._work: set[Work] = set()  # the attempt's user code running now
         self.on_change: Callable[[Lease], None] | None = None  # the keeper's: re-arms its backstop
+        self.arm_lock: Any = None  # the keeper's arm lock, which every start takes (``start``)
 
     @property
     def deadline(self) -> float:
@@ -254,14 +261,22 @@ class Lease:
         return len(self._work)
 
     def start(self, parent: Work | None) -> Work:
-        """A piece of the attempt's user code starts; ``end`` it when it has. The first one re-arms
-        the keeper's backstop before any of it runs (``changed``)."""
+        """A piece of the attempt's user code starts; ``end`` it when it has. It returns only once
+        the keeper's backstop covers it: adding the piece, and the re-arm the first piece makes
+        (``changed``), are one step under the keeper's arm lock, so a piece another thread starts
+        meanwhile waits for that re-arm instead of running before it (review 5, F1)."""
         work = Work(self, parent)
-        with self._lock:
-            first = not self._work
-            self._work.add(work)
-        if first:
-            self.changed()
+        lock = self.arm_lock
+        if lock is None:  # no keeper: nothing to arm
+            with self._lock:
+                self._work.add(work)
+            return work
+        with lock:
+            with self._lock:
+                first = not self._work
+                self._work.add(work)
+            if first:
+                self.changed()
         return work
 
     def end(self, work: Work) -> None:
@@ -284,6 +299,53 @@ class Lease:
         """The pieces running now."""
         with self._lock:
             return list(self._work)
+
+    def log(self, level: int, message: str, *args: Any) -> None:
+        """Logs an event of this attempt through ``ripresa.worker``. The application's log handlers
+        (their filters and formatters too) are user code: while they run for a record of an attempt
+        the worker still holds, they are a piece of it, which the lease-deadline exit rule covers
+        like a step body and which the attempt's outcome waits for (STATUS: user callbacks are user
+        code). Once the attempt's outcome is reported, the engine has let go of it, its task is over
+        or its local deadline has passed, the record only reports the past and is logged untracked:
+        another worker may run the task already, and no exit could stop that."""
+        if not wlog.isEnabledFor(level):
+            return
+        work = self._track()
+        try:
+            wlog.log(level, message, *args, stacklevel=2)
+        finally:
+            if work is not None:
+                self.end(work)
+
+    @staticmethod
+    def log_all(leases: list[Lease], level: int, message: str, *args: Any) -> None:
+        """Logs one record about several attempts' leases (a renew call's): while the application's
+        log handlers run for it, they are a piece of each of those attempts, as for ``log``. The
+        renewer's own records go through here, so a handler that blocks on one, holding up
+        renewals, is fenced by the lease-deadline exit like any user code of those attempts."""
+        if not wlog.isEnabledFor(level):
+            return
+        tracked: list[tuple[Lease, Work]] = []
+        for lease in leases:
+            work = lease._track()
+            if work is not None:
+                tracked.append((lease, work))
+        try:
+            wlog.log(level, message, *args, stacklevel=2)
+        finally:
+            for lease, work in tracked:
+                lease.end(work)
+
+    def _track(self) -> Work | None:
+        """A piece for an application callback the worker calls about this attempt, started under
+        the keeper's arm lock unless the attempt is no longer the worker's (see ``log``)."""
+        lock = self.arm_lock
+        if lock is None or not self.held or self.final:
+            return None
+        with lock:
+            if _overdue(self, time.monotonic(), *_limits(self)) is not None:
+                return None
+            return self.start(None)
 
     def let_go(self) -> None:
         """The engine has let go of the attempt (it suspended, was cancelled or quarantined): no
@@ -343,7 +405,7 @@ class Keeper:
         self._renewer = threading.Thread(target=_vital, args=(self._renew_loop,), name="ripresa-renewer", daemon=True)
         self._watchdog = threading.Thread(target=_vital, args=(self._watch_loop,), name="ripresa-watchdog", daemon=True)
         self._arm_lock: Any = _backstop.lock  # the backstop is computed and set under it (_rearm)
-        self._logs: queue.SimpleQueue[tuple[int, str, tuple[Any, ...]]] = queue.SimpleQueue()
+        self._logs: queue.SimpleQueue[tuple[Lease | None, int, str, tuple[Any, ...]]] = queue.SimpleQueue()
         self._logger = threading.Thread(target=self._log_loop, name="ripresa-watchdog-log", daemon=True)
 
     def start(self) -> None:
@@ -364,6 +426,7 @@ class Keeper:
 
     def add(self, lease: Lease) -> None:
         lease.on_change = self._changed
+        lease.arm_lock = self._arm_lock
         with self._lock:
             self._leases[(lease.task_id, lease.epoch)] = lease
 
@@ -399,16 +462,20 @@ class Keeper:
             if not leases:
                 next_at = time.monotonic() + min(self._interval, 0.2)
                 continue
+            # The renewer's records are events of the attempts it renews (Lease.log_all).
             try:
                 rows, sent = self._renew(leases)
             except Exception as exc:  # noqa: BLE001 - every failure is logged and retried
                 failures += 1
-                wlog.warning("lease renewal failed (attempt %d): %s; reconnecting", failures, describe(exc))
-                self._drop()
+                Lease.log_all(
+                    leases, logging.WARNING, "lease renewal failed (attempt %d): %s; reconnecting", failures,
+                    describe(exc),
+                )  # fmt: skip
+                self._drop(leases)
                 next_at = time.monotonic() + min(0.1 * failures, self._interval / 3)
                 continue
             if failures:
-                wlog.warning("lease renewal recovered after %d failed attempts", failures)
+                Lease.log_all(leases, logging.WARNING, "lease renewal recovered after %d failed attempts", failures)
                 failures = 0
             self._apply(leases, rows, sent)
             self._rearm(wait=False)  # the backstop moves on with the deadlines
@@ -416,7 +483,7 @@ class Keeper:
 
     def _renew(self, leases: list[Lease]) -> tuple[list[dict[str, Any]], float]:
         """One renew call; also returns when it was sent, after any reconnection."""
-        conn = self._connection()
+        conn = self._connection(leases)
         payload = json.dumps(
             [{"task_id": str(x.task_id), "epoch": x.epoch, "lease_token": _token(x.token)} for x in leases]
         )
@@ -442,13 +509,13 @@ class Keeper:
             elif status == "cancel_requested":
                 lease.renewed(sent)
                 if lease.mark("cancel_requested") and lease.take_abort():
-                    wlog.info("cancellation requested for task %s; aborting its handler", lease.task_id)
-                    self._on_abort(lease)
+                    self._on_abort(lease)  # first: a log handler can block
+                    lease.log(20, "cancellation requested for task %s; aborting its handler", lease.task_id)
             elif (lease.mark("lost") or lease.reason == "lost") and lease.take_abort():
-                wlog.warning("lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
                 self._on_abort(lease)
+                lease.log(30, "lost the lease of task %s (epoch %d); aborting its handler", lease.task_id, lease.epoch)
 
-    def _connection(self) -> psycopg.Connection[Any]:
+    def _connection(self, leases: list[Lease]) -> psycopg.Connection[Any]:
         """The renewal connection, opened at the first renewal and after a failure. Each opening
         is logged with its backend pid: the renewer's report that it is working."""
         if self._conn is None or self._conn.closed:
@@ -456,19 +523,19 @@ class Keeper:
             pid = self._conn.info.backend_pid
             if self._dropped:
                 self._dropped = False
-                wlog.warning("renewal connection re-established (backend pid %d)", pid)
+                Lease.log_all(leases, logging.WARNING, "renewal connection re-established (backend pid %d)", pid)
             else:
-                wlog.info("lease renewal connected (backend pid %d)", pid)
+                Lease.log_all(leases, logging.INFO, "lease renewal connected (backend pid %d)", pid)
         return self._conn
 
-    def _drop(self) -> None:
+    def _drop(self, leases: list[Lease]) -> None:
         conn, self._conn = self._conn, None
         self._dropped = True
         if conn is not None:
             try:
                 conn.close()
             except Exception as exc:  # noqa: BLE001 - the connection is already broken
-                wlog.debug("closing the broken renewal connection: %s", describe(exc))
+                Lease.log_all(leases, logging.DEBUG, "closing the broken renewal connection: %s", describe(exc))
 
     # -- the watchdog --------------------------------------------------------------------------
 
@@ -491,19 +558,15 @@ class Keeper:
                     self._log(
                         40,
                         "task %s: lease not renewed for %.1f s (2/3 of the lease); aborting its handler",
-                        lease.task_id, now - lease.renewed_at,
+                        lease.task_id, now - lease.renewed_at, lease=lease,
                     )  # fmt: skip
                 elif lease.take_redelivery(now):
                     self._on_abort(lease)
                 if lease.running > 0 and not lease.final:
-                    grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
-                    given_up = lease.given_up_until()
-                    if grace is not None and now >= grace:
-                        self._stuck(lease, f"{SUSPEND_GRACE_S:g} s after the engine let go of its attempt")
-                    elif now >= lease.expires:
-                        self._stuck(lease, "at its local lease deadline")
-                    elif given_up is not None and now >= given_up:
-                        self._stuck(lease, "at the local deadline of a step body its timeout gave up on")
+                    grace, given_up = _limits(lease)
+                    late = _overdue(lease, now, grace, given_up)
+                    if late is not None:
+                        self._stuck(lease, late)
                     else:
                         for limit in (lease.expires, grace, given_up):
                             if limit is not None:
@@ -535,7 +598,7 @@ class Keeper:
             lease.stuck_logged = True
             self._log(
                 50, "%s; stuck_handler='warn': it keeps running unguarded, and another worker may take the task over",
-                what,
+                what, lease=lease,
             )  # fmt: skip
 
     def _exit_by(self, leases: list[Lease]) -> float | None:
@@ -548,8 +611,7 @@ class Keeper:
         for lease in leases:
             if lease.running <= 0 or lease.final:
                 continue
-            grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
-            for limit in (lease.expires, grace, lease.given_up_until()):
+            for limit in (lease.expires, *_limits(lease)):
                 if limit is not None:
                     backstop = limit + deadline_margin(lease.lease_s) / 2
                     out = backstop if out is None else min(out, backstop)
@@ -558,10 +620,16 @@ class Keeper:
     def _changed(self, lease: Lease) -> None:
         """``lease.changed()``: what can move the backstop changed. A lease no longer watched is
         watched again when user code of its attempt starts anew (a callback of an attempt that has
-        ended, say), unless its task is over; then the backstop is re-armed."""
+        ended, say), unless its task is over; then the backstop is re-armed. User code running past
+        one of its attempt's limits gets the watchdog's treatment here, in the thread making the
+        change (review 5, F2): a piece started after the limit would otherwise arm the backstop for
+        a moment already past, and its status 1 would beat the watchdog's 70."""
         if lease.running > 0 and not lease.final:
             with self._lock:
                 self._leases.setdefault((lease.task_id, lease.epoch), lease)
+            late = _overdue(lease, time.monotonic(), *_limits(lease))
+            if late is not None:
+                self._stuck(lease, late)  # ends the process, unless stuck_handler='warn'
         self._rearm()
 
     def _rearm(self, *, wait: bool = True) -> None:
@@ -597,15 +665,19 @@ class Keeper:
             _backstop.want(self, None)
             return True
 
-    def _log(self, level: int, message: str, *args: Any) -> None:
-        """Logs from the watchdog without blocking it: the logging thread emits the record."""
-        self._logs.put((level, message, args))
+    def _log(self, level: int, message: str, *args: Any, lease: Lease | None = None) -> None:
+        """Logs from the watchdog without blocking it: the logging thread emits the record, as an
+        event of ``lease``'s attempt when it is one (``Lease.log``)."""
+        self._logs.put((lease, level, message, args))
 
     def _log_loop(self) -> None:
         while True:
-            level, message, args = self._logs.get()
+            lease, level, message, args = self._logs.get()
             try:
-                wlog.log(level, message, *args)
+                if lease is not None:
+                    lease.log(level, message, *args)
+                else:
+                    wlog.log(level, message, *args)
             except BaseException:  # noqa: BLE001, S110 - a log handler's failure is not the watchdog's
                 pass
 
@@ -625,6 +697,25 @@ class Keeper:
             pass
         finally:
             sock.close()
+
+
+def _limits(lease: Lease) -> tuple[float | None, float | None]:
+    """A lease's limits besides its local deadline: the end of the suspension grace, and the
+    earliest deadline of a step body its timeout gave up on, where they apply."""
+    grace = lease.suspended_at + SUSPEND_GRACE_S if lease.suspended_at is not None else None
+    return grace, lease.given_up_until()
+
+
+def _overdue(lease: Lease, now: float, grace: float | None, given_up: float | None) -> str | None:
+    """When, if at ``now`` user code of the lease's attempt may no longer run: past the suspension
+    grace, the local lease deadline or a given-up step body's deadline. None while it may."""
+    if grace is not None and now >= grace:
+        return f"{SUSPEND_GRACE_S:g} s after the engine let go of its attempt"
+    if now >= lease.expires:
+        return "at its local lease deadline"
+    if given_up is not None and now >= given_up:
+        return "at the local deadline of a step body its timeout gave up on"
+    return None
 
 
 def exit_now(message: str, status: int = EXIT_STUCK_HANDLER) -> NoReturn:

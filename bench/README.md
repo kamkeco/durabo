@@ -57,6 +57,7 @@ On the shared dev machine:
 | `tick.py` | an idle tick (empty, and over 100k ready, 20k scheduled for tomorrow, 20k finished), and ticks over promote, reap and retention backlogs until each queue is clear | 100k | 2 to 5 min |
 | `recovery.py` | lease expiry + reap + reclaim after a worker is killed with SIGKILL right after its claim | leases of 1 s and 3 s, 8 trials each | 40 s |
 | `wake.py` | wake arming (E07): enqueue-to-claim latency with 1 and 8 idle workers, armed and always-notified; enqueue throughput with wake-ups off, arming and always-notify (one task, `enqueue_many(1000)`); advisory-lock contention on one shard; the deferred decision's cost per task; an idle queue beside a busy one; checks over locked rows and the rollback-to-claim latency | 200 wake-ups per shape, 6 rounds per mode | 20 min |
+| `wake_sdk.py` | wake-up latency through the Python SDK's own listener (E07): an enqueue's commit to its handler's first line, with 1 and 8 idle `ripresa` workers polling every 30 s. Run with the SDK's interpreter: `sdk/python/.venv/bin/python bench/wake_sdk.py` | 200 wake-ups per worker count | 4 min |
 | `gate.py` | the CI regression gate (below) | 2k and 100k pending | 20 to 40 s |
 
 The times grow with the machine's load: a run that's cut short (Ctrl-C or SIGTERM) still drops
@@ -112,12 +113,16 @@ size, and measures:
 | `claim_buffers_growth` | that over the same on S; 1.0 is constant cost, and each extra index level adds a buffer per probe | baseline + 10%, ceiling 1.5 |
 | `claim_locked10_buffers` | a claim on L that steps over 10 heads another transaction holds | baseline + 10% |
 | `claim_p50_ratio` | claim p50 on L over p50 on S, 300 calls each, alternating | ceiling 1.5 |
+| `complete_buffers` | one `complete` of a task claimed in a queue that exists: a final transition, which also ends the attempt, drops the lease and stores `expire_at` | baseline + 10% |
 | `enqueue_buffers` | one `enqueue` | baseline + 10% |
+| `enqueue_delayed_buffers` | one `enqueue` with `delay_ms`: a scheduled task, which `tasks_scheduled` and the CLI's `tasks_listed` (E19) each index | baseline + 10% |
 | `enqueue_many_buffers_per_task` | `enqueue_many` of 100 tasks, per task | baseline + 10% |
+| `heartbeat_buffers` | one `heartbeat_worker` among 500 registered workers; the CLI's `workers_seen` (E19) indexes `last_seen_at`, so heartbeats aren't HOT | baseline + 10% |
 | `tick_idle_buffers` | an idle tick on L | baseline + 10% |
 | `tick_idle_buffers_growth` | that over an idle tick on S | baseline + 10%, ceiling 1.5 |
 | `tick_promote_buffers_per_task` | the tick that promotes 5,000 due tasks, per task | baseline + 10% |
 | `recovery_overshoot_ms` | recovery past a 1 s lease after a killed worker, worst of 3 trials | ceiling 1,000 ms (HANDOFF: within the lease plus 1 s) |
+| `burst_fresh_keys_ratio` | on S, last: 32 threads claim 1,000 tasks of fresh concurrency keys one at a time, at READ COMMITTED and again at once whatever they get; claim calls per task, over the same for 1,000 tasks of keys whose limits exist (review B7). Only calls made while more than 128 tasks were left count | baseline + 10%, ceiling 1.5 |
 
 How it stays steady on shared CI runners:
 
@@ -133,6 +138,13 @@ How it stays steady on shared CI runners:
   autovacuum off on `ripresa.tasks`, and every buffer count follows the same warm-up.
 - **Margins where time is unavoidable.** Recovery's overshoot is 10 to 100 ms against a 1,000 ms
   criterion. A failed timing check is measured once more before the gate fails.
+- **Counts with their tail cut off.** The burst's claims are counted, not timed. While more than
+  128 tasks are left, a claim always has a ready task no other claim holds, so a claim that comes
+  back empty then means the claims were serialized; the tail, where claimers spin while the last
+  tasks go, varies from run to run with thread scheduling (130 to 2,500 empty claims) and isn't
+  counted. Its baseline, 1.0045, is the median of three runs on `main`'s engine (1.0011, 1.0056,
+  1.0045) on the durable server under the bench lock; ws/snapshots round 2 measured 1.0000,
+  0.9989 and 1.0011, and 8.44, 6.74 and 6.40 on 05867b2, whose key creation wrote the queue's row.
 - **One PostgreSQL version.** The job runs on the PostgreSQL 17 service only; on another major
   version, `gate.py` reports the baseline checks and skips them, and checks the ceilings.
 - **Not gated:** raw latencies and throughput, which only the reference environment can certify.

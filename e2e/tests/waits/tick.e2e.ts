@@ -116,7 +116,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(after.next_due_at).toEqual(at(5_000));
   });
 
-  test('next_due_at folds the work another transaction holds and the work a job set aside', async ({ db, sessions }) => {
+  test('next_due_at folds the work another transaction holds and the work a job set aside', async ({ db, sessions, invariants }) => {
+    invariants.optOut('inserts a checkpoint at a wait\'s seq directly, so its timeout fails and is set aside', ['I2', 'I3']);
     const e = await Engine.open(db);
     // A wait due at 1 s, and a child abandoned by a wait that timed out at once.
     await e.enqueue('q', 'job', {});
@@ -159,7 +160,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(again.next_due_at).toEqual(at(5_000));
   });
 
-  test('waits and the cascade get their share of the 48 scopes when promote takes most of them', { timeout: 120_000 }, async ({ db }) => {
+  test('waits and the cascade get their share of the 48 scopes when promote takes most of them', { timeout: 120_000 }, async ({ db, invariants }) => {
+    invariants.optOut('inserts a checkpoint at each wait\'s seq directly, so its timeout fails', ['I2']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     // 1,000 scheduled tasks due, one in 50 of which can't be promoted: promote splits its batches
@@ -188,7 +190,7 @@ test.describe("tick's E06 jobs on the runner", () => {
        select ripresa.uuidv7(), 'c', 'child', 'ready', now(), '{}', 5, '{"kind": "none"}', 0, now(), $1, $1 from generate_series(1, 200)`,
       [parent],
     );
-    await e.query("update ripresa.tasks set state = 'succeeded', finished_at = $2, cascade_pending = true where id = $1", [parent, T0]);
+    await e.query("update ripresa.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true where id = $1", [parent, T0]);
     await e.advance(5_000);
 
     // Every job keeps a minimum share of 4 scopes for each job after it in tick's order.
@@ -238,7 +240,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     ).toEqual({ promoted: 980, bad: 20, timeouts: 20 });
   });
 
-  test("a tick that times out waits and runs the cascade over 10,000 other tasks plans every statement as index probes, with no sort", async ({ db }) => {
+  test("a tick that times out waits and runs the cascade over 10,000 other tasks plans every statement as index probes, with no sort", async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (series: number, g: string) => `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -260,7 +263,8 @@ test.describe("tick's E06 jobs on the runner", () => {
        select ${id(12, 'g')}, 0, 'receive', 'r', 1, 't', $1::timestamptz - interval '1 second', $1::timestamptz from generate_series(1, 100) as g`,
       [T0],
     );
-    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $2, cascade_pending = true where id = ${id(13, '$1::int')}`, [1, T0]);
+    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $2, expire_at = $2::timestamptz + interval '7 days', cascade_pending = true
+                   where id = ${id(13, '$1::int')}`, [1, T0]);
     await e.query(
       `insert into ripresa.abandoned (id, owner_id, children, queued_at)
        select ${id(15, 'g')}, ${id(13, 'g + 1')}, array[${id(14, 'g + 1 + 51')}, ${id(14, 'g + 1 + 102')}], $1::timestamptz from generate_series(1, 50) as g`,
@@ -275,10 +279,11 @@ test.describe("tick's E06 jobs on the runner", () => {
     // resolves the wait, recording both, in the trigger of the cascade's statement.
     const [waiter, done, last] = [id(16, '1'), id(16, '2'), id(16, '3')];
     await e.query(
-      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, result)
-       values (${waiter}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, null, ${waiter}, null, null),
-              (${done}, 'q', 'job', 'succeeded', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${waiter}, ${waiter}, $1::timestamptz, '1'),
-              (${last}, 'q', 'job', 'ready', $1::timestamptz, '{}', 5, '{"kind": "none"}', 0, $1::timestamptz, ${waiter}, ${waiter}, null, null)`,
+      `insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry, epoch, enqueued_at, parent_id, root_id, finished_at, expire_at, result)
+       values (${waiter}, 'q', 'job', 'waiting', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, null, ${waiter}, null, null, null),
+              (${done}, 'q', 'job', 'succeeded', $1::timestamptz, '{}', 5, '{"kind": "none"}', 1, $1::timestamptz, ${waiter}, ${waiter}, $1::timestamptz,
+               $1::timestamptz + interval '7 days', '1'),
+              (${last}, 'q', 'job', 'ready', $1::timestamptz, '{}', 5, '{"kind": "none"}', 0, $1::timestamptz, ${waiter}, ${waiter}, null, null, null)`,
       [T0],
     );
     await e.query(
@@ -320,7 +325,8 @@ test.describe("tick's E06 jobs on the runner", () => {
     expect(planProblems(plans)).toEqual([]);
   });
 
-  test('a tick that times out 2,000 due waits among 10,000 tasks probes each wait by its task, never the range of due waits', async ({ db }) => {
+  test('a tick that times out 2,000 due waits among 10,000 tasks probes each wait by its task, never the range of due waits', async ({ db, invariants }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const id = (g: string) => `('00000000-0000-7000-0017-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
@@ -363,7 +369,7 @@ test.describe("tick's E06 jobs on the runner", () => {
        union all ${task(24, id(23, '((g - 1) % 300) + 1'), false, 900)}`,
       [T0],
     );
-    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1 where id = ${id(22, '1')}`, [T0]);
+    await e.query(`update ripresa.tasks set state = 'succeeded', finished_at = $1, expire_at = $1::timestamptz + interval '7 days' where id = ${id(22, '1')}`, [T0]);
     await growDeferrals(e, `select ${id(21, 'g')} from generate_series(1, 1500) as g`);
     await e.query('vacuum analyze ripresa.tasks, ripresa.tick_deferrals');
     const s = await db.session();
@@ -378,7 +384,9 @@ test.describe("tick's E06 jobs on the runner", () => {
   test('held queue entries and abandoned rows whose owners are held starve nothing, and no statement reads more than its bound', { timeout: 180_000 }, async ({
     db,
     sessions,
+    invariants,
   }) => {
+    invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I3', 'I5']);
     const e = await Engine.open(db);
     await e.putQueue('q', {});
     const N = 2_000;

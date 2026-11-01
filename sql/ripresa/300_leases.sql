@@ -18,9 +18,10 @@ begin
   end if;
 end $$;
 
--- Locks the task row, then reads the fence clock. Returns that time (o_now), which the caller
--- uses for everything it decides or records, and the task (o_task) when it is running under this
--- epoch and token with a lease that expires after o_now; o_task is NULL when the lease is lost.
+-- Locks the task row, then reads the fence clock, then the lease row, which it locks too (below).
+-- Returns that time (o_now), which the caller uses for everything it decides or records, and the
+-- task (o_task) when it is running under this epoch and token with a lease that expires after
+-- o_now; o_task is NULL when the lease is lost.
 create function ripresa.lock_lease(
   p_task_id uuid, p_epoch bigint, p_lease_token uuid, out o_task ripresa.tasks, out o_now timestamptz)
 language plpgsql
@@ -39,8 +40,14 @@ begin
      or v_task.lease_token is distinct from p_lease_token then
     return;
   end if;
-  -- Whoever writes a lease row holds the task row lock first, as this function now does.
-  select l.expires_at into v_expires from ripresa.leases as l where l.task_id = p_task_id;
+  -- Whoever writes a lease row holds the task row lock first, as this function now does, so the
+  -- lease row's lock never waits. It is taken because a renewal changes only the lease row, and can
+  -- shorten the lease: under REPEATABLE READ or SERIALIZABLE a bare read would see the expiry as of
+  -- the transaction's snapshot, and a lease shortened and expired since would pass. FOR SHARE makes
+  -- a row changed after the snapshot raise 40001 instead (contract section 3, "Snapshots"); FOR KEY
+  -- SHARE wouldn't, since it follows a no-key update to the new version without an error. The lock
+  -- writes no new row version, and renew's update of the row it locked stays HOT.
+  select l.expires_at into v_expires from ripresa.leases as l where l.task_id = p_task_id for share;
   if v_expires is null or v_expires <= o_now then
     return;
   end if;
@@ -64,7 +71,8 @@ as $$
   where a.task_id = p_task_id and a.epoch = p_epoch
 $$;
 
--- Ends a running task (locked by the caller) in a final or waiting state, dropping its lease.
+-- Ends a running task (locked by the caller) in a final or waiting state, dropping its lease. A
+-- final state fixes when retention may delete it (expire_at, E17), from its queue's retention now.
 create function ripresa.leave_running(
   p_task_id uuid, p_state text, p_run_at timestamptz, p_now timestamptz)
 returns void
@@ -75,6 +83,8 @@ as $$
     state = p_state,
     run_at = coalesce(p_run_at, t.run_at),
     finished_at = case when p_state in ('succeeded', 'failed', 'cancelled') then p_now end,
+    expire_at = case when p_state in ('succeeded', 'failed', 'cancelled')
+                     then ripresa.add_ms(p_now, (select q.retention_ms from ripresa.queues as q where q.name = t.queue)) end,
     worker_id = null,
     lease_token = null,
     attempt_deadline_at = null

@@ -18,7 +18,7 @@ Database work inside a workflow happens exactly once. A step's own SQL, its chec
 - **The outbox:** `spawn` and `send` inside a transactional step commit with it.
 - **Enqueue and send from application code,** inside the application's own transaction, with adapters for:
   - psycopg, SQLAlchemy and Django in Python;
-  - node-postgres, postgres.js and at least one ORM (Drizzle or Prisma) in TypeScript.
+  - node-postgres, postgres.js and at least one ORM (Drizzle or Prisma) in TypeScript, in 1.1 with E13.
 - **Side effects outside the database:**
   - `ctx.idempotency_key(step)` is stable across attempts, and documented as the key to pass to payment and email APIs.
   - Optional "started" markers let a step that began but never recorded a result run a reconcile function, instead of starting over.

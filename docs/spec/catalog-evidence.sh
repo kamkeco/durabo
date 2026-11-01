@@ -4,11 +4,13 @@
 # return rows, with no query raising. The evidence for the catalog's soundness claims
 # (docs/spec/invariants.md, "Executable form").
 #
-#   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref]
+#   docs/spec/catalog-evidence.sh [core-ref] [e06-ref] [control-ref] [flow-ref]
 #
 # Defaults: main (the engine core with the hot path, whose claim samples its times after each row
-# lock), ws/waits (E06), and a870110, the engine core before the hot path merged, whose claim used
-# the statement's start: the negative control of the claim race (invariants.md I4). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
+# lock), main again for E06's workload (merged in 7e510b7; name another ref to try an E06 change), and
+# a870110, the engine core before the hot path merged, whose claim used
+# the statement's start: the negative control of the claim race (invariants.md I4), and main for flow
+# control's workload (E09; name another ref to try a flow-control change). Each ref's sql/ripresa/*.sql is installed, in lexical order and in one
 # transaction, into a fresh database of its own, dropped at the end. Server: PGHOST, PGPORT, PGUSER,
 # PGPASSWORD (default 127.0.0.1:55440, ripresa). Needs psql, node (to read the catalog) and git.
 # CATALOG names another catalog file to run instead, such as an older revision's, to see which
@@ -18,8 +20,9 @@ set -uo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 core_ref=${1:-main}
-e06_ref=${2:-ws/waits}
+e06_ref=${2:-main}
 control_ref=${3:-a870110}
+flow_ref=${4:-main}
 export PGHOST=${PGHOST:-127.0.0.1} PGPORT=${PGPORT:-55440} PGUSER=${PGUSER:-ripresa}
 export PGPASSWORD=${PGPASSWORD:-ripresa}
 PSQL=${PSQL:-psql}
@@ -50,15 +53,20 @@ JS
 db=
 sql() { "$PSQL" -X -q -At -v ON_ERROR_STOP=1 -d "$db" -c "$1"; }
 
-# A database with ref's engine, and countall.sql: one count per query whose tables exist.
+# A database with ref's engine, and countall.sql: one count per query whose tables exist. Installed
+# as a test install (ripresa.install_test, as the e2e harness does), so ripresa.fake_now is honoured
+# (OI-8): the workloads that set it run on that clock reading.
 install() { # name ref
   db=bspec_ev_${1}_$$
   dbs+=("$db")
   "$PSQL" -X -q -d postgres -c "create database $db" >/dev/null || exit 2
   local f
-  for f in $(git -C "$root" ls-tree --name-only "$2" sql/ripresa/ | grep '\.sql$' | sort); do
-    git -C "$root" show "$2:$f"
-  done >"$work/$1.sql"
+  {
+    echo "select set_config('ripresa.install_test', 'on', true);"
+    for f in $(git -C "$root" ls-tree --name-only "$2" sql/ripresa/ | grep '\.sql$' | sort); do
+      git -C "$root" show "$2:$f"
+    done
+  } >"$work/$1.sql"
   "$PSQL" -X -q -v ON_ERROR_STOP=1 -1 -d "$db" -f "$work/$1.sql" >/dev/null 2>"$work/$1.err" \
     || { echo "install of $2 failed:"; cat "$work/$1.err"; exit 2; }
   : >"$work/$1.count.sql"
@@ -99,6 +107,8 @@ inject() { # label check sql: check returns rows, nothing raises
 }
 
 enq() { local o=${2:-}; [[ -n $o ]] || o='{}'; sql "select task_id from ripresa_v1.enqueue('$1', 'test', '{}', '$o')"; }
+# Whether the engine has E17's expire_at (I9 finds nothing on one without it: nothing to corrupt).
+has_expire_at() { [[ $(sql "select count(*) from pg_attribute where attrelid = 'ripresa.tasks'::regclass and attname = 'expire_at' and not attisdropped") == 1 ]]; }
 claim() { sql "select task_id || ' ' || epoch || ' ' || lease_token from ripresa_v1.claim('$worker', '$1', '$caps', 1, 30000)"; }
 lease() { echo "'$1', $2, '$3'"; } # task epoch token, as SQL arguments
 
@@ -114,6 +124,10 @@ core_workload() {
   sql "select status from ripresa_v1.put_checkpoint($(lease "$t" "$e" "$k"), 2, 'step', 'after', '{\"ok\": 2}')" >/dev/null
   sql "select ripresa_v1.complete($(lease "$t" "$e" "$k"), '1')" >/dev/null
   legal 'sleep, reclaim, complete'
+  if has_expire_at; then
+    inject 'final task without expire_at' I9.1 "update ripresa.tasks set expire_at = null where id = '$t'"
+    inject 'expire_at before finished_at' I9.1 "update ripresa.tasks set expire_at = finished_at - interval '1 millisecond' where id = '$t'"
+  fi
   # F11: a corrupt stored wake time is a violation row, and no query raises.
   inject 'sleep wake_at not a timestamp' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"not-a-timestamp\"}' where task_id = '$t' and kind = 'sleep'"
   inject 'sleep wake_at without a zone' I4.4 "update ripresa.checkpoints set value = '{\"wake_at\": \"2026-10-29\"}' where task_id = '$t' and kind = 'sleep'"
@@ -125,8 +139,30 @@ core_workload() {
   sql "select ripresa_v1.resume('$t')" >/dev/null
   read -r t e k <<<"$(claim r)"
   legal 'fail, resume, reclaim'
+  if has_expire_at; then
+    inject 'expire_at kept by a resumed task' I9.1 "update ripresa.tasks set expire_at = clock_timestamp() where id = '$t'"
+  fi
   inject 'failures after resume' I5.2 "update ripresa.tasks set failures = 2 where id = '$t'"
   inject 'resume audit without its count' I5.2 "update ripresa.audit set details = details - 'failures' where task_id = '$t'"
+  # A lease reaped after a cancellation request, before tick enforces it (one lease after the
+  # request): the task ends cancelled and the loss isn't charged (contract section 2, expire), so
+  # I5's check 2 doesn't count that lost attempt (found by the e2e suite's teardown check).
+  local t0 t20 t31
+  t0=$(sql "select ripresa.iso(clock_timestamp() + interval '2 days')")
+  t20=$(sql "select ripresa.iso('$t0'::timestamptz + interval '20 seconds')")
+  t31=$(sql "select ripresa.iso('$t0'::timestamptz + interval '31 seconds')")
+  export PGOPTIONS="-c ripresa.fake_now=$t0"
+  enq reap >/dev/null; read -r t e k <<<"$(claim reap)"
+  export PGOPTIONS="-c ripresa.fake_now=$t20"
+  sql "select ripresa_v1.cancel('$t')" >/dev/null
+  export PGOPTIONS="-c ripresa.fake_now=$t31"
+  sql "select next_due_at from ripresa_v1.tick()" >/dev/null
+  unset PGOPTIONS
+  if [[ $(sql "select t.state || ' ' || t.failures || ' ' || a.outcome from ripresa.tasks t join ripresa.attempts a on a.task_id = t.id where t.id = '$t'") != 'cancelled 0 lost' ]]; then
+    bad=$((bad + 1)); echo "  FAIL lease reaped after a cancel request: the task isn't cancelled, uncharged, its attempt lost"
+  fi
+  legal 'lease reaped after a cancel request'
+  inject 'a reap after a cancel request charged' I5.2 "update ripresa.tasks set failures = 1 where id = '$t'"
 }
 
 # Polls a query until it returns the expected value, for up to 10 s.
@@ -252,12 +288,42 @@ e06_workload() {
   inject 'failures above the count since the reset' I5.2 "update ripresa.tasks set failures = 2 where id = '$r'"
 }
 
+# E09: limits whose slots attempts take, keep through a sleep and a wait, and give back, and a limit
+# lowered while its slots are held, so it owes one. Each I7 check gets a corruption of its own.
+flow_workload() {
+  local t e k t2 e2 k2 q
+  sql "select * from ripresa_v1.put_queue('flow', '{\"max_running\": 2, \"max_running_per_key\": 1, \"keep_slots\": true, \"keep_slots_per_key\": true}')" >/dev/null
+  enq flow '{"concurrency_key": "a"}' >/dev/null; read -r t e k <<<"$(claim flow)"
+  enq flow '{"concurrency_key": "b"}' >/dev/null; read -r t2 e2 k2 <<<"$(claim flow)"
+  enq flow '{"concurrency_key": "a"}' >/dev/null; claim flow >/dev/null
+  legal 'two holders under a queue limit and two key limits, a third task held'
+  q=$(sql "select id from ripresa.flow_keys where queue = 'flow' and key is null")
+  inject 'a token too many' I7.1 "insert into ripresa.flow_free (key_id) values ($q)"
+  inject 'a slot both a token and a holder' I7.1 "insert into ripresa.flow_free (key_id, slot) select key_id, slot from ripresa.flow_slots where key_id = $q and task_id = '$t'"
+  inject 'a holder of another epoch' I7.2 "update ripresa.flow_slots set epoch = epoch + 1 where task_id = '$t'"
+  inject 'a holder whose task is gone' I7.2 "update ripresa.flow_slots set task_id = '00000000-0000-4000-8000-0000000000ff' where task_id = '$t2'"
+  inject 'a limit over-allocated' I7.3 "update ripresa.flow_keys set max_running = 1 where id = $q"
+  sql "select status from ripresa_v1.sleep($(lease "$t" "$e" "$k"), 0, 'nap', null, 600000)" >/dev/null
+  sql "select status from ripresa_v1.receive($(lease "$t2" "$e2" "$k2"), 0, 'recv', 'topic')" >/dev/null
+  legal 'slots kept through a sleep and a wait'
+  inject 'a kept slot of a task that ran again' I7.2 "update ripresa.attempts set outcome = 'succeeded' where task_id = '$t'"
+  sql "select * from ripresa_v1.put_queue('flow', '{\"max_running\": 1, \"max_running_per_key\": 1, \"keep_slots\": true, \"keep_slots_per_key\": true}')" >/dev/null
+  legal 'a limit lowered below its holders owes a slot'
+  inject 'a debt forgotten' I7.3 "delete from ripresa.flow_owed where key_id = $q"
+  sql "select * from ripresa_v1.send(jsonb_build_object('task_id', '$t2'::uuid), 'topic', '1')" >/dev/null
+  read -r t2 e2 k2 <<<"$(claim flow)"
+  sql "select ripresa_v1.complete($(lease "$t2" "$e2" "$k2"), '1')" >/dev/null
+  legal 'a woken task takes its kept slot over, completes and pays the debt'
+}
+
 install core "$core_ref"
 core_workload
 claim_race "post-lock claim" 0
 install e06 "$e06_ref"
 core_workload
 e06_workload
+install flow "$flow_ref"
+flow_workload
 install control "$control_ref"
 claim_race "statement-time claim (negative control)" 1 control
 

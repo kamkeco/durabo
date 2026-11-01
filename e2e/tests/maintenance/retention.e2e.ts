@@ -1,9 +1,9 @@
 // Retention's bounds (contract section 8), with the hot-path review's reproductions: F8, the keep
 // rule is asked per candidate after its row is taken, and a kept task neither stops the ones after
 // it nor costs a recheck every tick; F9, a long history is deleted in chunks counted against the
-// batch bound; F13, the sweep visits only queues with finished tasks and honours the budget on
-// queues with nothing due; R1, history a batch leaves is in next_due_at even when no counter
-// records it and the budget is too large for `more` to say so.
+// batch bound; F13, queues cost the sweep nothing (since E17 it reads finished tasks in the order
+// of their expire_at, every queue at once); R1, history a batch leaves is in next_due_at even when
+// no counter records it and the budget is too large for `more` to say so.
 
 import { expect, test } from '../../fixtures/index.ts';
 import { callBuffers, lit } from '../claims/helpers.ts';
@@ -124,40 +124,49 @@ test.describe('retention', () => {
     expect(await left(held)).toBe(false);
   });
 
-  test('queues without finished tasks cost nothing, and a sweep over many queues with nothing due keeps to its budget', async ({ db }) => {
+  test('queues cost nothing: with nothing expired, a warm pass is one probe of the first expiry, however many queues hold finished tasks (E17)', async ({ db, invariants }) => {
+    invariants.optOut('inserts its finished tasks directly, without the attempts the engine would write', ['I5']);
     const e = await Engine.open(db);
-    // 2,000 queues without finished tasks.
-    await e.query(`insert into ripresa.queues (name, created_at, updated_at)
-                   select 'cold-' || g, ripresa.now(), ripresa.now() from generate_series(1, 2000) as g`);
     const s = await db.session();
     await s.query(`set ripresa.fake_now = ${lit('2030-01-01T00:00:00.000Z')}`);
-    const few = await callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+    // Each measurement is of a warm call (review 3, N2). The first tick in a session reads
+    // thousands of catalog buffers, and the first after new statistics re-plans tick's statements
+    // inside itself: so autovacuum is off on the tables the test grows, they are vacuumed and
+    // analyzed after each growth, and ticks that plan and cache what the measured one runs go
+    // before it. A tick that read every queue fails the first bound (shown in round 4's report).
+    await e.query('alter table ripresa.queues set (autovacuum_enabled = off)');
+    await e.query('alter table ripresa.tasks set (autovacuum_enabled = off)');
+    const warm = async (): Promise<number> => {
+      await s.query('vacuum analyze ripresa.queues, ripresa.tasks');
+      for (let i = 0; i < 6; i++) await s.query('select * from ripresa_v1.tick(null, 1)');
+      return callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+    };
+    // 2,000 queues without finished tasks, then 10,000.
+    await e.query(`insert into ripresa.queues (name, created_at, updated_at)
+                   select 'cold-' || g, ripresa.now(), ripresa.now() from generate_series(1, 2000) as g`);
+    const few = await warm();
     await s.query(`insert into ripresa.queues (name, created_at, updated_at)
                    select 'cold2-' || g, ripresa.now(), ripresa.now() from generate_series(1, 8000) as g`);
-    const many = await callBuffers(s, 'select * from ripresa_v1.tick(null, 1)');
+    const many = await warm();
     expect(many - few).toBeLessThanOrEqual(5);
 
-    // 1,000 queues with a finished task not due for a day: each tick stops after one batch's
-    // worth of queues, reports due now until the sweep is done, then the day's due time.
+    // 1,000 queues, each with a finished task that expires in a day (and a millisecond apart): the
+    // sweep reads tasks_expire in expiry order, every queue at once, so one tick sees that nothing
+    // has expired, and reports the first expiry.
     await e.query(`insert into ripresa.queues (name, retention_ms, created_at, updated_at)
                    select 'warm-' || lpad(g::text, 4, '0'), 86400000, ripresa.now(), ripresa.now()
                    from generate_series(1, 1000) as g`);
     await e.query(`insert into ripresa.tasks (id, queue, task, state, run_at, payload, max_attempts, retry,
-                     enqueued_at, root_id, epoch, finished_at, result)
+                     enqueued_at, root_id, epoch, finished_at, expire_at, result)
                    select x.id, 'warm-' || lpad(x.g::text, 4, '0'), 'job', 'succeeded', ripresa.now(), '{}', 1,
-                     '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms', '{}'
+                     '{"kind": "none"}', ripresa.now(), x.id, 1, ripresa.now() + x.g * interval '1 ms',
+                     ripresa.now() + x.g * interval '1 ms' + interval '1 day', '{}'
                    from (select gen_random_uuid() as id, g from generate_series(1, 1000) as g) as x`);
-    let sweeps = 0;
-    let last: { next_due_at: Date | null; report: Record<string, Record<string, unknown>> } | undefined;
-    do {
-      sweeps++;
-      last = await e.tick(1);
-      if (last.report.retention?.more) {
-        expect((last.report as Record<string, unknown>).due_in_ms).toBe(0);
-      }
-    } while (last.report.retention?.more && sweeps < 50);
-    expect(sweeps).toBeGreaterThan(1);
-    expect(last?.report.retention).toMatchObject({ more: false, deleted: 0 });
-    expect(last?.next_due_at?.getTime()).toBe(Date.parse('2030-01-02T00:00:00.001Z'));
+    const finished = await warm();
+    console.log(`retention: a warm tick reads ${few} buffers over 2,000 queues, ${many} over 10,000, ${finished} with 1,000 finished tasks`);
+    expect(finished - many).toBeLessThanOrEqual(5);
+    const last = await e.tick(1);
+    expect(last.report.retention).toMatchObject({ more: false, deleted: 0, batches: 0 });
+    expect(last.next_due_at?.getTime()).toBe(Date.parse('2030-01-02T00:00:00.001Z'));
   });
 });

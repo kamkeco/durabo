@@ -6,15 +6,21 @@
 //   await app.worker({ concurrency: 16 }).run();               // until SIGTERM or SIGINT
 
 export {
-  App, type AppOptions, type Codec, connect, type Deadlines, type EnqueueItem, type EnqueueOptions, type Handler, type Queryable,
-  type TaskHandle, type TaskOptions, type TaskRef,
+  App, type AppOptions, type Codec, connect, type Deadlines, type EnqueueItem, type EnqueueOptions, type Handler, type PgSettings,
+  type Queryable, type SendResult, type SendTarget, type SpawnByNameOptions, type SpawnOptions, type TaskHandle, type TaskOptions, type TaskRef,
 } from './app.ts';
-export { Context, type SleepOptions, type StepCall, type StepOptions, type StepRetry } from './context.ts';
+export {
+  type AllDone, type Child, type ChildOutcome, Context, type ContinueAsNewOptions, type FirstDone, type Received, type ReceiveOptions, type SendOptions,
+  type SleepOptions, type StepCall, type StepOptions, type StepRetry, type StoredError, type TimedOut, type WaitOptions,
+} from './context.ts';
+export type {
+  FireTime, OccurrenceOptions, ScheduleChange, ScheduleDefinition, ScheduleInfo, SchedulePolicies, ScheduleSpec, ScheduleStatus, ScheduleTiming,
+} from './schedules.ts';
 export { registerError } from './step-errors.ts';
 export {
-  Abandoned, Cancelled, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError, Quarantined,
-  ResultTimeoutError, rethrowControlFlow, RipresaError, StepError, StepTimeoutError, Suspended, TaskCancelledError, TaskFailedError,
-  ValueProfileError, WorkerStopping,
+  Abandoned, Cancelled, ContinuedAsNew, ControlFlow, isControlFlow, LeaseLost, Nondeterminism, NonRetryableError, ProtocolMismatchError,
+  Quarantined, ResultTimeoutError, rethrowControlFlow, RipresaError, StepError, StepTimeoutError, Suspended, TaskBoundError,
+  TaskCancelledError, TaskFailedError, ValueProfileError, WaitCancelledError, WorkerStopping,
 } from './errors.ts';
 export { ConsoleLogger, type ConsoleLoggerOptions, type LogFields, type Logger, type LogLevel } from './log.ts';
 export { type MigrateOptions, sqlDir } from './migrate.ts';
