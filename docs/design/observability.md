@@ -83,52 +83,139 @@ scrape's cost; `explain`'s cost; and a check that the counters equal the table (
 
 ### 2.1 Counts maintained incrementally
 
-**Decision: count transitions, not states, in an insert-only table (candidate (c)).** Every
-transition of a task writes one row to `ripresa.metric_deltas` in its own transaction, from an
-`AFTER ... FOR EACH ROW` trigger on `ripresa.tasks` (an insert; an update of `state`; the delete of a
-live task). `tick`'s new `metrics` job folds the rows into three small tables: `metric_edges`, the
-transitions per queue (`(queue, from, to, cause)`, about 25 a queue); `metric_gauges`, the live
-states per routing key (`(queue, task, version, state)`); and `metric_latency`, the histograms per
-queue (`(queue, kind, outcome, bucket)`). A scrape reads those totals as the last fold that drained
-the deltas left them, a consistent cut, or adds the rows not yet folded for this instant's counts
-(2.2), in one statement. Every count is a sum of transitions: a state's gauge is what entered it
-less what left it.
+**Decision: count transitions, not states, in an insert-only table (candidate (c)), each
+transition carrying its own provenance.** Every transition of a task writes one row to
+`ripresa.metric_deltas` in its own transaction, from an `AFTER ... FOR EACH ROW` trigger on
+`ripresa.tasks` (an insert; an update of `state` or of the routing key; the delete of a live task).
+Every writer changes a task's state in one `UPDATE` that also writes what made the transition and
+when (`entered_by`, `entered_at`), with the failure count, error, run and routing key it changes,
+so the trigger reads the whole transition from `OLD` and `NEW` (below). `tick`'s new `metrics` job
+folds the rows into three small tables: `metric_edges`, the transitions per queue (`(queue, from,
+to, op, cause)`); `metric_gauges`, the live states per routing key (`(queue, task, version,
+state)`); and `metric_latency`, the histograms per queue (`(queue, kind, outcome, bucket)`). A
+default scrape reads the consistent cut the fold last published and never a delta; an exact-now
+read adds the unfolded deltas within a physical bound (2.2). Every count is a sum of transitions: a
+state's gauge is what entered it less what left it.
 
-**What is counted.** A delta is `(queue, task, version, from_state, to_state, cause, ms)`: `from` is
-`-` for an insert, `to` is `-` for a delete. From it:
+**Provenance at the transition point** (round 1's B1). A row trigger sees SQL updates, not API
+calls. In round 1 it read a cause off the row's change (`failures` grew, a new error), which it
+can't see when a writer changes a task in several statements: `fail_attempt` writes `failures` and
+`error` before `leave_running` writes `state` (`300_leases.sql:107-128`), so the state change saw
+neither and a zero-backoff failure read as a release; `quarantine` writes its error first too; a
+zero-delay sleep and a release are both `running` → `ready`; and a routing-key move or a repair
+read as a creation. So each transition now says what it is, in the row version that makes it:
 
-| Count | From the transitions |
+- **`tasks.entered_by`** (`"char"`, one byte, a closed vocabulary): for a transition out of
+  `running`, the outcome of the attempt it ends, exactly the value written to `attempts.outcome`
+  (`succeeded`, `failed`, `lost`, `released`, `suspended`, `waiting`, `cancelled`, `quarantined`);
+  for any other transition, its operation (`create`, `promote`, `claim`, `park`, `admit`, `wake`,
+  `deadline`, `cancel`, `resume`, and `quarantined` for a task quarantined while not running).
+- **`tasks.entered_at`** (`timestamptz`): the fence time of the transition. It takes the place of
+  the decided `tasks.claimed_at` (Part 4, Q5) at the same cost and does more: on a transition out
+  of `running`, `OLD.entered_at` is the claim's time, so the attempt's duration is
+  `NEW.entered_at − OLD.entered_at` with no read of `attempts`; and `explain` knows `since` for
+  every state (2.5).
+- **One statement per transition.** Every writer that changes a task in more than one statement
+  today does it in one (the table below): `state`, `entered_by`, `entered_at`, `failures`, `error`,
+  `result`, `run` and `handler_version` change together, so `OLD` and `NEW` are the transition's
+  before and after. The `UPDATE` that changes `state` writes a new row version anyway: the two
+  columns cost no write and no buffer, 9 bytes a row; folding the extra statements saves a row
+  version on `complete`, `fail`, `quarantine` and `continue_as_new` (Part 3.1).
+- **One function ends an attempt.** `ripresa.end_running(p_task, p_outcome, p_state, p_run_at,
+  p_now, ...)` replaces each pair of `end_attempt` and `leave_running` (and `fail_attempt`'s first
+  update): it ends the attempt with `p_outcome`, recording the call's response as `end_attempt`
+  does, and writes the task with `entered_by = p_outcome` in its one `UPDATE`, so the attempt row
+  and the delta can't disagree. `tick`'s `running` job, which ends attempts set-based, takes both
+  values from one column of its CTE.
+
+The trigger derives the delta from `OLD` and `NEW` alone: `op` is `entered_by` (`create` for an
+insert, `delete` for the delete of a live task); `cause` is the error's type in the fixed vocabulary
+when `op` is `failed`, `lost`, `deadline` or `quarantined` (else `''`), read only then, so a large
+stored error costs a claim or a completion nothing; `ms` is schedule-to-start on a claim
+(`NEW.entered_at − OLD.run_at`) and the attempt's duration on a transition out of `running`. A
+transition that changes the routing key (`continue_as_new` into another version,
+`520_children.sql:334-376`) writes two deltas: kind `out` on the old key (its from-state's gauge,
+the edge and the events) and kind `in` on the new key (its to-state's gauge only), so it is never an
+enqueue. A repair writes kind `repair` (gauges only, 2.1, "Drift"). Kind `move` is the default: both
+gauges, the edge and the events. A writer that forgot to set `entered_by` leaves `claim` on a
+transition out of `running` (only a claim enters `running`), which the trigger records as outcome
+`unknown`; the build's randomized test fails on any `unknown`.
+
+**What is counted.** A delta is `(id, xact, queue, task, version, kind, from_state, to_state, op,
+cause, ms, n)`: `from` is `-` for an insert, `to` is `-` for a delete; `xact` is the writing
+transaction's top-level id (2.2). From it:
+
+| Count | From the deltas |
 |---|---|
-| Tasks by queue and state, and per routing key | gauges for the six live states: in less out |
+| Tasks by queue and state, and per routing key | gauges for the six live states: in less out, over kinds `move`, `out`, `in` and `repair` |
 | The ready backlog | the `ready` gauge |
 | The oldest ready task's age | not a count: a probe of each routing key the `ready` gauge says has work (2.2) |
-| Enqueued, started (claims), finished by state | `-` → any; `ready` → `running`; any → `succeeded`, `failed`, `cancelled` (monotonic: retention never subtracts) |
-| Retries | `running` → `scheduled` or `ready` with a failure cause |
-| Failures | attempts ended `failed`, by cause; tasks finished `failed` |
-| Lost leases, recoveries | transitions out of `running` with cause `lease_expired`; those back to `scheduled` or `ready` |
+| Enqueued | op `create`: inserts only, never a key move or a repair |
+| Started (claims) | op `claim` |
+| Finished, by state | any → `succeeded`, `failed`, `cancelled` (monotonic: retention never subtracts) |
+| Attempts, by outcome | every transition out of `running`, by `op`: equal to `attempts.outcome` by construction |
+| Retries, by cause | out of `running` with op `failed` or `lost` into `scheduled` or `ready` |
+| Lost leases, recoveries | op `lost`; those into `scheduled` or `ready` |
 | Quarantined rows | the `quarantined` gauge; quarantines, by cause; and `maintenance_errors` rows, counted per job as `ripresa.maintenance_error` writes them (a row a job could neither process nor quarantine) |
-| Resumed | `quarantined`, `failed`, `cancelled` → `ready` |
-| Schedule-to-start, attempt duration | the `ms` of `ready` → `running` and of every transition out of `running` (2.3) |
+| Resumed | op `resume` |
+| Schedule-to-start, attempt duration | the `ms` of op `claim` and of every transition out of `running`, by outcome (2.3) |
 
-A transition that also changes the routing key (`continue_as_new` into another version, which E11
-allows) is written as two deltas, the old key's exit (`running` → `-`) and the new key's entry
-(`-` → `ready`), so each key's gauges stay exact; the update trigger fires on `state`, `queue`,
-`task` and `handler_version` and skips, in its `WHEN` clause, an update that changes none of them.
-The prototype measured here attributed both ends to the new key: the build round must not.
+The cause vocabulary is the engine's own (`lease_expired`, `deadline_exceeded`, `cancel_enforced`,
+`maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`) and the SDKs' shared one
+(`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`), else
+`error`. A handler's own error type is the application's and unbounded, so it is never a label.
 
-The **cause** is `''` for most transitions; `continued` when `run` grows (`continue_as_new`); and,
-for a transition that charges a failure (`failures` grows) or enters `failed`, `cancelled` or
-`quarantined` with a new error, the error's type when it is one of a fixed vocabulary: the engine's
-own (`lease_expired`, `deadline_exceeded`, `cancel_enforced`, `maintenance_error`, `cancelled`) and
-the SDKs' shared one (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`,
-`unknown_task`), else `error`. A handler's own error type is the application's and unbounded, so it
-is never a label. The trigger reads the error only on those transitions, never on a claim or a
-completion, so a large stored error costs the hot path nothing.
+**Every writer, and how it supplies provenance** (`sql/ripresa` on `main` at 74e5546; every writer
+of `state`, `failures`, the routing key or an attempt's outcome):
+
+| Writer | Lines | Transition | Provenance |
+|---|---|---|---|
+| `enqueue`, `enqueue_many`; `ctx.spawn` and schedule fires through them (`520_children.sql`, `820_schedule_tick.sql`) | `110_enqueue.sql:178` | insert into its first state | the insert sets `entered_by = create`, `entered_at`; an idempotent reply inserts nothing |
+| `claim` | `200_claim.sql:261-276` | `ready` → `running` | `claim`, `entered_at = v_at`, in its one update; the attempt row (`:286`) starts the attempt |
+| claim's flow parking | `200_claim.sql:255` | `ready` → `held` | `park` |
+| claim's deadline | `200_claim.sql:231-235` | `ready` → `failed` | `deadline`, the error in the same update (already one statement) |
+| `complete` | `300_leases.sql:237-240` | `running` → `succeeded` | `end_running('succeeded')`, the result in the same update (today a separate one, `:237`) |
+| `fail` → `fail_attempt` | `300_leases.sql:279`, `:98-138` | `running` → `scheduled`, `ready`, `failed` or `cancelled` | `end_running('failed')` with `failures + 1` and the error: today `:107` writes them before `leave_running` (B1) |
+| `release` | `300_leases.sql:309-312` | `running` → `ready` or `cancelled` | `end_running('released')` |
+| `acknowledge_cancel` | `300_leases.sql:336-338` | `running` → `cancelled` | `end_running('cancelled')` |
+| `quarantine` | `300_leases.sql:369-372` | `running` → `quarantined` | `end_running('quarantined')` with the error: today `:371` writes it first |
+| `put_checkpoint`, a corrupt stored value | `310_checkpoints.sql:169-173` | `running` → `quarantined` | `end_running('quarantined')` with the error (today `:172`, a separate update) |
+| `sleep` | `310_checkpoints.sql:259-262`, `:268-270`, `:283-286` | `running` → `quarantined` (corrupt replay), `cancelled` (a pending cancel, attempt `suspended`), `scheduled` or `ready` | `end_running` with `quarantined` (and the error, today `:261`), `suspended`, `suspended`: a zero-delay sleep is `suspended`, a release `released` |
+| `tick`'s quarantine of a row | `400_tick.sql:263-270` | any live → `quarantined` | `end_running('quarantined')` when running, else one update with `quarantined` and the error |
+| `promote` | `405_tick_promote.sql:16` | `scheduled` → `ready` | `promote` |
+| `running` job | `410_tick_running.sql:114-142` | `running` → `scheduled`, `ready`, `failed` or `cancelled` | its `ended` and `moved` CTEs take the outcome from one column (`lost`, `cancelled`, `failed`); failures and error already change in the same update |
+| `deadlines` job | `420_tick_deadlines.sql:11-20` | `scheduled`, `ready`, `held`, `waiting` → `failed` | `deadline` |
+| `retention` | `430_tick_retention.sql:64`, `:83` | deletes finished tasks and their attempts | none needed: the delete trigger's `WHEN` skips final tasks; finished counts are monotonic |
+| `resolve_wait` (a message, the children) | `500_waits.sql:235` | `waiting` → `ready` | `wake` |
+| `child_finished`, a missing child | `500_waits.sql:289` | `waiting` → `quarantined` | `quarantined`, the error in the same update (already) |
+| `quarantine_corrupt` (a corrupt wait or receive replay) | `500_waits.sql:621-624` | `running` → `quarantined` | `end_running('quarantined')` with the error (today `:623` first) |
+| `suspend` (`receive`, `wait_tasks`) | `500_waits.sql:674-676` | `running` → `waiting` | `end_running('waiting')` |
+| `cancel_at_wait` | `500_waits.sql:690-692` | `running` → `cancelled` | `end_running('cancelled')` |
+| `continue_as_new` | `520_children.sql:355-357`, `:363-376` | `running` → `cancelled`; `running` → `scheduled` or `ready`, maybe into another version | `end_running('cancelled')`; `end_running('succeeded')` writing `payload`, `handler_version`, `failures = 0`, `run + 1`, `result`, `error` in the same update (today a second update, `:373-376`): one delta, or `out` and `in` for a new version |
+| wait timeouts | `530_wait_jobs.sql:77-79` | `waiting` → `ready` | `wake` |
+| cascade cancellation | `530_wait_jobs.sql:230-241` | `scheduled`, `ready`, `held`, `waiting` → `cancelled` | `cancel`; a running child only gets `request_cancel` (`410_tick_running.sql:13-22`), no transition |
+| flow admission | `750_flow.sql:214-220` | `held` → `ready` | `admit` |
+| `flow` job | `760_flow_tick.sql:36-39` | `held` → `ready` | `admit` |
+| `cancel` | `950_admin.sql:175-178` | `scheduled`, `ready`, `held`, `waiting` → `cancelled` | `cancel`; a running task only gets `request_cancel` (`:172`) |
+| `resume` | `950_admin.sql:225-228` | `quarantined`, `failed`, `cancelled` → `ready` | `resume`, `failures = 0` in the same update (already) |
+| `recount_metrics` (E18) | new | none: corrections | deltas of kind `repair` (2.1, "Drift") |
+
+Nothing else writes those columns: the other updates of `ripresa.tasks` (`progress_at`,
+`wait_version`, `mailbox_seq`, `parent_id`, `cascade_pending`, `notify_result`, `counted`,
+`cancel_requested` at `310_checkpoints.sql:157`, `500_waits.sql:271, 330, 649`,
+`510_mailboxes.sql:63`, `520_children.sql:134-148`, `530_wait_jobs.sql:599`,
+`610_notify_api.sql:76`, `700_transactions.sql:107`, `765_flow_count.sql:54`,
+`410_tick_running.sql:16`) change no live gauge, and the trigger's `WHEN` clause skips them in C.
+No engine writer disables triggers or uses `session_replication_role` (Astra's audit). Not on
+`main`: `purge` and E17's move of finished tasks out of `ripresa.tasks` (both delete final tasks,
+which isn't counted; below), and flow control's next slice, whose new writers follow the same rule
+(`entered_by` in the state's update), as must any later epic's.
 
 The gauges per routing key give E11 exact live counts per version and state (STATUS: "the
-inventory's index stays until E18's design shows exact counters per version and state"), with one
-exception: a `scheduled` task that sleeps and one that waits for its retry are one state, and a
-promotion can't tell which it was, so "sleeping" stays E11's probe (Part 4, Q3).
+inventory's index stays until E18's design shows exact counters per version and state"). A
+`scheduled` task that sleeps and one that waits for its retry are one state, but their
+`entered_by` differs (`suspended`, `failed` or `lost`), so the fold could split the gauge at no
+write; as decided, E11 keeps its bounded probe for sleeping tasks (Part 4, Q3).
 
 **The candidates, measured** (Part 3.1 has the method and every run; buffers are exact,
 throughput is indicative on a machine at load 12 to 35):

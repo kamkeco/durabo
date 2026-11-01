@@ -22,10 +22,17 @@ first.
 
 - **Count transitions, not states, in an insert-only table.** An `AFTER ... FOR EACH ROW` trigger on
   `ripresa.tasks` writes one row to `ripresa.metric_deltas` per transition (an insert, an update of
-  `state`, the delete of a live task): routing key, from and to state, a cause from a fixed
-  vocabulary, and a latency (schedule-to-start on a claim, the attempt's duration on its end). A
-  `tick` job, `metrics` (lock 80, last), folds them into per-queue transitions, per-routing-key
-  gauges and per-queue histograms. Gauges are what entered a state less what left it.
+  `state` or the routing key, the delete of a live task): routing key, from and to state, the
+  operation, a cause from a fixed vocabulary, and a latency (schedule-to-start on a claim, the
+  attempt's duration on its end). A `tick` job, `metrics` (lock 80, last), folds them into
+  per-queue transitions, per-routing-key gauges and per-queue histograms. Gauges are what entered a
+  state less what left it.
+- **Each transition carries its provenance in its own row version.** Every writer changes a task's
+  state in one `UPDATE` that also writes `tasks.entered_by` (the ended attempt's outcome, as
+  `attempts.outcome` records it, or the operation) and `tasks.entered_at` (its time, which replaces
+  the decided `claimed_at`), with the failures, error, run and routing key it changes. So a retry,
+  a zero-delay sleep and a release are told apart, a routing-key move or a repair is never an
+  enqueue, and the attempt's duration needs no read of `attempts`.
 - **The writer decides nothing**, so it never waits and never raises `40001`; its row commits or
   rolls back with the transition. The fold deletes exactly the deltas it locked and adds exactly their
   sums. A scrape reads the folded totals and the visible deltas in one statement, so it is exact for

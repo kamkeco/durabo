@@ -968,20 +968,30 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 > design and its measurements: [observability](observability.md); the decision: ADR 0012. Names
 > below are the 1.0 names of [observability](observability.md), 2.8.
 
+**Provenance.** Every write of `tasks.state` is one `UPDATE` (or the insert) that also writes
+`tasks.entered_by` and `tasks.entered_at`, and with them every column the transition changes
+(`failures`, `error`, `result`, `run`, `handler_version`): a writer never changes a task in two
+statements. `entered_at` is the transition's fence time. `entered_by` is, for a transition out of
+`running`, the ended attempt's outcome, the value written to `attempts.outcome` by the same call
+(`ripresa.end_running` writes both); for any other transition its operation: `create`, `promote`,
+`claim`, `park`, `admit`, `wake`, `deadline`, `cancel`, `resume`, or `quarantined` (a task
+quarantined while not running). A stream that adds a transition sets both in the same update.
+
 **Counts.** Every transition of a task writes one row to `ripresa.metric_deltas` in its own
 transaction and subtransaction, from an `AFTER ... FOR EACH ROW` trigger on `ripresa.tasks`: an
-insert (`-` → state), an update of `state` or of the routing key (a key that changes is the old
-key's exit, state → `-`, and the new key's entry, `-` → state), and the delete of a task that isn't
-final (state → `-`).
-The row holds the routing key, the two states, a cause (`''`; `continued` when `run` grows; for a
-transition that charges a failure or enters `failed`, `cancelled` or `quarantined` with a new error,
-the error's type when it is one of `lease_expired`, `deadline_exceeded`, `cancel_enforced`,
-`maintenance_error`, `cancelled`, `nondeterminism`, `undecodable_checkpoint`, `value_profile`,
-`step_timeout`, `unknown_task`, else `error`) and a latency in milliseconds (`ready` → `running`:
-from `run_at` to the claim; out of `running`: the attempt's duration). A stream that adds a
-transition needs nothing more: any write of `tasks.state` is counted. The delete of a final task
-isn't counted (retention and `purge` cost nothing), so finished counts are monotonic totals. The
-tables are internal; their numbers reach clients only through the functions below.
+insert (`-` → state, op `create`), an update of `state` or of the routing key, and the delete of a
+task that isn't final (state → `-`, op `delete`). A routing key that changes writes two rows, kind
+`out` on the old key and kind `in` on the new one, which move gauges and are never counted as a
+creation; a repair writes kind `repair`, which moves gauges only. The row holds the routing key, its
+kind, the two states, the op (`entered_by`), a cause (for op `failed`, `lost`, `deadline` or
+`quarantined`, the error's type when it is one of `lease_expired`, `deadline_exceeded`,
+`cancel_enforced`, `maintenance_error`, `missing_child`, `corrupt_checkpoint`, `cancelled`,
+`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, else
+`error`; otherwise `''`), a latency in milliseconds (a claim: from `run_at` to `entered_at`; out of
+`running`: from the claim's `entered_at` to this one) and the writing transaction's top-level id.
+The delete of a final task isn't counted (retention and `purge` cost nothing), so finished counts
+are monotonic totals. The tables are internal; their numbers reach clients only through the
+functions below.
 
 **Snapshots.** The writer decides nothing and never waits or raises `40001`. The `metrics` job locks
 the deltas it folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their
