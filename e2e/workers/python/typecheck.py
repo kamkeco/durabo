@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-HEAD = '''\
+HEAD = """\
 # pyright: strict
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def report(ctx: ripresa.SyncContext, day: str) -> int:
 
 
 async def produce() -> None:
-'''
+"""
 CALLS = {
     "wrong": ['    await charge.enqueue("not a charge")\n', '    report.sync.enqueue(Charge("o-1", 5))\n'],
     "right": ['    await charge.enqueue(Charge("o-1", 5))\n', '    report.sync.enqueue("2026-11-01")\n'],
