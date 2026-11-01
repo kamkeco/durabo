@@ -678,12 +678,20 @@ topic can carry business identifiers, so it is an attribute (`ripresa.wait.topic
   checkpoint on replay doesn't enqueue again, and the child keeps pointing at the original span.
 - **Replays.** A step, sleep, wait or transactional step answered from its checkpoint is still a
   span, with `ripresa.step.replayed = true` and no error: a trace shows what an attempt replayed.
-- **No values.** No payload, header value, result, checkpoint value or message body in any span,
-  attribute or event. A failure sets the span's status to error with `error.type` (the error's type
-  as stored) and records the exception as the logs may say it (2.7): type, the message cut at 2,000
-  characters and the traceback for a handler's own error; SQLSTATE and the primary message for a
-  database error, never its DETAIL, HINT, CONTEXT or statement; nothing quoted for the SDK's own
-  value errors. `debug_values` changes spans exactly as it changes logs.
+- **No values** (round 1's B5, decided). No payload, header value, result, checkpoint value,
+  message body, error message or traceback in any span name, attribute, event, link or status. A
+  failure sets the span's status to error with no description and `error.type`: the exception's
+  type (its class's qualified name for a handler's own error, as the conventions define
+  `error.type`), plus, for Ripresa's own errors, `ripresa.error.code` (`lease_lost`,
+  `nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`, `unknown_task`, and
+  a database error's SQLSTATE). It adds one `exception` event with `exception.type` only. An
+  exception's message is the application's text, and a handler that raises
+  `ValueError(payload["secret"])` puts a value in it, which no cut-off redacts. So the SDK never
+  calls `record_exception`, and starts its spans with OpenTelemetry's automatic recording off
+  (`record_exception=False`, `set_status_on_exception=False`), which would otherwise attach the
+  message and the stack trace to any exception leaving the span. `debug_values` never applies to
+  spans. Logs keep their redaction as it is (2.7): a handler's own error message and traceback are
+  logged by default, as today.
 
 **SDK metrics,** for what the engine can't see (2.3), with the engine's bucket boundaries passed as
 the API's advisory `explicit_bucket_boundaries_advisory`:
@@ -762,7 +770,8 @@ user code under the lease-deadline rule, as `Lease.log` tracks them today.
 read as an enqueue to a queue of that name).
 
 **Attribute keys:** `messaging.system`, `messaging.destination.name`, `messaging.operation.type`,
-`messaging.operation.name`, `messaging.message.id`, `messaging.batch.message_count`, `error.type`;
+`messaging.operation.name`, `messaging.message.id`, `messaging.batch.message_count`, `error.type`,
+`exception.type` (on the `exception` event, alone); `ripresa.error.code`;
 `ripresa.task.id`, `.name`, `.version`, `.epoch`, `.run`, `.failures`; `ripresa.worker.id`;
 `ripresa.attempt.outcome`; `ripresa.enqueue.outcome`; `ripresa.step.seq`, `.replayed`, `.retry`,
 `.kind`, `.outcome`; `ripresa.sleep.wake_at`; `ripresa.wait.topic`, `.mode`, `.children`,
@@ -804,6 +813,14 @@ for any label added later.
   are children of the spawn's `send` span; the steps replayed after the retry and after the sleep
   carry `ripresa.step.replayed = true`, and their first runs `false`; no span, attribute or event
   holds the canary payload. It fails today (no span at all).
+- *No value in a span, whatever fails* (`sdk-python/otel.e2e.ts`, B5): a handler raises
+  `ValueError(payload["secret"])` with a canary secret, a step raises a database error whose DETAIL
+  quotes the canary (a unique violation on a value of the payload), and a validator rejects a
+  payload quoting it; each run once without and once with `debug_values`. In the exported JSON
+  lines the canary appears in no span name, attribute, event, link or status description; each
+  failed span has status error, `error.type` and one `exception` event with `exception.type` only;
+  the Ripresa error carries `ripresa.error.code`. The logs are checked as they are today, not
+  changed.
 - *The scrape's budget* (`metrics/scrape.e2e.ts`): `metrics()` reads the same buffers with 10,000
   pending and 100,000 finished tasks as with none, and with 1M and 10M under `RIPRESA_E2E_HEAVY=1`;
   its plan reaches every growing table through an index (the operator reads' plan guard). Timing is

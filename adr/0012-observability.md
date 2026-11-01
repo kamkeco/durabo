@@ -55,8 +55,10 @@ first.
   step durations.** The Python SDK emits spans and metrics through `opentelemetry-api` only, an
   optional extra; it propagates W3C `traceparent` and `tracestate` in task headers, follows the
   messaging conventions of a pinned semantic-conventions release (at least 1.27.0) for enqueue and
-  processing, marks replayed steps, and puts no value in any span. Its log records carry the task,
-  the epoch, the worker and, under a span, the trace and span ids.
+  processing, marks replayed steps, and puts no value in any span: a failure records the
+  exception's type and a Ripresa error's code, never its message or traceback, and `debug_values`
+  never applies to spans. Its log records carry the task, the epoch, the worker and, under a span,
+  the trace and span ids; their redaction is unchanged.
 - **Every metric, label, span, attribute, log attribute and explain reason is a 1.0 name** under the
   versioning policy, with closed vocabularies that a minor release may extend and histogram buckets
   fixed for 1.x.

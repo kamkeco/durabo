@@ -1028,6 +1028,9 @@ its value-free fields and its message cut at 500 characters.
 **SDK rules.** An SDK with OpenTelemetry present writes the W3C `traceparent` and `tracestate`
 headers of the current span on every task it creates (unless the caller set them), makes each
 attempt's span a child of the context in those headers, marks a step answered from its checkpoint
-with `ripresa.step.replayed = true`, and puts no value in any span, attribute, event or metric; with
-OpenTelemetry absent it does nothing at all. Its log records carry `ripresa_task_id`,
+with `ripresa.step.replayed = true`, and puts no value in any span, attribute, event, link, status or
+metric. A failure records the exception's type (`error.type`, one `exception` event with
+`exception.type` only) and, for Ripresa's own errors, `ripresa.error.code`; never the exception's
+message or traceback, whatever `debug_values` says, which governs logs only. With OpenTelemetry
+absent it does nothing at all. Its log records carry `ripresa_task_id`,
 `ripresa_epoch`, `ripresa_worker_id` and, under a recording span, `otelTraceID` and `otelSpanID`.
