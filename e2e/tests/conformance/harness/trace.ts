@@ -94,6 +94,8 @@ export interface TraceContext {
 interface Lease {
   alias: string;
   epoch: string;
+  /** The claim's run (contract section 6, item 20): 1, then one more after each continue_as_new. */
+  run: string;
 }
 
 function textOf(arg: { value: ArgText } | undefined): string | null | undefined {
@@ -192,7 +194,11 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
   const leases = new Map<string, Lease>();
   /** Each claimed task's queue, by alias, from its claim's `p_queue`: a spawn's default queue (rule 6). */
   const queues = new Map<string, string>();
-  /** Each task's sleeps by seq, `alias:seq`: a later call at the same seq is a replay (rule 13). */
+  /**
+   * Each task's sleeps by run and seq, `alias:run:seq`: a later call at the same seq in the same run
+   * is a replay (rule 13). continue_as_new clears the task's checkpoints, so a new run's sleep at a
+   * seq an earlier run used is a new one, kept whole (round 8's S2).
+   */
   const sleeps = new Map<string, string>();
   const push = (alias: string, entry: JsonObject): void => {
     const lists = traces.get(alias) ?? { producer: [], worker: [] };
@@ -210,11 +216,11 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       const result = call.results.at(-1);
       if (fn === 'claim') {
         if (result === undefined || call.error !== undefined) continue;
-        const [id, ep, tok] = ['task_id', 'epoch', 'lease_token'].map((c) => result.columns.indexOf(c));
+        const [id, ep, tok, run] = ['task_id', 'epoch', 'lease_token', 'run'].map((c) => result.columns.indexOf(c));
         const queue = textOf(parsed.args.get('p_queue')) ?? null;
         for (const row of result.rows) {
           const alias = ctx.aliases.get(row[id!] ?? '') ?? '<unknown task>';
-          leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?' });
+          leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?', run: (run! >= 0 ? row[run!] : undefined) ?? '1' });
           if (queue !== null) queues.set(alias, queue);
           push(alias, obj([['call', 'claim'], ['args', obj([['queue', queue]])], ['result', `${alias}@${row[ep!]}`]]));
         }
@@ -303,7 +309,9 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
           // Rule 13: a replayed sleep's time is the stored one, whatever the call says (contract
         // section 6, item 13): an SDK may repeat the duration or send the stored wake time.
         // Only a later attempt's: a repeat within the attempt (a lost reply's) must be exact, and keeps them.
-        const at = `${alias}:${canonical(args.find(([k]) => k === 'seq')?.[1] ?? null)}`;
+        // Only within the run whose checkpoint it replays (round 8's S2).
+        const run = leases.get(textOf(parsed.args.get('p_lease_token')) ?? '')?.run ?? '?';
+        const at = `${alias}:${run}:${canonical(args.find(([k]) => k === 'seq')?.[1] ?? null)}`;
         const first = sleeps.get(at);
         if (first !== undefined && first !== epoch) args.splice(0, args.length, ...args.filter(([k]) => k !== 'wake_at' && k !== 'delay_ms'));
         if (first === undefined) sleeps.set(at, epoch ?? '');
