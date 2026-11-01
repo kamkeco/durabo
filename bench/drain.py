@@ -56,6 +56,9 @@ def worker(url: str, queue: str, qty: int, ckpts: int, barrier, out) -> None:
         empty = 0
         for row in rows:
             task_id, epoch, token = row[0], row[1], row[2]
+            if task_id is None:
+                # A give-up row (flow control): the claim gave up a head it couldn't take, and has no task to run.
+                continue
             if ckpts:
                 conn.execute(CHECKPOINTS, (task_id,)).fetchall()
                 for seq in range(ckpts):
