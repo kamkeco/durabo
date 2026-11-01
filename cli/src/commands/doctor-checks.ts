@@ -10,6 +10,7 @@ import { CliError, toCliError } from '../errors.ts';
 import { duration, encodeCursor, int, time } from '../output.ts';
 import { CLI_FUNCTIONS } from './migrate.ts';
 import { LIVE_MS, maintenanceLag, overdue } from './overview.ts';
+import { engineBundle } from "../engine-sql.ts";
 
 export type Status = 'ok' | 'warn' | 'problem' | 'skip';
 
@@ -195,6 +196,103 @@ export async function checkListen(db: Db, other: Db): Promise<CheckResult> {
 // Two kinds of probe. On one connection, transaction after transaction: the server process
 // changing, or a session setting lost, is a pooler handing out its server connections in turn.
 // Across doctor's two connections: one server process serving both, or a setting made on one seen
+
+/** The migrations of the bundle this CLI carries (format 1), by version, or why it can't be read. */
+function bundleMigrations(): Map<number, { name: string; checksum: string }> | string {
+  try {
+    const doc = JSON.parse(engineBundle().text) as { migrations?: Array<{ version: number; name: string; checksum: string }> };
+    return new Map((doc.migrations ?? []).map((m) => [m.version, { name: m.name, checksum: m.checksum }]));
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+interface Registered {
+  readonly version: number;
+  readonly name: string;
+  readonly checksum: string;
+  readonly registered_at: string;
+  readonly applied_at: string | null;
+}
+
+/**
+ * The engine's schema version (E17), and the migrations it registered that this CLI's bundle
+ * doesn't know, a newer release's: the CLI must be upgraded before it migrates (CLI slice 5, item 8).
+ */
+export async function checkSchema(db: Db, f: Facts): Promise<CheckResult> {
+  if (!f.engine) return result('schema', 'skip', SKIP_ENGINE);
+  if (!f.reads) return result('schema', 'skip', SKIP_READS);
+  if (!f.functions.includes('schema_migrations')) {
+    return result('schema', 'warn', 'the engine has no ripresa_v1.schema_migrations, so its schema version is unknown here: an install older than this CLI', [],
+      'run `ripresa migrate --dry-run` as the engine\'s owner: it says the schema version and what a run would do');
+  }
+  const bundle = bundleMigrations();
+  if (typeof bundle === 'string') return result('schema', 'skip', `this CLI's migration bundle can't be read: ${bundle}`);
+  const top = Math.max(0, ...bundle.keys());
+  const s = (await db.one<{ s: { schema_version: number; migrations: Registered[]; next: number | null } }>('select ripresa_v1.schema_migrations(0, 1000) as s')).s;
+  const unknown = s.migrations.filter((m) => bundle.get(m.version)?.checksum !== m.checksum);
+  const pending = s.migrations.filter((m) => m.applied_at === null && !unknown.includes(m));
+  const describe = (m: Registered) => `migration ${m.version} (${m.name}): registered ${time(m.registered_at)}, ${m.applied_at === null ? 'not applied' : `applied ${time(m.applied_at)}`}${bundle.has(m.version) ? ', a checksum other than this CLI\'s' : ''}`;
+  const version = `schema version ${s.schema_version}`;
+  const unread = s.next === null ? [] : ['compared the first 1,000 migrations only'];
+  if (unknown.length > 0) {
+    return result('schema', 'warn', `${version}, and ${unknown.length} migration(s) this CLI's bundle doesn't know (it carries 1 to ${top}): a newer release registered them`,
+      [...unknown.slice(0, 10).map(describe), ...unread],
+      'upgrade this CLI (`ripresa version` names it) to the release that registered them before running `ripresa migrate`, which runs only the migrations of the bundle it carries');
+  }
+  if (pending.length > 0) {
+    return result('schema', 'warn', `${version}, and ${pending.length} migration(s) registered but not applied`, [...pending.slice(0, 10).map(describe), ...unread],
+      'finish them with `ripresa migrate` as the engine\'s owner (`--dry-run` lists the steps left)');
+  }
+  if (s.schema_version < top) {
+    return result('schema', 'warn', `${version}: this CLI carries migrations up to ${top}`, unread,
+      '`ripresa migrate --dry-run` lists what a run would do, and `ripresa migrate`, as the engine\'s owner, does it');
+  }
+  return result('schema', 'ok', `${version}, the latest of this CLI's bundle`, unread);
+}
+
+/** A registration not seen for this long is stale (worker_health); one not seen within LIVE_MS is silent until then. */
+export const STALE_MS = 3_600_000;
+
+interface HealthWorker {
+  readonly worker_id: string;
+  readonly host: string | null;
+  readonly pid: number | null;
+  readonly sdk: string | null;
+  readonly last_seen_at: string;
+  readonly seen_ms_ago: number;
+}
+interface HealthSet {
+  readonly count: number;
+  readonly capped: boolean;
+  readonly workers: readonly HealthWorker[];
+}
+
+/** Silent workers, draining ones and stale registrations, each with its fix (CLI slice 5, item 9). */
+export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
+  if (!f.engine) return result('workers', 'skip', SKIP_ENGINE);
+  if (!f.reads) return result('workers', 'skip', SKIP_READS);
+  if (!f.functions.includes('worker_health')) return result('workers', 'skip', 'the engine has no ripresa_v1.worker_health: an install older than this CLI (`ripresa workers --all` lists every registration)');
+  const h = (await db.one<{ h: { live: { count: number; capped: boolean }; draining: HealthSet; silent: HealthSet; stale: HealthSet } }>(
+    'select ripresa_v1.worker_health($1, $2, 10) as h', [LIVE_MS, STALE_MS])).h;
+  const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
+  const who = (w: HealthWorker) => `worker ${w.worker_id}${w.host ? ` on ${w.host}` : ''}${w.pid !== null ? ` (pid ${w.pid})` : ''}${w.sdk ? `, ${w.sdk}` : ''}, last seen ${duration(w.seen_ms_ago)} ago`;
+  const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
+  const details = [...list(h.silent, 'silent'), ...list(h.draining, 'draining'), ...list(h.stale, 'stale')];
+  const what = [
+    h.silent.count > 0 ? `${n(h.silent)} silent (registered, no heartbeat within ${duration(LIVE_MS)})` : '',
+    h.draining.count > 0 ? `${n(h.draining)} draining` : '',
+    h.stale.count > 0 ? `${n(h.stale)} stale registration(s) (not seen for ${duration(STALE_MS)})` : '',
+  ].filter(Boolean);
+  if (what.length === 0) return result('workers', 'ok', h.live.count === 0 ? 'no worker registered' : `${n(h.live)} live worker(s), none silent, draining or stale`);
+  const fixes = [
+    h.silent.count > 0 ? `a silent worker stopped heartbeating: it hangs, was stopped without draining, or can't reach the database; check its process on its host and restart it if it hangs. Its leases run out and tick takes its tasks back (see tick); after ${duration(STALE_MS)} it counts as stale` : '',
+    h.draining.count > 0 ? 'a draining worker claims nothing more and exits once its running tasks finish: nothing to do unless it stays draining, when one of its tasks may not be ending (`ripresa tasks list --state running`)' : '',
+    h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row; to remove them, as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour' (a worker still alive registers again at its next heartbeat)` : '',
+  ].filter(Boolean).join('; ');
+  return result('workers', 'warn', `${n(h.live)} live; ${what.join(', ')}`, details, fixes);
+}
+
 // on the other, is a pooler reusing the server connection released last (PgBouncer's default),
 // which keeps the first kind quiet for a client alone on it.
 export async function checkPooler(db: Db, other: Db, f: Facts): Promise<CheckResult> {

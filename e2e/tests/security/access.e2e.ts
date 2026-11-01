@@ -83,6 +83,8 @@ const MATRIX: Record<string, Role[]> = {
   'list_schedules(text,integer)': ['observer', 'administrator'],
   'ready_versions(integer,integer,jsonb)': ['observer', 'administrator'],
   'maintenance_lag()': ['observer', 'administrator'],
+  'schema_migrations(integer,integer)': ['observer', 'administrator'],
+  'worker_health(integer,integer,integer)': ['observer', 'administrator'],
   'role_map()': ALL,
   // E08 (transactional steps). The checkpoint is lease-owned; which database a connection reaches
   // is every connecting role's, so an SDK can refuse a transactional step on another database.

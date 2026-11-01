@@ -45,7 +45,7 @@ test('a healthy engine: every check ok, the superuser connection a warning', asy
   const { code, by, text } = await doctor(procs, db.directUrl);
   expect(code).toBe(0);
   expect(statuses(by)).toEqual({
-    postgres: 'ok', engine: 'ok', privileges: 'warn', listen: 'ok', pooler: 'ok', tick: 'ok', quarantine: 'ok', versions: 'ok', retention: 'ok',
+    postgres: 'ok', engine: 'ok', privileges: 'warn', schema: 'ok', listen: 'ok', pooler: 'ok', tick: 'ok', quarantine: 'ok', versions: 'ok', workers: 'ok', retention: 'ok',
   });
   expect(by.postgres?.summary).toMatch(/^PostgreSQL 1[5-8]\.\S* .*\(15 to 18 supported\)$/);
   expect(by.engine?.summary).toMatch(/^installed, protocols 1 to 1 \(this CLI speaks 1\)/);
@@ -221,6 +221,69 @@ test('retention\'s probe, its twenty heads all set aside, says it can\'t see pas
   expect(seen.by.retention).toMatchObject({ status: 'problem', summary: "retention is 24 h behind: finished tasks outlive their queue's retention" });
   expect(seen.by.retention?.details.filter((d) => d.startsWith('retention\'s probe'))).toEqual([]);
 });
+
+// CLI slice 5, item 8. At 7a19862 doctor had no schema check.
+test('CLI slice 5, item 8: doctor reports the schema version, a migration registered but not applied, and migrations a newer release registered that this CLI\'s bundle doesn\'t know, telling the operator to upgrade the CLI before migrating', async ({ db, procs }) => {
+  expect((await doctor(procs, db.directUrl)).by.schema).toMatchObject({ status: 'ok', summary: 'schema version 1, the latest of this CLI\'s bundle', details: [] });
+  // A newer release's loop registered migration 2 (migrate_load records it unapplied), and applied it.
+  await db.query(`insert into ripresa.migrations (version, name, checksum, steps, recorded_by, registered_at)
+                  values (2, 'a newer release''s change', repeat('a', 64), 1, 'load', '2030-01-01T00:00:00Z')`);
+  const newer = await doctor(procs, db.directUrl);
+  expect(newer.by.schema).toMatchObject({
+    status: 'warn',
+    summary: 'schema version 1, and 1 migration(s) this CLI\'s bundle doesn\'t know (it carries 1 to 1): a newer release registered them',
+    details: ['migration 2 (a newer release\'s change): registered 2030-01-01 00:00:00Z, not applied'],
+    fix: expect.stringContaining('upgrade this CLI (`ripresa version` names it) to the release that registered them before running `ripresa migrate`'),
+  });
+  expect(newer.code).toBe(0);
+  await db.query("update ripresa.migrations set applied_at = '2030-01-01T00:01:00Z' where version = 2");
+  expect((await doctor(procs, db.directUrl)).by.schema).toMatchObject({ status: 'warn', summary: expect.stringMatching(/^schema version 2, and 1 migration/), details: ['migration 2 (a newer release\'s change): registered 2030-01-01 00:00:00Z, applied 2030-01-01 00:01:00Z'] });
+  // This bundle's own migration 1 with another checksum is another release's too; an observer sees all of it.
+  await db.query("update ripresa.migrations set checksum = repeat('b', 64) where version = 1");
+  await withLoginRoles(db, { watcher: ['observer'] }, async (urls) => {
+    const seen = (await doctor(procs, urls.watcher as string)).by.schema;
+    expect(seen).toMatchObject({ status: 'warn', summary: expect.stringContaining('2 migration(s) this CLI\'s bundle doesn\'t know') });
+    expect(seen?.details[0]).toMatch(/^migration 1 \(.*\): registered .*, applied .*, a checksum other than this CLI's$/);
+  });
+});
+
+// CLI slice 5, item 9. At 7a19862 doctor had no workers check.
+test('CLI slice 5, item 9: doctor reports silent workers, draining ones and stale registrations on the database clock, each with its fix', async ({ db, procs }) => {
+  const seenAt = async (instant: string, id: string, info: Record<string, unknown>, draining = false) => {
+    const s = await db.session();
+    await s.query("select set_config('ripresa.fake_now', $1, false)", [instant]);
+    await s.query('select ripresa_v1.register_worker($1, $2)', [id, JSON.stringify({ queues: ['q'], capabilities: [{ task: 'job', version: 1 }], ...info })]);
+    if (draining) await s.query('select ripresa_v1.heartbeat_worker($1, true)', [id]);
+  };
+  const now = '2030-01-01T00:10:00Z';
+  const at = { PGOPTIONS: `-c ripresa.fake_now=${now}` };
+  const id = (n: string) => `00000000-0000-4000-8000-0000000000${n}`;
+  await seenAt(now, id('e1'), { host: 'host-live', pid: 11 });
+  await seenAt('2030-01-01T00:09:50Z', id('d1'), { host: 'host-drain', pid: 12, sdk: 'ripresa-python 1.0' }, true);
+  await seenAt('2030-01-01T00:05:00Z', id('51'), { host: 'host-silent', pid: 13 });
+  await seenAt('2029-12-31T20:00:00Z', id('5e'), { host: 'host-gone', pid: 14 });
+  const r = await doctor(procs, db.directUrl, at);
+  expect(r.by.workers).toMatchObject({
+    status: 'warn',
+    summary: '2 live; 1 silent (registered, no heartbeat within 30 s), 1 draining, 1 stale registration(s) (not seen for 1 h)',
+    details: [
+      `silent: worker ${id('51')} on host-silent (pid 13), last seen 5 min ago`,
+      `draining: worker ${id('d1')} on host-drain (pid 12), ripresa-python 1.0, last seen 10 s ago`,
+      `stale: worker ${id('5e')} on host-gone (pid 14), last seen 4 h 10 min ago`,
+    ],
+  });
+  expect(r.by.workers?.fix).toContain('a silent worker stopped heartbeating');
+  expect(r.by.workers?.fix).toContain('a draining worker claims nothing more and exits once its running tasks finish');
+  expect(r.by.workers?.fix).toContain("as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour'");
+  // The silent one heartbeats again, the draining one exits and is silent, the stale one is still there.
+  await seenAt(now, id('51'), { host: 'host-silent', pid: 13 });
+  const later = await doctor(procs, db.directUrl, { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:40Z' });
+  expect(later.by.workers?.summary).toBe('0 live; 3 silent (registered, no heartbeat within 30 s), 1 stale registration(s) (not seen for 1 h)');
+  // Gone, the stale registration leaves only the others; with none at all, ok.
+  await db.query('delete from ripresa.workers');
+  expect((await doctor(procs, db.directUrl, at)).by.workers).toMatchObject({ status: 'ok', summary: 'no worker registered' });
+});
+
 
 test('a quarantined schedule at position 1,001 is found, and past the bound of 10,000 schedules doctor says unknown beyond it, never "none" (CLI Astra review 1, S4)', { timeout: 120_000 }, async ({ db, procs }) => {
   await db.query(`select * from ripresa_v1.put_schedule('s00000', '{"cron": "0 * * * *", "queue": "q", "task": "job", "payload": {}}')`);

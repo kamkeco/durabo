@@ -29,6 +29,8 @@ const CALLS = [
   "select * from ripresa_v1.task_counts('b1', 10000)",
   'select ripresa_v1.list_workers(false, 3600000, null, 1000)',
   'select * from ripresa_v1.maintenance_lag()',
+  'select ripresa_v1.schema_migrations(0, 1000)',
+  'select ripresa_v1.worker_health(3600000, 3600000, 100)',
   "select ripresa_v1.list_tasks(null, null, 'nothing', null, 1000)",
   'select ripresa_v1.list_schedules(null, 1000)',
 ];
