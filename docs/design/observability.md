@@ -296,11 +296,13 @@ It stays for what counters can't give: the oldest ready task's age and the deman
   commit together, so it sees one whole generation. An exact-now read takes the cut rows, the open
   round's pending rows and the deltas in one statement: a batch's deletes and pending rows, and an
   apply batch's cut rows and deletes, become visible together, so the sum is exactly the
-  transitions the snapshot sees, at every level. At READ COMMITTED two statements could see a batch
-  between them and count its rows twice or not at all, so each read is one statement.
+  transitions the snapshot sees. Two statements could see a batch between them and count its rows
+  twice or not at all, so each read is one statement. Every E18 read runs at READ COMMITTED only
+  (R2-B2, 2.2): it refuses REPEATABLE READ and SERIALIZABLE with `25000` before it reads anything,
+  and is VOLATILE, so its statement's snapshot is newer than the call; exactness needs nothing
+  more, a physical bound does (2.2).
 - The prototype held this (`/tmp/e18/probe_full.py`, :55440): 300 one-statement comparisons of the
-  gauges with the tasks table under 8 writers and a concurrent fold, no difference; a REPEATABLE
-  READ scrape gave the same answer before and after other sessions' transitions and a fold.
+  gauges with the tasks table under 8 writers and a concurrent fold, no difference.
 
 **Deletes.** Retention and `purge` delete finished tasks, which no gauge counts: the trigger's
 `WHEN` clause skips them in C, without calling the function, so they cost nothing per task, and
@@ -315,39 +317,45 @@ counts test (2.9) covers it.
 **Drift and its repair.** The counts drift only when a transition bypasses the trigger:
 `session_replication_role = replica`, a disabled trigger, writes by hand to the tasks or metric
 tables (all the owner's or a superuser's), or a bug. `ripresa_v1.recount_metrics(p_queue text)`
-(administrator, audited) repairs a queue, in this order:
+(administrator, audited) repairs a queue, at READ COMMITTED (round 3, R2-B2), in this order:
 
-1. It runs only at REPEATABLE READ or SERIALIZABLE: `25000` at READ COMMITTED, before it reads
-   anything.
-2. **Its first write is the queue's witness row** (round 1's B2): `insert into
-   ripresa.metric_repairs (queue, ...) ... on conflict (queue) do update set repairs = repairs + 1`.
-   Under its transaction snapshot, PostgreSQL lets the first updater of a row win: if another repair
-   of the queue committed after this one's snapshot was taken (whenever that was, even before the
-   call), this write raises `40001`; if one is in progress, it waits for it and then raises `40001`,
-   or goes on if that one rolled back. Two repairs that both saw the same drift can't both commit:
-   the second fails before computing anything, and its retry takes a fresh snapshot that holds the
-   first's correction. An advisory lock wouldn't do: taken after the snapshot, the second would
-   still compute from the old one (Astra).
-3. In the same snapshot it counts the queue's live tasks per routing key and state through their
-   indexes (`tasks_ready`, `tasks_listed`, `tasks_running`, `tasks_held`) and compares them with
-   everything the counts hold for that snapshot: each key's newest cut row of any generation, the
-   open round's pending rows and every visible delta from `low`, uncapped. Never the default read
-   (a published cut, older than the snapshot) nor `p_fresh`'s bounded read: either could count a
-   transition twice or not at all.
-4. It inserts one correcting delta per difference, kind `repair` (`-` → state, `n` the
-   difference), which moves gauges only: never an enqueue, an edge or an event.
+1. It runs only at READ COMMITTED: `25000` at REPEATABLE READ or SERIALIZABLE, an imported
+   snapshot included, before it reads anything, as the reads do (2.2). Round 2 ran it at
+   REPEATABLE READ for its witness, which gave its lookups the old-snapshot exposure of R2-B2: a
+   transaction snapshot older than the call skips every generation, cut row and pending row written
+   since. At READ COMMITTED its one computing statement takes a snapshot newer than the call, so
+   its lookups are bounded as the reads' are, and the witness serializes repairs instead of
+   failing them.
+2. **Its first statement writes the queue's witness row** (round 1's B2): `insert into
+   ripresa.metric_repairs (queue, ...) ... on conflict (queue) do update set repairs = repairs + 1`,
+   whose row lock it holds until it commits. A concurrent repair of the queue waits there for it to
+   commit (or roll back), never computing beside it.
+3. **Its second statement, one statement, computes and writes the correction** from its own
+   snapshot, taken after the witness was granted, so it holds every repair of the queue that
+   committed before: it counts the queue's live tasks per routing key and state through their
+   indexes (`tasks_ready`, `tasks_listed`, `tasks_running`, `tasks_held`), compares them with
+   everything the counts hold for that snapshot (each key's newest cut row of any generation, the
+   open round's live pending row and every visible delta from `low`, uncapped), and inserts one
+   correcting delta per difference, kind `repair` (`-` → state, `n` the difference), which moves
+   gauges only: never an enqueue, an edge or an event. Never the default read (a published cut,
+   older than the snapshot) nor `p_fresh`'s bounded read: either could count a transition twice or
+   not at all. Two statements could see a fold batch between them, so it is one.
 
 Transitions committed after its snapshot carry their own deltas and ones in flight are in neither
-read, so once it commits the gauges equal the table, whatever rounds ran meanwhile (Astra's single
-repair racing a writer and a fold held already; the witness adds the two-repair case). It reads the
-queue's live tasks, not its history: a repair, not a routine call. `ripresa doctor` compares the
-gauges with the bounded counts of `task_counts` where those are exact (below their cap) and suggests
-it. Monotonic totals aren't repaired: Prometheus reads a reset as a counter restart. The prototype
-(`/tmp/e18r2/probe_b2.py`, Part 3.3): without the witness, two REPEATABLE READ repairs of one
-missing ready task left the gauge at 2 for 1 task; with it, the second raised `40001` (and, while
-the first was still open, waited on its row first), its retry found nothing to correct, and the
-gauge was 1; a repair whose snapshot predated a writer's enqueue and a published round corrected
-the missing task and the gauge ended at 2 for 2.
+read, so once it commits the gauges equal the table, whatever rounds ran meanwhile. Two repairs that
+both saw the same drift can't both correct it: the second computes only after the first committed,
+from a snapshot that holds the first's correction. The witness is still needed at READ COMMITTED:
+without it, two repairs compute from snapshots taken before either commits. It reads the queue's
+live tasks, not its history: a repair, not a routine call. `ripresa doctor` compares the gauges
+with the bounded counts of `task_counts` where those are exact (below their cap) and suggests it.
+Monotonic totals aren't repaired: Prometheus reads a reset as a counter restart. The round-3
+prototype (`/tmp/e18r3/probe_b2.py`, Part 3.3): REPEATABLE READ, SERIALIZABLE and an imported
+snapshot refused with `25000`; two overlapping repairs of one missing ready task with the witness,
+the second waiting on the first's row and then correcting nothing, gauge 1 for 1 task; without it
+(the control), both corrected, gauge 2 for 1; a repair computing while a writer's enqueue was open
+and a round sealed corrected the missing task, and the gauge ended at 2 for 2. Round 2's REPEATABLE
+READ protocol had passed Astra's `40001` checks (sequential, overlapping and SERIALIZABLE); it is
+replaced for the bound, not for a race.
 
 **No new wait on a worker-facing call.** The writer is an insert; workers never read or lock a
 delta or a total; the fold locks only deltas and the tables no worker touches. The measured waits
@@ -465,8 +473,37 @@ below it in the key's `(key, gen)` order, where a backward scan from the bound n
 round's rows lie above the bound, outside the index condition; old `metric_published` rows go from
 the front of its key. What a pinned snapshot keeps is still in the index, so the index grows a
 level at a time: at 100,000 pinned dead deltas a default read of 100 routing keys went from 204 to
-304 buffers as the cut index grew from one level to two (Part 3.2). A reader with an old snapshot
-reads its own snapshot's cut, one entry per probe too.
+304 buffers as the cut index grew from one level to two (Part 3.2; 204, 204 and 304 again on the
+round-3 prototype, `rerun_b3.py`).
+
+**Every read at READ COMMITTED** (R2-B2). That argument needs the reader to know the newest
+generation, and finding it is a backward scan that passes every entry its snapshot can't see
+first: a REPEATABLE READ reader whose snapshot is old, or imported from another transaction,
+skipped every generation published since (Astra: 2, 238 and 1,186 buffers at 0, 20,000 and
+100,000 later generations; 2, 238 and 1,185 on the round-3 prototype), and exact-now's lookups
+of the newest cut row and pending row have the same shape. So `metrics`, `demand`, the per-key
+read E11's drain calls (`metric_key_now`, below) and `recount_metrics` (2.1) run at READ COMMITTED
+only: each raises `25000` at REPEATABLE READ or SERIALIZABLE before it reads anything
+(`metrics: must run at READ COMMITTED, not REPEATABLE READ`, hint: call it in autocommit or a READ
+COMMITTED transaction of its own, as the SDKs and the CLI do), as `drain_status` and `patched` do,
+and is VOLATILE, so its statement takes a snapshot when it runs, never older than the call. An
+imported snapshot exists only at those two levels (`SET TRANSACTION SNAPSHOT` needs REPEATABLE READ
+or SERIALIZABLE), so it is refused too. When built, the four join section 3's isolation
+restrictions, with this safety argument: they decide nothing, and the restriction bounds their
+work; a READ COMMITTED statement's snapshot is newer than every generation published before it
+began, so a backward scan meets at most the entries written while it runs (the fold writes one
+generation a round, one batch at a time) before the newest it sees.
+
+The envelope that remains is another session's: one that pins an old horizon keeps dead versions
+from vacuum, and they cost what they cost every PostgreSQL read, the envelope of `tasks_ready`
+(section 7). A READ COMMITTED read still finds the newest generation first and takes one live entry
+per key, since everything that session keeps lies below it in each key's order, and its indexes
+grow a level at a time. On the round-3 prototype (`/tmp/e18r3/probe_b2.py`), with another session
+pinning its snapshot while 0, 20,000 and 100,000 later generations were published (with as many cut
+rows of one routing key and dead pending rows of its open round), read on the reader itself: the
+newest published row 2, 3 and 3 buffers; `metrics` 6, 8 and 9 (one queue: 6, 8, 9); with `p_fresh`
+10, 15 and 16; `metric_key_now` 8, 13 and 14; `demand` 9, 11 and 12; each equal to the table, and
+the pinning session's own call refused with `25000`.
 
 **Exact now, within a physical bound.** With `p_fresh`, the read adds to each key's newest cut row
 of any generation the open round's pending rows and the deltas with `low ≤ id < low + K` (`K` =
@@ -518,8 +555,9 @@ every exact-now read of the prototype.
 | notification queue | `pg_notification_queue_usage()` | constant |
 | `tick` lag | `maintenance_lag()`'s probes (Part 3.2) | its own bounds: index heads, the running set to half the budget |
 
-It is PL/pgSQL with `plan_cache_mode = force_generic_plan`, `jit`, sequential scans, bitmap scans
-and sorts off, as the operator reads: a SQL function is planned again on every call on PostgreSQL
+It is VOLATILE PL/pgSQL, refusing REPEATABLE READ and SERIALIZABLE before anything (above), with
+`plan_cache_mode = force_generic_plan`, `jit`, sequential scans, bitmap scans and sorts off, as the
+operator reads: a SQL function is planned again on every call on PostgreSQL
 15 to 17, and the prototype spent 12 ms a call planning. Every growing table is reached through an
 index. `metrics(p_queue)` reads only that queue's rows, through static branches for one queue and
 for all (S5); with `p_fresh`, the deltas of the range whatever the queue (they have no queue index).
@@ -1051,14 +1089,19 @@ for any label added later.
   quarantine its cause; `continue_as_new` into another version two deltas and no creation; a lost
   lease `lost` with `lease_expired`; and a writer that skips `entered_by` (a test-only update) is
   counted `unknown`;
-- the same at REPEATABLE READ: a scrape transaction reads the same answer around other sessions'
-  transitions and a fold; and the prototype's concurrency check (8 writers, a folder, 300 one-statement
-  comparisons, `/tmp/e18/probe_full.py`);
-- B3, a pinned snapshot over a dead prefix (`/tmp/e18r2/probe_b3.py`): a REPEATABLE READ reader
-  keeps its snapshot while 20,000 and then 100,000 deltas are written, folded in rounds and vacuumed;
-  the default read's buffers stay within one index level of the unpinned read (one live entry per
-  probe, checked from its plan) and equal the table; `p_fresh` reads no delta below `low` and equals
-  the table; with 100,000 under `RIPRESA_E2E_HEAVY=1`;
+- the prototype's concurrency check (8 writers, a folder, 300 one-statement comparisons,
+  `/tmp/e18/probe_full.py`);
+- R2-B2, the isolation restriction: `metrics` (default and `p_fresh`), `demand`, `metric_key_now`
+  and `recount_metrics` called at REPEATABLE READ, at SERIALIZABLE and in a transaction that
+  imported another's snapshot each raise `25000` before reading (the error's hint asserted), and
+  every metric table's scan counters are unchanged by the call; at READ COMMITTED they answer;
+- B3 and R2-B2, a pinned horizon (`/tmp/e18r2/probe_b3.py`, `/tmp/e18r3/probe_b2.py`): another
+  session keeps a REPEATABLE READ snapshot while 20,000 and then 100,000 deltas are written,
+  folded in rounds and vacuumed, and while 100,000 later generations are published; buffers are
+  asserted on the READ COMMITTED reader itself, the default read, `p_fresh`, `metric_key_now` and
+  `demand` each within one index level per probe of the unpinned read (one live entry per probe,
+  checked from its plan) and equal to the table; `p_fresh` reads no delta below `low`; with 100,000
+  under `RIPRESA_E2E_HEAVY=1`;
 - B3, a long write transaction of the database: `p_fresh` answers exactly while fewer than `K`
   deltas follow it and returns `ripresa_metrics_exact` 0 past that, its buffers bounded (a
   test-sized `K` through a test-only setting); the per-key read returns `answered` false; both answer
@@ -1072,11 +1115,11 @@ for any label added later.
   only the quarantine's delta;
 - no wait: with an enqueue left open in another session, `enqueue`, `claim`, `complete` and the
   fold run under `lock_timeout = 1ms` without error, and the fold leaves the open delta;
-- `recount_metrics` repairs a drift made by hand (a delta deleted as the owner) and raises `25000`
-  at READ COMMITTED before reading; two concurrent REPEATABLE READ repairs that both see the drift:
-  the second raises `40001` (sequential snapshots) or waits and raises it (overlapping), and the
-  gauges end equal to the table; a repair whose snapshot predates a writer's transition and a
-  published round ends equal to the table; its corrections move no event counter; the `metrics`
+- `recount_metrics` repairs a drift made by hand (a delta deleted as the owner); two overlapping
+  READ COMMITTED repairs that both see the drift: the second waits on the witness row until the
+  first commits and then corrects nothing, and the gauges end equal to the table; a repair computing
+  while a writer's transition is open and a round seals ends equal to the table; its corrections
+  move no event counter; the `metrics`
   job's plans, its `subxacts` (0), its idle `next_due_at` (null) and its report when skipped.
 
 **Conformance across SDKs** (E14; the Python runner in 1.0, TypeScript's in 1.1): the runner reports
@@ -1308,6 +1351,8 @@ E11's barrier does, the same set of top-level ids).
 | round 3 (`/tmp/e18r3/`): `make_r3.py`, `906_metric_fold_r3.sql`, `common.py` | | round 2's prototype engine with round 3's protocols: the seal's own xid, READ COMMITTED reads, one live pending row per key, `demand`'s unknown; the controls `own_out`, `own_visible`, `pending_per_batch` and `no_witness` through the setting `e18r3.variant` (results in `results.jsonl`) |
 | `probe_ownvis.py` | :55440, `e18r3_ownvis` | a transaction's own xid in its own `pg_current_snapshot()`: not visible before another session's later xid commits, visible after (2.2) |
 | `probe_b1.py` | :55440, `e18r3_b1*` | R2-B1: Astra's own-writer case (1, 1, 1; control 0, 0, 1), the own-visible case (published `ready` 1; control 2), Astra's four late and savepoint writers, all exact (2.2) |
+| `probe_b2.py` | :55440, `e18r3_b2` | R2-B2: every read and the repair refused at REPEATABLE READ, SERIALIZABLE and on an imported snapshot (`25000`, with the hint); READ COMMITTED reads on the reader itself under a pinned horizon at 0, 20,000 and 100,000 later generations (newest row 2, 3, 3; `metrics` 6, 8, 9; `p_fresh` 10, 15, 16; `metric_key_now` 8, 13, 14; `demand` 9, 11, 12; the pinned session's raw lookup 2, 238, 1,185); the repair at READ COMMITTED: overlapping with the witness (waited, gauge 1 for 1), without (2 for 1), racing a writer and a round (2 for 2) (2.1, 2.2) |
+| `rerun_b3.py`, `rerun_s5.py` | :55440, `e18r3_r2b3`, `e18r3_r2s5` | round 2's B3 and S5 probes on the round-3 prototype: default 204, 204, 304 buffers at 0, 20,000, 100,000 pinned dead deltas (one queue 24, 24, 34), `p_fresh` 307, 409, 509 (a pending-row probe per routing key added), all equal to the table, the pinned session refused; the long writer exact at 5,000 more, declining at 30,000, exact two rounds after its commit; one queue 24, 35, 46 at 0, 10,000, 100,000 other keys (2.2, 2.9) |
 
 ## Part 4: open questions for the coordinator
 

@@ -42,15 +42,16 @@ first.
   among those in flight, since a tick's earlier jobs write tasks: its own deltas wait for a round
   that sees it committed, and the low-water mark never passes them before.
 - **One scrape, `ripresa_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
-  PL/pgSQL with a cached generic plan and the operator reads' planner settings. By default it reads
-  the published cut alone, one index entry per queue and routing key whatever snapshots are pinned,
-  and no delta; `p_fresh` adds the open round and the deltas from a low-water mark within a
+  VOLATILE PL/pgSQL with a cached generic plan and the operator reads' planner settings, at READ
+  COMMITTED only, as every E18 read: REPEATABLE READ and SERIALIZABLE, and so an imported snapshot,
+  get `25000` before anything is read. By default it reads the published cut alone, one index entry
+  per queue and routing key whatever other sessions pin, and no delta; `p_fresh` adds the open round and the deltas from a low-water mark within a
   physical bound of 20,000 index entries, and says it can't answer past it. E11 gets the same
   exact-now read per routing key. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready plus
   running plus due work, falling back to capped index counts when the cut is stale.
-  **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at REPEATABLE READ or SERIALIZABLE: its
-  first write is a per-queue witness row, so of two concurrent repairs the second raises `40001`,
-  and it inserts corrections computed from one snapshot against everything the counts hold in it.
+  **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at READ COMMITTED: its first statement
+  writes a per-queue witness row, which a concurrent repair waits on, and its second inserts
+  corrections computed from one later snapshot against everything the counts hold in it.
 - **`ripresa_v1.explain(p_task_id)`** classifies a task by a reason code per state and cause, with
   its facts and what happens next, from `task_detail`'s reads plus four bounded probes; it holds no
   values.
@@ -74,8 +75,10 @@ first.
 - Every writer of a task's state, now and in later epics, sets `entered_by` and `entered_at` in the
   update that changes it; one that forgets is counted with outcome `unknown`, which the tests
   refuse.
-- The default scrape's counts lag by about a round (a second while workers call `tick`), and no
-  snapshot, however old, makes it read more than one index entry per queue and routing key. When
+- The default scrape's counts lag by about a round (a second while workers call `tick`). E18's
+  reads refuse REPEATABLE READ and SERIALIZABLE, so no reader's snapshot is older than its own
+  statement; a horizon another session pins costs them its dead versions, as it costs any read,
+  never more than one live index entry per queue and routing key. When
   nothing calls `tick`, the default counts grow old (their age says so), an exact-now read says it
   can't answer once 20,000 deltas wait, as it does while a write transaction of the database older
   than those deltas runs, and the demand read falls back to counting.

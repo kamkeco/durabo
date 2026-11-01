@@ -1030,7 +1030,7 @@ Xids are compared through `age()`. The caller records the horizon in its own row
 
 ## Observability (E18)
 
-> **Draft, from E18's design round 2 (2026-11-01), for Astra's review: nothing here is built.** The
+> **Draft, from E18's design round 3 (2026-11-02), for Astra's review: nothing here is built.** The
 > design and its measurements: [observability](observability.md); the decision: ADR 0012. Names
 > below are the 1.0 names of [observability](observability.md), 2.8.
 
@@ -1077,8 +1077,15 @@ cut is the counts of the seal's snapshot. A default read reads
 the newest published generation and, per queue and routing key, the newest cut row at or below it,
 in one statement; an exact-now read adds the open round's pending rows and the deltas from the
 low-water mark, in one statement, and answers only while fewer than 20,000 ids were allocated since
-that mark. Both are exact at every isolation level. The job runs at READ COMMITTED only, and skips
-inside a REPEATABLE READ or SERIALIZABLE transaction.
+that mark. The job runs at READ COMMITTED only, and skips inside a REPEATABLE READ or SERIALIZABLE
+transaction. So do the reads, for their bound: `metrics`, `demand`, `recount_metrics` and the
+per-key read E11's drain calls (`ripresa.metric_key_now`) each raise `25000` at REPEATABLE READ or
+SERIALIZABLE, before they read anything, and are VOLATILE, so their one statement takes a snapshot
+never older than the call; an imported snapshot exists only at those levels, so it is refused too.
+When built, they join section 3's isolation restrictions: they decide nothing, and a READ
+COMMITTED statement finds the newest generation, cut row and pending row first, since everything
+its snapshot can't see was written while it ran. A transaction another session holds keeps dead
+versions from vacuum, which cost these reads what they cost any read (section 7's envelope).
 
 **The `metrics` job** (number 80, after `retention`, section 8): each batch one step of the open
 round (seal, fold 99 deltas, apply keys within 499 rows, publish), at most 500 rows with its own,
@@ -1088,10 +1095,10 @@ nothing new publishes only when the published cut is more than 10 s old.
 
 | Function | Returns | Bounds | Roles |
 |---|---|---|---|
-| `metrics(p_queue text default null, p_histograms boolean default true, p_fresh boolean default false)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics, as of the published cut (`ripresa_metrics_age_seconds`), or with `p_fresh` for its own snapshot when it can (`ripresa_metrics_exact` 1), else the published cut (`ripresa_metrics_exact` 0) | one index probe per queue and per routing key in scope, one live entry each whatever snapshots are pinned; one `tasks_ready` probe per routing key with ready tasks (section 7's envelope); no delta; with `p_fresh`, at most 20,000 delta entries and the open round's pending rows | observer and administrator |
-| `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, due bigint, oldest_ready_age_ms bigint, exact boolean, as_of timestamptz)` for one queue: `due` counts its scheduled tasks whose `run_at` has passed and its waiting tasks whose wait timed out, which no worker's `tick` has moved yet; `exact` when every count is the true one as of `as_of` (the published cut's seal time, or the read's snapshot when it counted) and no walk reached `p_cap` | the published cut while it is less than 10 s old, else `tasks_ready` counted to `p_cap` and the running set; `due` along `tasks_scheduled` and `waits_deadline` from their heads, due entries only, to `p_cap` | observer and administrator |
+| `metrics(p_queue text default null, p_histograms boolean default true, p_fresh boolean default false)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics, as of the published cut (`ripresa_metrics_age_seconds`), or with `p_fresh` for its own snapshot when it can (`ripresa_metrics_exact` 1), else the published cut (`ripresa_metrics_exact` 0) | READ COMMITTED only (`25000` otherwise, before reading); one index probe per queue and per routing key in scope, one live entry each whatever other sessions pin; one `tasks_ready` probe per routing key with ready tasks (section 7's envelope); no delta; with `p_fresh`, at most 20,000 delta entries and the open round's pending rows | observer and administrator |
+| `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, due bigint, oldest_ready_age_ms bigint, exact boolean, as_of timestamptz)` for one queue: `due` counts its scheduled tasks whose `run_at` has passed and its waiting tasks whose wait timed out, which no worker's `tick` has moved yet; `exact` when every count is the true one as of `as_of` (the published cut's seal time, or the read's snapshot when it counted) and no walk reached `p_cap` | READ COMMITTED only (`25000` otherwise, before reading); the published cut while it is less than 10 s old, else `tasks_ready` counted to `p_cap` and the running set; `due` along `tasks_scheduled` and `waits_deadline` from their heads, due entries only, to `p_cap` | observer and administrator |
 | `explain(p_task_id uuid)` | `jsonb` or `NULL`: `{"task_id", "state", "reason", "since", "facts", "next", "message"}`, `reason` one of [observability](observability.md) 2.5's codes, chosen from the task's row (`entered_by`, `entered_at`) and its current attempt, deadlines and `tick`'s own precedence first, never from a surviving checkpoint; `ready.worker_unknown` when the worker scan reached its cap; draining workers serve nothing | `task_detail`'s reads plus live, non-draining registrations of its queue (to 1,000), its limit's free slot, tasks ahead (to 1,000), open children (to 1,000) and one job's due head: within `cli_scan_rows()`; the operator reads' planner settings | observer and administrator |
-| `recount_metrics(p_queue text, p_options jsonb default '{}')` | `setof (task text, version int, state text, was bigint, now bigint)`, the corrections it inserted, as deltas of kind `repair` | raises `25000` at READ COMMITTED before reading anything; its first write is the queue's row in `ripresa.metric_repairs`, so a concurrent repair of the queue that committed after its snapshot makes it raise `40001` (one in progress, after waiting for it); then it compares the queue's live tasks with each key's newest cut row, the open round's pending rows and every visible delta from the low-water mark, in its snapshot; options `on_behalf_of`, `reason`; audited | administrator |
+| `recount_metrics(p_queue text, p_options jsonb default '{}')` | `setof (task text, version int, state text, was bigint, now bigint)`, the corrections it inserted, as deltas of kind `repair` | READ COMMITTED only: raises `25000` at REPEATABLE READ or SERIALIZABLE before reading anything; its first statement writes the queue's row in `ripresa.metric_repairs` and holds it to commit, so a concurrent repair of the queue waits for it; its second, one statement, compares the queue's live tasks with each key's newest cut row of any generation, the open round's live pending row and every visible delta from the low-water mark, in its own snapshot, and inserts the corrections; options `on_behalf_of`, `reason`; audited | administrator |
 
 None of them returns a payload, header, result or checkpoint value; `explain` gives an error's type,
 its value-free fields and its message cut at 500 characters.
