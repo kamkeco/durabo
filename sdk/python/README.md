@@ -444,12 +444,20 @@ listener_dsn=None, reconcile_schedules=True)`:
   if given). The producer API has its own small pool (4), opened on first use and kept by the
   process, even when a handler's enqueue opens it.
 - **Timeouts on every connection:** connect timeout, TCP keepalives, TCP user timeout and a
-  statement timeout, all derived from the lease and shorter than `lease / 3` where libpq allows it
-  (its connect timeout can't go below 2 s and keepalive settings are whole seconds; TCP user timeout
-  only exists on Linux). The renewal connection is also bounded client-side by the watchdog. The
-  listener has no statement timeout (it sits idle between calls) but TCP keepalives (10 s, then
-  every 5 s, 3 probes), a 30 s TCP user timeout, a 5 s client-side timeout on each call, and its
-  health ping every 10 s.
+  statement timeout. A worker's own connections derive them from the lease, shorter than
+  `lease / 3` where libpq allows it (its connect timeout can't go below 2 s and keepalive settings
+  are whole seconds; TCP user timeout only exists on Linux). The renewal connection is also bounded
+  client-side by the watchdog. The listener has no statement timeout (it sits idle between calls)
+  but keepalives, a TCP user timeout, a 5 s client-side timeout on each call, and its health ping
+  every 10 s. Exactly, with `t = lease / 3`:
+
+  | Connections | connect | keepalives: idle, interval, count | TCP user timeout | statement timeout | idle in transaction |
+  |---|---|---|---|---|---|
+  | the worker's pool, the renewal connection, both transaction pools | max(2 s, ⌈0.8 t⌉) | max(1 s, ⌊t / 2⌋), max(1 s, ⌊t / 4⌋), 2 | max(500 ms, 0.8 t) | max(200 ms, 0.8 t) | max(10 s, 4 × statement timeout) |
+  | the producers' pools (async and sync), `migrate()`'s session | 10 s | 10 s, 5 s, 3 | 30 s | 30 s | 120 s |
+  | the listener | 5 s | 10 s, 5 s, 3 | 30 s | none | none |
+
+  A 10 s lease gives the first row 3 s, 1 s, 1 s, 2, 2,666 ms, 2,666 ms and 10,664 ms.
 - **READ COMMITTED on the SDK's own connections:** every connection the SDK opens for its engine
   calls (the producer pools, the worker's pool, the transaction pools, the renewal connection, the
   listener and `migrate()`'s session) sets `default_transaction_isolation = read committed` at
