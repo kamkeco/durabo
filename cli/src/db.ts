@@ -96,6 +96,15 @@ export interface ConnectOptions {
   readonly applicationName?: string;
 }
 
+/**
+ * Every session the CLI opens runs at READ COMMITTED, whatever the role's or the database's default
+ * (STATUS, "SDKs run their own engine connections at READ COMMITTED"): engine calls are designed and
+ * proven there, and put_queue refuses changes to per-key settings at REPEATABLE READ and
+ * SERIALIZABLE. It goes in the startup options after the URL's own `options` (or PGOPTIONS), so it
+ * wins over them, as on the Python SDK's listener.
+ */
+export const READ_COMMITTED = '-c default_transaction_isolation=read\\ committed';
+
 /** A pg.Client for the settings, not yet connected; a URL node-postgres can't read is a usage error. */
 export function newClient(settings: Settings, options: ConnectOptions = {}): { client: pg.Client; target: Target } {
   // node-postgres reads any other string as a path on host "base" (a keyword=value string becomes a
@@ -112,6 +121,9 @@ export function newClient(settings: Settings, options: ConnectOptions = {}): { c
     throw usage(`${settings.source}: not a PostgreSQL URL (${err instanceof Error ? err.message : String(err)})`,
       'write it as postgresql://user:password@host:5432/database');
   }
+  // node-postgres resolved `options` from the URL, else PGOPTIONS; it sends them at connect.
+  const params = (client as unknown as { connectionParameters: { options?: string } }).connectionParameters;
+  params.options = params.options ? `${params.options} ${READ_COMMITTED}` : READ_COMMITTED;
   // A connection that fails later must not crash the process: the pending query reports it.
   client.on('error', () => undefined);
   // No password of its own (the URL's, or PGPASSWORD): the password file, read by pgpass.ts, which

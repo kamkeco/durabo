@@ -30,7 +30,11 @@ password. Each is a warning, and part of the fix when authentication then fails.
 
 Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
 client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
-its own transaction, rerun after a serialization failure or deadlock (40001, 40P01).
+its own transaction, rerun after a serialization failure or deadlock (40001, 40P01). Every session
+runs at READ COMMITTED, whatever the role's or the database's default: the CLI adds
+`-c default_transaction_isolation=read\ committed` to the startup options, after the URL's own
+`options` (or `PGOPTIONS`), so it wins over them. Engine calls are designed for READ COMMITTED, and
+`put_queue` refuses changes to per-key settings at REPEATABLE READ and SERIALIZABLE (25000).
 
 Reads need a role mapped to **observer** or **administrator**; `tasks cancel`, `tasks resume`,
 `schedules pause` and `schedules resume` need **administrator** (contract, "Roles, privileges and
