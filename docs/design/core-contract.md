@@ -964,7 +964,7 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 
 ## Observability (E18)
 
-> **Draft, from E18's design round (2026-11-01), for Astra's review: nothing here is built.** The
+> **Draft, from E18's design round 2 (2026-11-01), for Astra's review: nothing here is built.** The
 > design and its measurements: [observability](observability.md); the decision: ADR 0012. Names
 > below are the 1.0 names of [observability](observability.md), 2.8.
 

@@ -1,8 +1,12 @@
 # Observability (E18): design
 
-> **Design round, 2026-11-01. Draft for Astra's review: nothing here is built.** Its decisions are
-> proposals until the coordinator takes them. Measurements are on the shared development machine
-> (Apple M2, PostgreSQL 17, load average 11 to 15), so they are indicative; buffers are exact.
+> **Design round 2, 2026-11-01. Draft for Astra's review: nothing here is built.** Round 2 answers
+> the review of round 1 (B1 to B5, S1 to S5): provenance in the row (2.1), repairs behind a witness
+> row (2.1), rounds that publish a consistent cut and reads with a physical bound (2.2), `explain`'s
+> order (2.5), value-free spans (2.6), and the should-fix items where they belong. Its decisions
+> are proposals until the coordinator takes them. Measurements are on the shared development
+> machine (Apple M2, PostgreSQL 17, load average 7 to 15), so they are indicative; buffers are
+> exact.
 
 E18 ([epic](../../epics/E18-observability.md)) makes every workflow visible: metrics maintained
 incrementally, OpenTelemetry tracing, `ripresa_v1.explain(task)`, structured logs and a demand
@@ -1053,14 +1057,20 @@ envelope on the reference machine.
 
 | Round | Owner | Files | Tests | 1.0 |
 |---|---|---|---|---|
-| **1. Engine: counts, scrape, demand, repair** | a new `ws/observability` builder | `sql/ripresa/900_metrics_counts.sql` (deltas, trigger, totals, fold, the `metrics` job), `905_metrics_read.sql` (`metrics`, `demand`), `915_metrics_repair.sql` (`recount_metrics`); one line in `490_tick_api.sql`; `960_roles.sql`; with the engine core's owner, `tasks.claimed_at` set by the claim (Part 4, Q5); `scripts/check-sql.allow` (`width_bucket`; `pg_notification_queue_usage` is listed already); the contract's "Observability (E18)" made final; `docs/versioning.md`'s five lines | `metrics/counts`, `fold`, `scrape` (default and heavy), plans, budget, the access matrix; `bench/gate.py`'s new numbers and baseline | yes |
-| **2. Engine: `explain`** | the same builder, after round 1 (it reads the gauges' routing keys and `maintenance_lag`'s probes) | `910_explain.sql`; `task_detail`'s reads moved into internal helpers both share (`932`, with the CLI's owner) | `metrics/explain` (a test per reason), budget, canary, access | yes |
-| **3. Python SDK** | the Python SDK's builder | `ripresa[otel]` extra; spans in `_worker.py`, `_run.py`, `_context.py`, `_waits.py`, `_transaction.py`; header propagation in the producer (`_app.py`, `_task.py`); metrics; `Lease.log`'s attributes and the `otel*` filter; `enable_logging(json=True)`; README sections | `sdk-python/otel` (the connected trace), logs, zero cost without the package (the import graph has no `opentelemetry`) | yes |
-| **4. CLI** | `ws/cli` | `tasks show`'s `why:` line and `--json` `explain`; `ripresa metrics [--queue] [--json]` printing `metrics()` as OpenMetrics text or a table; `doctor` reading `ripresa_metrics_unfolded`, the `tick` lag and suggesting `recount_metrics` | `cli/explain`, `cli/metrics`, `cli/doctor` | yes |
-| **5. Conformance** | `ws/conformance` | span reporting in the runner protocol; the cases of 2.9 | the Python runner | yes (TypeScript's runner in 1.1) |
-| **6. Bench** | the engine builder or `ws/perf` | `bench/metrics.py` (1M pending, 10M finished); gate numbers (round 1) | the envelope run | yes |
-| **7. E11's inventory** | E11's engine round | `version_inventory` reads `metric_gauges`; its index dropped if the coordinator agrees (Part 4, Q3) | E11's inventory tests | with E11 |
+| **1. Engine: provenance, counts, rounds, scrape, demand, repair** | a new `ws/observability` builder; the writers' changes with each file's owner (Part 4, Q12) | **B1:** `050_tables.sql` (`tasks.entered_by`, `tasks.entered_at`, in place of the decided `claimed_at`); `ripresa.end_running` in `300_leases.sql` replacing each `end_attempt` and `leave_running` pair and `fail_attempt`'s first update; every writer of 2.1's table setting both columns in its one update (`110`, `200`, `300`, `310`, `400`, `405`, `410`, `420`, `500`, `520`, `530`, `750`, `760`, `950`); `900_metrics_counts.sql` (deltas with `xact`, `kind`, `op`; the trigger). **B3, S2:** `901_metrics_fold.sql` (rounds: seal, fold, apply, publish; `metric_published`, the cut tables, `metric_key_dir`; the `metrics` job at READ COMMITTED, 99 deltas a batch). **S4, S5:** `905_metrics_read.sql` (`metrics` and `demand` with static branches, `metric_key_now`). **B2:** `915_metrics_repair.sql` (`recount_metrics`, its witness table). One line in `490_tick_api.sql`; `960_roles.sql`; `scripts/check-sql.allow` (`width_bucket`, `pg_current_snapshot`, `pg_visible_in_snapshot`, `pg_snapshot_xmin`, `pg_current_xact_id`, `pg_lock_status`, `pg_stat_get_activity`, `pg_prepared_xact`); the contract's "Observability (E18)" made final; `docs/versioning.md`'s five lines | `metrics/counts` (the randomized events and histograms against `attempts`, B1's cases, `unknown` refused), `fold` (rounds, a late commit, a round over several ticks, REPEATABLE READ skips), `scrape` (default and heavy; B3's pinned prefix and long writer; S5's flat one-queue read), `repair` (B2: two repairs, sequential and overlapping; racing a writer and a round), `demand` (S4), plans, budget, the access matrix; `bench/gate.py`'s numbers (Part 3.1's round 2 column) | yes |
+| **2. Engine: `explain`** | the same builder, after round 1 (it reads `entered_by`, the cut's routing keys and `maintenance_lag`'s probes) | `910_explain.sql` (B4's order: deadlines and `tick`'s precedence, `entered_by` and the current attempt, pause, free slot, non-draining workers with `worker_unknown`, what's ahead); `task_detail`'s reads moved into internal helpers both share (`932`, with the CLI's owner) | `metrics/explain`: a test per reason, the 27 precedence pairs of 2.5 and Astra's journal fixtures, budget, canary, access | yes |
+| **3. Python SDK** | the Python SDK's builder | `ripresa[otel]` extra; spans in `_worker.py`, `_run.py`, `_context.py`, `_waits.py`, `_transaction.py`, started with automatic exception recording off and recording only `error.type`, `exception.type` and `ripresa.error.code` (B5); header propagation in the producer (`_app.py`, `_task.py`) with S3's drop-whole policy and its counter; batch spans for mixed queues; `message {name}`; metrics; `Lease.log`'s attributes and the `otel*` filter on every emitting logger (S1); `enable_logging(json=True)`; README sections | `sdk-python/otel` (the connected trace; B5's canary in an exception, a database error and a validator, with and without `debug_values`; S3's near-limit headers), `logs` (S1), zero cost without the package (the import graph has no `opentelemetry`) | yes |
+| **4. CLI** | `ws/cli` | `tasks show`'s `why:` line and `--json` `explain`; `ripresa metrics [--queue] [--json]` printing `metrics()` as OpenMetrics text or a table; `doctor` reading `ripresa_metrics_unfolded`, `ripresa_metrics_exact`, the `tick` lag and suggesting `recount_metrics` | `cli/explain`, `cli/metrics`, `cli/doctor` | yes |
+| **5. Conformance** | `ws/conformance` | span reporting in the runner protocol; the cases of 2.9, B5's and S3's included | the Python runner | yes (TypeScript's runner in 1.1) |
+| **6. Bench** | the engine builder or `ws/perf` | `bench/metrics.py` (1M pending, 10M finished: the default read, `p_fresh`, the fold with its apply step, per-key cardinality to 100,000 keys); gate numbers (round 1) | the envelope run | yes |
+| **7. E11's inventory and drain count** | E18's round 7, after E11's engine round (Astra's E11 round 4 review) | `version_inventory` and the drain count read `metric_key_now` and take `answered = false` as "can't say"; E11's index dropped (decided, Part 4, Q3) | E11's inventory tests, a long writer making the read decline | with E11 |
 | 1.1 | | TypeScript SDK spans, metrics and logs under the same names; attempt-to-attempt links (protocol 2, Part 4, Q4); `baggage` as an opt-in; `ripresa metrics --listen` as an exporter | | no |
+
+**The hot path round 1 builds** (Part 3.1, round 2, buffers of one call on `main` at 74e5546 and
+with the design): enqueue 13 → 17, delayed 10 → 14, `enqueue_many` 11.13 → 16.16 a task, claim 43
+→ 49, claim of 10 41.4 → 47.4 a task, complete 49 → 44, fail with a scheduled retry 46 → 41, with an
+immediate one 50 → 45, final 49 → 44, quarantine 46 → 41, release 40 → 46, sleep 46 → 52, sleep for
+0 50 → 56. The gate's baseline moves to these numbers in round 1.
 
 ## Part 3: measurements
 
@@ -1280,8 +1290,9 @@ from the lock table.
    costs nothing and removes the probe. *Recommendation:* add it, in round 1 with the engine core's
    owner (`050_tables.sql`, `200_claim.sql`).
 6. **The scrape's semantics and the buckets.** By default a scrape gives the counts as of the last
-   drained fold (about a second old under load, at most about 10 s when idle, its age reported),
-   reading no delta; `p_fresh` gives this instant's, adding up to 20,000 unfolded deltas. With the
+   published cut (about a second old under load, at most about 10 s when idle, its age reported),
+   reading no delta; `p_fresh` gives this instant's within its bound of 20,000 deltas, else says it
+   can't (round 2: rounds replace "the last drained fold", B3). With the
    16 boundaries of 2.3, these become 1.0 promises. The alternative, always exact-now, costs about a
    microsecond per unfolded delta (over 5 ms past about 1,000). *Recommendation:* as proposed.
 7. **Flow control's admission count at REPEATABLE READ** (found in passing). `flow_count_add`
@@ -1298,3 +1309,33 @@ from the lock table.
    views; E18 adds none (2.2). *Recommendation:* keep the mechanism, reword the line.
 10. **The bench's drain.** `bench/drain.py` dies on a claim's give-up row (3.1). *Recommendation:*
     the bench's owner fixes its worker loop; until then no 32-worker drain on `main` is trustworthy.
+    (Decided and fixed on `main`, 6979fab.)
+
+Round 2 adds:
+
+11. **`entered_at` in place of `claimed_at`** (Q5 refined). Q5 decided a `claimed_at` the claim
+    sets. Provenance needs the transition's time in every state-changing update anyway, and on an
+    exit from `running` the old row's `entered_at` is the claim's time, so `claimed_at` would be a
+    second column for one of its values. *Recommendation:* `entered_at` alone, as 2.1 designs it
+    (same cost, 8 bytes a row; `explain`'s `since` known for every state).
+12. **The writers' changes outside E18's range.** B1 changes every writer of a task's state: the
+    engine core's files, waits' (`500`, `520`, `530`) and flow control's (`750`, `760`), each a
+    one-update change or `end_running`. *Recommendation:* round 1 makes them with each file's
+    owner, as the brief already planned for `claimed_at`, and the contract's "Provenance" paragraph
+    binds every later writer (flow control's next slice, E11, E17's move).
+13. **The low-water mark reads the lock table.** Exact-now's bound needs this database's running
+    transactions at each round's seal; `pg_locks` (every transaction holds the lock on its own id)
+    joined with `pg_stat_activity`'s `datid` gives them to any role, with no `pg_read_all_stats`
+    needed, once per round. The snapshot's `xmin` alone would be server-wide, and a transaction left
+    open in another database stopped every exact-now read of the prototype on the shared server.
+    *Recommendation:* as designed, with the three functions on `check-sql`'s allow-list.
+14. **Exact-now's envelope.** A write transaction of the database older than 20,000 deltas makes
+    `p_fresh` and E11's per-key read say they can't answer until it ends (the default read is
+    unaffected). Narrowing it to transactions that wrote a delta would need each writing
+    transaction to announce itself (a shared advisory lock, a lock-manager call per transaction on
+    the hot path). *Recommendation:* accept the envelope for 1.0; E11's reads already treat "can't
+    say" as a result.
+15. **The `metrics` job only at READ COMMITTED.** A round's seal needs a fresh snapshot after it
+    reads the last delta id, so the job skips inside a REPEATABLE READ or SERIALIZABLE transaction.
+    SDKs call `tick` at READ COMMITTED; a caller who wraps `tick` at REPEATABLE READ gets every other
+    job and this one's skip. *Recommendation:* as designed, stated in section 8's job table.
