@@ -30,7 +30,8 @@ test("the flow job plans every statement as index probes over grown tables, in e
   invariants.optOut("writes flow-control rows directly (limits, tokens, owed rows, and holders of tasks that don't exist), which neither conserve slots nor belong to attempts", ['I7']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-  await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);
+  // At READ COMMITTED, the only level put_queue sets per-key settings at, whatever RIPRESA_E2E_ISOLATION says.
+  await s.query(`begin isolation level read committed; select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}'); commit`);
   await s.query(`select ripresa_v1.put_queue('other', '{}')`);
   // 2,000 key limits of q: 1,000 with a token and an owed row, 1,000 with a holder.
   await s.query(`insert into ripresa.flow_keys (queue, key, max_running, keep_slots, created_at, updated_at)
@@ -121,7 +122,7 @@ test('the flow job plans its statements once: after warming up, its idle call co
   invariants.optOut('grows its tables with direct inserts, without the attempts, waits and leases the engine would write behind them', ['I1', 'I5', 'S']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-  await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1, "max_outstanding": 100}')`);
+  await s.query(`begin isolation level read committed; select ripresa_v1.put_queue('q', '{"max_running_per_key": 1, "max_outstanding": 100}'); commit`);
   await tasks(s, 1, 2_000, 'q', {});
   // Limits the idle job visits and can do nothing for: a removed one whose holder is a running
   // task's (series 2, task 1), and one lowered from 2 to 1 while two tasks ran (tasks 2 and 3),
@@ -164,7 +165,7 @@ test('the flow job visits at most 100 removed limits, 100 limits holding tasks a
   invariants.optOut("writes flow-control rows directly (limits, tokens, owed rows, and holders of tasks that don't exist), which neither conserve slots nor belong to attempts", ['I7']);
   const s = await db.session();
   await s.query(`set ripresa.fake_now = ${lit(T0)}`);
-  await s.query(`select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}')`);
+  await s.query(`begin isolation level read committed; select ripresa_v1.put_queue('q', '{"max_running_per_key": 1}'); commit`);
   const running = { state: "'running'", epoch: '1', worker_id: 'gen_random_uuid()', lease_token: 'gen_random_uuid()' };
   const grow = async (from: number, to: number) => {
     const g = `generate_series(${from + 1}, ${to}) as g`;
