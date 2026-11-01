@@ -101,7 +101,9 @@ def install(mode: str | None) -> None:
                 order = claimed.payload["order"]
                 log.warning("RV numeric payload %s", order, extra={"payload_order": order})
             else:
-                numbers = [v for v in claimed.payload.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                numbers = [
+                    v for v in claimed.payload.values() if isinstance(v, (int, float)) and not isinstance(v, bool)
+                ]
                 log.warning("started with " + " ".join(str(v) for v in numbers))
 
         _run.Run.__init__ = init  # type: ignore[method-assign]
