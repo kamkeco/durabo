@@ -93,7 +93,22 @@
 (*                 answer: must violate ExpiredCallsFail;                   *)
 (*   "replaywrites" a repeat that matches its record runs its transition    *)
 (*                 again instead of answering from the record: must violate *)
-(*                 OnlyCurrentEpochWrites.                                  *)
+(*                 OnlyCurrentEpochWrites;                                  *)
+(*   "snapshots"   correct, with snapshot reads (contract section 3,        *)
+(*                 "Snapshots"): every call runs at REPEATABLE READ, its    *)
+(*                 snapshot taken when it starts (pc.snap: the time left on *)
+(*                 the lease as that snapshot has it), and a renewal may    *)
+(*                 shorten the lease. A renewal changes only the lease row, *)
+(*                 so locking the task row doesn't refresh it: the fence    *)
+(*                 reads the lease row FOR SHARE, and a call whose lease    *)
+(*                 row was written since its snapshot (pc.chg) fails with   *)
+(*                 40001, writing nothing, and its SDK calls again;         *)
+(*   "snapshotread" the same, but the fence reads the expiry from the       *)
+(*                 snapshot (review B3): renew's update and the deleting    *)
+(*                 end operations still fail with 40001 on a changed row,   *)
+(*                 but a checkpoint whose snapshot predates a renewal that  *)
+(*                 shortened its lease passes after the lease expired:      *)
+(*                 must violate ExpiredCallsFail.                           *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -115,7 +130,8 @@ ASSUME LeaseLen \in Nat /\ LeaseLen >= 2
 ASSUME MaxDelay \in Nat \ {0}
 ASSUME Jumps \in BOOLEAN
 ASSUME Variant \in {"correct", "nolock", "nofence", "noexpiry", "staleclock", "noforce",
-                    "stalecall", "replayloose", "replaywrites"}
+                    "stalecall", "replayloose", "replaywrites", "snapshots", "snapshotread"}
+ASSUME Variant \in {"snapshots", "snapshotread"} => ~Jumps
 
 VARIABLES
     state,       \* state[t]: the task's state
@@ -162,8 +178,22 @@ Phases == {"off", "idle", "wait", "locked", "checked"}
 NoLease == -1
 Free == <<0, "none">>
 
-Off  == [phase |-> "off", op |-> "none", seq |-> 0, late |-> FALSE, rep |-> "no"]
-Idle == [phase |-> "idle", op |-> "none", seq |-> 0, late |-> FALSE, rep |-> "no"]
+Off  == [phase |-> "off", op |-> "none", seq |-> 0, late |-> FALSE, rep |-> "no",
+         snap |-> 0, chg |-> FALSE]
+Idle == [phase |-> "idle", op |-> "none", seq |-> 0, late |-> FALSE, rep |-> "no",
+         snap |-> 0, chg |-> FALSE]
+
+\* Snapshot reads (variants "snapshots" and "snapshotread").
+Snapshots == Variant \in {"snapshots", "snapshotread"}
+InFlight(x) == pc[x].phase \in {"wait", "locked"}
+
+\* A transaction wrote task t's lease row: every call on t in flight has a
+\* snapshot from before it.
+Touch(p, t) ==
+    IF Snapshots
+    THEN [x \in Calls |-> IF x[1] = t /\ p[x].phase \in {"wait", "locked"}
+                          THEN [p[x] EXCEPT !.chg = TRUE] ELSE p[x]]
+    ELSE p
 
 TypeOK ==
     /\ state \in [Tasks -> States]
@@ -177,7 +207,8 @@ TypeOK ==
     /\ lock \in [Tasks -> (Epochs \X Conns) \union {Free}]
     /\ ckpt \in [Tasks -> [Seqs -> 0..MaxEpoch]]
     /\ pc \in [Calls -> [phase: Phases, op: MainOps \union {"renew", "none"},
-                         seq: Seqs \union {0}, late: BOOLEAN, rep: Reps]]
+                         seq: Seqs \union {0}, late: BOOLEAN, rep: Reps,
+                         snap: NoLease..LeaseLen, chg: BOOLEAN]]
     /\ suspends \in 0..MaxSuspends
     /\ renews \in 0..MaxRenews
     /\ badCkpt \in BOOLEAN /\ staleWrite \in BOOLEAN /\ lateCommit \in BOOLEAN
@@ -219,7 +250,14 @@ ExpiryOK(c) ==
     CASE Variant = "noexpiry" -> TRUE
       [] Variant = "staleclock" /\ pc[c].op = "renew" -> ~pc[c].late
       [] Variant = "stalecall" /\ pc[c].op # "renew" -> ~pc[c].late
+      [] Variant = "snapshotread" /\ pc[c].op = "ckpt" -> pc[c].snap > 0
       [] OTHER -> lease[c[1]] > 0
+
+\* Under a snapshot, a lease row written since it: 40001 at the share lock
+\* ("snapshots"), or, with the bare read of "snapshotread", at the update or
+\* delete of the row that every operation but a checkpoint makes.
+SnapshotFails(c) ==
+    Snapshots /\ pc[c].chg /\ (Variant = "snapshots" \/ pc[c].op # "ckpt")
 
 \* OI-15. The engine's lookup of a call that failed the fence: the record of
 \* the call's attempt holds this operation with these arguments ("replayloose"
@@ -261,7 +299,11 @@ Tick ==
     /\ lease' = [t \in Tasks |-> Dec(lease[t])]
     /\ graceIn' = [t \in Tasks |-> Dec(graceIn[t])]
     /\ expiredSeen' = [t \in Tasks |-> expiredSeen[t] \/ lease[t] = 1]
-    /\ UNCHANGED <<state, epoch, failures, cancelReq, attempt, lock, ckpt, pc,
+    \* A snapshot holds the lease's expiry: its time left runs down too.
+    /\ pc' = IF Snapshots THEN [x \in Calls |-> IF InFlight(x) THEN [pc[x] EXCEPT !.snap = Dec(@)]
+                                                ELSE pc[x]]
+            ELSE pc
+    /\ UNCHANGED <<state, epoch, failures, cancelReq, attempt, lock, ckpt,
                    suspends, renews, badCkpt, staleWrite, lateCommit, forced, resp, expiredCommit, badReply>>
 
 \* A backward jump: any running timer moves back up.
@@ -300,7 +342,7 @@ Claim(t) ==                 \* T03: epoch + 1, a new attempt, lease fence_now + 
          /\ attempt' = [attempt EXCEPT ![t][e] = "running"]
          /\ lease' = [lease EXCEPT ![t] = LeaseLen]
          /\ expiredSeen' = [expiredSeen EXCEPT ![t] = FALSE]
-         /\ pc' = [pc EXCEPT ![<<t, e, "main">>] = Idle, ![<<t, e, "renewer">>] = Idle]
+         /\ pc' = [Touch(pc, t) EXCEPT ![<<t, e, "main">>] = Idle, ![<<t, e, "renewer">>] = Idle]
     /\ UNCHANGED <<failures, runIn, cancelReq, graceIn, lock, ckpt, suspends,
                    renews, badCkpt, staleWrite, lateCommit, forced, resp, expiredCommit, badReply>>
 
@@ -309,7 +351,8 @@ Reap(t) ==                  \* T17: a lost lease counts as a failure
     /\ attempt' = [attempt EXCEPT ![t][epoch[t]] = "lost"]
     /\ failures' = [failures EXCEPT ![t] = @ + 1]
     /\ \E sd \in AfterFailure(t, TRUE) : Leave(t, sd[1], sd[2])
-    /\ UNCHANGED <<epoch, lock, ckpt, pc, suspends, renews, badCkpt, staleWrite,
+    /\ pc' = Touch(pc, t)
+    /\ UNCHANGED <<epoch, lock, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
 
 ForceCancel(t) ==           \* T23: one lease after the request, renewed or not
@@ -318,7 +361,8 @@ ForceCancel(t) ==           \* T23: one lease after the request, renewed or not
     /\ attempt' = [attempt EXCEPT ![t][epoch[t]] = "cancelled"]
     /\ Leave(t, "cancelled", 0)
     /\ forced' = [forced EXCEPT ![t] = TRUE]
-    /\ UNCHANGED <<epoch, failures, lock, ckpt, pc, suspends, renews, badCkpt,
+    /\ pc' = Touch(pc, t)
+    /\ UNCHANGED <<epoch, failures, lock, ckpt, suspends, renews, badCkpt,
                    staleWrite, lateCommit, expiredSeen, resp, expiredCommit, badReply>>
 
 CancelNow(t) ==             \* T14
@@ -353,7 +397,9 @@ Start(c, op, s) ==
     /\ CanStart(c, op, s)
     /\ pc' = [pc EXCEPT ![c] = [phase |-> "wait", op |-> op, seq |-> s,
                                 late |-> Live(c[1], c[2]) /\ lease[c[1]] = 0,
-                                rep |-> "no"]]
+                                rep |-> "no",
+                                snap |-> IF Snapshots THEN lease[c[1]] ELSE 0,
+                                chg |-> FALSE]]
     /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
                    attempt, lock, ckpt, suspends, renews, badCkpt, staleWrite,
                    lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
@@ -385,7 +431,8 @@ Lock(c) ==
 AfterEnd(c) ==
     IF pc[c].rep # "no" THEN {Off}
     ELSE {Off} \union {[phase |-> "wait", op |-> pc[c].op, seq |-> 0,
-                        late |-> FALSE, rep |-> r] : r \in {"exact", "other"}}
+                        late |-> FALSE, rep |-> r, snap |-> 0, chg |-> FALSE]
+                       : r \in {"exact", "other"}}
 
 \* The writes of a call whose fence passed, all in the locking transaction.
 \* A call that ends the attempt writes its response record with them (OI-15).
@@ -406,14 +453,17 @@ Commit(c) ==
           /\ UNCHANGED <<state, failures, runIn, lease, cancelReq, graceIn,
                          attempt, suspends, renews, resp>>
        \/ /\ op = "renew"              \* T04: expiry fence_now + lease_ms
-          /\ lease' = [lease EXCEPT ![t] = IF @ > 0 THEN LeaseLen ELSE LeaseLen - 1]
+          \* With snapshots, a renewal may shorten the lease (any lease_ms).
+          /\ \E len \in IF Snapshots THEN 1..LeaseLen
+                        ELSE {IF lease[t] > 0 THEN LeaseLen ELSE LeaseLen - 1} :
+               lease' = [lease EXCEPT ![t] = len]
           /\ renews' = IF renews < MaxRenews THEN renews + 1 ELSE renews
-          /\ pc' = [pc EXCEPT ![c] = Idle]
+          /\ pc' = [Touch(pc, t) EXCEPT ![c] = Idle]
           /\ UNCHANGED <<state, failures, runIn, cancelReq, graceIn, attempt,
                          ckpt, suspends, resp>>
        \/ /\ op \in EndOps
           /\ resp' = [resp EXCEPT ![t][e] = op]
-          /\ \E nxt \in AfterEnd(c) : pc' = [pc EXCEPT ![c] = nxt]
+          /\ \E nxt \in AfterEnd(c) : pc' = [Touch(pc, t) EXCEPT ![c] = nxt]
           /\ \/ /\ op = "complete"     \* T05, also when cancellation is pending
                 /\ attempt' = [attempt EXCEPT ![t][e] = "succeeded"]
                 /\ Leave(t, "succeeded", 0)
@@ -444,7 +494,12 @@ Commit(c) ==
 Finish(c) ==
     /\ pc[c].phase = "locked"
     /\ lock' = [lock EXCEPT ![c[1]] = Free]
-    /\ IF Live(c[1], c[2]) /\ ExpiryOK(c)
+    /\ IF SnapshotFails(c)
+       THEN /\ pc' = [pc EXCEPT ![c] = Idle]   \* 40001: rolled back; the SDK calls again
+            /\ UNCHANGED <<state, epoch, failures, runIn, lease, cancelReq, graceIn,
+                           attempt, ckpt, suspends, renews, badCkpt, staleWrite,
+                           lateCommit, expiredSeen, forced, resp, expiredCommit, badReply>>
+       ELSE IF Live(c[1], c[2]) /\ ExpiryOK(c)
        THEN Commit(c)
        ELSE IF Variant = "replaywrites" /\ Matches(c)
        THEN Commit(c)
@@ -618,6 +673,12 @@ NeverLateCallLocked ==
     ~\E c \in Calls : pc[c].phase = "locked" /\ pc[c].late /\ Live(c[1], c[2])
 \* A retry replays past a checkpoint and writes the next one.
 NeverRetryCheckpoint == ~\E t \in Tasks, s \in Seqs : ckpt[t][s] > 1
+
+\* "snapshots": a live call holds the row lock with a snapshot that has its
+\* lease live, though a renewal shortened it since and it has expired.
+NeverStaleSnapshotLocked ==
+    ~\E c \in Calls : /\ pc[c].phase = "locked" /\ pc[c].chg /\ Live(c[1], c[2])
+                     /\ pc[c].snap > 0 /\ lease[c[1]] = 0
 \* A call whose statement began while its lease was live gets the row lock
 \* after the expiry, its attempt still running and unreaped: only the expiry
 \* test on fence_now, sampled under the lock, can stop it.

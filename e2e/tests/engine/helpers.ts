@@ -131,8 +131,25 @@ export class Engine {
     return rows[0] as R;
   }
 
+  /**
+   * put_queue. Outside a transaction of the test's own, in a READ COMMITTED one, as SDKs and the CLI
+   * run it: put_queue refuses a change to the per-key settings under REPEATABLE READ and
+   * SERIALIZABLE (25000), which RIPRESA_E2E_ISOLATION may make the database's default. Inside the
+   * test's transaction, at that transaction's level.
+   */
   async putQueue(name: string, options: Record<string, unknown>): Promise<Record<string, unknown>> {
-    return this.one('select * from ripresa_v1.put_queue($1, $2)', [name, JSON.stringify(options)]);
+    const sql = 'select * from ripresa_v1.put_queue($1, $2)';
+    const params = [name, JSON.stringify(options)];
+    if (this.client.getTransactionStatus() !== 'I') return this.one(sql, params);
+    await this.client.query('begin isolation level read committed');
+    try {
+      const row = await this.one(sql, params);
+      await this.client.query('commit');
+      return row;
+    } catch (err) {
+      await this.client.query('rollback').catch(() => undefined);
+      throw err;
+    }
   }
 
   async enqueue(queue: string, task: string, payload: unknown, options: Record<string, unknown> = {}): Promise<string> {

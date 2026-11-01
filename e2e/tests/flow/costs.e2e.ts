@@ -176,6 +176,9 @@ test.describe('flow-control costs', () => {
     }
     const run = async (queue: string) => {
       const workers = await Promise.all(Array.from({ length: 8 }, () => Engine.open(db)));
+      // As SDK workers run their own connections (contract section 3), whatever RIPRESA_E2E_ISOLATION
+      // says: these claimers don't retry 40001.
+      for (const w of workers) await w.query("set default_transaction_isolation = 'read committed'");
       const pids = await Promise.all(workers.map((w) => w.pid()));
       let done = 0;
       let claims = 0;
