@@ -228,7 +228,8 @@ throughput is indicative on a machine at load 12 to 35):
 | (b′) adaptive shards by `ctid`, as `flow_counts` | 20 | 51 | 59 | 57 | 46–55%, as `main` | commits (it inserts at REPEATABLE READ; `flow_counts` itself raises `40001`) | 6,425–6,540 |
 | (b″) adaptive shards by id | 21 | 52 | 60 | 58 | 47–60%, as `main` | commits (likewise) | 144–169 |
 | (c) insert-only deltas, no index | 15 | 46 | 52–54 | 50–52 | 45–59%, as `main` | commits | one per transition |
-| (c) as designed: identity key, cause, latency, attempt probe | 17 | 49 | 57–59 | 55–57 | 41–53%, as `main` | commits | one per transition |
+| (c) round 1's prototype: identity key, cause, latency, attempt probe | 17 | 49 | 57–59 | 55–57 | 41–53%, as `main` | commits | one per transition |
+| **(c) as designed in round 2: provenance in the row, one statement per transition** (remeasured, `main` at 74e5546) | **17** | **49** | **44** | **41** (scheduled), **45** (ready) | as round 1's (the same insert) | commits | one per transition |
 | (d) none, bounded probes | 13 | 43 | 49–51 | 47–49 | as `main` | commits | – |
 
 Why (c):
@@ -239,9 +240,11 @@ Why (c):
    producer inside a REPEATABLE READ transaction fails with `40001` whenever any other transaction
    of its queue committed first (probe `/tmp/e18/probe_rr.py`). That breaks "no new wait on a
    worker-facing call" and adds a retry to every E08 transactional step that enqueues.
-2. **It is the cheapest write:** as designed, 4 buffers on an enqueue, 6 on a claim and 8 on a
-   completion (3 of them the attempt-duration probe, which Part 4, Q5 removes), against 5 to 9 for
-   every other candidate on every call.
+2. **It is the cheapest write:** as designed in round 2, 4 buffers on an enqueue and 6 on a claim, a
+   release or a sleep, and 5 fewer than `main` on a completion, a failure or a quarantine, whose
+   two updates of the task become one (Part 3.1), against 5 to 9 more for every other candidate on
+   every call. Provenance makes no other candidate cheaper: (a), (b) and (b″) would need the same
+   two columns and the same one-statement writers, and still pay their own row on every transition.
 3. **Writers never read the counters,** so a long transaction elsewhere can't slow them. (b′)'s
    probe walks every version of its row that a long transaction keeps from pruning, on every
    transition, as a claim walks dead ready entries (contract section 7).
@@ -735,10 +738,22 @@ for any label added later.
 **The rest of the engine's behaviour** (`metrics/counts.e2e.ts`, `metrics/fold.e2e.ts`):
 
 - a randomized workload of every transition (E06's waits, E09's holds, E10's fires, `resume`,
-  `continue_as_new`, lost leases through `fake_now`, retention's and `purge`'s deletes): every gauge
-  of `metrics(p_fresh => true)` equals the table, read in one statement, before any fold, after a
-  partial fold and after all; and the default read, taken right after a drained fold, equals the
-  table as of that fold (no transition between them);
+  `continue_as_new` with and without a new version, lost leases through `fake_now`, zero-backoff
+  retries, zero-delay sleeps, releases, quarantines of each kind, cancels at each call, retention's
+  and `purge`'s deletes), with ground truth kept by the test from each call's response and
+  `ripresa.attempts`: every gauge equals the table, and so do the events: `attempts_total` by
+  outcome equals `attempts.outcome` counted, `task_retries_total` by cause equals the calls that
+  answered `retry_scheduled` plus the leases `tick` reaped into a retry, `enqueued_total` equals the
+  tasks created (never a key move or a repair), `finished_total`, `resumed_total`,
+  `quarantines_total` by cause, and every histogram's `_count` and `_sum` against the attempts'
+  durations and claims' waits recomputed from `entered_at` and `attempts`, empty buckets included;
+  no delta has op `unknown`. Each is read with `metrics(p_fresh => true)` before any fold, after a
+  partial fold and after all, and with the default read right after a round publishes (2.2);
+- B1's cases one by one (Astra's probes, `/tmp/e18r2/probe_b1.py`): a zero-backoff failure is a
+  retry with its cause, not a release; a zero-delay sleep is `suspended`; a release `released`; a
+  quarantine its cause; `continue_as_new` into another version two deltas and no creation; a lost
+  lease `lost` with `lease_expired`; and a writer that skips `entered_by` (a test-only update) is
+  counted `unknown`;
 - the same at REPEATABLE READ: a scrape transaction reads the same answer around other sessions'
   transitions and a fold; and the prototype's concurrency check (8 writers, a folder, 300 one-statement
   comparisons, `/tmp/e18/probe_full.py`);
@@ -848,6 +863,49 @@ completions, retries, final failures, sleeps, releases and quarantines, the gaug
 before any fold (289 deltas), after a fold of 37 and after folding all; under 8 writer threads and a
 thread folding 10 deltas at a time, 300 comparisons in one statement each found no difference; a
 REPEATABLE READ scrape gave the same answer before and after 50 other transitions and a fold.
+
+**Round 2: the hot path with provenance** (`/tmp/e18r2/bench_r2.py`, results
+`/tmp/e18r2/bench_r2.json`; :55442 under the bench lock, 20:24 on 2026-11-01, load average 7 to 9).
+The same method on `main` at 74e5546 (the base), round 1's prototype on it (r1), and round 2's
+design (r2: `/tmp/e18r2/make_engines.py` patches every writer of the table in 2.1 to set
+`entered_by` and `entered_at` in its one update, with `ripresa.end_running`, and adds
+`/tmp/e18r2/905_metric_r2.sql`'s trigger, whose delta also carries `op`, `kind` and the writer's
+`xact`). Two runs, interleaved; every number was the same in both but where a range is shown:
+
+| Call | `main` | r1 | r2 | r2 against `main` |
+|---|---|---|---|---|
+| enqueue | 13 | 17 | 17 | +4 |
+| enqueue, delayed | 10 | 14 | 14 | +4 |
+| `enqueue_many`, per task | 11.13 | 16.16 | 16.16 | +5.03 |
+| claim | 43 | 49 | 49 | +6 |
+| claim of 10, per task | 41.4 | 47.4–49.3 | 47.4 | +6 |
+| complete | 49 | 57–59 | **44** | −5 |
+| fail, retry scheduled | 46 | 54 | **41** | −5 |
+| fail, retry at once (zero backoff) | 50 | 58 | **45** | −5 |
+| fail, final | 49 | 57 | **44** | −5 |
+| quarantine | 46 | 54–56 | **41** | −5 |
+| release | 40 | 48 | 46 | +6 |
+| sleep, scheduled | 46 | 54 | 52 | +6 |
+| sleep for 0 | 50 | 58 | 56 | +6 |
+
+Every call pays the delta's insert, 4 to 6 buffers, as in round 1; the attempt probe is gone
+(`entered_at`); and the calls that changed the task twice (`complete`'s result, `fail`'s failures
+and error, `quarantine`'s error) now change it once, which saves more than the delta costs.
+`continue_as_new` loses its second update the same way. The 32-claimer waits weren't rerun: the
+write is round 1's insert, which added no wait.
+
+**Round 2: provenance** (`/tmp/e18r2/probe_b1.py`, :55440, results `/tmp/e18r2/results.jsonl`),
+Astra's B1 cases on r2: a zero-backoff failure is `running` → `ready`, op `failed`, cause `error`,
+its attempt `failed`; a zero-delay sleep is op `suspended`, a release op `released`, a
+nondeterminism quarantine op `quarantined` with its cause; `continue_as_new` is op `succeeded`, and
+into version 2 kinds `out` and `in` with one creation for one task; a lost lease is op `lost`, cause
+`lease_expired`; a task that slept for 0 and then failed with a one-hour retry has `entered_by`
+`failed`. A randomized workload (300 tasks in 3 queues, two versions, 40 rounds of claims ending in
+every outcome, `continue_as_new` with and without a new version, cancels, resumes, lost leases,
+`tick`) ended with attempts by outcome equal to the deltas out of `running` by op for all seven
+outcomes (136 `succeeded`, 98 `failed`, 40 `lost`, 35 `released`, 35 `suspended`, 19 `cancelled`,
+17 `quarantined`), 308 creations for 308 tasks, no `unknown`, every gauge equal to the table, and
+retries by cause 80 `error` and 40 `lease_expired`.
 
 ### 3.2 The scrape (`/tmp/e18/bench_scrape.py`)
 

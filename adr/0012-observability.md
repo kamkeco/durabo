@@ -60,9 +60,12 @@ first.
 
 ## Consequences
 
-- Each transition costs one insert: +4 buffers on an enqueue, +6 on a claim, +8 on a completion with
-  the attempt-duration probe (which a `claimed_at` column the claim sets would remove). No worker
-  call waits on anything new.
+- Each transition costs one insert: +4 buffers on an enqueue, +6 on a claim, a release or a sleep;
+  a completion, a failure and a quarantine cost 5 fewer than today, since their two updates of the
+  task become one (remeasured in round 2). No worker call waits on anything new.
+- Every writer of a task's state, now and in later epics, sets `entered_by` and `entered_at` in the
+  update that changes it; one that forgets is counted with outcome `unknown`, which the tests
+  refuse.
 - The default scrape's counts lag by one fold (about a second while workers call `tick`); an
   exact-now scrape costs about a microsecond per unfolded delta. When nothing calls `tick`, the
   default counts grow old (their age says so), an exact-now scrape becomes inexact past its cap, and
