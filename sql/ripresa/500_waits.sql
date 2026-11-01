@@ -53,8 +53,10 @@ create index tasks_cascade on ripresa.tasks (finished_at, id)
   where cascade_pending and state in ('succeeded', 'failed', 'cancelled');
 
 -- The wait of a waiting task: at most one per task. Its outcome becomes the checkpoint for seq.
+-- Like every table that names a task, its foreign key doesn't cascade: retention deletes what
+-- names a task before the task (430_tick_retention.sql), and a row it missed fails the delete.
 create table ripresa.waits (
-  task_id uuid primary key references ripresa.tasks (id) on delete cascade,
+  task_id uuid primary key references ripresa.tasks (id),
   seq int not null check (seq >= 0),
   -- The checkpoint kind: receive (a message on topic) or wait (children).
   kind text not null check (kind in ('receive', 'wait')),
@@ -80,9 +82,10 @@ create table ripresa.waits (
 create index waits_deadline on ripresa.waits (deadline_at, task_id) where deadline_at is not null;
 
 -- Mailboxes: messages not yet received, per task and topic in send order. receive deletes the
--- message it takes, whose payload lives on as the receive's checkpoint.
+-- message it takes, whose payload lives on as the receive's checkpoint. Those a finished task
+-- leaves unreceived, up to max_task_messages, retention deletes in bounded chunks before the task.
 create table ripresa.messages (
-  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  task_id uuid not null references ripresa.tasks (id),
   topic text not null,
   position bigint not null,
   payload jsonb not null,
@@ -124,9 +127,10 @@ create index abandoned_owner on ripresa.abandoned (owner_id);
 -- finished_at as of resolution. The wait's checkpoint holds the outcome and the count, and SDKs
 -- page the rows with ripresa_v1.wait_results, so no single value grows with the number of
 -- children. Rows never change: resuming a child later doesn't change what its parent recorded.
--- Deleted with the task, or with its checkpoints by continue_as_new.
+-- Deleted before the task, in retention's bounded chunks, or with its checkpoints by
+-- continue_as_new.
 create table ripresa.wait_results (
-  task_id uuid not null references ripresa.tasks (id) on delete cascade,
+  task_id uuid not null references ripresa.tasks (id),
   seq int not null,
   -- The child's position in the list the caller passed, from 0.
   idx int not null,
@@ -146,6 +150,19 @@ create table ripresa.wait_results (
 -- Whether a parent recorded a child: retention's pin, and a later wait on a deleted child, which
 -- takes the most recent record.
 create index wait_results_child on ripresa.wait_results (child_id, task_id, recorded);
+
+-- Checks that an insert ... ON CONFLICT DO NOTHING (store_checkpoint, resolve_children) wrote every
+-- row: one it skipped conflicted with a row its snapshot sees, which the lock protocol rules out
+-- (the caller looked first, holding the row every writer of that key holds), so it's an internal
+-- error, never a silent skip.
+create function ripresa.assert_written(p_table text, p_written int, p_expected int) returns void
+language plpgsql
+as $$
+begin
+  if p_written is distinct from p_expected then
+    raise exception 'ripresa: internal error: % of % rows written to %: a key was taken', p_written, p_expected, p_table;
+  end if;
+end $$;
 
 -- The children of a child wait as they stand, in the caller's order: from the live task, or for a
 -- child retention deleted after its parent recorded it, from the parent's most recent record of
@@ -174,7 +191,9 @@ as $$
 $$;
 
 -- Resolves child wait p_seq of task p_task_id if it's satisfied: records its rows in wait_results
--- and returns the outcome to checkpoint: {"outcome": "value", "value": {"mode": "all", "count"}},
+-- (ON CONFLICT DO NOTHING only so that a row another transaction committed after a REPEATABLE READ
+-- or SERIALIZABLE caller's snapshot raises 40001, as store_checkpoint's does; every row is
+-- written, or it raises) and returns the outcome to checkpoint: {"outcome": "value", "value": {"mode": "all", "count"}},
 -- or {"mode": "first", "count": 1, "index"} with the winner's position. NULL while it isn't
 -- satisfied. {"missing": <child id>} for a child that is gone without a record: an error, never a
 -- null result. all: every child final. first: the earliest child to finish.
@@ -185,6 +204,7 @@ as $$
 declare
   v_missing uuid;
   v_winner int;
+  v_n int;
 begin
   select s.child_id into v_missing from ripresa.child_states(p_task_id, p_children) as s
   where s.state is null
@@ -199,7 +219,10 @@ begin
     end if;
     insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at)
     select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error, s.finished_at
-    from ripresa.child_states(p_task_id, p_children) as s;
+    from ripresa.child_states(p_task_id, p_children) as s
+    on conflict (task_id, seq, idx) do nothing;
+    get diagnostics v_n = row_count;
+    perform ripresa.assert_written('wait_results', v_n, cardinality(p_children));
     return jsonb_build_object('outcome', 'value', 'value',
       jsonb_build_object('mode', 'all', 'count', cardinality(p_children)));
   end if;
@@ -213,7 +236,10 @@ begin
   insert into ripresa.wait_results (task_id, seq, idx, child_id, state, result, error, finished_at)
   select p_task_id, p_seq, s.idx, s.child_id, s.state, s.result, s.error, s.finished_at
   from ripresa.child_states(p_task_id, p_children) as s
-  where s.idx = v_winner;
+  where s.idx = v_winner
+  on conflict (task_id, seq, idx) do nothing;
+  get diagnostics v_n = row_count;
+  perform ripresa.assert_written('wait_results', v_n, 1);
   return jsonb_build_object('outcome', 'value', 'value',
     jsonb_build_object('mode', 'first', 'count', 1, 'index', v_winner));
 end $$;
@@ -635,16 +661,27 @@ begin
 end $$;
 
 -- Stores a new checkpoint for a running task whose lease the caller holds, as put_checkpoint does,
--- counting as durable progress for the progress deadline.
+-- counting as durable progress for the progress deadline. A call that resolves at once (a receive
+-- with a timeout of 0, a send to a final task, a wait on finished children) writes no row the
+-- task's lock guards, so a repeat of it from a snapshot older than its commit locks the lease, misses
+-- the checkpoint and comes here: ON CONFLICT DO NOTHING makes that repeat fail with 40001 under
+-- REPEATABLE READ and SERIALIZABLE (the row it conflicts with is invisible to its snapshot), which
+-- the caller retries and then gets exists, instead of a unique violation. Under READ COMMITTED the
+-- repeat sees the checkpoint before it gets here (replayed).
 create function ripresa.store_checkpoint(
   p_task ripresa.tasks, p_seq int, p_kind text, p_name text, p_value jsonb, p_now timestamptz)
 returns void
 language plpgsql
 as $$
+declare
+  v_n int;
 begin
   perform ripresa.assert_checkpoint(p_task.id, p_seq, p_kind, p_value);
   insert into ripresa.checkpoints (task_id, seq, kind, name, value, epoch, created_at)
-  values (p_task.id, p_seq, p_kind, p_name, p_value, p_task.epoch, p_now);
+  values (p_task.id, p_seq, p_kind, p_name, p_value, p_task.epoch, p_now)
+  on conflict (task_id, seq) do nothing;
+  get diagnostics v_n = row_count;
+  perform ripresa.assert_written('checkpoints', v_n, 1);
   if p_task.progress_ms is not null then
     update ripresa.tasks as t set progress_at = p_now where t.id = p_task.id;
   end if;
