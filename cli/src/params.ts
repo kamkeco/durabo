@@ -64,7 +64,7 @@ const KEYWORDS: ReadonlyMap<string, Keyword> = new Map<string, Keyword>([
   ['sslpassword', { handling: 'own' }],
   ['sslcertmode', { env: 'PGSSLCERTMODE', handling: 'refuse', ...exact('allow') }],
   ['sslrootcert', { env: 'PGSSLROOTCERT', handling: 'own' }],
-  ['sslcrl', { env: 'PGSSLCRL', handling: 'refuse' }],
+  ['sslcrl', { env: 'PGSSLCRL', handling: 'own' }],
   ['sslcrldir', { env: 'PGSSLCRLDIR', handling: 'refuse' }],
   ['sslsni', { env: 'PGSSLSNI', handling: 'refuse', ...exact('1') }],
   ['requirepeer', { env: 'PGREQUIREPEER', handling: 'refuse' }],

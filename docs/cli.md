@@ -52,10 +52,10 @@ at the first unescaped colon (write `\:` and `\\` for a colon and a backslash in
 isn't a plain file, or that has group or world access, is ignored; one that can't be read gives no
 password. Each is a warning, and part of the fix when authentication then fails.
 
-**TLS has libpq's meaning.** `sslmode`, `sslrootcert`, `sslcert`, `sslkey` and `sslpassword` come
-from the URL's parameters, else `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`, else
-libpq's defaults: `sslmode=prefer`, and `~/.postgresql/root.crt`, `postgresql.crt` and
-`postgresql.key` when they exist.
+**TLS has libpq's meaning.** `sslmode`, `sslrootcert`, `sslcrl`, `sslcert`, `sslkey` and
+`sslpassword` come from the URL's parameters, else `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCRL`,
+`PGSSLCERT` and `PGSSLKEY`, else libpq's defaults: `sslmode=prefer`, and `~/.postgresql/root.crt`,
+`root.crl`, `postgresql.crt` and `postgresql.key` when they exist.
 
 | `sslmode` | What the CLI does |
 |---|---|
@@ -73,6 +73,19 @@ The client certificate is sent when its file exists; its key must then exist and
 world access (0600, or 0640 owned by root), and `sslpassword` decrypts an encrypted key. A
 Unix-domain socket never uses TLS.
 
+**Revocation lists, as libpq checks them** (slice 5). When the server's certificate is checked
+against a root certificate file, it is also checked against the revocation list `sslcrl` names
+(else `PGSSLCRL`; an empty value counts as none), else `~/.postgresql/root.crl`: PEM, one list or
+more. As in libpq, once a list is given every certificate of the server's chain is checked, each
+against its issuer's list (OpenSSL's `CRL_CHECK_ALL`), so the file must hold a current list from
+each CA of the chain, its root included. A revoked certificate exits 3 naming the list and where it
+came from (`prefer` falls back to plaintext, as libpq's does); a chain the list can't cover, or a
+list expired or badly signed, exits 3 too. As in libpq, no list applies without a root certificate
+file (`sslmode=require` alone checks nothing) or with `sslrootcert=system`, and a list file that
+doesn't exist checks nothing (a warning when `sslcrl` named it). A file that isn't a PEM revocation
+list is refused, exit 2, where libpq would silently check nothing. `sslcrldir` (and `PGSSLCRLDIR`)
+is refused, exit 2.
+
 **Channel binding has libpq's meaning** (CLI Astra review 2, B2). `channel_binding` (else
 `PGCHANNELBINDING`) is `prefer` by default: over TLS, the CLI authenticates with
 SCRAM-SHA-256-PLUS whenever the server offers it, binding the session to the server's certificate,
@@ -86,11 +99,10 @@ exits 3, naming `channel_binding=require` and where it came from.
 libpq's other security settings are refused before connecting,
 with exit 2, unless at the value that is what the CLI does anyway: `sslnegotiation` (`postgres`
 only), `gssencmode` (`disable` only), `sslsni` (`1`),
-`sslcertmode` (`allow`), `sslcompression` (`0`), and `sslcrl`, `sslcrldir`,
+`sslcertmode` (`allow`), `sslcompression` (`0`), and `sslcrldir`,
 `ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslkeylogfile`, `require_auth` and
-`requirepeer`, or their variables; so are any other `sslmode`, and a `~/.postgresql/root.crl` when
-the certificate is checked (libpq would check that revocation list; the CLI doesn't read one). The CLI never connects with weaker security than was
-asked. A failure of TLS itself (a server without it, a certificate that fails the check or doesn't
+`requirepeer`, or their variables; so is any other `sslmode`. The CLI never connects with weaker
+security than was asked. A failure of TLS itself (a server without it, a certificate that fails the check or doesn't
 name the host) exits 3, naming the `sslmode` and where it came from.
 
 Every connection has the SDK's producer limits: 10 s to connect (or `connect_timeout`), a 30 s

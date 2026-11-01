@@ -141,7 +141,8 @@ test('a TLS setting or value the CLI doesn\'t implement is refused before connec
       ['?sslnegotiation=direct', {}, "sslnegotiation in --url: sslnegotiation=direct isn't implemented by the CLI (it accepts postgres), and it won't connect other than as asked"],
       ['?gssencmode=require', {}, "gssencmode in --url: gssencmode=require isn't implemented by the CLI (it accepts disable)"],
       ['', { PGGSSENCMODE: 'prefer' }, "PGGSSENCMODE: gssencmode=prefer isn't implemented by the CLI"],
-      ['?sslcrl=/tmp/root.crl', {}, "sslcrl in --url: sslcrl=/tmp/root.crl isn't implemented by the CLI"],
+      ['?sslcrldir=/tmp/crls', {}, "sslcrldir in --url: sslcrldir=/tmp/crls isn't implemented by the CLI"],
+      ['', { PGSSLCRLDIR: '/tmp/crls' }, "PGSSLCRLDIR: sslcrldir=/tmp/crls isn't implemented by the CLI"],
       ['?channel_binding=bound', {}, "channel_binding in --url: channel_binding=bound isn't one of libpq's values (disable, prefer, require)"],
       ['?ssl=1', {}, "ssl in --url: ssl isn't a libpq connection parameter (it is node-postgres's; the CLI reads libpq's sslmode), and libpq refuses it"],
       // CLI Astra review 2, B1: every parameter as libpq reads it, the last occurrence winning.

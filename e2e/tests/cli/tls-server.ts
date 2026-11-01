@@ -5,6 +5,8 @@
 // CA; a client CA signs a certificate for the role certuser, whose key also exists encrypted.
 // pg_hba: certuser by certificate over TLS, sslonly refused without TLS, scramuser by SCRAM and
 // pwuser by a cleartext password (both PASSWORD; CLI Astra review 2, B2), everyone else trusted.
+// With `signedByCa` (CLI slice 5, item 6) the server's certificate is signed by a test CA instead,
+// which issues two revocation lists: one revoking nothing, one revoking the server's certificate.
 //
 // ripresa_v1.hello is a stub that records pg_stat_ssl for the session calling it, so `ripresa
 // version --url` proves which connections were encrypted, with no engine installed. The binaries:
@@ -31,6 +33,8 @@ export interface TlsServer {
   readonly clientKey: string;
   readonly clientKeyEncrypted: string;
   readonly passphrase: string;
+  /** With signedByCa: the CA that signed the server's certificate, and its revocation lists, PEM. */
+  readonly ca: { readonly cert: string; readonly clean: string; readonly revoked: string } | undefined;
   url(user?: string, host?: string, params?: Record<string, string>): string;
   /** Runs SQL as the superuser, on a plaintext connection over the socket. */
   sql<R extends pg.QueryResultRow = Record<string, unknown>>(text: string, values?: unknown[]): Promise<R[]>;
@@ -73,7 +77,23 @@ function selfSigned(dir: string, name: string, cn: string, extra: string[] = [])
   chmodSync(join(dir, `${name}.key`), 0o600);
 }
 
-export async function startTlsServer(bin: string): Promise<TlsServer> {
+/** The server's key and a certificate for localhost signed by a CA, and the CA's two revocation lists (`openssl ca`). */
+function signedByCa(dir: string): void {
+  selfSigned(dir, 'ca', 'ripresa-test-ca');
+  openssl(dir, ['req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', 'server.key', '-out', 'server.csr', '-subj', '/CN=localhost']);
+  chmodSync(join(dir, 'server.key'), 0o600);
+  writeFileSync(join(dir, 'server.ext'), 'subjectAltName=DNS:localhost\n');
+  openssl(dir, ['x509', '-req', '-in', 'server.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial', '-out', 'server.crt', '-days', '2', '-extfile', 'server.ext']);
+  writeFileSync(join(dir, 'ca.cnf'), '[ca]\ndefault_ca = test\n[test]\ndatabase = index.txt\ncrlnumber = crlnumber\ndefault_md = sha256\ndefault_crl_days = 2\n');
+  writeFileSync(join(dir, 'index.txt'), '');
+  writeFileSync(join(dir, 'crlnumber'), '01\n');
+  const ca = ['ca', '-config', 'ca.cnf', '-keyfile', 'ca.key', '-cert', 'ca.crt'];
+  openssl(dir, [...ca, '-gencrl', '-out', 'clean.crl']);
+  openssl(dir, [...ca, '-revoke', 'server.crt']);
+  openssl(dir, [...ca, '-gencrl', '-out', 'revoked.crl']);
+}
+
+export async function startTlsServer(bin: string, options: { signedByCa?: boolean } = {}): Promise<TlsServer> {
   // Under /tmp: the socket's path must stay short.
   const dir = mkdtempSync('/tmp/ripresa-tls-');
   const data = join(dir, 'data');
@@ -92,7 +112,8 @@ export async function startTlsServer(bin: string): Promise<TlsServer> {
   };
   try {
     execFileSync(join(bin, 'initdb'), ['-D', data, '-U', 'ripresa', '-A', 'trust', '-E', 'UTF8', '--no-sync', '--no-instructions'], { stdio: 'pipe' });
-    selfSigned(dir, 'server', 'localhost', ['-addext', 'subjectAltName=DNS:localhost']);
+    if (options.signedByCa) signedByCa(dir);
+    else selfSigned(dir, 'server', 'localhost', ['-addext', 'subjectAltName=DNS:localhost']);
     selfSigned(dir, 'other', 'ripresa-other-ca');
     selfSigned(dir, 'clientca', 'ripresa-client-ca');
     openssl(dir, ['req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', 'client.key', '-out', 'client.csr', '-subj', '/CN=certuser']);
@@ -139,6 +160,7 @@ export async function startTlsServer(bin: string): Promise<TlsServer> {
       port, dir, passphrase,
       serverCert: join(dir, 'server.crt'), serverKey: join(dir, 'server.key'), otherCert: join(dir, 'other.crt'),
       clientCert: join(dir, 'client.crt'), clientKey: join(dir, 'client.key'), clientKeyEncrypted: join(dir, 'client-encrypted.key'),
+      ca: options.signedByCa ? { cert: join(dir, 'ca.crt'), clean: join(dir, 'clean.crl'), revoked: join(dir, 'revoked.crl') } : undefined,
       url: (user = 'ripresa', host = 'localhost', params = {}) => {
         const query = new URLSearchParams(params).toString();
         return `postgresql://${user}@${host}:${port}/postgres${query ? `?${query}` : ''}`;

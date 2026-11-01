@@ -12,17 +12,20 @@
 // verify-full also checks that it names the host. A root certificate file that exists makes any
 // encrypted attempt check the CA (so require behaves as verify-ca, and prefer falls back to
 // plaintext when the check fails, as libpq's does). sslrootcert=system takes the system's CAs and
-// implies verify-full, as libpq 16's does. No TLS over a Unix-domain socket. Every other security
-// setting of libpq, and every value this doesn't implement, is refused before connecting (exit 2):
-// the CLI never connects with weaker security than was asked.
+// implies verify-full, as libpq 16's does. With a root certificate file, sslcrl (else PGSSLCRL,
+// else ~/.postgresql/root.crl) is the revocation list the whole chain is checked against, as in
+// libpq (CLI slice 5, item 6). No TLS over a Unix-domain socket. Every other security setting of
+// libpq (sslcrldir among them), and every value this doesn't implement, is refused before
+// connecting (exit 2): the CLI never connects with weaker security than was asked.
 
 import { readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { ConnectionOptions } from 'node:tls';
+import { type ConnectionOptions, createSecureContext } from 'node:tls';
 
 import { CliError, usage } from './errors.ts';
 import type { ConnParams } from './params.ts';
+import { warn } from './warnings.ts';
 
 export type SslMode = 'disable' | 'allow' | 'prefer' | 'require' | 'verify-ca' | 'verify-full';
 const MODES: readonly string[] = ['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'];
@@ -39,6 +42,8 @@ export interface Tls {
   readonly verify: 'none' | 'ca' | 'full';
   /** The root certificates checked against: a file, the system's, or none. */
   readonly roots: string;
+  /** The revocation list the chain is checked against: a file, or none. */
+  readonly revocation: string;
   /** node's TLS options for an encrypted attempt (verify-full adds the host). */
   readonly options: ConnectionOptions;
   /**
@@ -89,7 +94,7 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
     throw usage(`sslrootcert=system (${rootGiven?.from}) needs sslmode=verify-full, as in libpq 16, but ${modeGiven?.from} says ${mode}`,
       'drop sslmode (sslrootcert=system implies verify-full) or set it to verify-full; or point sslrootcert at a CA file');
   }
-  if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', options: {}, channelBinding, bindingSource };
+  if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', revocation: 'none', options: {}, channelBinding, bindingSource };
 
   // The root certificates: system's, a file given, or ~/.postgresql/root.crt when it exists.
   const rootPath = rootGiven !== undefined && !system ? rootGiven.value : join(home, '.postgresql', 'root.crt');
@@ -100,11 +105,31 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
       'point sslrootcert (or PGSSLROOTCERT) at the CA that signed the server\'s certificate, use sslrootcert=system for the system\'s CAs (with verify-full), or choose an sslmode that doesn\'t check certificates');
   }
   const verify = mode === 'verify-full' ? 'full' : ca !== undefined ? 'ca' : 'none';
-  // libpq would also check ~/.postgresql/root.crl; this doesn't read revocation lists, so it won't verify without it.
-  const crl = join(home, '.postgresql', 'root.crl');
-  if (verify !== 'none' && present(crl)) {
-    throw usage(`${crl} exists, and libpq would check the server's certificate against that revocation list, which the CLI doesn't read`,
-      'move the file away to connect without revocation checks, or connect with psql, which reads it');
+  // Revocation as libpq's (fe-secure-openssl.c): only with a root certificate file, never with
+  // sslrootcert=system or without one: sslcrl (an empty one counts as not given), else
+  // ~/.postgresql/root.crl. A file that doesn't exist is no revocation check, as in libpq (a
+  // warning when sslcrl named it). One that exists is checked for the whole chain, each certificate
+  // against its issuer's list: node's crl sets OpenSSL's CRL_CHECK and CRL_CHECK_ALL, as libpq
+  // does. One that isn't a PEM revocation list is refused, where libpq would check nothing.
+  const crlGiven = get('sslcrl');
+  const crlNamed = crlGiven !== undefined && crlGiven.value !== '' ? crlGiven : undefined;
+  let crl: string | undefined;
+  let revocation = 'none';
+  if (ca !== undefined) {
+    const crlPath = crlNamed?.value ?? join(home, '.postgresql', 'root.crl');
+    const crlFrom = crlNamed?.from ?? 'the default';
+    if (present(crlPath)) {
+      crl = read(crlPath, 'certificate revocation list', crlFrom);
+      try {
+        createSecureContext({ crl });
+      } catch (err) {
+        throw usage(`${crlPath} (${crlFrom}) isn't a PEM certificate revocation list: ${err instanceof Error ? err.message : String(err)}`,
+          'point sslcrl (or PGSSLCRL) at the revocation lists, in PEM, of the CAs in the server\'s chain (libpq would check nothing against this file)');
+      }
+      revocation = `revocation list ${crlPath} (${crlFrom})`;
+    } else if (crlNamed !== undefined) {
+      warn(`${crlNamed.from}: sslcrl=${crlPath} doesn't exist, so the server's certificate isn't checked for revocation (libpq goes on without it too)`);
+    }
   }
 
   // The client certificate, sent when its file exists; then its key must exist and be private.
@@ -127,12 +152,13 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   const options: ConnectionOptions = {
     rejectUnauthorized: verify !== 'none',
     ...(ca === undefined ? {} : { ca }),
+    ...(crl === undefined ? {} : { crl }),
     ...(verify === 'full' ? {} : { checkServerIdentity: () => undefined }),
     ...client,
   };
   const attempts = mode === 'allow' ? [false, true] : mode === 'prefer' ? [true, false] : [true];
   const roots = system ? 'the system\'s root certificates (sslrootcert=system)' : ca !== undefined ? `root certificate file ${rootPath}` : 'none';
-  return { mode, modeSource, attempts, verify, roots, options, channelBinding, bindingSource };
+  return { mode, modeSource, attempts, verify, roots, revocation, options, channelBinding, bindingSource };
 }
 
 /** Failures that never reached TLS: the next attempt would fail the same way. */
@@ -156,6 +182,9 @@ export function fallsBack(tls: Tls, encrypted: boolean, err: unknown): boolean {
   return false;
 }
 
+/** OpenSSL's codes for a revocation list that couldn't be used: missing for a certificate of the chain, expired, badly signed. */
+const CRL_CODES = /^(UNABLE_TO_GET_CRL(_ISSUER)?|CRL_[A-Z_]+|UNABLE_TO_DECRYPT_CRL_SIGNATURE|ERROR_IN_CRL_[A-Z_]+_FIELD)$/;
+
 const CERT_CODES = /^(SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT(_LOCALLY)?|CERT_[A-Z_]+|ERR_TLS_CERT_ALTNAME_INVALID)$/;
 
 /** A failure of TLS itself, explained with the mode and where it came from; undefined for any other. */
@@ -170,6 +199,14 @@ export function tlsError(err: unknown, tls: Tls, where: string, host: string): C
   if (code === 'ERR_TLS_CERT_ALTNAME_INVALID') {
     return new CliError('connection', `the server's certificate${where} doesn't name the host ${host}, and ${asked} checks that it does: ${err.message}`,
       'connect with a host name the certificate names (its subject alternative names), or have the certificate name this one; sslmode=verify-ca checks the CA alone');
+  }
+  if (code === 'CERT_REVOKED') {
+    return new CliError('connection', `the server's certificate${where} is revoked by ${tls.revocation}, which ${asked} checks it against: ${err.message} (${code})`,
+      'the server needs a certificate that isn\'t revoked; if the list is out of date, point sslcrl (or PGSSLCRL) at the current one');
+  }
+  if (typeof code === 'string' && CRL_CODES.test(code)) {
+    return new CliError('connection', `the server's certificate chain${where} couldn't be checked against ${tls.revocation}, which ${asked} makes for every certificate of the chain, as libpq does: ${err.message} (${code})`,
+      'the file must hold a current revocation list, in PEM, from each CA of the server\'s chain, its root included; or point sslcrl (or PGSSLCRL) at one that does');
   }
   if (typeof code === 'string' && CERT_CODES.test(code)) {
     return new CliError('connection', `the server's certificate${where} failed the check against ${tls.roots}, which ${asked} makes: ${err.message} (${code})`,
