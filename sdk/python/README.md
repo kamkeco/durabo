@@ -574,6 +574,8 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   authenticated as associated data. GCM-SIV rather than AES-GCM because a repeated nonce then shows
   only that two values are equal: the fixed nonce of schedules' payloads relies on it, and a busy
   deployment's random nonces need it, where AES-GCM's would limit a key to about 2^32 values.
+- **The format** is the core contract's section 6, item 22: a 1.0 promise, since encrypted data
+  outlives a release. The TypeScript SDK adopts it in 1.1, to read and write the same values.
 
 ## Testing observer
 

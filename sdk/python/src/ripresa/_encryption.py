@@ -15,6 +15,9 @@ Encrypted: every payload (enqueued, sent as a message, spawned, continued as new
 every result, and every step's and transaction's value. Not encrypted, so visible to the engine,
 its operators and its backups: queue, task, schedule, step and topic names, headers, idempotency
 keys, error objects, the size of each value and the timing of everything.
+
+The envelope, with the reference cipher's layout (``ripresa.encryption``), is the core contract's
+section 6, item 22: the Python SDK's 1.0 format, which the TypeScript SDK adopts in 1.1.
 """
 
 from __future__ import annotations
