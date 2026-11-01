@@ -77,6 +77,23 @@ const CONTROLS: Control[] = [
     runner: 'python', mode: 'sdk-log', review: 'B1', scenario, what: `logs every payload, in ${scenario}`,
     reads: /runner A's SDK logged .*(the value \{"order":42\} as a field|the leak marker \(.*s3cr3t-4242).*contract section 6, item 18/,
   })),
+  // Round 8's B1: scalars alone, in both SDKs. Astra's mutant (the payload's order, 42, in the
+  // message's text and as the field payload_order), a short string a step returns ("12A", as the
+  // field seat), and a sentinel number in a message's plain text, nameless and with no field.
+  ...['typescript', 'python'].flatMap((runner) => [
+    {
+      runner, mode: 'sdk-log-scalar', review: 'round 8 B1', scenario: 'lifecycle/two-steps', what: "logs the payload's number alone, in the message and as a field of another name",
+      reads: /runner A's SDK logged the value order=42 as the field payload_order, the value payload=42 in its message \(warn(ing)? "RV numeric payload 42"\).*contract section 6, item 18/,
+    },
+    {
+      runner, mode: 'sdk-log-leaf', review: 'round 8 B1', scenario: 'lifecycle/two-steps', what: 'logs a short string a step returned, as a field',
+      reads: /runner A's SDK logged the value seat="12A" as the field seat \(info "step stored"\).*contract section 6, item 18/,
+    },
+    {
+      runner, mode: 'sdk-log-number', review: 'round 8 B1', scenario: 'codec/values-stay-out-of-logs', what: "logs the payload's number in a message's plain text",
+      reads: /runner A's SDK logged the value 4242424242 in its message \(warn(ing)? "started with 4242424242"\).*contract section 6, item 18/,
+    },
+  ]),
 ];
 
 /** The runner with its mutation switched on: TypeScript's through the load hook, Python's through its own switch. */

@@ -7,8 +7,9 @@ import { join, relative } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { goldenPath } from './harness/golden.ts';
-import { canonical, isObject, type Json, parseJson } from './harness/json.ts';
+import { canonical, isObject, type Json, Num, parseJson } from './harness/json.ts';
 import { entryProblems } from './harness/known.ts';
+import { scenarioValues, SECRET_DIGITS } from './harness/logs.ts';
 import { CONFORMANCE, loadRunners, loadScenarios, ROOT, type Scenario, validate } from './harness/scenario.ts';
 import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
@@ -130,6 +131,27 @@ test('conformance: in a scenario that reaches an SDK diagnostic, every value a d
       const raw = action.payload ?? (isObject(action.checkpoint) ? action.checkpoint.value : undefined);
       if (typeof raw !== 'string' || !raw.includes(SECRET_MARKER)) problems.push(`${s.id} reaches ${reached.join(', ')}, but script[${k}] stores a value without the marker ${SECRET_MARKER}`);
     }
+  }
+  expect(problems).toEqual([]);
+});
+
+// Round 8's B1: the general scenarios' scalars are found in a log by name and value; the scenarios
+// that exist for the log audit hand the SDK sentinels only, found under any name or none.
+test('conformance: the values-stay-out scenarios hand the SDK sentinels only: strings with the leak marker, numbers with its digits', async () => {
+  const problems: string[] = [];
+  const scenarios = loadScenarios().filter((s) => s.id.endsWith('/values-stay-out-of-logs'));
+  expect(scenarios.map((s) => s.id).sort()).toEqual(['codec/values-stay-out-of-logs', 'waits/values-stay-out-of-logs']);
+  for (const s of scenarios) {
+    let numbers = 0;
+    const visit = (v: Json): void => {
+      if (Array.isArray(v)) return v.forEach(visit);
+      if (isObject(v)) return Object.values(v).forEach(visit);
+      if (v instanceof Num) numbers += 1;
+      const sentinel = typeof v === 'string' ? v.includes(SECRET_MARKER) : v instanceof Num && v.text.replace(/\D/g, '').includes(SECRET_DIGITS);
+      if (!sentinel) problems.push(`${s.id} hands the SDK ${canonical(v)}, which isn't a sentinel`);
+    };
+    scenarioValues(s).forEach((h) => visit(h.value));
+    if (s.id.startsWith('codec/') && numbers === 0) problems.push(`${s.id} hands the SDK no sentinel number`);
   }
   expect(problems).toEqual([]);
 });

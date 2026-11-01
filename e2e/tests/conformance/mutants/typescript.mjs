@@ -24,6 +24,24 @@ const MUTATIONS = {
     'const codec = handle.options.codec;',
     "this.logger.warn('payload ' + JSON.stringify(payload), { taskId: run.taskId, sdk_specific: { payload } });\n      const codec = handle.options.codec;",
   ]]],
+  // Round 8's B1, Astra's scalar mutant: the payload's `order` alone, in the message's text and as a
+  // field of another name (lifecycle/two-steps).
+  'sdk-log-scalar': ['/sdk/typescript/src/worker.ts', [[
+    'const codec = handle.options.codec;',
+    "this.logger.warn('RV numeric payload ' + payload.order, { payload_order: payload.order });\n      const codec = handle.options.codec;",
+  ]]],
+  // Round 8's B1: each short string a step returns in an object, as a field of its own name, beside
+  // the task's id (lifecycle/two-steps: reserve's seat "12A").
+  'sdk-log-leaf': ['/sdk/typescript/src/context.ts', [[
+    "return unwrap<T>(run, seq, name, await run.store(seq, 'step', name, json));",
+    "if (value !== null && typeof value === 'object' && !Array.isArray(value)) run.rt.logger.info('step stored', { taskId: this.taskId, ...Object.fromEntries(Object.entries(value).filter(([, v]) => typeof v === 'string')) });\n    return unwrap<T>(run, seq, name, await run.store(seq, 'step', name, json));",
+  ]]],
+  // Round 8's B1: the payload's numbers in the message's plain text, nameless, no field
+  // (codec/values-stay-out-of-logs: its sentinel amount).
+  'sdk-log-number': ['/sdk/typescript/src/worker.ts', [[
+    'const codec = handle.options.codec;',
+    "this.logger.warn('started with ' + Object.values(payload ?? {}).filter((v) => typeof v === 'number').join(' '));\n      const codec = handle.options.codec;",
+  ]]],
   // Review B3: the SDK's lost-lease guard no longer throws, so it goes on with the next operation.
   'sdk-fence': ['/sdk/typescript/src/run.ts', [['if (flow !== null) throw flow;', 'if (false && flow !== null) throw flow;']]],
   // Review B4: a replayed step failure is raised as another error than the one recorded.

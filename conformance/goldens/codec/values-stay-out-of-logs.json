@@ -5,7 +5,7 @@
       "state": "succeeded",
       "epoch": 2,
       "failures": 1,
-      "payload": {"card":"s3cr3t-4242-4242"},
+      "payload": {"amount":4242424242,"card":"s3cr3t-4242-4242"},
       "result": {"booked":"s3cr3t-result"},
       "error": {"message":"try again: err0r-s33d","type":"Flaky"},
       "transitions": [
@@ -35,7 +35,7 @@
         {"attempt":2,"op":1,"name":"charge","error":{"message":"card declined: err0r-s33d","retryable":false,"type":"Declined"}}
       ],
       "producer_calls": [
-        {"call":"enqueue","args":{"options":{},"payload":{"card":"s3cr3t-4242-4242"},"queue":"q","task":"job"},"result":"created"}
+        {"call":"enqueue","args":{"options":{},"payload":{"amount":4242424242,"card":"s3cr3t-4242-4242"},"queue":"q","task":"job"},"result":"created"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},

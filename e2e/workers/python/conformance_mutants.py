@@ -86,6 +86,41 @@ def install(mode: str | None) -> None:
 
         _run.Run.__init__ = init  # type: ignore[method-assign]
         _applied(mode, "Run.__init__")
+    elif mode in ("sdk-log-scalar", "sdk-log-number"):
+        # Round 8's B1. sdk-log-scalar, Astra's mutant: the payload's ``order`` alone, in the message's
+        # text and as an extra field of another name (lifecycle/two-steps). sdk-log-number: the
+        # payload's numbers in the message's plain text, nameless, no field
+        # (codec/values-stay-out-of-logs: its sentinel amount).
+        original_init = _run.Run.__init__
+        _anchor(mode, original_init, "self.claimed = claimed")
+
+        def init(self: Any, rt: Any, claimed: Any, lease: Any) -> None:
+            original_init(self, rt, claimed, lease)
+            log = logging.getLogger("ripresa.worker")
+            if mode == "sdk-log-scalar":
+                order = claimed.payload["order"]
+                log.warning("RV numeric payload %s", order, extra={"payload_order": order})
+            else:
+                numbers = [v for v in claimed.payload.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                log.warning("started with " + " ".join(str(v) for v in numbers))
+
+        _run.Run.__init__ = init  # type: ignore[method-assign]
+        _applied(mode, "Run.__init__")
+    elif mode == "sdk-log-leaf":
+        # Round 8's B1: each short string a step returns in an object, as an extra field of its own
+        # name (lifecycle/two-steps: reserve's seat "12A").
+        original_store = _run.Run.store
+        _anchor(mode, original_store, 'what = f"{kind} {name!r}"')
+
+        async def store(self: Any, seq: int, kind: str, name: str, value: Any, **kwargs: Any) -> Any:
+            ok = value.get("ok") if kind == "step" and isinstance(value, dict) else None
+            if isinstance(ok, dict):
+                fields = {k: v for k, v in ok.items() if isinstance(v, str)}
+                logging.getLogger("ripresa.worker").info("step stored", extra=fields)
+            return await original_store(self, seq, kind, name, value, **kwargs)
+
+        _run.Run.store = store  # type: ignore[method-assign]
+        _applied(mode, "Run.store")
     else:
         sys.stderr.write(f"conformance mutant: no mutation {mode}\n")
         raise SystemExit(71)
