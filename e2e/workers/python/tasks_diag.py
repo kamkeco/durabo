@@ -69,9 +69,8 @@ async def validator_quotes(ctx: Context, p: Secretive) -> str:
 
 def _inline_db_error() -> None:
     with psycopg.connect(os.environ["RIPRESA_DSN"], autocommit=True) as conn:
-        conn.execute(
-            "do $$ begin raise exception using errcode = 'P0001', message = 'safe message', detail = 'RV_SECRET_INLINE'; end $$"
-        )
+        # One line: a traceback quotes only a statement's first line before Python 3.13.
+        conn.execute("do $$ begin raise exception using errcode = 'P0001', message = 'safe message', detail = 'RV_SECRET_INLINE'; end $$")  # fmt: skip
 
 
 def _decoding_db_error() -> None:
