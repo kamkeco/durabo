@@ -7,7 +7,7 @@ import { PROTOCOL, REQUIRED_FUNCTIONS } from 'ripresa/admin';
 
 import type { Db } from '../db.ts';
 import { CliError, toCliError } from '../errors.ts';
-import { duration, int, time } from '../output.ts';
+import { duration, encodeCursor, int, time } from '../output.ts';
 import { CLI_FUNCTIONS } from './migrate.ts';
 import { LIVE_MS, maintenanceLag, overdue } from './overview.ts';
 
@@ -43,6 +43,8 @@ const SKIP_ENGINE = 'needs a working engine (see engine)';
 const SKIP_READS = 'needs the observer or administrator role (see privileges)';
 export const TICK_LAG_MS = 30_000;
 export const RETENTION_LAG_MS = 3_600_000;
+/** The quarantine check's bound: ten pages of 1,000 schedules, each page a call within its budget. */
+export const SCHEDULE_PAGES = 10;
 const GRANT_FIX = (role: string) => `as the engine's owner: select * from ripresa_v1.configure_grants('{"observer": ["${role}"]}') (or "administrator" to act too)`;
 
 const result = (check: string, status: Status, summary: string, details: readonly string[] = [], fix?: string): CheckResult =>
@@ -228,11 +230,17 @@ export async function checkTick(db: Db, f: Facts): Promise<CheckResult> {
   const all = (await maintenanceLag(db)).filter((l) => l.job !== 'retention');
   const lag = overdue(all);
   const late = lag.filter((l) => l.lag_ms > TICK_LAG_MS);
+  // A probe the call's budget stopped before it found anything due: unknown, never "nothing is overdue".
+  const blind = all.filter((l) => l.capped && (l.due_at === null || l.lag_ms === null));
   const details = all.map((l) => (l.due_at === null || l.lag_ms === null ? `${l.job}: ${l.item}` : `${l.job}: ${l.item}, due ${time(l.due_at)}, ${duration(l.lag_ms)} ago`));
   if (late.length > 0) {
     const worst = late[0] as (typeof late)[number];
     return result('tick', 'problem', `tick isn't being called, or not often enough: its ${worst.job} job is ${duration(worst.lag_ms)} behind`, details,
       'the contract says to call tick at least once a second (section 6, item 4), so a once-a-minute cron isn\'t enough: run at least one worker (workers call tick about once a second), or call select * from ripresa_v1.tick() every second from a scheduler');
+  }
+  if (blind.length > 0) {
+    return result('tick', 'warn', `whether tick keeps up is unknown: its ${blind.map((l) => l.job).join(' and ')} probe stopped at the call's budget before it found anything due`, details,
+      'the running set is larger than one call reads: make sure tick is called (workers call it about once a second; it frees expired leases), and count the expired leases as the engine\'s owner: select count(*) from ripresa.leases where expires_at < now()');
   }
   if (lag.length === 0) return result('tick', 'ok', 'nothing is overdue (with nothing due, whether tick runs can\'t be told)');
   return result('tick', 'ok', `tick keeps up: nothing overdue by more than ${duration(TICK_LAG_MS)}`, details);
@@ -244,15 +252,34 @@ export async function checkQuarantine(db: Db, f: Facts): Promise<CheckResult> {
   const count = await db.one<{ count: number; capped: boolean }>("select count, capped from ripresa_v1.task_counts(null, 10000) where state = 'quarantined'");
   const page = (await db.one<{ page: { tasks: Array<{ task_id: string; queue: string; task: string; version: number }> } }>(
     "select ripresa_v1.list_tasks(null, 'quarantined', null, null, 5) as page")).page;
-  const schedules = (await db.one<{ page: { schedules: Array<{ name: string; state: string; error_type: string | null }> } }>('select ripresa_v1.list_schedules(null, 1000) as page'))
-    .page.schedules.filter((s) => s.state === 'quarantined');
-  if (count.count === 0 && schedules.length === 0) return result('quarantine', 'ok', 'no quarantined task or schedule');
+  // Schedules page by page, by name, within a stated bound; past it, unknown, never "none".
+  const schedules: Array<{ name: string; state: string }> = [];
+  let after: string | null = null;
+  let read = 0;
+  for (let n = 0; n < SCHEDULE_PAGES; n++) {
+    const p: { schedules: Array<{ name: string; state: string }>; next: string | null } = (await db.one<{ page: { schedules: Array<{ name: string; state: string }>; next: string | null } }>(
+      'select ripresa_v1.list_schedules($1, 1000) as page', [after])).page;
+    read += p.schedules.length;
+    schedules.push(...p.schedules.filter((s) => s.state === 'quarantined'));
+    after = p.next;
+    if (after === null) break;
+  }
+  const unread = after === null ? [] : [`schedules: unknown beyond the first ${int(read)} by name, where the check stops; the rest: ripresa schedules --after ${encodeCursor(after)}`];
+  if (count.count === 0 && schedules.length === 0) {
+    if (unread.length > 0) {
+      return result('quarantine', 'warn', `no quarantined task, and no quarantined schedule among the first ${int(read)}: unknown beyond ${int(read)}`, unread,
+        'list the remaining schedules with `ripresa schedules --after <cursor>`, page by page, and look for the state quarantined');
+    }
+    return result('quarantine', 'ok', 'no quarantined task or schedule');
+  }
   const details = [
     ...page.tasks.map((t) => `task ${t.task_id} (${t.task}@${t.version} in ${t.queue}): ripresa tasks show ${t.task_id}`),
     ...(count.count > page.tasks.length ? [`... ${count.capped ? 'more than ' : ''}${int(count.count - page.tasks.length)} more: ripresa tasks list --state quarantined`] : []),
     ...schedules.slice(0, 5).map((s) => `schedule ${s.name}: ripresa schedules show ${s.name}`),
+    ...(schedules.length > 5 ? [`... ${int(schedules.length - 5)} more quarantined schedule(s)`] : []),
+    ...unread,
   ];
-  const what = [count.count > 0 ? `${int(count.count)}${count.capped ? '+' : ''} quarantined task(s)` : '', schedules.length > 0 ? `${schedules.length} quarantined schedule(s)` : '']
+  const what = [count.count > 0 ? `${int(count.count)}${count.capped ? '+' : ''} quarantined task(s)` : '', schedules.length > 0 ? `${int(schedules.length)}${unread.length > 0 ? '+' : ''} quarantined schedule(s)` : '']
     .filter(Boolean).join(' and ');
   return result('quarantine', 'problem', `${what}: an operator must look at them`, details,
     'see why with `ripresa tasks show <id>` (a payload or checkpoint the code can\'t decode, a nondeterministic replay, an exhausted recovery budget), fix the cause, then `ripresa tasks resume <id>` or `ripresa tasks cancel <id>`; for a schedule, `ripresa schedules resume <name>`');

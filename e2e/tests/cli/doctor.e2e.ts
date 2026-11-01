@@ -222,6 +222,75 @@ test('retention\'s probe, its twenty heads all set aside, says it can\'t see pas
   expect(seen.by.retention?.details.filter((d) => d.startsWith('retention\'s probe'))).toEqual([]);
 });
 
+test('a quarantined schedule at position 1,001 is found, and past the bound of 10,000 schedules doctor says unknown beyond it, never "none" (CLI Astra review 1, S4)', { timeout: 120_000 }, async ({ db, procs }) => {
+  await db.query(`select * from ripresa_v1.put_schedule('s00000', '{"cron": "0 * * * *", "queue": "q", "task": "job", "payload": {}}')`);
+  // Copies of it under the names that follow, written directly: a put_schedule each would take long.
+  const copies = (from: number, to: number) => db.query(`insert into ripresa.schedules
+      select (jsonb_populate_record(null::ripresa.schedules, to_jsonb(s) || jsonb_build_object('name', 's' || lpad(g::text, 5, '0')))).*
+        from ripresa.schedules as s, generate_series($1::int, $2::int) as g where s.name = 's00000'`, [from, to]);
+  const error = '{"type": "maintenance_error", "job": "schedules", "sqlstate": "XX000", "message": "e2e"}';
+  await copies(1, 1000);
+  await db.query("update ripresa.schedules set state = 'quarantined', error = $1::jsonb where name = 's01000'", [error]);
+  // At 1887f27: "no quarantined task or schedule", from the first 1,000 schedules alone.
+  const found = await doctor(procs, db.directUrl);
+  expect(found.by.quarantine).toMatchObject({
+    status: 'problem', summary: '1 quarantined schedule(s): an operator must look at them', details: ['schedule s01000: ripresa schedules show s01000'],
+  });
+  // 10,001 schedules, none quarantined among the first 10,000 by name: the check stops there and says so.
+  await copies(1001, 10000);
+  await db.query("update ripresa.schedules set state = 'active', error = null where name = 's01000'");
+  for (const quarantined of [null, 's10000']) {
+    if (quarantined !== null) await db.query("update ripresa.schedules set state = 'quarantined', error = $1::jsonb where name = $2", [error, quarantined]);
+    const bounded = await doctor(procs, db.directUrl);
+    expect({ quarantined, code: bounded.code, check: bounded.by.quarantine }).toMatchObject({
+      quarantined, code: 0,
+      check: {
+        status: 'warn', summary: 'no quarantined task, and no quarantined schedule among the first 10,000: unknown beyond 10,000',
+        details: [expect.stringMatching(/^schedules: unknown beyond the first 10,000 by name, where the check stops; the rest: ripresa schedules --after \S+$/)],
+      },
+    });
+  }
+});
+
+test('3,001 running tasks, only the last one\'s lease expired: the running probe stops at its budget, and doctor and status say it is unknown whether tick keeps up, not that nothing is overdue (CLI Astra review 1, S4)', { timeout: 180_000 }, async ({ db, procs }) => {
+  const s = await at(db, T0);
+  await s.query(`select ripresa_v1.register_worker($1, '{"queues": ["busy"], "capabilities": [{"task": "job", "version": 1}]}')`, [WORKER_ID]);
+  for (let done = 0; done < 3001; done += 1000) {
+    const items = Array.from({ length: Math.min(1000, 3001 - done) }, () => ({ queue: 'busy', task: 'job', payload: {} }));
+    await s.query('select count(*) from ripresa_v1.enqueue_many($1::jsonb)', [JSON.stringify(items)]);
+  }
+  for (let running = 0; running < 3001;) {
+    const { rows } = await s.query<{ n: string }>(`select count(*) as n from ripresa_v1.claim($1, 'busy', '[{"task": "job", "version": 1}]', 1000, 3600000)`, [WORKER_ID]);
+    expect(Number(rows[0]?.n)).toBeGreaterThan(0);
+    running += Number(rows[0]?.n);
+  }
+  // Hour-long leases, but the running task with the highest id, past the probe's 2,501, had 30 s.
+  await s.query(`update ripresa.leases set expires_at = '2030-01-01T00:00:30Z'
+                  where task_id = (select t.id from ripresa.tasks as t where t.state = 'running' order by t.id desc limit 1)`);
+  const later = { PGOPTIONS: '-c ripresa.fake_now=2030-01-01T00:10:00Z' };
+  await s.query("select set_config('ripresa.fake_now', '2030-01-01T00:10:00Z', false)");
+  const probe = (await s.query("select job, due_at, lag_ms, capped, item from ripresa_v1.maintenance_lag() where job = 'running'")).rows;
+  expect(probe).toEqual([{ job: 'running', due_at: null, lag_ms: null, capped: true, item: "no expired lease among the first 2500 running tasks; the call's budget stopped it there" }]);
+  // At 1887f27: doctor said "nothing is overdue", and status "tick: nothing overdue".
+  const r = await doctor(procs, db.directUrl, later);
+  expect({ code: r.code, tick: r.by.tick }).toMatchObject({
+    code: 0,
+    tick: {
+      status: 'warn', summary: "whether tick keeps up is unknown: its running probe stopped at the call's budget before it found anything due",
+      details: ["running: no expired lease among the first 2500 running tasks; the call's budget stopped it there"],
+      fix: expect.stringContaining('select count(*) from ripresa.leases where expires_at < now()'),
+    },
+  });
+  const text = await cli(procs, db, ['status'], { env: later });
+  expect(text.code).toBe(0);
+  expect(text.stdout).toContain([
+    'tick:       nothing overdue found, but not everything was looked at:',
+    "            unknown: running: no expired lease among the first 2500 running tasks; the call's budget stopped it there (run `ripresa doctor`)",
+  ].join('\n'));
+  const doc = json<{ maintenance: unknown[] }>(await cli(procs, db, ['status', '--json'], { env: later }));
+  expect(doc.maintenance).toEqual([{ job: 'running', due_at: null, lag_ms: null, item: "no expired lease among the first 2500 running tasks; the call's budget stopped it there", capped: true }]);
+});
+
 test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows, whether the pooler hands out server connections in turn or LIFO', async ({ db, procs }) => {
   // In turn, one connection's transactions move between server processes. LIFO, PgBouncer's
   // default, gives a client alone on the pooler the server connection it just used, which hides

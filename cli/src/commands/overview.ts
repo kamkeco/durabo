@@ -75,6 +75,12 @@ export const status: CommandSpec<Ctx> = {
     };
     if (ctx.json) return ctx.emit(doc);
     const worst = overdue(lag)[0];
+    // A probe the call's budget stopped before it found anything due: unknown, never "nothing overdue".
+    const blind = lag.filter((l) => l.capped && (l.due_at === null || l.lag_ms === null));
+    const unknown = blind.map((l) => `            unknown: ${l.job}: ${l.item} (run \`ripresa doctor\`)`);
+    const tick = worst !== undefined
+      ? `${worst.job} has had ${worst.item} due for ${duration(worst.lag_ms)}${worst.lag_ms > 30_000 ? ' (run `ripresa doctor`)' : ''}`
+      : blind.length > 0 ? 'nothing overdue found, but not everything was looked at:' : 'nothing overdue';
     ctx.out([
       `Ripresa at ${db.target.description}`,
       `PostgreSQL ${server.version}, protocol ${PROTOCOL} (the engine speaks ${hello.min} to ${hello.max}), engine sources ${hello.source_hash ?? 'unrecorded'}${hello.test_install ? ', test install' : ''}`,
@@ -85,7 +91,8 @@ export const status: CommandSpec<Ctx> = {
       `queues:     ${int(doc.queues.count)}${doc.queues.capped ? '+' : ''}`,
       `workers:    ${int(doc.workers.live)}${doc.workers.capped ? '+' : ''} live (seen within ${duration(LIVE_MS)})`,
       `schedules:  ${int(doc.schedules.count)}${doc.schedules.capped ? '+' : ''}${Object.keys(scheduleStates).length ? ` (${Object.entries(scheduleStates).map(([k, v]) => `${v} ${k}`).join(', ')})` : ''}`,
-      `tick:       ${worst === undefined ? 'nothing overdue' : `${worst.job} has had ${worst.item} due for ${duration(worst.lag_ms)}${worst.lag_ms > 30_000 ? ' (run `ripresa doctor`)' : ''}`}`,
+      `tick:       ${tick}`,
+      ...unknown,
     ].join('\n'));
   },
 };
