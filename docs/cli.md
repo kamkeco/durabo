@@ -505,4 +505,8 @@ quarantined, failed and cancelled tasks (claims, renewals and immediate enqueues
 - `docker build -f cli/Dockerfile -t ripresa-cli .` from the repository root: the container image,
   `docker run --rm -e RIPRESA_URL=... ripresa-cli doctor`.
 - Tests: `scripts/e2e.sh tests/cli` builds the bundle when it's older than its sources and runs it;
-  `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say.
+  `RIPRESA_CLI_BIN=<path>` runs another build, the single executable say. The TLS tests
+  (tls.e2e.ts, tls-crl.e2e.ts, channel-binding.e2e.ts) start their own PostgreSQL with `initdb` and
+  `pg_ctl`: from `RIPRESA_E2E_PG_BIN` when it is set (that directory alone), else `pg_config
+  --bindir` or the usual Homebrew and Debian places. Without them they skip, except with `CI` set,
+  where they fail; CI's CLI job installs PostgreSQL 16's server package for them.

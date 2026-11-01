@@ -13,7 +13,7 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { Processes } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { cli } from './helpers.ts';
-import { pgBin, startTlsServer, type TlsServer } from './tls-server.ts';
+import { pgBin, skipWithoutPg, startTlsServer, type TlsServer } from './tls-server.ts';
 
 const BIN = pgBin();
 
@@ -29,8 +29,8 @@ async function run(procs: Processes, server: TlsServer, home: string, url: strin
 
 const encrypted = (ssl: boolean) => ({ code: 0, ssl, message: null });
 
-test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode, its fallback, the root certificate, the host name, client certificates and the PGSSL* variables, proven by pg_stat_ssl (CLI Astra review 1, S1)', { timeout: 180_000, skip: BIN === undefined ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false }, async ({ procs }) => {
-  const server = await startTlsServer(BIN as string);
+test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode, its fallback, the root certificate, the host name, client certificates and the PGSSL* variables, proven by pg_stat_ssl (CLI Astra review 1, S1)', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const server = await startTlsServer(BIN);
   const home = mkdtempSync('/tmp/ripresa-tls-home-');
   const at = (url: string, env: Record<string, string> = {}) => run(procs, server, home, url, env);
   const u = (params: Record<string, string> = {}, user = 'ripresa', host = 'localhost') => server.url(user, host, params);
@@ -91,8 +91,8 @@ test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode
   }
 });
 
-test('CLI Astra review 2, B1: a repeated URL parameter takes its last value, as libpq\'s does, and the URL wins over the variables: Astra\'s three URLs never connect with less security than their last value asks for, the same parameters in the opposite order connect with what their last value asks for, and node-postgres gets each parameter once, decoded as libpq decodes it, proven by pg_stat_ssl', { timeout: 180_000, skip: BIN === undefined ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false }, async ({ procs }) => {
-  const server = await startTlsServer(BIN as string);
+test('CLI Astra review 2, B1: a repeated URL parameter takes its last value, as libpq\'s does, and the URL wins over the variables: Astra\'s three URLs never connect with less security than their last value asks for, the same parameters in the opposite order connect with what their last value asks for, and node-postgres gets each parameter once, decoded as libpq decodes it, proven by pg_stat_ssl', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const server = await startTlsServer(BIN);
   const home = mkdtempSync('/tmp/ripresa-tls-home-');
   const at = (url: string, env: Record<string, string> = {}) => run(procs, server, home, url, env);
   // The query as written, repeats and all.

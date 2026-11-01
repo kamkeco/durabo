@@ -11,12 +11,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { expect, test } from '../../fixtures/index.ts';
 import { cli } from './helpers.ts';
 import { startRecorder } from './scram-recorder.ts';
-import { PASSWORD, pgBin, startTlsServer } from './tls-server.ts';
+import { PASSWORD, pgBin, skipWithoutPg, startTlsServer } from './tls-server.ts';
 
 const BIN = pgBin();
 
-test('CLI Astra review 2, B2: by default and with channel_binding=prefer the CLI authenticates with SCRAM-SHA-256-PLUS when the TLS server offers it, with disable or without TLS with SCRAM-SHA-256; require binds, and refuses SCRAM without TLS, trust and a password request, sending no password', { timeout: 180_000, skip: BIN === undefined ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false }, async ({ procs }) => {
-  const server = await startTlsServer(BIN as string);
+test('CLI Astra review 2, B2: by default and with channel_binding=prefer the CLI authenticates with SCRAM-SHA-256-PLUS when the TLS server offers it, with disable or without TLS with SCRAM-SHA-256; require binds, and refuses SCRAM without TLS, trust and a password request, sending no password', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const server = await startTlsServer(BIN);
   const recorder = await startRecorder(server.port, server.serverCert, server.serverKey);
   const home = mkdtempSync('/tmp/ripresa-binding-home-');
   const url = (user: string, query: string): string => `postgresql://${user}:${PASSWORD}@127.0.0.1:${recorder.port}/postgres?${query}`;

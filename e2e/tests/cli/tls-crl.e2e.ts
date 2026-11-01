@@ -11,12 +11,12 @@ import { join } from 'node:path';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { cli } from './helpers.ts';
-import { pgBin, startTlsServer } from './tls-server.ts';
+import { pgBin, skipWithoutPg, startTlsServer } from './tls-server.ts';
 
 const BIN = pgBin();
 
-test('CLI slice 5, item 6: sslcrl, PGSSLCRL and the default ~/.postgresql/root.crl: a revoked server certificate is refused, one that isn\'t revoked connects, only with a root certificate file as in libpq; sslcrldir stays refused', { timeout: 180_000, skip: BIN === undefined ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false }, async ({ procs }) => {
-  const server = await startTlsServer(BIN as string, { signedByCa: true });
+test('CLI slice 5, item 6: sslcrl, PGSSLCRL and the default ~/.postgresql/root.crl: a revoked server certificate is refused, one that isn\'t revoked connects, only with a root certificate file as in libpq; sslcrldir stays refused', { timeout: 180_000, skip: skipWithoutPg(BIN) }, async ({ procs }) => {
+  const server = await startTlsServer(BIN, { signedByCa: true });
   const ca = server.ca as NonNullable<typeof server.ca>;
   const home = mkdtempSync('/tmp/ripresa-crl-home-');
   const bare = mkdtempSync('/tmp/ripresa-crl-bare-');

@@ -41,16 +41,33 @@ export interface TlsServer {
   stop(): void;
 }
 
-/** A directory with initdb and pg_ctl, or undefined. */
+const hasPg = (d: string | undefined): d is string => d !== undefined && d !== '' && existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl'));
+
+/**
+ * A directory with initdb and pg_ctl, or undefined: RIPRESA_E2E_PG_BIN when it is set (alone: a
+ * directory without them isn't replaced by another), else pg_config's bindir, else the usual
+ * Homebrew and Debian places.
+ */
 export function pgBin(): string | undefined {
-  const candidates = [process.env.RIPRESA_E2E_PG_BIN];
+  const given = process.env.RIPRESA_E2E_PG_BIN;
+  if (given) return hasPg(given) ? given : undefined;
+  const candidates: string[] = [];
   try {
     candidates.push(execFileSync('pg_config', ['--bindir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim());
   } catch {
     // No pg_config on the PATH.
   }
   for (const v of ['17', '18', '16', '15']) candidates.push(`/opt/homebrew/opt/postgresql@${v}/bin`, `/usr/local/opt/postgresql@${v}/bin`, `/usr/lib/postgresql/${v}/bin`);
-  return candidates.find((d): d is string => d !== undefined && d !== '' && existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl')));
+  return candidates.find(hasPg);
+}
+
+/**
+ * Why a test that needs initdb and pg_ctl skips, or false. Without them it skips, but not with CI
+ * set: there it runs and fails, startTlsServer saying why, so CI never passes a TLS test it didn't
+ * run (CLI slice 5, item 7; CI's CLI job provides them through RIPRESA_E2E_PG_BIN).
+ */
+export function skipWithoutPg(bin: string | undefined): string | false {
+  return bin === undefined && !process.env.CI ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false;
 }
 
 /** scramuser's and pwuser's password. */
@@ -93,7 +110,11 @@ function signedByCa(dir: string): void {
   openssl(dir, [...ca, '-gencrl', '-out', 'revoked.crl']);
 }
 
-export async function startTlsServer(bin: string, options: { signedByCa?: boolean } = {}): Promise<TlsServer> {
+export async function startTlsServer(bin: string | undefined, options: { signedByCa?: boolean } = {}): Promise<TlsServer> {
+  if (bin === undefined) {
+    const given = process.env.RIPRESA_E2E_PG_BIN;
+    throw new Error(`no initdb and pg_ctl ${given ? `in RIPRESA_E2E_PG_BIN (${given})` : 'found'}, and CI is set, so this TLS test must run, not skip: point RIPRESA_E2E_PG_BIN at the directory of a PostgreSQL server's binaries`);
+  }
   // Under /tmp: the socket's path must stay short.
   const dir = mkdtempSync('/tmp/ripresa-tls-');
   const data = join(dir, 'data');
