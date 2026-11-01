@@ -376,15 +376,20 @@ stayed at `main`'s (Part 3.1).
   install's `tick` waits as long as before. A round with nothing new to fold publishes only when
   the published cut is more than 10 s old, inserting one row of `metric_published` and rewriting no
   cut row, so an idle install writes once in 10 s and the cut's age stays meaningful.
-- (f) A batch touches at most 500 rows, the fold's own row included (S2 of round 1's review): a
-  fold batch takes 99 deltas, each of which deletes itself and adds at most four pending rows (an
-  edge, two gauges, a histogram row), so 99 × 5 + 1 = 496; an apply batch takes keys in order
-  while their rows (the pending rows it reads and deletes, the new cut row, the superseded one, a
-  directory row) stay within 499. The time budget is checked only between batches; the first batch
-  always runs.
+- (f) A batch touches at most 500 rows, the fold's own row included (S2 of round 1's review, and
+  R2-B3 for a hot key), with one live pending row per key (2.2): a fold batch takes 99 deltas, each
+  of which deletes itself and touches at most two keys, its routing key and its queue, and each key
+  a batch touches costs two rows, its new cumulative pending row and either the one it supersedes
+  (deleted) or, on the key's first appearance, its directory row; so 99 + 99 × 2 × 2 + 1 = 496. An
+  apply batch takes at most 165 keys, three rows each (its new cut row, its pending row deleted, the
+  cut row its newest published one superseded, deleted): 165 × 3 + 1 = 496; the batch that
+  publishes has fewer keys and adds the published row and the one ten generations old. No key, however
+  hot, costs a batch more than that, so publication never waits on a budget. The time budget is
+  checked only between batches; the first batch always runs.
 - (g) Every statement is an index probe: the deltas' primary key from `low` in id order, the pending
-  rows' `(round, key)`, the cut rows' `(key, gen)`. An idle tick reads the head of the deltas' key
-  from `low` and the newest published row: a few buffers.
+  rows' `(round, key, batch descending)`, the cut rows' `(key, gen)`, a batch's keys probed from
+  `unnest()` through a lateral subquery as rule (g) now prescribes. An idle tick reads the head of
+  the deltas' key from `low` and the newest published row: a few buffers.
 
 Deltas are inserted and deleted at the transition rate, so the table gets `flow_free`'s autovacuum
 settings (500 dead rows, no scale factor). Each round's fold scans the deltas' key from `low` to
@@ -446,12 +451,11 @@ takes, applies them and publishes; a default read reads the published cut alone.
    of a transaction that no snapshot sees (probe `probe_b1.py`, "own visible": a transaction that
    enqueued, folded a round and then claimed and completed its task published a `ready` of 2 when no
    committed state ever had more than 1).
-3. *Apply.* Batches take the queues and routing keys with pending rows, in key order, and write
-   each one new cut row of generation `r`: its newest earlier cut row plus the pending sums (per
-   routing key, its six gauges; per queue, its six gauges summed over its keys, its transitions
-   and its histograms). They delete those
-   pending rows and the key's cut rows older than its newest published one. A cut row is written
-   once and never updated.
+3. *Apply.* Batches take the queues and routing keys with a live pending row, in key order, at most
+   165 a batch, and write each one new cut row of generation `r`: its newest earlier cut row plus
+   its pending row (per routing key, its six gauges; per queue, its six gauges summed over its
+   keys, its transitions and its histograms). They delete that pending row and the key's cut rows
+   older than its newest published one (at most one). A cut row is written once and never updated.
 4. *Publish.* With the last apply batch, the round inserts `(gen = r, as_of = the seal's time,
    low)` into `ripresa.metric_published`, and deletes that table's rows ten generations old.
 
@@ -463,6 +467,32 @@ this, the low-water mark and the repair's witness with TLC (three writers, one o
 insert: 517,830 states; the repair: 2,794), and catches round 1's partial fold publishing its
 totals (`CutIsSnapshot`), a `low` that passes the last id folded without the horizon
 (`ExactNowCorrect`) and two repairs without the witness (`NoOvercount`).
+
+**One live pending row per key** (R2-B3). Round 2 inserted a pending row per key and batch, so a
+key's pending rows grew with the round, not with a batch: 60,000 deltas of one routing key left 607
+pending rows for it and 607 for its queue, and applying the key into its one insert-once cut row
+deleted 607 rows in one batch (Astra). Enforcing the 500-row rule would have stalled publication
+forever. Now each fold batch, for every key it touches, reads the key's live pending row of the
+round, inserts the new cumulative row (the old sums plus the batch's) under the next batch number,
+and deletes the old one, in the batch's one statement. The table's key is `(round, queue, task,
+version, batch)` with `batch` descending, so a key's live row is the first entry of its range, as
+its newest cut row is of `(key, gen)`: a pinned horizon keeps the superseded rows behind it, where
+neither the fold nor a read goes. Every requirement holds: a fold batch writes at most 496 rows and
+an apply batch at most 496 (rule (f) above), whatever one key's share of the round; the partial
+sums stay exact-now-readable at every point, since a fold batch's deletes and its new pending rows,
+and an apply batch's cut rows and its pending deletes, commit together; each cut row is still
+inserted once; nothing on the hot path changes. The directory row a routing key needs is written by
+the fold batch that first gives it a pending row, so the per-key reads find a key before its first
+cut row. On the round-3 prototype (`/tmp/e18r3/probe_b3.py`, every batch in a transaction of its
+own, its rows counted from `pg_stat_xact_user_tables` before and after): Astra's 60,000 deltas of one
+key took 607 fold batches of at most 104 rows, left one live pending row for the key and one for
+its queue, and one apply batch of 7 rows published 60,000, exact-now answering 60,000 at every
+point checked (with a test-sized `K`); 1,000 keys of 600 deltas each, interleaved so that every
+batch touched 99 keys, took 6,061 fold batches of at most 300 rows and 7 apply batches of at most
+331 (496 in a third round, each key then also deleting a superseded cut row), exact-now 600,000
+throughout; 99 queues of one key each, two deltas a key, gave the worst fold batch, 496 rows.
+Round 2's protocol as the control (99 deltas and one key a batch, as Astra ran it): 607 pending rows
+per key and apply batches of 609 rows.
 
 **The default read** takes `metric_published`'s newest row (the first entry of a backward scan of
 its key) and, per queue and per routing key in scope (routing keys from an insert-only directory,
@@ -506,10 +536,11 @@ newest published row 2, 3 and 3 buffers; `metrics` 6, 8 and 9 (one queue: 6, 8, 
 the pinning session's own call refused with `25000`.
 
 **Exact now, within a physical bound.** With `p_fresh`, the read adds to each key's newest cut row
-of any generation the open round's pending rows and the deltas with `low ≤ id < low + K` (`K` =
-20,000), in one statement. A delta is never updated, so each id has at most one index entry, live
-or dead: the range visits at most `K` entries however many dead ones a snapshot pins, and the open
-round's pending rows are at most four per delta it folded, all in the range. Every delta below
+of any generation the key's live pending row of the open round and the deltas with `low ≤ id <
+low + K` (`K` = 20,000), in one statement. A delta is never updated, so each id has at most one
+index entry, live or dead: the range visits at most `K` entries however many dead ones another
+session pins, and each key in scope costs two probes, its newest cut row and its live pending row,
+each the first entry its READ COMMITTED snapshot can see (2.2, below). Every delta below
 `low` is folded or aborted, so while the last id allocated is below `low + K` the sum is exact for
 the read's snapshot. Past that the read can't answer: `metrics(p_fresh => true)` returns the
 published cut with `ripresa_metrics_exact` 0. E11's per-key read is the same read for one routing
@@ -549,7 +580,7 @@ every exact-now read of the prototype.
 |---|---|---|
 | the published generation | the newest `metric_published` row: one entry | constant |
 | cut rows | per queue in scope one probe of `metric_queue_cut`, whose row carries the queue's six gauges as well as its transitions and histograms, so `ripresa_tasks` needs no per-key row; per routing key only where a sample needs one (the oldest-ready probes below; E11's per-key read) | queues, one live entry each, whatever is pinned; per-key probes as below |
-| with `p_fresh` only | the newest cut row of any generation per key; the open round's pending rows; deltas with `low ≤ id < low + K` | at most `K` delta entries and `4K` pending entries; else "can't answer" |
+| with `p_fresh` only | per routing key in scope, the newest cut row of any generation and its live pending row of the open round; deltas with `low ≤ id < low + K` | two probes per key, one live entry each; at most `K` delta entries; else "can't answer" |
 | the oldest ready task | per queue, its routing keys in directory order (`metric_key_dir`, one probe of `metric_key_cut` each) and, for each whose published `ready` is positive, one probe of `tasks_ready`; at most 1,000 keys a queue | routing keys with work, to 1,000 a queue; past it the age is a lower bound |
 | queues, live workers | `ripresa.queues`; `workers_seen` from now less 30 s | queues; live workers |
 | notification queue | `pg_notification_queue_usage()` | constant |
@@ -1107,6 +1138,17 @@ for any label added later.
   test-sized `K` through a test-only setting); the per-key read returns `answered` false; both answer
   again within two rounds of its commit, its late delta folded; a transaction left open in another
   database doesn't stop them;
+- R2-B1, the folder as a writer: in one READ COMMITTED transaction, enqueue, run `tick` twice (two
+  rounds), commit, then run rounds: the task is counted once, by the default read and by exact-now,
+  and no delta is left below `low`; the same with the task moved on after the rounds, whose
+  published cut never shows it in a state no committed snapshot had; a savepoint rolled back inside
+  a writer that commits leaves nothing counted and nothing below `low`;
+- R2-B3, the batch budget (`metrics/fold.e2e.ts`, each batch in a transaction of its own, its rows
+  counted from `pg_stat_xact_user_tables` before and after): 6,000 deltas of one routing key (60,000
+  under `RIPRESA_E2E_HEAVY=1`), 100 keys of 60 interleaved, and 99 queues of two deltas each (the
+  worst fold batch): every fold and apply batch at most 500 rows, at most one live pending row per
+  key after each batch, exact-now equal to the table after every batch (a test-sized `K`), the cut
+  published equal to the table;
 - rounds: a delta in flight at a seal, committed after it, is in the next round's cut and not this
   one's; a round spread over several ticks by a one-batch budget publishes the counts of its seal
   (compared with the table as of a snapshot exported at the seal); `metrics` skips inside REPEATABLE
@@ -1352,6 +1394,7 @@ E11's barrier does, the same set of top-level ids).
 | `probe_ownvis.py` | :55440, `e18r3_ownvis` | a transaction's own xid in its own `pg_current_snapshot()`: not visible before another session's later xid commits, visible after (2.2) |
 | `probe_b1.py` | :55440, `e18r3_b1*` | R2-B1: Astra's own-writer case (1, 1, 1; control 0, 0, 1), the own-visible case (published `ready` 1; control 2), Astra's four late and savepoint writers, all exact (2.2) |
 | `probe_b2.py` | :55440, `e18r3_b2` | R2-B2: every read and the repair refused at REPEATABLE READ, SERIALIZABLE and on an imported snapshot (`25000`, with the hint); READ COMMITTED reads on the reader itself under a pinned horizon at 0, 20,000 and 100,000 later generations (newest row 2, 3, 3; `metrics` 6, 8, 9; `p_fresh` 10, 15, 16; `metric_key_now` 8, 13, 14; `demand` 9, 11, 12; the pinned session's raw lookup 2, 238, 1,185); the repair at READ COMMITTED: overlapping with the witness (waited, gauge 1 for 1), without (2 for 1), racing a writer and a round (2 for 2) (2.1, 2.2) |
+| `probe_b3.py` | :55440, `e18r3_b3*` | R2-B3: rows per batch from `pg_stat_xact_user_tables`; 60,000 deltas of one key (607 fold batches of at most 104 rows, one live pending row per key, one apply batch of 7, exact-now 60,000 throughout), 1,000 keys of 600 (fold batches of at most 300 rows, apply 331, and 496 once superseded cut rows are deleted), the worst fold batch (496); round 2's control: 607 pending rows a key, apply batches of 609 (2.2) |
 | `rerun_b3.py`, `rerun_s5.py` | :55440, `e18r3_r2b3`, `e18r3_r2s5` | round 2's B3 and S5 probes on the round-3 prototype: default 204, 204, 304 buffers at 0, 20,000, 100,000 pinned dead deltas (one queue 24, 24, 34), `p_fresh` 307, 409, 509 (a pending-row probe per routing key added), all equal to the table, the pinned session refused; the long writer exact at 5,000 more, declining at 30,000, exact two rounds after its commit; one queue 24, 35, 46 at 0, 10,000, 100,000 other keys (2.2, 2.9) |
 
 ## Part 4: open questions for the coordinator

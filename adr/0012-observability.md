@@ -37,8 +37,9 @@ first.
   rolls back with the transition.
 - **The fold works in rounds and publishes consistent cuts.** A round seals a snapshot, folds exactly
   the deltas visible in it (by the top-level transaction id each delta records) over as many
-  batches as it takes, applies them into cut rows of its generation, each written once, and
-  publishes the generation. A late commit goes to the next round. The folding transaction counts
+  batches as it takes into one live cumulative pending row per key, applies those into cut rows of
+  its generation, each written once, and publishes the generation, every batch within `tick`'s 500
+  rows however hot a key. A late commit goes to the next round. The folding transaction counts
   among those in flight, since a tick's earlier jobs write tasks: its own deltas wait for a round
   that sees it committed, and the low-water mark never passes them before.
 - **One scrape, `ripresa_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
