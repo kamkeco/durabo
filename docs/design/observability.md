@@ -428,7 +428,11 @@ takes, applies them and publishes; a default read reads the published cut alone.
 The published cut is the counts of `S_r`: after round `r`, the deltas folded so far are exactly
 those `S_r` sees, since round `r` folds each one `S_r` sees that no earlier round folded (every
 earlier seal's deltas are visible in `S_r`) and none it doesn't. A late commit is folded by the
-first round whose seal sees it; a rollback's delta is never visible.
+first round whose seal sees it; a rollback's delta is never visible. `specs/MetricRounds.tla` checks
+this, the low-water mark and the repair's witness with TLC (three writers, one of which may never
+insert: 517,830 states; the repair: 2,794), and catches round 1's partial fold publishing its
+totals (`CutIsSnapshot`), a `low` that passes the last id folded without the horizon
+(`ExactNowCorrect`) and two repairs without the witness (`NoOvercount`).
 
 **The default read** takes `metric_published`'s newest row (the first entry of a backward scan of
 its key) and, per queue and per routing key in scope (routing keys from an insert-only directory,
@@ -1263,6 +1267,7 @@ E11's barrier does, the same set of top-level ids).
 | `bench_r2.py` | :55442, bench lock | the hot path's buffers, `main`, round 1, round 2 (3.1, `bench_r2.json`) |
 | `probe_b1.py` | :55440, `e18r2_b1` | Astra's B1 cases and a randomized check of events against `attempts` (3.1) |
 | `probe_b3.py` | :55440, `e18r2_b3` | the reads under a pinned dead prefix and a long write transaction (3.2) |
+| `specs/MetricRounds.tla` (committed) | TLC, host JDK 21 | rounds, cut, low-water mark, repair: 10 checks, the three broken variants caught (2.2) |
 | `probe_s5.py` | :55440, `e18r2_s5` | a one-queue read at 0, 10,000 and 100,000 other queues' keys: 24, 35, 46 buffers (2.9) |
 | `probe_b2.py` | :55440, `e18r2_b2` | two REPEATABLE READ repairs without the witness (gauge 2 for 1 task) and with it (`40001`, sequential and overlapping; gauge 1), a repair racing a writer and a round (2 for 2), `25000` at READ COMMITTED (2.1) |
 
