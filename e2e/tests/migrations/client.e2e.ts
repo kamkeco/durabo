@@ -14,9 +14,8 @@ import type { TestDb } from '../../fixtures/index.ts';
 import { backendPidOf } from '../../support/backends.ts';
 import { migrate } from '../../support/migrate.ts';
 import type { MigrateResult } from '../../support/migrate.ts';
-import { waitUntil } from '../../support/wait.ts';
 import { sqlError, withScratch } from '../security/helpers.ts';
-import { FINISH, bundleWith, checksum, releaseBundle, withLoginRoles } from './helpers.ts';
+import { FINISH, bundleWith, checksum, lingering, releaseBundle, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
 const outcome = (run: MigrateResult): string[] => run.events.map((e) => `${e.step} ${e.phase} ${e.status}`);
@@ -191,18 +190,11 @@ test('the own-login takeover keeps the deadline within about 100 ms when the ses
         await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
         const pid = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
         expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
-        // A session that can't end for about 3 s once signalled: blocked writing to a program that
-        // never reads, the write restarted after the signal, until the program exits. The program
-        // ignores SIGTERM, which pg_terminate_backend sends to the backend's whole process group:
-        // a program that died of it would close the pipe, and the session would end at once.
+        // A session that can't end for about 3 s once signalled (helpers.ts's lingering, which
+        // waits until its program ignores the signal: before round 7 the test could signal it first
+        // on a busy machine, and the session ended at once).
         await stuck.query('set role none');
-        const copying = stuck
-          .query(`copy (select repeat('x', 1000) from generate_series(1, 2000)) to program 'trap "" TERM; exec sleep 3'`)
-          .catch(() => undefined);
-        await waitUntil(
-          async () => ((await admin.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).rows.length > 0 ? true : undefined),
-          `session ${pid} isn't copying`,
-        );
+        const { copying } = await lingering(stuck, admin, 3);
         let start = 0;
         const error = await sqlError(
           migrate({ url: member!.url, role: scratch.owner, bundle, takeover: true, lockWaitMs: 1_000, hook: (point) => void (point === 'lock' && (start = performance.now())) }),

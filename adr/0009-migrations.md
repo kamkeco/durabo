@@ -93,8 +93,10 @@ names the session that holds it and says what to do, rather than the engine prev
 by `migrate_lock()`, which never waits, the answer names the holder's pid, role, application and
 statement as far as `pg_stat_activity` shows them; for a session of the owner (a lingering client,
 another migration, a maintenance pass) it advises waiting, ending it, or taking over (the owner may
-end its own sessions, and `migrate_lock(true)` does); for any other role's session, that it isn't a
-migrator and that its own role, a superuser or a member of `pg_signal_backend` can end it.
+end its own sessions, and `migrate_lock(true)` does, waiting at most about 1 s for the session to
+go and answering `held` if it hasn't, so the client's deadline decides); for any other role's
+session, that it isn't a migrator and that its own role, a superuser or a member of
+`pg_signal_backend` can end it.
 
 `pg_stat_activity` names a session by its login role, never the role it set, and
 `pg_terminate_backend` checks the caller's current role against that login role. So a client that

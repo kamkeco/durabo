@@ -284,7 +284,12 @@ which its login role itself, a superuser or a member of `pg_signal_backend` can 
 logged in as that same role takes over on the client, as its login role (`held by your login
 role`: `SET ROLE NONE`, `pg_terminate_backend`, `SET ROLE` again; review R1); for another role's,
 that it isn't a migrator and its own role, a superuser or a member of `pg_signal_backend` can end
-it (ADR 0009, "Who may hold the lock").
+it (ADR 0009, "Who may hold the lock"). The engine's own takeover waits at most about 1 s (round
+7): `pg_terminate_backend(pid)` without a timeout, which would make the server wait up to that long
+whatever the client's deadline (it was 5 s), then a look for the pid in `pg_stat_activity` every
+50 ms, since only its absence proves the session ended; a session still there after about 1 s (one
+blocked in a write, or in a program that ignores the signal) is answered `held`, saying so, and the
+client's one deadline decides whether to ask again.
 
 Grants survive because every migration ends with `migration_finish()`, the same lock-down every
 install ends with: revoke everything from PUBLIC on both schemas, run the convergence of

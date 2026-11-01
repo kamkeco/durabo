@@ -68,7 +68,9 @@ end $$;
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
 -- privilege, so the holder may not be a migrator at all (ADR 0009, "Who may hold the lock").
 -- p_takeover ends a holder that is a session of the owner (a stuck client, say) and takes its
--- place: taken over. pg_stat_activity names a session by its login role, never the role it set,
+-- place: taken over. It waits for that session at most about 1 s (round 7): a session still there
+-- then is answered held, so the client's one deadline decides what happens next (contract, "The
+-- loop", call 2). pg_stat_activity names a session by its login role, never the role it set,
 -- and only a role with the privileges of that login role may end it (review R1). So a stuck
 -- client that logged in as a member of the owner and set its role to the owner is answered
 -- held by your login role when this session logged in as that same role: the client itself
@@ -89,6 +91,8 @@ declare
   v_took int;
   v_owner name;
   v_lock text;
+  v_until timestamptz;
+  v_lingers boolean := false;
   h record;
 begin
   perform ripresa.migration_level_check('migrate_lock');
@@ -110,14 +114,40 @@ begin
       limit 1;
       continue when not found;
       if p_takeover and h.usename = v_owner and v_try < 3 then
-        perform pg_terminate_backend(h.pid, 5000);
-        v_took := h.pid;
-        continue;
+        -- Without a timeout, which would make the server wait for the session up to that long,
+        -- whatever the client's deadline: then a look for its pid every 50 ms, for about 1 s. Only
+        -- the pid's absence proves the session ended (pg_terminate_backend's answer doesn't), and a
+        -- backend leaves pg_stat_activity only after it released its locks (ShutdownPostgres runs
+        -- before the hook that clears its entry). pg_stat_clear_snapshot drops the transaction's
+        -- cached copy of pg_stat_activity, so each look reads it afresh. Gone: the lock is tried
+        -- again, as after any holder. Still there (blocked in a write, or in a program that
+        -- ignores the signal): held, saying so.
+        perform pg_terminate_backend(h.pid);
+        v_until := clock_timestamp() + interval '1 second';
+        loop
+          perform pg_stat_clear_snapshot();
+          exit when not exists (select 1 from pg_stat_activity as a where a.pid = h.pid);
+          if clock_timestamp() >= v_until then
+            v_lingers := true;
+            exit;
+          end if;
+          perform pg_sleep(0.05);
+        end loop;
+        if not v_lingers then
+          v_took := h.pid;
+          continue;
+        end if;
       end if;
       status := 'held'; pid := h.pid; holder := h.usename; application := h.application_name;
       since := h.backend_start; state := h.state; query := h.query;
       v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
-      if h.usename = v_owner then
+      if v_lingers then
+        advice := format(
+          'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)) and was asked to end (pg_terminate_backend), '
+          'but was still there 1 s later, likely blocked in a write or a program that ignores the signal: it ends once that '
+          'returns. Ask again, within your deadline, to take over once it is gone',
+          h.pid, v_lock, ripresa.lock_space(), v_key);
+      elsif h.usename = v_owner then
         advice := format(
           'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)): another migration, a maintenance pass, '
           'or a client that lost its connection. Wait for it, or end it with select pg_terminate_backend(%s), '
