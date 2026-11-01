@@ -309,7 +309,7 @@ async def nap(ctx: Context, p: dict[str, Any]) -> str:
 @app.task("until", queue="flow")
 async def until(ctx: Context, p: dict[str, Any]) -> str:
     await ctx.step("before", lambda: fx(ctx, "before", "done"))
-    await ctx.sleep_until(datetime.fromisoformat(p["at"].replace("Z", "+00:00")))
+    await ctx.sleep_until(datetime.fromisoformat(p["at"]))
     await ctx.step("after", lambda: fx(ctx, "after", "done"))
     return "woke"
 

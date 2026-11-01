@@ -1,7 +1,10 @@
 # ripresa (Python SDK)
 
 Durable execution on plain PostgreSQL: producers and workers for the Ripresa engine, in plain
-Python on psycopg 3. Async first, with a synchronous facade. Python 3.10+. The engine contract is
+Python on psycopg 3. Async first, with a synchronous facade. CPython 3.11 or later: Ripresa 1.0
+supports the versions still supported upstream at its release (3.10's support ended in October
+2026), and CI runs each, 3.11 to 3.14; 3.15 runs too while in beta, allowed to fail, and is required
+from 3.15.0. The engine contract is
 [`docs/design/core-contract.md`](../../docs/design/core-contract.md); the plan is
 [E12](../../epics/E12-python-sdk.md). This is the first slice of E12.
 
@@ -518,6 +521,6 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
 uv sync                      # Python 3.13
 uv run mypy && uv run pyright   # strict, on src/ and examples/
 uv run ruff check && uv run ruff format --check
-scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests, 3.10 included
-RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # the same on another CPython, as CI runs 3.10 to 3.14
+scripts/e2e.sh tests/sdk-python  # from the repository root: the SDK's end-to-end tests, 3.11 included
+RIPRESA_PYTHON=3.14 scripts/e2e.sh tests/sdk-python  # the same on another CPython, as CI runs 3.11 to 3.15
 ```

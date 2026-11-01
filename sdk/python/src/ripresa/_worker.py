@@ -915,7 +915,7 @@ class Worker:
         self._claim_since = None
         try:
             await asyncio.wait_for(self._wake.wait(), timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
         finally:
             self._claim_since = time.monotonic()

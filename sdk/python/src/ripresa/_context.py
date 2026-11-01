@@ -18,7 +18,7 @@ import random
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar, cast, overload
 
 import psycopg
@@ -710,7 +710,7 @@ class Context(_Base):
         self._outside_step("ctx.sleep_until")
         check_timestamp("when", when)
         check_text("sleep name", name, 255)
-        wake_at = when.astimezone(timezone.utc)
+        wake_at = when.astimezone(UTC)
         seq = self._run.reserve()
         return self._run.register(self._sleep(seq, name, wake_at, None), seq, f"sleep {name!r}", suspends=True)
 
@@ -993,7 +993,7 @@ async def _invoke(run: Run, fn: Callable[[], Any], timeout: float | None) -> Any
     job, work = _in_helper(run, parent, fn)
     try:
         result = await asyncio.wait_for(asyncio.wrap_future(job), timeout)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         work.give_up()  # it runs on in its thread: it has until the lease's present deadline
         raise StepTimeout(f"step timed out after {timeout} s") from None
     if inspect.isawaitable(result):
@@ -1180,7 +1180,7 @@ class SyncContext(_Base):
         """Suspends the run until ``when``, an aware datetime."""
         self._outside_step("ctx.sleep_until")
         check_timestamp("when", when)
-        self._sleep(name, when.astimezone(timezone.utc), None)
+        self._sleep(name, when.astimezone(UTC), None)
 
     def _sleep(self, name: str, wake_at: datetime | None, delay_ms: int | None) -> None:
         check_text("sleep name", name, 255)

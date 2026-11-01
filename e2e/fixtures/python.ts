@@ -45,7 +45,7 @@ export interface PythonOptions {
   /** The process name in `procs` and in the logs. */
   readonly name?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
-  /** The Python version, `3.13` by default (or `RIPRESA_PYTHON`); `3.10` is the oldest the SDK supports. */
+  /** The Python version, `3.13` by default (or `RIPRESA_PYTHON`); `3.11` is the oldest the SDK supports. */
   readonly python?: string;
 }
 

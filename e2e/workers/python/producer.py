@@ -29,7 +29,7 @@ import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -98,9 +98,9 @@ async def profile() -> dict[str, Any]:
         "delay_huge_int": lambda: task.enqueue({"a": 1}, delay=10**400),
         "minus_zeros_over": lambda: task.enqueue([-0.0] * (MAX_JSON_BYTES // 5 + 1)),  # type: ignore[arg-type]
         # PY-3: every other argument check of the producer API raises the SDK's own error too.
-        "run_at_and_delay": lambda: task.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=timezone.utc), delay=1),
+        "run_at_and_delay": lambda: task.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=UTC), delay=1),
         "run_at_and_delay_sync": lambda: _sync(
-            lambda: task.sync.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=timezone.utc), delay=1)
+            lambda: task.sync.enqueue({"a": 1}, run_at=datetime(2030, 1, 1, tzinfo=UTC), delay=1)
         ),
         "unknown_option": lambda: task.enqueue({"a": 1}, max_attemps=3),  # type: ignore[call-arg]
         "retry_not_a_policy": lambda: task.enqueue({"a": 1}, retry={"kind": "none"}),  # type: ignore[typeddict-item]
@@ -227,7 +227,7 @@ async def mapping() -> dict[str, Any]:
     seconds = timezone(timedelta(hours=1, seconds=30))
     ref = await add_async.enqueue({"a": 1, "b": 1}, queue="nobody", run_at=datetime(2030, 1, 1, tzinfo=seconds))
     info = await ref.info()
-    out["run_at"] = info.run_at.astimezone(timezone.utc).isoformat() if info and info.run_at else None
+    out["run_at"] = info.run_at.astimezone(UTC).isoformat() if info and info.run_at else None
     # Two injected serialization failures: the SDK's own call runs again; the caller's doesn't.
     async with await psycopg.AsyncConnection.connect(dsn, autocommit=True) as admin:
         await admin.execute("create sequence public.flaky_seq")
@@ -365,9 +365,9 @@ async def versions() -> dict[str, Any]:
     for name, text in texts.items():
         out[name] = await (await when.enqueue(text)).result(timeout=30)  # type: ignore[arg-type]
     out["sum"] = (await (await add_async.enqueue({"a": 2, "b": 3})).result(timeout=30))["sum"]
-    at = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    at = (datetime.now(UTC) + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
     out["until"] = await (await until.enqueue({"at": at})).result(timeout=30)
-    order = Order("o-2", 5, datetime(2026, 1, 1, tzinfo=timezone.utc))
+    order = Order("o-2", 5, datetime(2026, 1, 1, tzinfo=UTC))
     out["typed"] = (await (await typed.enqueue(order)).result(timeout=30)).total
     await app.close()
     return out
@@ -401,9 +401,7 @@ async def api() -> dict[str, Any]:
     again = await add_async.enqueue({"a": 9, "b": 9}, idempotency_key="k-1")
     out["idempotency"] = {"same": first.task_id == again.task_id, "created": [first.created, again.created]}
     out["sync_result"] = add_sync.sync.enqueue({"a": 20, "b": 22}).result(timeout=15)
-    receipt = await (await typed.enqueue(Order("o-1", 21, datetime(2026, 1, 1, tzinfo=timezone.utc)))).result(
-        timeout=15
-    )
+    receipt = await (await typed.enqueue(Order("o-1", 21, datetime(2026, 1, 1, tzinfo=UTC)))).result(timeout=15)
     out["typed"] = {"class": type(receipt).__name__, "total": receipt.total, "lines": receipt.lines}
     try:
         await (await fails.enqueue({"non_retryable": True})).result(timeout=15)

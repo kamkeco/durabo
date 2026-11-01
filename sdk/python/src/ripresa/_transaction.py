@@ -46,7 +46,6 @@ import contextlib
 import contextvars
 import inspect
 import logging
-import sys
 import time
 import weakref
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
@@ -76,10 +75,7 @@ from ._sql import CURRENT_XACT, ENGINE_DATABASE, TRANSACTION_CHECKPOINT
 from ._work import adopt, current, enter, untracked
 
 if TYPE_CHECKING:
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
+    from typing import Self
 
     from ._run import Run
 

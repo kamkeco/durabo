@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import inspect
-import sys
 import uuid
 from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
@@ -22,10 +21,7 @@ from ._profile import Deadlines, RetryPolicy, check_int, check_name
 from ._sql import CancelOutcome, TaskInfo, enqueue_options
 
 if TYPE_CHECKING:
-    if sys.version_info >= (3, 11):
-        from typing import Unpack
-    else:
-        from typing_extensions import Unpack
+    from typing import Unpack
 
     from ._app import App
     from ._context import Context, SyncContext

@@ -633,7 +633,7 @@ class Listener:
             try:
                 # Each lookup gets what is left of the bound (wake arming's review 5, item 3).
                 ended = left > 0 and await asyncio.wait_for(self._old_ended(), left)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 ended = False
             if ended:
                 break

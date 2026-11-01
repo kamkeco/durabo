@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import importlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import ripresa
@@ -178,7 +178,7 @@ async def race_sleeps(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     one.close()
     two.close()
     quick = ctx.step("quick", lambda: "ran")
-    until = asyncio.ensure_future(ctx.sleep_until(datetime.now(timezone.utc) + timedelta(seconds=0.1), name="until"))
+    until = asyncio.ensure_future(ctx.sleep_until(datetime.now(UTC) + timedelta(seconds=0.1), name="until"))
     out["mixed"] = _race_refusal(ctx, quick, until)
     until.cancel()
     out["quick"] = await quick

@@ -25,7 +25,7 @@ import os
 import sys
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import psycopg
@@ -84,7 +84,7 @@ def _calls(ctx: Context, kid: Any) -> dict[str, Callable[[], Any]]:
         "step": lambda: ctx.step("after", _effect(ctx, "step")),
         "transaction": lambda: ctx.transaction("after", _effect(ctx, "transaction")),
         "sleep": lambda: ctx.sleep(0.1, name="again"),
-        "sleep_until": lambda: ctx.sleep_until(datetime.now(timezone.utc) + timedelta(seconds=1), name="again"),
+        "sleep_until": lambda: ctx.sleep_until(datetime.now(UTC) + timedelta(seconds=1), name="again"),
         "send": lambda: ctx.send(ctx.task_id, "topic", {"n": 1}),
         "receive": lambda: ctx.receive("topic", timeout=0),
         "spawn": lambda: ctx.spawn(sus_child, {}, name="late"),

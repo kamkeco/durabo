@@ -84,7 +84,7 @@ async def serve(host: str, port: int, health: Callable[[], Health], worker_id: s
             )
             writer.write(head.encode("ascii") + (b"" if method == "HEAD" else data))
             await writer.drain()
-        except (asyncio.TimeoutError, OSError, ValueError, UnicodeError):
+        except (TimeoutError, OSError, ValueError, UnicodeError):
             pass  # a probe that hung up, sent too long a line or too little in time
         finally:
             writer.close()

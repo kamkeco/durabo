@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import os
 import select
-import sys
 import time
 import uuid
 from collections.abc import Mapping, Sequence
@@ -38,10 +37,7 @@ from ._waits import SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
 if TYPE_CHECKING:
-    if sys.version_info >= (3, 11):
-        from typing import Self
-    else:
-        from typing_extensions import Self
+    from typing import Self
 
     from ._worker import Worker
 

@@ -13,7 +13,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from typing import Any, Literal, cast
 
@@ -42,8 +42,8 @@ def member(path: str, key: str, index: int) -> str:
 
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
-_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_LAST = datetime(9999, 12, 31, tzinfo=timezone.utc)  # inclusive: every time zone still shows year 9999
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_LAST = datetime(9999, 12, 31, tzinfo=UTC)  # inclusive: every time zone still shows year 9999
 EPOCH, LAST = _EPOCH, _LAST  # the profile's timestamp range, for values read back (stored_problem)
 MAX_BATCH = 1000  # enqueue_many items, renew leases, claim limit and capabilities
 
@@ -149,7 +149,7 @@ def check_timestamp(field: str, value: object) -> str:
     if not _EPOCH <= value <= _LAST:
         raise ValueProfileError(field, "must be from 1970-01-01T00:00:00Z to 9999-12-31T00:00:00Z")
     # In UTC: the engine refuses offsets with seconds, which old dates in some zones have.
-    return value.astimezone(timezone.utc).isoformat()
+    return value.astimezone(UTC).isoformat()
 
 
 def check_headers(field: str, value: Mapping[str, str]) -> dict[str, str]:
