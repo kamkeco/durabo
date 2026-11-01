@@ -993,23 +993,31 @@ The delete of a final task isn't counted (retention and `purge` cost nothing), s
 are monotonic totals. The tables are internal; their numbers reach clients only through the
 functions below.
 
-**Snapshots.** The writer decides nothing and never waits or raises `40001`. The `metrics` job locks
-the deltas it folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their
-sums to the totals, in one statement. A run whose batches end with one that finds no visible delta
-has folded exactly the transitions that batch's snapshot sees, and records that time and that it
-drained in `ripresa.metric_fold`, in the same transaction: its totals are the counts as of that
-snapshot. A read of the counts reads either those totals with that row (as of the last drained
-fold), or the totals and the visible deltas (exact for its own snapshot), in one statement; both are
-exact at every isolation level.
+**Snapshots.** The writer decides nothing and never waits; it meets no write conflict at any level
+(at SERIALIZABLE, predicate locks can still fail a cycle of SERIALIZABLE readers and writers of the
+deltas, as for any table). The `metrics` job folds in rounds. A round's seal reads the last delta id
+allocated, then takes a snapshot, the greatest delta id it sees and this database's running
+transactions; its batches lock, in id order, the deltas that snapshot sees (by the top-level
+transaction id each delta records) `FOR UPDATE SKIP LOCKED`, delete exactly those and insert
+exactly their sums as pending rows, in one statement; then it applies the pending rows into cut
+rows of the round's generation, each written once and never updated, and publishes the generation
+in `ripresa.metric_published` with the seal's time and the low-water mark, below which every delta
+is folded or aborted. The published cut is the counts of the seal's snapshot. A default read reads
+the newest published generation and, per queue and routing key, the newest cut row at or below it,
+in one statement; an exact-now read adds the open round's pending rows and the deltas from the
+low-water mark, in one statement, and answers only while fewer than 20,000 ids were allocated since
+that mark. Both are exact at every isolation level. The job runs at READ COMMITTED only, and skips
+inside a REPEATABLE READ or SERIALIZABLE transaction.
 
-**The `metrics` job** (number 80, after `retention`, section 8): batches of 150 deltas, oldest
-first, until none is left or the time budget ends (the first batch always); no exception scope;
-`next_due_at` now when it stopped with deltas left, else `null`; report `folded`. A run that folded
-nothing rewrites `ripresa.metric_fold` only when it is more than 10 s old.
+**The `metrics` job** (number 80, after `retention`, section 8): each batch one step of the open
+round (seal, fold 99 deltas, apply keys within 499 rows, publish), at most 500 rows with its own,
+the time budget checked between batches (the first batch always); no exception scope; `next_due_at`
+now while a round is open, else `null`; report `folded`, `applied`, `published`. A round with
+nothing new publishes only when the published cut is more than 10 s old.
 
 | Function | Returns | Bounds | Roles |
 |---|---|---|---|
-| `metrics(p_queue text default null, p_histograms boolean default true, p_fresh boolean default false)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics, as of the last drained fold (`ripresa_metrics_age_seconds`), or with `p_fresh` (and after a fold that didn't drain) for its own snapshot | the totals (queues × transitions, routing keys × states, queues × histogram rows), one `tasks_ready` probe per routing key with ready tasks, and with `p_fresh` at most 20,001 unfolded deltas; past 20,000 every count is inexact and `ripresa_metrics_unfolded` says 20,001 | observer (Part 4, Q1 of the design asks about administrator) |
+| `metrics(p_queue text default null, p_histograms boolean default true, p_fresh boolean default false)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics, as of the published cut (`ripresa_metrics_age_seconds`), or with `p_fresh` for its own snapshot when it can (`ripresa_metrics_exact` 1), else the published cut (`ripresa_metrics_exact` 0) | one index probe per queue and per routing key in scope, one live entry each whatever snapshots are pinned; one `tasks_ready` probe per routing key with ready tasks (section 7's envelope); no delta; with `p_fresh`, at most 20,000 delta entries and the open round's pending rows | observer and administrator |
 | `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, oldest_ready_age_ms bigint, exact boolean)` for one queue | the counts as of the last drained fold while it is less than 10 s old; else `tasks_ready` counted to `p_cap` and the running set | observer |
 | `explain(p_task_id uuid)` | `jsonb` or `NULL`: `{"task_id", "state", "reason", "since", "facts", "next", "message"}`, `reason` one of [observability](observability.md) 2.5's codes | `task_detail`'s reads plus live workers (to 1,000), tasks ahead (to 1,000), open children (to 1,000) and one job's due head: within `cli_scan_rows()`; the operator reads' planner settings | observer |
 | `recount_metrics(p_queue text, p_options jsonb default '{}')` | `setof (task text, version int, state text, was bigint, now bigint)`, the corrections it inserted | the queue's live tasks; raises `25000` at READ COMMITTED before reading anything; options `on_behalf_of`, `reason`; audited | administrator |

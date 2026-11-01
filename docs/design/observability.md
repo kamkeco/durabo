@@ -272,16 +272,20 @@ It stays for what counters can't give: the oldest ready task's age and the deman
   the deltas by another SERIALIZABLE transaction (a scrape or a fold run at that level) against it,
   as for any table both read and write, which SDKs, running their own calls at READ COMMITTED,
   never do.
-- *The fold* decides that some deltas are now in the totals. It locks the deltas it folds by id
-  (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their sums to the totals, in
-  one statement. A delta in flight is invisible and stays. At REPEATABLE READ, a delta another fold
-  deleted after the snapshot raises `40001` at the lock, and a totals row another fold updated
-  raises it at the upsert (it writes the row the change wrote): `tick` reruns.
-- *The scrape* is an observer read and returns what its snapshot has. A transition is visible
-  exactly when its delta is, and a fold's deletes and totals become visible together, so the totals
-  plus the visible deltas are exactly the transitions the snapshot sees, at every level, provided
-  both are read by one statement: at READ COMMITTED two statements could see a fold between them
-  and count its rows twice or not at all. `metrics()` is one statement.
+- *The fold* decides that some deltas are now in the totals, in rounds (2.2): it locks the deltas a
+  batch folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and inserts exactly their sums
+  as the round's pending rows, in one statement; it later applies them into cut rows and publishes
+  the round. A delta in flight is invisible and stays. The job runs at READ COMMITTED only, where
+  each statement takes a fresh snapshot: called inside a REPEATABLE READ or SERIALIZABLE
+  transaction it skips, as for another caller's lock, since a transaction snapshot older than the
+  round's seal would hide deltas the seal sees.
+- *A read* is an observer read and returns what its snapshot has. A default read takes the newest
+  published generation and its cut rows in one statement: a round's cut rows and its published row
+  commit together, so it sees one whole generation. An exact-now read takes the cut rows, the open
+  round's pending rows and the deltas in one statement: a batch's deletes and pending rows, and an
+  apply batch's cut rows and deletes, become visible together, so the sum is exactly the
+  transitions the snapshot sees, at every level. At READ COMMITTED two statements could see a batch
+  between them and count its rows twice or not at all, so each read is one statement.
 - The prototype held this (`/tmp/e18/probe_full.py`, :55440): 300 one-statement comparisons of the
   gauges with the tasks table under 8 writers and a concurrent fold, no difference; a REPEATABLE
   READ scrape gave the same answer before and after other sessions' transitions and a fold.
@@ -311,41 +315,47 @@ exact (below their cap) and suggests it. Monotonic totals aren't repaired: Prome
 as a counter restart.
 
 **No new wait on a worker-facing call.** The writer is an insert; workers never read or lock a
-delta or a total; the fold locks only deltas and the totals no worker touches. The measured waits
+delta or a total; the fold locks only deltas and the tables no worker touches. The measured waits
 stayed at `main`'s (Part 3.1).
 
 **The `metrics` job,** number 80 (the contract's block for E18), last in `tick`'s order, by section
-8's rules:
+8's rules. Each batch does one step of the open round (2.2): seal, fold, apply, publish.
 
-- (a) It opens no exception scope: summing at most 150 rows of integers can't raise a row's own
-  error. The jobs before it reserve `tick_min_share()` for it, as for any job.
+- (a) It opens no exception scope: summing integers can't raise a row's own error. The jobs before
+  it reserve `tick_min_share()` for it, as for any job.
 - (b) It catches nothing, so `40001` and `40P01` abort the tick.
-- (c) It never waits: deltas `FOR UPDATE SKIP LOCKED`; the totals are written only by this job,
-  under its lock.
-- (d) Nothing starves: the oldest deltas go first, and a delta another transaction holds (only a
-  writer's own, invisible until it commits) is taken by a later batch.
-- (e) It reports `next_due_at` now while it stopped with deltas left (`more`), and `null` otherwise:
-  unfolded deltas are never overdue work, since a scrape is exact either way, so an idle install's
-  `tick` waits as long as before. A run that drained records its snapshot's time and `drained` in
-  a one-row table (`ripresa.metric_fold`); a run that folded nothing rewrites it only when it is
-  more than 10 s old, so an idle install writes it once in 10 s and a scrape's age stays meaningful.
-- (f) A batch folds 150 deltas, touching at most 450 rows: the deltas, and at most as many totals
-  and latency rows. Batches repeat until no delta is left or the time budget ends, the first one
-  always.
-- (g) Every statement is an index probe: the deltas' primary key in id order, the totals' and
-  histograms' primary keys for the upserts. An idle tick reads the head of the deltas' key: about
-  2 buffers (Part 3.1).
+- (c) It never waits: deltas `FOR UPDATE SKIP LOCKED`; its own tables are written only by this job,
+  under its lock; the lock table and `pg_stat_activity`, read once per seal, take no lock.
+- (d) Nothing starves: deltas go in id order; a round is bounded by its seal, so it publishes
+  however fast new deltas arrive; a delta in flight at the seal goes to the next round.
+- (e) It reports `next_due_at` now while a round is open (`more`), and `null` otherwise: unfolded
+  deltas are never overdue work, since a default read is a published cut either way, so an idle
+  install's `tick` waits as long as before. A round with nothing new to fold publishes only when
+  the published cut is more than 10 s old, inserting one row of `metric_published` and rewriting no
+  cut row, so an idle install writes once in 10 s and the cut's age stays meaningful.
+- (f) A batch touches at most 500 rows, the fold's own row included (S2 of round 1's review): a
+  fold batch takes 99 deltas, each of which deletes itself and adds at most four pending rows (an
+  edge, two gauges, a histogram row), so 99 × 5 + 1 = 496; an apply batch takes keys in order
+  while their rows (the pending rows it reads and deletes, the new cut row, the superseded one, a
+  directory row) stay within 499. The time budget is checked only between batches; the first batch
+  always runs.
+- (g) Every statement is an index probe: the deltas' primary key from `low` in id order, the pending
+  rows' `(round, key)`, the cut rows' `(key, gen)`. An idle tick reads the head of the deltas' key
+  from `low` and the newest published row: a few buffers.
 
 Deltas are inserted and deleted at the transition rate, so the table gets `flow_free`'s autovacuum
-settings (500 dead rows, no scale factor). A long transaction keeps dead deltas, and the fold's
-index scan steps over them until vacuum: section 7's envelope, paid by `tick`, not by workers.
+settings (500 dead rows, no scale factor). Each round's fold scans the deltas' key from `low` to
+its seal: the dead entries of about one earlier round, and, while a write transaction of this
+database holds `low` back, every delta deleted since it began, which that transaction also keeps
+from vacuum. That is section 7's envelope, paid by `tick`, never by a read.
 
 ### 2.2 The scrape: `ripresa_v1.metrics()`
 
 **Decision: one function, `ripresa_v1.metrics(p_queue text default null, p_histograms boolean
 default true, p_fresh boolean default false)`, returning `setof (name text, queue text, label text,
-le double precision, value double precision)`: one row per sample; by default the counts as of the
-last fold that drained the deltas, and with `p_fresh` the counts of the scrape's own snapshot.**
+le double precision, value double precision)`: one row per sample; by default the counts of the
+last published cut, reading no delta, and with `p_fresh` the counts of the scrape's own snapshot
+when a physical bound lets it say so.**
 `name` is the metric's name with its unit suffix (2.8);
 `queue` is null for an install-wide sample; `label` is the metric's one other label, whose key 2.8
 names per metric (`state`, `outcome`, `job`); `le` is a histogram bucket's upper bound. Rows map onto
@@ -359,23 +369,81 @@ few reads (counts, latencies, health) cost a round trip and a snapshot each, so 
 wouldn't agree with each other; a view can't take a queue, set the planner settings below or be
 planned once. The role table's "`SELECT` on every view in `ripresa_v1` (E18)" stays unused.
 
-**As of the last drained fold.** A fold that runs its batches until one finds no visible delta has
-folded exactly the transitions its last batch's snapshot sees: the totals it commits are a
-consistent cut, the counts as of that snapshot. It records that time and that it drained in a
-one-row table, in the same transaction. A default scrape reads that row and the totals in one
-statement and reports the cut's age (`ripresa_metrics_age_seconds`, about a second while workers
-call `tick`), and reads no delta, so neither the transition rate nor the dead deltas a fold leaves
-until vacuum cost it anything. When the last fold stopped on its budget with deltas left, its totals
-are no cut, and the scrape adds the unfolded deltas as `p_fresh` does. `p_fresh` adds them always:
-exact for the scrape's own snapshot, at about a microsecond per unfolded delta and a tenth of that
-per dead one (Part 3.2), for tests, `explain` and anyone who needs this instant.
+**The published cut: the fold works in rounds** (round 1's B3). Round 1's default read was a cut
+only after a fold that drained; after a fold stopped by its budget it read the deltas, and a
+`LIMIT` bounds the rows a read returns, not the dead entries it visits: with an old snapshot
+pinning deleted deltas, an ordered `LIMIT 20001` returned no row over 1, 165 and 816 buffers at 0,
+20,000 and 100,000 pinned dead deltas (Astra). Now a default read reads no delta, ever. A round
+seals a snapshot, folds exactly the deltas visible in it, over as many batches and ticks as that
+takes, applies them and publishes; a default read reads the published cut alone.
+
+1. *Seal.* The round's first statement reads the last delta id allocated so far (`last`) and checks
+   the low-water mark's condition (below); its second takes the snapshot `S_r`
+   (`pg_current_snapshot()`), the greatest delta id visible in it (`seal_max`), and the ids of this
+   database's transactions running at it (`pg_locks` joined with `pg_stat_activity` on the
+   database, and `pg_prepared_xacts`), recorded in the fold's own row.
+2. *Fold.* Batches take, in id order from `low` up to `seal_max`, the deltas `S_r` sees
+   (`pg_visible_in_snapshot(xact, S_r)`: `xact` is the writer's top-level transaction id, which the
+   delta records, since a row's `xmin` is a subtransaction's id when the writer ran in a savepoint
+   and a snapshot lists only top-level ids), lock them `FOR UPDATE SKIP LOCKED`, delete them and
+   insert their sums as the round's pending rows, one statement a batch. A delta in flight at the
+   seal is passed over; it commits later, the next seal sees it, and that round folds it.
+3. *Apply.* Batches take the queues and routing keys with pending rows, in key order, and write
+   each one new cut row of generation `r`: its newest earlier cut row plus the pending sums (per
+   routing key, the six gauges; per queue, the transitions and the histograms). They delete those
+   pending rows and the key's cut rows older than its newest published one. A cut row is written
+   once and never updated.
+4. *Publish.* With the last apply batch, the round inserts `(gen = r, as_of = the seal's time,
+   low)` into `ripresa.metric_published`, and deletes that table's rows ten generations old.
+
+The published cut is the counts of `S_r`: after round `r`, the deltas folded so far are exactly
+those `S_r` sees, since round `r` folds each one `S_r` sees that no earlier round folded (every
+earlier seal's deltas are visible in `S_r`) and none it doesn't. A late commit is folded by the
+first round whose seal sees it; a rollback's delta is never visible.
+
+**The default read** takes `metric_published`'s newest row (the first entry of a backward scan of
+its key) and, per queue and per routing key in scope (routing keys from an insert-only directory,
+`metric_key_dir`), the newest cut row with `gen` at or below it: one index descent and one live
+entry each. It reads no delta and no pending row. A pinned snapshot can't make it visit more: a cut
+row is never updated; a superseded one is deleted only once a newer one is published, and lies
+below it in the key's `(key, gen)` order, where a backward scan from the bound never goes; the open
+round's rows lie above the bound, outside the index condition; old `metric_published` rows go from
+the front of its key. What a pinned snapshot keeps is still in the index, so the index grows a
+level at a time: at 100,000 pinned dead deltas a default read of 100 routing keys went from 204 to
+304 buffers as the cut index grew from one level to two (Part 3.2). A reader with an old snapshot
+reads its own snapshot's cut, one entry per probe too.
+
+**Exact now, within a physical bound.** With `p_fresh`, the read adds to each key's newest cut row
+of any generation the open round's pending rows and the deltas with `low ≤ id < low + K` (`K` =
+20,000), in one statement. A delta is never updated, so each id has at most one index entry, live
+or dead: the range visits at most `K` entries however many dead ones a snapshot pins, and the open
+round's pending rows are at most four per delta it folded, all in the range. Every delta below
+`low` is folded or aborted, so while the last id allocated is below `low + K` the sum is exact for
+the read's snapshot. Past that the read can't answer: `metrics(p_fresh => true)` returns the
+published cut with `ripresa_metrics_exact` 0. E11's per-key read is the same read for one routing
+key, `ripresa.metric_key_now(p_queue, p_task, p_version)` returning `(answered, scheduled, ready,
+held, running, waiting, quarantined, as_of)`, `answered` false past the bound: E11's inventory and
+drain count (E18's build round 7) take it as "can't say".
+
+**The low-water mark.** A round's seal records `last` and the ids of this database's running
+transactions. When a later seal finds that every one of them has ended (none holds the lock on its
+own id, checked before that seal's snapshot), every delta with an id up to the recorded `last` is
+visible to the later snapshot or aborted: a delta's transaction has its id before the delta does
+(the delta is written after the task row, or, for a repair, after its witness row), and the id was
+allocated before `last` was read. That round folds them all and publishes `low = last + 1`. Under
+load `low` trails by about two rounds. A write transaction of this database that runs longer holds
+`low` back, and past `K` deltas exact-now says it can't answer until it ends; the default read is
+unaffected. Only this database's transactions count: transaction ids are server-wide, and with the
+snapshot's `xmin` instead, a long transaction in another database on the shared server stopped
+every exact-now read of the prototype.
 
 **What one call reads,** in one statement and so one snapshot (2.1):
 
 | Part | Reads | Bounded by |
 |---|---|---|
-| unfolded deltas, with `p_fresh` or after a fold that didn't drain | up to 20,001 rows, aggregated once into at most one row per key, transition and bucket | the cap; about one second of transitions while `tick` runs |
-| `metric_edges`, `metric_gauges`, `metric_latency` | every row of the queue, or of all | queues × ~25 transitions; routing keys × 6 states; queues × 4 × 17 buckets |
+| the published generation | the newest `metric_published` row: one entry | constant |
+| cut rows | per queue in scope one probe of `metric_queue_cut`; per routing key in scope one probe of `metric_key_cut` (keys from `metric_key_dir`) | queues + routing keys, one live entry each, whatever is pinned |
+| with `p_fresh` only | the newest cut row of any generation per key; the open round's pending rows; deltas with `low ≤ id < low + K` | at most `K` delta entries and `4K` pending entries; else "can't answer" |
 | the oldest ready task | one probe of `tasks_ready` per routing key whose `ready` gauge is positive | routing keys with work |
 | queues, live workers | `ripresa.queues`; `workers_seen` from now less 30 s | queues; live workers |
 | notification queue | `pg_notification_queue_usage()` | constant |
@@ -384,8 +452,12 @@ per dead one (Part 3.2), for tests, `explain` and anyone who needs this instant.
 It is PL/pgSQL with `plan_cache_mode = force_generic_plan`, `jit`, sequential scans, bitmap scans
 and sorts off, as the operator reads: a SQL function is planned again on every call on PostgreSQL
 15 to 17, and the prototype spent 12 ms a call planning. Every growing table is reached through an
-index. `metrics(p_queue)` reads only that queue's rows, and the deltas of all (they have no queue
-index: a scrape of one queue reads the same deltas as a scrape of all).
+index. `metrics(p_queue)` reads only that queue's rows, through static branches for one queue and
+for all (S5); with `p_fresh`, the deltas of the range whatever the queue (they have no queue index).
+
+The one part whose work a long snapshot can still grow is the oldest-ready probe: it is a claim's
+own head probe of `tasks_ready`, which walks the dead ready entries a long transaction pins before
+any claim does, inside section 7's envelope.
 
 **Its cost** (Part 3.2): with 1M pending and 10M finished tasks on :55442, a scrape of all 10
 queues and 100 routing keys took 3.5 ms at the median (mean 4.2, p95 6.7, p99 9.3; 414 buffers), one
@@ -395,14 +467,21 @@ most of its buffers. So the target holds at the median on the shared machine (lo
 it timed), not at the 95th percentile, and E16's reference machine certifies it. With `p_fresh`,
 unfolded deltas add 0.6 ms at 500, 2.4 ms at 2,000 and 5.3 ms at 5,000, and 20,000 dead deltas a fold
 left before vacuum add 1.8 ms: hence the default. The fold took 2.2 ms per batch of 150, about
-69,000 deltas a second.
+69,000 deltas a second. Those are round 1's numbers, for round 1's totals. Round 2's default read
+replaces the totals' scans by one probe per queue and per routing key: on the small database its
+100 routing keys cost 204 buffers, against round 1's 216 for the same counter rows (Part 3.2); its
+fold adds the apply step, a second write per key and round. The build's `bench/metrics.py` times
+both at 1M pending and 10M finished, and E16 certifies the 5 ms.
 
 **Exactness, field by field:**
 
-- Counts (gauges, totals, histograms): exact as of the last drained fold, whose age the scrape
-  reports; with `p_fresh`, or after a fold that didn't drain, exact for the scrape's snapshot while
-  at most 20,000 deltas are unfolded. Past the cap, `ripresa_metrics_unfolded` says 20,001 and every
-  count is inexact: `tick` has stopped folding, which `ripresa_tick_lag_seconds` shows too.
+- Counts (gauges, totals, histograms): exact as of the published cut's snapshot, whose age the
+  scrape reports (`ripresa_metrics_age_seconds`, about a second while workers call `tick`); with
+  `p_fresh`, exact for the scrape's snapshot (`ripresa_metrics_exact` 1) while fewer than 20,000
+  deltas were written since `low`, else the published cut (`ripresa_metrics_exact` 0).
+  `ripresa_metrics_unfolded` is the deltas written since `low`, an upper bound on those not in the
+  cut: it grows when `tick` stops folding, which `ripresa_tick_lag_seconds` shows too, or while a
+  long write transaction holds `low` back.
 - The oldest ready task's age: the oldest head of claim order over the queue's routing keys. Exact
   when a routing key's ready tasks share a priority; with mixed priorities a lower bound (a task
   behind a higher-priority head may be older).
@@ -670,8 +749,9 @@ user code under the lease-deadline rule, as `Lease.log` tracks them today.
 | `ripresa_maintainer_missing` | gauge | none | E17's status of the owner-run maintainer (STATUS, E17 decision 3: "E18 exports it") |
 | `ripresa_workers_live` | gauge, workers | none | workers seen within 30 s |
 | `ripresa_notification_queue_usage_ratio` | gauge, ratio | none | above 0.5 no wake-ups are sent |
-| `ripresa_metrics_age_seconds` | gauge, s | none | how old the last drained fold's cut is (2.2) |
-| `ripresa_metrics_unfolded` | gauge, deltas | none | the deltas a scrape added; 20,001, the cap, means inexact |
+| `ripresa_metrics_age_seconds` | gauge, s | none | how old the published cut is; 0 when the scrape is exact now (2.2) |
+| `ripresa_metrics_exact` | gauge | none | 1 when the counts are the scrape's own snapshot's (`p_fresh` within its bound), 0 when they are the published cut |
+| `ripresa_metrics_unfolded` | gauge, deltas | none | deltas written since the low-water mark: an upper bound on those not yet in the published cut |
 
 **SDK metrics** (OpenTelemetry names; a Prometheus exporter adds the unit suffix):
 `ripresa.client.operation.duration`, `ripresa.step.duration`, `ripresa.worker.slots.used`,
@@ -757,6 +837,20 @@ for any label added later.
 - the same at REPEATABLE READ: a scrape transaction reads the same answer around other sessions'
   transitions and a fold; and the prototype's concurrency check (8 writers, a folder, 300 one-statement
   comparisons, `/tmp/e18/probe_full.py`);
+- B3, a pinned snapshot over a dead prefix (`/tmp/e18r2/probe_b3.py`): a REPEATABLE READ reader
+  keeps its snapshot while 20,000 and then 100,000 deltas are written, folded in rounds and vacuumed;
+  the default read's buffers stay within one index level of the unpinned read (one live entry per
+  probe, checked from its plan) and equal the table; `p_fresh` reads no delta below `low` and equals
+  the table; with 100,000 under `RIPRESA_E2E_HEAVY=1`;
+- B3, a long write transaction of the database: `p_fresh` answers exactly while fewer than `K`
+  deltas follow it and returns `ripresa_metrics_exact` 0 past that, its buffers bounded (a
+  test-sized `K` through a test-only setting); the per-key read returns `answered` false; both answer
+  again within two rounds of its commit, its late delta folded; a transaction left open in another
+  database doesn't stop them;
+- rounds: a delta in flight at a seal, committed after it, is in the next round's cut and not this
+  one's; a round spread over several ticks by a one-batch budget publishes the counts of its seal
+  (compared with the table as of a snapshot exported at the seal); `metrics` skips inside REPEATABLE
+  READ;
 - a rolled-back enqueue leaves no delta; a `tick` row quarantined after its scope rolled back keeps
   only the quarantine's delta;
 - no wait: with an enqueue left open in another session, `enqueue`, `claim`, `complete` and the
@@ -942,6 +1036,31 @@ per routing key with work (most of its 414 buffers). The same prototype on a dat
 11,000 tasks (:55440, the script's small-scale check) read 216 buffers for the same counter rows: the
 difference is the head probes' depth in a 900,000-entry `tasks_ready`, not the history.
 
+**Round 2: the reads under a pinned snapshot** (`/tmp/e18r2/probe_b3.py` on
+`/tmp/e18r2/906_metric_fold_r2.sql`, the rounds, cut and reads of 2.2, gauges and transitions; :55440,
+`e18r2_b3`; buffers the median of four calls after a warm-up). 100 routing keys over 10 queues;
+a REPEATABLE READ reader opened and kept its snapshot while the deltas below were written, folded
+in rounds and vacuumed; then a write transaction of the same database stayed open across 35,000
+more. The default read and `p_fresh` were compared with the table each time ("="):
+
+| Pinned dead deltas | default, all queues | default, one queue | `p_fresh` | round 1's ordered `LIMIT 20001` delta read, for comparison | default = table, `p_fresh` = table |
+|---|---|---|---|---|---|
+| none | 204 | 24 | 208 | 0 | = = |
+| 20,000 | 204 | 24 | 210 | 263 | = = |
+| 100,000 | 304 | 34 | 311 | 1,567 | = = |
+
+The step at 100,000 is the cut index growing from one level to two, one more buffer per probe; the
+read visits one live entry per probe at every level (its plan: 100 backward index-only probes, 303
+buffers). `p_fresh` read nothing below `low`, which passed the pinned prefix, since a read-only
+snapshot holds no transaction id. With the write transaction open, `low` stayed at its first delta:
+`p_fresh` answered exactly after 5,000 more deltas (443 buffers, the range's dead entries
+included), said it couldn't after 30,000 (305 buffers: the published cut), and answered exactly
+again two rounds after the transaction committed, its late delta folded and every gauge equal to
+the table. The pinned reader read its own snapshot's cut throughout. A first version took `low`'s
+condition from the snapshot's `xmin`, and a transaction left open in another database of the shared
+server (xid 20360662) stopped `low` for the whole run: hence this database's running transactions,
+from the lock table.
+
 ### 3.3 Probes, in short
 
 | Probe (`/tmp/e18/`) | Server | Shows |
@@ -951,6 +1070,10 @@ difference is the head probes' depth in a 900,000-entry `tasks_ready`, not the h
 | `probe_full.py` | :55440, `e18_full` | the prototype exact before, during and after folds, under 8 writers, and at REPEATABLE READ |
 | `probe_waits.py` | :55440, `e18_waits` | `main`'s `complete` waiting on a concurrent `claim`, a tuple lock on `ripresa.tasks` |
 | `bench_counters.py`, `bench_scrape.py` | :55442, bench lock | Parts 3.1 and 3.2 (`bench_counters1.json`, `bench_counters2.json`, `bench_scrape.json`) |
+| round 2 (`/tmp/e18r2/`): `make_engines.py`, `905_metric_r2.sql`, `906_metric_fold_r2.sql` | | the prototype of round 2's design: every writer patched for provenance; the trigger; rounds, cut and bounded reads |
+| `bench_r2.py` | :55442, bench lock | the hot path's buffers, `main`, round 1, round 2 (3.1, `bench_r2.json`) |
+| `probe_b1.py` | :55440, `e18r2_b1` | Astra's B1 cases and a randomized check of events against `attempts` (3.1) |
+| `probe_b3.py` | :55440, `e18r2_b3` | the reads under a pinned dead prefix and a long write transaction (3.2) |
 
 ## Part 4: open questions for the coordinator
 

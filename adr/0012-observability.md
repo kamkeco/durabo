@@ -33,16 +33,19 @@ first.
   the decided `claimed_at`), with the failures, error, run and routing key it changes. So a retry,
   a zero-delay sleep and a release are told apart, a routing-key move or a repair is never an
   enqueue, and the attempt's duration needs no read of `attempts`.
-- **The writer decides nothing**, so it never waits and never raises `40001`; its row commits or
-  rolls back with the transition. The fold deletes exactly the deltas it locked and adds exactly their
-  sums. A scrape reads the folded totals and the visible deltas in one statement, so it is exact for
-  its snapshot at every isolation level.
+- **The writer decides nothing**, so it never waits and meets no write conflict; its row commits or
+  rolls back with the transition.
+- **The fold works in rounds and publishes consistent cuts.** A round seals a snapshot, folds exactly
+  the deltas visible in it (by the top-level transaction id each delta records) over as many
+  batches as it takes, applies them into cut rows of its generation, each written once, and
+  publishes the generation. A late commit goes to the next round.
 - **One scrape, `ripresa_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
   PL/pgSQL with a cached generic plan and the operator reads' planner settings. By default it reads
-  the totals of the last fold that drained the deltas, a consistent cut whose age it reports, and no
-  delta; `p_fresh` adds the unfolded deltas (up to 20,000, flagged past that) for this instant's
-  counts. At 1M pending and 10M finished tasks the default took 3.5 ms at the median. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready
-  plus running, falling back to a capped index count when the counters can't be exact.
+  the published cut alone, one index entry per queue and routing key whatever snapshots are pinned,
+  and no delta; `p_fresh` adds the open round and the deltas from a low-water mark within a
+  physical bound of 20,000 index entries, and says it can't answer past it. E11 gets the same
+  exact-now read per routing key. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready plus
+  running plus due work, falling back to capped index counts when the cut is stale.
   **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at REPEATABLE READ by inserting
   corrections computed from one snapshot.
 - **`ripresa_v1.explain(p_task_id)`** classifies a task by a reason code per state and cause, with
@@ -66,10 +69,13 @@ first.
 - Every writer of a task's state, now and in later epics, sets `entered_by` and `entered_at` in the
   update that changes it; one that forgets is counted with outcome `unknown`, which the tests
   refuse.
-- The default scrape's counts lag by one fold (about a second while workers call `tick`); an
-  exact-now scrape costs about a microsecond per unfolded delta. When nothing calls `tick`, the
-  default counts grow old (their age says so), an exact-now scrape becomes inexact past its cap, and
-  the demand read falls back to counting.
+- The default scrape's counts lag by about a round (a second while workers call `tick`), and no
+  snapshot, however old, makes it read more than one index entry per queue and routing key. When
+  nothing calls `tick`, the default counts grow old (their age says so), an exact-now read says it
+  can't answer once 20,000 deltas wait, as it does while a write transaction of the database older
+  than those deltas runs, and the demand read falls back to counting.
+- Each delta records its writer's top-level transaction id (8 bytes), and each round reads the lock
+  table and `pg_stat_activity` once, for this database's running transactions.
 - Finished counts are monotonic totals: retention and `purge` delete without touching a counter.
 - E11's version inventory can read exact per-version gauges for every live state but "sleeping".
 - Counts drift only if a transition bypasses the trigger (owner or superuser actions); the repair is
