@@ -340,19 +340,37 @@ that gives an object away (`ALTER ... OWNER TO`) can leave every ACL as it found
 is then the other role's to replace or alter. So every converging report runs `owner_check` (960)
 before `privilege_changes`' fast path, over every kind of object a schema holds that has an owner,
 and fails with `42501` naming each object another role owns: the step's transaction rolls back.
-**Role memberships are what they were before the step.** They are the operator's, through its own
-`GRANT`s of roles (`configure_grants` maps Ripresa's roles onto the roles it chose), and a release
-never changes them. `migrate_begin` records how many rows of `pg_auth_members` its transaction has
-written, by the backend's own counts, and a report in that transaction whose count is higher fails
-with `42501` ("a migration step changed role memberships"). The counts are the backend's own, so an
-operator's `GRANT` in another session during the step never counts against it, and an earlier
-transaction's unflushed counts are in the recorded start; comparing the memberships themselves
-would instead charge the step with an operator's concurrent change at READ COMMITTED. They are kept
-only while `track_counts` is on, so `migrate_begin` refuses (`55000`) where it is off, and the report
-refuses (`55000`) a step that turned it off. The `again` gate counts every catalog these checks read:
-`pg_auth_members`, and the catalogs recording the owners of operators, operator classes and
-families, collations, conversions, text search configurations and dictionaries, statistics objects
-and extensions, besides those above.
+**The cluster-wide catalogs are what they were before the step** (round 6 for role memberships,
+round 7 for the rest, after Astra's S1-R6): roles and their attributes (`pg_authid`), memberships
+(`pg_auth_members`), role-wide and per-database settings (`pg_db_role_setting`), tablespaces
+(`pg_tablespace`), parameter privileges (`pg_parameter_acl`), databases (`pg_database`), and comments
+and security labels on any of them (`pg_shdescription`, `pg_shseclabel`). They are the operator's,
+memberships through its own `GRANT`s of roles (`configure_grants` maps Ripresa's roles onto the roles
+it chose), and a release never changes them; other sessions change them at any moment, so the bundle
+test can't compare them. `migrate_begin` records how many rows of each its transaction has written,
+by the backend's own counts, and a report in that transaction where a count is higher fails with
+`42501` ("a migration step changed the cluster's roles, role settings, tablespaces, parameter
+privileges or databases, which belong to the operator", naming the catalogs). All eight are shared
+catalogs on 15 to 18, changed row by row (`CatalogTupleInsert`, `CatalogTupleUpdate`,
+`CatalogTupleDelete`), and each row counts in the backend's statistics for the relation, which
+`pg_stat_get_xact_tuples_*` read for a shared relation too: round 7's probe ran `ALTER ROLE ... SET`,
+`... IN DATABASE ... SET`, `CREATE ROLE`, `COMMENT ON ROLE` and `ON DATABASE`, `GRANT SET ON
+PARAMETER`, `ALTER DATABASE ... SET`, `GRANT` on a tablespace and on a database, `GRANT` of a role,
+`ALTER ROLE ... CONNECTION LIMIT` and an `ALTER ROLE` rolled back to a savepoint on 15, 16, 17 and
+18, and each raised its catalog's count, while `CREATE TABLE`, `CREATE FUNCTION` and `ALTER TABLE
+... OWNER TO`, which write `pg_shdepend`, raised none. `pg_shdepend` is left out on purpose: every
+`CREATE` of an owned object writes it. A nontx statement or cleanup commits before its report, and
+none that format 1 allows there (index builds, drops and rebuilds, partition detaches) writes these
+catalogs; `CREATE` and `DROP` of a database or a tablespace, which write them and can't run in a
+transaction block, aren't allowed there either. The counts are the backend's own, so an operator's
+change in another session during the step never counts against it, and an earlier transaction's
+unflushed counts are in the recorded start; comparing the catalogs themselves would instead charge
+the step with an operator's concurrent change at READ COMMITTED. They are kept only while
+`track_counts` is on, so `migrate_begin` refuses (`55000`) where it is off, and the report refuses
+(`55000`) a step that turned it off. The `again` gate counts every catalog these checks read: the
+eight, and the catalogs recording the owners of operators, operator classes and families,
+collations, conversions, text search configurations and dictionaries, statistics objects and
+extensions, besides those above.
 
 The other catalogs that record who may execute or use something, and what a report does about each:
 

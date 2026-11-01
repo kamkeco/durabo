@@ -80,8 +80,9 @@ end $$;
 --
 -- First it refuses (42501) while a role other than the owner holds CREATE on the schemas, as
 -- migration_finish does, so a grant made during the run stops it instead of being revoked without a
--- word. Then, in a step's transaction, it refuses a step that changed role memberships
--- (migration_members_check, below). Then it checks every object's owner (owner_check, 960: 42501 naming each object another
+-- word. Then, in a step's transaction, it refuses a step that changed the cluster's roles,
+-- memberships, role settings, tablespaces, parameter privileges or databases (migration_cluster_check,
+-- below). Then it checks every object's owner (owner_check, 960: 42501 naming each object another
 -- role owns), before the fast path below, since a step that gives an object away can leave every
 -- ACL as it found it, privilege_changes empty, and the object that role's to replace. Then it
 -- updates configure_grants' lock row, so a concurrent configure_grants runs wholly
@@ -101,13 +102,50 @@ as $$
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
-  perform ripresa.migration_members_check();
+  perform ripresa.migration_cluster_check();
   perform ripresa.owner_check('migration');
   update ripresa.grants_lock set calls = calls + 1;
   if exists (select 1 from ripresa.privilege_changes()) then
     perform * from ripresa.apply_grants();
   end if;
 end $$;
+
+-- The cluster-wide catalogs a step never writes (round 6 had pg_auth_members alone; round 7 the
+-- rest, after Astra's S1-R6): roles and their attributes (pg_authid), role memberships
+-- (pg_auth_members), role and database settings (pg_db_role_setting: each database's rows and the
+-- role-wide ones, setdatabase 0), tablespaces (pg_tablespace), parameter privileges
+-- (pg_parameter_acl), databases (pg_database), and comments and security labels on any of them
+-- (pg_shdescription, pg_shseclabel). They belong to the operator, and other sessions change them at
+-- any moment, so the bundle test can't compare them before and after a migration: every report
+-- refuses a step that wrote one instead (migration_cluster_check). pg_shdepend, the cluster's list
+-- of dependencies on roles and tablespaces, is left out on purpose: every CREATE of an owned object
+-- writes it, in the schemas too. All eight are shared catalogs on 15 to 18, changed row by row
+-- through CatalogTupleInsert, CatalogTupleUpdate and CatalogTupleDelete, that is heap_insert,
+-- heap_update and heap_delete, which count each row in the backend's pending statistics for the
+-- relation, a shared one's under database 0, where pg_stat_get_xact_tuples_* looks too
+-- (find_tabstat_entry): so every command that changes one shows in its counts, as pg_auth_members'
+-- writes do, a rolled-back subtransaction's included (round 7's probe on 15, 16, 17 and 18).
+create function ripresa.migration_cluster_catalogs() returns regclass[]
+language sql stable
+set search_path = pg_catalog, pg_temp
+as $$
+  select array['pg_catalog.pg_authid', 'pg_catalog.pg_auth_members', 'pg_catalog.pg_db_role_setting', 'pg_catalog.pg_tablespace',
+               'pg_catalog.pg_parameter_acl', 'pg_catalog.pg_database', 'pg_catalog.pg_shdescription',
+               'pg_catalog.pg_shseclabel']::regclass[]
+$$;
+
+-- How many rows of each of those catalogs this transaction has written (inserted, updated or
+-- deleted), in their order, by this backend's counts, subtransactions included, finished ones
+-- whether they committed or not. migrate_begin records them when a step's transaction begins, and
+-- migration_cluster_check compares.
+create function ripresa.migration_cluster_written() returns bigint[]
+language sql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+  select array_agg(pg_stat_get_xact_tuples_inserted(c.rel) + pg_stat_get_xact_tuples_updated(c.rel)
+                   + pg_stat_get_xact_tuples_deleted(c.rel) order by c.n)
+  from unnest(ripresa.migration_cluster_catalogs()) with ordinality as c (rel, n)
+$$;
 
 -- Whether this transaction wrote a row of relation p_rel: inserted, updated or deleted one, by this
 -- backend's counts (migration_grants_touched says when they can be trusted).
@@ -125,7 +163,8 @@ $$;
 -- converges always. It reads this backend's counts of the rows its transaction inserted, updated and
 -- deleted (the pg_stat_xact_* counts) in every catalog the convergence reads: those the privileges
 -- and the role map are made of, those that record the owner of an object in the schemas
--- (owner_check, 960), and pg_auth_members, the role memberships (migration_members_check). The
+-- (owner_check, 960), and the cluster-wide catalogs the cluster check reads
+-- (migration_cluster_catalogs). The
 -- other catalogs that record who may execute or use something can't change access to an object in
 -- the schemas by themselves (the contract's "What the engine guarantees"): pg_default_acl reaches
 -- only objects created later, whose CREATE writes a catalog counted here; a change to an aggregate
@@ -151,60 +190,60 @@ as $$
                         or has_parameter_privilege(r.oid, 'track_counts', 'ALTER SYSTEM')))
       or exists (select 1
                  from unnest(array['pg_catalog.pg_proc', 'pg_catalog.pg_class', 'pg_catalog.pg_attribute', 'pg_catalog.pg_type',
-                                   'pg_catalog.pg_namespace', 'pg_catalog.pg_authid', 'ripresa.role_functions',
+                                   'pg_catalog.pg_namespace', 'ripresa.role_functions',
                                    'ripresa.role_grantees', 'pg_catalog.pg_operator', 'pg_catalog.pg_opclass',
                                    'pg_catalog.pg_opfamily', 'pg_catalog.pg_collation', 'pg_catalog.pg_conversion',
                                    'pg_catalog.pg_ts_config', 'pg_catalog.pg_ts_dict', 'pg_catalog.pg_statistic_ext',
-                                   'pg_catalog.pg_extension', 'pg_catalog.pg_auth_members']::regclass[]) as t (rel)
+                                   'pg_catalog.pg_extension']::regclass[] || ripresa.migration_cluster_catalogs()) as t (rel)
                  where ripresa.migration_written(t.rel))
 $$;
 
--- How many rows of pg_auth_members this transaction has written (inserted, updated or deleted), by
--- this backend's counts, subtransactions included, finished ones whether they committed or not.
--- migrate_begin records it when a step's transaction begins, and migration_members_check compares.
-create function ripresa.migration_members_written() returns bigint
-language sql volatile
-set search_path = pg_catalog, pg_temp
-as $$
-  select pg_stat_get_xact_tuples_inserted('pg_catalog.pg_auth_members'::regclass)
-         + pg_stat_get_xact_tuples_updated('pg_catalog.pg_auth_members'::regclass)
-         + pg_stat_get_xact_tuples_deleted('pg_catalog.pg_auth_members'::regclass)
-$$;
-
--- The membership check, at every converging report in a tx, batch or check step's transaction
--- (round 6): role memberships stay what they were before the step. They belong to the operator,
--- who grants roles as the deployment needs (configure_grants maps Ripresa's roles onto them); a
--- release reaches roles only through the role map, and never grants or revokes one. So a report
--- whose step's transaction wrote a row of pg_auth_members after migrate_begin, by its counts
--- (migration_members_written, against the count migrate_begin recorded in ripresa.step_members),
--- fails with 42501, and nothing of the step commits. A step that grants and revokes the same
--- membership fails too: it wrote memberships. The counts are this backend's own, so an operator's
--- GRANT in another session during the step never counts, and those an earlier transaction of this
--- session left unflushed are in the recorded count already. They are counted only while
--- track_counts is on: migrate_begin refuses (55000) where it is off, and this refuses (55000) a
--- step that turned it off. A step that turned it off and on again before its report was written to
--- dodge the check, which, running as the owner, it could as well replace; no check inside the
--- step's own transaction stops that. A nontx statement or cleanup commits before its report, in no
--- step's transaction (ripresa.step_members is unset), and format 1 allows there no command that
--- changes a membership (migration_nontx_problem, 971).
-create function ripresa.migration_members_check() returns void
+-- The cluster check, at every converging report in a tx, batch or check step's transaction (round 6
+-- for memberships, round 7 for every catalog of migration_cluster_catalogs): the cluster's roles,
+-- memberships, role and database settings, tablespaces, parameter privileges and databases stay what
+-- they were before the step. The operator creates and grants roles as the deployment needs
+-- (configure_grants maps Ripresa's roles onto them); a release reaches roles only through the role
+-- map, and changes none of these. So a report whose step's transaction wrote a row of one of them
+-- after migrate_begin, by its counts (migration_cluster_written, against those migrate_begin recorded
+-- in ripresa.step_cluster), fails with 42501 naming the catalogs, and nothing of the step commits. A
+-- step that changes a row and puts it back fails too: it wrote the catalog. The counts are this
+-- backend's own, so an operator's GRANT or ALTER ROLE in another session during the step never
+-- counts, and those an earlier transaction of this session left unflushed are in the recorded counts
+-- already. They are counted only while track_counts is on: migrate_begin refuses (55000) where it
+-- is off, and this refuses (55000) a step that turned it off. A step that turned it off and on again
+-- before its report was written to dodge the check, which, running as the owner, it could as well
+-- replace; no check inside the step's own transaction stops that. A nontx statement or cleanup
+-- commits before its report, in no step's transaction (ripresa.step_cluster is unset): format 1
+-- allows there only index builds, drops and rebuilds and partition detaches (migration_nontx_problem,
+-- 971), which write none of these catalogs. The commands that write them and can't run in a
+-- transaction block (CREATE and DROP DATABASE or TABLESPACE, ALTER DATABASE ... SET TABLESPACE)
+-- aren't among those, and can't run in a tx, batch or check step either.
+create function ripresa.migration_cluster_check() returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
 as $$
 declare
-  v_begun text := coalesce(current_setting('ripresa.step_members', true), '');
+  v_begun text := coalesce(current_setting('ripresa.step_cluster', true), '');
+  v_written text;
 begin
   if v_begun = '' then
     return;
   elsif current_setting('track_counts') <> 'on' then
     raise exception using errcode = '55000', message =
-      'migrations: track_counts was turned off in the step''s transaction, so its report can''t tell whether the step changed role '
-      'memberships, which it reads from the transaction''s counts of rows written: a step must leave track_counts on';
-  elsif ripresa.migration_members_written() > v_begun::bigint then
+      'migrations: track_counts was turned off in the step''s transaction, so its report can''t tell whether the step changed the '
+      'cluster''s roles, role settings, tablespaces, parameter privileges or databases, which it reads from the transaction''s '
+      'counts of rows written: a step must leave track_counts on';
+  end if;
+  select string_agg(c.rel::text, ', ' order by c.n) into v_written
+  from unnest(ripresa.migration_cluster_catalogs(), ripresa.migration_cluster_written(), v_begun::bigint[])
+       with ordinality as c (rel, written, begun, n)
+  where c.written > c.begun;
+  if v_written is not null then
     raise exception using errcode = '42501',
-      message = 'migration: a migration step changed role memberships, which belong to the operator: a release never grants or '
-                'revokes a role, so nothing of the step commits',
-      hint = 'A release reaches roles only through the role map (ripresa.role_functions, applied as configure_grants applies it).';
+      message = format('migration: a migration step changed the cluster''s roles, role settings, tablespaces, parameter privileges '
+                       'or databases, which belong to the operator, so nothing of the step commits (it wrote %s)', v_written),
+      hint = 'A release reaches roles only through the role map (ripresa.role_functions, applied as configure_grants applies it), '
+             'and leaves roles, their memberships and settings, tablespaces, parameter privileges and databases to the operator.';
   end if;
 end $$;
 
@@ -302,10 +341,10 @@ for each row execute function ripresa.migration_begun_check();
 -- the report (review S2). It also sets standard_conforming_strings on for the transaction (review
 -- 3, N1): the server lexes a message whole when it arrives, so the statement's message, which the
 -- client sends after this call's, is lexed with the setting format 1's reading assumes
--- (migration_tx_control), whatever the session's. And it records, in ripresa.step_members, how many
--- rows of pg_auth_members the transaction has written so far, for the membership check at the
--- report (migration_members_check), refusing (55000) where track_counts is off, since nothing would
--- count the step's writes. Each run of a batch step begins again. Returns begun.
+-- (migration_tx_control), whatever the session's. And it records, in ripresa.step_cluster, how many
+-- rows of each cluster-wide catalog the transaction has written so far, for the cluster check at
+-- the report (migration_cluster_check), refusing (55000) where track_counts is off, since nothing
+-- would count the step's writes. Each run of a batch step begins again. Returns begun.
 create function ripresa.migrate_begin(p_version int, p_step int) returns text
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -323,12 +362,12 @@ begin
       p_version, p_step);
   elsif current_setting('track_counts') <> 'on' then
     raise exception using errcode = '55000', message = format(
-      'migrations: migration %s step %s: track_counts is off, so the step''s report couldn''t tell whether it changed role '
-      'memberships, which it reads from the transaction''s counts of rows written: run migrations with track_counts on, its '
-      'default', p_version, p_step);
+      'migrations: migration %s step %s: track_counts is off, so the step''s report couldn''t tell whether it changed the '
+      'cluster''s roles, role settings, tablespaces, parameter privileges or databases, which it reads from the transaction''s '
+      'counts of rows written: run migrations with track_counts on, its default', p_version, p_step);
   end if;
   perform set_config('ripresa.step', format('%s.%s', p_version, p_step), true);
-  perform set_config('ripresa.step_members', ripresa.migration_members_written()::text, true);
+  perform set_config('ripresa.step_cluster', ripresa.migration_cluster_written()::text, true);
   perform set_config('standard_conforming_strings', 'on', true);
   update ripresa.migration_begun as b set version = p_version, step = p_step where b.one;
   return 'begun';

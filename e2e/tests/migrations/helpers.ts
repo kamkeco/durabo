@@ -25,6 +25,15 @@ export type Step = Readonly<Record<string, unknown>>;
 /** The last step of every migration. */
 export const FINISH: Step = { kind: 'tx', statement: 'select ripresa.migration_finish()', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 60_000 };
 
+/** A report's 42501 for a step that wrote these cluster-wide catalogs (migration_cluster_check, 973). */
+export const clusterRefusal = (catalogs: string): string =>
+  "migration: a migration step changed the cluster's roles, role settings, tablespaces, parameter privileges or databases, which belong to " +
+  `the operator, so nothing of the step commits (it wrote ${catalogs})`;
+
+/** What migrate_begin's and a report's 55000 say about track_counts, which the cluster check reads. */
+export const TRACK_COUNTS =
+  "the cluster's roles, role settings, tablespaces, parameter privileges or databases, which it reads from the transaction's counts of rows written";
+
 /**
  * The prototype's demo migration (research/e17/migrate/demo_bundle.json), an expand step of each
  * kind: a column (tx, under a 300 ms lock budget), its index built concurrently (nontx, cleaned up

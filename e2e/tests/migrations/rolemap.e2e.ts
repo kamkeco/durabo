@@ -2,15 +2,16 @@
 // (grants.e2e.ts), a committed step leaves two more facts true, so the database after it matches the
 // role map exactly: every object in ripresa and ripresa_v1 is owned by the schemas' owner, and role
 // memberships are what they were before the step. A report that converges checks both, and fails
-// with 42501 otherwise, so the step's transaction rolls back and nothing of it commits. Contract:
-// "Upgrades and history (E17)", "What the engine guarantees".
+// with 42501 otherwise, so the step's transaction rolls back and nothing of it commits. Round 7
+// widens the membership check to every cluster-wide catalog (cluster.e2e.ts). Contract: "Upgrades
+// and history (E17)", "What the engine guarantees".
 
 import pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
 import { migrate } from '../../support/migrate.ts';
 import { quoteIdent, sqlError, withScratch } from '../security/helpers.ts';
-import { FINISH, bundleWith, steps, withLoginRoles } from './helpers.ts';
+import { FINISH, TRACK_COUNTS, bundleWith, clusterRefusal, steps, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
 /** What a role gets from `sql`: its result, or the SQLSTATE it fails with. */
@@ -132,8 +133,7 @@ test('a nontx statement or cleanup that changes an owner is refused at migrate_l
   }
 });
 
-const MEMBERSHIPS =
-  'migration: a migration step changed role memberships, which belong to the operator: a release never grants or revokes a role, so nothing of the step commits';
+const MEMBERSHIPS = clusterRefusal('pg_auth_members');
 
 for (const change of ['grants', 'revokes'] as const) {
   test(`a batch run that ${change} a role membership fails its again report with 42501: nothing commits, and the memberships stay as the operator left them`, async ({ db }) => {
@@ -165,7 +165,7 @@ for (const change of ['grants', 'revokes'] as const) {
   });
 }
 
-test('a step runs with track_counts on, since the membership check reads its counts: migrate_begin refuses (55000) where it is off, and the report a step that turned it off', async ({ db }) => {
+test('a step runs with track_counts on, since the cluster check reads its counts: migrate_begin refuses (55000) where it is off, and the report a step that turned it off', async ({ db }) => {
   const bundle = JSON.stringify(await bundleWith(db, [{ name: 'track_counts', steps: [tx('select 1'), tx('set local track_counts = off'), FINISH] }]));
   const session = new pg.Client({ connectionString: db.directUrl });
   session.on('error', () => {});
@@ -175,7 +175,7 @@ test('a step runs with track_counts on, since the membership check reads its cou
     const off = await sqlError(migrate({ url: db.directUrl, bundle, session }));
     expect([off?.code, off?.message]).toEqual([
       '55000',
-      "migration 2 step 1 (tx, run) failed: 55000: migrations: migration 2 step 1: track_counts is off, so the step's report couldn't tell whether it changed role memberships, which it reads from the transaction's counts of rows written: run migrations with track_counts on, its default",
+      `migration 2 step 1 (tx, run) failed: 55000: migrations: migration 2 step 1: track_counts is off, so the step's report couldn't tell whether it changed ${TRACK_COUNTS}: run migrations with track_counts on, its default`,
     ]);
   } finally {
     await session.end().catch(() => {});
@@ -183,7 +183,7 @@ test('a step runs with track_counts on, since the membership check reads its cou
   const turned = await sqlError(migrate({ url: db.directUrl, bundle }));
   expect([turned?.code, turned?.message]).toEqual([
     '55000',
-    "migration 2 step 2 (tx, run) failed: 55000: migrations: track_counts was turned off in the step's transaction, so its report can't tell whether the step changed role memberships, which it reads from the transaction's counts of rows written: a step must leave track_counts on",
+    `migration 2 step 2 (tx, run) failed: 55000: migrations: track_counts was turned off in the step's transaction, so its report can't tell whether the step changed ${TRACK_COUNTS}: a step must leave track_counts on`,
   ]);
   expect((await steps(db, 2)).map((s) => s.done)).toEqual([true, false, false]);
 });

@@ -67,9 +67,11 @@ upgrade path at all.
   batch's `again` report converges only when its transaction's own row counts show a write to the
   catalogs or the role map, subtransactions included; where the owner could turn `track_counts`
   off, every report converges. A converging report also refuses (`42501`) a step that left an
-  object in the schemas owned by another role, or whose transaction wrote `pg_auth_members` after
-  `migrate_begin`: role memberships are the operator's, and a release never changes them. So the
-  database after every committed step matches the role map exactly (round 6). `migrate_begin`
+  object in the schemas owned by another role, or whose transaction wrote a cluster-wide catalog
+  after `migrate_begin` (roles, memberships, role and database settings, tablespaces, parameter
+  privileges, databases, and comments and labels on them; round 6 had memberships alone): they are
+  the operator's, and a release never changes them. So the database after every committed step
+  matches the role map exactly (round 6). `migrate_begin`
   refuses (`55000`) where `track_counts` is off, since nothing would count the step's writes.
 - A step whose lock conflicts with writes runs with `lock_timeout` = its budget, at least 1 ms; a
   `CONCURRENTLY` step has none.
