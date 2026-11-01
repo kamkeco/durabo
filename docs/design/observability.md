@@ -790,9 +790,9 @@ lock from 17:06 to 17:37 (load average 35 at the start, 7 during the timings):
 The fold folded the 20,001 deltas in 134 calls of 150, 291 ms in all (2.2 ms a call, about 69,000
 deltas a second); an idle fold just after read 56 buffers, the dead entries it left, until vacuum.
 The scrape's buffers don't grow with the backlog or the history: it reads the totals and one head
-per routing key with work (most of its 414 buffers). The same prototype on a database of 1,000
-tasks read 216 buffers for the same rows: the difference is the head probes' depth in a 900,000-entry
-`tasks_ready`.
+per routing key with work (most of its 414 buffers). The same prototype on a database of about
+11,000 tasks (:55440, the script's small-scale check) read 216 buffers for the same counter rows: the
+difference is the head probes' depth in a 900,000-entry `tasks_ready`, not the history.
 
 ### 3.3 Probes, in short
 
@@ -831,8 +831,11 @@ tasks read 216 buffers for the same rows: the difference is the head probes' dep
    at every attempt's end (about 3 buffers). A column the claim sets in the update it already makes
    costs nothing and removes the probe. *Recommendation:* add it, in round 1 with the engine core's
    owner (`050_tables.sql`, `200_claim.sql`).
-6. **The scrape's cap and the buckets.** 20,000 unfolded deltas (2.2) and the 16 boundaries of 2.3
-   become 1.0 promises (the cap's flag, the buckets). *Recommendation:* as proposed.
+6. **The scrape's semantics and the buckets.** By default a scrape gives the counts as of the last
+   drained fold (about a second old under load, at most about 10 s when idle, its age reported),
+   reading no delta; `p_fresh` gives this instant's, adding up to 20,000 unfolded deltas. With the
+   16 boundaries of 2.3, these become 1.0 promises. The alternative, always exact-now, costs about a
+   microsecond per unfolded delta (over 5 ms past about 1,000). *Recommendation:* as proposed.
 7. **Flow control's admission count at REPEATABLE READ** (found in passing). `flow_count_add`
    raises `40001` for a REPEATABLE READ producer whenever another enqueue into its queue (with
    `max_outstanding`) committed after its snapshot (probe `/tmp/e18/probe_rr2.py`), which "Flow

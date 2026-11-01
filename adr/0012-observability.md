@@ -30,9 +30,11 @@ first.
   rolls back with the transition. The fold deletes exactly the deltas it locked and adds exactly their
   sums. A scrape reads the folded totals and the visible deltas in one statement, so it is exact for
   its snapshot at every isolation level.
-- **One scrape, `ripresa_v1.metrics(p_queue, p_histograms)`**, one row per sample, PL/pgSQL with a
-  cached generic plan and the operator reads' planner settings; it caps the unfolded deltas it adds
-  at 20,000 and says when it hit the cap. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready
+- **One scrape, `ripresa_v1.metrics(p_queue, p_histograms, p_fresh)`**, one row per sample,
+  PL/pgSQL with a cached generic plan and the operator reads' planner settings. By default it reads
+  the totals of the last fold that drained the deltas, a consistent cut whose age it reports, and no
+  delta; `p_fresh` adds the unfolded deltas (up to 20,000, flagged past that) for this instant's
+  counts. At 1M pending and 10M finished tasks the default took 3.5 ms at the median. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready
   plus running, falling back to a capped index count when the counters can't be exact.
   **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at REPEATABLE READ by inserting
   corrections computed from one snapshot.
@@ -54,8 +56,9 @@ first.
 - Each transition costs one insert: +4 buffers on an enqueue, +6 on a claim, +8 on a completion with
   the attempt-duration probe (which a `claimed_at` column the claim sets would remove). No worker
   call waits on anything new.
-- The scrape's cost follows the unfolded deltas, which `tick` keeps to about a second of transitions;
-  when nothing calls `tick`, the scrape stays bounded but its counts become inexact past the cap, and
+- The default scrape's counts lag by one fold (about a second while workers call `tick`); an
+  exact-now scrape costs about a microsecond per unfolded delta. When nothing calls `tick`, the
+  default counts grow old (their age says so), an exact-now scrape becomes inexact past its cap, and
   the demand read falls back to counting.
 - Finished counts are monotonic totals: retention and `purge` delete without touching a counter.
 - E11's version inventory can read exact per-version gauges for every live state but "sleeping".
