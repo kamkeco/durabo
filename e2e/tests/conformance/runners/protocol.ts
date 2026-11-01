@@ -103,7 +103,10 @@ export class Protocol {
     process.stdout.write(frame(event));
   }
 
-  /** Reports a kill point and returns once the suite says go on. The suite may kill us instead. */
+  /**
+   * Reports a kill point and returns once the suite says go on. The suite may kill us instead. A
+   * `continue` for a hold that ended without one (untilContinuedOrAborted) finds nothing to resume.
+   */
   killPoint(point: KillPoint, fields: { task_id: string; attempt: number; op?: number; name?: string }): Promise<void> {
     const id = ++this.#next;
     return new Promise((resolve) => {
@@ -268,4 +271,24 @@ export function instant(value: unknown, path: string): string {
     throw new ValueProfileError(`${path}: must be ISO 8601 with Z or an offset, from 1970-01-01 to 9999-12-31`);
   }
   return text;
+}
+/**
+ * A kill point's hold as the SDK testing observer's ends (runner-protocol.md, "Kill points"; round
+ * 10, item 2): when the suite continues it, or when `signal`, the attempt's, aborts first (its lease
+ * lost, its cancellation reaching the worker, the worker stopping), whichever comes first. It never
+ * rejects for the abort: the caller checks its signal next, as after any kill point.
+ */
+export function untilContinuedOrAborted(held: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const done = (): void => {
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    signal.addEventListener('abort', done, { once: true });
+    held.then(done, (error: unknown) => {
+      signal.removeEventListener('abort', done);
+      reject(error as Error);
+    });
+  });
 }

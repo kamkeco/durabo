@@ -12,8 +12,7 @@ import pg from 'pg';
 
 import {
   type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, operationName, optionsInUnit, PROTOCOL,
-  Protocol, setDurationUnit, type StartCommand, ValueProfileError, type WorkerOptions,
-} from '../protocol.ts';
+  Protocol, setDurationUnit, type StartCommand, ValueProfileError, type WorkerOptions, untilContinuedOrAborted } from '../protocol.ts';
 
 const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
 const RAW = (text: string): string => text;
@@ -951,12 +950,22 @@ export class SqlRunner {
     return [lease.taskId, lease.epoch, lease.token];
   }
 
-  /** Reports a kill point and waits for the suite; stops if the lease ended meanwhile. */
-  async checkpointGate(point: KillPoint, lease: Lease, attempt: number, signal: AbortSignal, op?: number, name?: string): Promise<void> {
-    if (signal.aborted) throw signal.reason as Error;
-    await this.protocol.killPoint(point, { task_id: lease.taskId, attempt, ...(op === undefined ? {} : { op }), ...(name === undefined ? {} : { name }) });
-    if (signal.aborted) throw signal.reason as Error;
-  }
+    /**
+       * Reports a kill point and waits for the suite; stops if the lease ended meanwhile. A point the SDK
+       * testing observer reports (after_claim, after_checkpoint, before_sleep, before_complete,
+       * before_fail) ends its hold as the observer's does (runner-protocol.md, "Kill points"; round 10,
+       * item 2): once the attempt's signal aborts (its lease lost, its cancellation reaching the worker,
+       * the worker stopping), the runner goes on with its stop handling without waiting for `continue`.
+       * The step body's own points (before_step, after_effect) are the application's code, which holds
+       * until `continue` whatever the SDK says, in every runner.
+       */
+      async checkpointGate(point: KillPoint, lease: Lease, attempt: number, signal: AbortSignal, op?: number, name?: string): Promise<void> {
+        if (signal.aborted) throw signal.reason as Error;
+        const held = this.protocol.killPoint(point, { task_id: lease.taskId, attempt, ...(op === undefined ? {} : { op }), ...(name === undefined ? {} : { name }) });
+        if (point === 'before_step' || point === 'after_effect') await held;
+        else await untilContinuedOrAborted(held, signal);
+        if (signal.aborted) throw signal.reason as Error;
+      }
 
   /** Step 6: every checkpoint of the task, in pages of 1,000. Read without the lease. */
   async loadCheckpoints(taskId: string): Promise<Map<number, StoredCheckpoint>> {

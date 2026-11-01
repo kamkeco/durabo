@@ -16,14 +16,21 @@
 // - handler_done: once an answer ended the attempt (a terminal status or lease_lost), or once the
 //   SDK logged that it gave the attempt up without a call (conformance.ts's logger: done()).
 //
-// Unlike the observer, a hold here doesn't end when the lease is lost: the held call goes out when
-// the suite continues it, and the engine's fence answers it.
+// A hold before the attempt's last call (after_claim, after_checkpoint, before_*) ends as the
+// observer's does (round 10, item 2): once the SDK aborts the attempt, which a lost lease, a
+// cancellation reaching the worker and the worker stopping do, it goes on without the suite's
+// `continue`. The stand-in reads the abort from the SDK's own AbortSignal for the attempt (its Run's,
+// the handler's ctx.signal), taken when the attempt loads its history. A held answer then reaches
+// the SDK at once, and a held call goes out at once: the stand-in can't take back a call the SDK has
+// made, which an SDK with the observer wouldn't make. The after_ points of the calls that end the
+// attempt hold until the suite continues them.
 
 import { createRequire } from 'node:module';
 
 import type pgTypes from 'pg';
 
-import type { HandlerOutcome, KillPoint, Protocol } from '../../tests/conformance/runners/protocol.ts';
+import { Run } from '../../../sdk/typescript/src/run.ts';
+import { type HandlerOutcome, type KillPoint, type Protocol, untilContinuedOrAborted } from '../../tests/conformance/runners/protocol.ts';
 
 /**
  * The SDK's own node-postgres, resolved from the SDK's directory as its `import pg from 'pg'` is:
@@ -45,6 +52,12 @@ export interface AttemptState {
   completeOp?: number;
   /** The instruction whose error the handler raises, when there is one. */
   failOp?: number;
+  /**
+   * The SDK's own AbortSignal for the attempt (its Run's, the handler's ctx.signal), from when the
+   * attempt loads its history: a lost lease, a cancellation reaching the worker and the worker
+   * stopping abort it. Holds before the attempt's last call end with it (round 10, item 2).
+   */
+  signal?: AbortSignal;
   /** The after_claim hold, once the attempt reached it. */
   claimed?: Promise<void>;
   done: boolean;
@@ -71,6 +84,14 @@ export class Observer {
   constructor(protocol: Protocol) {
     this.#protocol = protocol;
     const observer = this;
+    // The SDK's AbortSignal for each attempt, from its Run as the attempt loads its history, before
+    // its first call: the observer's signal, with which holds end (round 10, item 2). Read, never changed.
+    const load = Run.prototype.load;
+    Run.prototype.load = function (this: Run, upto: number): Promise<void> {
+      const state = observer.attempts.get(this.taskId);
+      if (state !== undefined && state.epoch === Number(this.claimed.epoch)) state.signal ??= this.controller.signal;
+      return load.call(this, upto);
+    };
     const proto = pg.Client.prototype as unknown as { query: (this: pgTypes.Client, ...args: unknown[]) => unknown };
     const original = proto.query;
     proto.query = function (this: pgTypes.Client, config: unknown, values?: unknown, callback?: unknown): unknown {
@@ -112,9 +133,17 @@ export class Observer {
     return state.claimed;
   }
 
-  #hold(point: KillPoint, state: AttemptState, op?: number, name?: string): Promise<void> {
-    return this.#protocol.killPoint(point, { task_id: state.taskId, attempt: state.epoch, ...(op === undefined ? {} : { op }), ...(name === undefined ? {} : { name }) });
-  }
+    /**
+       * A kill point's hold. Those before the attempt's last call (after_claim, after_checkpoint and the
+       * before_ points) end as the observer's do, once the SDK aborts the attempt (runner-protocol.md,
+       * "Kill points"; round 10, item 2); the after_ points of the calls that end the attempt hold until
+       * the suite continues them, as there is nothing left for the SDK to stop.
+       */
+      #hold(point: KillPoint, state: AttemptState, op?: number, name?: string): Promise<void> {
+        const held = this.#protocol.killPoint(point, { task_id: state.taskId, attempt: state.epoch, ...(op === undefined ? {} : { op }), ...(name === undefined ? {} : { name }) });
+        const ends = point === 'after_claim' || point === 'after_checkpoint' || point.startsWith('before_');
+        return ends && state.signal !== undefined ? untilContinuedOrAborted(held, state.signal) : held;
+      }
 
   async #before(fn: string, params: readonly unknown[]): Promise<void> {
     const state = this.#attempt(fn, params);

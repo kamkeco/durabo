@@ -21,8 +21,13 @@ it, in the runner's process only, never in the SDK's files:
   the attempt, or ``lease_lost`` when the SDK gave the attempt up without one.
 
 It never refuses, delays past a hold, or rewrites a call: fencing and replay are the SDK's (review
-B3). A hold is an ``await`` in the SDK's own coroutine, so when the SDK cancels the attempt (a lost
-lease, a cancellation), the hold ends there and the SDK goes on with its stop handling.
+B3). A hold is an ``await`` in the SDK's own coroutine, so when the SDK cancels it, the hold ends
+there. A hold before the attempt's last call (``after_claim``, ``after_checkpoint``, ``before_*``)
+also ends as the observer's does once the SDK's lease for the attempt says why it can't go on (lost,
+deadline, cancel_requested, stopping), wherever the hold is (round 10, item 2): the SDK then goes on
+with its stop handling, a held answer reaching it at once and a held call going out at once (the
+stand-in can't take back a call the SDK has made, which an SDK with the observer wouldn't make).
+The ``after_*`` points of the calls that end the attempt hold until the suite continues them.
 """
 
 from __future__ import annotations
@@ -45,6 +50,8 @@ WATCHED = frozenset({
 })  # fmt: skip
 
 KillPoint = Callable[..., Awaitable[None]]
+# The points whose hold ends with the attempt: those before its last call (round 10, item 2).
+ENDS_WITH_THE_ATTEMPT = frozenset({"after_claim", "after_checkpoint", "before_sleep", "before_complete", "before_fail"})
 
 
 @dataclass
@@ -63,6 +70,7 @@ class AttemptState:
     done: bool = False
     doubt: set[int] = field(default_factory=set)  # transactional checkpoints whose COMMIT got no answer, by seq
     continuing: bool = False  # the handler called continue_as_new (the SDK's attempt_ended says completed)
+    lease: Any = None  # the SDK's Lease for the attempt: its ``reason`` says why the attempt can't go on
 
 
 def _status(rows: list[dict[str, Any]]) -> str:
@@ -137,6 +145,7 @@ class Observer:
             outcome = "aborted"
             try:
                 if state is not None:
+                    state.lease = slot.lease
                     await observer._hold("after_claim", state)
                 await run_attempt(worker, slot)
                 outcome = "lease_lost"
@@ -158,7 +167,22 @@ class Observer:
         return state if state is not None and len(args) > 1 and state.epoch == int(args[1]) else None
 
     async def _hold(self, point: str, state: AttemptState, op: int | None = None, name: str | None = None) -> None:
-        await self._kill_point(point, state, op, name)
+        """A kill point's hold. One before the attempt's last call ends as the observer's does (round 10,
+        item 2): once the SDK's lease for the attempt has a reason (polled every 20 ms), without the
+        suite's continue, whose late arrival then finds nothing to resume."""
+        lease = state.lease
+        if point not in ENDS_WITH_THE_ATTEMPT or lease is None:
+            await self._kill_point(point, state, op, name)
+            return
+        hold = asyncio.ensure_future(self._kill_point(point, state, op, name))
+        try:
+            while not hold.done() and getattr(lease, "reason", None) is None:
+                await asyncio.wait({hold}, timeout=0.02)
+            if hold.done():
+                hold.result()
+        finally:
+            if not hold.done():
+                hold.cancel()
 
     async def _before(self, fn: str, args: tuple[Any, ...]) -> None:
         state = self._attempt(fn, args)
