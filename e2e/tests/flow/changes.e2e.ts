@@ -8,10 +8,13 @@ import { enqueueKeyed, i7Violations, keyUse, lease, states } from './helpers.ts'
 
 import type { TestDb } from '../../fixtures/index.ts';
 
-/** A put_queue that sets `options` in a transaction left open, as an operator's slow change would. */
+/**
+ * A put_queue that sets `options` in a transaction left open, as an operator's slow change would: at
+ * READ COMMITTED, the only level put_queue changes the per-key settings at.
+ */
 async function heldPutQueue(db: TestDb, options: Record<string, unknown>, queue = 'q'): Promise<{ commit: () => Promise<void> }> {
   const admin = await Engine.open(db);
-  await admin.client.query('begin');
+  await admin.client.query('begin isolation level read committed');
   await admin.putQueue(queue, options);
   return { commit: async () => void (await admin.client.query('commit')) };
 }
@@ -128,9 +131,11 @@ test.describe('limit changes', () => {
     await enqueueKeyed(e, 2, 'k');
     const [first, second] = await e.claim('q', { limit: 2 });
     const k = await keyId(e, 'k');
-    // The free runs first and stays uncommitted: it saw the limit, so its slot is a new token.
+    // The free runs first and stays uncommitted: it saw the limit, so its slot is a new token. At
+    // READ COMMITTED: under a stronger level the free holds the queue's flow lock (flow_fresh), the
+    // removal waits for it and then sees the token, and no orphan is left to sweep.
     const freer = await Engine.open(db);
-    await freer.client.query('begin');
+    await freer.client.query('begin isolation level read committed');
     expect(await freer.complete(lease(first as never))).toBe('ok');
     // The removal can't see that token to delete it. (It waits for nothing the free holds, but the
     // free commits after a while either way.)

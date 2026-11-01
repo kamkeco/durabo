@@ -550,6 +550,18 @@ begin
     return format('statement: %s; %s', v_nontx, ripresa.migration_nontx_problem(p_step ->> 'statement'));
   elsif v_kind = 'nontx' and ripresa.migration_nontx_problem(p_step ->> 'cleanup') is not null then
     return format('cleanup: %s; %s', v_nontx, ripresa.migration_nontx_problem(p_step ->> 'cleanup'));
+  elsif v_kind = 'nontx' and (regexp_match(lower((ripresa.migration_skeleton(p_step ->> 'statement')).skeleton), '[a-z0-9_$]+'))[1] = 'reindex' then
+    -- A REINDEX changes nothing a condition reads but an invalid index's validity (REINDEX INDEX
+    -- makes it valid; TABLE, SCHEMA and DATABASE skip invalid indexes). Where its indexes are valid,
+    -- the step's postcondition holds before it runs, and migrate_next records the step done without
+    -- running it, or it holds neither before nor after, and every report fails. As a cleanup it has
+    -- a use: REINDEX INDEX completes an index an interrupted CREATE INDEX CONCURRENTLY left invalid.
+    -- Every other allowed form changes what its postcondition reads, which so holds only once the
+    -- statement ran or its effect was in place already: CREATE INDEX makes relation and index_valid
+    -- true, DROP INDEX no_relation and no_index, DETACH ... CONCURRENTLY and FINALIZE detached.
+    return 'statement: a REINDEX ... CONCURRENTLY rebuilds indexes that exist, so a postcondition of them holds before it runs '
+           'wherever they are valid, and migrate_next would record the step done without running it; format 1 allows it as a '
+           'nontx step''s cleanup only';
   elsif v_kind <> 'nontx' and (p_step ? 'cleanup' or p_step ? 'cleanup_effect' or p_step ? 'cleanup_if') then
     return 'cleanup, cleanup_effect and cleanup_if belong to nontx steps';
   elsif p_step ? 'message' and (v_kind <> 'check' or jsonb_typeof(p_step -> 'message') is distinct from 'string') then

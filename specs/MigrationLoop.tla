@@ -50,6 +50,17 @@
 (* every committed report, again included, and stops (its run ends) when   *)
 (* the MaxErrors-th attempt in a row fails (Astra's E17 S1).                *)
 (*                                                                          *)
+(* A tx or batch step's statement may also give an object of the schemas    *)
+(* away, leaving every ACL as it found it, or change a role membership. A   *)
+(* release that does is broken, and one that always does never applies, so  *)
+(* such a statement is a fault here, bounded with the others. Every report  *)
+(* that converges also checks every object's owner and its transaction's    *)
+(* writes to pg_auth_members, and refuses either with 42501: the step's     *)
+(* transaction rolls back, and the client stops. So the database after any  *)
+(* committed step matches the role map exactly: no function callable        *)
+(* beyond its roles, every object the owner's, every membership as the      *)
+(* operator left it.                                                        *)
+(*                                                                          *)
 (* Variant:                                                                 *)
 (*   "correct"         as built (review F3 fixed);                          *)
 (*   "clearonhandout"  migrate_next clears started when it hands a cleanup  *)
@@ -82,7 +93,16 @@
 (*                     done, not at a batch's again (dd6d608's reference    *)
 (*                     client): errors each after a committed run stop it   *)
 (*                     before MaxErrors failed in a row: must violate       *)
-(*                     RetryStop.                                           *)
+(*                     RetryStop;                                           *)
+(*   "noownercheck"    the report checks owners only when it changed        *)
+(*                     privileges (round 5: inside apply_grants, which      *)
+(*                     runs only when privilege_changes returns rows), so   *)
+(*                     a step that gives an object away and leaves every    *)
+(*                     ACL as it found it commits: must violate             *)
+(*                     RoleMapExact;                                        *)
+(*   "nomembercheck"   the report doesn't look at role memberships (round   *)
+(*                     5), so a step that changes one commits: must         *)
+(*                     violate RoleMapExact.                                *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences
 
@@ -93,11 +113,11 @@ CONSTANTS
     Rows,        \* the batch step's runs that change rows, each reported again
     MaxErrors,   \* a client stops when this many attempts in a row have failed
     Variant      \* "correct", "clearonhandout", "norecheck", "nolock", "retryinplace", "nocleanupif",
-                 \* "nomarker", "noconverge" or "resetatstep"
+                 \* "nomarker", "noconverge", "resetatstep", "noownercheck" or "nomembercheck"
 
 ASSUME MaxRuns \in Nat \ {0} /\ MaxFaults \in Nat /\ Rows \in Nat /\ MaxErrors \in Nat \ {0}
 ASSUME Variant \in {"correct", "clearonhandout", "norecheck", "nolock", "retryinplace", "nocleanupif", "nomarker",
-                    "noconverge", "resetatstep"}
+                    "noconverge", "resetatstep", "noownercheck", "nomembercheck"}
 
 Kinds == <<"undoes", "completes", "tx">>
 Steps == 1..Len(Kinds)
@@ -108,6 +128,7 @@ VARIABLES
     left,       \* the rows the batch step has left: runs still to report again
     errs,       \* errs[c]: c's count of failed attempts in a row
     open,       \* ghost: a function callable beyond its roles has committed
+    foreign,    \* ghost: a step committed an object of the schemas given away, or a membership changed
     streak,     \* ghost: streak[c], c's failed attempts since its last committed report
     badStop,    \* ghost: a client stopped on retries before MaxErrors failed in a row
     effect,     \* effect[s]: what step s's statements have left in the catalogs
@@ -124,25 +145,28 @@ VARIABLES
     skips,      \* ghost: interrupted runs whose cleanup cleanup_if skipped
     cutClean    \* ghost: a client crashed during a cleanup
 
-vars == <<left, errs, open, streak, badStop, effect, started, done, applied, holder, pc, cur, runs, faults, commits, cleanups, skips, cutClean>>
+vars == <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, holder, pc, cur, runs, faults, commits, cleanups, skips, cutClean>>
 \* What the retry counter's ghosts leave alone.
 counted == <<left, errs, open, streak, badStop>>
 
 (* pc: "idle" (no run); "locking" (a run began, the lock is asked for);     *)
 (* "next" (calls migrate_next); "tx" (BEGIN and migrate_begin); "txstmt"   *)
 (* (the tx step's statement, in its transaction); "txdone" (migrate_done    *)
-(* and COMMIT); "stray" (reports a tx step in a new transaction after its   *)
-(* own rolled back); "starting" (calls migrate_started); "stmt" (the nontx  *)
-(* statement begins); "stmt2" (its first transaction committed); "report"   *)
-(* (calls migrate_done); "clean" (runs the cleanup); "cleaned" (calls       *)
+(* and COMMIT); "txowner", "txmember" (the same, after a statement that     *)
+(* gave an object of the schemas away, or changed a role membership);       *)
+(* "stray" (reports a tx step in a new transaction after its own rolled     *)
+(* back); "starting" (calls migrate_started); "stmt" (the nontx statement   *)
+(* begins); "stmt2" (its first transaction committed); "report" (calls      *)
+(* migrate_done); "clean" (runs the cleanup); "cleaned" (calls              *)
 (* migrate_cleaned).                                                        *)
-Pcs == {"idle", "locking", "next", "tx", "txstmt", "txdone", "stray", "starting", "stmt", "stmt2", "report", "clean", "cleaned"}
+Pcs == {"idle", "locking", "next", "tx", "txstmt", "txdone", "txowner", "txmember", "stray", "starting", "stmt", "stmt2", "report", "clean", "cleaned"}
 Active(c) == pc[c] \notin {"idle", "locking"}
 
 TypeOK ==
     /\ left \in 0..Rows
     /\ errs \in [Clients -> 0..MaxErrors]
     /\ open \in BOOLEAN
+    /\ foreign \in BOOLEAN
     /\ streak \in [Clients -> 0..MaxErrors]
     /\ badStop \in BOOLEAN
     /\ effect \in [Steps -> Effects]
@@ -163,6 +187,7 @@ Init ==
     /\ left = Rows
     /\ errs = [c \in Clients |-> 0]
     /\ open = FALSE
+    /\ foreign = FALSE
     /\ streak = [c \in Clients |-> 0]
     /\ badStop = FALSE
     /\ effect = [s \in Steps |-> "none"]
@@ -219,7 +244,7 @@ StartRun(c) ==
     /\ runs' = [runs EXCEPT ![c] = @ + 1]
     /\ errs' = [errs EXCEPT ![c] = 0]
     /\ streak' = [streak EXCEPT ![c] = 0]
-    /\ UNCHANGED <<left, open, badStop, effect, started, done, applied, holder, cur, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, open, foreign, badStop, effect, started, done, applied, holder, cur, faults, commits, cleanups, skips, cutClean>>
 
 \* migrate_lock: pg_try_advisory_lock; a client asks again until it is free.
 TakeLock(c) ==
@@ -227,7 +252,7 @@ TakeLock(c) ==
     /\ holder = None \/ Variant = "nolock"
     /\ holder' = IF Variant = "nolock" THEN holder ELSE c
     /\ pc' = [pc EXCEPT ![c] = "next"]
-    /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, done, applied, cur, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, cur, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* The engine's own check: a call from a session without the lock fails.
 Locked(c) == holder = c \/ Variant = "nolock"
@@ -238,64 +263,83 @@ Next(c) ==
     /\ LET s == NextStep IN
        IF s = 0 THEN
             /\ EndRun(c)
-            /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, done, applied, runs, faults, commits, cleanups, skips, cutClean>>
+            /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, runs, faults, commits, cleanups, skips, cutClean>>
        ELSE IF Kinds[s] = "tx" THEN
             /\ pc' = [pc EXCEPT ![c] = "tx"] /\ cur' = [cur EXCEPT ![c] = s]
-            /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, done, applied, holder, runs, faults, commits, cleanups, skips, cutClean>>
+            /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, holder, runs, faults, commits, cleanups, skips, cutClean>>
        ELSE IF Verify(s) /\ (started[s] \/ Variant # "norecheck") THEN
             \* the effect is in place: done, without running anything
             /\ RecordDone(s)
-            /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, holder, pc, cur, runs, faults, commits, cleanups, skips, cutClean>>
+            /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, holder, pc, cur, runs, faults, commits, cleanups, skips, cutClean>>
        ELSE IF started[s] /\ CleanupIf(s) THEN
             /\ pc' = [pc EXCEPT ![c] = "clean"] /\ cur' = [cur EXCEPT ![c] = s]
             /\ started' = IF Variant = "clearonhandout" THEN [started EXCEPT ![s] = FALSE] ELSE started
-            /\ UNCHANGED <<left, errs, open, streak, badStop, effect, done, applied, holder, runs, faults, commits, cleanups, skips, cutClean>>
+            /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, done, applied, holder, runs, faults, commits, cleanups, skips, cutClean>>
        ELSE
             \* not started, or interrupted before anything cleanup_if looks for
             /\ pc' = [pc EXCEPT ![c] = "starting"] /\ cur' = [cur EXCEPT ![c] = s]
             /\ started' = [started EXCEPT ![s] = FALSE]
             /\ skips' = IF started[s] THEN skips + 1 ELSE skips
-            /\ UNCHANGED <<left, errs, open, streak, badStop, effect, done, applied, holder, runs, faults, commits, cleanups, cutClean>>
+            /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, done, applied, holder, runs, faults, commits, cleanups, cutClean>>
 
 \* The marker migrate_begin sets (ripresa.step, transaction-local) names the
 \* step for exactly as long as the transaction it ran in: from migrate_begin
 \* to COMMIT, ROLLBACK or the session's end.
-Marked(c) == pc[c] \in {"txstmt", "txdone"}
+Marked(c) == pc[c] \in {"txstmt", "txdone", "txowner", "txmember"}
 
 \* A tx step's transaction: BEGIN, then migrate_begin, which checks the lock
 \* and marks the transaction as the step's.
 TxBegin(c) ==
     /\ pc[c] = "tx" /\ Locked(c)
     /\ pc' = [pc EXCEPT ![c] = "txstmt"]
-    /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
 
-\* The statement, inside the transaction: nothing shows before COMMIT.
+\* The statement, inside the transaction: nothing shows before COMMIT. As a
+\* fault, bounded with the others, it gives an object of the schemas away,
+\* leaving every ACL as it found it, or changes a role membership.
 TxStmt(c) ==
     /\ pc[c] = "txstmt"
-    /\ pc' = [pc EXCEPT ![c] = "txdone"]
-    /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ \/ /\ pc' = [pc EXCEPT ![c] = "txdone"]
+          /\ UNCHANGED faults
+       \/ /\ faults < MaxFaults
+          /\ faults' = faults + 1
+          /\ \E w \in {"txowner", "txmember"} : pc' = [pc EXCEPT ![c] = w]
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, holder, cur, runs, commits, cleanups, skips, cutClean>>
+
+\* What a converging report refuses with 42501, whatever privileges it
+\* changed: an object of the schemas another role owns (the owner check),
+\* and a write to pg_auth_members since migrate_begin (the membership check).
+Refused(c) ==
+    \/ pc[c] = "txowner" /\ Variant # "noownercheck"
+    \/ pc[c] = "txmember" /\ Variant # "nomembercheck"
 
 \* migrate_done, where the marker names the step, and COMMIT: the statement
-\* and its record commit together (a crash before COMMIT rolls back both).
+\* and its record commit together (a crash before COMMIT rolls back both). A
+\* refused report rolls the step's transaction back, and the client stops.
 TxDone(c) ==
-    /\ pc[c] = "txdone" /\ Locked(c) /\ (Marked(c) \/ Variant = "nomarker")
-    /\ commits' = [commits EXCEPT ![cur[c]] = @ + 1]
-    \* The report converges the privileges in the run's own transaction, so the
-    \* function the first run created commits granted to its roles only.
-    /\ open' = (open \/ (Variant = "noconverge" /\ left = Rows))
-    /\ streak' = [streak EXCEPT ![c] = 0]
-    /\ IF left > 0
-       THEN \* again: the run changed rows; the client begins the step again at once.
-            /\ left' = left - 1
-            /\ errs' = [errs EXCEPT ![c] = IF Variant = "resetatstep" THEN @ ELSE 0]
-            /\ pc' = [pc EXCEPT ![c] = "tx"]
-            /\ UNCHANGED <<effect, done, applied>>
-       ELSE /\ effect' = [effect EXCEPT ![cur[c]] = "complete"]
-            /\ RecordDone(cur[c])
-            /\ errs' = [errs EXCEPT ![c] = 0]
-            /\ pc' = [pc EXCEPT ![c] = "next"]
-            /\ UNCHANGED left
-    /\ UNCHANGED <<badStop, started, holder, cur, runs, faults, cleanups, skips, cutClean>>
+    /\ pc[c] \in {"txdone", "txowner", "txmember"} /\ Locked(c) /\ (Marked(c) \/ Variant = "nomarker")
+    /\ IF Refused(c)
+       THEN /\ EndRun(c)
+            /\ UNCHANGED <<left, errs, open, foreign, streak, effect, done, applied, commits>>
+       ELSE /\ commits' = [commits EXCEPT ![cur[c]] = @ + 1]
+            \* The report converges the privileges in the run's own transaction, so the
+            \* function the first run created commits granted to its roles only.
+            /\ open' = (open \/ (Variant = "noconverge" /\ left = Rows))
+            /\ foreign' = (foreign \/ pc[c] # "txdone")
+            /\ streak' = [streak EXCEPT ![c] = 0]
+            /\ IF left > 0
+               THEN \* again: the run changed rows; the client begins the step again at once.
+                    /\ left' = left - 1
+                    /\ errs' = [errs EXCEPT ![c] = IF Variant = "resetatstep" THEN @ ELSE 0]
+                    /\ pc' = [pc EXCEPT ![c] = "tx"]
+                    /\ UNCHANGED <<effect, done, applied>>
+               ELSE /\ effect' = [effect EXCEPT ![cur[c]] = "complete"]
+                    /\ RecordDone(cur[c])
+                    /\ errs' = [errs EXCEPT ![c] = 0]
+                    /\ pc' = [pc EXCEPT ![c] = "next"]
+                    /\ UNCHANGED left
+            /\ UNCHANGED <<holder, cur>>
+    /\ UNCHANGED <<badStop, started, runs, faults, cleanups, skips, cutClean>>
 
 \* A tx step's report in a new transaction, after its own rolled back: the
 \* marker ended with it, so migrate_done refuses, and the client stops. ee54b90
@@ -307,14 +351,14 @@ StrayReport(c) ==
             /\ pc' = [pc EXCEPT ![c] = "next"]
             /\ UNCHANGED <<holder, cur>>
        ELSE /\ EndRun(c) /\ UNCHANGED <<done, applied>>
-    /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* migrate_started, committed before the statement.
 Started(c) ==
     /\ pc[c] = "starting" /\ Locked(c)
     /\ started' = [started EXCEPT ![cur[c]] = TRUE]
     /\ pc' = [pc EXCEPT ![c] = "stmt"]
-    /\ UNCHANGED <<left, errs, open, streak, badStop, effect, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* The nontx statement's first transaction: it fails on what an earlier run
 \* left (CREATE INDEX: "already exists"; DETACH: "already pending", "not a
@@ -326,14 +370,14 @@ StmtBegin(c) ==
             /\ pc' = [pc EXCEPT ![c] = "stmt2"]
             /\ UNCHANGED <<holder, cur>>
        ELSE /\ EndRun(c) /\ UNCHANGED effect
-    /\ UNCHANGED <<left, errs, open, streak, badStop, started, done, applied, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, started, done, applied, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* Its end: the postcondition holds.
 StmtEnd(c) ==
     /\ pc[c] = "stmt2"
     /\ effect' = [effect EXCEPT ![cur[c]] = "complete"]
     /\ pc' = [pc EXCEPT ![c] = "report"]
-    /\ UNCHANGED <<left, errs, open, streak, badStop, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, started, done, applied, holder, cur, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* migrate_done after a nontx statement: the postcondition must hold.
 Report(c) ==
@@ -344,7 +388,7 @@ Report(c) ==
             /\ Reported(c)
             /\ UNCHANGED <<holder, cur>>
        ELSE /\ EndRun(c) /\ UNCHANGED <<done, applied, errs, streak>>
-    /\ UNCHANGED <<left, open, badStop, effect, started, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, open, foreign, badStop, effect, started, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* The cleanup, run to its end. DROP INDEX CONCURRENTLY IF EXISTS leaves no
 \* index; FINALIZE completes a pending detach, and fails on any other.
@@ -359,7 +403,7 @@ Clean(c) ==
             /\ pc' = [pc EXCEPT ![c] = "cleaned"]
             /\ UNCHANGED <<holder, cur>>
        ELSE /\ EndRun(c) /\ UNCHANGED effect
-    /\ UNCHANGED <<left, errs, open, streak, badStop, started, done, applied, runs, faults, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, started, done, applied, runs, faults, commits, cleanups, skips, cutClean>>
 
 \* migrate_cleaned: a cleanup that undoes the step leaves it not started; one
 \* that completes it must leave the postcondition holding, and the step done.
@@ -378,7 +422,7 @@ Cleaned(c) ==
             /\ Reported(c)
             /\ UNCHANGED <<started, holder, cur>>
        ELSE /\ EndRun(c) /\ UNCHANGED <<started, done, applied, cleanups, errs, streak>>
-    /\ UNCHANGED <<left, open, badStop, effect, runs, faults, commits, skips, cutClean>>
+    /\ UNCHANGED <<left, open, foreign, badStop, effect, runs, faults, commits, skips, cutClean>>
 
 \* A crash anywhere in a run: the session ends where it stands.
 Crash(c) ==
@@ -386,21 +430,21 @@ Crash(c) ==
     /\ faults' = faults + 1
     /\ cutClean' = (cutClean \/ pc[c] = "clean")
     /\ EndRun(c)
-    /\ UNCHANGED <<left, errs, open, streak, badStop, effect, started, done, applied, runs, commits, cleanups, skips>>
+    /\ UNCHANGED <<left, errs, open, foreign, streak, badStop, effect, started, done, applied, runs, commits, cleanups, skips>>
 
 \* A tx step's statement fails with an error the client retries: ROLLBACK,
 \* which ends the transaction and its marker; the client records it, backs
 \* off and asks migrate_next again, or (a fault of the client) reports the
 \* step anyway in a transaction of its own.
 TxFail(c) ==
-    /\ pc[c] \in {"txstmt", "txdone"} /\ faults < MaxFaults
+    /\ pc[c] \in {"txstmt", "txdone", "txowner", "txmember"} /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ Failed(c)
     /\ IF Stops(c)
        THEN EndRun(c)
        ELSE /\ pc' \in {[pc EXCEPT ![c] = "next"], [pc EXCEPT ![c] = "stray"]}
             /\ UNCHANGED <<holder, cur>>
-    /\ UNCHANGED <<left, open, effect, started, done, applied, runs, commits, cleanups, skips, cutClean>>
+    /\ UNCHANGED <<left, open, foreign, effect, started, done, applied, runs, commits, cleanups, skips, cutClean>>
 
 \* A statement or cleanup fails where it stands with an error the client
 \* retries: it records it (migrate_failed changes nothing the model tracks),
@@ -417,7 +461,7 @@ Interrupt(c) ==
                THEN pc' = [pc EXCEPT ![c] = IF @ = "stmt2" THEN "stmt" ELSE @]
                ELSE pc' = [pc EXCEPT ![c] = "next"]
             /\ UNCHANGED <<holder, cur>>
-    /\ UNCHANGED <<left, open, effect, started, done, applied, runs, commits, cleanups, skips>>
+    /\ UNCHANGED <<left, open, foreign, effect, started, done, applied, runs, commits, cleanups, skips>>
 
 Work(c) ==
     StartRun(c) \/ TakeLock(c) \/ Next(c) \/ TxBegin(c) \/ TxStmt(c) \/ TxDone(c) \/ StrayReport(c)
@@ -452,6 +496,11 @@ AppliedOnce ==
 \* No committed step leaves a function callable beyond its roles.
 NoOpenFunction == ~open
 
+\* No committed step leaves an object of the schemas owned by another role, or
+\* a role membership changed: with NoOpenFunction, the database after any
+\* committed step matches the role map exactly.
+RoleMapExact == ~foreign
+
 \* A client stops on retried errors only once MaxErrors attempts in a row have
 \* failed since its last committed report.
 RetryStop == ~badStop
@@ -477,4 +526,7 @@ NeverRaced == ~\E c, d \in Clients : c # d /\ pc[c] = "locking" /\ Active(d)
 NeverStray == \A c \in Clients : pc[c] # "stray"
 \* A batch run reported again, then a retried error, and the client going on.
 NeverAgainThenRetried == ~(left < Rows /\ \E c \in Clients : streak[c] > 0 /\ pc[c] \notin {"idle", "locking"})
+\* A step's statement that gave an object away or changed a membership, before
+\* its report.
+NeverGaveAway == \A c \in Clients : pc[c] \notin {"txowner", "txmember"}
 =============================================================================

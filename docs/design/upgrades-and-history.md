@@ -130,9 +130,12 @@ logging) is the same in Python, TypeScript and the CLI:
 
 ```text
 connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s
-machinery_version()                 -- 42883: an install from before E17 (below)
+machinery_version()                 -- 42883: an install from before E17 (below); 3F000: nothing
+                                    -- installed: a client carrying the install files installs
+                                    -- them in one transaction and starts again here
 migrate_lock(): acquired; held: show the holder and the advice, ask again each second
-  (takeover, held by your login role: set role none; end it; set role to the owner; ask again)
+  (takeover, held by your login role: set role none; pg_terminate_backend(pid), no timeout;
+   look for it every 50 ms until it is gone or the deadline passes; set role to the owner; ask again)
 migrate_adopt(bundle)               -- adopted, or not needed
 migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress,
                                     -- replaced, registered
@@ -298,7 +301,12 @@ or alter a routine, a type or a privilege: `CREATE [UNIQUE] INDEX CONCURRENTLY`,
 CONCURRENTLY`, `REINDEX ... CONCURRENTLY` and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
 or `FINALIZE` (`migration_nontx_problem`, 971, which reads the text with the transaction-control
 lexer), and `migrate_next` hands one out only where `standard_conforming_strings` is on, as the
-lexer read it.
+lexer read it. `REINDEX` is allowed in a cleanup only (round 6): it changes nothing a condition
+reads but an invalid index's validity, so as a statement its postcondition would hold before it ran
+wherever its indexes are valid, and `migrate_next` would record the step done without running it.
+Every other allowed form changes what its postcondition reads: `CREATE INDEX` makes `relation` and
+`index_valid` true, `DROP INDEX` `no_relation` and `no_index`, `DETACH ... CONCURRENTLY` and
+`FINALIZE` `detached`.
 
 Converging costs: on the timing server (round 5), a report with nothing to change read about 1,050
 buffers in 3 to 6 ms, against 13 to 17 before, and one that granted a new function about 4,200 in
@@ -308,9 +316,48 @@ its transaction wrote a row in `pg_proc`, `pg_class`, `pg_attribute`, `pg_type`,
 `pg_authid`, `ripresa.role_functions` or `ripresa.role_grantees`, by the backend's own counts for the
 transaction (`pg_stat_get_xact_tuples_*`), which include subtransactions, committed or not, and which
 nothing flushes inside a transaction; `TRUNCATE` of the role map rewrites `pg_class`. Such counts
-can be dodged only by turning `track_counts` off, so where it is off, or the owner may set it (a
-superuser, or one granted `SET` or `ALTER SYSTEM` on it), every report converges. Every other report
+can be dodged only by turning `track_counts` off, so where it is off, or the owner or a role it can
+become may set it (a superuser, or one granted `SET` or `ALTER SYSTEM` on it), every report
+converges. Every other report
 converges always.
+
+Two more facts hold after every committed step (round 6), so the database after it matches the role
+map exactly. **Every object in `ripresa` and `ripresa_v1` belongs to the schemas' owner.** A step
+that gives an object away (`ALTER ... OWNER TO`) can leave every ACL as it found it, and the object
+is then the other role's to replace or alter. So every converging report runs `owner_check` (960)
+before `privilege_changes`' fast path, over every kind of object a schema holds that has an owner,
+and fails with `42501` naming each object another role owns: the step's transaction rolls back.
+**Role memberships are what they were before the step.** They are the operator's, through its own
+`GRANT`s of roles (`configure_grants` maps Ripresa's roles onto the roles it chose), and a release
+never changes them. `migrate_begin` records how many rows of `pg_auth_members` its transaction has
+written, by the backend's own counts, and a report in that transaction whose count is higher fails
+with `42501` ("a migration step changed role memberships"). The counts are the backend's own, so an
+operator's `GRANT` in another session during the step never counts against it, and an earlier
+transaction's unflushed counts are in the recorded start; comparing the memberships themselves
+would instead charge the step with an operator's concurrent change at READ COMMITTED. They are kept
+only while `track_counts` is on, so `migrate_begin` refuses (`55000`) where it is off, and the report
+refuses (`55000`) a step that turned it off. The `again` gate counts every catalog these checks read:
+`pg_auth_members`, and the catalogs recording the owners of operators, operator classes and
+families, collations, conversions, text search configurations and dictionaries, statistics objects
+and extensions, besides those above.
+
+The other catalogs that record who may execute or use something, and what a report does about each:
+
+| Catalog | The gate counts it | Can a change to it alone change who may execute or use an object in the schemas? | The report |
+|---|---|---|---|
+| `pg_default_acl` | no | no: default privileges reach only objects created later, and the `CREATE` that applies them writes `pg_proc`, `pg_class`, `pg_type` or `pg_namespace`, which the gate counts | converges the new object, at the `CREATE`'s report |
+| `pg_init_privs` | no | no: only `pg_dump` reads it (an extension object's initial privileges); access checks read the object's own ACL | nothing |
+| `pg_cast` | no | no: a cast has no owner and no ACL; one with a function runs it only for a caller that may execute it, checked as for a direct call, and a binary-coercible or `WITH INOUT` cast runs no function `EXECUTE` guards | nothing |
+| `pg_operator` | yes, for the owner check | no: an operator has no ACL, and running one checks the caller's `EXECUTE` on its function; the planner runs its estimators unchecked, but an estimator takes `internal`, which no SQL or PL/pgSQL function can | checks that an operator in the schemas belongs to the owner |
+| `pg_aggregate` | through `pg_proc`, which every change to an aggregate writes too | not alone. An aggregate runs its support functions under its owner's `EXECUTE`, not its caller's, so whoever may call it runs them: one in the schemas is converged as a function | converges and owner-checks an aggregate in the schemas, as any function |
+| `pg_language` | no | no: `USAGE` on a language lets a role create functions in it, and calling one needs none | nothing |
+| `pg_largeobject_metadata` | no | no: large objects belong to no schema, and Ripresa has none | nothing |
+| `pg_seclabel` | no | only under a label provider (`sepgsql`), whose labels add a mandatory check to the privileges, so a relabeling can narrow or restore access within what the role map grants, never beyond it; without one, `SECURITY LABEL` fails and no label means anything | nothing: the provider checks every relabeling against the operator's policy itself (`sepgsql`'s `relabelfrom` and `relabelto`), and labels every object a step creates, so refusing a step that writes labels would refuse every step that creates an object there |
+
+The role map covers the objects in the two schemas. An object a step created elsewhere that runs a
+function of the schemas under its owner's rights, a `SECURITY DEFINER` function or an aggregate,
+would let its callers run that function; a release creates nothing outside its schemas, and no
+report looks there.
 
 ### Crash recovery
 
@@ -901,7 +948,9 @@ and either may crash, or fail with an error it retries through `migrate_next`, a
 client may also report a tx step after its transaction rolled back, in a new one (review R3).
 The third step is a batch: each run that changes rows is reported `again` and commits, and the
 client begins the step again at once; every report converges the privileges in its own transaction
-(Astra's E17 B2), the batch's first run creating a function; and a client counts its failed
+(Astra's E17 B2), the batch's first run creating a function; a batch run may also, as a fault
+bounded with the others, give an object of the schemas away or change a role membership, which the
+report refuses (the owner and membership checks, round 6), rolling the step back; and a client counts its failed
 attempts in a row, sets the count back at every committed report, `again` included, and stops when
 the `MaxErrors`-th fails (Astra's E17 S1).
 
@@ -910,14 +959,16 @@ twice without its cleanup in between, nor after its effect is in place); no two 
 at once (`MutualExclusion`); a step is done only with its effect in place, in order
 (`DoneInPlace`), and when the migration is recorded applied every step's effect is in place, the
 batch committed once for each of its runs (`AppliedOnce`); no committed step leaves a function
-callable beyond its roles (`NoOpenFunction`); a client stops on retried errors only once `MaxErrors`
+callable beyond its roles (`NoOpenFunction`), nor an object of the schemas owned by another role or
+a role membership changed (`RoleMapExact`); a client stops on retried errors only once `MaxErrors`
 attempts in a row have failed since its last committed report (`RetryStop`); with crashes bounded
 the migration is applied (`EventuallyApplied`). The model has one migration of an undone step
 (`CREATE INDEX CONCURRENTLY`), a completed one (`DETACH ... CONCURRENTLY`) and a batch of 2 runs
-that change rows; with 2 clients, 3 runs each, 3 faults in all and `MaxErrors` = 2 it has 39,498
+that change rows; with 2 clients, 3 runs each, 3 faults in all and `MaxErrors` = 2 it has 42,129
 states, and reaches an interrupted cleanup, both kinds of cleanup, a skipped one, a race, a stray
-report, and a retried error after an `again` that the client goes on from. It doesn't model the two
-keys or a lock taken in part, roles beyond that function, bundle validation, adoption, dry runs,
+report, a retried error after an `again` that the client goes on from, and a run that gave an
+object away before its report. It doesn't model the two keys or a lock taken in part, roles beyond
+that function, that object and that membership, the gate's counts, bundle validation, adoption, dry runs,
 snapshots, protocol ranges or timing (specs/README.md). Broken variants TLC catches: the cleanup handed out with
 `started` cleared, so a client killed during it leaves the statement to be handed out again without
 its cleanup (the prototype, review F3; `CleanStart`); the statement handed out after a cleanup
@@ -926,7 +977,9 @@ place (`CleanStart`); no lock (`MutualExclusion`); a completing cleanup handed o
 `cleanup_if`, so FINALIZE fails on every run (`EventuallyApplied`); a tx step's report taken
 outside the transaction `migrate_begin` marked, as the first build's timing check took one after
 `BEGIN` (`DoneInPlace`); privileges converged only by `migration_finish` (round 4; `NoOpenFunction`);
-the client's count reset only when a step is done (round 4's reference client; `RetryStop`).
+the client's count reset only when a step is done (round 4's reference client; `RetryStop`); owners
+checked only by a report that changed privileges, and memberships not at all (round 5;
+`RoleMapExact`, each).
 
 ## Decisions needed from the coordinator
 

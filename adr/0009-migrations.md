@@ -59,13 +59,18 @@ upgrade path at all.
   privileges can't take it away), so without this a function would be callable by every mapped
   role from its step's commit to the finish, and for good after a crash between them. A nontx
   statement or cleanup commits before its report, so format 1 allows there only one statement of
-  `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX ... CONCURRENTLY` or
+  `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX CONCURRENTLY`, `REINDEX ... CONCURRENTLY` (in a
+  cleanup only: as a statement its postcondition would hold before it ran, so it would never run) or
   `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY` or `FINALIZE`, read with the lexer that finds
   transaction control, and `migrate_next` hands one out only where `standard_conforming_strings` is
   on. Converging cost a report about a thousand buffers, half again a 500-row batch run, so a
   batch's `again` report converges only when its transaction's own row counts show a write to the
   catalogs or the role map, subtransactions included; where the owner could turn `track_counts`
-  off, every report converges.
+  off, every report converges. A converging report also refuses (`42501`) a step that left an
+  object in the schemas owned by another role, or whose transaction wrote `pg_auth_members` after
+  `migrate_begin`: role memberships are the operator's, and a release never changes them. So the
+  database after every committed step matches the role map exactly (round 6). `migrate_begin`
+  refuses (`55000`) where `track_counts` is off, since nothing would count the step's writes.
 - A step whose lock conflicts with writes runs with `lock_timeout` = its budget, at least 1 ms; a
   `CONCURRENTLY` step has none.
 - The install records itself as the bundle's base migration. Clients install no machinery: a later

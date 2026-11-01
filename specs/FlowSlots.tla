@@ -99,7 +99,23 @@
 (*                   beside it (review F2): must violate NoGrantAtLimit;    *)
 (*   "ignorelocked"  claim takes a token when it can lock no owed row,      *)
 (*                   without looking for owed rows other transactions hold  *)
-(*                   (review N2): must violate NoGrantAtLimit.              *)
+(*                   (review N2): must violate NoGrantAtLimit;              *)
+(*   "snapshots"     correct, with one REPEATABLE READ transaction of a     *)
+(*                   holder's worker (contract section 3, "Snapshots";      *)
+(*                   review B1): SnapBegin takes its snapshot (snapx: the   *)
+(*                   owed rows and the limit as of then), limit changes may *)
+(*                   commit after it, and SnapFreeTake then frees the       *)
+(*                   holder's slot and takes one for a ready task in the    *)
+(*                   same transaction, as one claim does when it fails an   *)
+(*                   expired head that kept its slot and takes the next.    *)
+(*                   Both lock the limit's row first (flow_fresh): a change *)
+(*                   committed since the snapshot fails the transaction     *)
+(*                   with 40001, so what they decide from is the committed *)
+(*                   state;                                                 *)
+(*   "snapshotfree"  the same transaction decides from its snapshot: the    *)
+(*                   free misses a debt a lowering committed since and      *)
+(*                   returns a token, and the take grants it: must violate  *)
+(*                   NoGrantAtLimit.                                        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -117,7 +133,8 @@ CONSTANTS
 ASSUME Limit \in Nat \ {0} /\ MaxLimit \in Nat /\ MaxLimit >= Limit
 ASSUME MaxChanges \in Nat /\ MaxLost \in Nat /\ MaxSleeps \in Nat /\ MaxAborts \in Nat
 ASSUME Retain \in BOOLEAN
-ASSUME Variant \in {"correct", "nokeylock", "reapleaks", "removeholders", "ignoreowed", "ignorelocked"}
+ASSUME Variant \in {"correct", "nokeylock", "reapleaks", "removeholders", "ignoreowed", "ignorelocked",
+                    "snapshots", "snapshotfree"}
 
 None == "none"
 Nobody == <<None, 0>>   \* a slot without a holder
@@ -129,6 +146,10 @@ SlotIds == 1..(MaxLimit + Cardinality(Tasks))
 \* No put_queue in flight.
 NoAdmin == [op |-> "none", to |-> 0, tokens |-> {}, holders |-> {}]
 Min(a, b) == IF a < b THEN a ELSE b
+NoSnap == [phase |-> "idle", t |-> None, owed |-> 0, limit |-> 0, stale |-> FALSE]
+SnapshotVariant == Variant \in {"snapshots", "snapshotfree"}
+\* A limit change committed: an open snapshot predates it.
+Stale(x) == IF x.phase = "open" THEN [x EXCEPT !.stale = TRUE] ELSE x
 
 VARIABLES
     state,      \* state[t]: "ready", "held", "running", "sleeping", "waiting" or "done"
@@ -157,9 +178,10 @@ VARIABLES
     waited,     \* ghost: a worker's transaction needed a row put_queue holds
     paid,       \* ghost: a claim paid a debt with a token beside an owed row
     orphaned,   \* ghost: a removal committed beside a token a free returned meanwhile
-    seen        \* ghost: what the witnesses below look for, reached
+    seen,       \* ghost: what the witnesses below look for, reached
+    snapx       \* "snapshots"/"snapshotfree": the holder's REPEATABLE READ transaction
 
-vars == <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
+vars == <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
           admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
           leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -186,6 +208,8 @@ TypeOK ==
     /\ skipped \in BOOLEAN /\ leakAtEnd \in BOOLEAN /\ overGrant \in BOOLEAN
     /\ waited \in BOOLEAN /\ paid \in BOOLEAN /\ orphaned \in BOOLEAN
     /\ seen \subseteq {"debtpark", "jobpay", "payabort"}
+    /\ snapx \in [phase: {"idle", "open", "used"}, t: Tasks \union {None}, owed: Nat,
+                  limit: 0..MaxLimit, stale: BOOLEAN]
 
 Init ==
     /\ state = [t \in Tasks |-> "ready"]
@@ -215,6 +239,7 @@ Init ==
     /\ paid = FALSE
     /\ orphaned = FALSE
     /\ seen = {}
+    /\ snapx = NoSnap
 
 Running == {t \in Tasks : state[t] = "running"}
 Held == {t \in Tasks : state[t] = "held"}
@@ -257,17 +282,17 @@ Release(S, st) ==
     /\ Touch(S)
     /\ IF S = {}
        THEN /\ state' = st
-            /\ UNCHANGED <<free, owed, admitted>>
+            /\ UNCHANGED <<snapx, free, owed, admitted>>
        ELSE IF OwedFree > 0
        THEN /\ owed' = owed - 1
             /\ state' = st
-            /\ UNCHANGED <<free, admitted>>
+            /\ UNCHANGED <<snapx, free, admitted>>
        ELSE IF limit > 0
        THEN /\ free' = free \union S
             /\ AdmitOne(st, free \union S)
             /\ UNCHANGED owed
        ELSE /\ state' = st
-            /\ UNCHANGED <<free, owed, admitted>>
+            /\ UNCHANGED <<snapx, free, owed, admitted>>
 
 (***************************************************************************)
 (* Claim                                                                    *)
@@ -286,15 +311,15 @@ ClaimLock(t) ==
     /\ Touch(SlotsOf(t))
     /\ IF limit = 0
        THEN /\ cpc' = [cpc EXCEPT ![t].phase = "free"]
-            /\ UNCHANGED <<slotLock, overGrant, paid, seen>>
+            /\ UNCHANGED <<snapx, slotLock, overGrant, paid, seen>>
        ELSE IF SlotsOf(t) # {}
        THEN /\ cpc' = [cpc EXCEPT ![t].phase = "kept"]
-            /\ UNCHANGED <<slotLock, overGrant, paid, seen>>
+            /\ UNCHANGED <<snapx, slotLock, overGrant, paid, seen>>
        ELSE IF Variant = "nokeylock"
        THEN /\ IF free # {}
                THEN \E s \in free : cpc' = [cpc EXCEPT ![t] = [phase |-> "took", slot |-> s, pay |-> {}]]
                ELSE cpc' = [cpc EXCEPT ![t].phase = "park"]
-            /\ UNCHANGED <<slotLock, overGrant, paid, seen>>
+            /\ UNCHANGED <<snapx, slotLock, overGrant, paid, seen>>
        ELSE LET k == IF Variant = "ignoreowed" THEN 0 ELSE Min(Cardinality(Lockable), OwedFree)
                 \* Owed rows left after its pairs: other transactions' (review N2).
                 heldDebt == Variant \notin {"ignoreowed", "ignorelocked"} /\ owed > k
@@ -315,7 +340,7 @@ ClaimLock(t) ==
                          /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "park", slot |-> 0, pay |-> P]]
                          /\ seen' = IF Lockable \ P # {} THEN seen \union {"debtpark"} ELSE seen
                          /\ UNCHANGED overGrant
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, free, holder, admitted,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, free, holder, admitted,
                    hpc, pass, todo, eligible, limit, owed, adm, changes, skipped, leakAtEnd,
                    orphaned>>
 
@@ -326,7 +351,7 @@ ClaimCommit(t) ==
     /\ c.phase # "idle"
     /\ IF c.phase = "park"
        THEN /\ state' = [state EXCEPT ![t] = "held"]          \* T20
-            /\ UNCHANGED <<epoch, expired, holder>>
+            /\ UNCHANGED <<snapx, epoch, expired, holder>>
        ELSE /\ state' = [state EXCEPT ![t] = "running"]       \* T03
             /\ epoch' = [epoch EXCEPT ![t] = e]
             /\ expired' = [expired EXCEPT ![t] = FALSE]
@@ -340,7 +365,7 @@ ClaimCommit(t) ==
     /\ admitted' = admitted \ {t}
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "idle", slot |-> 0, pay |-> {}]]
-    /\ UNCHANGED <<lost, sleeps, aborts, hpc, pass, todo, eligible, limit, adm, changes,
+    /\ UNCHANGED <<snapx, lost, sleeps, aborts, hpc, pass, todo, eligible, limit, adm, changes,
                    skipped, leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
 \* The worker is killed mid-claim: the transaction rolls back.
@@ -350,7 +375,7 @@ ClaimAbort(t) ==
     /\ slotLock' = [s \in SlotIds |-> IF slotLock[s] = t THEN None ELSE slotLock[s]]
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ cpc' = [cpc EXCEPT ![t] = [phase |-> "idle", slot |-> 0, pay |-> {}]]
-    /\ UNCHANGED <<state, epoch, lost, sleeps, expired, free, holder, admitted, hpc, pass,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, expired, free, holder, admitted, hpc, pass,
                    todo, eligible, limit, owed, adm, changes, skipped, leakAtEnd, overGrant,
                    waited, paid, orphaned, seen>>
 
@@ -361,7 +386,7 @@ ClaimAbort(t) ==
 LeaseRunsOut(t) ==
     /\ state[t] = "running" /\ ~expired[t]
     /\ expired' = [expired EXCEPT ![t] = TRUE]
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, rowLocked, free, holder, slotLock,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, rowLocked, free, holder, slotLock,
                    admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes,
                    skipped, leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -372,7 +397,7 @@ CallStart(t) ==
     /\ state[t] = "running" /\ ~expired[t] /\ hpc[t] = "idle" /\ ~rowLocked[t]
     /\ rowLocked' = [rowLocked EXCEPT ![t] = TRUE]
     /\ hpc' = [hpc EXCEPT ![t] = "call"]
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, free, holder, slotLock,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, free, holder, slotLock,
                    admitted, cpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -382,7 +407,7 @@ CallKeep(t) ==
     /\ hpc[t] = "call"
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, free, holder, slotLock,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, free, holder, slotLock,
                    admitted, cpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -395,11 +420,11 @@ CallExit(t) ==
     /\ IF SlotsOf(t) # {} /\ OwedFree > 0
        THEN /\ hpc' = [hpc EXCEPT ![t] = "pay"]
             /\ Touch(SlotsOf(t))
-            /\ UNCHANGED <<state, rowLocked, free, holder, owed, admitted>>
+            /\ UNCHANGED <<snapx, state, rowLocked, free, holder, owed, admitted>>
        ELSE /\ Release(SlotsOf(t), [state EXCEPT ![t] = "done"])
             /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
             /\ hpc' = [hpc EXCEPT ![t] = "idle"]
-    /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, slotLock, cpc, pass, todo,
+    /\ UNCHANGED <<snapx, epoch, lost, sleeps, aborts, expired, slotLock, cpc, pass, todo,
                    eligible, limit, adm, changes, skipped, leakAtEnd, overGrant, paid, orphaned, seen>>
 
 \* ... and commits: the holder is gone and the debt paid ...
@@ -410,7 +435,7 @@ CallPay(t) ==
     /\ owed' = owed - 1
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
-    /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, free, slotLock, admitted, cpc, pass,
+    /\ UNCHANGED <<snapx, epoch, lost, sleeps, aborts, expired, free, slotLock, admitted, cpc, pass,
                    todo, eligible, limit, adm, changes, skipped, leakAtEnd, overGrant, waited,
                    paid, orphaned, seen>>
 
@@ -422,7 +447,7 @@ CallPayAbort(t) ==
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
     /\ seen' = seen \union {"payabort"}
-    /\ UNCHANGED <<state, epoch, lost, sleeps, expired, free, holder, slotLock, admitted, cpc,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, expired, free, holder, slotLock, admitted, cpc,
                    pass, todo, eligible, limit, owed, adm, changes, skipped, leakAtEnd, overGrant,
                    waited, paid, orphaned>>
 
@@ -435,18 +460,18 @@ CallSleep(t) ==
     /\ \E kind \in {"sleeping", "waiting"} :
          IF Retain
          THEN /\ state' = [state EXCEPT ![t] = kind]
-              /\ UNCHANGED <<holder, free, owed, admitted, waited>>
+              /\ UNCHANGED <<snapx, holder, free, owed, admitted, waited>>
          ELSE Release(SlotsOf(t), [state EXCEPT ![t] = kind])
     /\ rowLocked' = [rowLocked EXCEPT ![t] = FALSE]
     /\ hpc' = [hpc EXCEPT ![t] = "idle"]
-    /\ UNCHANGED <<epoch, lost, aborts, expired, slotLock, cpc, pass, todo, eligible,
+    /\ UNCHANGED <<snapx, epoch, lost, aborts, expired, slotLock, cpc, pass, todo, eligible,
                    limit, adm, changes, skipped, leakAtEnd, overGrant, paid, orphaned, seen>>
 
 \* The sleep is over (tick promotes it) or the wait is resolved.
 Wake(t) ==
     /\ state[t] \in {"sleeping", "waiting"} /\ ~rowLocked[t]
     /\ state' = [state EXCEPT ![t] = "ready"]
-    /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
+    /\ UNCHANGED <<snapx, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
                    admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes,
                    skipped, leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -460,7 +485,7 @@ PassStart ==
     /\ pass' = "on"
     /\ todo' = {t \in Tasks : state[t] = "running" /\ expired[t]}
     /\ eligible' = {}
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
                    slotLock, admitted, cpc, hpc, limit, owed, adm, changes, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -471,20 +496,20 @@ PassVisit(t) ==
     /\ todo' = todo \ {t}
     /\ IF rowLocked[t] \/ ~(state[t] = "running" /\ expired[t])
        THEN /\ skipped' = (skipped \/ (rowLocked[t] /\ state[t] = "running" /\ expired[t]))
-            /\ UNCHANGED <<state, lost, free, holder, owed, admitted, eligible, waited>>
+            /\ UNCHANGED <<snapx, state, lost, free, holder, owed, admitted, eligible, waited>>
        ELSE LET S == IF Variant = "reapleaks" THEN {} ELSE SlotsOf(t) IN
             /\ eligible' = eligible \union {<<t, epoch[t]>>}
             /\ lost' = [lost EXCEPT ![t] = IF @ < MaxLost THEN @ + 1 ELSE @]
             /\ Release(S, [state EXCEPT ![t] = IF lost[t] < MaxLost THEN "ready" ELSE "done"])
             /\ UNCHANGED skipped
-    /\ UNCHANGED <<epoch, sleeps, aborts, expired, rowLocked, slotLock, cpc, hpc, pass,
+    /\ UNCHANGED <<snapx, epoch, sleeps, aborts, expired, rowLocked, slotLock, cpc, hpc, pass,
                    limit, adm, changes, leakAtEnd, overGrant, paid, orphaned, seen>>
 
 PassEnd ==
     /\ pass = "on" /\ todo = {}
     /\ pass' = "off"
     /\ leakAtEnd' = (leakAtEnd \/ \E s \in SlotIds : holder[s] \in eligible)
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
                    slotLock, admitted, cpc, hpc, todo, eligible, limit, owed, adm, changes,
                    skipped, overGrant, waited, paid, orphaned, seen>>
 
@@ -496,7 +521,7 @@ AdmitJob(t) ==
     /\ limit = 0 \/ Cardinality(free) > Cardinality(admitted)
     /\ state' = [state EXCEPT ![t] = "ready"]
     /\ admitted' = IF limit = 0 THEN admitted ELSE admitted \union {t}
-    /\ UNCHANGED <<epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
+    /\ UNCHANGED <<snapx, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder, slotLock,
                    cpc, hpc, pass, todo, eligible, limit, owed, adm, changes, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -509,7 +534,7 @@ JobPay ==
     /\ \E s \in Lockable : free' = free \ {s}
     /\ owed' = owed - 1
     /\ seen' = seen \union {"jobpay"}
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, holder, slotLock,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, holder, slotLock,
                    admitted, cpc, hpc, pass, todo, eligible, limit, adm, changes, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned>>
 
@@ -526,7 +551,7 @@ Sweep ==
     /\ free' = free \ T
     /\ owed' = owed - OwedFree
     /\ holder' = Without(H)
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, slotLock, admitted,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, slotLock, admitted,
                    cpc, hpc, pass, todo, eligible, limit, adm, changes, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -543,7 +568,7 @@ LowerStart(n) ==
          /\ Cardinality(T) = Min(limit - n, Cardinality(free))
          /\ adm' = [NoAdmin EXCEPT !.op = "lower", !.to = n, !.tokens = T]
     /\ changes' = changes + 1
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
                    slotLock, admitted, cpc, hpc, pass, todo, eligible, limit, owed, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -553,6 +578,7 @@ LowerCommit ==
     /\ owed' = owed + (limit - adm.to - Cardinality(adm.tokens))
     /\ limit' = adm.to
     /\ adm' = NoAdmin
+    /\ snapx' = Stale(snapx)
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, holder, slotLock,
                    admitted, cpc, hpc, pass, todo, eligible, changes, skipped, leakAtEnd,
                    overGrant, waited, paid, orphaned, seen>>
@@ -567,6 +593,7 @@ Raise(n) ==
          /\ free' = free \union N
     /\ limit' = n
     /\ changes' = changes + 1
+    /\ snapx' = Stale(snapx)
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, holder, slotLock,
                    admitted, cpc, hpc, pass, todo, eligible, owed, adm, skipped, leakAtEnd,
                    overGrant, waited, paid, orphaned, seen>>
@@ -581,7 +608,7 @@ RemoveStart ==
     /\ adm' = [NoAdmin EXCEPT !.op = "remove", !.tokens = free,
                               !.holders = IF Variant = "removeholders" THEN HolderSlots ELSE {}]
     /\ changes' = changes + 1
-    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+    /\ UNCHANGED <<snapx, state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
                    slotLock, admitted, cpc, hpc, pass, todo, eligible, limit, owed, skipped,
                    leakAtEnd, overGrant, waited, paid, orphaned, seen>>
 
@@ -592,9 +619,66 @@ RemoveCommit ==
     /\ limit' = 0
     /\ adm' = NoAdmin
     /\ orphaned' = (orphaned \/ free \ adm.tokens # {})
+    /\ snapx' = Stale(snapx)
     /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, slotLock, admitted,
                    cpc, hpc, pass, todo, eligible, owed, changes, skipped, leakAtEnd, overGrant,
                    waited, paid, seen>>
+
+\* "snapshots"/"snapshotfree": t's holder's worker begins a REPEATABLE READ
+\* transaction, whose snapshot has the owed rows and the limit as of now.
+SnapBegin(t) ==
+    /\ SnapshotVariant /\ snapx.phase = "idle"
+    /\ state[t] = "running" /\ SlotsOf(t) # {} /\ hpc[t] = "idle" /\ ~rowLocked[t]
+    /\ snapx' = [phase |-> "open", t |-> t, owed |-> owed, limit |-> limit, stale |-> FALSE]
+    /\ UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+                   slotLock, admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm, changes,
+                   skipped, leakAtEnd, overGrant, waited, paid, orphaned, seen>>
+
+\* The rest of that transaction, in one step under t's and u's row locks: t's
+\* attempt ends, freeing its slot, then u, ready, is claimed. "snapshots":
+\* flow_fresh locked the limit's row first, so a change committed since the
+\* snapshot fails it with 40001, and otherwise the debts it sees are the
+\* committed ones. "snapshotfree": the free pays only a debt the snapshot has,
+\* and the take sees no other.
+SnapFreeTake(t, u) ==
+    LET S0 == SlotsOf(t)
+        fresh == Variant = "snapshots"
+        lim == IF fresh THEN limit ELSE snapx.limit
+        payFree == IF fresh THEN OwedFree > 0 ELSE Min(snapx.owed, OwedFree) > 0
+        owed1 == IF payFree THEN owed - 1 ELSE owed
+        free1 == IF ~payFree /\ lim > 0 THEN free \union S0 ELSE free
+        seenDebt == IF fresh THEN owed1 > 0
+                    ELSE snapx.owed - (IF payFree THEN 1 ELSE 0) > 0
+        tokens == {s \in free1 : slotLock[s] = None /\ s \notin adm.tokens}
+    IN
+    /\ snapx.phase = "open" /\ snapx.t = t /\ u # t
+    /\ state[t] = "running" /\ S0 # {} /\ hpc[t] = "idle" /\ ~rowLocked[t]
+    /\ state[u] = "ready" /\ cpc[u].phase = "idle" /\ ~rowLocked[u]
+    /\ snapx' = [snapx EXCEPT !.phase = "used"]
+    /\ IF fresh /\ snapx.stale
+       THEN UNCHANGED <<state, epoch, lost, sleeps, aborts, expired, rowLocked, free, holder,
+                       slotLock, admitted, cpc, hpc, pass, todo, eligible, limit, owed, adm,
+                       changes, skipped, leakAtEnd, overGrant, waited, paid, orphaned, seen>>
+       ELSE /\ owed' = owed1
+            /\ IF ~seenDebt /\ lim > 0 /\ tokens # {}
+               THEN \E s \in tokens :
+                      /\ free' = free1 \ {s}
+                      /\ holder' = [x \in SlotIds |-> IF x = s THEN <<u, epoch[u] + 1>>
+                                                     ELSE IF x \in S0 THEN Nobody ELSE holder[x]]
+                      /\ state' = [state EXCEPT ![t] = "done", ![u] = "running"]
+                      /\ epoch' = [epoch EXCEPT ![u] = @ + 1]
+                      /\ expired' = [expired EXCEPT ![u] = FALSE]
+                      /\ admitted' = admitted \ {u}
+                      /\ overGrant' = (overGrant \/
+                           Cardinality(HolderSlots \ S0) + Cardinality({x \in Tasks : cpc[x].phase = "took"})
+                             >= limit)
+               ELSE /\ free' = free1
+                    /\ holder' = Without(S0)
+                    /\ state' = [state EXCEPT ![t] = "done"]
+                    /\ UNCHANGED <<epoch, expired, admitted, overGrant>>
+            /\ UNCHANGED <<lost, sleeps, aborts, rowLocked, slotLock, cpc, hpc, pass, todo,
+                           eligible, limit, adm, changes, skipped, leakAtEnd, waited, paid,
+                           orphaned, seen>>
 
 \* Every task is done and nothing is in flight: only stuttering is left.
 Done == /\ \A t \in Tasks : state[t] = "done" /\ cpc[t].phase = "idle" /\ hpc[t] = "idle"
@@ -609,6 +693,7 @@ Next ==
          \/ CallSleep(t) \/ Wake(t) \/ PassVisit(t) \/ AdmitJob(t)
     \/ \E n \in 1..MaxLimit : LowerStart(n) \/ Raise(n)
     \/ PassStart \/ PassEnd \/ JobPay \/ Sweep \/ LowerCommit \/ RemoveStart \/ RemoveCommit
+    \/ \E t, u \in Tasks : SnapBegin(t) \/ SnapFreeTake(t, u)
     \/ Finished
 
 \* Holders may crash, so their calls get no fairness beyond finishing a
@@ -717,5 +802,9 @@ NeverParkedOnHeldDebt == "debtpark" \notin seen
 NeverPaidByJob == "jobpay" \notin seen
 \* An exit that had locked an owed row to pay rolled back.
 NeverPayAborted == "payabort" \notin seen
+
+\* "snapshots": the transaction's snapshot predates a lowering that committed
+\* since, which owes slots the snapshot doesn't have.
+NeverSnapshotStale == ~(snapx.phase = "open" /\ snapx.stale /\ snapx.owed < owed)
 
 =============================================================================

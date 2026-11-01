@@ -88,6 +88,13 @@ export interface MigrateOptions {
   /** Load the bundle and list the plan in a transaction that is rolled back. */
   readonly dryRun?: boolean;
   /**
+   * The install files this client carries, their texts in order (every file of sql/ripresa, by
+   * name): on `3F000` at call 1, nothing is installed, so the client installs them as the owner in
+   * one transaction, which records the bundle's base migration, and starts again at call 1. A dry
+   * run never installs. Without them, `3F000` stops the run.
+   */
+  readonly install?: readonly string[];
+  /**
    * The deadline of the whole lock acquisition, on a monotonic clock: every `held` retry, the
    * own-login takeover's wait for the old session to end, and the calls after it. Default 60 s.
    */
@@ -196,6 +203,33 @@ async function machinery(client: pg.Client): Promise<number> {
 }
 
 /**
+ * Call 1 (contract, "The loop"). On `3F000`, a client that carries the install files installs
+ * them, as the owner, in one transaction, which records the bundle's base migration, and starts
+ * again at call 1; a dry run, which writes nothing, says what a run would do instead.
+ */
+async function machineryOrInstall(client: pg.Client, options: MigrateOptions, log: (line: string) => void): Promise<number> {
+  try {
+    return await machinery(client);
+  } catch (error) {
+    if (!(error instanceof MigrationError) || error.code !== '3F000' || options.install === undefined) throw error;
+    if (options.dryRun) throw new MigrationError(`${error.message}; a run would install it from the files this client carries`, error.code);
+    const files = options.install;
+    await call('the install', async () => {
+      await client.query('begin');
+      try {
+        for (const text of files) await client.query(text);
+        await client.query('commit');
+      } catch (failure) {
+        await client.query('rollback').catch(() => {});
+        throw failure;
+      }
+    });
+    log('installed the engine, which recorded the bundle\'s base migration');
+    return machinery(client);
+  }
+}
+
+/**
  * Ends a session of this client's own login role that holds the lock with its role set to the
  * owner: only a role with the login role's privileges may end it, so as the login role (SET ROLE
  * NONE), and only while that pid is still a session of it; then sets the role back.
@@ -206,9 +240,10 @@ async function endOwnSession(client: pg.Client, pid: number, deadline: number, o
     options.sessionAlive ?? (async (c: pg.Client, p: number): Promise<boolean> => (await c.query('select 1 from pg_stat_activity where pid = $1', [p])).rows.length > 0);
   await client.query('set role none');
   try {
-    // Its answer, false or a warning included, proves nothing: the session is gone only once
+    // Without a timeout, which would wait for the session on the server whatever the deadline: its
+    // answer, false or a warning included, proves nothing, and the session is gone only once
     // pg_stat_activity no longer shows it, looked for every 50 ms until the acquisition's deadline.
-    await client.query('select pg_terminate_backend(a.pid, 5000) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]);
+    await client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]);
     while (await alive(client, pid)) {
       if (monotonic() >= deadline) {
         throw new MigrationError(`session ${pid}, which holds the migration lock, didn't end before the lock's deadline`, '55P03');
@@ -424,7 +459,7 @@ async function run(client: pg.Client, options: MigrateOptions, owned: boolean, s
   // engine's calls are designed at READ COMMITTED, which the session runs at (STATUS.md's decision).
   await client.query("set client_connection_check_interval = '1s'");
   await client.query("set default_transaction_isolation = 'read committed'");
-  log(`machinery ${await machinery(client)}`);
+  log(`machinery ${await machineryOrInstall(client, options, log)}`);
   await hook('lock', client);
   state.asked = true;
   await call('migrate_lock', () => takeLock(client, options, log));
