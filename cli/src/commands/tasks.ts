@@ -30,7 +30,8 @@ export const tasksFind: CommandSpec<Ctx> = {
   details: [
     'Without --queue, each queue\'s reservation is looked up in turn, up to 5,000 queues a call, which then prints a cursor',
     'to go on from. A task retention deleted shows as such while its key stays reserved. Exit 6 when no task holds the key',
-    '(in every queue probed). Needs the observer or administrator role, as tasks show does.',
+          '(in every queue probed). Needs a login with the producer role: a key is the application\'s, and confirming a guessed',
+      'one is a producer\'s read, as enqueueing with it already is, not an operator\'s (docs/cli.md).',
   ].join('\n'),
   async run(ctx) {
     const key = ctx.str('key');
@@ -41,8 +42,18 @@ export const tasksFind: CommandSpec<Ctx> = {
     if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `ripresa tasks find`', 'pass the cursor the previous run printed, unchanged');
     if (after !== null && queue !== undefined) throw usage('--after goes on probing queues, and --queue names one: give one of them');
     const db = await ctx.db();
-    const page = (await db.one<{ page: { tasks: Found[]; probed: number; next: string | null } }>(
-      'select ripresa_v1.find_tasks_by_key($1, $2, $3) as page', [key, queue ?? null, after])).page;
+    let page: { tasks: Found[]; probed: number; next: string | null };
+    try {
+      page = (await db.one<{ page: typeof page }>('select ripresa_v1.find_tasks_by_key($1, $2, $3) as page', [key, queue ?? null, after])).page;
+    } catch (err) {
+      // 42501, the same for any key (CLI Astra review 3, B5): the lookup is the producer's alone.
+      if (err instanceof CliError && err.kind === 'permission') {
+        throw new CliError('permission', `tasks find needs a login with the producer role, which ${db.target.role} doesn't have: ${err.message}`,
+          `log in as a role mapped to the producer role (as the engine's owner: select * from ripresa_v1.configure_grants('{"producer": ["${db.target.role}"]}')): ` +
+          'a key is the application\'s, and confirming a guessed one names its task, which only an enqueue already allows; operators look tasks up by id (tasks show) or list them (tasks list)');
+      }
+      throw err;
+    }
     const next = page.next === null ? null : encodeCursor(page.next);
     const where = queue !== undefined ? ` in queue ${queue}` : ` in the ${int(page.probed)} queue(s) probed`;
     if (page.tasks.length === 0 && next === null) throw new CliError('not_found', `no task holds that key${where}`, KEY_FIX);

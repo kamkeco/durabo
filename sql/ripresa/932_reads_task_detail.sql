@@ -88,7 +88,8 @@ $$;
 -- half the budget's queues and says where to go on. The key is never returned, and errors name
 -- only the field (the value profile's rule). Returns {"tasks": [{"queue", "task_id",
 -- "reserved_until", "task"}], "probed": queues looked in, "next": the last queue probed when more
--- remain, else null}.
+-- remain, else null}. A producer's read alone (960_roles.sql; CLI Astra review 3, B5): it confirms a
+-- guessed key, which the producer's enqueue already does.
 create function ripresa_v1.find_tasks_by_key(p_key text, p_queue text default null, p_after text default null)
 returns jsonb
 language plpgsql stable security definer

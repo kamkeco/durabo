@@ -103,7 +103,10 @@ from (values
   ('observer,administrator', 'task_counts(text,integer)'),
   ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer)'),
   ('observer,administrator', 'task_detail(uuid)'),
-  ('observer,administrator', 'find_tasks_by_key(text,text,text)'),
+  -- The lookup by idempotency key is the application's read (CLI Astra review 3, B5): it confirms a
+  -- guessed business key and names its task, which only a producer's enqueue already admits
+  -- (docs/security/threat-model.md, T26); no operator role gets it.
+  ('producer', 'find_tasks_by_key(text,text,text)'),
   ('observer,administrator', 'list_queues(text,integer,integer)'),
   ('observer,administrator', 'queue(text)'),
   ('observer,administrator', 'list_workers(boolean,integer,jsonb,integer)'),

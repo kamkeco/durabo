@@ -78,7 +78,8 @@ const MATRIX: Record<string, Role[]> = {
   'task_counts(text,integer)': ['observer', 'administrator'],
   'list_tasks(text,text,text,jsonb,integer)': ['observer', 'administrator'],
   'task_detail(uuid)': ['observer', 'administrator'],
-  'find_tasks_by_key(text,text,text)': ['observer', 'administrator'],
+  // A guessed key's task is the application's to learn, as its enqueue already lets it (CLI Astra review 3, B5).
+  'find_tasks_by_key(text,text,text)': ['producer'],
   'list_queues(text,integer,integer)': ['observer', 'administrator'],
   'queue(text)': ['observer', 'administrator'],
   'list_workers(boolean,integer,jsonb,integer)': ['observer', 'administrator'],

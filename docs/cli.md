@@ -135,9 +135,10 @@ the CLI adds `-c default_transaction_isolation=read\ committed -c client_encodin
 startup options, after the URL's own `options` (or `PGOPTIONS`), so it wins over them. Engine calls are designed for READ COMMITTED, and
 `put_queue` refuses changes to per-key settings at REPEATABLE READ and SERIALIZABLE (25000).
 
-Reads need a role mapped to **observer** or **administrator**; `tasks cancel`, `tasks resume`,
-`schedules pause` and `schedules resume` need **administrator** (contract, "Roles, privileges and
-audit (E20)"). Map a login role, as the engine's owner:
+Reads need a role mapped to **observer** or **administrator**, but `tasks find`, which needs
+**producer** (below); `tasks cancel`, `tasks resume`, `schedules pause` and `schedules resume` need
+**administrator** (contract, "Roles, privileges and audit (E20)"). Map a login role, as the
+engine's owner:
 
 ```sql
 select * from ripresa_v1.configure_grants('{"observer": ["ops_viewer"], "administrator": ["ops_admin"]}');
@@ -331,8 +332,15 @@ each queue's in name order, up to 5,000 queues a call, after which it prints a c
 retention` while its key stays reserved, until `RESERVED UNTIL`. The key goes to the engine as a
 bound parameter and is never shown back: not in the output, a cursor or an error (the shell's
 history and the process list are the operator's). Exit 6 when no task holds it in what was probed.
-Needs observer or administrator, as `tasks show` does. JSON: `{"tasks": [{"queue", "task_id",
-"reserved_until", "task"}], "probed", "next"}`.
+JSON: `{"tasks": [{"queue", "task_id", "reserved_until", "task"}], "probed", "next"}`.
+
+**It needs a login with the producer role** (CLI Astra review 3, B5); any other exits 5, saying so,
+with the same error whether or not a task holds the key. Applications build idempotency keys from
+business identifiers (`invoice-2026-patient-4711`), so a lookup that confirms a guessed key and names
+its task discloses data, not an id. A producer can already do that: enqueueing with a key tells it
+whether the key was taken, and which task holds it (docs/security/threat-model.md, T26). An observer
+or an administrator sees a task's key only through that task (`tasks show`), never by testing a
+guess, so neither gets the lookup: operators find tasks by id or by listing them (`tasks list`).
 
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
@@ -505,7 +513,7 @@ them; an operator runs what the CLI carries, with the default back-off).
 ## The read functions
 
 The CLI and the UI read through these `ripresa_v1` functions (sql/ripresa/930 to 940), granted to
-observer and administrator, `role_map` to every role. Every one is SECURITY DEFINER with the fixed
+observer and administrator, but `find_tasks_by_key` to producer alone and `role_map` to every role. Every one is SECURITY DEFINER with the fixed
 search_path; every one but `role_map`, which reads only the role map and the catalogs, keeps to its
 indexes whatever the statistics say (sequential scans, bitmap scans, sorts and incremental sorts
 off) and reads at most 10,000 index entries a call; e2e/tests/cli/plans.e2e.ts
