@@ -413,7 +413,8 @@ takes, applies them and publishes; a default read reads the published cut alone.
    seal is passed over; it commits later, the next seal sees it, and that round folds it.
 3. *Apply.* Batches take the queues and routing keys with pending rows, in key order, and write
    each one new cut row of generation `r`: its newest earlier cut row plus the pending sums (per
-   routing key, the six gauges; per queue, the transitions and the histograms). They delete those
+   routing key, its six gauges; per queue, its six gauges summed over its keys, its transitions
+   and its histograms). They delete those
    pending rows and the key's cut rows older than its newest published one. A cut row is written
    once and never updated.
 4. *Publish.* With the last apply batch, the round inserts `(gen = r, as_of = the seal's time,
@@ -465,9 +466,9 @@ every exact-now read of the prototype.
 | Part | Reads | Bounded by |
 |---|---|---|
 | the published generation | the newest `metric_published` row: one entry | constant |
-| cut rows | per queue in scope one probe of `metric_queue_cut`; per routing key in scope one probe of `metric_key_cut` (keys from `metric_key_dir`) | queues + routing keys, one live entry each, whatever is pinned |
+| cut rows | per queue in scope one probe of `metric_queue_cut`, whose row carries the queue's six gauges as well as its transitions and histograms, so `ripresa_tasks` needs no per-key row; per routing key only where a sample needs one (the oldest-ready probes below; E11's per-key read) | queues, one live entry each, whatever is pinned; per-key probes as below |
 | with `p_fresh` only | the newest cut row of any generation per key; the open round's pending rows; deltas with `low ≤ id < low + K` | at most `K` delta entries and `4K` pending entries; else "can't answer" |
-| the oldest ready task | one probe of `tasks_ready` per routing key whose `ready` gauge is positive | routing keys with work |
+| the oldest ready task | per queue, its routing keys in directory order (`metric_key_dir`, one probe of `metric_key_cut` each) and, for each whose published `ready` is positive, one probe of `tasks_ready`; at most 1,000 keys a queue | routing keys with work, to 1,000 a queue; past it the age is a lower bound |
 | queues, live workers | `ripresa.queues`; `workers_seen` from now less 30 s | queues; live workers |
 | notification queue | `pg_notification_queue_usage()` | constant |
 | `tick` lag | `maintenance_lag()`'s probes (Part 3.2) | its own bounds: index heads, the running set to half the budget |
@@ -506,8 +507,11 @@ both at 1M pending and 10M finished, and E16 certifies the 5 ms.
   cut: it grows when `tick` stops folding, which `ripresa_tick_lag_seconds` shows too, or while a
   long write transaction holds `low` back.
 - The oldest ready task's age: the oldest head of claim order over the queue's routing keys. Exact
-  when a routing key's ready tasks share a priority; with mixed priorities a lower bound (a task
-  behind a higher-priority head may be older).
+  when a routing key's ready tasks share a priority and the queue has at most 1,000 routing keys;
+  with mixed priorities or more keys a lower bound (a task behind a higher-priority head, or of a
+  key past the cap, may be older). Routing keys are a parameter of the envelope (Astra): the
+  one-queue read stays flat as other queues' keys grow, but a queue's own keys cost a probe each
+  for this sample, which the cap bounds.
 - Live workers: exact (workers seen within 30 s; their registrations are bounded by the fleet).
 - `tick` lag per job: `maintenance_lag()`'s answer, with its `capped`.
 
@@ -542,32 +546,47 @@ SDK's histograms use the same boundaries, so the two can be read on one dashboar
 ### 2.4 The demand read for autoscalers
 
 **Decision: `ripresa_v1.demand(p_queue text, p_cap int default 10000)` returns one row
-`(ready bigint, running bigint, oldest_ready_age_ms bigint, exact boolean)` for one queue,** for
-observers. KEDA's PostgreSQL scaler runs a query that returns one number and divides it by
-`targetQueryValue` to get replicas; `activationTargetQueryValue` decides scaling from zero. So:
+`(ready bigint, running bigint, due bigint, oldest_ready_age_ms bigint, exact boolean, as_of
+timestamptz)` for one queue,** for observers. KEDA's PostgreSQL scaler runs a query that returns one
+number and divides it by `targetQueryValue` to get replicas; `activationTargetQueryValue` decides
+scaling from zero. So:
 
 ```yaml
 triggers:
   - type: postgresql
     metadata:
-      query: "select ready + running from ripresa_v1.demand('orders')"
+      query: "select ready + running + due from ripresa_v1.demand('orders')"
       targetQueryValue: "16"            # the worker's concurrency
-      activationTargetQueryValue: "0"   # any ready task wakes a scaled-to-zero deployment
+      activationTargetQueryValue: "0"   # any ready or due task wakes a scaled-to-zero deployment
     authenticationRef: { name: ripresa-observer }
 ```
 
-- `ready` and `running` come from the counters as of the last drained fold while that fold is
-  less than 10 s old. When it is older, which happens when no worker runs `tick` (a deployment scaled
-  to zero while producers enqueue), `ready` is counted through `tasks_ready` up to `p_cap` (exact
-  below it, `p_cap` with `exact` false at it) and `running` through the running set, which worker
-  concurrency bounds. Either way the read is
-  bounded, and the case that matters most, waking from zero, is the one where the counters can be
-  stale.
+- `ready` and `running` come from the published cut while it is less than 10 s old. When it is
+  older, which happens when no worker runs `tick` (a deployment scaled to zero while producers
+  enqueue), `ready` is counted through `tasks_ready` up to `p_cap` and `running` through the
+  running set, which worker concurrency bounds.
+- **`due` is the work no worker has promoted yet** (round 1's S4): `scheduled` tasks of the queue
+  whose `run_at` has passed (delays, retries, sleeps) and waiting tasks whose wait timed out. A
+  scaled-to-zero deployment has no `tick` to promote them, so without `due` a task delayed by a
+  second stays `scheduled` forever and nothing wakes a worker (Astra). It is counted along
+  `tasks_scheduled` and `waits_deadline` from their heads, whose order is due order, so the walk
+  visits only due entries and stops at the first not yet due, or at `p_cap` entries in all (each
+  checked for its queue). With workers running, `tick` keeps these heads near empty; at zero, they
+  hold what came due since the last `tick`. No separate tick service is needed to wake a worker:
+  the first worker's `tick` promotes them.
+- **`exact` and `as_of`:** `exact` is true when every count is the true count as of `as_of` and no
+  walk reached its cap. `as_of` is the published cut's seal time when `ready` and `running` come
+  from it (`due`, a walk, is then exact as of the read's snapshot, at most 10 s later), else the
+  read's own snapshot time. A capped count returns what it counted, a lower bound, with `exact`
+  false: enough to wake and to scale up.
+- Either way the read is bounded, and the case that matters most, waking from zero, is the one
+  where the cut can be stale.
 - Demand is ready plus running, not the ready backlog alone: a deployment sized on the backlog
   shrinks while its tasks still run, and its workers then drain them under `shutdown_grace`.
 - `oldest_ready_age_ms` is 2.2's lower bound, for scaling on latency (KEDA's `metricType: Value`).
-- The cost is `metrics()` for one queue, or the capped count: at most `p_cap` index entries. KEDA
-  queries once a polling interval per scaled object (30 s by default).
+- The cost is `metrics()`'s default read for one queue and the `due` walks, or the capped counts:
+  at most `p_cap` index entries each. KEDA queries once a polling interval per scaled object (30 s
+  by default).
 
 Alternatives: `metrics()` filtered in the query works, but it can't fall back from stale counters,
 and an autoscaler shouldn't parse rows; a per-queue view can't take the cap.
@@ -739,7 +758,7 @@ the policy's deprecation rule says for metrics and spans (2.8).
 | a sleep | `sleep {name}` | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.sleep.wake_at` |
 | `receive`, `wait_tasks` | `receive {name}`, `wait {name}` | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.wait.mode`, `ripresa.wait.children`, `ripresa.wait.deadline_at`; on the replay that answers it, `ripresa.wait.outcome` (`message`, `children`, `timeout`, `cancelled`) |
 | a transactional step | `transaction {name}` | INTERNAL | the attempt; the application's own database spans nest inside | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.transaction.isolation`, `ripresa.transaction.outcome` (`committed`, `rolled_back`, `reconciled`) |
-| a durable `send` (E06) | `send {name}` | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed` |
+| a durable `send` (E06) | `message {name}` (never `send`, which names an enqueue to a queue) | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed` |
 
 The common attributes on every span: `messaging.system = "ripresa"`, `messaging.destination.name`
 (the queue), `ripresa.task.id`, `ripresa.task.name`, `ripresa.task.version`; the two messaging spans
@@ -747,15 +766,31 @@ add `messaging.operation.type` and `messaging.operation.name` (`send`, `process`
 a task's name are code identifiers, bounded by the application, so they may name spans; a wait's
 topic can carry business identifiers, so it is an attribute (`ripresa.wait.topic`), never a name.
 
-- **Batches.** `enqueue_many` makes one `send` span for the batch, with
-  `messaging.batch.message_count`, and every task of it carries that span's context; the
-  conventions' per-message `create` spans would add a span per task to the producer's trace.
+- **Batches.** `enqueue_many` makes one span for the batch, with `messaging.batch.message_count`,
+  and every task of it carries that span's context; the conventions' per-message `create` spans
+  would add a span per task to the producer's trace. A batch's tasks may differ in queue, name and
+  version, so the span is named `send {queue}` only when all share one queue, else `send` (the
+  conventions' name without a destination); it carries `messaging.destination.name`,
+  `ripresa.task.name` and `ripresa.task.version` only when all its tasks share each value, and
+  never a task id (`messaging.message.id`): each task's id is on its own attempts' spans, which are
+  this span's children through the task's headers. `ripresa.enqueue.outcome` counts are
+  `ripresa.enqueue.created` and `ripresa.enqueue.existing`.
 - **Trace context in headers.** The producer writes the W3C headers `traceparent` and `tracestate`
   (the names W3C defines; they don't start with `ripresa-`, so producers may set them) from the
-  current context, unless the caller set them itself. Ripresa uses W3C's propagator itself, not the
-  global one, so a TypeScript producer and a Python worker agree whatever else an application
-  configures; `tracestate` is cut to 512 characters by W3C's rules, and `baggage` isn't carried
-  (it often holds user data). An invalid `traceparent` is ignored: the attempt starts a root.
+  current context, unless the caller set them itself (then the caller's are kept, as given).
+  Ripresa uses W3C's propagator itself, not the global one, so a TypeScript producer and a Python
+  worker agree whatever else an application configures; `baggage` isn't carried (it often holds
+  user data). An invalid `traceparent` is ignored: the attempt starts a root.
+- **Trace context never fails an enqueue and is never cut** (round 1's S3, decided). The engine
+  refuses headers over 16,384 bytes as JSON text (`22023`). When the caller's headers plus
+  `traceparent` and `tracestate` would exceed it, the SDK drops `tracestate` whole, then
+  `traceparent` too if still needed; it never truncates either (a cut `tracestate` member is an
+  invalid one), never touches the caller's headers, logs a warning on `ripresa.client` (the task's
+  queue and name, the sizes, which header it dropped) and counts it in
+  `ripresa.client.trace_context.dropped`. Headers already over the limit are the caller's error,
+  refused by the engine as today. The SDK measures the size as the engine does (the JSON text of
+  the headers object, `octet_length(headers::text)`), so a near-limit case is decided the same way
+  on both sides.
 - **Between attempts.** Every attempt is a child of the producer's span, so one task's attempts are
   siblings in one trace, ordered by time and numbered by `ripresa.task.epoch`. A span link from
   attempt N+1 to attempt N needs attempt N's span context, which only its worker knew: carrying it
@@ -791,6 +826,7 @@ the API's advisory `explicit_bucket_boundaries_advisory`:
 | `ripresa.worker.slots.used`, `ripresa.worker.slots.limit` | up-down counter and gauge, `{slot}` | `ripresa.worker.id` |
 | `ripresa.worker.ready` | gauge, `1` | `ripresa.worker.id` (1 when `health().ready`) |
 | `ripresa.tick.duration` | histogram, `s` | `ripresa.worker.id` |
+| `ripresa.client.trace_context.dropped` | counter, `{header}` | `ripresa.header` (`tracestate`, `traceparent`) |
 
 Claim latency is `ripresa.client.operation.duration{ripresa.operation=claim}`. Step names stay out of
 metric attributes (traces have them), so a metric's series are bounded by task names and kinds.
@@ -805,16 +841,23 @@ trace and span ids when a span is active; the messages and the redaction stay as
 | `ripresa_task_id`, `ripresa_epoch` | every record of an attempt (all of `Lease.log`'s) | the task id; the attempt's epoch |
 | `ripresa_queue`, `ripresa_task`, `ripresa_version` | the same | the routing key |
 | `ripresa_worker_id` | every record of a worker, attempts' included | the worker's id |
-| `otelTraceID`, `otelSpanID`, `otelTraceSampled` | every record logged while a recording span is current | the ids in hex, as OpenTelemetry's logging instrumentation names them, so formatters written for it work unchanged |
+| `otelTraceID`, `otelSpanID`, `otelTraceSampled` | every record of a Ripresa logger, when the record doesn't have them already | the current span context's ids in hex and its sampled flag, as OpenTelemetry's logging instrumentation names them, so formatters written for it work unchanged; a valid context that isn't recording (sampled out here, or the parent's only) still gives its ids, with `otelTraceSampled` false, so the record joins the trace an upstream service did sample; without a valid context, `"0"`, `"0"`, `False`, as that instrumentation writes, so a format string naming them never fails |
 
 What changes in today's records: the task id and epoch, now only in the message text ("task %s
 failed on attempt %d"), become attributes too, so a JSON formatter or a collector can index them;
 worker-level records (claims, ticks, the listener, stopping) gain the worker id; records about
 several attempts (`Lease.log_all`, a renewal batch's) carry `ripresa_worker_id` only. Ripresa's
 attributes are passed as `extra` on its own loggers, under names nothing else uses; the `otel*`
-attributes are set by a filter on the `ripresa` logger only when the record lacks them, because
-`logging` raises `KeyError` when `extra` names an attribute a record factory (OpenTelemetry's
-logging instrumentation installs one) has already set. `ripresa.enable_logging(json=True)` adds a
+attributes are set where every record passes (round 1's S1): a filter on each logger that emits
+(`ripresa.worker`, `ripresa.client`, `ripresa.listener`, `ripresa.migrate`, and any the SDK adds),
+since `logging` runs a logger's filters only for records created on that logger, never for those
+propagated from its children, so a filter on `ripresa` alone missed every child's record (Astra).
+The filter sets each attribute only when the record lacks it, so values from OpenTelemetry's own
+record factory, when its logging instrumentation is installed, are kept; the `otel*` names are never
+passed as `extra`, because `logging` raises `KeyError` when `extra` names an attribute a record
+factory has already set (the `ripresa_*` names, which no factory sets, stay `extra`). A chained
+record factory was the alternative; it is process-wide and its order against OpenTelemetry's
+depends on who installs last. `ripresa.enable_logging(json=True)` adds a
 stderr handler writing one JSON object a line with these fields, for deployments without a log
 library. Redaction is unchanged: the new fields hold identifiers only, and `debug_values` still
 governs exactly what it governs today (a database error's DETAIL, HINT, CONTEXT and statement, a
@@ -913,6 +956,30 @@ for any label added later.
   pending and 100,000 finished tasks as with none, and with 1M and 10M under `RIPRESA_E2E_HEAVY=1`;
   its plan reaches every growing table through an index (the operator reads' plan guard). Timing is
   never asserted in the suite (rules); the 5 ms target is the bench's (below).
+- *One queue's read doesn't grow with the others* (S5): `metrics(p_queue)`, `demand(p_queue)` and
+  the edges', latencies' and queues' reads go through static branches, one for one queue with an
+  equality index condition and one for all, never `p_queue is null or queue = p_queue`; the test adds
+  10,000 and then 100,000 routing keys of other queues and asserts that a one-queue read's buffers
+  grow by at most one per probe per index level (the prototype: 24, 35 and 46 buffers for a queue of
+  10 keys at 0, 10,000 and 100,000 other keys, `/tmp/e18r2/probe_s5.py`, against round 1's
+  optional predicate, a sequential scan of 86 buffers at 10,000 rows that grows with every one), and
+  that its plan has an index condition on `queue` (no filter on it).
+- *Logs* (S1, `sdk-python/logs.e2e.ts`): a handler on `ripresa` receives a record logged on
+  `ripresa.worker`, and on each other emitting logger, with the ids of the current span; again with
+  OpenTelemetry's logging instrumentation installed (its factory's values kept, no `KeyError`);
+  a record that already has `otelTraceID` keeps it; a valid non-recording span context gives its ids
+  with `otelTraceSampled` false; no span gives `"0"`.
+- *Trace headers near the limit* (S3, `sdk-python/otel.e2e.ts`): caller headers that leave room for
+  both W3C headers keep both; room for `traceparent` only drops `tracestate` whole; room for neither
+  drops both; each enqueue succeeds, the caller's headers arrive unchanged, the warning is logged
+  and `ripresa.client.trace_context.dropped` counts it; a caller's own matching `traceparent` is
+  kept as given; an invalid current context injects nothing; headers over the limit on their own are
+  refused by the engine as today. A batch of two queues makes one `send` span without
+  `messaging.destination.name`.
+- *Waking from zero* (S4, `metrics/demand.e2e.ts`): with no worker and no `tick`, a task delayed by
+  a second, a retry and a sleep whose time has passed, and a wait that timed out, each make `due`
+  1 after `fake_now` moves past them, with `exact` true; `p_cap` entries due make it `p_cap` with
+  `exact` false; a running worker's `tick` brings `due` back to 0.
 - *`explain` per state* (`metrics/explain.e2e.ts`): one test per reason of 2.5's table, each built
   through the API and the clock fixture (an overdue sleep without `tick`; a lease past its expiry; a
   worker registered for version 1 and a task of version 2; a held task behind a full key and behind
@@ -1182,6 +1249,7 @@ from the lock table.
 | `bench_r2.py` | :55442, bench lock | the hot path's buffers, `main`, round 1, round 2 (3.1, `bench_r2.json`) |
 | `probe_b1.py` | :55440, `e18r2_b1` | Astra's B1 cases and a randomized check of events against `attempts` (3.1) |
 | `probe_b3.py` | :55440, `e18r2_b3` | the reads under a pinned dead prefix and a long write transaction (3.2) |
+| `probe_s5.py` | :55440, `e18r2_s5` | a one-queue read at 0, 10,000 and 100,000 other queues' keys: 24, 35, 46 buffers (2.9) |
 | `probe_b2.py` | :55440, `e18r2_b2` | two REPEATABLE READ repairs without the witness (gauge 2 for 1 task) and with it (`40001`, sequential and overlapping; gauge 1), a repair racing a writer and a round (2 for 2), `25000` at READ COMMITTED (2.1) |
 
 ## Part 4: open questions for the coordinator
