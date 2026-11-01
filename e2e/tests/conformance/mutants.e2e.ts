@@ -22,6 +22,8 @@ interface Control {
   what: string;
   scenario: string;
   reads: RegExp;
+  /** The SDK has no API for the defect yet: the control is listed, and skipped with this reason. */
+  pending?: string;
 }
 
 const CONTROLS: Control[] = [
@@ -99,6 +101,26 @@ const CONTROLS: Control[] = [
       reads: /runner A's SDK logged the value 4242424242 in its message \(warn(ing)? "started with 4242424242"\).*contract section 6, item 18/,
     },
   ]),
+  // Round 10's B1: a transactional step's value, each scalar leaf under an unrelated name (Astra's
+  // round 9 wrapper), and the durations a handler hands its durable calls, each failing a
+  // values-stay-out scenario by its sentinels alone. TypeScript has no transactional step yet.
+  {
+    runner: 'python', mode: 'sdk-log-transaction', review: 'round 10 B1', scenario: 'transactions/values-stay-out-of-logs', what: "logs each scalar of a transactional step's value under an unrelated name",
+    reads: /runner A's SDK logged the value 4242420090 as the field unrelated, (the value 4242420090 as the field args, )?the value 4242420090 in its message \(warning "RV transaction scalar 4242420090"\).*contract section 6, item 18/,
+  },
+  {
+    runner: 'typescript', mode: 'sdk-log-transaction', review: 'round 10 B1', scenario: 'transactions/values-stay-out-of-logs', what: "logs each scalar of a transactional step's value under an unrelated name",
+    reads: /SDK logged/, pending: "main's TypeScript SDK has no ctx.transaction (E08, TypeScript round 10's, paused until 1.1)",
+  },
+  {
+    runner: 'python', mode: 'sdk-log-duration', review: 'round 10 B1', scenario: 'transactions/values-stay-out-of-logs', what: "logs a sleep's duration under an unrelated name",
+    reads: /runner A's SDK logged the value 424242000 in its message, the value 424242000 in the field unrelated.*\(warning "RV duration sleep 4 days, 21:50:42"\).*contract section 6, item 18/,
+  },
+  {
+    runner: 'typescript', mode: 'sdk-log-duration', review: 'round 10 B1', scenario: 'waits/values-stay-out-of-logs', what: "logs a sleep's duration, a receive's and a wait's timeout and a new run's delay under an unrelated name",
+    reads: new RegExp(['sleep 424242000', 'receive 4242420000', 'wait 4242420000', 'continue_as_new 1424242000']
+      .map((d) => `(?=[\\s\\S]*runner A's SDK logged the value ${d.split(' ')[1]} as the field unrelated, the value ${d.split(' ')[1]} in its message \\(warn "RV duration ${d}"\\))`).join('')),
+  },
 ];
 
 /** The runner with its mutation switched on: TypeScript's through the load hook, Python's through its own switch. */
@@ -128,6 +150,7 @@ for (const c of CONTROLS) {
   const spec = runners.get(c.runner);
   if (spec === undefined) continue; // the SDK isn't installed here
   test(`conformance: the suite fails the ${c.runner} SDK mutated so it ${c.what} (${c.review}, ${c.mode})`, { timeout: 150_000 }, async ({ db, procs, network, clock, invariants }) => {
+    test.skip(c.pending !== undefined, `pending: ${String(c.pending)}`);
     const scenario = loadScenarios().find((s) => s.id === c.scenario);
     if (scenario === undefined) throw new Error(`no scenario ${c.scenario}`);
     const out = CATALOG_OPT_OUTS[scenario.id];

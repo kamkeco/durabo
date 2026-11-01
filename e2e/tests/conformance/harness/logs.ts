@@ -23,7 +23,11 @@
 //   general scenario's scalars are found by name and value only;
 // - a sentinel number, one whose digits hold SECRET_DIGITS, by its value alone: a field equal to it,
 //   wherever it is, or its text as a token anywhere (`RV total 4242424242`). The values-stay-out
-//   scenarios hand the SDK sentinels only (scenario-format.md, "The leak marker"; coverage.e2e.ts).
+//   scenarios hand the SDK sentinels only (scenario-format.md, "The leak marker"; coverage.e2e.ts);
+// - a duration handed to a durable call (round 10's B1: a sleep's, a receive's or a wait's timeout,
+//   a new run's delay) is a scalar like any other, found in milliseconds, in seconds (Python's API
+//   takes seconds) and as Python prints the timedelta its runner passes (`4 days, 21:50:42`,
+//   `datetime.timedelta(days=4, seconds=78642)`).
 
 import { canonical, canonicalNumber, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import { untag } from './play.ts';
@@ -81,13 +85,21 @@ export interface HandedValue {
   value: Json;
   names: string[];
   whole: string[];
+  /** Milliseconds a duration API takes: also found in seconds and as Python's timedelta prints. */
+  duration?: true;
 }
 
 /** Every value the scenario hands an SDK: payloads, step values, results, messages, and the values the script stores behind it. */
 export function scenarioValues(scenario: Scenario): HandedValue[] {
   const out: HandedValue[] = [];
-  const add = (value: Json, names: ReadonlyArray<Json | undefined>, whole: readonly string[] = []): void => {
-    out.push({ value, names: names.filter((n): n is string => typeof n === 'string' && n !== ''), whole: [...whole] });
+  const add = (value: Json, names: ReadonlyArray<Json | undefined>, whole: readonly string[] = [], duration = false): void => {
+    out.push({ value, names: names.filter((n): n is string => typeof n === 'string' && n !== ''), whole: [...whole], ...(duration ? { duration: true as const } : {}) });
+  };
+  // A durable call's duration (round 10's B1): a number of milliseconds; NaN and the infinities, which
+  // a log can't quote recognizably, aren't looked for.
+  const duration = (ms: Json | undefined, whole: readonly string[]): void => {
+    const plain = ms === undefined ? undefined : plainValue(ms);
+    if (plain instanceof Num) add(plain, [], whole, true);
   };
   for (const t of Object.values(scenario.tasks)) add(plainValue(t.payload), ['payload'], ['input']);
   const instruction = (ins: Json): void => {
@@ -97,6 +109,8 @@ export function scenarioValues(scenario: Scenario): HandedValue[] {
     if (ins.result !== undefined) add(plainValue(ins.result), ['result'], ['value', 'output']);
     if (ins.writes !== undefined) add(plainValue(ins.writes), [name, 'writes'], ['value']); // a transactional step's own write
     if (ins.payload !== undefined) add(plainValue(ins.payload), [name, 'payload', ins.op === 'send' ? 'message' : undefined], ['input']); // spawn, send, continue_as_new
+    if (ins.op === 'sleep' || ins.op === 'continue_as_new') duration(ins.delay_ms, ['delay', 'delay_ms', 'duration']);
+    if (ins.op === 'receive' || ins.op === 'wait') duration(ins.timeout_ms, ['timeout', 'timeout_ms']);
     if (Array.isArray(ins.steps)) ins.steps.forEach(instruction);
   };
   for (const list of Object.values(scenario.handlers)) list.forEach(instruction);
@@ -121,6 +135,8 @@ interface Scalar {
   value: null | boolean | string | Num;
   names: string[][];
   texts: string[];
+  /** The keys a logged scalar equal to it has (loggedKeys): its own, and a duration's in seconds. */
+  keys: string[];
   /** A number whose digits hold SECRET_DIGITS: found by its value alone. */
   sentinel: boolean;
   shown: string;
@@ -150,6 +166,29 @@ function scalarTexts(v: Scalar['value']): string[] {
   const x = Number(v.text);
   if (Number.isFinite(x)) out.add(String(x)).add(/[.eE]/.test(v.text) ? pythonFloat(x) : v.text);
   return [...out];
+}
+
+/**
+ * A duration in milliseconds as an SDK may hold it: in seconds (Python's API takes seconds), and as
+ * Python prints the timedelta its runner passes for a whole number of milliseconds (str and repr).
+ */
+function durationForms(ms: Num): { texts: string[]; keys: string[] } {
+  const x = Number(ms.text);
+  if (!Number.isFinite(x)) return { texts: [], keys: [] };
+  const seconds = x / 1000;
+  const texts = new Set([String(seconds), pythonFloat(seconds)]);
+  if (Number.isSafeInteger(x) && x >= 0) {
+    const days = Math.floor(x / 86_400_000);
+    const rest = x - days * 86_400_000;
+    const secs = Math.floor(rest / 1000);
+    const micro = (rest % 1000) * 1000;
+    const two = (n: number): string => String(n).padStart(2, '0');
+    const clock = `${Math.floor(secs / 3600)}:${two(Math.floor(secs / 60) % 60)}:${two(secs % 60)}${micro > 0 ? `.${String(micro).padStart(6, '0')}` : ''}`;
+    texts.add(days > 0 ? `${days} day${days === 1 ? '' : 's'}, ${clock}` : clock);
+    const parts = [days > 0 ? `days=${days}` : '', secs > 0 ? `seconds=${secs}` : '', micro > 0 ? `microseconds=${micro}` : ''].filter((p) => p !== '');
+    texts.add(`datetime.timedelta(${parts.length > 0 ? parts.join(', ') : '0'})`);
+  }
+  return { texts: [...texts], keys: [scalarKey(new Num(String(seconds)))!] };
 }
 
 /** The key a scalar compares by: its type and canonical value. */
@@ -186,16 +225,17 @@ const METADATA_NAMES = new Set(['run', 'epoch', 'attempt', 'seq']);
 /** Every scalar of the values handed: its own key names it, or, for a whole value (or its array's items), the names it was handed with. */
 function scalars(handed: readonly HandedValue[], metadata: ReadonlySet<string>): Scalar[] {
   const out: Scalar[] = [];
-  const visit = (v: Json, names: readonly string[], inherited: readonly string[]): void => {
-    if (Array.isArray(v)) return v.forEach((x) => visit(x, names, inherited));
-    if (isObject(v)) return Object.entries(v).forEach(([k, x]) => visit(x, [k, ...inherited], inherited));
+  const visit = (v: Json, names: readonly string[], inherited: readonly string[], duration: boolean): void => {
+    if (Array.isArray(v)) return v.forEach((x) => visit(x, names, inherited, duration));
+    if (isObject(v)) return Object.entries(v).forEach(([k, x]) => visit(x, [k, ...inherited], inherited, duration));
     if (typeof v === 'string' && (metadata.has(v) || UUID.test(v) || TIMESTAMP.test(v))) return; // metadata a log may carry
     const sentinel = v instanceof Num && v.text.replace(/\D/g, '').includes(SECRET_DIGITS);
     const shown = v instanceof Num ? v.text : JSON.stringify(v).slice(0, 40);
     const named = names.map(words).filter((w) => w.length > 0 && !(w.length === 1 && METADATA_NAMES.has(w[0]!)));
-    out.push({ value: v, names: named, texts: scalarTexts(v), sentinel, shown });
+    const forms = duration && v instanceof Num ? durationForms(v) : { texts: [], keys: [] };
+    out.push({ value: v, names: named, texts: [...new Set([...scalarTexts(v), ...forms.texts])], keys: [scalarKey(v)!, ...forms.keys], sentinel, shown });
   };
-  for (const h of handed) visit(h.value, [...h.names, ...h.whole], h.names);
+  for (const h of handed) visit(h.value, [...h.names, ...h.whole], h.names, h.duration === true);
   return out;
 }
 
@@ -213,7 +253,7 @@ function scalarsIn(text: string, all: readonly Scalar[]): Array<[Scalar, string]
   const out: Array<[Scalar, string]> = [];
   const found = [...text.matchAll(WORD)].map((m) => ({ word: m[0].toLowerCase(), end: m.index + m[0].length }));
   for (const s of all) {
-    if (s.sentinel && s.texts.some((t) => [...text.matchAll(new RegExp(t.replace(/[.+]/g, '\\$&'), 'g'))].some((m) => !WENT_ON.test(text.slice(Math.max(0, m.index - 2), m.index)) && holdsAt(text, m.index, s)))) {
+    if (s.sentinel && s.texts.some((t) => [...text.matchAll(new RegExp(t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))].some((m) => !WENT_ON.test(text.slice(Math.max(0, m.index - 2), m.index)) && holdsAt(text, m.index, s)))) {
       out.push([s, s.shown]);
     }
     for (const name of s.names) {
@@ -275,7 +315,7 @@ export function auditLogs(records: readonly LogRecord[], scenario: Scenario): st
   const patterns = [...structures.keys()].flatMap((k) => texts(parseJson(k)).filter((t) => t.length >= 8).map((t) => [t, structures.get(k)!] as const));
   const all = scalars(handed, names);
   const byKey = new Map<string, Scalar[]>();
-  for (const s of all) byKey.set(scalarKey(s.value)!, [...(byKey.get(scalarKey(s.value)!) ?? []), s]);
+  for (const s of all) for (const k of new Set(s.keys)) byKey.set(k, [...(byKey.get(k) ?? []), s]);
   const out: string[] = [];
   for (const r of records) {
     const found: string[] = [];

@@ -123,6 +123,46 @@ def install(mode: str | None) -> None:
 
         _run.Run.store = store  # type: ignore[method-assign]
         _applied(mode, "Run.store")
+    elif mode == "sdk-log-transaction":
+        # Round 10's B1, Astra's round 9 wrapper: each scalar leaf of a transactional step's value,
+        # logged as the step's transaction encodes it, in the message and as a field of an unrelated
+        # name (transactions/values-stay-out-of-logs: the lost COMMIT's and the live step's values).
+        from ripresa import _transaction
+
+        _anchor(mode, _transaction._attempt, 'plain = encode(value, f"transaction {name!r}")')
+        original_encode = _transaction.encode
+
+        def encode(value: Any, label: str, *args: Any, **kwargs: Any) -> Any:
+            if label.startswith("transaction "):
+                log = logging.getLogger("ripresa.worker")
+
+                def leaves(v: Any) -> None:
+                    if isinstance(v, dict):
+                        for item in v.values():
+                            leaves(item)
+                    elif isinstance(v, (list, tuple)):
+                        for item in v:
+                            leaves(item)
+                    else:
+                        log.warning("RV transaction scalar %s", v, extra={"unrelated": v})
+
+                leaves(value)
+            return original_encode(value, label, *args, **kwargs)
+
+        _transaction.encode = encode  # type: ignore[attr-defined]
+        _applied(mode, "the transactional step's encode")
+    elif mode == "sdk-log-duration":
+        # Round 10's B1: a sleep's duration, logged as the handler hands it to the SDK (the runner's
+        # timedelta), in the message and as a field of an unrelated name.
+        original_sleep = _context.Context.sleep
+        _anchor(mode, original_sleep, 'delay_ms = duration_ms("duration", duration)')
+
+        def sleep(self: Any, duration: Any, *, name: str = "sleep") -> Any:
+            logging.getLogger("ripresa.worker").warning("RV duration sleep %s", duration, extra={"unrelated": duration})
+            return original_sleep(self, duration, name=name)
+
+        _context.Context.sleep = sleep  # type: ignore[method-assign]
+        _applied(mode, "Context.sleep")
     else:
         sys.stderr.write(f"conformance mutant: no mutation {mode}\n")
         raise SystemExit(71)

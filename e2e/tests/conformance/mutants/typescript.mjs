@@ -42,6 +42,27 @@ const MUTATIONS = {
     'const codec = handle.options.codec;',
     "this.logger.warn('started with ' + Object.values(payload ?? {}).filter((v) => typeof v === 'number').join(' '));\n      const codec = handle.options.codec;",
   ]]],
+  // Round 10's B1: every duration a handler hands a durable call (a sleep's, a receive's and a
+  // wait's timeout, a new run's delay), logged with its call in the message and as a field of an
+  // unrelated name (waits/values-stay-out-of-logs).
+  'sdk-log-duration': ['/sdk/typescript/src/context.ts', [
+    [
+      "return this.#run.durable('sleep', () => this.#sleep(options.name ?? 'sleep', null, checkDuration('sleep ms', ms)));",
+      "this.#run.rt.logger.warn('RV duration sleep ' + ms, { unrelated: ms });\n    return this.#run.durable('sleep', () => this.#sleep(options.name ?? 'sleep', null, checkDuration('sleep ms', ms)));",
+    ],
+    [
+      "const name = checkText('receive name', options.name ?? topic, 255);",
+      "if (timeout !== null) this.#run.rt.logger.warn('RV duration receive ' + timeout, { unrelated: timeout });\n    const name = checkText('receive name', options.name ?? topic, 255);",
+    ],
+    [
+      "const name = checkText('wait name', options.name ?? 'wait', 255);",
+      "if (timeout !== null) this.#run.rt.logger.warn('RV duration wait ' + timeout, { unrelated: timeout });\n    const name = checkText('wait name', options.name ?? 'wait', 255);",
+    ],
+    [
+      "if (options.delayMs !== undefined) opts.delay_ms = checkDuration('options.delayMs', options.delayMs);",
+      "if (options.delayMs !== undefined) { opts.delay_ms = checkDuration('options.delayMs', options.delayMs); this.#run.rt.logger.warn('RV duration continue_as_new ' + options.delayMs, { unrelated: options.delayMs }); }",
+    ],
+  ]],
   // Round 9, item 5: idempotency keys without the run, as before contract section 6, item 20.
   'sdk-key-run': ['/sdk/typescript/src/context.ts', [[
     'return n > 1 ? `${run.taskId}:r${n}:${seq}:${name}` : `${run.taskId}:${seq}:${name}`;',
