@@ -676,21 +676,29 @@ Round 3 replaces the atomic snapshot step (Astra's B5):
 - a REPEATABLE READ producer assigns its xid and then reads the drain signal, compared with `drain_ack` as its snapshot sees it; the drain advances the signal between its first write and its commit, and writes `drain_ack` at its commit;
 - generations (B4): an undrain deletes the row in a transaction of its own, and a second drain makes a new row (`Redrain`). `drain_status` is a sequence of calls, each reading the row once (its mark, horizon and settled), running the barrier against that mark, and writing and reporting by a compare-and-set on it. A call can end whenever it has to wait, recording its horizon. `EmptyIsFinal` holds for the current drain, once it has reported `empty`.
 
-Its invariant, `EmptyIsFinal`: once the report says `empty`, the drained version has no live task and no uncommitted one that could become live later. A second invariant of the correct configurations, `HorizonAboveMissed`, says the horizon is above the xid of every producer that missed the drain. TLC 2.19 on the host JDK 21, two workers, one check at a time (`scripts/check-tla.sh --module VersionDrain`, all 16 as expected, 1 min 49 s):
+Its invariant, `EmptyIsFinal`: once the report says `empty`, the drained version has no live task and no uncommitted one that could become live later. A second invariant of the correct configurations, `HorizonAboveMissed`, says the horizon recorded for the current drain is above the xid of every producer that missed it. Round 3's runs: TLC 2.19 on the host JDK 21 (`PATH=/opt/homebrew/opt/openjdk@21/bin:$PATH RIPRESA_TLC_LOCAL=1 RIPRESA_TLC_WORKERS=2`), one check at a time (`scripts/check-tla.sh --module VersionDrain`, all 26 as expected, 7 min 17 s on a loaded machine; log `/tmp/e11r3-probes/tlc_versiondrain.log`):
 
 | Config | Expected | Result | States |
 |---|---|---|---|
-| `VersionDrain` (one READ COMMITTED and one REPEATABLE READ producer, both may prepare) | pass | ok | 2,256 |
-| witnesses `NeverEmpty`, `NeverRefused`, `NeverMissedThenEmpty`, `NeverMissedRR`, `NeverMissedPrepared`, `NeverXmaxCase` | reached | reached | 43 to 1,140 |
-| `VersionDrainPair` (two READ COMMITTED, one REPEATABLE READ) | pass | ok | 63,418 |
-| `VersionDrainNoSettle` | `EmptyIsFinal` | caught | 227 |
-| `VersionDrainXminOnly` | `EmptyIsFinal` | caught | 267 |
-| `VersionDrainXidAtMark` | `EmptyIsFinal` | caught (a READ COMMITTED call whose check precedes its first write) | 259 |
-| `VersionDrainXidAtMarkRR` (one REPEATABLE READ producer, which may prepare) | `EmptyIsFinal` | caught | 69 |
-| `VersionDrainXidAtMarkRRNoPrepare` (the same, never preparing) | pass | ok | 56 |
-| `VersionDrainSnapshotXmax` (Astra's horizon, `latestCompletedXid + 1`) | `EmptyIsFinal` | caught: mark 1, a READ COMMITTED producer idle with xid 2, horizon 2, `empty` while its task is uncommitted | 632 |
-| `VersionDrainPreparedFirst` (one READ COMMITTED producer, which may prepare) | `EmptyIsFinal` | caught: the prepared read finds nothing, the producer prepares, the backend read finds nothing | 120 |
-| `VersionDrainOwnXid` (one READ COMMITTED producer, never preparing) | `EmptyIsFinal` | caught: the call holds xid 2 before step 2 passes, the producer's xid is 3 | 129 |
+| `VersionDrain` (one READ COMMITTED and one REPEATABLE READ producer, both may prepare) | pass | ok | 9,647 |
+| witnesses `NeverEmpty`, `NeverRefused`, `NeverMissedThenEmpty`, `NeverMissedRR`, `NeverMissedPrepared`, `NeverXmaxCase` | reached | reached | 82 to 4,530 |
+| `VersionDrainPair` (two READ COMMITTED, one REPEATABLE READ) | pass | ok | 378,865 |
+| `VersionDrainImport` (two REPEATABLE READ producers, each may import the other's snapshot and prepare; round 3) | pass | ok | 33,851 |
+| witnesses `NeverImported`, `NeverImportedRefused` (the signal refuses an importer that missed the drain) | reached | reached | 18, 623 |
+| `VersionDrainRCScan` (the snapshot step reading READ COMMITTED backends only; round 3) | pass | ok | 11,529 |
+| `VersionDrainRedrain` (a drain, its undrain and a second drain; round 3) | pass | ok | 217,792 |
+| witnesses `NeverFenced` (a call whose generation went discards its result), `NeverRedrainedEmpty` | reached | reached | 1,870, 11,450 |
+| `VersionDrainNoSettle` | `EmptyIsFinal` | caught | 589 |
+| `VersionDrainXminOnly` | `EmptyIsFinal` | caught | 1,623 |
+| `VersionDrainXidAtMark` | `EmptyIsFinal` | caught (a READ COMMITTED call whose check precedes its first write) | 1,694 |
+| `VersionDrainXidAtMarkRR` (one REPEATABLE READ producer, which may prepare) | `EmptyIsFinal` | caught | 212 |
+| `VersionDrainXidAtMarkRRNoPrepare` (the same, never preparing) | pass | ok | 197 |
+| `VersionDrainSnapshotXmax` (Astra's horizon, `latestCompletedXid + 1`) | `EmptyIsFinal` | caught: a READ COMMITTED producer idle with an xid equal to the horizon, `empty` while its task is uncommitted | 2,577 |
+| `VersionDrainPreparedFirst` (one READ COMMITTED producer, which may prepare) | `EmptyIsFinal` | caught: the prepared read finds nothing, the producer prepares, the backend read finds nothing | 267 |
+| `VersionDrainOwnXid` (one READ COMMITTED producer, never preparing) | `EmptyIsFinal` | caught: the call holds an xid before step 2 passes, the producer's is later | 885 |
+| `VersionDrainNoSignal` (two REPEATABLE READ producers, no signal; round 3) | `EmptyIsFinal` | caught, Astra's B5 trace: `rr1` takes its snapshot before the drain commits (mark 1), the scan reads `rr2`, `rr2` imports `rr1`'s snapshot, `rr1` ends, the scan reads `rr1`, horizon 2, `rr2` takes xid 3 and inserts, `empty` | 7,886 |
+| `VersionDrainSignalBeforeXid` (one REPEATABLE READ producer; round 3) | `EmptyIsFinal` | caught: the producer reads the signal before the drain's `nextval`, the drain commits, the horizon is taken, the producer's xid comes after it | 323 |
+| `VersionDrainNoFence` (one READ COMMITTED producer, a second drain; round 3) | `EmptyIsFinal` | caught, Astra's B4 trace: the call reads drain 1 (mark 1); undrain; drain 2 begins; the producer's check misses it; drain 2 commits (mark 3); drain 1's barrier passes and its result settles drain 2; `empty` for mark 3 while the producer's task is uncommitted | 2,516 |
 
 The witnesses show what the correct protocol meets:
 
@@ -707,14 +715,14 @@ The `conflict` guard of `patched` (section 2.1, "The guard reads what is committ
 - checkpoint writers at seqs of `k` or more, each locking the task row, inserting and committing;
 - one `patched` call at `k`: the refusal, the lock's statement and its wait, the read, and the insert and commit.
 
-Snapshots are sets of committed writers: a REPEATABLE READ snapshot is taken when the transaction begins, a READ COMMITTED one at each statement. The invariant, `GuardHolds`: a committed patch has no checkpoint at `k` or later committed before it. Run as for VersionDrain (`scripts/check-tla.sh --module PatchGuard`, all 8 as expected, 49 s):
+Snapshots are sets of committed writers: a REPEATABLE READ snapshot is taken when the transaction begins, a READ COMMITTED one at each statement. The invariant, `GuardHolds`: a committed patch has no checkpoint at `k` or later committed before it. Run as for VersionDrain, unchanged in round 3 (`scripts/check-tla.sh --module PatchGuard`, all 8 as expected, 1 min 35 s; log `/tmp/e11r3-probes/tlc_patchguard.log`):
 
 | Config | Expected | Result | States |
 |---|---|---|---|
 | `PatchGuard` (READ COMMITTED, two writers) | pass | ok | 92 |
-| witnesses `NeverStored`, `NeverConflict`, `NeverWaitedConflict` (it waited for a writer's lock, and its later statement saw the checkpoint) | reached | reached | 53 to 62 |
+| witnesses `NeverStored`, `NeverConflict`, `NeverWaitedConflict` (it waited for a writer's lock, and its later statement saw the checkpoint) | reached | reached | 54 to 67 |
 | `PatchGuardRR` (REPEATABLE READ, refused with `25000`) | pass | ok | 8 |
-| `PatchGuardNoRefusal` (REPEATABLE READ, not refused: Astra's probe) | `GuardHolds` | caught: snapshot, writer commits, lock, stale read, patch stored | 34 |
+| `PatchGuardNoRefusal` (REPEATABLE READ, not refused: Astra's probe) | `GuardHolds` | caught: snapshot, writer commits, lock, stale read, patch stored | 33 |
 | `PatchGuardSameStatement` (READ COMMITTED, the read in the lock's statement) | `GuardHolds` | caught: the statement's snapshot, then the wait for the writer's lock | 33 |
 | `PatchGuardWriterNoLock` (a writer without the task row lock) | `GuardHolds` | caught: the writer's uncommitted insert unseen, then committed before the patch | 31 |
 
