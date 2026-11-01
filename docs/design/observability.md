@@ -474,11 +474,22 @@ takes, applies them and publishes; a default read reads the published cut alone.
 The published cut is the counts of `S_r`: after round `r`, the deltas folded so far are exactly
 those `S_r` sees, since round `r` folds each one `S_r` sees that no earlier round folded (every
 earlier seal's deltas are visible in `S_r`) and none it doesn't. A late commit is folded by the
-first round whose seal sees it; a rollback's delta is never visible. `specs/MetricRounds.tla` checks
-this, the low-water mark and the repair's witness with TLC (three writers, one of which may never
-insert: 517,830 states; the repair: 2,794), and catches round 1's partial fold publishing its
-totals (`CutIsSnapshot`), a `low` that passes the last id folded without the horizon
-(`ExactNowCorrect`) and two repairs without the witness (`NoOvercount`).
+first round whose seal sees it; a rollback's delta is never visible, nor a savepoint's rolled back
+inside a writer that commits (its row is dead, though its top-level xid commits). `specs/MetricRounds.tla`
+checks this, the low-water mark, the batch budget and the repair's witness with TLC (round 3: 19
+checks, all as expected, host JDK 21, two workers, one at a time). Its correct configurations: three
+writers, the first of which is also the folder, running rounds inside its own transaction before or
+after its insert and holding the fold until it commits, two of them on the hot key, so its live
+pending row spans two batches and the apply takes more than one (1,287,707 states); two writers
+that may roll their insert back in a savepoint and commit, the folder among them (61,231); the
+repair at READ COMMITTED beside a running fold, one lost delta, two repairs (316,440). Every
+reachability witness is reached, the folder's two rounds before its commit with its own delta then
+folded included. The broken variants are caught: round 1's partial fold publishing its totals
+(`CutIsSnapshot`), a `low` that passes the last id folded without the horizon (`ExactNowCorrect`),
+a seal that leaves its own xid out (R2-B1, `ExactNowCorrect`: its own delta below `low` after it
+commits, in 12 steps), a round that folds its own transaction's delta (`CutIsSnapshot`), round 2's
+pending row per batch (R2-B3, `BatchBudget`), and two repairs without the witness, or computing in
+the lock's statement (`NoOvercount`).
 
 **One live pending row per key** (R2-B3). Round 2 inserted a pending row per key and batch, so a
 key's pending rows grew with the round, not with a batch: 60,000 deltas of one routing key left 607
@@ -1441,7 +1452,7 @@ E11's barrier does, the same set of top-level ids).
 | `bench_r2.py` | :55442, bench lock | the hot path's buffers, `main`, round 1, round 2 (3.1, `bench_r2.json`) |
 | `probe_b1.py` | :55440, `e18r2_b1` | Astra's B1 cases and a randomized check of events against `attempts` (3.1) |
 | `probe_b3.py` | :55440, `e18r2_b3` | the reads under a pinned dead prefix and a long write transaction (3.2) |
-| `specs/MetricRounds.tla` (committed) | TLC, host JDK 21 | rounds, cut, low-water mark, repair: 10 checks, the three broken variants caught (2.2) |
+| `specs/MetricRounds.tla` (committed) | TLC, host JDK 21 | round 3: the folder as a writer, per-key pending rows applied in bounded batches, a savepoint rolled back in a committing writer, the repair at READ COMMITTED: 19 checks, the seven broken variants caught (2.2) |
 | `probe_s5.py` | :55440, `e18r2_s5` | a one-queue read at 0, 10,000 and 100,000 other queues' keys: 24, 35, 46 buffers (2.9) |
 | `probe_b2.py` | :55440, `e18r2_b2` | two REPEATABLE READ repairs without the witness (gauge 2 for 1 task) and with it (`40001`, sequential and overlapping; gauge 1), a repair racing a writer and a round (2 for 2), `25000` at READ COMMITTED (2.1) |
 | round 3 (`/tmp/e18r3/`): `make_r3.py`, `906_metric_fold_r3.sql`, `common.py` | | round 2's prototype engine with round 3's protocols: the seal's own xid, READ COMMITTED reads, one live pending row per key, `demand`'s unknown; the controls `own_out`, `own_visible`, `pending_per_batch` and `no_witness` through the setting `e18r3.variant` (results in `results.jsonl`) |
