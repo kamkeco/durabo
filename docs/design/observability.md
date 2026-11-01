@@ -184,7 +184,11 @@ It stays for what counters can't give: the oldest ready task's age and the deman
 `WHEN` clause skips them in C, without calling the function, so they cost nothing per task, and
 finished counts are monotonic totals. A live task deleted outside the engine's paths is counted, so
 the live gauges stay exact. `TRUNCATE ripresa.tasks` (test installs) truncates the metric tables
-too, from a statement trigger.
+too, from a statement trigger. E17's layout (ADR 0010, proposed for the beta) moves a finished task
+out of `ripresa.tasks` in its final transition; that move must still count as one transition, so
+it sets the final state before it deletes the row (whose delete, a final task's, isn't counted), or
+the history tables get the same trigger and the move's delete is skipped. E17's round decides; the
+counts test (2.9) covers it.
 
 **Drift and its repair.** The counts drift only when a transition bypasses the trigger:
 `session_replication_role = replica`, a disabled trigger, writes by hand to the tasks or metric
