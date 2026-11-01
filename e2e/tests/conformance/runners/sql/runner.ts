@@ -586,7 +586,9 @@ export class SqlRunner {
         }
         await at('before_step', op, name);
         const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
-        const ran = await this.timed(timeout, name, abort.signal, (signal) => this.runStepBody(ins, attempt, lease, op, signal)); // reports its own effect
+        // A step's idempotency key (contract section 6, item 20), its task id written {task}: run 1's has no run.
+        const key = `{task}:${run === 1 ? '' : `r${run}:`}${s}:${name}`;
+        const ran = await this.timed(timeout, name, abort.signal, (signal) => this.runStepBody(ins, attempt, lease, op, signal, key)); // reports its own effect
         // A step whose function returned keeps its checkpoint at an abort while the lease is held
         // (contract section 6, item 9): a cancellation or shutdown that came meanwhile stops the
         // attempt after the write; a lost lease stops it before.
@@ -977,7 +979,7 @@ export class SqlRunner {
    * every invocation is counted (review F11). Returns the value it produced, still in the tagged
    * encoding (the codec runs apart from it), or the error it raised.
    */
-  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal): Promise<{ value: unknown } | { error: Failure; retryable: boolean }> {
+  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal, key?: string): Promise<{ value: unknown } | { error: Failure; retryable: boolean }> {
     this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
     if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) {
       // A body that never returns by itself: it ends when the step is aborted (its timeout, or the attempt stopping).
@@ -994,7 +996,7 @@ export class SqlRunner {
       if (raises.rebuildable === false) return { error: { type: 'StepError', message: raises.error.message, original_type: raises.error.type }, retryable: raises.retryable !== false };
       return { error: raises.error, retryable: raises.retryable !== false };
     }
-    return { value: ins.returns ?? null };
+    return { value: ins.key === true ? (key ?? null) : (ins.returns ?? null) };
   }
 
   /**

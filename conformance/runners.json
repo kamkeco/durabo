@@ -167,6 +167,7 @@
         "timeouts/deadlines": "the Python SDK has no deadlines enqueue option (contract section 5, enqueue's options): EnqueueOptions lacks it",
         "timeouts/fractional-milliseconds-rounded-up": "the Python SDK has no deadlines enqueue option (contract section 5, enqueue's options): EnqueueOptions lacks it (t-run-fraction)",
         "fencing/keeps-going-with-e06-calls": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",
+        "replay/idempotency-keys": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",
         "waits/cancel-cascade-from-waiting-parent": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",
         "waits/children-all-with-failure": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",
         "waits/children-bound": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",

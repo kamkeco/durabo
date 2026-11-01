@@ -210,6 +210,7 @@
               "timeout_ms": { "description": "The step's local timeout, on the worker's own clock: past it the body is aborted and the step fails with step_timeout.", "$ref": "#/$defs/duration" },
               "hangs": { "description": "The body never returns by itself (on these attempts, or all when true): it ends when the step is aborted.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
               "caught": { "description": "The handler catches the step's failure and goes on: true, or what the catch receives, compared on every attempt that runs or replays the step.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/received" }] },
+              "key": { "description": "The body returns the idempotency key the SDK hands out for this step (contract section 6, item 20), its own task id written {task}: <task>:<seq>:<name> in run 1, <task>:r<run>:<seq>:<name> from run 2. Instead of returns.", "const": true },
               "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }

@@ -243,6 +243,9 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
                         raises.get("retryable", True) is not False,
                         raises.get("rebuildable", True) is not False,
                     )
+                if ins.get("key") is True:  # the SDK's idempotency key for this step, its task id written {task}
+                    key = ctx.idempotency_key(name)
+                    return "{task}" + key[len(task_id) :] if key.startswith(f"{task_id}:") else key
                 return native(ins.get("returns"))
 
             return run

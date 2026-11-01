@@ -42,6 +42,11 @@ const MUTATIONS = {
     'const codec = handle.options.codec;',
     "this.logger.warn('started with ' + Object.values(payload ?? {}).filter((v) => typeof v === 'number').join(' '));\n      const codec = handle.options.codec;",
   ]]],
+  // Round 9, item 5: idempotency keys without the run, as before contract section 6, item 20.
+  'sdk-key-run': ['/sdk/typescript/src/context.ts', [[
+    'return n > 1 ? `${run.taskId}:r${n}:${seq}:${name}` : `${run.taskId}:${seq}:${name}`;',
+    'return `${run.taskId}:${seq}:${name}`;',
+  ]]],
   // Review B3: the SDK's lost-lease guard no longer throws, so it goes on with the next operation.
   'sdk-fence': ['/sdk/typescript/src/run.ts', [['if (flow !== null) throw flow;', 'if (false && flow !== null) throw flow;']]],
   // Review B4: a replayed step failure is raised as another error than the one recorded.

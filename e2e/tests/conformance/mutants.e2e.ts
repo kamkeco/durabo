@@ -77,6 +77,11 @@ const CONTROLS: Control[] = [
     runner: 'python', mode: 'sdk-log', review: 'B1', scenario, what: `logs every payload, in ${scenario}`,
     reads: /runner A's SDK logged .*(the value \{"order":42\} as a field|the leak marker \(.*s3cr3t-4242).*contract section 6, item 18/,
   })),
+  // Round 9, item 5: a run-blind idempotency key (contract section 6, item 20), in run 2.
+  {
+    runner: 'typescript', mode: 'sdk-key-run', review: 'round 9 item 5', scenario: 'replay/idempotency-keys', what: 'hands out idempotency keys without the run',
+    reads: /t1: checkpoints is \[.*"\{task\}:0:charge".*\], expected \[.*"\{task\}:r2:0:charge"/,
+  },
   // Round 8's B1: scalars alone, in both SDKs. Astra's mutant (the payload's order, 42, in the
   // message's text and as the field payload_order), a short string a step returns ("12A", as the
   // field seat), and a sentinel number in a message's plain text, nameless and with no field.

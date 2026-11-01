@@ -234,6 +234,11 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
       await rt.killPoint('after_effect', state, op, name);
       if (call.signal.aborted) throw call.signal.reason as Error;
       if (fails) throw thrown(raises.error, raises.retryable !== false, raises.rebuildable !== false);
+      if (ins.key === true) {
+        // The SDK's idempotency key for this step (contract section 6, item 20), its task id written {task}.
+        const key = ctx.idempotencyKey(name);
+        return key.startsWith(`${ctx.taskId}:`) ? `{task}${key.slice(ctx.taskId.length)}` : key;
+      }
       return native(ins.returns ?? null);
     };
     const stepOptions = (ins: Instruction): { timeoutMs?: number } => (ins.timeout_ms === undefined ? {} : { timeoutMs: native(ins.timeout_ms) as number });
