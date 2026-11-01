@@ -19,11 +19,12 @@ create function ripresa.machinery_version() returns int
 language sql immutable parallel safe
 as $$ select 1 $$;
 
--- The schema version: the highest migration applied.
+-- The schema version: the highest migration applied, from its exact record (ripresa.migration_applied,
+-- 970), one row however many migrations are registered (round 7, Astra's CLI review S12).
 create function ripresa.schema_version() returns int
 language sql stable
 set search_path = pg_catalog, pg_temp
-as $$ select coalesce(max(m.version), 0) from ripresa.migrations as m where m.applied_at is not null $$;
+as $$ select a.version from ripresa.migration_applied as a where a.one $$;
 
 -- A step a client reports on, locked; it must be the next one. Like every function here that
 -- changes something, it checks the owner and the lock itself (review N4), though its callers do.

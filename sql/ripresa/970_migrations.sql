@@ -76,6 +76,45 @@ create table ripresa.migrations (
   check ((recorded_by = 'load') or (steps = 0 and applied_at is not null))
 );
 
+-- The schema version, the highest migration applied, kept exact in one row (round 7, Astra's CLI
+-- review S12): schema_version() (973) read it by a backward scan of migrations_pkey that passed
+-- every newer migration registered but not applied, 13,002 index entries for 12,000 of them, and
+-- an index restricted to applied migrations would leave the cost to the planner's choice, which
+-- stale statistics can turn back to the primary key. The trigger keeps the row on every write to
+-- ripresa.migrations: a migration recorded applied (the install's base, an adoption,
+-- migrate_done's last step through migration_step_finish) raises it; a delete, a truncation or an
+-- update that takes an applied migration away, which no engine call makes, counts it again.
+create table ripresa.migration_applied (
+  one boolean primary key default true check (one),
+  version int not null default 0
+);
+insert into ripresa.migration_applied default values;
+
+create function ripresa.migration_applied_keep() returns trigger
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if tg_op = 'INSERT' or (tg_op = 'UPDATE' and (old.applied_at is null or (new.applied_at is not null and new.version = old.version))) then
+    if new.applied_at is not null then
+      update ripresa.migration_applied as a set version = new.version where a.one and a.version < new.version;
+    end if;
+  elsif tg_op = 'TRUNCATE' or old.applied_at is not null then
+    update ripresa.migration_applied as a
+    set version = coalesce((select max(m.version) from ripresa.migrations as m where m.applied_at is not null), 0)
+    where a.one;
+  end if;
+  return null;
+end $$;
+
+create trigger migration_applied_rows
+after insert or update or delete on ripresa.migrations
+for each row execute function ripresa.migration_applied_keep();
+
+create trigger migration_applied_truncate
+after truncate on ripresa.migrations
+for each statement execute function ripresa.migration_applied_keep();
+
 -- The steps of every migration registered from a bundle, and their progress. A step's members are
 -- the bundle's (contract, "The bundle"); started_at to last_error are the engine's.
 create table ripresa.migration_steps (
