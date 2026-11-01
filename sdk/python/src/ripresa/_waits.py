@@ -32,6 +32,7 @@ from ._profile import (
 from ._sql import enqueue_options
 
 if TYPE_CHECKING:
+    from ._encryption import Codec
     from ._task import Task
 
 R = TypeVar("R")
@@ -130,7 +131,9 @@ class SpawnRequest(NamedTuple):
     result_type: Any
 
 
-def spawn_request(task: Task[Any, Any] | str, payload: object, options: Mapping[str, Any]) -> SpawnRequest:
+def spawn_request(
+    task: Task[Any, Any] | str, payload: object, options: Mapping[str, Any], codec: Codec
+) -> SpawnRequest:
     """``spawn``'s task, payload and options, checked as ``enqueue`` checks them (rule 2). A task
     this application defines sends its queue and handler version and its payload encoded as
     ``enqueue`` encodes it; one given by its name sends ``queue`` only when the caller names one (the
@@ -170,16 +173,16 @@ def spawn_request(task: Task[Any, Any] | str, payload: object, options: Mapping[
     )
     if defined is not None:
         opts["queue"] = check_name("queue", options.get("queue", defined.queue))
-        return SpawnRequest(defined.name, encode(payload, "payload"), opts, defined.result_type)
+        return SpawnRequest(defined.name, codec.seal(encode(payload, "payload"), "payload"), opts, defined.result_type)
     if options.get("queue") is not None:
         opts["queue"] = check_name("queue", options["queue"])
-    return SpawnRequest(check_name("task", task), encode(payload, "payload"), opts, Any)
+    return SpawnRequest(check_name("task", task), codec.seal(encode(payload, "payload"), "payload"), opts, Any)
 
 
-def message_json(field_name: str, payload: object) -> JSON:
+def message_json(field_name: str, payload: object, codec: Codec) -> JSON:
     """A message's payload in the value profile once wrapped in its outcome envelope (rule 2): at
-    most 1,048,545 bytes as jsonb text and 63 levels deep."""
-    plain = encode(payload, field_name)
+    most 1,048,545 bytes as jsonb text and 63 levels deep, encrypted when the application encrypts."""
+    plain = codec.seal(encode(payload, field_name), field_name)
     try:
         check_json(field_name, {"outcome": "value", "value": plain})
     except ValueProfileError as exc:
@@ -303,15 +306,16 @@ def child_wait(value: JSON) -> tuple[str, int, int] | None:
     return None
 
 
-def child_outcome(row: Mapping[str, Any], result_type: Any) -> ChildOutcome[Any] | None:
-    """A row of ``wait_results``: a final state with its result or error, the result decoded into
-    the child's result type (``CodecError`` when it doesn't fit); None for anything else."""
+def child_outcome(row: Mapping[str, Any], result_type: Any, codec: Codec) -> ChildOutcome[Any] | None:
+    """A row of ``wait_results``: a final state with its result or error, the result decrypted and
+    decoded into the child's result type (``CodecError`` when it doesn't fit); None for anything else."""
     task_id = row.get("task_id")
     if not isinstance(task_id, uuid.UUID):
         return None
     state, error = row.get("state"), row.get("error")
     if state == "succeeded":
-        return ChildSucceeded(task_id, decode(row.get("result"), result_type, "a child's result"))
+        result = codec.open(row.get("result"), "a child's result")
+        return ChildSucceeded(task_id, decode(result, result_type, "a child's result"))
     if state == "failed" and _error_object(error):
         return ChildFailed(task_id, cast("dict[str, Any]", error))
     if state == "cancelled" and (error is None or _error_object(error)):

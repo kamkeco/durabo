@@ -648,7 +648,7 @@ async def _attempt(
             # function, user code, starts only while it still can (Astra's audit, PYA-B3).
             run.check()
             value = await _function(run, name, fn, conn, timeout, hold)
-            plain = encode(value, f"transaction {name!r}")
+            plain = run.codec.seal(encode(value, f"transaction {name!r}"), f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
             if conn.info.transaction_status == TransactionStatus.IDLE:
                 raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask
@@ -773,7 +773,7 @@ def _attempt_sync(
             value = _function_sync(run, name, fn, conn, timeout, hold)
             if inspect.isawaitable(value):
                 raise TypeError("a synchronous handler's transaction must be synchronous; use an async handler")
-            plain = encode(value, f"transaction {name!r}")
+            plain = run.codec.seal(encode(value, f"transaction {name!r}"), f"transaction {name!r}")
             run.check()  # the attempt may no longer act: nothing commits
             if conn.info.transaction_status == TransactionStatus.IDLE:
                 raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask

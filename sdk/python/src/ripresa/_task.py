@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overlo
 import psycopg
 
 from ._codec import JSON, decode, encode, handler_types
+from ._encryption import Codec
 from ._errors import TaskCancelled, TaskFailed, ValueProfileError
 from ._profile import Deadlines, RetryPolicy, check_int, check_name
 from ._sql import CancelOutcome, TaskInfo, enqueue_options
@@ -115,7 +116,7 @@ class Task(Generic[P, R]):
             deadlines=options.get("deadlines"),
         )
         queue = check_name("queue", options.get("queue", self.queue))
-        return EnqueueItem(self, queue, encode(payload, "payload"), opts)
+        return EnqueueItem(self, queue, self.app.codec.seal(encode(payload, "payload"), "payload"), opts)
 
     async def enqueue(
         self, payload: P, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Unpack[EnqueueOptions]
@@ -185,10 +186,11 @@ class SyncTaskRef(Generic[R]):
         return self.app.sync.cancel(self.task_id)
 
 
-def outcome(info: TaskInfo, result_type: Any) -> tuple[bool, Any]:
-    """``(finished, value)`` for a task's row; raises when it failed or was cancelled."""
+def outcome(info: TaskInfo, result_type: Any, codec: Codec) -> tuple[bool, Any]:
+    """``(finished, value)`` for a task's row, its result decrypted and decoded; raises when it
+    failed or was cancelled."""
     if info.state == "succeeded":
-        return True, decode(info.result, result_type, "result")
+        return True, decode(codec.open(info.result, "result"), result_type, "result")
     if info.state == "failed":
         error: object = info.error
         raise TaskFailed(info.task_id, cast("dict[str, Any]", error) if isinstance(error, dict) else None)

@@ -27,6 +27,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool
 
 from ._conn import Limits, connect_kwargs, log
 from ._dberrors import call_async, call_sync
+from ._encryption import Codec, Encryption
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
 from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
@@ -60,15 +61,25 @@ class App:
         pool_size: int = 4,
         sql_dir: str | os.PathLike[str] | None = None,
         owner: str | None = None,
+        encryption: Encryption | None = None,
+        read_plaintext: bool = False,
     ) -> None:
         """``owner`` names the application for the schedules it declares (``schedule``): the set
-        ``reconcile_schedules`` makes the database's, which another application's never touches."""
+        ``reconcile_schedules`` makes the database's, which another application's never touches.
+
+        ``encryption`` encrypts every payload, result, step value and message this application
+        stores, end to end (``ripresa.encryption.AesGcmSiv``, or your own ``ripresa.Encryption``),
+        and decrypts what it reads. It then reads encrypted values only, unless ``read_plaintext``:
+        set it while encryption is being turned on, for the values stored before. Every process of
+        the application needs the same keys."""
         resolved = dsn or os.environ.get("RIPRESA_DSN")
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
         self.dsn: str = resolved
         self.pool_size = check_int("pool_size", pool_size, 1, MAX_BATCH)
         self.owner = owner_name(owner)
+        self.codec = Codec(encryption, read_plaintext=read_plaintext)
+        """How values are stored: encrypted or not (``ripresa._encryption``)."""
         self._sql_dir = Path(sql_dir) if sql_dir is not None else None
         self._tasks: dict[str, Task[Any, Any]] = {}
         self._schedules: dict[str, Schedule] = {}
@@ -115,7 +126,7 @@ class App:
         if task.name not in self._tasks or self._tasks[task.name] is not task:
             raise RipresaError(f"schedule {name!r}: its task must be one of this app's (@app.task)")
         declared = Schedule(name, task, **definition)
-        declared.item()  # refused now rather than at the next start
+        declared.item(self.codec)  # refused now rather than at the next start
         self._schedules[name] = declared
         return declared
 
@@ -127,7 +138,7 @@ class App:
     async def reconcile_schedules(self) -> list[Reconciled]:
         """Makes this application's schedules in the database exactly the declared ones (core
         contract, "Schedules (E10)"), as a worker does at startup; returns what happened to each."""
-        listed = items(self.owner, self._schedules)
+        listed = items(self.owner, self._schedules, self.codec)
         return reconciled(await self._rows(RECONCILE_SCHEDULES, (self.owner, Jsonb(listed))))
 
     def worker(self, **settings: Any) -> Worker:
@@ -244,7 +255,7 @@ class App:
         value profile inside its outcome envelope (1,048,545 bytes, 63 levels). With ``conn`` it runs
         inside your open transaction: rolling it back unsends the message. ``TaskBound`` (RP003) when
         the task holds its queue's bound of unconsumed messages."""
-        args = _send_args(target, topic, payload)
+        args = _send_args(target, topic, payload, self.codec)
         return _sent(await self._rows(SEND, args, conn))
 
     async def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
@@ -263,7 +274,7 @@ class App:
             info = await self.info(task_id)
             if info is None:
                 raise RipresaError(f"no task {task_id}")
-            finished, value = outcome(info, result_type)
+            finished, value = outcome(info, result_type, self.codec)
             if finished:
                 return value
             if deadline is not None and time.monotonic() >= deadline:
@@ -365,14 +376,14 @@ class SyncApp:
 
     def send(self, target: Any, topic: str, payload: Any, *, conn: psycopg.Connection[Any] | None = None) -> SendResult:
         """Sends a message to a task's mailbox; see ``App.send``."""
-        return _sent(self._rows(SEND, _send_args(target, topic, payload), conn))
+        return _sent(self._rows(SEND, _send_args(target, topic, payload, self.app.codec), conn))
 
     def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         return cast("CancelOutcome", first(self._rows(CANCEL, (_uuid(task_id),))[0]))
 
     def reconcile_schedules(self) -> list[Reconciled]:
         """See ``App.reconcile_schedules``."""
-        listed = items(self.app.owner, self.app.schedules)
+        listed = items(self.app.owner, self.app.schedules, self.app.codec)
         return reconciled(self._rows(RECONCILE_SCHEDULES, (self.app.owner, Jsonb(listed))))
 
     def info(self, task_id: uuid.UUID | str) -> TaskInfo | None:
@@ -386,7 +397,7 @@ class SyncApp:
             info = self.info(task_id)
             if info is None:
                 raise RipresaError(f"no task {task_id}")
-            finished, value = outcome(info, result_type)
+            finished, value = outcome(info, result_type, self.app.codec)
             if finished:
                 return value
             if deadline is not None and time.monotonic() >= deadline:
@@ -406,11 +417,11 @@ class SyncApp:
         self.close()
 
 
-def _send_args(target: Any, topic: str, payload: Any) -> tuple[Any, ...]:
+def _send_args(target: Any, topic: str, payload: Any, codec: Codec) -> tuple[Any, ...]:
     """The producer's send's target, topic and payload, checked as the engine would (E06 rule 2)."""
     to = target_json(target)
     check_text("topic", topic, 255)
-    return (Jsonb(to), topic, Jsonb(message_json("payload", payload)))
+    return (Jsonb(to), topic, Jsonb(message_json("payload", payload, codec)))
 
 
 def _sent(rows: list[dict[str, Any]]) -> SendResult:

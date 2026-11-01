@@ -290,8 +290,10 @@ occurrence once, as an ordinary task.
 ```python
 app = ripresa.App(dsn, owner="billing")  # the application's name for its schedules
 
+
 @app.task("report", queue="reports")
 async def report(ctx: ripresa.Context, payload: dict) -> None: ...
+
 
 report.schedule("nightly-report", cron="0 3 * * *", time_zone="Europe/Paris", payload={"kind": "daily"})
 report.schedule("hourly-sync", every=3600, overlap="skip", missed="latest")
@@ -519,6 +521,55 @@ What the logs say, by default:
   `value_error`), because a custom validator's message can quote the rejected value.
 - `app.worker(..., debug_values=True)` shows what's otherwise held back: database errors in full
   and validators' messages. For debugging only: they may carry payload values.
+
+## Encryption
+
+`App(dsn, encryption=...)` encrypts values end to end (E20): the SDK encrypts each value once it
+has encoded it, and decrypts it before decoding it, so the database, its backups and its operators
+hold ciphertext only.
+
+```python
+from ripresa.encryption import AesGcmSiv  # pip install 'ripresa[encryption]'
+
+keys = {"2026-11": key}  # 32 bytes each (os.urandom(32)), from your secret store
+app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
+```
+
+- **Encrypted:** every payload (enqueued, sent as a message, spawned, continued as new, a
+  schedule's), every result and every step's and transactional step's value. Each is stored as
+  `{"encrypted": "ripresa/1", "key": "<key id>", "data": "<base64>"}`, one JSON value like any
+  other, so the engine's limits apply to it: with base64, a nonce and a tag, about three quarters of
+  the 1 MiB is left for the value's JSON (a message's a little less, inside its outcome envelope).
+- **Not encrypted, so visible to the engine, its operators and its backups:** queue, task, schedule,
+  step and topic names, headers, idempotency keys, the error objects of failed tasks and steps (an
+  exception's message is your code's text: keep secrets out of it), each value's size, the timing of
+  everything, and which schedules' payloads are equal (they're encrypted deterministically, below).
+  A ciphertext isn't bound to the row it was written for: whoever can write the tables can move one
+  to another task or checkpoint, though not read or change it.
+- **Reading:** an envelope is decrypted with the key it names. One the keys can't decrypt (a key
+  the application doesn't have, another key under that id, a changed ciphertext) is undecodable:
+  the worker quarantines its task (`undecodable_checkpoint`), and `ref.result()` raises
+  `CodecError`. An application with encryption reads encrypted values only, unless
+  `App(..., read_plaintext=True)`, for the values stored before encryption was turned on; one
+  without it refuses envelopes. Every process of the application, producers included, needs the
+  keys. `info()` shows the stored value: `TaskInfo.result` is the envelope.
+- **Rotation:** `AesGcmSiv` encrypts with the key named `current` and decrypts with whichever key a
+  value names. Add the new key to every process first, then make it current, and drop the old one
+  once nothing it encrypted is still to be read (a task still to run, a result still to be
+  fetched). Schedules' payloads are encrypted deterministically, so that a reconcile finds an
+  unchanged schedule unchanged; under a new current key each declared schedule is `updated` once.
+- **Your own keys** (a key management service): implement `ripresa.Encryption`,
+  `encrypt(plaintext, *, deterministic=False) -> (key_id, ciphertext)` and
+  `decrypt(key_id, ciphertext) -> plaintext`. With `deterministic` (schedules' payloads only), equal
+  plaintexts under one key must give equal ciphertexts. `decrypt` raises `ripresa.CodecError` when
+  its keys can't decrypt the value (its task is then quarantined); anything else it raises (a key
+  service out of reach) goes to the call that read the value, like an exception of your own code's,
+  and fails the attempt, which is retried.
+- **The reference cipher:** AES-256-GCM-SIV (RFC 8452), from `cryptography` 42 or later built with
+  OpenSSL 3.2 or later; a random 12-byte nonce for each value, and the envelope's format and key id
+  authenticated as associated data. GCM-SIV rather than AES-GCM because a repeated nonce then shows
+  only that two values are equal: the fixed nonce of schedules' payloads relies on it, and a busy
+  deployment's random nonces need it, where AES-GCM's would limit a key to about 2^32 values.
 
 ## Testing observer
 

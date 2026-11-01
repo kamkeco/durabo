@@ -180,6 +180,7 @@ class Worker:
         reconcile_schedules: bool = True,
     ) -> None:
         self.app = app
+        self.codec = app.codec  # every attempt's values sealed and opened with the app's encryption
         if not isinstance(reconcile_schedules, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueProfileError("reconcile_schedules", "must be True or False")
         self.reconcile_schedules = reconcile_schedules
@@ -432,7 +433,7 @@ class Worker:
         """The app's schedules as its code declares them made the owner's set, before the first
         claim (core contract, "Schedules (E10)"; ``ripresa._schedules``). A definition the engine
         refuses stops the worker: the code declares something the database can't hold."""
-        listed = schedule_items(owner, self.app.schedules)
+        listed = schedule_items(owner, self.app.schedules, self.codec)
         log_reconciled(owner, reconciled(await self.fetch(RECONCILE_SCHEDULES, (owner, Jsonb(listed)))))
 
     async def _ready(self, observer: Boundary) -> None:
@@ -1379,7 +1380,7 @@ async def _enter_async(run: Run, task: Task[Any, Any], ctx: Context, raw: Any) -
     work = begin(run.lease, None)
     try:
         try:
-            payload = _payload(raw, task.payload_type)
+            payload = _payload(raw, task.payload_type, run)
         except CodecError as exc:
             await run.undecodable("payload", exc)
         return run.returning(await task.fn(ctx, payload))
@@ -1395,7 +1396,7 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
     work = begin(run.lease, None)
     try:
         try:
-            payload = _payload(raw, task.payload_type)
+            payload = _payload(raw, task.payload_type, run)
         except CodecError as exc:
             ctx.undecodable_payload(exc)
         return run.returning(task.fn(ctx, payload))
@@ -1406,13 +1407,14 @@ def _enter_sync(run: Run, task: Task[Any, Any], ctx: SyncContext, raw: Any) -> R
         run.lease.end(work)
 
 
-def _payload(raw: Any, tp: Any) -> Any:
-    """The payload, decoded exactly or not at all: a stored value outside the profile (an integer
-    beyond 2^53 - 1, too deep a nesting) is undecodable before user code sees it (PYA-B2)."""
+def _payload(raw: Any, tp: Any, run: Run) -> Any:
+    """The payload, decrypted and decoded exactly or not at all: a stored value outside the profile
+    (an integer beyond 2^53 - 1, too deep a nesting), or one the app's keys can't decrypt, is
+    undecodable before user code sees it (PYA-B2; ``ripresa._encryption``)."""
     problem = profile_problem(raw, "payload")
     if problem is not None:
         raise CodecError(problem)
-    return decode(raw, tp, "payload")
+    return decode(run.codec.open(raw, "payload"), tp, "payload")
 
 
 def _create(lease: Lease, coro: Coroutine[Any, Any, T]) -> asyncio.Task[T]:

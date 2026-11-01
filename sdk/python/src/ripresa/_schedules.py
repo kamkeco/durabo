@@ -32,6 +32,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ._codec import JSON, encode
+from ._encryption import PLAIN, Codec
 from ._errors import RipresaError, ValueProfileError
 from ._profile import Deadlines, RetryPolicy, check_json, check_name, check_timestamp, duration_ms
 from ._sql import enqueue_options
@@ -72,9 +73,11 @@ class Schedule:
     headers: Mapping[str, str] | None = field(default=None, hash=False)
     deadlines: Deadlines | None = None
 
-    def item(self) -> dict[str, JSON]:
+    def item(self, codec: Codec = PLAIN) -> dict[str, JSON]:
         """The schedule as an item of the engine's ``reconcile_schedules``, checked as far as the SDK
-        can before the round trip (``ValueProfileError`` naming the field)."""
+        can before the round trip (``ValueProfileError`` naming the field). An encrypting ``codec``
+        encrypts the payload deterministically: the engine finds an unchanged definition unchanged,
+        and a new current key updates it once (``ripresa._encryption``)."""
         check_name("schedule name", self.name)
         if (self.cron is None) == (self.every is None):
             raise ValueProfileError("schedule", f"{self.name}: give exactly one of cron and every")
@@ -93,7 +96,7 @@ class Schedule:
             out["time_zone"] = self.time_zone
         out["queue"] = self.task.queue
         out["task"] = self.task.name
-        payload = encode(self.payload, "payload")
+        payload = codec.seal(encode(self.payload, "payload"), "payload", deterministic=True)
         check_json("payload", payload)
         out["payload"] = payload
         out["options"] = enqueue_options(
@@ -139,13 +142,13 @@ def owner_name(owner: object) -> str | None:
     return None if owner is None else check_name("owner", owner)
 
 
-def items(owner: str | None, schedules: Mapping[str, Schedule]) -> list[dict[str, JSON]]:
+def items(owner: str | None, schedules: Mapping[str, Schedule], codec: Codec) -> list[dict[str, JSON]]:
     """The reconcile's list: every declared schedule, checked. Raises without an owner."""
     if owner is None:
         raise RipresaError("reconciling schedules needs the application's name: App(owner=...)")
     if len(schedules) > MAX_SCHEDULES:
         raise ValueProfileError("schedules", f"at most {MAX_SCHEDULES} per application")
-    return [schedule.item() for schedule in schedules.values()]
+    return [schedule.item(codec) for schedule in schedules.values()]
 
 
 def reconciled(rows: list[dict[str, Any]]) -> list[Reconciled]:

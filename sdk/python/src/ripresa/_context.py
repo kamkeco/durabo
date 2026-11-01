@@ -322,11 +322,12 @@ class _Base:
         got, value = await self._outcome(seq, "receive", name, stored, timeout_ms)
         if not got:
             return TimedOut()
-        if returns is not None:
-            try:
+        try:
+            value = run.codec.open(value, f"receive {name!r}")  # the sender's encryption, when it encrypts
+            if returns is not None:
                 value = decode(value, returns, f"receive {name!r}")
-            except CodecError as exc:
-                await run.undecodable(f"checkpoint {seq} (receive {name!r})", exc)
+        except CodecError as exc:
+            await run.undecodable(f"checkpoint {seq} (receive {name!r})", exc)
         return Received(value)
 
     async def _wait_children(
@@ -386,7 +387,7 @@ class _Base:
                 note = f"the history recorded task {row.get('task_id')} at position {at}, the code passes {ids[at]}"
                 await run.diverged(seq, "wait", name, differs(note))
             try:
-                child = child_outcome(row, children[at].result_type)
+                child = child_outcome(row, children[at].result_type, run.codec)
             except CodecError as exc:
                 await run.undecodable(results, exc)
             if child is None:
@@ -425,7 +426,7 @@ class _Base:
         self, payload: object, handler_version: int | None, delay: float | timedelta | None
     ) -> tuple[JSON, dict[str, JSON]]:
         self._outside_step("ctx.continue_as_new")
-        plain = encode(payload, "payload")
+        plain = self._run.codec.seal(encode(payload, "payload"), "payload")
         options: dict[str, JSON] = {}
         if handler_version is not None:
             options["handler_version"] = check_int("handler_version", handler_version, 1, 2_147_483_647)
@@ -540,7 +541,7 @@ class Context(_Base):
                         await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
-                plain = encode(value, f"step {name!r}")
+                plain = run.codec.seal(encode(value, f"step {name!r}"), f"step {name!r}")
             except asyncio.CancelledError:
                 run.cancelled(seq, f"step {name!r}", " while its function ran")
                 raise
@@ -562,7 +563,7 @@ class Context(_Base):
         outcome, inner = _envelope(value)
         if outcome == "ok":
             try:
-                return decode(inner, tp, f"{kind} {name!r}")
+                return decode(self._run.codec.open(inner, f"{kind} {name!r}"), tp, f"{kind} {name!r}")
             except CodecError as exc:
                 await self._run.undecodable(f"checkpoint {seq} ({kind} {name!r})", exc)
         if outcome == "error":
@@ -829,7 +830,7 @@ class Context(_Base):
         name in the history: the task's name by default. ``TaskBound`` (RP003) when this task already
         has its queue's bound of children that aren't final; no durable call may follow it."""
         self._outside_step("ctx.spawn")
-        request = spawn_request(task, payload, options)
+        request = spawn_request(task, payload, options, self._run.codec)
         name = check_text("spawn name", request.task if name is None else name, 255)
         seq = self._run.reserve()
         return self._run.register(self._spawn(seq, name, request), seq, f"spawn {name!r}", operation=True)
@@ -846,7 +847,7 @@ class Context(_Base):
         self._outside_step("ctx.send")
         to = target_json(target)
         check_text("topic", topic, 255)
-        body = message_json("payload", payload)
+        body = message_json("payload", payload, self._run.codec)
         name = check_text("send name", topic if name is None else name, 255)
         seq = self._run.reserve()
         return self._run.register(self._send(seq, name, to, topic, body), seq, f"send {name!r}", operation=True)
@@ -1087,7 +1088,7 @@ class SyncContext(_Base):
                         time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
-                plain = encode(value, f"step {name!r}")
+                plain = run.codec.seal(encode(value, f"step {name!r}"), f"step {name!r}")
             except Exception as exc:
                 delivered = run.step_failed(seq, name, exc)
                 if delivered is exc:
@@ -1104,7 +1105,7 @@ class SyncContext(_Base):
         outcome, inner = _envelope(value)
         if outcome == "ok":
             try:
-                return decode(inner, tp, f"{kind} {name!r}")
+                return decode(self._run.codec.open(inner, f"{kind} {name!r}"), tp, f"{kind} {name!r}")
             except CodecError as exc:
                 self._call(self._run.undecodable(f"checkpoint {seq} ({kind} {name!r})", exc))
         if outcome == "error":
@@ -1196,7 +1197,7 @@ class SyncContext(_Base):
     def spawn(self, task: Task[Any, R] | str, payload: Any, *, name: str | None = None, **options: Any) -> Child[R]:
         """Starts a child workflow; see ``Context.spawn``."""
         self._outside_step("ctx.spawn")
-        request = spawn_request(task, payload, options)
+        request = spawn_request(task, payload, options, self._run.codec)
         name = check_text("spawn name", request.task if name is None else name, 255)
         seq = self._run.reserve()
         with self._run.opened(seq):
@@ -1207,7 +1208,7 @@ class SyncContext(_Base):
         self._outside_step("ctx.send")
         to = target_json(target)
         check_text("topic", topic, 255)
-        body = message_json("payload", payload)
+        body = message_json("payload", payload, self._run.codec)
         name = check_text("send name", topic if name is None else name, 255)
         seq = self._run.reserve()
         with self._run.opened(seq):

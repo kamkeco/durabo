@@ -45,6 +45,7 @@ from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 from ._codec import JSON, debug_values, encode, parse_datetime
 from ._conn import log
 from ._dberrors import answerless, earlier_unanswered
+from ._encryption import Codec
 from ._errors import (
     NONDETERMINISM,
     UNDECODABLE_CHECKPOINT,
@@ -113,6 +114,7 @@ class Runtime(Protocol):
     """What a run needs from its worker."""
 
     checkpoint_page: int
+    codec: Codec  # how values are stored: the app's encryption, if it has one
 
     async def fetch(
         self, sql: Any, params: tuple[Any, ...], retries: int = 3, *, lease: Lease | None = None
@@ -226,6 +228,11 @@ class Run:
             self.check()
         return False
 
+    @property
+    def codec(self) -> Codec:
+        """How this attempt's values are stored: sealed after ``encode``, opened before ``decode``."""
+        return self.rt.codec
+
     def settled(self, _: object = None) -> None:
         """The handler has returned or raised (a done callback of its task or job)."""
         self.handler_settled = True
@@ -233,7 +240,7 @@ class Run:
     def returning(self, value: object) -> Returned:
         """Encodes the handler's result, in its first frame (see ``Returned``)."""
         try:
-            return Returned(encode(value, "result"))
+            return Returned(self.codec.seal(encode(value, "result"), "result"))
         except Exception as exc:  # noqa: BLE001 - the worker reports it after checking the history
             self.reporting(exc)
             return Returned(None, exc)

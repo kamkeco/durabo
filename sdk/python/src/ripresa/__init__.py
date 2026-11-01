@@ -17,6 +17,7 @@ await app.worker(concurrency=8).run()   # in a worker process
 from ._app import App, SyncApp
 from ._conn import PROTOCOL, SDK_VERSION, enable_logging
 from ._context import Context, FencingToken, SyncContext
+from ._encryption import Encryption
 from ._errors import (
     Abandoned,
     Cancelled,
@@ -88,6 +89,7 @@ __all__ = [
     "ContinuedAsNew",
     "ControlFlow",
     "Deadlines",
+    "Encryption",
     "EnqueueItem",
     "EnqueueOptions",
     "FencingToken",
