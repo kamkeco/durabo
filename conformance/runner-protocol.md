@@ -93,7 +93,7 @@ A runner reports each kill point it passes and **blocks that handler until the s
 | `after_claim` | the claim returned the task; nothing loaded yet | none |
 | `before_step` | a step's body is about to run (not on replay) | the step (in a `group`: the group's `op` and the step's `name`) |
 | `after_effect` | the body ran and its `effect` was reported; no checkpoint yet | the step |
-| `after_checkpoint` | the step's checkpoint is stored (or a caught failure's, before the next operation) | the step |
+| `after_checkpoint` | the step's checkpoint is stored (or a caught failure's, before the next operation); a transactional step's (E08) once its transaction has committed: after the `COMMIT` was answered, or, when it got no answer, once the probe found it committed, never inside the open transaction | the step |
 | `before_sleep`, `after_sleep` | around the `sleep` call | the sleep |
 | `before_complete`, `after_complete` | around `complete` | the `complete` instruction, or the list's length |
 | `before_fail`, `after_fail` | around `fail` | the failing instruction, when there is one |
@@ -121,7 +121,7 @@ The points, in the order an attempt passes them; each says what has committed wh
 |---|---|---|
 | `worker_ready` | once per worker, after `register_worker`, before the first claim; `info` has no task | the registration |
 | `after_claim` | the claim returned the task, before its checkpoints are read | the claim: a new epoch and lease |
-| `after_checkpoint` | each `put_checkpoint` answered `stored` or `exists`: a step's value, or a caught failure flushed before the next operation or completion | that checkpoint |
+| `after_checkpoint` | each `put_checkpoint` answered `stored` or `exists`: a step's value, or a caught failure flushed before the next operation or completion; a transactional step's `transaction_checkpoint` once its transaction's `COMMIT` is answered (or a probe after a lost answer finds it committed: once), a caught failure's standalone one when it answers | that checkpoint |
 | `before_sleep`, `after_sleep` | around the `sleep` call; `after_sleep` once it answered, with `outcome` (`suspended`, `cancelled`, `quarantined`, `elapsed`) | after: the sleep's checkpoint and the task's new state |
 | `before_complete`, `after_complete` | before: the handler returned, caught failures are flushed, unread history is checked, the result is encoded; after: `complete` answered | after: the task's result |
 | `before_fail`, `after_fail` | the same around `fail`, the error already sanitized and encoded | after: the failure and its retry decision |

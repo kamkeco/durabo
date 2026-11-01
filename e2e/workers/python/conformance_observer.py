@@ -8,6 +8,11 @@ Until it does, this stands in for it, in the runner's process only, never in the
   (read, then the cursor rewound for the SDK), and can hold a call before it is sent (``before_*``)
   or its answer before the SDK reads it (``after_*``). The lease keeper's renewals run on a
   synchronous connection of their own thread, which no kill point needs, and pass untouched;
+- ``AsyncTransaction.__aexit__``, where a transaction the SDK opened ends: a transactional step's
+  ``after_checkpoint`` (E08) is held once its transaction's ``COMMIT`` has been answered, as the
+  point is the checkpoint committed (runner-protocol.md, "Kill points"; review S1), not when
+  ``transaction_checkpoint`` answers inside the still open transaction. A ``COMMIT`` without an
+  answer raises it once the SDK's probe finds the checkpoint committed (``exists``);
 - ``Worker._execute``, the coroutine the SDK runs each claimed attempt in: ``after_claim`` is held
   before it starts (per task, so renewals and the claim's other tasks go on), and the attempt's
   ``handler_done`` is reported once it has returned, which is when every call of the attempt has
@@ -29,6 +34,7 @@ from typing import Any
 
 import psycopg
 import ripresa
+from psycopg.pq import TransactionStatus
 
 CALL = re.compile(r"ripresa_v1\s*\.\s*\"?([a-z_]+)\"?\s*\(")
 WATCHED = frozenset({
@@ -54,6 +60,7 @@ class AttemptState:
     fail_op: int | None = None
     ending: str | None = None  # the outcome an answer gave the attempt
     done: bool = False
+    doubt: set[int] = field(default_factory=set)  # transactional checkpoints whose COMMIT got no answer, by seq
 
 
 def _status(rows: list[dict[str, Any]]) -> str:
@@ -70,6 +77,8 @@ class Observer:
         self._emit = emit
         self._kill_point = kill_point
         self.registered: asyncio.Event | None = None
+        # By connection: the transactional checkpoint its open transaction stored, until it ends.
+        self._committing: dict[int, tuple[AttemptState, int, str]] = {}
 
     def install(self) -> None:
         self.registered = asyncio.Event()
@@ -94,10 +103,28 @@ class Observer:
                 ]
                 if rows:
                     await cur.scroll(0, mode="absolute")  # rewound: the SDK reads the answer as if untouched
-            await observer._after(fn, args, rows)
+            await observer._after(fn, args, rows, cur.connection)
             return result
 
         psycopg.AsyncCursor.execute = observed  # type: ignore[method-assign]
+
+        transaction_exit = psycopg.AsyncTransaction.__aexit__
+
+        async def transaction_ended(tx: Any, exc_type: Any, exc: Any, tb: Any) -> Any:
+            committing = exc_type is None and not tx.force_rollback
+            try:
+                result = await transaction_exit(tx, exc_type, exc, tb)
+            except BaseException:
+                observer._uncommitted(tx.connection, unknown=committing)  # a COMMIT that failed: in doubt
+                raise
+            if tx.connection.info.transaction_status == TransactionStatus.IDLE:  # the outermost one ended
+                if committing:
+                    await observer._committed(tx.connection)
+                else:
+                    observer._uncommitted(tx.connection, unknown=False)
+            return result
+
+        psycopg.AsyncTransaction.__aexit__ = transaction_ended  # type: ignore[method-assign]
 
         run_attempt = ripresa.Worker._execute  # type: ignore[attr-defined]
 
@@ -143,7 +170,20 @@ class Observer:
             name = str(args[4])
             await self._hold("before_sleep", state, state.ops.get(name, (None, None))[0], name)
 
-    async def _after(self, fn: str, args: tuple[Any, ...], rows: list[dict[str, Any]]) -> None:
+    async def _committed(self, conn: Any) -> None:
+        """The transaction of ``conn`` committed: a transactional checkpoint it stored is committed."""
+        pending = self._committing.pop(id(conn), None)
+        if pending is not None and not pending[0].done:
+            state, _, name = pending
+            await self._hold("after_checkpoint", state, state.ops.get(name, (None, None))[0], name)
+
+    def _uncommitted(self, conn: Any, *, unknown: bool) -> None:
+        """The transaction of ``conn`` rolled back, or its COMMIT got no answer (``unknown``)."""
+        pending = self._committing.pop(id(conn), None)
+        if pending is not None and unknown:
+            pending[0].doubt.add(pending[1])
+
+    async def _after(self, fn: str, args: tuple[Any, ...], rows: list[dict[str, Any]], conn: Any = None) -> None:
         if fn == "register_worker":
             assert self.registered is not None
             self.registered.set()
@@ -184,6 +224,17 @@ class Observer:
                 return
             name = str(args[5] if fn == "put_checkpoint" else args[4])
             op, _ = state.ops.get(name, (None, None))
+            if fn == "transaction_checkpoint" and len(args) > 6 and args[6] is not None:
+                # A transactional step's own checkpoint, in its open transaction (a standalone one, a
+                # survived failure, names no transaction): the point waits for its COMMIT (review S1).
+                seq = int(args[3])
+                if status == "stored":  # in the step's transaction, or in the probe's, which rolls back
+                    state.doubt.discard(seq)
+                    self._committing[id(conn)] = (state, seq, name)
+                elif seq in state.doubt:  # exists: the probe after a COMMIT without an answer
+                    state.doubt.discard(seq)
+                    await self._hold("after_checkpoint", state, op, name)
+                return  # exists in the step's own transaction: committed before, by another
             await self._hold("after_checkpoint", state, op, name)
         elif fn == "sleep":
             if status == "suspended":

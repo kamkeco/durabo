@@ -856,7 +856,10 @@ export class SqlRunner {
         } catch (error) {
           broken = error as Error;
           open = false;
-          return await this.probe(lease, s, name, `{"ok":${text}}`);
+          // A COMMIT without an answer: the point is reached once the probe finds it committed.
+          const settled = await this.probe(lease, s, name, `{"ok":${text}}`);
+          if ('ok' in settled) await at('after_checkpoint', op, name);
+          return settled;
         }
         open = false;
         await at('after_checkpoint', op, name);
