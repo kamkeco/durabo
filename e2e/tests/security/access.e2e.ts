@@ -77,6 +77,7 @@ const MATRIX: Record<string, Role[]> = {
   'task_counts(text,integer)': ['observer', 'administrator'],
   'list_tasks(text,text,text,jsonb,integer)': ['observer', 'administrator'],
   'task_detail(uuid)': ['observer', 'administrator'],
+  'find_tasks_by_key(text,text,text)': ['observer', 'administrator'],
   'list_queues(text,integer,integer)': ['observer', 'administrator'],
   'queue(text)': ['observer', 'administrator'],
   'list_workers(boolean,integer,jsonb,integer)': ['observer', 'administrator'],

@@ -10,7 +10,7 @@ import { migrateCommand } from './commands/migrate.ts';
 import { queues, status, version, workers } from './commands/overview.ts';
 import { queuesPause, queuesResume, queuesSet } from './commands/queues.ts';
 import { schedulesList, schedulesListAlias, schedulesPause, schedulesPreview, schedulesResume, schedulesShow } from './commands/schedules.ts';
-import { tasksCancel, tasksList, tasksResume, tasksShow } from './commands/tasks.ts';
+import { tasksCancel, tasksFind, tasksList, tasksResume, tasksShow } from './commands/tasks.ts';
 import { Ctx } from './context.ts';
 import { redact } from './db.ts';
 import { CliError, EXIT, toCliError, usage } from './errors.ts';
@@ -29,7 +29,7 @@ const help: CommandSpec<Ctx> = {
 };
 
 export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
-  doctor, status, queues, queuesPause, queuesResume, queuesSet, workers, tasksList, tasksShow, tasksCancel, tasksResume,
+  doctor, status, queues, queuesPause, queuesResume, queuesSet, workers, tasksList, tasksShow, tasksFind, tasksCancel, tasksResume,
   schedulesList, schedulesListAlias, schedulesShow, schedulesPause, schedulesResume, schedulesPreview,
   migrateCommand, version, help,
 ];

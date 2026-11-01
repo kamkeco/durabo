@@ -300,6 +300,18 @@ and `result` is absent from its JSON. Errors and audit entries are shown to both
 from business identifiers. Who may see a result is judged by the role the CLI logs in as
 (`session_user`), not by a role set after login.
 
+### `tasks find --key <key> [--queue <queue>] [--after <cursor>]`
+
+The task an idempotency key names (keys are scoped to a queue), through
+`ripresa_v1.find_tasks_by_key`: with `--queue`, one lookup of that queue's reservation; without,
+each queue's in name order, up to 5,000 queues a call, after which it prints a cursor to go on from
+(`--after`, with the same `--key`). Each match shows the task as `tasks list` does, or `deleted by
+retention` while its key stays reserved, until `RESERVED UNTIL`. The key goes to the engine as a
+bound parameter and is never shown back: not in the output, a cursor or an error (the shell's
+history and the process list are the operator's). Exit 6 when no task holds it in what was probed.
+Needs observer or administrator, as `tasks show` does. JSON: `{"tasks": [{"queue", "task_id",
+"reserved_until", "task"}], "probed", "next"}`.
+
 ### `tasks cancel <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
 Cancels at once, or for a running task requests it (the worker stops at its next renewal, or tick
@@ -484,6 +496,7 @@ roles, bounds, cursors, orderings and caps are public interface, stated in the c
 | `task_counts(p_queue text default null, p_cap int default 10000)` | `(state, count, capped)` per state, `finished` included |
 | `list_tasks(p_queue text, p_state text, p_task text, p_after jsonb, p_limit int default 50)` | `{"tasks", "next", "scanned", "capped"}` |
 | `task_detail(p_task_id uuid)` | the task as one JSON object, or NULL |
+| `find_tasks_by_key(p_key text, p_queue text default null, p_after text default null)` | `{"tasks": [{"queue", "task_id", "reserved_until", "task"}], "probed", "next"}`: the key's reservations, never the key |
 | `list_queues(p_after text, p_limit int default 50, p_cap int default 1000)` | `{"queues", "next", "capped"}` |
 | `queue(p_name text)` | one queue's settings, the columns `put_queue` returns; no row for an unknown queue |
 | `schema_migrations(p_after int default 0, p_limit int default 100)` | `{"schema_version", "migrations": [{"version", "name", "checksum", "steps", "recorded_by", "registered_at", "applied_at"}], "next"}` |

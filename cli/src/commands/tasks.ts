@@ -3,6 +3,65 @@
 
 import type { CommandSpec, FlagSpec } from '../args.ts';
 import type { Ctx } from '../context.ts';
+
+/** A reservation of the key tasks find looks for, with its task (null once retention deleted it). */
+interface Found {
+  readonly queue: string;
+  readonly task_id: string;
+  readonly reserved_until: string | null;
+  readonly task: TaskItem | null;
+}
+
+const KEY_FIX = 'check the key and the queue (idempotency keys are scoped to a queue); retention deletes a finished task, and its key\'s reservation once that expires';
+
+/**
+ * tasks find --key (CLI slice 5, item 10): the task an idempotency key names, through
+ * find_tasks_by_key's lookups of each queue's reservation. The key goes to the engine as a bound
+ * parameter and is never printed back, in the output, a cursor or an error.
+ */
+export const tasksFind: CommandSpec<Ctx> = {
+  path: ['tasks', 'find'],
+  summary: 'the task an idempotency key names, in each queue that has it (the key is never shown back)',
+  flags: [
+    { name: 'key', type: 'string', value: '<key>', help: 'the idempotency key, as the producer gave it (1 to 512 bytes)' },
+    { name: 'queue', type: 'string', value: '<queue>', help: 'only this queue: one lookup, as keys are scoped to a queue' },
+    { name: 'after', type: 'string', value: '<cursor>', help: 'go on probing the queues after the cursor the previous run printed' },
+  ],
+  details: [
+    'Without --queue, each queue\'s reservation is looked up in turn, up to 5,000 queues a call, which then prints a cursor',
+    'to go on from. A task retention deleted shows as such while its key stays reserved. Exit 6 when no task holds the key',
+    '(in every queue probed). Needs the observer or administrator role, as tasks show does.',
+  ].join('\n'),
+  async run(ctx) {
+    const key = ctx.str('key');
+    if (key === undefined) throw usage('`ripresa tasks find` needs --key <key>', 'ripresa tasks find --key <idempotency key> [--queue <queue>]');
+    if (key === '' || Buffer.byteLength(key) > 512) throw usage('--key must be 1 to 512 bytes, as idempotency keys are');
+    const queue = ctx.str('queue');
+    const after = ctx.cursor('tasks find');
+    if (after !== null && typeof after !== 'string') throw usage('--after is not a cursor from `ripresa tasks find`', 'pass the cursor the previous run printed, unchanged');
+    if (after !== null && queue !== undefined) throw usage('--after goes on probing queues, and --queue names one: give one of them');
+    const db = await ctx.db();
+    const page = (await db.one<{ page: { tasks: Found[]; probed: number; next: string | null } }>(
+      'select ripresa_v1.find_tasks_by_key($1, $2, $3) as page', [key, queue ?? null, after])).page;
+    const next = page.next === null ? null : encodeCursor(page.next);
+    const where = queue !== undefined ? ` in queue ${queue}` : ` in the ${int(page.probed)} queue(s) probed`;
+    if (page.tasks.length === 0 && next === null) throw new CliError('not_found', `no task holds that key${where}`, KEY_FIX);
+    if (ctx.json) return ctx.emit({ tasks: page.tasks, probed: page.probed, next });
+    if (page.tasks.length > 0) {
+      ctx.out(table(page.tasks, [
+        { header: 'TASK ID', value: (f) => f.task_id },
+        { header: 'QUEUE', value: (f) => f.queue },
+        { header: 'TASK', value: (f) => (f.task === null ? '-' : `${f.task.task}@${f.task.version}`) },
+        { header: 'STATE', value: (f) => (f.task === null ? 'deleted by retention' : f.task.state) },
+        { header: 'RESERVED UNTIL', value: (f) => (f.reserved_until === null ? 'while the task exists' : time(f.reserved_until)) },
+      ]));
+    } else {
+      ctx.out(`no task holds that key${where} yet`);
+    }
+    if (next !== null) ctx.out(`more queues to probe: run it again with the same --key and --after ${next}`);
+  },
+};
+
 import { CliError, EXIT, usage } from '../errors.ts';
 import { duration, encodeCursor, excerpt, int, table, text, time } from '../output.ts';
 
