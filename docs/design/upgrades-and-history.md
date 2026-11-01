@@ -137,6 +137,8 @@ machinery_version()                 -- 42883: an install from before E17 (below)
 migrate_lock(): acquired; held: show the holder and the advice, ask again each second
   (takeover, held by your login role: set role none; pg_terminate_backend(pid), no timeout;
    look for it every 50 ms until it is gone or the deadline passes; set role to the owner; ask again)
+  (every one of these calls under statement_timeout = the time left on the one deadline, set back
+   after it; 57014 or no time left: migrate_unlock(), stop with 55P03 naming the holder)
 migrate_adopt(bundle)               -- adopted, or not needed
 migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress,
                                     -- replaced, registered
