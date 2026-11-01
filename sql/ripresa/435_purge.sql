@@ -40,9 +40,9 @@ end $$;
 -- distinct id, in id order, with its status:
 -- - purged: deleted, with its history, through retention's statement;
 -- - scheduled: its history didn't fit what was left of the call's row budget (purge_row_budget),
---   every row the call reads counting, so it isn't deleted by the call: its expire_at becomes now,
---   and the retention job deletes it in batches (its key's reservation stays what it was:
---   purge_expiry, 430_tick_retention.sql);
+--   every row the call reads counting, so it isn't deleted by the call: its expire_at becomes now
+--   (at max_ts(), its finished_at), and the retention job deletes it in batches (its key's
+--   reservation stays what it was: purge_expiry, 430_tick_retention.sql);
 -- - kept: E06's keep rule keeps it (retention_keeps, asked holding its row);
 -- - locked: another transaction holds the task or its reservation;
 -- - not_finished or not_found.
@@ -130,13 +130,19 @@ begin
     v_fits := array(select i from unnest(v_fits) as i where i <> all (v_late));
   end if;
   if cardinality(v_late) > 0 then
+    -- Each expire_at brought forward to now, or, when now is max_ts(), which as an expire_at never
+    -- passes (contract section 4), to its finished_at: the retention job deletes the task then,
+    -- unless it finished at the bound itself. A retention of 0 from its finish, so I9 holds.
     insert into ripresa.purge_expiry as p (task_id, finished_at, expire_at)
     select t.id, t.finished_at, t.expire_at from ripresa.tasks as t
-    where t.id = any (v_late) and t.idempotency_key is not null and t.expire_at > v_now
+    where t.id = any (v_late) and t.idempotency_key is not null
+      and t.expire_at > case when v_now < ripresa.max_ts() then v_now else t.finished_at end
     on conflict (task_id) do update set finished_at = excluded.finished_at, expire_at = excluded.expire_at
     where p.finished_at is distinct from excluded.finished_at;
-    update ripresa.tasks as t set expire_at = greatest(v_now, t.finished_at)
-    where t.id = any (v_late) and t.expire_at > v_now;
+    update ripresa.tasks as t
+    set expire_at = case when v_now < ripresa.max_ts() then greatest(v_now, t.finished_at) else t.finished_at end
+    where t.id = any (v_late)
+      and t.expire_at > case when v_now < ripresa.max_ts() then v_now else t.finished_at end;
   end if;
   perform ripresa.audit('purge', a.id, null,
             coalesce(v_info -> a.id::text, '{}') || jsonb_build_object('status', a.status, 'reason', p_reason))

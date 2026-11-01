@@ -400,7 +400,8 @@ begin
   end if;
 
   -- Reservations whose task is gone and whose time ran out, at most one batch a call, in expiry
-  -- order and taken without waiting: a producer holding one keeps it until a later pass.
+  -- order and taken without waiting: a producer holding one keeps it until a later pass. One that
+  -- saturated to max_ts() runs out at the bound, as a lease does (contract section 4).
   delete from ripresa.idempotency_keys as k
   where k.ctid = any (array(
     select k2.ctid from ripresa.idempotency_keys as k2
