@@ -12,7 +12,7 @@ import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripr
 import { CliError, type Target, toCliError, usage } from './errors.ts';
 import { type ConnParams, connParams } from './params.ts';
 import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
-import { fallsBack, tlsError, tlsSettings } from './tls.ts';
+import { BINDING_REFUSED, fallsBack, type Tls, tlsError, tlsSettings } from './tls.ts';
 
 declare const __RIPRESA_CLI_VERSION__: string | undefined;
 
@@ -194,14 +194,15 @@ function checkUrl(settings: Settings): void {
  * `url` is the settings' URL without the TLS parameters (tls.ts). A URL node-postgres can't read is
  * a usage error.
  */
-export function newClient(settings: Settings, options: ConnectOptions, ssl: false | ConnectionOptions, conn: ConnParams): { client: pg.Client; target: Target } {
+export function newClient(settings: Settings, options: ConnectOptions, ssl: false | ConnectionOptions, conn: ConnParams, binding: Tls['channelBinding'] = 'prefer'): { client: pg.Client; target: Target } {
   checkUrl(settings);
   const limits = options.limits ?? producerLimits();
   const timeout = connectTimeout(conn);
   const connectMs = timeout === undefined ? limits.connectMs : !options.connectBound ? timeout : timeout === 0 ? limits.connectMs : Math.min(timeout, limits.connectMs);
   let client: pg.Client;
   try {
-    client = new pg.Client({ ...clientConfig(conn.url ?? '', { ...limits, connectMs }, options.applicationName ?? 'ripresa-cli'), ssl });
+    // Channel binding over TLS unless disabled, as libpq's prefer (B2); over plaintext there is nothing to bind to.
+    client = new pg.Client({ ...clientConfig(conn.url ?? '', { ...limits, connectMs }, options.applicationName ?? 'ripresa-cli'), ssl, enableChannelBinding: ssl !== false && binding !== 'disable' });
   } catch (err) {
     throw usage(`${settings.source}: not a PostgreSQL URL (${err instanceof Error ? err.message : String(err)})`,
       'write it as postgresql://user:password@host:5432/database');
@@ -240,6 +241,43 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
  * only when the one before failed as libpq would go on from; plaintext alone over a Unix-domain
  * socket. The last failure is reported, a failure of TLS itself with the mode that asked for it.
  */
+/**
+ * channel_binding=require, as libpq's check_expected_areq (CLI Astra review 2, B2): a password
+ * request (cleartext or MD5) is refused before any password is sent, SASL without
+ * SCRAM-SHA-256-PLUS on a TLS connection before the exchange starts, and AuthenticationOk unless a
+ * SCRAM-SHA-256-PLUS exchange finished first, its server signature verified (trust, cert, ...).
+ * Each refusal fails the connection before the CLI runs anything on it.
+ */
+function requireBinding(client: pg.Client, encrypted: boolean): void {
+  type Handler = (msg: { mechanisms?: string[] }) => void;
+  const c = client as unknown as Record<'_handleAuthCleartextPassword' | '_handleAuthMD5Password' | '_handleAuthSASL' | '_handleAuthSASLFinal', Handler> & {
+    saslSession: { mechanism: string } | null;
+    connection: { emit(event: 'error', err: Error): void; once(event: 'authenticationOk', fn: () => void): void };
+  };
+  const refuse = (message: string): void => {
+    c.connection.emit('error', Object.assign(new Error(message), { code: BINDING_REFUSED }));
+  };
+  const unsupported = (): void => refuse('channel binding required but not supported by the server\'s authentication request');
+  c._handleAuthCleartextPassword = unsupported;
+  c._handleAuthMD5Password = unsupported;
+  const sasl = c._handleAuthSASL.bind(client);
+  c._handleAuthSASL = (msg) => {
+    if (encrypted && (msg.mechanisms ?? []).includes('SCRAM-SHA-256-PLUS')) sasl(msg);
+    else refuse('channel binding is required, but the server did not offer an authentication method that supports channel binding');
+  };
+  let bound = false;
+  const final = c._handleAuthSASLFinal.bind(client);
+  c._handleAuthSASLFinal = (msg) => {
+    const plus = c.saslSession?.mechanism === 'SCRAM-SHA-256-PLUS';
+    final(msg);
+    // finalizeSession verified the server's signature when it cleared the session.
+    bound = plus && c.saslSession === null;
+  };
+  c.connection.once('authenticationOk', () => {
+    if (!bound) refuse('channel binding required, but the server authenticated the client without channel binding');
+  });
+}
+
 export async function connect(settings: Settings, options: ConnectOptions = {}): Promise<Db> {
   checkUrl(settings);
   const conn = connParams(settings.url, settings.source);
@@ -248,17 +286,18 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
   let failure: { err: unknown; target: Target; host: string } | undefined;
   for (let i = 0; i < attempts.length; i++) {
     let encrypted = attempts[i] as boolean;
-    let made = newClient(settings, options, encrypted ? { ...tls.options } : false, conn);
+    let made = newClient(settings, options, encrypted ? { ...tls.options } : false, conn, tls.channelBinding);
     const host = String(made.client.host ?? 'localhost');
     if (host.startsWith('/')) {
       // libpq uses no TLS over a Unix-domain socket.
       attempts = [false];
-      if (encrypted) made = newClient(settings, options, false, conn);
+      if (encrypted) made = newClient(settings, options, false, conn, tls.channelBinding);
       encrypted = false;
     } else if (encrypted && tls.verify === 'full') {
       // The name the certificate must carry; node-postgres gives SNI only a name, never an address.
       (made.client as unknown as { connectionParameters: { ssl: ConnectionOptions } }).connectionParameters.ssl.host = host;
     }
+    if (tls.channelBinding === 'require') requireBinding(made.client, encrypted);
     try {
       await made.client.connect();
       return new Db(made.client, made.target, options.onStop);
@@ -269,6 +308,10 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
     }
   }
   const { err, target, host } = failure as { err: unknown; target: Target; host: string };
+  if ((err as { code?: unknown }).code === BINDING_REFUSED) {
+    throw new CliError('connection', `${(err as Error).message} at ${target.description}, and channel_binding=require (${tls.bindingSource}) refuses that`,
+      'have the server authenticate this role with scram-sha-256 over TLS (pg_hba.conf, a SCRAM password), which binds the session to its certificate; or connect with channel_binding=prefer');
+  }
   throw tlsError(err, tls, ` at ${target.description}`, host) ?? toCliError(err, target, 'connect');
 }
 

@@ -3,7 +3,8 @@
 // pg_ctl, stopped and removed at the end. Its server certificate is self-signed for the name
 // localhost alone (no address), so it is its own CA; another self-signed certificate is the wrong
 // CA; a client CA signs a certificate for the role certuser, whose key also exists encrypted.
-// pg_hba: certuser by certificate over TLS, sslonly refused without TLS, everyone else trusted.
+// pg_hba: certuser by certificate over TLS, sslonly refused without TLS, scramuser by SCRAM and
+// pwuser by a cleartext password (both PASSWORD; CLI Astra review 2, B2), everyone else trusted.
 //
 // ripresa_v1.hello is a stub that records pg_stat_ssl for the session calling it, so `ripresa
 // version --url` proves which connections were encrypted, with no engine installed. The binaries:
@@ -21,6 +22,8 @@ export interface TlsServer {
   readonly dir: string;
   /** The server's self-signed certificate for localhost: the right root certificate. */
   readonly serverCert: string;
+  /** Its private key (for a recorder that presents the same certificate). */
+  readonly serverKey: string;
   /** Another self-signed certificate: the wrong root certificate. */
   readonly otherCert: string;
   /** certuser's certificate, its key (0600), and the same key encrypted with `passphrase`. */
@@ -45,6 +48,9 @@ export function pgBin(): string | undefined {
   for (const v of ['17', '18', '16', '15']) candidates.push(`/opt/homebrew/opt/postgresql@${v}/bin`, `/usr/local/opt/postgresql@${v}/bin`, `/usr/lib/postgresql/${v}/bin`);
   return candidates.find((d): d is string => d !== undefined && d !== '' && existsSync(join(d, 'initdb')) && existsSync(join(d, 'pg_ctl')));
 }
+
+/** scramuser's and pwuser's password. */
+export const PASSWORD = 'e2e-tls-secret';
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -105,6 +111,8 @@ export async function startTlsServer(bin: string): Promise<TlsServer> {
       'hostssl all certuser all cert',
       'hostnossl all certuser all reject',
       'hostnossl all sslonly all reject',
+      'host all scramuser all scram-sha-256',
+      'host all pwuser all password',
       'host all all all trust', '',
     ].join('\n'));
     execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(dir, 'server.log'), '-w', '-t', '60', 'start'], { stdio: 'pipe' });
@@ -119,6 +127,7 @@ export async function startTlsServer(bin: string): Promise<TlsServer> {
       }
     };
     await sql(`create role certuser login; create role sslonly login;
+      create role scramuser login password '${PASSWORD}'; create role pwuser login password '${PASSWORD}';
       create schema ripresa_v1; grant usage on schema ripresa_v1 to public;
       create table public.seen (app text, ssl boolean, version text, client_dn text);
       grant insert on public.seen to public;
@@ -128,7 +137,7 @@ export async function startTlsServer(bin: string): Promise<TlsServer> {
               select 1, 1, null::text, false $$`);
     return {
       port, dir, passphrase,
-      serverCert: join(dir, 'server.crt'), otherCert: join(dir, 'other.crt'),
+      serverCert: join(dir, 'server.crt'), serverKey: join(dir, 'server.key'), otherCert: join(dir, 'other.crt'),
       clientCert: join(dir, 'client.crt'), clientKey: join(dir, 'client.key'), clientKeyEncrypted: join(dir, 'client-encrypted.key'),
       url: (user = 'ripresa', host = 'localhost', params = {}) => {
         const query = new URLSearchParams(params).toString();

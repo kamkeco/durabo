@@ -41,7 +41,18 @@ export interface Tls {
   readonly roots: string;
   /** node's TLS options for an encrypted attempt (verify-full adds the host). */
   readonly options: ConnectionOptions;
+  /**
+   * channel_binding, libpq's prefer by default (CLI Astra review 2, B2): prefer and require use
+   * SCRAM-SHA-256-PLUS whenever the server offers it over TLS; require refuses any other
+   * authentication (db.ts); disable never binds.
+   */
+  readonly channelBinding: 'disable' | 'prefer' | 'require';
+  /** Where channel_binding came from. */
+  readonly bindingSource: string;
 }
+
+/** An error's code when channel_binding=require refused the server's authentication (db.ts). */
+export const BINDING_REFUSED = 'RIPRESA_CHANNEL_BINDING';
 
 function read(path: string, what: string, from: string): string {
   try {
@@ -61,9 +72,11 @@ function present(path: string): boolean {
 export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   const get = (keyword: string): { value: string; from: string } | undefined => params.get(keyword);
   const binding = get('channel_binding');
-  if (binding !== undefined && binding.value !== 'disable' && binding.value !== 'prefer') {
-    throw usage(`${binding.from}: channel_binding=${binding.value} isn't implemented by the CLI (it accepts disable or prefer), and it won't connect with weaker security than was asked`, FIX);
+  if (binding !== undefined && binding.value !== 'disable' && binding.value !== 'prefer' && binding.value !== 'require') {
+    throw usage(`${binding.from}: channel_binding=${binding.value} isn't one of libpq's values (disable, prefer, require)`, FIX);
   }
+  const channelBinding = (binding?.value ?? 'prefer') as Tls['channelBinding'];
+  const bindingSource = binding?.from ?? 'the default';
   const rootGiven = get('sslrootcert');
   const system = rootGiven?.value === 'system';
   const modeGiven = get('sslmode');
@@ -76,7 +89,7 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
     throw usage(`sslrootcert=system (${rootGiven?.from}) needs sslmode=verify-full, as in libpq 16, but ${modeGiven?.from} says ${mode}`,
       'drop sslmode (sslrootcert=system implies verify-full) or set it to verify-full; or point sslrootcert at a CA file');
   }
-  if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', options: {} };
+  if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', options: {}, channelBinding, bindingSource };
 
   // The root certificates: system's, a file given, or ~/.postgresql/root.crt when it exists.
   const rootPath = rootGiven !== undefined && !system ? rootGiven.value : join(home, '.postgresql', 'root.crt');
@@ -119,7 +132,7 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   };
   const attempts = mode === 'allow' ? [false, true] : mode === 'prefer' ? [true, false] : [true];
   const roots = system ? 'the system\'s root certificates (sslrootcert=system)' : ca !== undefined ? `root certificate file ${rootPath}` : 'none';
-  return { mode, modeSource, attempts, verify, roots, options };
+  return { mode, modeSource, attempts, verify, roots, options, channelBinding, bindingSource };
 }
 
 /** Failures that never reached TLS: the next attempt would fail the same way. */
@@ -134,6 +147,8 @@ function networkOnly(err: unknown): boolean {
 
 /** libpq's fallback: whether the attempt that failed goes on to the next one. */
 export function fallsBack(tls: Tls, encrypted: boolean, err: unknown): boolean {
+  // channel_binding=require refused the authentication: no other attempt can bind either.
+  if ((err as { code?: unknown } | undefined)?.code === BINDING_REFUSED) return false;
   // prefer: TLS failed (refused, a handshake or a check that failed, the server's error on it): plaintext.
   if (tls.mode === 'prefer' && encrypted) return !networkOnly(err);
   // allow: the server refused the plaintext connection (an error it sent): TLS.

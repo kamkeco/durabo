@@ -71,9 +71,21 @@ back to plaintext when the check fails, as libpq's does. `sslrootcert=system` ta
 root certificates and implies `verify-full` (a weaker `sslmode` with it is refused), as in libpq 16.
 The client certificate is sent when its file exists; its key must then exist and have no group or
 world access (0600, or 0640 owned by root), and `sslpassword` decrypts an encrypted key. A
-Unix-domain socket never uses TLS. libpq's other security settings are refused before connecting,
+Unix-domain socket never uses TLS.
+
+**Channel binding has libpq's meaning** (CLI Astra review 2, B2). `channel_binding` (else
+`PGCHANNELBINDING`) is `prefer` by default: over TLS, the CLI authenticates with
+SCRAM-SHA-256-PLUS whenever the server offers it, binding the session to the server's certificate,
+and otherwise falls back as libpq does (SCRAM-SHA-256, or the method the server asks for).
+`disable` never binds. `require` binds, and refuses, as libpq does, before it runs anything: a
+password request (cleartext or MD5), refused before any password is sent; SASL without
+SCRAM-SHA-256-PLUS, or without TLS; and a server that authenticates the client without a
+SCRAM-SHA-256-PLUS exchange whose server signature it verified (trust, a client certificate). Each
+exits 3, naming `channel_binding=require` and where it came from.
+
+libpq's other security settings are refused before connecting,
 with exit 2, unless at the value that is what the CLI does anyway: `sslnegotiation` (`postgres`
-only), `gssencmode` (`disable` only), `channel_binding` (`disable` or `prefer`), `sslsni` (`1`),
+only), `gssencmode` (`disable` only), `sslsni` (`1`),
 `sslcertmode` (`allow`), `sslcompression` (`0`), and `sslcrl`, `sslcrldir`,
 `ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslkeylogfile`, `require_auth` and
 `requirepeer`, or their variables; so are any other `sslmode`, and a `~/.postgresql/root.crl` when
