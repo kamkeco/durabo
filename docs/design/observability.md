@@ -78,3 +78,149 @@ heartbeat; an idle tick and its growth; promotion per task; plus recovery's over
 fresh-keys burst ratio. A number fails 10% above `bench/gate-baseline.json`. E18 reuses the method
 and both databases. It lacks a `complete` and a `fail`, which every counter design touches; the
 scrape's cost; `explain`'s cost; and a check that the counters equal the table (Part 2.9 adds them).
+
+## Part 2: the design
+
+### 2.1 Counts maintained incrementally
+
+**Decision: count transitions, not states, in an insert-only table (candidate (c)).** Every
+transition of a task writes one row to `ripresa.metric_deltas` in its own transaction, from an
+`AFTER ... FOR EACH ROW` trigger on `ripresa.tasks` (an insert; an update of `state`; the delete of a
+live task). `tick`'s new `metrics` job folds the rows into `ripresa.metric_totals`, one row per
+routing key and transition, and `ripresa.metric_latency`, one row per queue, kind, outcome and
+histogram bucket. A scrape adds the rows not yet folded to the totals, in one statement. Every
+count is a sum of transitions: a state's gauge is what entered it less what left it.
+
+**What is counted.** A delta is `(queue, task, version, from_state, to_state, cause, ms)`: `from` is
+`-` for an insert, `to` is `-` for a delete. From it:
+
+| Count | From the transitions |
+|---|---|
+| Tasks by queue and state, and per routing key | gauges for the six live states: in less out |
+| The ready backlog | the `ready` gauge |
+| The oldest ready task's age | not a count: a probe of each routing key the `ready` gauge says has work (2.2) |
+| Enqueued, started (claims), finished by state | `-` → any; `ready` → `running`; any → `succeeded`, `failed`, `cancelled` (monotonic: retention never subtracts) |
+| Retries | `running` → `scheduled` or `ready` with a failure cause |
+| Failures | attempts ended `failed`, by cause; tasks finished `failed` |
+| Lost leases, recoveries | transitions out of `running` with cause `lease_expired`; those back to `scheduled` or `ready` |
+| Quarantined rows | the `quarantined` gauge; quarantines, by cause; and `maintenance_errors` rows, counted per job as `ripresa.maintenance_error` writes them (a row a job could neither process nor quarantine) |
+| Resumed | `quarantined`, `failed`, `cancelled` → `ready` |
+| Schedule-to-start, attempt duration | the `ms` of `ready` → `running` and of every transition out of `running` (2.3) |
+
+The **cause** is `''` for most transitions; `continued` when `run` grows (`continue_as_new`); and,
+for a transition that charges a failure (`failures` grows) or enters `failed`, `cancelled` or
+`quarantined` with a new error, the error's type when it is one of a fixed vocabulary: the engine's
+own (`lease_expired`, `deadline_exceeded`, `cancel_enforced`, `maintenance_error`, `cancelled`) and
+the SDKs' shared one (`nondeterminism`, `undecodable_checkpoint`, `value_profile`, `step_timeout`,
+`unknown_task`), else `error`. A handler's own error type is the application's and unbounded, so it
+is never a label. The trigger reads the error only on those transitions, never on a claim or a
+completion, so a large stored error costs the hot path nothing.
+
+Counting per routing key gives E11 exact live counts per version and state (STATUS: "the
+inventory's index stays until E18's design shows exact counters per version and state"), with one
+exception: a `scheduled` task that sleeps and one that waits for its retry are one state, and a
+promotion can't tell which it was, so "sleeping" stays E11's probe (Part 4, Q3).
+
+**The candidates, measured** (Part 3.1 has the method and every run; buffers are exact,
+throughput is indicative on a machine at load 12 to 35):
+
+| | enqueue | claim | complete | fail, retry | waits with 32 claimers | a REPEATABLE READ producer after another's enqueue | rows after ~60,000 transitions, unfolded |
+|---|---|---|---|---|---|---|---|
+| none (`main`) | 13 | 43 | 51 | 49 | 37–57% of samples | commits | – |
+| (a) one row per key | 18 | 50 | 56 | 54 | 91–95%, 20,000–33,000 waits; throughput halved | `40001` | 10 |
+| (b) 16 shards per key | 18 | 50 | 56 | 54 | 80–87%, 1,800–4,900 waits | `40001` | 88 |
+| (b′) adaptive shards, as `flow_counts` | 20 | 51 | 59 | 57 | 46–55%, as `main` | commits (it inserts at REPEATABLE READ; `flow_counts` itself raises `40001`) | 6,425 |
+| (c) insert-only deltas | 15 | 46 | 52 | 50 | 50–56%, as `main` | commits | 132,242 |
+| (d) none, bounded probes | 13 | 43 | 51 | 49 | as `main` | commits | – |
+
+Why (c):
+
+1. **It never waits and never conflicts, at any isolation level.** An insert with a fresh identity
+   key decides nothing, takes no row lock and meets no unique conflict. (a) and (b) serialize every
+   transition of a key on its row: 32 claimers spent 91–95% of the time waiting with (a), and a
+   producer inside a REPEATABLE READ transaction fails with `40001` whenever any other transaction
+   of its queue committed first (probe `/tmp/e18/probe_rr.py`). That breaks "no new wait on a
+   worker-facing call" and adds a retry to every E08 transactional step that enqueues.
+2. **It is the cheapest write:** 2 buffers on an enqueue, 3 on a claim, 1 on a completion, against
+   5 to 8 for the others. The prototype with every field and the identity key costs more (Part 3.1).
+3. **Writers never read the counters,** so a long transaction elsewhere can't slow them. (b′)'s
+   probe walks every version of its row that a long transaction keeps from pruning, on every
+   transition, as a claim walks dead ready entries (contract section 7).
+4. **The fold shapes the totals for their readers.** One delta feeds the per-key totals (E11), the
+   per-queue latency histograms and the scrape's per-queue view; (a), (b) and (b′) would need one
+   write per shape.
+
+Its price is that the scrape adds what isn't folded yet, so its cost follows the fold (2.2): `tick`
+folds every second, and the scrape caps what it adds and says so. (b′) is the alternative: rows
+bounded by concurrency even without `tick`, at about 7 buffers a transition and the long-transaction
+walk; its writer must update by id, not by `ctid` as `flow_counts` does, or a row another transaction
+updated after the statement's snapshot is missed and a new one inserted (6,425 rows after ~60,000
+transitions). (d) can't meet the scrape's target: a capped count of 1M ready tasks reads 1M entries.
+It stays for what counters can't give: the oldest ready task's age and the demand read (2.4).
+
+**Exactness at every isolation level** (section 3, "Snapshots"):
+
+- *The writer* decides nothing, so the rule asks nothing of it. Its row commits or rolls back with
+  the transition, in the same transaction and subtransaction: a `tick` job's per-row scope that
+  rolls back takes its deltas with it, and a rollback needs no compensation.
+- *The fold* decides that some deltas are now in the totals. It locks the deltas it folds by id
+  (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their sums to the totals, in
+  one statement. A delta in flight is invisible and stays. At REPEATABLE READ, a delta another fold
+  deleted after the snapshot raises `40001` at the lock, and a totals row another fold updated
+  raises it at the upsert (it writes the row the change wrote): `tick` reruns.
+- *The scrape* is an observer read and returns what its snapshot has. A transition is visible
+  exactly when its delta is, and a fold's deletes and totals become visible together, so the totals
+  plus the visible deltas are exactly the transitions the snapshot sees, at every level, provided
+  both are read by one statement: at READ COMMITTED two statements could see a fold between them
+  and count its rows twice or not at all. `metrics()` is one statement.
+- The prototype held this (`/tmp/e18/probe_full.py`, :55440): 300 one-statement comparisons of the
+  gauges with the tasks table under 8 writers and a concurrent fold, no difference; a REPEATABLE
+  READ scrape gave the same answer before and after other sessions' transitions and a fold.
+
+**Deletes.** Retention and `purge` delete finished tasks, which no gauge counts: the trigger's
+`WHEN` clause skips them in C, without calling the function, so they cost nothing per task, and
+finished counts are monotonic totals. A live task deleted outside the engine's paths is counted, so
+the live gauges stay exact. `TRUNCATE ripresa.tasks` (test installs) truncates the metric tables
+too, from a statement trigger.
+
+**Drift and its repair.** The counts drift only when a transition bypasses the trigger:
+`session_replication_role = replica`, a disabled trigger, writes by hand to the tasks or metric
+tables (all the owner's or a superuser's), or a bug. `ripresa_v1.recount_metrics(p_queue text)`
+(administrator, audited) repairs a queue: it runs only at REPEATABLE READ or SERIALIZABLE (`25000`
+at READ COMMITTED, before it reads anything), counts the queue's live tasks per routing key and
+state through their indexes (`tasks_ready`, `tasks_listed`, `tasks_running`, `tasks_held`), reads
+the counters' gauges in the same snapshot, and inserts one correcting delta per difference
+(`-` → state, `n` the difference). Transitions committed after its snapshot carry their own deltas
+and ones in flight are in neither read, so once it commits the gauges equal the table, whatever
+folds ran meanwhile. It reads the queue's live tasks, not its history: a repair, not a routine
+call. `ripresa doctor` compares the gauges with the bounded counts of `task_counts` where those are
+exact (below their cap) and suggests it. Monotonic totals aren't repaired: Prometheus reads a reset
+as a counter restart.
+
+**No new wait on a worker-facing call.** The writer is an insert; workers never read or lock a
+delta or a total; the fold locks only deltas and the totals no worker touches. The measured waits
+stayed at `main`'s (Part 3.1).
+
+**The `metrics` job,** number 80 (the contract's block for E18), last in `tick`'s order, by section
+8's rules:
+
+- (a) It opens no exception scope: summing at most 150 rows of integers can't raise a row's own
+  error. The jobs before it reserve `tick_min_share()` for it, as for any job.
+- (b) It catches nothing, so `40001` and `40P01` abort the tick.
+- (c) It never waits: deltas `FOR UPDATE SKIP LOCKED`; the totals are written only by this job,
+  under its lock.
+- (d) Nothing starves: the oldest deltas go first, and a delta another transaction holds (only a
+  writer's own, invisible until it commits) is taken by a later batch.
+- (e) It reports `next_due_at` now while it stopped with deltas left (`more`), and `null` otherwise:
+  unfolded deltas are never overdue work, since the scrape is exact either way, so an idle install's
+  `tick` waits as long as before.
+- (f) A batch folds 150 deltas, touching at most 450 rows: the deltas, and at most as many totals
+  and latency rows. Batches repeat until no delta is left or the time budget ends, the first one
+  always.
+- (g) Every statement is an index probe: the deltas' primary key in id order, the totals' and
+  histograms' primary keys for the upserts. An idle tick reads the head of the deltas' key: about
+  2 buffers (Part 3.1).
+
+Deltas are inserted and deleted at the transition rate, so the table gets `flow_free`'s autovacuum
+settings (500 dead rows, no scale factor). A long transaction keeps dead deltas, and the fold's
+index scan steps over them until vacuum: section 7's envelope, paid by `tick`, not by workers.
