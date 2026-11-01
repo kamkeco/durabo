@@ -126,14 +126,16 @@ promotion can't tell which it was, so "sleeping" stays E11's probe (Part 4, Q3).
 **The candidates, measured** (Part 3.1 has the method and every run; buffers are exact,
 throughput is indicative on a machine at load 12 to 35):
 
-| | enqueue | claim | complete | fail, retry | waits with 32 claimers | a REPEATABLE READ producer after another's enqueue | rows after ~60,000 transitions, unfolded |
+| | enqueue | claim | complete | fail, retry | waits with 32 claimers | a REPEATABLE READ producer after another's enqueue | unfolded rows at the end of a run (60,000–140,000 transitions) |
 |---|---|---|---|---|---|---|---|
-| none (`main`) | 13 | 43 | 51 | 49 | 37–57% of samples | commits | – |
-| (a) one row per key | 18 | 50 | 56 | 54 | 91–95%, 20,000–33,000 waits; throughput halved | `40001` | 10 |
+| none (`main`) | 13 | 43 | 49–51 | 47–49 | 37–57% of samples | commits | – |
+| (a) one row per key | 18 | 50 | 56–58 | 54–56 | 91–95%, 19,000–33,000 waits; throughput halved | `40001` | 10 |
 | (b) 16 shards per key | 18 | 50 | 56 | 54 | 80–87%, 1,800–4,900 waits | `40001` | 88 |
-| (b′) adaptive shards, as `flow_counts` | 20 | 51 | 59 | 57 | 46–55%, as `main` | commits (it inserts at REPEATABLE READ; `flow_counts` itself raises `40001`) | 6,425 |
-| (c) insert-only deltas | 15 | 46 | 52 | 50 | 50–56%, as `main` | commits | 132,242 |
-| (d) none, bounded probes | 13 | 43 | 51 | 49 | as `main` | commits | – |
+| (b′) adaptive shards by `ctid`, as `flow_counts` | 20 | 51 | 59 | 57 | 46–55%, as `main` | commits (it inserts at REPEATABLE READ; `flow_counts` itself raises `40001`) | 6,425–6,540 |
+| (b″) adaptive shards by id | 21 | 52 | 60 | 58 | 47–60%, as `main` | commits (likewise) | 144–169 |
+| (c) insert-only deltas, no index | 15 | 46 | 52–54 | 50–52 | 45–59%, as `main` | commits | one per transition |
+| (c) as designed: identity key, cause, latency, attempt probe | 17 | 49 | 57–59 | 55–57 | 41–53%, as `main` | commits | one per transition |
+| (d) none, bounded probes | 13 | 43 | 49–51 | 47–49 | as `main` | commits | – |
 
 Why (c):
 
@@ -143,8 +145,9 @@ Why (c):
    producer inside a REPEATABLE READ transaction fails with `40001` whenever any other transaction
    of its queue committed first (probe `/tmp/e18/probe_rr.py`). That breaks "no new wait on a
    worker-facing call" and adds a retry to every E08 transactional step that enqueues.
-2. **It is the cheapest write:** 2 buffers on an enqueue, 3 on a claim, 1 on a completion, against
-   5 to 8 for the others. The prototype with every field and the identity key costs more (Part 3.1).
+2. **It is the cheapest write:** as designed, 4 buffers on an enqueue, 6 on a claim and 8 on a
+   completion (3 of them the attempt-duration probe, which Part 4, Q5 removes), against 5 to 9 for
+   every other candidate on every call.
 3. **Writers never read the counters,** so a long transaction elsewhere can't slow them. (b′)'s
    probe walks every version of its row that a long transaction keeps from pruning, on every
    transition, as a claim walks dead ready entries (contract section 7).
@@ -154,11 +157,12 @@ Why (c):
    that read 2,500 rows and planned for 12 ms a call).
 
 Its price is that the scrape adds what isn't folded yet, so its cost follows the fold (2.2): `tick`
-folds every second, and the scrape caps what it adds and says so. (b′) is the alternative: rows
-bounded by concurrency even without `tick`, at about 7 buffers a transition and the long-transaction
-walk; its writer must update by id, not by `ctid` as `flow_counts` does, or a row another transaction
-updated after the statement's snapshot is missed and a new one inserted (6,425 rows after ~60,000
-transitions). (d) can't meet the scrape's target: a capped count of 1M ready tasks reads 1M entries.
+folds every second, and the scrape caps what it adds and says so. (b″) is the alternative: rows
+bounded by concurrency even without `tick` (144–169 after 140,000 transitions), at 8 to 9 buffers a
+transition and the long-transaction walk. Its writer must update by id: by `ctid`, as `flow_counts`
+does, a row another transaction updated after the statement's snapshot is missed and a new one
+inserted (b′: 6,425 rows). (d) can't meet the scrape's target: a capped count of 1M ready tasks reads
+1M entries.
 It stays for what counters can't give: the oldest ready task's age and the demand read (2.4).
 
 **Exactness at every isolation level** (section 3, "Snapshots"):
