@@ -3,8 +3,9 @@
 -- A key's limit, created by the first claim of one of its tasks, with the queue's per-key settings:
 -- its id; 0 when the queue no longer limits keys; NULL when another transaction is creating it or
 -- changing the queue's limits, and the claim leaves the task for later. Never waits: both advisory
--- locks are tried, so only one transaction at a time can be inserting the row, and put_queue, which
--- takes the queue's lock exclusively, waits for creators to finish.
+-- locks and the queue's row are tried, so only one transaction at a time can be inserting the row,
+-- and put_queue, which takes the queue's lock exclusively, waits for creators to finish. Claims
+-- creating different keys of one queue share both the queue's lock and its row (review B7).
 create function ripresa.flow_new_key(p_queue text, p_key text, p_now timestamptz) returns bigint
 language plpgsql
 as $$
@@ -16,9 +17,21 @@ begin
      or not pg_try_advisory_xact_lock(ripresa.flow_lock_space(), hashtext(p_queue || E'\n' || p_key)) then
     return null;
   end if;
-  -- The queue's settings after the locks: a change committed since the claim read them shows here,
-  -- or under REPEATABLE READ raises 40001.
-  select * into v_queue from ripresa.queues as q where q.name = p_queue for key share;
+  -- The queue's settings after the locks, as committed (contract section 3, "Snapshots"): under
+  -- READ COMMITTED this statement sees every put_queue that released the queue's lock, and under
+  -- REPEATABLE READ and SERIALIZABLE FOR SHARE raises 40001 if put_queue changed the row since this
+  -- snapshot, so the key's limit never takes settings put_queue replaced. Not FOR KEY SHARE, which
+  -- would return them, since put_queue's update changes no key. Nor a write, which would make a
+  -- queue's key limits one at a time, every other claim of a new key leaving its task for later
+  -- (review B7). The other side of the race, a put_queue that must see this limit to change it, is
+  -- the advisory protocol: this transaction holds the queue's lock shared until it ends, and
+  -- put_queue takes it exclusively before it reads the queue's key limits, at READ COMMITTED only
+  -- when it changes them (put_queue, 100_queues.sql). put_queue, the only writer of the row, holds
+  -- that lock while it does, so SKIP LOCKED skips only a lock taken by hand, and this never waits.
+  select * into v_queue from ripresa.queues as q where q.name = p_queue for share skip locked;
+  if not found then
+    return null;
+  end if;
   if v_queue.max_running_per_key is null then
     return 0;
   end if;
@@ -52,7 +65,10 @@ end $$;
 -- can lock, or owes rows it can't lock, and the caller parks the task as held by it (the tokens
 -- locked so far stay as they are) for the next free or tick's flow job to admit; -1 when a key's
 -- limit is being created or changed, or its transaction paid its 100 debts, and the caller leaves
--- the task ready. Every statement is an index probe, with LIMIT only as the constant 1
+-- the task ready. A limit it takes a token of, it reads as committed (flow_fresh): under REPEATABLE
+-- READ or SERIALIZABLE a change committed since the snapshot raises 40001, and one under way leaves
+-- the task ready, so a free in this transaction that missed a lowering never lends its token to a
+-- take here (review B1). Every statement is an index probe, with LIMIT only as the constant 1
 -- (200_claim.sql).
 create function ripresa.flow_claim(
   p_task_id uuid, p_epoch bigint, p_queue text, p_own boolean, p_per_key boolean, p_key text,
@@ -97,6 +113,9 @@ begin
     if v_slot is not null then
       v_slots := v_slots || 0::bigint;
     else
+      if not ripresa.flow_fresh(v_limits[i]) then
+        return -1;
+      end if;
       loop
         -- Whether the limit owes, rows other transactions hold included.
         v_debt := exists (select 1 from ripresa.flow_owed as o where o.key_id = v_limits[i]);
@@ -229,6 +248,8 @@ begin
   end if;
   if (p_old.max_running_per_key, p_old.keep_slots_per_key)
      is distinct from (p_new.max_running_per_key, p_new.keep_slots_per_key) then
+    -- Only under READ COMMITTED (put_queue refuses the change otherwise): this statement, after
+    -- the lock, sees every key limit made by a claim the lock waited for.
     for v_key in select k.key from ripresa.flow_keys as k where k.queue = p_new.name and k.key is not null
                  order by k.key loop
       perform ripresa.flow_set_limit(p_new.name, v_key, p_new.max_running_per_key, p_new.keep_slots_per_key, p_now);
