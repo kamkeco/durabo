@@ -281,13 +281,13 @@ test('migrate installs into an empty database, lists what it would run with --dr
 test('help: the commands, a group\'s, and one command\'s flags and exit codes', async ({ procs }) => {
   const all = await cli(procs, null, ['help'], { url: null });
   expect(all.code).toBe(0);
-  for (const name of ['doctor', 'status', 'queues', 'workers', 'tasks list', 'tasks show', 'tasks cancel', 'tasks resume', 'schedules', 'schedules show',
+  for (const name of ['doctor', 'status', 'queues', 'queues pause', 'queues resume', 'queues set', 'workers', 'tasks list', 'tasks show', 'tasks find', 'tasks cancel', 'tasks resume', 'schedules', 'schedules show',
     'schedules pause', 'schedules resume', 'schedules preview', 'migrate', 'version']) {
     expect(all.stdout).toMatch(new RegExp(`^  ${name}\\s{2,}\\S`, 'm'));
   }
   expect(all.stdout).toContain('exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection');
   const group = await cli(procs, null, ['tasks', '--help'], { url: null });
-  expect({ code: group.code, lines: group.stdout.split('\n').filter((l) => /^ {2}tasks /.test(l)).length }).toEqual({ code: 0, lines: 4 });
+  expect({ code: group.code, lines: group.stdout.split('\n').filter((l) => /^ {2}tasks /.test(l)).length }).toEqual({ code: 0, lines: 5 });
   const one = await cli(procs, null, ['tasks', 'list', '--help'], { url: null });
   expect(one.code).toBe(0);
   expect(one.stdout).toMatch(/^usage: ripresa tasks list \[--queue <queue>\] \[--state <state>\] \[--task <name>\] \[--limit <n>\] \[--after <cursor>\]/);
