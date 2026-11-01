@@ -75,6 +75,9 @@ from (values
   ('worker', 'spawn(uuid,bigint,uuid,integer,text,text,jsonb,jsonb)'),                   -- E06
   ('worker', 'wait_tasks(uuid,bigint,uuid,integer,text,uuid[],text,bigint,jsonb)'),      -- E06
   ('worker', 'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)'),                           -- E06
+  -- E11: a patch is lease-owned; a replay's outline is read without a lease, like checkpoints.
+  ('worker', 'patched(uuid,bigint,uuid,integer,text)'),                                  -- E11
+  ('worker,observer', 'replay_outline(uuid)'),                                           -- E11
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
   ('administrator', 'put_queue(text,jsonb)'),

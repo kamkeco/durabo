@@ -87,6 +87,9 @@ const MATRIX: Record<string, Role[]> = {
   // is every connecting role's, so an SDK can refuse a transactional step on another database.
   'transaction_checkpoint(uuid,bigint,uuid,integer,text,jsonb,xid8)': ['worker'],
   'engine_database()': ALL,
+  // E11 (changing workflow code): a patch is lease-owned; a replay's outline is read like checkpoints.
+  'patched(uuid,bigint,uuid,integer,text)': ['worker'],
+  'replay_outline(uuid)': ['worker', 'observer'],
 };
 
 interface Fn {
