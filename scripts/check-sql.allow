@@ -177,6 +177,20 @@ function pg_is_in_recovery    whether the server is a hot standby, where drain_s
 function nextval              the drain signal's next value, taken by drain_version under drain_ack's row lock and once by the install
 function pg_sequence_last_value the drain signal's last value, outside MVCC: read by the drain check at REPEATABLE READ and SERIALIZABLE and by tick's catch-up
 
+# The checkpoint writers (E11, versioning.md section 2.1; the "writer" rule in scripts/check-sql.mjs):
+# the only functions that insert into ripresa.checkpoints. patched's conflict guard holds only if
+# every writer of a seq of 0 or more takes the task row lock before it inserts and keeps it until its
+# transaction ends; each line says how this one does.
+writer ripresa_v1.put_checkpoint  lock_lease (FOR NO KEY UPDATE of the task row) before its insert (310_checkpoints.sql)
+writer ripresa_v1.sleep           lock_lease before its insert (310_checkpoints.sql)
+writer ripresa_v1.transaction_checkpoint lock_lease before its insert (700_transactions.sql)
+writer ripresa.store_checkpoint   E06's durable calls (send, receive, spawn, wait_tasks) call it after their lock_lease (500_waits.sql)
+writer ripresa.cancel_at_wait     a durable wait already cancelled, after the caller's lock_lease (500_waits.sql)
+writer ripresa.resolve_wait       a resolver: send_to locks the waiting task FOR NO KEY UPDATE, child_finished updates the parent's wait_version, before it (500_waits.sql)
+writer ripresa.tasks_wait_trigger a cancellation's outcome, fired by the UPDATE of the task's state, which holds its row (500_waits.sql)
+writer ripresa.time_out_waits     tick's wait timeouts, on the batch tick_waits locked FOR NO KEY UPDATE SKIP LOCKED (530_wait_jobs.sql)
+writer ripresa_v1.patched         its own negative seqs only, under lock_lease (850_patches.sql)
+
 # This transaction's own counts of the rows it wrote in a relation, by OID, from the backend's
 # pending statistics (973_migrate_steps.sql's migration_grants_touched, E17): whether a batch run may
 # have changed what the privileges depend on. They read no row.

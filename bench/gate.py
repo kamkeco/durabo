@@ -17,6 +17,8 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
                                  the queue and assigns its wake shard
   enqueue_many_buffers_per_task  buffers of enqueue_many(100), per task
   heartbeat_buffers              buffers of one heartbeat_worker among 500 registered workers
+  sleep_buffers                  buffers of one durable sleep of a claimed task: a transition into
+                                 scheduled, which takes a tasks_versions entry (E11) besides the others
   tick_idle_buffers              buffers of an idle tick on L
   tick_idle_buffers_growth       that over an idle tick on S
   tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
@@ -74,6 +76,7 @@ GATES = {
     "enqueue_new_queue_buffers": (True, None),
     "enqueue_many_buffers_per_task": (True, None),
     "heartbeat_buffers": (True, None),
+    "sleep_buffers": (True, None),
     "tick_idle_buffers": (True, None),
     "tick_idle_buffers_growth": (True, 1.5),
     "tick_promote_buffers_per_task": (True, None),
@@ -256,6 +259,11 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
         (claims.WORKER, claims.CAPS),
     ).fetchone()
     numbers["complete_buffers"] = call_buffers(s, claims.COMPLETE, claimed)
+    # A durable sleep of the same claim: the task becomes scheduled (tasks_scheduled, tasks_listed and
+    # E11's tasks_versions each take an entry) and its attempt is suspended.
+    numbers["sleep_buffers"] = call_buffers(
+        s, "select * from ripresa_v1.sleep(%s, %s, %s, 0, 'nap', null, 3600000)", claimed
+    )
     s.execute(claims.COMPLETE, claimed)
     extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
 
