@@ -20,7 +20,10 @@ and where those settings came from; passwords are never shown.
 
 **Every parameter resolves as libpq resolves it** (CLI Astra review 2, B1). The URL's query is read
 as libpq reads it: each parameter one `key=value` pair (a pair without `=` or with a second one is
-refused), `%XX` decoded and `+` kept as a `+` (write a space as `%20`), `ssl=true` read as
+refused), `%XX` decoded and `+` kept as a `+` (write a space as `%20`), on bytes as libpq decodes
+them, so a non-ASCII character written as it is and its escaped UTF-8 bytes are the same (`café` is
+`caf%C3%A9`; CLI Astra review 3, S9) and bytes that aren't UTF-8 once decoded are refused, exit 2,
+since libpq would send them as they are, `ssl=true` read as
 `sslmode=require`, and the **last** occurrence of a repeated parameter wins. A parameter in the URL
 wins over its variable, and the variable over the default. node-postgres gets a URL with only the
 parameters it resolves as libpq does (`host`, `port`, `user`, `password`), each once, at its last

@@ -150,11 +150,29 @@ export interface ConnParams {
   readonly url: string | undefined;
 }
 
-/** libpq's %XX decoding: '+' stays, a bad or NUL escape is refused. */
+const UTF8_STRICT = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/**
+ * libpq's %XX decoding, which works on bytes: an escape is its byte, and unescaped text keeps its
+ * own bytes, UTF-8 as the command line gave it (CLI Astra review 3, S9: `café` is sent as caf\xc3\xa9,
+ * as psql sends it, where a Latin-1 round trip made it caf\xef\xbf\xbd). '+' stays, a bad or NUL
+ * escape is refused, and so are bytes that aren't UTF-8 (a %E9 alone, say), which libpq would send
+ * byte for byte and node-postgres can't. Messages never show the value: it may be a password.
+ */
 function decode(text: string, source: string): string {
   if (/%(?![0-9a-f]{2})/i.test(text)) throw usage(`${source}: a malformed %-escape in the URL's query`, 'escape a % as %25');
   if (/%00/.test(text)) throw usage(`${source}: %00 in the URL's query, which libpq refuses`, 'remove it');
-  return Buffer.from(text.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(Number.parseInt(hex, 16))), 'latin1').toString('utf8');
+  const bytes: number[] = [];
+  for (const part of text.split(/(%[0-9a-f]{2})/i)) {
+    if (/^%[0-9a-f]{2}$/i.test(part)) bytes.push(Number.parseInt(part.slice(1), 16));
+    else for (const byte of Buffer.from(part, 'utf8')) bytes.push(byte);
+  }
+  try {
+    return UTF8_STRICT.decode(Uint8Array.from(bytes));
+  } catch {
+    throw usage(`${source}: a URL query parameter isn't UTF-8 once %-decoded: libpq would send its bytes as they are, which the CLI can't`,
+      'write non-ASCII characters as they are, or escape each as the %XX of its UTF-8 bytes (é is %C3%A9)');
+  }
 }
 
 /** Where the query starts, as libpq finds it: the first '?' after the user information, if any. */

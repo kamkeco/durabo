@@ -7,7 +7,6 @@
 // variables, the variables set empty, then every other parameter the CLI reads (the default without
 // its variable, or refused, as libpq reads an empty one).
 
-import { execFile } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -16,22 +15,12 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { Processes } from '../../fixtures/index.ts';
 import { quoteIdent } from '../security/helpers.ts';
 import { cli } from './helpers.ts';
-import { PASSWORD, pgBin, skipWithoutPg, startTlsServer, type TlsServer } from './tls-server.ts';
+import { PASSWORD, pgBin, psql, skipWithoutPg, startTlsServer, type TlsServer } from './tls-server.ts';
 
 const BIN = pgBin();
 
 /** The variables these tests set, unset unless a case sets them. */
 const UNSET = Object.fromEntries(['PGSSLROOTCERT', 'PGSSLCRL', 'PGSSLCERT', 'PGSSLKEY', 'PGSSLMODE', 'PGCHANNELBINDING', 'PGCONNECT_TIMEOUT', 'PGAPPNAME', 'PGOPTIONS', 'PGUSER', 'PGPASSWORD', 'PGPASSFILE', 'PGHOST', 'PGCLIENTENCODING'].map((k) => [k, undefined]));
-
-/** psql on the URL, never prompting, with HOME and `env` and no other PG* variable: its exit and output. */
-function psql(url: string, home: string, env: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PG')));
-  return new Promise((resolve) => {
-    execFile(join(BIN as string, 'psql'), [url, '-wXAtc', 'show application_name'], { env: { ...clean, HOME: home, ...env }, timeout: 30_000 }, (err, stdout, stderr) => {
-      resolve({ code: err === null ? 0 : typeof err.code === 'number' ? err.code : -1, stdout: stdout.trim(), stderr: stderr.trim() });
-    });
-  });
-}
 
 interface Both { cli: boolean; psql: boolean; code: number | null; message: string | null; app: string | null; psqlApp: string | null; psqlSaid: string }
 
@@ -41,7 +30,7 @@ async function both(procs: Processes, server: TlsServer, home: string, params: s
   await server.sql('delete from public.seen');
   const r = await cli(procs, null, ['version', '--json'], { url, env: { ...UNSET, HOME: home, ...env } });
   const seen = await server.sql<{ app: string }>('select app from public.seen');
-  const p = await psql(url, home, env);
+  const p = await psql(BIN as string, url, home, env);
   return {
     cli: r.code === 0, psql: p.code === 0, code: r.code,
     message: r.code === 0 ? null : (JSON.parse(r.stderr) as { error: { message: string } }).error.message,

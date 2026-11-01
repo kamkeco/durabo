@@ -12,7 +12,7 @@
 // version --url` proves which connections were encrypted, with no engine installed. The binaries:
 // RIPRESA_E2E_PG_BIN, else pg_config's bindir, else the usual Homebrew and Debian places.
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -72,6 +72,19 @@ export function skipWithoutPg(bin: string | undefined): string | false {
 
 /** scramuser's and pwuser's password. */
 export const PASSWORD = 'e2e-tls-secret';
+
+/**
+ * psql (from `bin`) on the URL, never prompting, with HOME and `env` and no other PG* variable: its
+ * exit and output, for a test that compares the CLI with libpq.
+ */
+export function psql(bin: string, url: string, home: string, env: Record<string, string> = {}, sql = 'show application_name'): Promise<{ code: number; stdout: string; stderr: string }> {
+  const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('PG')));
+  return new Promise((resolve) => {
+    execFile(join(bin, 'psql'), [url, '-wXAtc', sql], { env: { ...clean, HOME: home, ...env }, timeout: 30_000 }, (err, stdout, stderr) => {
+      resolve({ code: err === null ? 0 : typeof err.code === 'number' ? err.code : -1, stdout: stdout.trim(), stderr: stderr.trim() });
+    });
+  });
+}
 
 async function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
