@@ -61,6 +61,9 @@ const phase = (rows: Killed[], name: string) => total(rows.filter((r) => r.phase
 test.describe('python sdk: transactional steps under kills', () => {
   test(`workers killed before, at and after a transactional step's commit: every step's rows exist exactly once, with its checkpoint (${RUNS} killed attempts)`, { timeout: HEAVY ? 3_600_000 : 300_000 }, async ({ db, python }) => {
     await db.query('create table public.tx_ledger (task_id uuid not null, epoch bigint not null, n int not null)');
+    // killedAttempts looks up each attempt's own write: without the index, every count scans the
+    // ledger once per attempt, and the heavy run's counts slowed until it stalled (round 13).
+    await db.query('create index tx_ledger_write on public.tx_ledger (task_id, n, epoch)');
     await db.query(
       'create table public.tx_trace (id bigserial primary key, task_id uuid not null, epoch bigint not null, step int not null, phase text not null, pid int not null, at timestamptz not null default clock_timestamp())',
     );
