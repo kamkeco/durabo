@@ -343,7 +343,7 @@ Totals follow by status and by (task, version). The exit status is 0 when nothin
 
 **Decision: a new operator read, `version_inventory`, counts each (queue, task, version)'s live tasks by state through one new partial index, shows the oldest, the live workers that register it and its drain, and keeps to the reads' rules; `ripresa versions` prints it.** `ready_versions` stays as it is (protocol 1).
 
-*Superseded in part* (the coordinator, after E18's design; merged into this branch before round 4's report): the inventory reads E18's per-key gauges, keeps a bounded probe for sleeping tasks and drops its own index, `tasks_versions`. E11's engine round makes that change, and with it the drain's exact count (section 2.6, step 5), which probes the index as written here. Until then this section describes the index's design, which round 4 doesn't revise.
+*Later, on E18's per-key gauges* (the coordinator, after E18's design round 1 and E11's round 4): E11's engine rounds build the inventory and the drain's exact count (section 2.6, step 5) as written here, with `tasks_versions`. E18's build round 7 moves both onto E18's per-key gauges once E18's design passes: the inventory then reads the gauges, keeps a bounded probe for sleeping tasks and drops `tasks_versions`, and the drain's count reads an exact-now per-key read that says when it can't answer, in which case the drain never reports `empty`.
 
 `version_inventory(p_queue text default null, p_live_ms int default 30000, p_after jsonb default null, p_limit int default 100)` returns one `jsonb` (file `860_inventory.sql`, observer and administrator):
 
