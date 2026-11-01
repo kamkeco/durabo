@@ -12,8 +12,8 @@ ripresa <command> [arguments] [flags]
 ## Connecting
 
 The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQL variables
-(`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGOPTIONS`) and
-`~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `RIPRESA_URL` must be URLs
+(`PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD`, `PGSSLMODE`, `PGSSLROOTCERT`,
+`PGSSLCERT`, `PGSSLKEY`, `PGOPTIONS`) and `~/.pgpass`, with node-postgres's defaults for the rest. `--url` and `RIPRESA_URL` must be URLs
 (`postgresql://` or `postgres://`): a keyword=value string is refused with exit 2, unshown, since it
 may hold a password. Every message about a connection names the host, port, database and user,
 and where those settings came from; passwords are never shown.
@@ -27,6 +27,36 @@ the password; a field that is exactly `*` matches anything, and `\*` is a litera
 at the first unescaped colon (write `\:` and `\\` for a colon and a backslash in it). A file that
 isn't a plain file, or that has group or world access, is ignored; one that can't be read gives no
 password. Each is a warning, and part of the fix when authentication then fails.
+
+**TLS has libpq's meaning.** `sslmode`, `sslrootcert`, `sslcert`, `sslkey` and `sslpassword` come
+from the URL's parameters, else `PGSSLMODE`, `PGSSLROOTCERT`, `PGSSLCERT` and `PGSSLKEY`, else
+libpq's defaults: `sslmode=prefer`, and `~/.postgresql/root.crt`, `postgresql.crt` and
+`postgresql.key` when they exist.
+
+| `sslmode` | What the CLI does |
+|---|---|
+| `disable` | plaintext |
+| `allow` | plaintext; when the server refuses that connection, TLS |
+| `prefer` (default) | TLS; when that fails short of the network (a server without TLS, a failed handshake or check, an error the server sent), plaintext |
+| `require` | TLS, the certificate unchecked, unless a root certificate file exists: then as `verify-ca` |
+| `verify-ca` | TLS, the certificate checked against the root certificate file (which must exist) |
+| `verify-full` | as `verify-ca`, and the certificate must name the host (`ERR_TLS_CERT_ALTNAME_INVALID` otherwise) |
+
+A root certificate file that exists makes every encrypted attempt check the CA, so `prefer` falls
+back to plaintext when the check fails, as libpq's does. `sslrootcert=system` takes the system's
+root certificates and implies `verify-full` (a weaker `sslmode` with it is refused), as in libpq 16.
+The client certificate is sent when its file exists; its key must then exist and have no group or
+world access (0600, or 0640 owned by root), and `sslpassword` decrypts an encrypted key. A
+Unix-domain socket never uses TLS. libpq's other security settings are refused before connecting,
+with exit 2, unless at the value that is what the CLI does anyway: `sslnegotiation` (`postgres`
+only), `gssencmode` (`disable` only), `channel_binding` (`disable` or `prefer`), `sslsni` (`1`),
+`sslcertmode` (`allow`), `sslcompression` (`0`), and `sslcrl`, `sslcrldir`,
+`ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslkeylogfile`, `require_auth` and
+`requirepeer`, or their variables; so are node-postgres's own `ssl` and `uselibpqcompat`, any other
+`sslmode`, and a `~/.postgresql/root.crl` when the certificate is checked (libpq would check that
+revocation list; the CLI doesn't read one). The CLI never connects with weaker security than was
+asked. A failure of TLS itself (a server without it, a certificate that fails the check or doesn't
+name the host) exits 3, naming the `sslmode` and where it came from.
 
 Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
 client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
@@ -56,8 +86,8 @@ below); an error is one JSON object on stderr, `{"error": {"kind", "message", "f
 "warnings"?: [...]}`, and stdout stays empty. Times are UTC: ISO 8601 with microseconds in JSON, to
 the second in tables.
 
-Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use,
-`sslmode=require`'s security notice), are printed once, at the end: a `ripresa: warning: ...` line
+Warnings, the CLI's own and those of Node and node-postgres (a password file it couldn't use),
+are printed once, at the end: a `ripresa: warning: ...` line
 each, or with `--json` the `"warnings"` of the one object on stderr (`{"warnings": [...]}` after a
 command that succeeded). With `--json`, stderr is empty or exactly one JSON object.
 
@@ -79,8 +109,8 @@ nothing counts a whole backlog.
 |---|---|
 | 0 | done; `doctor` found no problem (warnings allowed) |
 | 1 | `doctor` found at least one problem |
-| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704) |
-| 3 | connection: refused, unknown host, authentication, no such database, a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
+| 2 | usage: no command (with `--json`), an unknown command or flag, a missing or invalid argument, a value the engine rejected (22023), a `--url` or `RIPRESA_URL` that isn't a `postgresql://` URL, a setting in the URL's `options` (or `PGOPTIONS`) that PostgreSQL refused at connect (22023, 22P02, 42704), a TLS setting or value the CLI doesn't implement, a root certificate file `verify-ca` or `verify-full` needs that doesn't exist, a private key others can read |
+| 3 | connection: refused, unknown host, authentication, no such database, TLS that failed (a server without it, a certificate that fails the check or doesn't name the host), a lock or statement timeout, a terminated backend, a connection lost during the command (for `migrate`, run it again: it resumes), a read-only server |
 | 4 | no Ripresa engine, a partial one, or one of another protocol (RP002); `migrate` refusing: a partial install, one from before migrations, a bundle the engine refuses |
 | 5 | permission denied (42501): the role's Ripresa mapping; for `migrate`, a role that isn't the engine's owner, or `CREATE` on its schemas granted to another role |
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |

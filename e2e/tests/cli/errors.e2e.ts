@@ -178,16 +178,18 @@ test('warnings and the password file\'s problems go through the CLI\'s output: w
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // node-postgres's warning for sslmode=require, seven lines from Node before: one warning now. The
-  // test server may or may not have TLS.
+  // sslmode has libpq's meaning now (CLI Astra review 1, S1), read by the CLI, so node-postgres's
+  // warning that it treats require as verify-full is gone. The test server may or may not have TLS:
+  // require encrypts, or fails saying the server has none.
   const tls = new URL(db.directUrl);
   tls.searchParams.set('sslmode', 'require');
   const ssl = await cli(procs, null, ['status', '--json'], { url: tls.toString() });
   expect([0, 3]).toContain(ssl.code);
-  expect(JSON.parse(ssl.stderr).warnings).toEqual([expect.stringMatching(/^SECURITY WARNING: The SSL modes 'prefer', 'require', and 'verify-ca' are treated as aliases for 'verify-full'\. .*verify-full/)]);
+  if (ssl.code === 0) expect(ssl.stderr).toBe('');
+  else expect(JSON.parse(ssl.stderr)).toEqual({ error: expect.objectContaining({ kind: 'connection', message: expect.stringContaining("doesn't support TLS, and sslmode=require (sslmode in --url) needs it") }) });
   const sslText = await cli(procs, null, ['status'], { url: tls.toString() });
-  expect(warningLines(sslText.stderr)).toEqual([expect.stringContaining('SECURITY WARNING')]);
-  expect(sslText.stderr).not.toMatch(/\(node:\d+\)|^\s*- If you want/m);
+  expect(warningLines(sslText.stderr)).toEqual([]);
+  expect(sslText.stderr).not.toMatch(/\(node:\d+\)|SECURITY WARNING/);
 });
 
 test('with --json, a missing command is a usage error on stderr, and help is JSON', async ({ procs }) => {
