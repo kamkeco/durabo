@@ -121,6 +121,7 @@ size, and measures:
 | `tick_idle_buffers_growth` | that over an idle tick on S | baseline + 10%, ceiling 1.5 |
 | `tick_promote_buffers_per_task` | the tick that promotes 5,000 due tasks, per task | baseline + 10% |
 | `recovery_overshoot_ms` | recovery past a 1 s lease after a killed worker, worst of 3 trials | ceiling 1,000 ms (HANDOFF: within the lease plus 1 s) |
+| `burst_fresh_keys_ratio` | on S, last: 32 threads claim 1,000 tasks of fresh concurrency keys one at a time, at READ COMMITTED and again at once whatever they get; claim calls per task, over the same for 1,000 tasks of keys whose limits exist (review B7). Only calls made while more than 128 tasks were left count | baseline + 10%, ceiling 1.5 |
 
 How it stays steady on shared CI runners:
 
@@ -136,6 +137,13 @@ How it stays steady on shared CI runners:
   autovacuum off on `ripresa.tasks`, and every buffer count follows the same warm-up.
 - **Margins where time is unavoidable.** Recovery's overshoot is 10 to 100 ms against a 1,000 ms
   criterion. A failed timing check is measured once more before the gate fails.
+- **Counts with their tail cut off.** The burst's claims are counted, not timed. While more than
+  128 tasks are left, a claim always has a ready task no other claim holds, so a claim that comes
+  back empty then means the claims were serialized; the tail, where claimers spin while the last
+  tasks go, varies from run to run with thread scheduling (130 to 2,500 empty claims) and isn't
+  counted. Its baseline, 1.0045, is the median of three runs on `main`'s engine (1.0011, 1.0056,
+  1.0045) on the durable server under the bench lock; ws/snapshots round 2 measured 1.0000,
+  0.9989 and 1.0011, and 8.44, 6.74 and 6.40 on 05867b2, whose key creation wrote the queue's row.
 - **One PostgreSQL version.** The job runs on the PostgreSQL 17 service only; on another major
   version, `gate.py` reports the baseline checks and skips them, and checks the ceilings.
 - **Not gated:** raw latencies and throughput, which only the reference environment can certify.

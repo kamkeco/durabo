@@ -7,6 +7,11 @@
 // RIPRESA_E2E_KEEP_DB=1 keeps each test's database after the test, for inspection; the stale
 // cleanup drops it after STALE_AFTER_MS.
 //
+// RIPRESA_E2E_ISOLATION='repeatable read' or 'serializable' sets each test database's
+// default_transaction_isolation, so every connection to it, SDK workers' and the test's own, runs
+// its transactions at that level unless it chooses one (contract section 3, "Snapshots": the
+// engine is right at every level). Unset, or 'read committed': the server's default.
+//
 // RIPRESA_TEST_POOLER_URL, when set, points `db.url` (the URL handed to workers and other
 // processes under test) at the test database through a connection pooler such as PgBouncer.
 // Everything else connects directly: administration (template build and its locks, CREATE and
@@ -35,6 +40,16 @@ export const ADMIN_URL =
 export const POOLER_URL = process.env.RIPRESA_TEST_POOLER_URL || undefined;
 
 const KEEP = process.env.RIPRESA_E2E_KEEP_DB === '1';
+const ISOLATIONS = ['read committed', 'repeatable read', 'serializable'];
+/** RIPRESA_E2E_ISOLATION, checked: the isolation level test databases default to, or undefined. */
+export const ISOLATION = ((): string | undefined => {
+  const level = process.env.RIPRESA_E2E_ISOLATION?.trim().toLowerCase();
+  if (!level) return undefined;
+  if (!ISOLATIONS.includes(level)) {
+    throw new Error(`RIPRESA_E2E_ISOLATION must be one of ${ISOLATIONS.join(', ')}, not ${JSON.stringify(level)}`);
+  }
+  return level;
+})();
 /** A test database or template unused for this long is stale, and the cleanup drops it. */
 export const STALE_AFTER_MS = 6 * 60 * 60 * 1000;
 const CONNECT_TIMEOUT_MS = 10_000;
@@ -832,6 +847,9 @@ export async function createTestDb(): Promise<TestDb & { drop(): Promise<void> }
         // unqualified names to the engine's schema. A database's settings aren't copied from its
         // template, so each test database gets this one here, before anyone connects to it.
         await admin.query(`alter database ${quoteIdent(name)} set search_path = public`);
+        if (ISOLATION !== undefined) {
+          await admin.query(`alter database ${quoteIdent(name)} set default_transaction_isolation = '${ISOLATION}'`);
+        }
         // Who owns it, for the cleanup.
         await admin.query(`comment on database ${quoteIdent(name)} is '${ownerNote()}'`);
       } catch (error) {
