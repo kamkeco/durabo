@@ -12,7 +12,6 @@ found so before a call is sent on it, without a round trip, and the call goes to
 from __future__ import annotations
 
 import asyncio
-import math
 import os
 import select
 import sys
@@ -32,7 +31,7 @@ from ._dberrors import call_async, call_sync
 from ._errors import ResultTimeout, RipresaError, ValueProfileError
 from ._hello import greet, greet_sync
 from ._migrate import LOCK_WAIT, MigrateResult, migrate_dsn, migrate_dsn_async
-from ._profile import MAX_BATCH, RetryPolicy, check_text
+from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_text
 from ._sql import CANCEL, ENQUEUE_MANY, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
 from ._waits import SendResult, message_json, target_json, task_uuid
@@ -64,7 +63,7 @@ class App:
         if not resolved:
             raise RipresaError("no database: pass a DSN or set RIPRESA_DSN")
         self.dsn: str = resolved
-        self.pool_size = pool_size
+        self.pool_size = check_int("pool_size", pool_size, 1, MAX_BATCH)
         self._sql_dir = Path(sql_dir) if sql_dir is not None else None
         self._tasks: dict[str, Task[Any, Any]] = {}
         self._pool: AsyncConnectionPool[psycopg.AsyncConnection[Any]] | None = None
@@ -431,12 +430,11 @@ def _uuid(value: uuid.UUID | str) -> uuid.UUID:
 
 
 def _deadline(timeout: float | None) -> float | None:
-    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more."""
+    """When ``result`` stops waiting: ``timeout`` seconds from now, a finite number, 0 or more, at
+    most 100 years; checked before it is converted, so a huge one is refused naming it (PY12-S2)."""
     if timeout is None:
         return None
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout < math.inf:  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise ValueProfileError("timeout", "must be a finite number of seconds, 0 or more")
-    return time.monotonic() + timeout
+    return time.monotonic() + check_seconds("timeout", timeout)
 
 
 __all__ = ["App", "SyncApp"]

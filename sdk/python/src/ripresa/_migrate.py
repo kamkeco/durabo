@@ -42,6 +42,7 @@ from psycopg.rows import dict_row
 from ._conn import PROTOCOL, Limits, connect_kwargs, log
 from ._dberrors import TRANSIENT_RETRIES, call_sync, db_message, transient
 from ._errors import MigrationError, MigrationLockHeld, NotInstalled, ProtocolMismatch, RipresaError
+from ._profile import check_seconds
 from ._sql import PROTOCOL_RANGE
 
 mlog = log.getChild("migrate")
@@ -687,8 +688,7 @@ def migrate_dsn(
     whose ``stop`` is set before it connects never does, and one set later sends no other statement.
     On an error the connection is closed at once, with no ``ROLLBACK`` first: the session's end
     rolls back whatever it began."""
-    if not 0 <= float(lock_wait) < float("inf"):
-        raise RipresaError("lock_wait: a number of seconds, 0 or more")
+    lock_wait = check_seconds("lock_wait", lock_wait)  # before any conversion (PY12-S2)
     text = bundle_text(bundle)
     kwargs = connect_kwargs(dsn, Limits.for_producer(), "ripresa-migrate")
     if stop is not None and stop.is_set():
@@ -723,6 +723,8 @@ async def migrate_dsn_async(dsn: str, **options: Any) -> MigrateResult:
     def opened(conn: psycopg.Connection[Any]) -> None:
         held.append((conn, conn.info.backend_pid))
 
+    if "lock_wait" in options:
+        check_seconds("lock_wait", options["lock_wait"])  # refused here, before a thread starts
     call = functools.partial(migrate_dsn, dsn, stop=stop, opened=opened, **options)
     future = asyncio.get_running_loop().run_in_executor(None, call)
     try:

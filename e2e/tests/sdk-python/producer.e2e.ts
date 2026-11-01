@@ -153,7 +153,7 @@ test.describe('python sdk: producers', () => {
       retry_not_a_policy: field('retry'),
       retry_kind: field('retry.kind'),
       retry_factor: field('retry.factor'),
-      retry_seconds: field('retry'),
+      retry_seconds: field('retry.delay'), // the member, since round 13 (PY12-S2)
       headers_not_a_mapping: field('headers'),
       enqueue_many_item: field('items[0]'),
       enqueue_many_item_sync: field('items[0]'),

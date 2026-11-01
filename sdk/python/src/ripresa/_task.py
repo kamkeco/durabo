@@ -91,6 +91,10 @@ class Task(Generic[P, R]):
         self.queue = check_name("queue", queue)
         self.version = check_int("version", version, 1, 2_147_483_647)
         self.max_attempts = None if max_attempts is None else check_int("max_attempts", max_attempts, 1, 1000)
+        if retry is not None:  # refused at registration, naming the member, not at each enqueue
+            if not isinstance(retry, RetryPolicy):  # pyright: ignore[reportUnnecessaryIsInstance]
+                raise ValueProfileError("retry", "must be a RetryPolicy")
+            retry.to_json()
         self.retry = retry
         self.fn = fn
         self.is_async = inspect.iscoroutinefunction(fn)

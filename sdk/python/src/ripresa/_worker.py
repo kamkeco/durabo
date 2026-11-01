@@ -62,7 +62,7 @@ from ._hello import greet
 from ._lease import EXIT_STUCK_HANDLER, Keeper, Lease, StuckHandler
 from ._listener import Listener
 from ._migrate import check_protocol
-from ._profile import MAX_BATCH, check_int, check_name, lease_ms
+from ._profile import MAX_BATCH, check_int, check_name, check_seconds, lease_ms
 from ._run import Returned, Run
 from ._sql import (
     ACKNOWLEDGE_CANCEL,
@@ -184,16 +184,19 @@ class Worker:
         # The engine takes at most 1,000 leases per renew and 1,000 tasks per claim.
         self.concurrency = check_int("concurrency", concurrency, 1, MAX_BATCH)
         self.lease_ms = lease_ms("lease", lease)
-        self.poll_interval = max(0.01, poll_interval)
-        self.shutdown_grace = max(0.0, shutdown_grace)
-        self.pool_size = pool_size or min(self.concurrency, 4) + 1
-        self.threads = threads or self.concurrency
+        # Numbers are checked before they're converted (PY12-S2): a huge one is refused, naming it.
+        self.poll_interval = max(0.01, check_seconds("poll_interval", poll_interval, positive=True))
+        self.shutdown_grace = check_seconds("shutdown_grace", shutdown_grace)
+        self.pool_size = (
+            min(self.concurrency, 4) + 1 if pool_size is None else check_int("pool_size", pool_size, 1, MAX_BATCH)
+        )
+        self.threads = self.concurrency if threads is None else check_int("threads", threads, 1, MAX_BATCH)
         self.worker_id = worker_id or uuid.uuid4()
         self.handle_signals = handle_signals
         self.checkpoint_page = check_int("checkpoint_page", checkpoint_page, 1, MAX_BATCH)
         policy: object = stuck_handler
         if policy not in ("exit", "warn"):
-            raise ValueError(f"stuck_handler must be 'exit' or 'warn', got {policy!r}")
+            raise ValueProfileError("stuck_handler", "must be 'exit' or 'warn'")
         self.stuck_handler: StuckHandler = stuck_handler
         self.debug_values = debug_values
         self.wake_ups = bool(wake_ups)
@@ -223,9 +226,8 @@ class Worker:
         # health(): what it reads (Python round 12, item 9).
         self.health_port = None if health_port is None else check_int("health_port", health_port, 0, 65_535)
         self.health_host = health_host
-        if liveness_bound is not None and not (isinstance(liveness_bound, (int, float)) and liveness_bound > 0):  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise ValueProfileError("liveness_bound", "must be a number of seconds above 0")
-        self.liveness_bound = float(liveness_bound or max(60.0, 2 * self.lease_ms / 1000))
+        bound = None if liveness_bound is None else check_seconds("liveness_bound", liveness_bound, positive=True)
+        self.liveness_bound = bound if bound is not None else max(60.0, 2 * self.lease_ms / 1000)
         self.health_address: tuple[str, int] | None = None  # where the endpoint listens, once run() started it
         self._phase = "new"  # then starting, running, stopped
         self._registered = False

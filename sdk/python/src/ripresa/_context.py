@@ -38,7 +38,7 @@ from ._errors import (
 )
 from ._failure import describe
 from ._lease import Work
-from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms, whole_ms
+from ._profile import RetryPolicy, check_int, check_text, check_timestamp, duration_ms
 from ._run import Run
 from ._sql import RECEIVE, SEND_DURABLE, SPAWN, WAIT_TASKS
 from ._stepfail import deliver, rebuild
@@ -86,6 +86,11 @@ STARTED = "ripresa:started"
 function first runs: ``{"ok": {"step": its name, "epoch": the attempt's}}``."""
 _DEFAULT_RETRY = RetryPolicy.exponential(1.0, max_delay=60.0)
 _NOT_ENVELOPE = 'not a step envelope: expected {"ok": value} or {"error": error object}'
+
+
+def _positive(value: object) -> bool:
+    """An int or a float above 0, not a bool (NaN isn't); compared, never converted."""
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and value > 0
 
 
 def _envelope(value: JSON) -> tuple[str, JSON]:
@@ -199,12 +204,21 @@ class _Base:
             )
 
     def _step_args(
-        self, name: str, max_attempts: int, reconcile: object = None, what: str = "step", timeout: object = None
+        self,
+        name: str,
+        max_attempts: int,
+        reconcile: object = None,
+        what: str = "step",
+        timeout: object = None,
+        retry: object = None,
     ) -> float | None:
         """A step's or a transaction's arguments, checked before it takes a sequence number, so a
-        refused call takes none: its name, ``max_attempts``, ``reconcile`` and ``timeout``, a positive
-        finite number of seconds (not a bool) or None (Astra's audit, PYA-S2). Returns the timeout
-        in whole milliseconds, a fraction rounded up, as every duration in seconds is (round 12)."""
+        refused call takes none: its name, ``max_attempts``, ``reconcile``, ``retry`` (a
+        ``RetryPolicy`` whose every member the engine would take) and ``timeout``, positive seconds
+        (an int or a float, not a bool) or a positive timedelta, or None (Astra's audit, PYA-S2).
+        Returns the timeout in whole milliseconds, a fraction rounded up as every duration's is
+        (round 12): a 1.5 ms timedelta is 2 ms. Its range is checked before any conversion, so a
+        huge one is refused naming it, never an ``OverflowError`` (PY12-S2)."""
         self._outside_step(f"ctx.{what}")
         check_text(f"{what} name", name, 255)
         if name.startswith(RESERVED_PREFIX):
@@ -212,16 +226,28 @@ class _Base:
         check_int("max_attempts", max_attempts, 1, 1000)
         if reconcile is not None and not callable(reconcile):
             raise ValueProfileError("reconcile", "must be a function")
-        if timeout is not None and (
-            isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < float("inf")
-        ):
-            raise ValueProfileError("timeout", "must be a positive number of seconds, or None for none")
-        return None if timeout is None else whole_ms(cast("float", timeout)) / 1000
+        if retry is not None:
+            if not isinstance(retry, RetryPolicy):
+                raise ValueProfileError("retry", "must be a RetryPolicy")
+            retry.to_json("retry")  # refuses what the engine would, naming the member
+        if timeout is None:
+            return None
+        positive = timeout > timedelta(0) if isinstance(timeout, timedelta) else _positive(timeout)
+        if not positive:
+            raise ValueProfileError("timeout", "must be a positive number of seconds or timedelta, or None for none")
+        return duration_ms("timeout", cast("float | timedelta", timeout)) / 1000
 
     def _transaction_args(
-        self, name: str, max_attempts: int, connection: object, cls: type, isolation: object, timeout: object
+        self,
+        name: str,
+        max_attempts: int,
+        connection: object,
+        cls: type,
+        isolation: object,
+        timeout: object,
+        retry: object = None,
     ) -> tuple[IsolationLevel, float | None]:
-        rounded = self._step_args(name, max_attempts, what="transaction", timeout=timeout)
+        rounded = self._step_args(name, max_attempts, what="transaction", timeout=timeout, retry=retry)
         if connection is not None and not isinstance(connection, cls):
             raise TypeError(f"ctx.transaction: connection must be a {cls.__module__}.{cls.__qualname__}")
         return isolation_level(isolation), rounded
@@ -419,7 +445,7 @@ class Context(_Base):
         *,
         max_attempts: int = 1,
         retry: RetryPolicy | None = None,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
         returns: Any = None,
         reconcile: Callable[[], Awaitable[T]] | None = None,
     ) -> Coroutine[Any, Any, T]: ...
@@ -432,7 +458,7 @@ class Context(_Base):
         *,
         max_attempts: int = 1,
         retry: RetryPolicy | None = None,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
         returns: Any = None,
         reconcile: Callable[[], T] | None = None,
     ) -> Coroutine[Any, Any, T]: ...
@@ -444,7 +470,7 @@ class Context(_Base):
         *,
         max_attempts: int = 1,
         retry: RetryPolicy | None = None,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
         returns: Any = None,
         reconcile: Callable[[], Any] | None = None,
     ) -> Coroutine[Any, Any, Any]:
@@ -466,7 +492,7 @@ class Context(_Base):
         The call itself checks its arguments and takes the step's sequence number, in program
         order; the coroutine it returns runs the step when awaited (or scheduled as a task).
         """
-        timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout)
+        timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout, retry=retry)
         seq = self._run.reserve(1 if reconcile is None else 2)
         return self._run.register(
             self._step(seq, name, fn, max_attempts, retry, timeout, returns, reconcile), seq, f"step {name!r}"
@@ -557,7 +583,7 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> Coroutine[Any, Any, T]: ...
 
     @overload
@@ -571,7 +597,7 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> Coroutine[Any, Any, T]: ...
 
     def transaction(
@@ -584,7 +610,7 @@ class Context(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> Coroutine[Any, Any, Any]:
         """A transactional step: runs ``fn(conn)`` once, on a connection to the engine's database
         inside a transaction, and commits its SQL together with the step's checkpoint, or neither.
@@ -608,7 +634,7 @@ class Context(_Base):
         refused.
         """
         level, timeout = self._transaction_args(
-            name, max_attempts, connection, psycopg.AsyncConnection, isolation, timeout
+            name, max_attempts, connection, psycopg.AsyncConnection, isolation, timeout, retry
         )
         seq = self._run.reserve()
         return self._run.register(
@@ -1021,14 +1047,14 @@ class SyncContext(_Base):
         *,
         max_attempts: int = 1,
         retry: RetryPolicy | None = None,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
         returns: Any = None,
         reconcile: Callable[[], T] | None = None,
     ) -> T:
         """Runs ``fn`` once and checkpoints its result; replays return the checkpoint. See
         ``Context.step``, ``reconcile`` included. ``fn`` must be synchronous; with ``timeout`` it
         runs in a helper thread that is abandoned (not killed) when it times out."""
-        timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout)
+        timeout = self._step_args(name, max_attempts, reconcile, timeout=timeout, retry=retry)
         run = self._run
         seq = run.reserve(1 if reconcile is None else 2)
         found = self._call(run.lookup(seq, "step", name))
@@ -1098,13 +1124,15 @@ class SyncContext(_Base):
         retry: RetryPolicy | None = None,
         returns: Any = None,
         isolation: Isolation = "read committed",
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> T:
         """A transactional step: ``fn(conn)`` gets a ``psycopg.Connection`` to the engine's database
         in an open transaction, and its SQL commits together with the step's checkpoint, or neither.
         See ``Context.transaction``; ``fn`` and ``connection`` are synchronous here. With ``timeout``
         ``fn`` runs in a helper thread, abandoned (not killed) when it times out."""
-        level, timeout = self._transaction_args(name, max_attempts, connection, psycopg.Connection, isolation, timeout)
+        level, timeout = self._transaction_args(
+            name, max_attempts, connection, psycopg.Connection, isolation, timeout, retry
+        )
         run = self._run
         seq = run.reserve()
         found = self._call(run.lookup(seq, "transaction", name))

@@ -102,8 +102,13 @@ the engine's answer) and `schema_version`.
   measured on jsonb's text, which writes numbers out in plain decimal (`1e-300` takes 302 bytes).
   Timestamps the engine reads (`run_at`, `sleep_until`) are sent in UTC.
 - Durations are seconds (an int, a float or a timedelta): delays, sleeps, leases, receive and wait
-  timeouts, deadlines, retry delays and step timeouts. They become whole milliseconds, a fraction
-  rounded up, on the decimal you wrote: `0.0015` is 2 ms and `2.007` is 2007 ms.
+  timeouts, deadlines, retry delays, and step and transaction timeouts. They become whole
+  milliseconds, a fraction rounded up, on the decimal you wrote: `0.0015` is 2 ms, `2.007` is 2007
+  ms, and a 1.5 ms timedelta is 2 ms. The arithmetic is exact: your `decimal` context plays no part.
+  The waits that stay in the process (`result(timeout=)`, `migrate(lock_wait=)`, and the worker's
+  `poll_interval`, `shutdown_grace` and `liveness_bound`) take a number of seconds, at most 100
+  years. Every numeric argument out of range, NaN, infinite, a bool, or of the wrong type raises
+  `ValueProfileError` naming it, however large it is.
 - A stored value read back outside that profile (written into the rows by other means) quarantines
   its task as `undecodable_checkpoint` before your code sees it, whether it's a payload, a
   checkpoint, a received message or a child's outcome. Numbers are read exactly: a fraction beyond

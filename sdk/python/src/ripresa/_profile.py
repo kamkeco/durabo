@@ -118,6 +118,21 @@ def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS)
     return ms
 
 
+def check_seconds(field: str, value: object, *, positive: bool = False, hi: float = MAX_DURATION_MS / 1000) -> float:
+    """A local wait or interval in seconds, taken as a number (an int or a float, not a bool):
+    finite, 0 or more (above 0 with ``positive``) and at most ``hi`` (100 years by default). The range
+    is checked before any conversion to float, so a huge integer is refused like any value out of
+    range, with ``ValueProfileError`` naming ``field``, never an ``OverflowError`` (PY12-S2)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueProfileError(field, f"expected a number of seconds, got {type(value).__name__}")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueProfileError(field, "must be finite")
+    if value < 0 or (positive and value == 0) or value > hi:
+        floor = "above 0" if positive else "0 or more"
+        raise ValueProfileError(field, f"must be a number of seconds, {floor}, at most {hi:g}")
+    return float(value)
+
+
 def lease_ms(field: str, value: float | timedelta) -> int:
     ms = duration_ms(field, value)
     if not MIN_LEASE_MS <= ms <= MAX_LEASE_MS:
@@ -267,7 +282,7 @@ class RetryPolicy:
 
     @classmethod
     def fixed(cls, delay: float | timedelta) -> RetryPolicy:
-        return cls(kind="fixed", delay=_seconds(delay))
+        return cls(kind="fixed", delay=_seconds(delay, "retry.delay"))
 
     @classmethod
     def exponential(
@@ -279,7 +294,11 @@ class RetryPolicy:
         jitter: float = 0.2,
     ) -> RetryPolicy:
         return cls(
-            kind="exponential", delay=_seconds(base), factor=factor, max_delay=_seconds(max_delay), jitter=jitter
+            kind="exponential",
+            delay=_seconds(base, "retry.base"),
+            factor=factor,
+            max_delay=_seconds(max_delay, "retry.max_delay"),
+            jitter=jitter,
         )
 
     def to_json(self, field: str = "retry") -> dict[str, Any]:
@@ -314,16 +333,18 @@ class RetryPolicy:
 
 
 def _real(value: object) -> bool:
-    """A finite int or float, not a bool."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A finite int or float, not a bool. An int is finite however large: it is never converted to
+    float here, so a huge one fails the caller's range check instead of raising ``OverflowError``."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
 
 
-def _seconds(value: float | timedelta) -> float:
+def _seconds(value: float | timedelta, field: str) -> float:
+    """A retry policy's delay as given: a timedelta becomes its seconds, and a number stays as it is
+    (an int isn't converted to float), so ``to_json`` checks its range, naming the member."""
     if isinstance(value, timedelta):
         return value.total_seconds()
     if isinstance(value, bool) or not isinstance(value, (int, float)):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise ValueProfileError("retry", f"expected seconds or a timedelta, got {type(value).__name__}")
-    try:
-        return float(value)
-    except OverflowError:
-        raise ValueProfileError("retry", "a delay beyond 7 days") from None
+        raise ValueProfileError(field, f"expected seconds or a timedelta, got {type(value).__name__}")
+    return value
