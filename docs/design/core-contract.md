@@ -1048,7 +1048,7 @@ functions below.
 (at SERIALIZABLE, predicate locks can still fail a cycle of SERIALIZABLE readers and writers of the
 deltas, as for any table). The `metrics` job folds in rounds. A round's seal reads the last delta id
 allocated, then takes a snapshot, the greatest delta id it sees and this database's running
-transactions; its batches lock, in id order, the deltas that snapshot sees (by the top-level
+transactions (read as "Changing workflow code (E11)"'s barrier reads them, step 3); its batches lock, in id order, the deltas that snapshot sees (by the top-level
 transaction id each delta records) `FOR UPDATE SKIP LOCKED`, delete exactly those and insert
 exactly their sums as pending rows, in one statement; then it applies the pending rows into cut
 rows of the round's generation, each written once and never updated, and publishes the generation

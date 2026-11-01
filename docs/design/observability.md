@@ -407,8 +407,9 @@ takes, applies them and publishes; a default read reads the published cut alone.
 1. *Seal.* The round's first statement reads the last delta id allocated so far (`last`) and checks
    the low-water mark's condition (below); its second takes the snapshot `S_r`
    (`pg_current_snapshot()`), the greatest delta id visible in it (`seal_max`), and the ids of this
-   database's transactions running at it (`pg_locks` joined with `pg_stat_activity` on the
-   database, and `pg_prepared_xacts`), recorded in the fold's own row.
+   database's transactions running at it, read as E11's barrier reads them (contract, "Changing
+   workflow code (E11)", step 3: each backend's `backend_xid` in `pg_stat_activity` after
+   `pg_stat_clear_snapshot()`, then `pg_prepared_xacts`), recorded in the fold's own row.
 2. *Fold.* Batches take, in id order from `low` up to `seal_max`, the deltas `S_r` sees
    (`pg_visible_in_snapshot(xact, S_r)`: `xact` is the writer's top-level transaction id, which the
    delta records, since a row's `xmin` is a subtransaction's id when the writer ran in a savepoint
@@ -454,8 +455,9 @@ held, running, waiting, quarantined, as_of)`, `answered` false past the bound: E
 drain count (E18's build round 7) take it as "can't say".
 
 **The low-water mark.** A round's seal records `last` and the ids of this database's running
-transactions. When a later seal finds that every one of them has ended (none holds the lock on its
-own id, checked before that seal's snapshot), every delta with an id up to the recorded `last` is
+transactions. When a later seal finds that every one of them has ended (none is a backend's
+`backend_xid` or a prepared transaction's any more, read the same way before that seal's snapshot),
+every delta with an id up to the recorded `last` is
 visible to the later snapshot or aborted: a delta's transaction has its id before the delta does
 (the delta is written after the task row, or, for a repair, after its witness row), and the id was
 allocated before `last` was read. That round folds them all and publishes `low = last + 1`. Under
@@ -1057,7 +1059,8 @@ envelope on the reference machine.
 
 | Round | Owner | Files | Tests | 1.0 |
 |---|---|---|---|---|
-| **1. Engine: provenance, counts, rounds, scrape, demand, repair** | a new `ws/observability` builder; the writers' changes with each file's owner (Part 4, Q12) | **B1:** `050_tables.sql` (`tasks.entered_by`, `tasks.entered_at`, in place of the decided `claimed_at`); `ripresa.end_running` in `300_leases.sql` replacing each `end_attempt` and `leave_running` pair and `fail_attempt`'s first update; every writer of 2.1's table setting both columns in its one update (`110`, `200`, `300`, `310`, `400`, `405`, `410`, `420`, `500`, `520`, `530`, `750`, `760`, `950`); `900_metrics_counts.sql` (deltas with `xact`, `kind`, `op`; the trigger). **B3, S2:** `901_metrics_fold.sql` (rounds: seal, fold, apply, publish; `metric_published`, the cut tables, `metric_key_dir`; the `metrics` job at READ COMMITTED, 99 deltas a batch). **S4, S5:** `905_metrics_read.sql` (`metrics` and `demand` with static branches, `metric_key_now`). **B2:** `915_metrics_repair.sql` (`recount_metrics`, its witness table). One line in `490_tick_api.sql`; `960_roles.sql`; `scripts/check-sql.allow` (`width_bucket`, `pg_current_snapshot`, `pg_visible_in_snapshot`, `pg_snapshot_xmin`, `pg_current_xact_id`, `pg_lock_status`, `pg_stat_get_activity`, `pg_prepared_xact`); the contract's "Observability (E18)" made final; `docs/versioning.md`'s five lines | `metrics/counts` (the randomized events and histograms against `attempts`, B1's cases, `unknown` refused), `fold` (rounds, a late commit, a round over several ticks, REPEATABLE READ skips), `scrape` (default and heavy; B3's pinned prefix and long writer; S5's flat one-queue read), `repair` (B2: two repairs, sequential and overlapping; racing a writer and a round), `demand` (S4), plans, budget, the access matrix; `bench/gate.py`'s numbers (Part 3.1's round 2 column) | yes |
+| **1. Engine: provenance, counts, rounds, scrape, demand, repair** | a new `ws/observability` builder; the writers' changes with each file's owner (Part 4, Q12) | **B1:** `050_tables.sql` (`tasks.entered_by`, `tasks.entered_at`, in place of the decided `claimed_at`); `ripresa.end_running` in `300_leases.sql` replacing each `end_attempt` and `leave_running` pair and `fail_attempt`'s first update; every writer of 2.1's table setting both columns in its one update (`110`, `200`, `300`, `310`, `400`, `405`, `410`, `420`, `500`, `520`, `530`, `750`, `760`, `950`); `900_metrics_counts.sql` (deltas with `xact`, `kind`, `op`; the trigger). **B3, S2:** `901_metrics_fold.sql` (rounds: seal, fold, apply, publish; `metric_published`, the cut tables, `metric_key_dir`; the `metrics` job at READ COMMITTED, 99 deltas a batch). **S4, S5:** `905_metrics_read.sql` (`metrics` and `demand` with static branches, `metric_key_now`). **B2:** `915_metrics_repair.sql` (`recount_metrics`, its witness table). One line in `490_tick_api.sql`; `960_roles.sql`; `scripts/check-sql.allow` (`width_bucket`, `pg_current_snapshot`, `pg_visible_in_snapshot`, `pg_snapshot_xmin`, `pg_current_xact_id`, and E11's barrier reads if E18 builds them first: `pg_stat_get_activity`,
+`pg_stat_clear_snapshot`, `pg_prepared_xact`); the contract's "Observability (E18)" made final; `docs/versioning.md`'s five lines | `metrics/counts` (the randomized events and histograms against `attempts`, B1's cases, `unknown` refused), `fold` (rounds, a late commit, a round over several ticks, REPEATABLE READ skips), `scrape` (default and heavy; B3's pinned prefix and long writer; S5's flat one-queue read), `repair` (B2: two repairs, sequential and overlapping; racing a writer and a round), `demand` (S4), plans, budget, the access matrix; `bench/gate.py`'s numbers (Part 3.1's round 2 column) | yes |
 | **2. Engine: `explain`** | the same builder, after round 1 (it reads `entered_by`, the cut's routing keys and `maintenance_lag`'s probes) | `910_explain.sql` (B4's order: deadlines and `tick`'s precedence, `entered_by` and the current attempt, pause, free slot, non-draining workers with `worker_unknown`, what's ahead); `task_detail`'s reads moved into internal helpers both share (`932`, with the CLI's owner) | `metrics/explain`: a test per reason, the 27 precedence pairs of 2.5 and Astra's journal fixtures, budget, canary, access | yes |
 | **3. Python SDK** | the Python SDK's builder | `ripresa[otel]` extra; spans in `_worker.py`, `_run.py`, `_context.py`, `_waits.py`, `_transaction.py`, started with automatic exception recording off and recording only `error.type`, `exception.type` and `ripresa.error.code` (B5); header propagation in the producer (`_app.py`, `_task.py`) with S3's drop-whole policy and its counter; batch spans for mixed queues; `message {name}`; metrics; `Lease.log`'s attributes and the `otel*` filter on every emitting logger (S1); `enable_logging(json=True)`; README sections | `sdk-python/otel` (the connected trace; B5's canary in an exception, a database error and a validator, with and without `debug_values`; S3's near-limit headers), `logs` (S1), zero cost without the package (the import graph has no `opentelemetry`) | yes |
 | **4. CLI** | `ws/cli` | `tasks show`'s `why:` line and `--json` `explain`; `ripresa metrics [--queue] [--json]` printing `metrics()` as OpenMetrics text or a table; `doctor` reading `ripresa_metrics_unfolded`, `ripresa_metrics_exact`, the `tick` lag and suggesting `recount_metrics` | `cli/explain`, `cli/metrics`, `cli/doctor` | yes |
@@ -1243,8 +1246,9 @@ included), said it couldn't after 30,000 (305 buffers: the published cut), and a
 again two rounds after the transaction committed, its late delta folded and every gauge equal to
 the table. The pinned reader read its own snapshot's cut throughout. A first version took `low`'s
 condition from the snapshot's `xmin`, and a transaction left open in another database of the shared
-server (xid 20360662) stopped `low` for the whole run: hence this database's running transactions,
-from the lock table.
+server (xid 20360662) stopped `low` for the whole run: hence this database's running transactions
+(the prototype read them from `pg_locks` joined with `pg_stat_activity`; the build reads them as
+E11's barrier does, the same set of top-level ids).
 
 ### 3.3 Probes, in short
 
@@ -1323,12 +1327,12 @@ Round 2 adds:
     one-update change or `end_running`. *Recommendation:* round 1 makes them with each file's
     owner, as the brief already planned for `claimed_at`, and the contract's "Provenance" paragraph
     binds every later writer (flow control's next slice, E11, E17's move).
-13. **The low-water mark reads the lock table.** Exact-now's bound needs this database's running
-    transactions at each round's seal; `pg_locks` (every transaction holds the lock on its own id)
-    joined with `pg_stat_activity`'s `datid` gives them to any role, with no `pg_read_all_stats`
-    needed, once per round. The snapshot's `xmin` alone would be server-wide, and a transaction left
-    open in another database stopped every exact-now read of the prototype on the shared server.
-    *Recommendation:* as designed, with the three functions on `check-sql`'s allow-list.
+13. **The low-water mark reads this database's running transactions.** Exact-now's bound needs
+    them at each round's seal, once per round. E11's barrier (now in `main`) already reads exactly
+    that set (`backend_xid` per backend of the database, then `pg_prepared_xacts`); the snapshot's
+    `xmin` alone would be server-wide, and a transaction left open in another database stopped every
+    exact-now read of the prototype on the shared server. *Recommendation:* E18 shares E11's reads
+    (a helper returning the set, beside `xact_barrier`), whichever round builds it first.
 14. **Exact-now's envelope.** A write transaction of the database older than 20,000 deltas makes
     `p_fresh` and E11's per-key read say they can't answer until it ends (the default read is
     unaffected). Narrowing it to transactions that wrote a delta would need each writing

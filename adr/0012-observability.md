@@ -77,8 +77,8 @@ first.
   nothing calls `tick`, the default counts grow old (their age says so), an exact-now read says it
   can't answer once 20,000 deltas wait, as it does while a write transaction of the database older
   than those deltas runs, and the demand read falls back to counting.
-- Each delta records its writer's top-level transaction id (8 bytes), and each round reads the lock
-  table and `pg_stat_activity` once, for this database's running transactions.
+- Each delta records its writer's top-level transaction id (8 bytes), and each round reads this
+  database's running transactions once, as E11's barrier reads them.
 - Finished counts are monotonic totals: retention and `purge` delete without touching a counter.
 - E11's version inventory can read exact per-version gauges for every live state but "sleeping".
 - Counts drift only if a transition bypasses the trigger (owner or superuser actions); the repair is
