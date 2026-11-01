@@ -94,9 +94,9 @@ transition carrying its own provenance.** Every transition of a task writes one 
 Every writer changes a task's state in one `UPDATE` that also writes what made the transition and
 when (`entered_by`, `entered_at`), with the failure count, error, run and routing key it changes,
 so the trigger reads the whole transition from `OLD` and `NEW` (below). `tick`'s new `metrics` job
-folds the rows into three small tables: `metric_edges`, the transitions per queue (`(queue, from,
-to, op, cause)`); `metric_gauges`, the live states per routing key (`(queue, task, version,
-state)`); and `metric_latency`, the histograms per queue (`(queue, kind, outcome, bucket)`). A
+folds the rows in rounds into cut rows written once per round (2.2): per queue
+(`metric_queue_cut`), its transitions (`(from, to, op, cause)`), its six live-state gauges and its
+histograms (`(kind, outcome, bucket)`); per routing key (`metric_key_cut`), its six gauges. A
 default scrape reads the consistent cut the fold last published and never a delta; an exact-now
 read adds the unfolded deltas within a physical bound (2.2). Every count is a sum of transitions: a
 state's gauge is what entered it less what left it.
@@ -257,9 +257,9 @@ Why (c):
    shape, or a scrape that reads every key's every transition and bucket (an early prototype of
    that read 2,500 rows and planned for 12 ms a call).
 
-Its price is that the counts lag the transitions by one fold: a default scrape reads the last
-drained fold's consistent cut, about a second old while workers call `tick`, and an exact-now
-scrape adds the unfolded deltas at a cost that follows them (2.2). (b″) is the alternative: rows
+Its price is that the counts lag the transitions by about a round: a default scrape reads the last
+published cut, about a second old while workers call `tick`, and an exact-now scrape adds the
+unfolded deltas within its bound or says it can't (2.2). (b″) is the alternative: rows
 bounded by concurrency even without `tick` (144–169 after 140,000 transitions), at 8 to 9 buffers a
 transition and the long-transaction walk. Its writer must update by id: by `ctid`, as `flow_counts`
 does, a row another transaction updated after the statement's snapshot is missed and a new one
