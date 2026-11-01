@@ -964,7 +964,7 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 
 ## Changing workflow code (E11)
 
-**Draft** (E11's design round 2, for review; nothing in this section is built yet). Design and alternatives: [versioning](versioning.md); decisions: [ADR 0011](../../adr/0011-changing-workflow-code.md). Files `850`–`899`. When it's built, `RP004` joins section 1's table, `patched` and `replay_outline` section 5, and the reads "Operator reads (E19)".
+**Draft** (E11's design round 3, for review; nothing in this section is built yet). Design and alternatives: [versioning](versioning.md); decisions: [ADR 0011](../../adr/0011-changing-workflow-code.md). Files `850`–`899`. When it's built, `RP004` joins section 1's table, `patched` and `replay_outline` section 5, and the reads "Operator reads (E19)".
 
 ### Patches
 

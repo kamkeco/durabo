@@ -1,6 +1,6 @@
 # ADR 0011 · Changing workflow code: patches outside the numbering, drains without locks, encodings in the value
 
-**Status:** proposed, design round 2, for GPT-6 Astra's design review · **Date:** 2026-11-01 · **Epic:** E11 · **Design:** [versioning](../docs/design/versioning.md)
+**Status:** proposed, design round 3, for GPT-6 Astra's design review · **Date:** 2026-11-01 · **Epic:** E11 · **Design:** [versioning](../docs/design/versioning.md)
 
 ## Context
 
