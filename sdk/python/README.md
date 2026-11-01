@@ -67,7 +67,11 @@ the engine's answer) and `schema_version`.
   `lock_wait` seconds (`--wait`, 60 by default), then `MigrationLockHeld` (with `.advice`).
   `takeover=True` (`--takeover`) ends a stuck session of the owner, or one of this same login role
   that set its role to the owner, instead; never another login's. The deadline holds while such a
-  session takes its time to end: `migrate()` gives up on it at `lock_wait`.
+  session takes its time to end: `migrate()` gives up on it at `lock_wait`. Each call that takes the
+  lock runs under a `statement_timeout` of the time left (at least 50 ms), set before it as its own
+  statement and set back after, so a takeover the engine waits on can't run past the deadline: a
+  call canceled by it releases what it took (`migrate_unlock()`), closes the session and raises
+  `MigrationLockHeld` (SQLSTATE `55P03`) naming the session that holds the lock.
 - `dry_run=True` (`--dry-run`) writes nothing and returns the plan, `migrate_plan()`'s rows.
 - A step that fails is recorded by the engine; a lock timeout, serialization failure or deadlock is
   tried again after a back-off, up to 20 in a row. Anything else raises `MigrationError`, naming

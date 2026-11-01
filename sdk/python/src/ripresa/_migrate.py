@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import functools
 import hashlib
+import math
 import os
 import random
 import threading
@@ -32,7 +33,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 
 import psycopg
 from psycopg import sql
@@ -50,6 +51,22 @@ mlog = log.getChild("migrate")
 LOCK_WAIT: Final = 60.0
 """Seconds call 2 waits, calling again about once a second, for a lock another session holds."""
 STEP_RETRYABLE: Final = frozenset({"55P03", "40001", "40P01"})
+_MIN_CALL_MS: Final = 50  # the least statement_timeout an acquisition call gets (_Loop.bounded)
+# Who holds the migration or the maintenance key, if another session does (_Loop.gave_up).
+_HOLDER: Final = (
+    "select l.pid, a.usename from pg_locks as l left join pg_stat_activity as a on a.pid = l.pid"
+    " where l.locktype = 'advisory' and l.granted and l.objsubid = 2 and l.pid <> pg_backend_pid()"
+    " and l.database = (select d.oid from pg_database as d where d.datname = current_database())"
+    " and l.classid = ripresa.lock_space()::oid"
+    " and l.objid in (ripresa.migration_lock_key()::oid, ripresa.maintenance_lock_key()::oid)"
+    " order by l.objid limit 1"
+)
+
+
+class _DeadlineReached(Exception):
+    """An acquisition call was canceled by the statement timeout set to the deadline."""
+
+
 """A step's errors after which the loop backs off and goes back to call 5 (call 6)."""
 STEP_RETRIES: Final = 20
 """Such errors in a row before the run gives up; a step reported resets the count."""
@@ -337,10 +354,21 @@ class _Loop:
 
     def lock(self) -> None:
         deadline = time.monotonic() + self.lock_wait
+        session_timeout = str(self.scalar("statement_timeout", "select current_setting('statement_timeout')"))
         said = ""
         ended: int | None = None
         while True:
-            row = self.rows("migrate_lock", "select * from ripresa.migrate_lock(%s)", (self.takeover,))[0]
+            try:
+                found = self.bounded(
+                    "migrate_lock",
+                    "select * from ripresa.migrate_lock(%s)",
+                    (self.takeover,),
+                    deadline,
+                    session_timeout,
+                )
+            except _DeadlineReached:
+                self.gave_up(session_timeout)
+            row = found[0]
             status = str(row["status"])
             if status == "held by your login role":
                 pid = int(row["pid"])
@@ -370,6 +398,58 @@ class _Loop:
                     f"the migration lock is held: {advice}", advice=advice, pid=None if pid is None else int(pid)
                 )
             self.sleep(min(1.0, left))
+
+    def bounded(
+        self, call: str, query: Any, params: Sequence[Any], deadline: float, session_timeout: str
+    ) -> list[dict[str, Any]]:
+        """An acquisition call under the one deadline (STATUS: every acquisition call runs under
+        ``statement_timeout`` set to the time left): the time left is set first, as a statement of
+        its own, and the session's own value is set back once the call answered, so a takeover that
+        ends the holder inside the engine (``migrate_lock`` waits up to 5 s for it) can't run past the
+        deadline. A call always gets ``_MIN_CALL_MS``, so a try that doesn't wait answers even at the
+        deadline. Canceled by that timeout, the call has reached the deadline: ``_DeadlineReached``."""
+        left_ms = max(_MIN_CALL_MS, math.ceil((deadline - time.monotonic()) * 1000))
+        self.rows("set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(left_ms)))
+        self.stopped()
+        try:
+            cur = self.conn.cursor(row_factory=dict_row)
+            cur.execute(query, params)
+            found = cur.fetchall() if cur.description is not None else []
+        except psycopg.errors.QueryCanceled as exc:
+            self.stopped()  # the caller gave up on the run: that, not the deadline
+            if "statement timeout" in (exc.diag.message_primary or ""):
+                raise _DeadlineReached from None
+            raise self.outside(call, exc) from None
+        except psycopg.Error as exc:
+            raise self.outside(call, exc) from None
+        self.rows("set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(session_timeout)))
+        return found
+
+    def gave_up(self, session_timeout: str) -> NoReturn:
+        """An acquisition call ran to the deadline and was canceled: as when the wait runs out, the run
+        stops with 55P03 (``MigrationLockHeld``) naming the session that holds the lock. First what the
+        call took is released (``migrate_unlock``: the migration key may be held while the
+        maintenance key wasn't got), then the session is closed (decided after the CLI's slice 4
+        review)."""
+        holder: dict[str, Any] = {}
+        try:
+            self.rows(
+                "set statement_timeout", sql.SQL("set statement_timeout = {}").format(sql.Literal(session_timeout))
+            )
+            self.scalar("migrate_unlock", "select ripresa.migrate_unlock()")
+            found = self.rows("pg_locks", _HOLDER)
+            holder = found[0] if found else {}
+        finally:
+            self.conn.close()
+        pid = holder.get("pid")
+        who = f"session {pid} of {holder.get('usename')}" if pid is not None else "another session"
+        advice = (
+            f"{who} holds Ripresa's migration lock: taking it ran to the deadline, the call was canceled, and"
+            " what it took was released. Wait for that session to end, or end it, then migrate again"
+        )
+        raise MigrationLockHeld(
+            f"the migration lock is held: {advice}", advice=advice, pid=None if pid is None else int(pid)
+        )
 
     def end_own_session(self, pid: int, deadline: float) -> None:
         """Ends a session of this client's login role that holds the lock with its role set to the

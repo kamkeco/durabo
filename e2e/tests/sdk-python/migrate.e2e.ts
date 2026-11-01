@@ -278,6 +278,40 @@ test.describe('python sdk: migrate (E17)', () => {
     });
   });
 
+  // Python round 13, item 1b (decided after the CLI's slice 4 review: every acquisition call runs
+  // under statement_timeout set to the time left on the one deadline). Logged in as the owner, the
+  // takeover happens inside the engine: migrate_lock(true) calls pg_terminate_backend(pid, 5000) and
+  // waits for the holder to end. This holder won't (COPY TO PROGRAM with a program that ignores SIGTERM
+  // for 3 s), so the call is canceled at the 100 ms deadline: the run releases what it took, closes
+  // its session and stops with 55P03 naming the holder. At e074cc5 the call waited inside the engine
+  // until the holder ended, about 3 s, then took the lock over and migrated.
+  test("the owner's takeover keeps the one deadline: migrate_lock, waiting inside the engine for a holder that won't end, is canceled at lock_wait and the run stops with 55P03 naming the holder", { timeout: 180_000 }, async ({ db, python }) => {
+    const file = bundleFile(await bundleWith(db, [{ name: 'noop', steps: [FINISH] }]));
+    const stuck = await db.session();
+    try {
+      const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
+      expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+      const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 3'").catch(() => {});
+      await expect.poll(async () => (await db.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).length, { timeout: 10_000 }).toBe(1);
+      const options = { bundle: file.path, takeover: true, lock_wait: 0.1 };
+      const own = await migrator(python, db.directUrl, ['--time-lock', '--options', JSON.stringify(options)]);
+      expect(own.out, own.log).toMatchObject({ error: 'MigrationLockHeld', sqlstate: '55P03', call: 'migrate_lock', pid });
+      expect(String(own.out.advice)).toContain(`session ${pid} of `);
+      const past = Number(own.out.lock_s) - options.lock_wait;
+      console.log(`the owner's takeover gave up ${(past * 1000).toFixed(0)} ms past its 100 ms deadline`);
+      expect(past).toBeGreaterThanOrEqual(0);
+      expect(past).toBeLessThan(0.15);
+      // The holder ends once its program does; nothing took the lock or migrated meanwhile.
+      await copying;
+      await gone(db, pid);
+      expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
+      await lockIsFree(db);
+    } finally {
+      await stuck.end().catch(() => {});
+      file.cleanup();
+    }
+  });
+
   // Python round 12, item 11 (decided): migrate() installs on 3F000, then runs the loop. Two runs
   // racing on an empty database both pass call 1 while the install's transaction-level advisory
   // lock is held here; once it is free, one installs and the other, waiting on that lock, finds the
