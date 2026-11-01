@@ -14,6 +14,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any, Literal, cast
 
 from ._errors import ValueProfileError
@@ -85,8 +86,10 @@ def whole_ms(seconds: float) -> int:
     """``seconds`` (finite, 0 or more) as whole milliseconds, a fraction rounded up (STATUS, an API
     in seconds rounds up to whole milliseconds), on the decimal the float is written as, its shortest
     repr, which is what the caller typed: 1.1 s is 1100 ms, though 1.1 * 1000 is 1100.0000000000002
-    in binary floating point."""
-    return math.ceil(decimal.Decimal(repr(float(seconds))) * 1000)
+    in binary floating point. The arithmetic is exact, on that decimal as a fraction, so the
+    application's decimal context plays no part (PY12-S3; STATUS, numbers never depend on it):
+    ``Decimal * 1000`` rounds to the context's precision, and at precision 2 made 16.1 s 16000 ms."""
+    return math.ceil(Fraction(repr(float(seconds))) * 1000)
 
 
 def duration_ms(field: str, value: float | timedelta, hi: int = MAX_DURATION_MS) -> int:
