@@ -109,6 +109,12 @@ less what left it.
 | Resumed | `quarantined`, `failed`, `cancelled` → `ready` |
 | Schedule-to-start, attempt duration | the `ms` of `ready` → `running` and of every transition out of `running` (2.3) |
 
+A transition that also changes the routing key (`continue_as_new` into another version, which E11
+allows) is written as two deltas, the old key's exit (`running` → `-`) and the new key's entry
+(`-` → `ready`), so each key's gauges stay exact; the update trigger fires on `state`, `queue`,
+`task` and `handler_version` and skips, in its `WHEN` clause, an update that changes none of them.
+The prototype measured here attributed both ends to the new key: the build round must not.
+
 The **cause** is `''` for most transitions; `continued` when `run` grows (`continue_as_new`); and,
 for a transition that charges a failure (`failures` grows) or enters `failed`, `cancelled` or
 `quarantined` with a new error, the error's type when it is one of a fixed vocabulary: the engine's
@@ -169,7 +175,11 @@ It stays for what counters can't give: the oldest ready task's age and the deman
 
 - *The writer* decides nothing, so the rule asks nothing of it. Its row commits or rolls back with
   the transition, in the same transaction and subtransaction: a `tick` job's per-row scope that
-  rolls back takes its deltas with it, and a rollback needs no compensation.
+  rolls back takes its deltas with it, and a rollback needs no compensation. It meets no write
+  conflict at any level; at SERIALIZABLE, PostgreSQL's predicate locking can still count a read of
+  the deltas by another SERIALIZABLE transaction (a scrape or a fold run at that level) against it,
+  as for any table both read and write, which SDKs, running their own calls at READ COMMITTED,
+  never do.
 - *The fold* decides that some deltas are now in the totals. It locks the deltas it folds by id
   (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their sums to the totals, in
   one statement. A delta in flight is invisible and stays. At REPEATABLE READ, a delta another fold
