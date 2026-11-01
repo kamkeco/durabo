@@ -485,3 +485,94 @@ the API's advisory `explicit_bucket_boundaries_advisory`:
 
 Claim latency is `ripresa.client.operation.duration{ripresa.operation=claim}`. Step names stay out of
 metric attributes (traces have them), so a metric's series are bounded by task names and kinds.
+
+### 2.7 Structured logs
+
+**Decision: every record the SDK logs carries Ripresa's fields as `LogRecord` attributes, and the
+trace and span ids when a span is active; the messages and the redaction stay as they are.**
+
+| Attribute | On | Value |
+|---|---|---|
+| `ripresa_task_id`, `ripresa_epoch` | every record of an attempt (all of `Lease.log`'s) | the task id; the attempt's epoch |
+| `ripresa_queue`, `ripresa_task`, `ripresa_version` | the same | the routing key |
+| `ripresa_worker_id` | every record of a worker, attempts' included | the worker's id |
+| `otelTraceID`, `otelSpanID`, `otelTraceSampled` | every record logged while a recording span is current | the ids in hex, as OpenTelemetry's logging instrumentation names them, so formatters written for it work unchanged |
+
+What changes in today's records: the task id and epoch, now only in the message text ("task %s
+failed on attempt %d"), become attributes too, so a JSON formatter or a collector can index them;
+worker-level records (claims, ticks, the listener, stopping) gain the worker id; records about
+several attempts (`Lease.log_all`, a renewal batch's) carry `ripresa_worker_id` only. Ripresa's
+attributes are passed as `extra` on its own loggers, under names nothing else uses; the `otel*`
+attributes are set by a filter on the `ripresa` logger only when the record lacks them, because
+`logging` raises `KeyError` when `extra` names an attribute a record factory (OpenTelemetry's
+logging instrumentation installs one) has already set. `ripresa.enable_logging(json=True)` adds a
+stderr handler writing one JSON object a line with these fields, for deployments without a log
+library. Redaction is unchanged: the new fields hold identifiers only, and `debug_values` still
+governs exactly what it governs today (a database error's DETAIL, HINT, CONTEXT and statement, a
+JSON path's keys, validators' messages). Log messages stay outside the versioning policy; the
+attribute names are inside it (2.8). Records the application's handlers emit for an attempt stay
+user code under the lease-deadline rule, as `Lease.log` tracks them today.
+
+### 2.8 Names and versioning
+
+**Engine metrics,** from `metrics()`, in OpenMetrics form:
+
+| Name | Type, unit | Labels (`queue` unless said) | Meaning |
+|---|---|---|---|
+| `ripresa_tasks` | gauge, tasks | `state`: `scheduled`, `ready`, `held`, `running`, `waiting`, `quarantined` | live tasks; `ready` is the backlog |
+| `ripresa_tasks_enqueued_total` | counter | | tasks created (enqueue, spawn, schedules) |
+| `ripresa_tasks_finished_total` | counter | `state`: `succeeded`, `failed`, `cancelled` | final transitions |
+| `ripresa_tasks_resumed_total` | counter | | `resume` |
+| `ripresa_attempts_total` | counter | `outcome`: `succeeded`, `failed`, `lost`, `released`, `suspended`, `waiting`, `cancelled`, `quarantined` | ended attempts; `lost` is lost leases |
+| `ripresa_task_retries_total` | counter | `cause`: `error`, `deadline_exceeded`, `step_timeout`, `lease_expired`, ... (2.1's vocabulary) | retries; `cause="lease_expired"` is recoveries |
+| `ripresa_quarantines_total` | counter | `cause` | quarantines |
+| `ripresa_schedule_to_start_seconds` | histogram, s | | 2.3 |
+| `ripresa_attempt_duration_seconds` | histogram, s | `outcome`: `succeeded`, `failed`, `suspended` | 2.3 |
+| `ripresa_ready_oldest_age_seconds` | gauge, s | | 2.2 |
+| `ripresa_queue_paused` | gauge | | 1 when paused |
+| `ripresa_flow_slots_in_use`, `ripresa_flow_slots_limit` | gauge, slots | | the queue's own concurrency limit (per-key limits are `explain`'s and `flow_status`'s: unbounded) |
+| `ripresa_tick_lag_seconds` | gauge, s | `job` (no queue) | `maintenance_lag()` |
+| `ripresa_maintenance_errors_total` | counter | `job` (no queue) | rows a job could neither process nor quarantine |
+| `ripresa_maintainer_missing` | gauge | none | E17's status of the owner-run maintainer (STATUS, E17 decision 3: "E18 exports it") |
+| `ripresa_workers_live` | gauge, workers | none | workers seen within 30 s |
+| `ripresa_notification_queue_usage_ratio` | gauge, ratio | none | above 0.5 no wake-ups are sent |
+| `ripresa_metrics_unfolded` | gauge, deltas | none | 2.2's cap: 20,001 means inexact |
+
+**SDK metrics** (OpenTelemetry names; a Prometheus exporter adds the unit suffix):
+`ripresa.client.operation.duration`, `ripresa.step.duration`, `ripresa.worker.slots.used`,
+`ripresa.worker.slots.limit`, `ripresa.worker.ready`, `ripresa.tick.duration` (2.6).
+
+**Span names:** `send {queue}`, `process {queue}`, `step {name}`, `sleep {name}`, `receive {name}`,
+`wait {name}`, `transaction {name}`, `message {name}` (E06's durable `send`, renamed so it can't be
+read as an enqueue to a queue of that name).
+
+**Attribute keys:** `messaging.system`, `messaging.destination.name`, `messaging.operation.type`,
+`messaging.operation.name`, `messaging.message.id`, `messaging.batch.message_count`, `error.type`;
+`ripresa.task.id`, `.name`, `.version`, `.epoch`, `.run`, `.failures`; `ripresa.worker.id`;
+`ripresa.attempt.outcome`; `ripresa.enqueue.outcome`; `ripresa.step.seq`, `.replayed`, `.retry`,
+`.kind`, `.outcome`; `ripresa.sleep.wake_at`; `ripresa.wait.topic`, `.mode`, `.children`,
+`.deadline_at`, `.outcome`; `ripresa.transaction.isolation`, `.outcome`; `ripresa.operation`.
+**Log attributes:** 2.7's table. **`explain`:** 2.5's reason codes, fact names and action names.
+
+**How the policy covers them.** `docs/versioning.md` already covers "metric names, types, units and
+label names; span names and attribute names" and says adding is minor, renaming or removing or
+changing a type, unit or meaning is major. E18 adds five lines to it (2.10's contract round):
+
+1. *Closed vocabularies:* a label's or attribute's values from a fixed list (`state`, `outcome`,
+   `cause`, `job`, `explain`'s reasons and actions) are covered: a minor release may add a value (a
+   new state from a later epic, a new cause), never rename or remove one.
+2. *Histogram buckets* are fixed for 1.x: a minor release may add a boundary (existing series keep
+   their meaning), never remove or move one.
+3. *Span kinds* are part of a span's meaning.
+4. *Followed conventions:* `messaging.*` and `error.type` follow the pinned semantic-conventions
+   release. Moving to a newer release that renames one is minor, with both names emitted until the
+   next major, as for any deprecated metric or span.
+5. *Logs:* attribute names are covered; messages are not. `explain`'s `message` is not; its reason,
+   facts and actions are.
+
+A minor release may therefore add metrics, labels, label values, buckets, spans, attributes, reason
+codes, facts and log attributes, and emit a renamed convention attribute beside the old one. Only a
+major one renames or removes any of them, changes a unit, type, kind or meaning, or changes the
+propagation headers (W3C's `traceparent` and `tracestate`). Every label's values are bounded by the
+installation (queues, routing keys, fixed vocabularies), never by tasks or payloads: a design rule
+for any label added later.
