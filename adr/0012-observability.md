@@ -49,7 +49,9 @@ first.
   per queue and routing key whatever other sessions pin, and no delta; `p_fresh` adds the open round and the deltas from a low-water mark within a
   physical bound of 20,000 index entries, and says it can't answer past it. E11 gets the same
   exact-now read per routing key. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready plus
-  running plus due work, falling back to capped index counts when the cut is stale.
+  running plus due work, falling back to capped index counts when the cut is stale, each field
+  with its own time; due work its global due-order walks can't rule out past their cap is reported
+  unknown, never an exact 0, and the KEDA example wakes one worker on it.
   **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at READ COMMITTED: its first statement
   writes a per-queue witness row, which a concurrent repair waits on, and its second inserts
   corrections computed from one later snapshot against everything the counts hold in it.

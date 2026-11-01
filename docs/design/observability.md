@@ -660,8 +660,9 @@ SDK's histograms use the same boundaries, so the two can be read on one dashboar
 ### 2.4 The demand read for autoscalers
 
 **Decision: `ripresa_v1.demand(p_queue text, p_cap int default 10000)` returns one row
-`(ready bigint, running bigint, due bigint, oldest_ready_age_ms bigint, exact boolean, as_of
-timestamptz)` for one queue,** for observers. KEDA's PostgreSQL scaler runs a query that returns one
+`(ready bigint, running bigint, counts_as_of timestamptz, counts_exact boolean, due bigint,
+due_as_of timestamptz, due_unknown boolean, oldest_ready_age_ms bigint)` for one queue,** for
+observers, at READ COMMITTED only (2.2). KEDA's PostgreSQL scaler runs a query that returns one
 number and divides it by `targetQueryValue` to get replicas; `activationTargetQueryValue` decides
 scaling from zero. So:
 
@@ -669,9 +670,9 @@ scaling from zero. So:
 triggers:
   - type: postgresql
     metadata:
-      query: "select ready + running + due from ripresa_v1.demand('orders')"
+      query: "select ready + running + due + case when due_unknown then 1 else 0 end from ripresa_v1.demand('orders')"
       targetQueryValue: "16"            # the worker's concurrency
-      activationTargetQueryValue: "0"   # any ready or due task wakes a scaled-to-zero deployment
+      activationTargetQueryValue: "0"   # any ready or due task, or due work unknown, wakes one worker
     authenticationRef: { name: ripresa-observer }
 ```
 
@@ -683,16 +684,37 @@ triggers:
   whose `run_at` has passed (delays, retries, sleeps) and waiting tasks whose wait timed out. A
   scaled-to-zero deployment has no `tick` to promote them, so without `due` a task delayed by a
   second stays `scheduled` forever and nothing wakes a worker (Astra). It is counted along
-  `tasks_scheduled` and `waits_deadline` from their heads, whose order is due order, so the walk
-  visits only due entries and stops at the first not yet due, or at `p_cap` entries in all (each
-  checked for its queue). With workers running, `tick` keeps these heads near empty; at zero, they
-  hold what came due since the last `tick`. No separate tick service is needed to wake a worker:
-  the first worker's `tick` promotes them.
-- **`exact` and `as_of`:** `exact` is true when every count is the true count as of `as_of` and no
-  walk reached its cap. `as_of` is the published cut's seal time when `ready` and `running` come
-  from it (`due`, a walk, is then exact as of the read's snapshot, at most 10 s later), else the
-  read's own snapshot time. A capped count returns what it counted, a lower bound, with `exact`
-  false: enough to wake and to scale up.
+  `tasks_scheduled` and `waits_deadline` from their heads. Neither is led by the queue
+  (`tasks_scheduled` is `(run_at, id) where state = 'scheduled'`, `waits_deadline` `(deadline_at,
+  task_id)`), and no index is added (decided): each walk is global, visits due entries in due
+  order, checks each one's queue (the task row, by key), and stops at the first entry not yet due,
+  or after `p_cap` due entries. With workers running, `tick` keeps these heads near empty; at
+  zero, they hold what came due since the last `tick`, of every queue.
+- **Past the cap, due work is unknown, never an exact 0** (R2-B4). A walk that reaches an entry
+  not yet due, or the end of its index, has seen every due entry: `due` is exact. One that stops
+  at its cap while entries are still due can't exclude due work for a queue it found none for:
+  10,000 due tasks of queue `first` ahead of one of queue `last` made round 2's walk return 0 for
+  `last` on every poll, with no worker running to change it (Astra). So it sets `due_unknown`,
+  with `due` what it counted, a lower bound, for every queue, and the KEDA example activates one
+  worker on unknown. That worker's `tick` promotes the due work of every queue (`promote` is
+  global), the ready counts then show it, and the walks, emptied, are exact again. The price is
+  that past the cap every scaled-to-zero queue wakes one worker until a `tick` runs; no separate
+  tick service is needed. On the round-3 prototype (`/tmp/e18r3/probe_b4.py`, Astra's fixture):
+  before any `tick`, `last` read `due` 0 with `due_unknown` true on three polls (KEDA's value 1),
+  `first` `due` 10,000, unknown, and a queue whose one task was due in ten minutes `due` 0,
+  unknown; after one `tick` and the rounds it ran, `last` read `ready` 1 and `due` 0 exact, `first`
+  `ready` 10,000, and the other queue `due` 0 exact (KEDA's value 0).
+- **Each field carries its own `as_of`** (R2-B4): a field is exact only for the time it says.
+  `ready` and `running` come from one source in one statement, the published cut while it is
+  less than 10 s old (`counts_as_of` its seal time, `counts_exact` true), else the counts
+  (`counts_as_of` the read's fence time, `counts_exact` false when `ready` reached `p_cap`). `due`
+  comes from the walks, in the same statement (`due_as_of` the fence time they compared due times
+  with; exact unless `due_unknown`). One snapshot for all three would make `ready` and `running`
+  the exact-now read, up to `K` delta entries a poll, and the cut can't hold due work it didn't
+  see. So KEDA's sum mixes the cut's time and the read's: a task promoted after the seal is in
+  neither until the next round publishes, and one finished since the seal is still in `running`,
+  a skew within the cut's age, never a lost activation, since due work is in `due` or unknown and
+  a cut older than 10 s gives way to the counts.
 - Either way the read is bounded, and the case that matters most, waking from zero, is the one
   where the cut can be stale.
 - Demand is ready plus running, not the ready backlog alone: a deployment sized on the backlog
@@ -1090,10 +1112,13 @@ for any label added later.
   kept as given; an invalid current context injects nothing; headers over the limit on their own are
   refused by the engine as today. A batch of two queues makes one `send` span without
   `messaging.destination.name`.
-- *Waking from zero* (S4, `metrics/demand.e2e.ts`): with no worker and no `tick`, a task delayed by
-  a second, a retry and a sleep whose time has passed, and a wait that timed out, each make `due`
-  1 after `fake_now` moves past them, with `exact` true; `p_cap` entries due make it `p_cap` with
-  `exact` false; a running worker's `tick` brings `due` back to 0.
+- *Waking from zero* (S4 and R2-B4, `metrics/demand.e2e.ts`): with no worker and no `tick`, a task
+  delayed by a second, a retry and a sleep whose time has passed, and a wait that timed out, each
+  make `due` 1 after `fake_now` moves past them, with `due_unknown` false; with `p_cap` 100, 100 due
+  tasks of one queue ahead of one of another make the other read `due` 0 with `due_unknown` true and
+  KEDA's query 1, on every poll; one worker's `tick` then gives it `ready` 1 and `due` 0 with
+  `due_unknown` false; `counts_as_of` is the seal's time from the cut and the read's fence time when
+  counted; a REPEATABLE READ call raises `25000`.
 - *`explain` per state* (`metrics/explain.e2e.ts`): one test per reason of 2.5's table, each built
   through the API and the clock fixture (an overdue sleep without `tick`; a lease past its expiry; a
   worker registered for version 1 and a task of version 2; a held task behind a full key and behind
@@ -1395,6 +1420,7 @@ E11's barrier does, the same set of top-level ids).
 | `probe_b1.py` | :55440, `e18r3_b1*` | R2-B1: Astra's own-writer case (1, 1, 1; control 0, 0, 1), the own-visible case (published `ready` 1; control 2), Astra's four late and savepoint writers, all exact (2.2) |
 | `probe_b2.py` | :55440, `e18r3_b2` | R2-B2: every read and the repair refused at REPEATABLE READ, SERIALIZABLE and on an imported snapshot (`25000`, with the hint); READ COMMITTED reads on the reader itself under a pinned horizon at 0, 20,000 and 100,000 later generations (newest row 2, 3, 3; `metrics` 6, 8, 9; `p_fresh` 10, 15, 16; `metric_key_now` 8, 13, 14; `demand` 9, 11, 12; the pinned session's raw lookup 2, 238, 1,185); the repair at READ COMMITTED: overlapping with the witness (waited, gauge 1 for 1), without (2 for 1), racing a writer and a round (2 for 2) (2.1, 2.2) |
 | `probe_b3.py` | :55440, `e18r3_b3*` | R2-B3: rows per batch from `pg_stat_xact_user_tables`; 60,000 deltas of one key (607 fold batches of at most 104 rows, one live pending row per key, one apply batch of 7, exact-now 60,000 throughout), 1,000 keys of 600 (fold batches of at most 300 rows, apply 331, and 496 once superseded cut rows are deleted), the worst fold batch (496); round 2's control: 607 pending rows a key, apply batches of 609 (2.2) |
+| `probe_b4.py` | :55440, `e18r3_b4` | R2-B4, Astra's fixture through the prototype's `demand`: before a `tick`, `last` `due` 0 and `due_unknown` on three polls (KEDA 1), `first` 10,000 unknown, a not-yet-due queue 0 unknown; after one `tick` and its rounds, `last` `ready` 1, `due` 0 exact, the not-yet-due queue 0 exact (KEDA 0); a stale cut counted, `first` at `p_cap` with `counts_exact` false (2.4) |
 | `rerun_b3.py`, `rerun_s5.py` | :55440, `e18r3_r2b3`, `e18r3_r2s5` | round 2's B3 and S5 probes on the round-3 prototype: default 204, 204, 304 buffers at 0, 20,000, 100,000 pinned dead deltas (one queue 24, 24, 34), `p_fresh` 307, 409, 509 (a pending-row probe per routing key added), all equal to the table, the pinned session refused; the long writer exact at 5,000 more, declining at 30,000, exact two rounds after its commit; one queue 24, 35, 46 at 0, 10,000, 100,000 other keys (2.2, 2.9) |
 
 ## Part 4: open questions for the coordinator
