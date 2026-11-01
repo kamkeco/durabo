@@ -89,8 +89,9 @@ transition of a task writes one row to `ripresa.metric_deltas` in its own transa
 live task). `tick`'s new `metrics` job folds the rows into three small tables: `metric_edges`, the
 transitions per queue (`(queue, from, to, cause)`, about 25 a queue); `metric_gauges`, the live
 states per routing key (`(queue, task, version, state)`); and `metric_latency`, the histograms per
-queue (`(queue, kind, outcome, bucket)`). A scrape adds the rows not yet folded, aggregated once,
-to those, in one statement. Every count is a sum of transitions: a state's gauge is what entered it
+queue (`(queue, kind, outcome, bucket)`). A scrape reads those totals as the last fold that drained
+the deltas left them, a consistent cut, or adds the rows not yet folded for this instant's counts
+(2.2), in one statement. Every count is a sum of transitions: a state's gauge is what entered it
 less what left it.
 
 **What is counted.** A delta is `(queue, task, version, from_state, to_state, cause, ms)`: `from` is
@@ -648,7 +649,9 @@ for any label added later.
 
 - a randomized workload of every transition (E06's waits, E09's holds, E10's fires, `resume`,
   `continue_as_new`, lost leases through `fake_now`, retention's and `purge`'s deletes): every gauge
-  equals the table, read in one statement, before any fold, after a partial fold and after all;
+  of `metrics(p_fresh => true)` equals the table, read in one statement, before any fold, after a
+  partial fold and after all; and the default read, taken right after a drained fold, equals the
+  table as of that fold (no transition between them);
 - the same at REPEATABLE READ: a scrape transaction reads the same answer around other sessions'
   transitions and a fold; and the prototype's concurrency check (8 writers, a folder, 300 one-statement
   comparisons, `/tmp/e18/probe_full.py`);
