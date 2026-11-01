@@ -352,12 +352,22 @@ who can end it, checks again about once a second for `--lock-wait-ms` (60 s by d
 own login role and set its role to the owner is ended by `migrate --takeover --role <owner>` run as
 that same login, which ends it as the login role ("held by your login role"). `--takeover` never ends
 another login's session: its own role, a superuser or a member of `pg_signal_backend` ends it, with
-the `pg_terminate_backend` the advice gives. One deadline, `--lock-wait-ms` from the first try on a
-monotonic clock, covers every retry while the lock is held, the takeover's wait for the old session
-to end, and the tries after it. The own-login takeover calls `pg_terminate_backend` without a
-timeout, whose answer proves nothing, and looks for the session in `pg_stat_activity` every 50 ms: a
-session that is still there at the deadline (a backend blocked in a write or a program handles the
-signal only once that returns) stops the run with exit 6, naming its pid.
+the `pg_terminate_backend` the advice gives.
+
+One deadline, `--lock-wait-ms` from the first try on a monotonic clock, bounds every call of the
+acquisition: each retry while the lock is held, the takeover's wait for the old session to end, and
+the tries after it. Before each call the CLI sets `statement_timeout` to the time left, as its own
+statement, and puts the session's value back once it has the lock. So a call the engine holds (the
+owner's takeover waits inside `migrate_lock` for the session it ends) is canceled at the deadline,
+and once no time is left no further call is made. Either way the CLI releases whatever it took
+(`migrate_unlock()`: one key of the two, or what a canceled takeover got) and exits 6, naming the
+holder from the last answer, or saying that `migrate_lock` hadn't answered and how to find the
+holder. An answer the server gave within the time left is taken as it is. The own-login takeover
+calls `pg_terminate_backend` without a timeout, whose answer proves nothing, and looks for the
+session in `pg_stat_activity` every 50 ms: a session that is still there at the deadline (a backend
+blocked in a write or a program handles the signal only once that returns) stops the run with exit
+6, naming its pid. `--lock-wait-ms 0` makes one try, which waits for nothing, and `--takeover` with
+it is refused (exit 2): a takeover needs time for the session it ends.
 
 **When a migration can never complete.** A step that fails on every run (exit 7, naming the
 migration, step, kind, SQLSTATE and message) keeps the database at the migration before it, while

@@ -254,7 +254,7 @@ export const migrateCommand: CommandSpec<Ctx> = {
     { name: 'dry-run', type: 'bool', help: 'list every step not done with its kind, locks, lock budget and estimate, and change nothing' },
     { name: 'role', type: 'string', value: '<owner>', help: 'set the role to the engine\'s owner after connecting, for a login that is a member of it' },
     { name: 'takeover', type: 'bool', help: 'end a stuck session of the owner, or of this login role, that holds the migration lock, and take its place' },
-    { name: 'lock-wait-ms', type: 'int', value: '<ms>', help: 'how long to wait while another session holds the migration lock, 0 to 3600000 (default 60000)' },
+    { name: 'lock-wait-ms', type: 'int', value: '<ms>', help: 'the one deadline for taking the migration lock, every call included, 0 to 3600000 (default 60000); 0 makes one try' },
   ],
   details: [
     'Only the owner of Ripresa\'s schemas migrates. A run stopped anywhere resumes with the next run: the engine records every step.',
@@ -266,6 +266,8 @@ export const migrateCommand: CommandSpec<Ctx> = {
     const role = ctx.str('role');
     if (role !== undefined && (role === '' || Buffer.byteLength(role) > 63)) throw usage('--role must name a role, 1 to 63 bytes', 'pass the name of the role that owns the ripresa and ripresa_v1 schemas');
     const lockWaitMs = ctx.int('lock-wait-ms', 0, 3_600_000, 60_000);
+    // A takeover waits for the session it ends, which a deadline of 0 leaves no time for.
+    if (lockWaitMs === 0 && ctx.bool('takeover')) throw usage('--takeover needs time to end the session that holds the migration lock: --lock-wait-ms 0 leaves none', 'give --lock-wait-ms more than 0 (the default is 60000)');
     const backoffMs = backoffFromEnv();
     const migrator: Migrator = new EngineMigrator();
     const db = await ctx.db({ hello: false });
