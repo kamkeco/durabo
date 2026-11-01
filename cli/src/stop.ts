@@ -17,7 +17,10 @@
 //      every 50 ms, within 5 s of the signal in all.
 //
 // What the report says is only what this confirmed: a session still there at 5 s is named, and
-// so is a second connection that couldn't be opened, in which case nothing could be confirmed.
+// so is a second connection that couldn't be opened, in which case nothing could be confirmed. A
+// signal sent is said to be sent ("requested cancellation", "sent pg_terminate_backend"): a
+// statement is said to be canceled only once it ended, and a session to have ended only once
+// pg_stat_activity no longer shows it (CLI Astra review 3, S8).
 
 import { connect, type Db, type Halted, type Settings } from './db.ts';
 
@@ -135,8 +138,10 @@ export function stopMessage(signal: 'SIGINT' | 'SIGTERM', report: StopReport): {
   const pids = (list: readonly SessionStop[]): string => list.map((s) => (s.pid === null ? '?' : String(s.pid))).join(', ');
   const did = report.sessions.flatMap((s) => {
     const steps: string[] = [];
-    if (s.statement !== 'none') steps.push(`canceled the statement session ${s.pid} was running`);
-    if (s.statement === 'terminated') steps.push(`ended session ${s.pid} with pg_terminate_backend, its statement still running ${CANCEL_GRACE_MS / 1000} s after its cancel`);
+    if (s.statement === 'canceled') steps.push(`canceled the statement session ${s.pid} was running`);
+    if (s.statement === 'terminated') {
+      steps.push(`requested cancellation of the statement session ${s.pid} was running, then, with it still running ${CANCEL_GRACE_MS / 1000} s later, sent pg_terminate_backend to session ${s.pid} (requested termination)`);
+    }
     if (s.rolledBack) steps.push(`rolled back session ${s.pid}'s transaction`);
     if (s.unlocked === 'released') steps.push('released the migration lock (migrate_unlock)');
     return steps;

@@ -443,13 +443,15 @@ only once its session has ended. The CLI refuses anything further the run would 
 the running statement from a second, short connection with the same settings (`pg_cancel_backend`
 of its own session). Then it runs the cleanup on its own session: `ROLLBACK` if a transaction is
 open, `migrate_unlock()`, the close. A statement still running 1 s after its cancel (a backend
-blocked writing to a program, say) has its session ended from the second connection instead
-(`pg_terminate_backend`: a role may end its own sessions). Either way the CLI looks for the session
-in `pg_stat_activity` every 50 ms, within 5 s of the signal, and says it ended, so the run holds no
-lock, only once it is gone; then it exits 130 or 143. A session still there at 5 s is named, with
-the lock released when it ends, and a second connection that can't be opened is said to leave the
-end unconfirmed; the exit code is the same. Every other command stops its sessions the same way. A
-second signal exits at once.
+blocked writing to a program, say) gets `pg_terminate_backend` from the second connection instead (a
+role may end its own sessions). Either way the CLI looks for the session in `pg_stat_activity`
+every 50 ms, within 5 s of the signal, and says it ended, so the run holds no lock, only once it is
+gone; then it exits 130 or 143. Until then it says only what it sent (CLI Astra review 3, S8): a
+statement it canceled ended on the cancel, while one that didn't is reported as "requested
+cancellation ... sent pg_terminate_backend (requested termination)". A session still there at 5 s
+is named, with the lock released when it ends, never said to have ended, and a second connection
+that can't be opened is said to leave the end unconfirmed; the exit code is the same. Every other
+command stops its sessions the same way. A second signal exits at once.
 
 **When the migration lock is held.** Another session holds it: another migration, the owner's
 maintenance pass, a client that lost its connection, or a session of a role that isn't a migrator.

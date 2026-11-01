@@ -153,11 +153,13 @@ test('CLI Astra review 2, B3: a step that ends neither on its cancel nor on pg_t
       "select pid from pg_stat_activity where datname = current_database() and application_name = 'ripresa-migrate' and state = 'active' and query like 'copy %'", [], { signal: abort }))[0]?.pid,
     'the step never started', { timeoutMs: 60_000, intervalMs: 50 });
     const run = await signalAndLook(db, proc, 'SIGTERM', pid);
-    // Canceled at once, ended after 1 s, looked for until 5 s after the signal: still there, as the message says.
+    // Canceled at once, terminated after 1 s, looked for until 5 s after the signal: still there,
+    // as the message says, which tells what it sent and never that the statement was canceled or
+    // the session ended (CLI Astra review 3, S8: at e1099db it said "ended session <pid>").
     expect({ code: run.code, backend: run.backend, lock: await lockIsFree(db) }).toEqual({ code: 143, backend: true, lock: 'held' });
-    expect(run.stderr).toContain(`ripresa: stopped by SIGTERM: canceled the statement session ${pid} was running, ended session ${pid} with pg_terminate_backend, its statement still running 1 s after its cancel; session(s) ${pid} at `);
+    expect(run.stderr).toContain(`ripresa: stopped by SIGTERM: requested cancellation of the statement session ${pid} was running, then, with it still running 1 s later, sent pg_terminate_backend to session ${pid} (requested termination); session(s) ${pid} at `);
     expect(run.stderr).toContain('still there 5 s after the signal (pg_stat_activity): the migration lock, if this run held it, is released when that session ends');
-    expect(run.stderr).not.toContain('gone from pg_stat_activity');
+    expect(run.stderr).not.toMatch(/\bended\b|\bcanceled the statement\b|gone from pg_stat_activity/);
     await db.query(`copy (select 1) to '${release}'`);
     await gone(db, pid);
     expect({ lock: await lockIsFree(db), sessions: await cliSessions(db) }).toEqual({ lock: 'acquired', sessions: 0 });
