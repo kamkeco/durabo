@@ -1,6 +1,9 @@
 // Leases and fencing in the Python SDK, mirroring research/pgtask/p3_fencing.py: a slow step under a
 // short lease, a crashed worker, a paused one, dropped connections and a hanging renew. Every side
 // effect lands in the e2e ledger on its own connection, so exactly-once is counted, not inferred.
+// The tests named "p3_fencing <case>" are that script's cases (E12, "Done when"; Python round 12,
+// item 12): long, self, blocking and busy here, blackhole below; crash and sigstop are the SIGKILL
+// and SIGSTOP tests, and reset is "dropped connections".
 
 import { expect, test } from '../../fixtures/index.ts';
 import { dbNow, enqueue, fxSummary, seconds, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
@@ -9,14 +12,14 @@ const WORKER = ['--queues', 'fencing', '--lease', '2', '--concurrency', '1', '--
 const RESUMED = { 's1/done@1': 1, 's2/start@1': 1, 's2/start@2': 1, 's2/end@2': 1, 's3/done@2': 1 };
 
 test.describe('python sdk: leases', () => {
-  for (const [task, body] of [
-    ['slow', 'async'],
-    ['slow', 'blocking'],
-    ['slow', 'busy'],
-    ['slow_sync', 'blocking'],
-    ['slow_sync', 'busy'],
+  for (const [name, task, body] of [
+    ['long', 'slow', 'async'],
+    ['blocking', 'slow', 'blocking'],
+    ['busy', 'slow', 'busy'],
+    ['blocking', 'slow_sync', 'blocking'],
+    ['busy', 'slow_sync', 'busy'],
   ] as const) {
-    test(`a 5 s step under a 2 s lease runs once (${task}, ${body})`, { timeout: 90_000 }, async ({ db, fx, python }) => {
+    test(`p3_fencing ${name}: a 5 s step under a 2 s lease runs once (${task}, ${body})`, { timeout: 90_000 }, async ({ db, fx, python }) => {
       const workers = await Promise.all([python.worker(WORKER), python.worker(WORKER)]);
       const id = await enqueue(db, 'fencing', task, { step_secs: 5, body });
 
@@ -29,6 +32,36 @@ test.describe('python sdk: leases', () => {
       for (const worker of workers) expect(worker.output()).not.toMatch(/lost the lease|lease not renewed/);
     });
   }
+
+  test('p3_fencing self: a 5 s step under a 2 s lease runs once on one worker with two slots, which never claims its own task again', { timeout: 90_000 }, async ({ db, fx, python }) => {
+    const worker = await python.worker(['--queues', 'fencing', '--lease', '2', '--concurrency', '2', '--poll', '0.2']);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 5, body: 'async' });
+    await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ 's1/done@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/done@1': 1 });
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0, epoch: '1', result: { ok: true, epoch: 1 } });
+    expect(worker.output()).not.toMatch(/lost the lease|lease not renewed/);
+  });
+
+  test('p3_fencing blackhole: a worker cut off 1 s into a 10 s step cancels its handler before its lease expires, and the other worker runs the step again after it', { timeout: 120_000 }, async ({ db, fx, network, python }) => {
+    const args = ['--queues', 'fencing', '--lease', '3', '--concurrency', '1', '--poll', '0.2'];
+    const proxy = await network.proxy({ name: 'worker-a' });
+    const a = await python.worker(args, { name: 'worker-a', env: { RIPRESA_DSN: proxy.url } });
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 10, body: 'async', record_cancel: true });
+    await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
+    await sleep(1_000);
+    proxy.blackhole();
+    // A renewal already in flight could only make the lease later, which makes the check stricter.
+    const lease = await db.one<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]);
+    await python.worker(args, { name: 'worker-b' });
+    await expect.poll(() => taskState(db, id), { timeout: 60_000 }).toBe('succeeded');
+    expect(await fxSummary(fx, id)).toEqual({ ...RESUMED, 's2/cancelled@1': 1 });
+    const effects = await taskEffects(fx, id);
+    const cancelled = effects.find((e) => e.effect.endsWith('/s2') && e.phase === 'cancelled')!;
+    const again = effects.find((e) => e.effect.endsWith('/s2') && e.phase === 'start' && e.attempt === 2)!;
+    expect(cancelled.at.getTime()).toBeLessThan(lease.expires_at.getTime());
+    expect(cancelled.at.getTime()).toBeLessThan(again.at.getTime());
+    expect(a.output()).toMatch(/lease renewal failed/);
+  });
 
   test('SIGKILL mid-step: another worker resumes from the checkpoint within the lease plus 1.5 s', { timeout: 90_000 }, async ({ db, fx, python }) => {
     const workers = await Promise.all([python.worker(WORKER), python.worker(WORKER)]);
