@@ -37,7 +37,7 @@ const EXITS = [
   'exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection · 4 no or incompatible engine ·',
   '             5 permission denied · 6 not found (migrate: the migration lock is held) ·',
   '             7 refused in the current state (migrate: a step failed) · 70 internal error ·',
-  '             130 SIGINT · 143 SIGTERM (the command\'s sessions stopped first, their end confirmed)',
+  '             130 SIGINT · 143 SIGTERM (the command\'s sessions stopped first; the message says what was confirmed)',
 ].join('\n');
 
 let json = process.argv.includes('--json');

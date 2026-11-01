@@ -119,7 +119,7 @@ removes them; on a busy table, keep autovacuum keeping up.
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
 | 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
-| 130 | interrupted (SIGINT, Ctrl-C), once the command's sessions have ended, or after 5 s naming those that haven't |
+| 130 | interrupted (SIGINT, Ctrl-C), once the command's sessions have ended; or after 5 s, naming those that haven't; or saying it couldn't confirm their end, when a second connection to look can't be opened |
 | 143 | stopped by SIGTERM, likewise |
 
 Every error prints `ripresa: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
