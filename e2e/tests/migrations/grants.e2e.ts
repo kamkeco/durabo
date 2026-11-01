@@ -4,7 +4,9 @@
 // roles once the step commits, whether the client goes on, is killed or stops. A nontx step's
 // statement and cleanup commit before their report, so format 1 allows there only commands that
 // can't create or alter a routine, a type or a privilege, refused otherwise at migrate_load and in
-// the dry run. Contract: "Upgrades and history (E17)", "The bundle" and "The loop".
+// the dry run; of them, a REINDEX ... CONCURRENTLY only as a cleanup, since as a statement its
+// postcondition would hold before it ran. Contract: "Upgrades and history (E17)", "The bundle" and
+// "The loop".
 
 import pg from 'pg';
 
@@ -14,7 +16,7 @@ import { migrate } from '../../support/migrate.ts';
 import type { HookPoint, MigrateOptions, MigrateResult } from '../../support/migrate.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { sqlError, withScratch } from '../security/helpers.ts';
-import { FINISH, bundleWith, gone, steps, withLoginRoles } from './helpers.ts';
+import { FINISH, bundleWith, gone, indexState, steps, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
 /** Astra's case: an administrator-only function, SECURITY DEFINER, placed in the role map for administrators only. */
@@ -262,9 +264,6 @@ test('a nontx statement or cleanup that could create or alter a routine, a type 
     nontx(build),
     nontx('CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS e17_nontx ON ripresa.tasks (id) -- a comment'),
     nontx('drop index concurrently if exists ripresa.e17_nontx;'),
-    nontx('reindex index concurrently ripresa.e17_nontx'),
-    nontx('reindex (verbose) table concurrently ripresa.tasks'),
-    nontx('reindex schema concurrently ripresa'),
     nontx(`${detach} concurrently`, `${detach} finalize`),
     nontx(`alter table if exists ripresa."e17_fin" detach partition ripresa.e17_fin_b1 finalize`, 'reindex index concurrently ripresa.e17_nontx'),
   ];
@@ -273,6 +272,54 @@ test('a nontx statement or cleanup that could create or alter a routine, a type 
     const plan = await migrate({ url: db.directUrl, bundle, dryRun: true });
     expect({ statement: step.statement, plan: plan.plan.map((p) => `${p.step} ${p.kind} ${p.next}`) }).toEqual({ statement: step.statement, plan: ['1 nontx run', '2 tx run'] });
   }
+});
+
+const REINDEX_RULE =
+  'a REINDEX ... CONCURRENTLY rebuilds indexes that exist, so a postcondition of them holds before it runs wherever they are valid, ' +
+  "and migrate_next would record the step done without running it; format 1 allows it as a nontx step's cleanup only";
+
+test('a nontx REINDEX ... CONCURRENTLY is refused as a step\'s statement at migrate_load and in the dry run, since its postcondition holds before it runs; as a cleanup it completes an index an interrupted build left invalid (round 6)', async ({ db }) => {
+  // The index a REINDEX rebuilds is there and valid, so its step's postcondition holds already.
+  await db.query('create index e17_nontx on ripresa.tasks (id)');
+  expect(await indexState(db, 'ripresa.e17_nontx')).toBe('valid');
+  for (const statement of ['reindex index concurrently ripresa.e17_nontx', 'REINDEX (VERBOSE) TABLE CONCURRENTLY ripresa.tasks', '/* all */ reindex schema concurrently ripresa;']) {
+    const bundle = JSON.stringify(await bundleWith(db, [{ name: 'a reindex', steps: [nontx(statement), FINISH] }]));
+    for (const dryRun of [false, true]) {
+      const error = await sqlError(migrate({ url: db.directUrl, bundle, dryRun }));
+      expect({ statement, dryRun, code: error?.code, message: error?.message }).toEqual({
+        statement,
+        dryRun,
+        code: '22023',
+        message: `migrate_load failed: 22023: migration 2: step 1: statement: ${REINDEX_RULE}`,
+      });
+    }
+    expect(await steps(db, 2)).toEqual([]);
+  }
+  await db.query('drop index ripresa.e17_nontx');
+
+  // As a cleanup: a build interrupted while it waits for an old snapshot leaves its index invalid,
+  // and the next run's REINDEX completes it.
+  const build: Step = {
+    ...nontx('create index concurrently e17_nontx on ripresa.tasks (id)', 'reindex index concurrently ripresa.e17_nontx'),
+    cleanup_effect: 'completes',
+    cleanup_if: { relation: 'ripresa.e17_nontx' },
+    timeout_ms: 1_500,
+  };
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'an index', steps: [build, FINISH] }]));
+  const old = await db.session();
+  await old.query('begin isolation level repeatable read');
+  await old.query('select 1');
+  const first = await sqlError(migrate({ url: db.directUrl, bundle }));
+  expect(first?.code).toBe('57014');
+  await old.query('rollback');
+  expect(await indexState(db, 'ripresa.e17_nontx')).toBe('invalid');
+  const second = await migrate({ url: db.directUrl, bundle });
+  expect(outcome(second)).toEqual(['1 cleanup done', '2 run applied']);
+  expect(await indexState(db, 'ripresa.e17_nontx')).toBe('valid');
+  expect(await steps(db, 2)).toEqual([
+    { step: 1, started: true, done: true, attempts: 1, cleanups: 1 },
+    { step: 2, started: false, done: true, attempts: 1, cleanups: 0 },
+  ]);
 });
 
 test('migrate_next hands a nontx statement or cleanup out only where standard_conforming_strings is on, as format 1 read it (Astra\'s E17 B2)', async ({ db }) => {

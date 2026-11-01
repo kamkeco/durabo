@@ -301,7 +301,12 @@ or alter a routine, a type or a privilege: `CREATE [UNIQUE] INDEX CONCURRENTLY`,
 CONCURRENTLY`, `REINDEX ... CONCURRENTLY` and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
 or `FINALIZE` (`migration_nontx_problem`, 971, which reads the text with the transaction-control
 lexer), and `migrate_next` hands one out only where `standard_conforming_strings` is on, as the
-lexer read it.
+lexer read it. `REINDEX` is allowed in a cleanup only (round 6): it changes nothing a condition
+reads but an invalid index's validity, so as a statement its postcondition would hold before it ran
+wherever its indexes are valid, and `migrate_next` would record the step done without running it.
+Every other allowed form changes what its postcondition reads: `CREATE INDEX` makes `relation` and
+`index_valid` true, `DROP INDEX` `no_relation` and `no_index`, `DETACH ... CONCURRENTLY` and
+`FINALIZE` `detached`.
 
 Converging costs: on the timing server (round 5), a report with nothing to change read about 1,050
 buffers in 3 to 6 ms, against 13 to 17 before, and one that granted a new function about 4,200 in
