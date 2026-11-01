@@ -179,4 +179,14 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     });
     expect(await script(python, KEYS, 'k1', 'result', current)).toEqual({ value: { simple: MARKER } });
   });
+
+  test("the engine's size limit applies to the ciphertext: a payload whose JSON fits in 1 MiB but whose envelope doesn't is refused before the round trip, naming the field", { timeout: 120_000 }, async ({ db, python }) => {
+    const size = 800_000; // about 800 KB of JSON; as base64 with a nonce and a tag, about 1.07 MB
+    expect(await script(python, '-', '-', 'big', String(size))).toMatchObject({ task_id: expect.any(String) });
+    const refused = await script(python, KEYS, 'k1', 'big', String(size));
+    expect(refused).toMatchObject({ error: 'ValueProfileError', field: 'payload' });
+    expect(String(refused.message)).toMatch(/encrypted, it takes 10[0-9]{5} bytes as JSON, more than the 1048576 allowed/);
+    expect(await script(python, KEYS, 'k1', 'big', String(size / 2))).toMatchObject({ task_id: expect.any(String) });
+    expect((await db.query("select 1 from ripresa.tasks where queue = 'enc_big'")).length).toBe(2);
+  });
 });

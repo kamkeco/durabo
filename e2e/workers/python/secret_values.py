@@ -9,6 +9,8 @@ secret_values.py KEYS CURRENT result TASK_ID             prints {"value"} from a
 secret_values.py KEYS CURRENT declare MARKER             declares enc_every (hourly, {"secret": MARKER}) and
                                                           reconciles; prints {"statuses"}
 secret_values.py KEYS CURRENT migrate                    app.migrate(): prints {"ran", "statuses", "schema_version"}
+secret_values.py KEYS CURRENT big SIZE                   enqueues enc_simple with a SIZE-character secret: prints
+                                                          {"task_id"}, or the ValueProfileError's field and message
 secret_values.py KEYS CURRENT work QUEUE                 a worker on QUEUE until SIGTERM. With $MARKER it also
                                                           declares enc_every, every second; with HEALTH=1 it
                                                           serves health and prints each body it reads there
@@ -169,6 +171,12 @@ async def main() -> dict[str, Any]:
                 return {"value": await app.result(ARGS[0], timeout=60)}
             except ripresa.CodecError as exc:
                 return {"error": type(exc).__name__, "message": str(exc)}
+        if MODE == "big":
+            try:
+                ref = await app.enqueue(enc_simple, {"secret": "x" * int(ARGS[0])}, queue="enc_big")
+            except ripresa.ValueProfileError as exc:
+                return {"error": "ValueProfileError", "field": exc.field, "message": str(exc)}
+            return {"task_id": str(ref.task_id)}
         if MODE == "migrate":
             done = await app.migrate()
             statuses = {str(m.version): m.status for m in done.migrations}
