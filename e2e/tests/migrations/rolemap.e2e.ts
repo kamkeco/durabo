@@ -131,3 +131,57 @@ test('a nontx statement or cleanup that changes an owner is refused at migrate_l
     expect(await steps(db, 2)).toEqual([]);
   }
 });
+
+const MEMBERSHIPS =
+  'migration: a migration step changed role memberships, which belong to the operator: a release never grants or revokes a role, so nothing of the step commits';
+
+for (const change of ['grants', 'revokes'] as const) {
+  test(`a batch run that ${change} a role membership fails its again report with 42501: nothing commits, and the memberships stay as the operator left them`, async ({ db }) => {
+    await withScratch(async (scratch) => {
+      // A non-superuser owner, which can't turn track_counts off: the again report converges, and so
+      // checks memberships, only because its counts saw pg_auth_members written.
+      await scratch.install();
+      const owner = await scratch.session(true);
+      const admin = await scratch.session();
+      await withLoginRoles(scratch, ['producer', 'worker'], async ({ producer, worker }) => {
+        const [p, w] = [quoteIdent(producer!.name), quoteIdent(worker!.name)];
+        // The operator's own grants, before the run: the owner may grant worker, and, for the revoke,
+        // producer is a member of worker, granted by the owner.
+        await admin.query(`grant ${w} to ${quoteIdent(scratch.owner)} with admin option`);
+        if (change === 'revokes') await owner.query(`grant ${w} to ${p}`);
+        const member = `pg_has_role('${producer!.name}', '${worker!.name}', 'MEMBER')`;
+        const body = change === 'grants' ? `if not ${member} then grant ${w} to ${p}; return next 1; end if;` : `if ${member} then revoke ${w} from ${p}; return next 1; end if;`;
+        const plan = [tx(`create function ripresa.e17_member() returns setof int language plpgsql as $$ begin ${body} end $$`), batch('select * from ripresa.e17_member()'), FINISH];
+        const bundle = JSON.stringify(await bundleWith(db, [{ name: `a batch that ${change} a membership`, steps: plan }]));
+        const error = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle }));
+        expect([error?.code, error?.message]).toEqual(['42501', `migration 2 step 2 (batch, run) failed: 42501: ${MEMBERSHIPS}`]);
+        const state = await admin.query('select step, done_at is not null as done, attempts from ripresa.migration_steps where version = 2 order by step');
+        expect(state.rows.map((s) => `${s.step} ${s.done ? 'done' : 'not done'} ${s.attempts}`)).toEqual(['1 done 1', '2 not done 1', '3 not done 0']);
+        expect((await admin.query(`select ${member} as member`)).rows).toEqual([{ member: change === 'revokes' }]);
+      });
+    });
+  });
+}
+
+test('a step runs with track_counts on, since the membership check reads its counts: migrate_begin refuses (55000) where it is off, and the report a step that turned it off', async ({ db }) => {
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'track_counts', steps: [tx('select 1'), tx('set local track_counts = off'), FINISH] }]));
+  const session = new pg.Client({ connectionString: db.directUrl });
+  session.on('error', () => {});
+  await session.connect();
+  try {
+    await session.query('set track_counts = off');
+    const off = await sqlError(migrate({ url: db.directUrl, bundle, session }));
+    expect([off?.code, off?.message]).toEqual([
+      '55000',
+      "migration 2 step 1 (tx, run) failed: 55000: migrations: migration 2 step 1: track_counts is off, so the step's report couldn't tell whether it changed role memberships, which it reads from the transaction's counts of rows written: run migrations with track_counts on, its default",
+    ]);
+  } finally {
+    await session.end().catch(() => {});
+  }
+  const turned = await sqlError(migrate({ url: db.directUrl, bundle }));
+  expect([turned?.code, turned?.message]).toEqual([
+    '55000',
+    "migration 2 step 2 (tx, run) failed: 55000: migrations: track_counts was turned off in the step's transaction, so its report can't tell whether the step changed role memberships, which it reads from the transaction's counts of rows written: a step must leave track_counts on",
+  ]);
+  expect((await steps(db, 2)).map((s) => s.done)).toEqual([true, false, false]);
+});

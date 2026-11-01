@@ -65,7 +65,11 @@ upgrade path at all.
   on. Converging cost a report about a thousand buffers, half again a 500-row batch run, so a
   batch's `again` report converges only when its transaction's own row counts show a write to the
   catalogs or the role map, subtransactions included; where the owner could turn `track_counts`
-  off, every report converges.
+  off, every report converges. A converging report also refuses (`42501`) a step that left an
+  object in the schemas owned by another role, or whose transaction wrote `pg_auth_members` after
+  `migrate_begin`: role memberships are the operator's, and a release never changes them. So the
+  database after every committed step matches the role map exactly (round 6). `migrate_begin`
+  refuses (`55000`) where `track_counts` is off, since nothing would count the step's writes.
 - A step whose lock conflicts with writes runs with `lock_timeout` = its budget, at least 1 ms; a
   `CONCURRENTLY` step has none.
 - The install records itself as the bundle's base migration. Clients install no machinery: a later
