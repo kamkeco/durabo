@@ -129,7 +129,8 @@ The client (prototype [`migrate/client.py`](../../research/e17/migrate/client.py
 logging) is the same in Python, TypeScript and the CLI:
 
 ```text
-connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s
+connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s and
+  default_transaction_isolation = read committed (every migrate_* call refuses the other levels, 25000)
 machinery_version()                 -- 42883: an install from before E17 (below); 3F000: nothing
                                     -- installed: a client carrying the install files installs
                                     -- them in one transaction and starts again here
@@ -157,6 +158,18 @@ schema_version(); migrate_unlock()
 The client never reruns a statement itself: after a retried error it asks `migrate_next`, which
 may hand out the cleanup first (the prototype's client reran the statement in place, which TLC
 catches as `MigrationLoopRetryInPlace`).
+
+The loop runs at READ COMMITTED (round 7, Astra's S2-R6), where each statement reads what
+committed before it started. Under REPEATABLE READ or SERIALIZABLE a call would read the catalogs
+and the migrations through a snapshot older than the migration lock and than a grant:
+`migrate_lock` and a step's converging report missed a `GRANT CREATE ON SCHEMA ripresa_v1`
+committed after the snapshot, and the step committed while that role kept `CREATE`. Round 5
+guarded `migrate_adopt`, `migrate_load` and `migrate_next` with a one-row table each updated first
+(`40001` on a stale snapshot), which a plain `GRANT` never writes. So every `migrate_*` function
+refuses those levels with `25000` before it reads anything, a dry run's included, as `patched` and
+`drain_status` do (E11), and round 5's table and the adoption's `FOR SHARE` lock, which served only
+those levels, are gone. `machinery_version()` and `schema_version()` only read a version and answer
+at any level. Every client already runs the loop at READ COMMITTED.
 
 Because the client decides nothing, the three implementations can't drift: the conformance suite
 (E14) runs the same scenario against each (the prototype's probe is that scenario). The loop holds
@@ -293,9 +306,9 @@ choice: a schema's `ALTER DEFAULT PRIVILEGES` can't take it away), while every m
 `USAGE` on `ripresa_v1`. So every report converges too, in the step's own transaction
 (`migration_converge`, 973): `migrate_done`, a batch's `again` included, and `migrate_cleaned`.
 It refuses while another role holds `CREATE`, takes `configure_grants`' lock (a write-blocking
-step's report waits for it only within the step's `lock_timeout`, and at REPEATABLE READ or
-SERIALIZABLE a `configure_grants` committed after the step's snapshot fails it with `40001`, which
-the loop retries), and runs `apply_grants` when `privilege_changes` isn't empty. A nontx statement
+step's report waits for it only within the step's `lock_timeout`; the step's transaction is READ
+COMMITTED, so the statements after the lock read what a `configure_grants` that held it committed),
+and runs `apply_grants` when `privilege_changes` isn't empty. A nontx statement
 or cleanup commits before its report, so format 1 allows there only one statement that can't create
 or alter a routine, a type or a privilege: `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX
 CONCURRENTLY`, `REINDEX ... CONCURRENTLY` and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`

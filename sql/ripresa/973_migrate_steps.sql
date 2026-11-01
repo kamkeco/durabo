@@ -87,9 +87,10 @@ end $$;
 -- updates configure_grants' lock row, so a concurrent configure_grants runs wholly
 -- before or after it: in a step whose lock blocks writes, the wait stays within the step's
 -- lock_timeout, which the client set for the message holding the statement, this report and COMMIT
--- (55P03, retried); at REPEATABLE READ or SERIALIZABLE, a configure_grants committed after the
--- step's snapshot fails the report with 40001, retried through migrate_failed and migrate_next.
--- apply_grants then runs only when the privileges aren't exact (privilege_changes, read after the
+-- (55P03, retried). The step's transaction is READ COMMITTED (migrate_begin and the reports refuse
+-- the other levels), so each of these statements reads the catalogs as they are when it starts, and
+-- the one after the lock sees what a configure_grants that held it committed. apply_grants then
+-- runs only when the privileges aren't exact (privilege_changes, read after the
 -- lock): the check reads the catalogs as they are, not what the transaction did, so nothing the
 -- statement does, in a subtransaction or otherwise, gets past it, and a report with nothing to change
 -- reads the privileges once instead of apply_grants' five times and writes no catalog row.
@@ -224,9 +225,9 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_level_check('migrate_next');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
-  perform ripresa.migration_fresh_check('migrate_next');
   loop
     select * into s from ripresa.migration_steps as x where x.done_at is null order by x.version, x.step limit 1 for update;
     if not found then
@@ -312,6 +313,7 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_level_check('migrate_begin');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
@@ -340,6 +342,7 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_level_check('migrate_started');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
@@ -364,6 +367,7 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_level_check('migrate_done');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
@@ -416,6 +420,7 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_level_check('migrate_cleaned');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
@@ -451,6 +456,7 @@ as $$
 declare
   s ripresa.migration_steps;
 begin
+  perform ripresa.migration_level_check('migrate_failed');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
   s := ripresa.migration_step_for(p_version, p_step);
@@ -477,6 +483,7 @@ as $$
 declare
   v_first record;
 begin
+  perform ripresa.migration_level_check('migrate_plan');
   perform ripresa.migration_owner_check();
   select x.version, x.step into v_first from ripresa.migration_steps as x where x.done_at is null order by x.version, x.step limit 1;
   return query

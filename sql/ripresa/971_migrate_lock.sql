@@ -37,30 +37,6 @@ begin
   end if;
 end $$;
 
--- migrate_adopt, migrate_load and migrate_next read the migrations as their snapshot sees them,
--- and the loop runs them in autocommit (contract, "The loop"). In a transaction begun earlier at
--- REPEATABLE READ or SERIALIZABLE, the snapshot can be older than the migration lock, and the call
--- would read the records as they were before another session's run: an older bundle's load would
--- miss a migration that session registered, and next would find nothing to do. So each first updates
--- ripresa.migration_calls' one row, which each of them updates: at those levels a snapshot older
--- than another session's committed call fails there with 40001, before anything is read; at READ
--- COMMITTED, where every statement reads afresh, nothing waits, since the lock's holder makes one
--- call at a time. Comparing transaction_timestamp() with statement_timestamp() can't tell an
--- autocommit call from one in an older transaction: a call with parameters, sent as Parse, Bind and
--- Execute, starts its transaction at Parse and its statement at Execute. The dry run's transaction
--- (BEGIN, adopt, load, plan, ROLLBACK) passes, since nothing else changes the row while it runs.
-create function ripresa.migration_fresh_check(p_call text) returns void
-language plpgsql volatile
-set search_path = pg_catalog, pg_temp
-as $$
-begin
-  update ripresa.migration_calls set calls = calls + 1;
-exception when serialization_failure then
-  raise exception using errcode = '40001', message = format(
-    'migrations: %s: this transaction''s snapshot is older than another session''s migration call, so it would read the '
-    'migrations as they were: the loop''s calls run in autocommit, each its transaction''s first statement', p_call);
-end $$;
-
 -- Refuses (42501) while a role other than the owner holds CREATE on ripresa or ripresa_v1, PUBLIC
 -- included (review S1: PUBLIC is grantee 0, which has no pg_roles row, so the join is a left
 -- join), naming each grant. migration_finish runs it before it changes anything (review R2), and
@@ -99,7 +75,8 @@ end $$;
 -- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
 -- calls again. The engine never changes role, and never ends another login role's session.
 -- Before any of that it refuses (42501) while a role other than the owner holds CREATE on the
--- schemas, as migration_finish does (review follow-up 1).
+-- schemas, as migration_finish does (review follow-up 1), reading the ACLs as they are when its
+-- statement starts: it refuses REPEATABLE READ and SERIALIZABLE first (migration_level_check, 970).
 create function ripresa.migrate_lock(p_takeover boolean default false)
 returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
 language plpgsql volatile
@@ -110,12 +87,14 @@ declare
   v_key int;
   v_try int;
   v_took int;
-  v_owner name := ripresa.migration_owner();
+  v_owner name;
   v_lock text;
   h record;
 begin
+  perform ripresa.migration_level_check('migrate_lock');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
+  v_owner := ripresa.migration_owner();
   foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
     continue when exists (select 1 from pg_locks as l
                           where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
@@ -190,6 +169,7 @@ declare
   v_key oid;
   v_held boolean := false;
 begin
+  perform ripresa.migration_level_check('migrate_unlock');
   perform ripresa.migration_owner_check();
   -- migrate_lock never takes a key this session holds, so each is held once.
   for v_key in select l.objid from pg_locks as l
@@ -707,9 +687,9 @@ declare
   v_max int;
   v_failed jsonb;
 begin
+  perform ripresa.migration_level_check('migrate_adopt');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
-  perform ripresa.migration_fresh_check('migrate_adopt');
   perform ripresa.migration_bundle_check(p_bundle);
   -- The first migration is checked whatever it is, so a bundle that doesn't start at version 1 is
   -- refused here too, before anything is recorded (Astra's E17 B3).
@@ -720,9 +700,6 @@ begin
   if exists (select 1 from ripresa.migrations) then
     return 'not needed';
   end if;
-  -- Locked, so at REPEATABLE READ or SERIALIZABLE an installation changed after this transaction's
-  -- snapshot fails the adoption with 40001 instead of being recorded as it was.
-  perform 1 from ripresa.installation for share;
   select count(*), min(i.protocol) into v_count, v_protocol from ripresa.installation as i;
   v_max := (select r.max from ripresa_v1.protocol_range() as r);
   if v_count <> 1 then
