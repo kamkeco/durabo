@@ -12,6 +12,9 @@ its info, and runs one task:
   lost    bnd_flow, held at its first after_checkpoint until the signal aborts: the test's script
           expires the lease meanwhile, so the next renewal finds it lost.
   cancel  bnd_flow, held at after_claim: the task is cancelled meanwhile.
+  cancel_lost  as cancel, and the attempt's acknowledge_cancel waits until the test's script has
+          expired the lease, so it is answered lease_lost (conformance round 9's
+          cancel/forced-one-lease-after-request).
   stop    bnd_flow, held at before_complete in its second attempt: the worker is stopped meanwhile.
   raises  the observer raises at bnd_flow's first after_claim.
 
@@ -48,7 +51,12 @@ TARGET: dict[str, Any] = {}
 def _hold_here(point: BoundaryPoint, info: BoundaryInfo) -> bool:
     if info.task_id is None or str(info.task_id) != TARGET.get("id") or HELD.is_set():
         return False
-    wanted = {"lost": ("after_checkpoint", 1), "cancel": ("after_claim", 1), "stop": ("before_complete", 2)}
+    wanted = {
+        "lost": ("after_checkpoint", 1),
+        "cancel": ("after_claim", 1),
+        "cancel_lost": ("after_claim", 1),
+        "stop": ("before_complete", 2),
+    }
     return wanted.get(MODE) == (point, info.epoch)
 
 
@@ -111,8 +119,26 @@ async def bnd_fails(ctx: Context, p: dict[str, Any]) -> str:
     raise ripresa.NonRetryable("it fails for good")
 
 
-async def _expire_when_held(db: psycopg.AsyncConnection[Any]) -> None:
-    await HELD.wait()
+ACKNOWLEDGING = asyncio.Event()  # cancel_lost: the attempt's acknowledge_cancel waits for EXPIRED
+EXPIRED = asyncio.Event()
+
+
+def _hold_acknowledge() -> None:
+    from ripresa import _worker
+    from ripresa._sql import ACKNOWLEDGE_CANCEL
+
+    finish = _worker.Worker._finish_call
+
+    async def held(self: Any, run: Any, sql: Any, extra: tuple[Any, ...]) -> Any:
+        if sql is ACKNOWLEDGE_CANCEL:
+            ACKNOWLEDGING.set()
+            await EXPIRED.wait()
+        return await finish(self, run, sql, extra)
+
+    _worker.Worker._finish_call = held  # type: ignore[method-assign]
+
+
+async def _expire(db: psycopg.AsyncConnection[Any]) -> None:
     async with db.transaction():
         await db.execute("select 1 from ripresa.tasks where id = %s for no key update", (TARGET["id"],))
         await db.execute(
@@ -125,15 +151,22 @@ async def main() -> dict[str, Any]:
     tasks = {"points": [bnd_flow, bnd_flow_sync, bnd_fails]}.get(MODE, [bnd_flow])
     refs = [await app.enqueue(task, {}) for task in tasks]  # type: ignore[arg-type]
     TARGET["id"] = str(refs[0].task_id)
+    if MODE == "cancel_lost":
+        _hold_acknowledge()
     worker = app.worker(queues=["bnd"], concurrency=3, lease=3, poll_interval=0.1, shutdown_grace=30,
                         handle_signals=False, boundary=observer)  # fmt: skip
     running = asyncio.ensure_future(worker.run())
     async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as db:
         if MODE == "lost":
-            await _expire_when_held(db)
-        elif MODE == "cancel":
+            await HELD.wait()
+            await _expire(db)
+        elif MODE in ("cancel", "cancel_lost"):
             await HELD.wait()
             await db.execute("select ripresa_v1.cancel(%s)", (TARGET["id"],))
+            if MODE == "cancel_lost":
+                await ACKNOWLEDGING.wait()
+                await _expire(db)
+                EXPIRED.set()
         elif MODE == "stop":
             await HELD.wait()
             worker.stop()

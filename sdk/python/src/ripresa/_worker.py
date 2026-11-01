@@ -1214,6 +1214,10 @@ class Worker:
             return None
         self._reported(run.lease, status == "cancelled")
         if status == "lease_lost":
+            # attempt_ended says lease_lost for a call answered lease_lost (ripresa.testing), an
+            # acknowledge_cancel's or a release's included: the caller sets another outcome only on
+            # another answer (conformance round 9, cancel/forced-one-lease-after-request).
+            run.outcome = "lease_lost"
             run.lease.log(
                 logging.WARNING,
                 "task %s: the lease was lost before the outcome was recorded (epoch %d)", run.task_id, run.claimed.epoch,

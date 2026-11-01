@@ -82,6 +82,16 @@ test.describe('python sdk: the testing observer, boundary(point, info, signal)',
     expect(out.states[out.ids[0] ?? '']).toBe('cancelled');
   });
 
+  // Conformance round 9 (cancel/forced-one-lease-after-request): an acknowledge_cancel answered
+  // lease_lost ends the attempt lease_lost, as any call answered so does; at 3cc547d it said aborted,
+  // which reads as the runner itself failing.
+  test('a cancellation whose acknowledge_cancel is answered lease_lost ends the attempt lease_lost, not aborted', { timeout: 120_000 }, async ({ python }) => {
+    const out = await observed(python, 'cancel_lost');
+    expect(out.held).toBe(true);
+    expect(of(out, out.ids[0])).toEqual([FLOW[0], { point: 'attempt_ended', epoch: 1, outcome: 'lease_lost' }]);
+    expect(out.effects).toEqual([]);
+  });
+
   test('a stop aborts the signal: held before the completion, the attempt is released instead of completing', { timeout: 120_000 }, async ({ python }) => {
     const out = await observed(python, 'stop');
     expect(out.held).toBe(true);
