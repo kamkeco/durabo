@@ -86,10 +86,12 @@ scrape's cost; `explain`'s cost; and a check that the counters equal the table (
 **Decision: count transitions, not states, in an insert-only table (candidate (c)).** Every
 transition of a task writes one row to `ripresa.metric_deltas` in its own transaction, from an
 `AFTER ... FOR EACH ROW` trigger on `ripresa.tasks` (an insert; an update of `state`; the delete of a
-live task). `tick`'s new `metrics` job folds the rows into `ripresa.metric_totals`, one row per
-routing key and transition, and `ripresa.metric_latency`, one row per queue, kind, outcome and
-histogram bucket. A scrape adds the rows not yet folded to the totals, in one statement. Every
-count is a sum of transitions: a state's gauge is what entered it less what left it.
+live task). `tick`'s new `metrics` job folds the rows into three small tables: `metric_edges`, the
+transitions per queue (`(queue, from, to, cause)`, about 25 a queue); `metric_gauges`, the live
+states per routing key (`(queue, task, version, state)`); and `metric_latency`, the histograms per
+queue (`(queue, kind, outcome, bucket)`). A scrape adds the rows not yet folded, aggregated once,
+to those, in one statement. Every count is a sum of transitions: a state's gauge is what entered it
+less what left it.
 
 **What is counted.** A delta is `(queue, task, version, from_state, to_state, cause, ms)`: `from` is
 `-` for an insert, `to` is `-` for a delete. From it:
@@ -116,7 +118,7 @@ the SDKs' shared one (`nondeterminism`, `undecodable_checkpoint`, `value_profile
 is never a label. The trigger reads the error only on those transitions, never on a claim or a
 completion, so a large stored error costs the hot path nothing.
 
-Counting per routing key gives E11 exact live counts per version and state (STATUS: "the
+The gauges per routing key give E11 exact live counts per version and state (STATUS: "the
 inventory's index stays until E18's design shows exact counters per version and state"), with one
 exception: a `scheduled` task that sleeps and one that waits for its retry are one state, and a
 promotion can't tell which it was, so "sleeping" stays E11's probe (Part 4, Q3).
@@ -146,9 +148,10 @@ Why (c):
 3. **Writers never read the counters,** so a long transaction elsewhere can't slow them. (b′)'s
    probe walks every version of its row that a long transaction keeps from pruning, on every
    transition, as a claim walks dead ready entries (contract section 7).
-4. **The fold shapes the totals for their readers.** One delta feeds the per-key totals (E11), the
-   per-queue latency histograms and the scrape's per-queue view; (a), (b) and (b′) would need one
-   write per shape.
+4. **The fold shapes the totals for their readers.** One delta feeds the per-queue transitions, the
+   per-key gauges (E11) and the per-queue histograms; (a), (b) and (b′) would need one write per
+   shape, or a scrape that reads every key's every transition and bucket (an early prototype of
+   that read 2,500 rows and planned for 12 ms a call).
 
 Its price is that the scrape adds what isn't folded yet, so its cost follows the fold (2.2): `tick`
 folds every second, and the scrape caps what it adds and says so. (b′) is the alternative: rows
@@ -224,3 +227,115 @@ stayed at `main`'s (Part 3.1).
 Deltas are inserted and deleted at the transition rate, so the table gets `flow_free`'s autovacuum
 settings (500 dead rows, no scale factor). A long transaction keeps dead deltas, and the fold's
 index scan steps over them until vacuum: section 7's envelope, paid by `tick`, not by workers.
+
+### 2.2 The scrape: `ripresa_v1.metrics()`
+
+**Decision: one function, `ripresa_v1.metrics(p_queue text default null, p_histograms boolean
+default true)`, returning `setof (name text, queue text, label text, le double precision, value
+double precision)`: one row per sample.** `name` is the metric's name with its unit suffix (2.8);
+`queue` is null for an install-wide sample; `label` is the metric's one other label, whose key 2.8
+names per metric (`state`, `outcome`, `job`); `le` is a histogram bucket's upper bound. Rows map onto
+any SQL exporter (sql_exporter, the OpenTelemetry Collector's `sqlquery` receiver, Grafana's
+PostgreSQL source) with one query per metric family, and onto the CLI's `ripresa metrics` (2.10).
+Observers call it (Part 4, Q1 asks about administrators). It is an observer read: it returns what
+its snapshot has, changes nothing, and runs on a hot standby, whose counters are the primary's.
+
+Alternatives: a `jsonb` document suits the CLI but not SQL exporters, which want rows and columns; a
+few reads (counts, latencies, health) cost a round trip and a snapshot each, so their numbers
+wouldn't agree with each other; a view can't take a queue, set the planner settings below or be
+planned once. The role table's "`SELECT` on every view in `ripresa_v1` (E18)" stays unused.
+
+**What one call reads,** in one statement and so one snapshot (2.1):
+
+| Part | Reads | Bounded by |
+|---|---|---|
+| unfolded deltas | up to 20,001 rows, aggregated once into at most one row per key, transition and bucket | the cap; about one second of transitions while `tick` runs |
+| `metric_edges`, `metric_gauges`, `metric_latency` | every row of the queue, or of all | queues × ~25 transitions; routing keys × 6 states; queues × 4 × 17 buckets |
+| the oldest ready task | one probe of `tasks_ready` per routing key whose `ready` gauge is positive | routing keys with work |
+| queues, live workers | `ripresa.queues`; `workers_seen` from now less 30 s | queues; live workers |
+| notification queue | `pg_notification_queue_usage()` | constant |
+| `tick` lag | `maintenance_lag()`'s probes (Part 3.2) | its own bounds: index heads, the running set to half the budget |
+
+It is PL/pgSQL with `plan_cache_mode = force_generic_plan`, `jit`, sequential scans, bitmap scans
+and sorts off, as the operator reads: a SQL function is planned again on every call on PostgreSQL
+15 to 17, and the prototype spent 12 ms a call planning. Every growing table is reached through an
+index. `metrics(p_queue)` reads only that queue's rows, and the deltas of all (they have no queue
+index: a scrape of one queue reads the same deltas as a scrape of all).
+
+**Its cost** (Part 3.2): with 1M pending and 10M finished tasks on :55442, the measurements below
+the target; it doesn't read a task row but one head per routing key with work, so the history and
+the backlog don't change it. What changes it is the unfolded deltas: aggregating them costs about
+a microsecond each, so the 5 ms target holds while the fold keeps up, which `tick` does every
+second at the rates measured. The prototype folded 150 deltas in 7 to 20 ms on the loaded machine.
+
+**Exactness, field by field:**
+
+- Counts (gauges, totals, histograms): exact for the scrape's snapshot while at most 20,000 deltas
+  are unfolded. Past the cap, `ripresa_metrics_unfolded` says 20,001 and every count is inexact:
+  `tick` has stopped folding, which `ripresa_tick_lag_seconds` shows too.
+- The oldest ready task's age: the oldest head of claim order over the queue's routing keys. Exact
+  when a routing key's ready tasks share a priority; with mixed priorities a lower bound (a task
+  behind a higher-priority head may be older).
+- Live workers: exact (workers seen within 30 s; their registrations are bounded by the fleet).
+- `tick` lag per job: `maintenance_lag()`'s answer, with its `capped`.
+
+### 2.3 Latencies
+
+**Decision: the engine computes schedule-to-start and attempt duration, bucketed per queue; the SDK
+computes claim latency and step durations as OpenTelemetry histograms.**
+
+| Latency | Computed by | How | Cost |
+|---|---|---|---|
+| schedule-to-start: from when a task last became ready to its claim | the engine | the trigger reads the claimed row: `progress_at` (the claim's fence time) less the old `run_at` | none: it rides on the claim's delta |
+| attempt duration: from the claim to the attempt's end, per outcome (`succeeded`, `failed` with lost and cancelled, `suspended` for sleeps, waits and releases) | the engine | the trigger reads the attempt's `started_at` by its primary key at every transition out of `running`, and `fence_now()` | one probe of `attempts` on each attempt end (Part 3.1, the `full` variant) |
+| claim latency: a claim call's round trip | the SDK | `ripresa.client.operation.duration` with `ripresa.operation = claim` | a clock read per call |
+| step duration, and every call's round trip | the SDK | `ripresa.step.duration`; `ripresa.client.operation.duration` by operation | a clock read per step and call |
+
+Why: the engine sees every attempt, including the ones whose worker died (the attempt ends `lost`
+when `tick` reaps it), on one clock, whichever SDK ran it; an operator sees the latencies in
+`metrics()` with no SDK running, and the TypeScript SDK in 1.1 gets them for nothing. The engine
+can't time its own call (section 1 allows the wall clock only in `tick`'s budget), and it never
+sees a step that hasn't checkpointed, so those two stay in the SDK. A released task keeps its
+`run_at` (section 7), so its next schedule-to-start includes the attempt that released it: the
+metric measures how long work waited since it was first ready, which is what an operator scales on.
+
+Alternatives: everything in the SDK costs the engine nothing, but an operator without the SDK's
+exporter sees nothing, a worker that crashes reports nothing about its attempt, workers' clocks
+differ, and each SDK must agree to the bucket. Everything in the engine can't see client latency.
+
+The buckets are fixed for 1.x, in seconds: 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
+30, 60, 300, 900, 3600, and `+Inf` (durable work waits and runs from milliseconds to an hour). The
+SDK's histograms use the same boundaries, so the two can be read on one dashboard.
+
+### 2.4 The demand read for autoscalers
+
+**Decision: `ripresa_v1.demand(p_queue text, p_cap int default 10000)` returns one row
+`(ready bigint, running bigint, oldest_ready_age_ms bigint, exact boolean)` for one queue,** for
+observers. KEDA's PostgreSQL scaler runs a query that returns one number and divides it by
+`targetQueryValue` to get replicas; `activationTargetQueryValue` decides scaling from zero. So:
+
+```yaml
+triggers:
+  - type: postgresql
+    metadata:
+      query: "select ready + running from ripresa_v1.demand('orders')"
+      targetQueryValue: "16"            # the worker's concurrency
+      activationTargetQueryValue: "0"   # any ready task wakes a scaled-to-zero deployment
+    authenticationRef: { name: ripresa-observer }
+```
+
+- `ready` and `running` come from the counters, as `metrics('orders')` reads them, while they are
+  exact. When they aren't (more than 20,000 unfolded deltas, which happens when no worker has run
+  `tick` for a while: a deployment scaled to zero while producers enqueue), `ready` is counted
+  through `tasks_ready` up to `p_cap` (exact below it, `p_cap` with `exact` false at it) and
+  `running` through the running set, which worker concurrency bounds. Either way the read is
+  bounded, and the case that matters most, waking from zero, is the one where the counters can be
+  stale.
+- Demand is ready plus running, not the ready backlog alone: a deployment sized on the backlog
+  shrinks while its tasks still run, and its workers then drain them under `shutdown_grace`.
+- `oldest_ready_age_ms` is 2.2's lower bound, for scaling on latency (KEDA's `metricType: Value`).
+- The cost is `metrics()` for one queue, or the capped count: at most `p_cap` index entries. KEDA
+  queries once a polling interval per scaled object (30 s by default).
+
+Alternatives: `metrics()` filtered in the query works, but it can't fall back from stale counters,
+and an autoscaler shouldn't parse rows; a per-queue view can't take the cap.
