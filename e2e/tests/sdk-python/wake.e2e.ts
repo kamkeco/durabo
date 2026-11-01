@@ -7,7 +7,7 @@
 import { expect, test } from '../../fixtures/index.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { enqueue, logClaims, taskRow, taskState, waitForEffect } from './support.ts';
-import { failHandovers, holdReleaseUntilClaimed, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
+import { failHandovers, holdReleaseBesideClaim, holds, IDLE, keys, latestPid, listenerPid, onShards, wokenIn } from './wake-support.ts';
 
 test.describe('python sdk: wake-ups', () => {
   test('an idle worker wakes on an enqueue well before its poll interval (30 s): the handler starts within 2 s', { timeout: 60_000 }, async ({ db, fx, python }) => {
@@ -136,11 +136,13 @@ test.describe('python sdk: wake-ups', () => {
 
   // Step 5 sends a flagged shard's release on the listener and its claim on the pool at once (round
   // 10), and the task the claim took starts only once both have answered (step 3). The test's
-  // wake_release holds its answer while the task is ready, up to 3 s: sent in series, the claim would
-  // wait for the release, which would find the task still ready.
+  // wake_release and claim meet whichever reaches PostgreSQL first (holdReleaseBesideClaim): the
+  // release holds its answer while the task is ready, and the claim waits until the release is out.
+  // Sent in series, one would wait for the other in vain. Until round 13 the helper recorded nothing
+  // when the claim had taken the task before the release began (Astra's round-12 follow-up).
   test('a woken sentinel sends its release beside its claim: the claim takes the task while the release is out, and the handler starts once the release has answered', { timeout: 60_000 }, async ({ db, fx, python }) => {
     const [q] = await onShards(db, 1);
-    await holdReleaseUntilClaimed(db, q!.queue);
+    await holdReleaseBesideClaim(db, q!.queue);
     const worker = await python.worker(['--queues', q!.queue, ...IDLE]);
     await holds(db, await listenerPid(worker), `arm ${q!.shard}`, 'the worker');
     const id = await enqueue(db, q!.queue, 'wake_job', {});
@@ -148,6 +150,8 @@ test.describe('python sdk: wake-ups', () => {
     await worker.waitForLine(new RegExp(`wake_release: armed \\['${q!.channel}'\\]`));
     const seen = await db.query<{ claimed: boolean; answered: Date }>('select claimed, answered from public.release_seen order by answered');
     expect(seen.map((s) => s.claimed)).toEqual([true]);
+    const claims = await db.query<{ saw_release: boolean }>('select saw_release from public.claim_seen order by at');
+    expect(claims.map((c) => c.saw_release)).toEqual([true]);
     expect(started.at.getTime()).toBeGreaterThanOrEqual(seen[0]!.answered.getTime());
     await expect.poll(async () => (await taskRow(db, id)).state, { timeout: 20_000 }).toBe('succeeded');
   });
