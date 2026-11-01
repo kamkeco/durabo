@@ -115,6 +115,33 @@ begin
     'next', case when v_more then v_items[v_n] ->> 'queue' end, 'capped', v_capped);
 end $$;
 
+-- One queue's settings, the columns put_queue returns; no row for a queue that doesn't exist
+-- (nothing deletes queues). put_queue creates the queue it's given, so the CLI's queue commands
+-- (pause, resume, set) refuse an unknown name with this read first. One lookup of the queue's key.
+create function ripresa_v1.queue(p_name text)
+returns table (
+  name text, paused boolean, retention_ms bigint, default_max_attempts int,
+  default_retry jsonb, default_lease_ms int, created_at timestamptz, updated_at timestamptz,
+  max_running int, max_running_per_key int, keep_slots boolean, keep_slots_per_key boolean,
+  max_outstanding bigint)
+language plpgsql stable security definer
+set search_path = pg_catalog, ripresa, pg_temp
+set jit = off
+set enable_seqscan = off
+set enable_bitmapscan = off
+set enable_sort = off
+set enable_incremental_sort = off
+as $$
+#variable_conflict use_column
+begin
+  perform ripresa.check_name('name', p_name);
+  return query
+    select q.name, q.paused, q.retention_ms, q.default_max_attempts, q.default_retry,
+           q.default_lease_ms, q.created_at, q.updated_at, q.max_running, q.max_running_per_key,
+           q.keep_slots, q.keep_slots_per_key, q.max_outstanding
+    from ripresa.queues as q where q.name = p_name;
+end $$;
+
 -- A page of workers. By default the live ones, seen within p_live_ms (1,000 to 3,600,000; workers
 -- heartbeat every 5 s), most recently seen first (key [last_seen_at, id]). That key moves with each
 -- heartbeat, so a worker not yet shown that heartbeats between two pages moves ahead of the cursor

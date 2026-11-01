@@ -8,6 +8,7 @@ import { type CommandSpec, checkArgs, commandDoc, commandHelp, helpDoc, overview
 import { doctor } from './commands/doctor.ts';
 import { migrateCommand } from './commands/migrate.ts';
 import { queues, status, version, workers } from './commands/overview.ts';
+import { queuesPause, queuesResume, queuesSet } from './commands/queues.ts';
 import { schedulesList, schedulesListAlias, schedulesPause, schedulesPreview, schedulesResume, schedulesShow } from './commands/schedules.ts';
 import { tasksCancel, tasksList, tasksResume, tasksShow } from './commands/tasks.ts';
 import { Ctx } from './context.ts';
@@ -28,7 +29,7 @@ const help: CommandSpec<Ctx> = {
 };
 
 export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
-  doctor, status, queues, workers, tasksList, tasksShow, tasksCancel, tasksResume,
+  doctor, status, queues, queuesPause, queuesResume, queuesSet, workers, tasksList, tasksShow, tasksCancel, tasksResume,
   schedulesList, schedulesListAlias, schedulesShow, schedulesPause, schedulesResume, schedulesPreview,
   migrateCommand, version, help,
 ];

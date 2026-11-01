@@ -58,6 +58,7 @@ test('every read function reaches growing tables by index and reads a bounded nu
     "select * from ripresa_v1.task_counts('q1', 1000)",
     'select ripresa_v1.list_queues(null, 50, 1000)',
     "select ripresa_v1.list_queues('q1', 50, 1000)",
+    "select * from ripresa_v1.queue('q1')",
     'select ripresa_v1.list_workers(false, 30000, null, 50)',
     'select ripresa_v1.list_workers(true, 30000, null, 1)',
     `select ripresa_v1.list_workers(false, 30000, '{"all": false, "key": ["2030-01-01T00:00:00.000000Z", "${WORKER_ID}"]}', 50)`,
@@ -79,7 +80,7 @@ test('every read function reaches growing tables by index and reads a bounded nu
 });
 
 test('the one rule\'s settings: every read function sets them but role_map, which reads only the role map and the catalogs (CLI review 2, N5)', async ({ db }) => {
-  const reads = ['task_counts', 'list_tasks', 'task_detail', 'list_queues', 'list_workers', 'list_schedules', 'ready_versions', 'maintenance_lag', 'role_map'];
+  const reads = ['task_counts', 'list_tasks', 'task_detail', 'list_queues', 'queue', 'list_workers', 'list_schedules', 'ready_versions', 'maintenance_lag', 'role_map'];
   const rows = await db.query<{ name: string; definer: boolean; config: string[] }>(
     `select p.proname as name, p.prosecdef as definer, coalesce(p.proconfig, '{}') as config from pg_proc as p
       where p.pronamespace = 'ripresa_v1'::regnamespace and p.proname = any ($1) order by p.proname`, [reads]);

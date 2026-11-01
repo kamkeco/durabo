@@ -349,7 +349,7 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
     ].filter(Boolean).join('; ');
     const fixes = [
       blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, reason, until, streak, message from ripresa.tick_deferrals where job = 4 order by until limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at until)' : '',
-      none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: select * from ripresa_v1.put_queue(\'<queue>\', \'{"retention_ms": 604800000}\')' : '',
+      none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: ripresa queues set <queue> retention_ms=604800000 (7 days)' : '',
     ].filter(Boolean).join('; ');
     return result('retention', 'warn', what, details, fixes);
   }

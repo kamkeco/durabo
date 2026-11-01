@@ -208,6 +208,23 @@ control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps sl
 counts the page's budget can't finish goes to the next page; running tasks are counted among the
 first 1,111 of the running set, read once a page.
 
+### `queues pause <queue>`, `queues resume <queue>` and `queues set <queue> <setting>=<value>...` `[--on-behalf-of <who>]`
+
+An administrator's changes to a queue, each through `put_queue`, which audits every setting it
+changes, from and to; `--on-behalf-of` (default `RIPRESA_ON_BEHALF_OF`, else the OS user, 1 to 255
+bytes) is who the audit names, through the transaction's `ripresa.on_behalf_of` (`put_queue` takes
+no reason). `pause` stops claims from the queue until `resume`; `set` changes flow control's limits
+and retention: `max_running`, `max_running_per_key` and `max_outstanding` (a whole number, or `none`
+to remove the limit), `keep_slots` and `keep_slots_per_key` (`true` or `false`), and `retention_ms`
+(milliseconds), each once; the engine checks the ranges. Each shows what it changed, from and to
+(`queue q: changed` and a line a setting, or `already paused, nothing changed`); JSON: `{"queue",
+"changes": {"<setting>": {"from", "to"}}, "settings": {...}}`, the ten settings `put_queue` accepts
+as they are now. An unknown setting, a value of the wrong kind, a setting given twice or a value out
+of the engine's range is refused with exit 2, changing nothing. `put_queue` creates a queue it
+doesn't find, so an unknown queue is refused with exit 6, read first with `ripresa_v1.queue(name)`.
+What changed is exact: in one READ COMMITTED transaction, a `put_queue` that changes nothing reads
+the settings and locks the queue's row, then the change is made, so no other change comes between.
+
 ### `workers [--all] [--live-ms <ms>] [--limit <n>] [--after <cursor>]`
 
 Workers as `register_worker` and `heartbeat_worker` recorded them: by default the live ones (seen
@@ -248,7 +265,7 @@ JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 For a task that looks stuck, it says why (E19's walkthrough, each case a test in
 e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped
 renewing it; tick takes the task back), a paused queue (nothing in it is claimed until an
-administrator resumes it with `put_queue`), the children a wait is for (the first 10, by id), the
+administrator resumes it with `ripresa queues resume <queue>`), the children a wait is for (the first 10, by id), the
 sleep a scheduled task is in and until when, a quarantined task's error, and the limit holding a held
 task (below). JSON: `lease_expired`, `queue_paused`, `wait.child_ids`, `sleep` (`{"name", "seq",
 "wake_at"}` or null).
@@ -257,8 +274,8 @@ A task held by flow control (E09) shows its concurrency key and, under `held by:
 it: its key's (`max_running_per_key`) or its queue's own (`max_running`), at most how many run, the
 slots in use, those a lowered limit still owes and the tasks held for it (each counted to 1,000),
 whether suspended tasks keep their slots, and what an operator can do: wait for a holder to finish
-(`ripresa tasks list --state running --queue <q>`), raise the limit with `put_queue` as an
-administrator, or cancel the task. JSON: `concurrency_key`, and `flow`: `{"limit": "queue" or "key",
+(`ripresa tasks list --state running --queue <q>`), raise the limit as an administrator
+(`ripresa queues set <q> max_running=<n>`, or `max_running_per_key=<n>` for a key's), or cancel the task. JSON: `concurrency_key`, and `flow`: `{"limit": "queue" or "key",
 "queue", "key", "max_running", "keep_slots", "in_use", "owed", "held"}`, null for a task that isn't
 held. It's read from that limit's own rows by their keys, never `flow_status` over every key.
 
@@ -454,6 +471,7 @@ roles, bounds, cursors, orderings and caps are public interface, stated in the c
 | `list_tasks(p_queue text, p_state text, p_task text, p_after jsonb, p_limit int default 50)` | `{"tasks", "next", "scanned", "capped"}` |
 | `task_detail(p_task_id uuid)` | the task as one JSON object, or NULL |
 | `list_queues(p_after text, p_limit int default 50, p_cap int default 1000)` | `{"queues", "next", "capped"}` |
+| `queue(p_name text)` | one queue's settings, the columns `put_queue` returns; no row for an unknown queue |
 | `list_workers(p_all boolean default false, p_live_ms int default 30000, p_after jsonb, p_limit int default 50)` | `{"workers", "next", "running_capped"}` |
 | `list_schedules(p_after text, p_limit int default 50)` | `{"schedules", "next"}` |
 | `ready_versions(p_live_ms int default 30000, p_limit int default 100, p_after jsonb default null)` | `{"versions": [{"queue", "task", "version", "ready", "capped", "oldest_run_at", "workers"}], "next", "capped", "workers_capped"}`: a page of ready routing keys |

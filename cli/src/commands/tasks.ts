@@ -118,7 +118,7 @@ export function holdingLimit(id: string, state: string, flow: Flow | null): stri
     `${which}: at most ${int(flow.max_running)} running, ${n(flow.in_use)} in use, ${n(flow.owed)} owed, ${n(flow.held)} held for it`,
     ...(flow.owed.count > 0 ? [`the limit was lowered: tasks that finish pay back the ${n(flow.owed)} owed slot(s) before any held task starts`] : []),
     ...(flow.keep_slots ? ['suspended tasks keep their slots in it (keep_slots): a sleeping or waiting holder still counts'] : []),
-    `it starts once a slot frees: when a task holding one finishes (\`ripresa tasks list --state running --queue ${flow.queue}\`), or once an administrator raises the limit (select * from ripresa_v1.put_queue('${flow.queue}', '{"${setting}": ${flow.max_running + 1}}')); or cancel it: \`ripresa tasks cancel ${id}\``,
+    `it starts once a slot frees: when a task holding one finishes (\`ripresa tasks list --state running --queue ${flow.queue}\`), or once an administrator raises the limit (\`ripresa queues set ${flow.queue} ${setting}=${flow.max_running + 1}\`); or cancel it: \`ripresa tasks cancel ${id}\``,
   ];
 }
 
@@ -185,7 +185,7 @@ export const tasksShow: CommandSpec<Ctx> = {
       lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}${task.lease_expired ? ' (expired: its worker stopped renewing it; tick takes the task back, and `ripresa doctor` says whether tick runs)' : ''}`]);
     }
     if (task.queue_paused && !['succeeded', 'failed', 'cancelled'].includes(task.state)) {
-      lines.push(['queue', `${task.queue} is paused: nothing in it is claimed until an administrator resumes it (select * from ripresa_v1.put_queue('${task.queue}', '{"paused": false}')), or \`ripresa tasks cancel ${task.task_id}\``]);
+      lines.push(['queue', `${task.queue} is paused: nothing in it is claimed until an administrator resumes it (\`ripresa queues resume ${task.queue}\`), or \`ripresa tasks cancel ${task.task_id}\``]);
     }
     if (task.sleep !== null) lines.push(['sleeping', `until ${time(task.sleep.wake_at)} (${task.sleep.name}): it runs again then, or \`ripresa tasks cancel ${task.task_id}\` ends it`]);
     if (task.start_deadline_at !== null || task.total_deadline_at !== null) lines.push(['deadlines', `start ${time(task.start_deadline_at)}, total ${time(task.total_deadline_at)}`]);

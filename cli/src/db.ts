@@ -145,7 +145,33 @@ export class Db {
       return error;
     }
   }
+
+  /**
+   * Statements in one transaction, BEGIN to COMMIT, rolled back on any error (a CliError the
+   * statements' caller throws included); rerun whole after 40001 or 40P01, mapped to a CliError.
+   */
+  async transaction<T>(run: (q: TxQuery) => Promise<T>): Promise<T> {
+    const q: TxQuery = async (text, params = []) => (await this.client.query(text, params)).rows;
+    try {
+      return await owned(async () => {
+        await this.client.query('begin');
+        try {
+          const result = await run(q);
+          await this.client.query('commit');
+          return result;
+        } catch (err) {
+          await this.client.query('rollback').catch(() => undefined);
+          throw err;
+        }
+      });
+    } catch (err) {
+      throw toCliError(err, this.target, 'command');
+    }
+  }
 }
+
+/** A statement inside Db.transaction: its rows. */
+export type TxQuery = <R extends pg.QueryResultRow = Record<string, unknown>>(text: string, params?: unknown[]) => Promise<R[]>;
 
 export interface ConnectOptions {
   readonly limits?: Limits;

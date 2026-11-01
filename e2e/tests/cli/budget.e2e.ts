@@ -23,6 +23,7 @@ const NAMES = Array.from({ length: QUEUES }, (_, i) => `b${i + 1}`).sort();
 const CALLS = [
   'select ripresa_v1.list_queues(null, 100, 1000)',
   'select ripresa_v1.list_queues(null, 100, 10000)',
+  "select * from ripresa_v1.queue('b1')",
   'select ripresa_v1.ready_versions(3600000, 1000)',
   'select * from ripresa_v1.task_counts(null, 10000)',
   "select * from ripresa_v1.task_counts('b1', 10000)",

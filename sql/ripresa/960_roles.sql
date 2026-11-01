@@ -102,6 +102,7 @@ from (values
   ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer)'),
   ('observer,administrator', 'task_detail(uuid)'),
   ('observer,administrator', 'list_queues(text,integer,integer)'),
+  ('observer,administrator', 'queue(text)'),
   ('observer,administrator', 'list_workers(boolean,integer,jsonb,integer)'),
   ('observer,administrator', 'list_schedules(text,integer)'),
   ('observer,administrator', 'ready_versions(integer,integer,jsonb)'),

@@ -37,7 +37,7 @@ test('tasks show names the limit holding a held task, by its key or its queue, w
   expect(text.code).toBe(0);
   expect(text.stdout).toMatch(/^concurrency key: +customer-a$/m);
   expect(text.stdout).toMatch(/^held by: +the limit of concurrency key "customer-a" in queue limited: at most 1 running, 1 in use, 0 owed, 1 held for it$/m);
-  expect(text.stdout).toContain(`select * from ripresa_v1.put_queue('limited', '{"max_running_per_key": 2}')`);
+  expect(text.stdout).toContain('`ripresa queues set limited max_running_per_key=2`');
   expect(text.stdout).toContain(`ripresa tasks cancel ${byKey}`);
 
   const narrow = json<{ task: { flow: unknown } }>(await cli(procs, db, ['tasks', 'show', byQueue as string, '--json']));

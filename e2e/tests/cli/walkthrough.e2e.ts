@@ -1,7 +1,8 @@
 // E19's walkthrough with the CLI alone (CLI slice 4, item 8): for each way a task can look stuck,
 // the operator finds it with `status`, `tasks list` or `doctor`, sees why with `tasks show`, and
 // resolves it with `tasks resume` or `tasks cancel`, or by fixing the cause (a worker that calls
-// tick, a holder that finishes, a worker for the version, an administrator resuming the queue).
+// tick, a worker for the version, an administrator raising a limit or resuming the queue with
+// `queues set` and `queues resume`: CLI slice 5, item 5).
 
 import type pg from 'pg';
 
@@ -46,7 +47,7 @@ test('walkthrough: a lease that expired with its worker gone: status and doctor 
   expect({ state: after.task.state === 'running' ? 'running' : 'taken back', lease: after.task.lease_expired }).toEqual({ state: 'taken back', lease: null });
 });
 
-test('walkthrough: held by a queue limit and by a key limit: status and tasks list find them, tasks show names each limit, and a cancel or a holder that finishes frees them', async ({ db, procs }) => {
+test('walkthrough: held by a queue limit and by a key limit: status and tasks list find them, tasks show names each limit and the command that raises it, and a cancel or queues set raising the limit frees them', async ({ db, procs }) => {
   await db.query(`select * from ripresa_v1.put_queue('narrow', '{"max_running": 1}')`);
   await db.query(`select * from ripresa_v1.put_queue('keyed', '{"max_running_per_key": 1}')`);
   await register(db, ['narrow', 'keyed']);
@@ -60,13 +61,18 @@ test('walkthrough: held by a queue limit and by a key limit: status and tasks li
   expect(json<{ tasks: Record<string, { count: number }> }>(await cli(procs, db, ['status', '--json'])).tasks.held?.count).toBe(2);
   expect(json<{ tasks: Array<{ task_id: string }> }>(await cli(procs, db, ['tasks', 'list', '--state', 'held', '--json'])).tasks.map((t) => t.task_id).sort()).toEqual([byKey, byQueue].sort());
   expect((await cli(procs, db, ['tasks', 'show', byKey])).stdout).toMatch(/^held by: +the limit of concurrency key "customer-a" in queue keyed: at most 1 running, 1 in use, 0 owed, 1 held for it$/m);
-  expect((await cli(procs, db, ['tasks', 'show', byQueue])).stdout).toMatch(/^held by: +queue narrow's own limit: at most 1 running, 1 in use, 0 owed, 1 held for it$/m);
+  const queueText = (await cli(procs, db, ['tasks', 'show', byQueue])).stdout;
+  expect(queueText).toMatch(/^held by: +queue narrow's own limit: at most 1 running, 1 in use, 0 owed, 1 held for it$/m);
+  // At 7a19862 the way out was SQL: put_queue.
+  expect(queueText).toContain('once an administrator raises the limit (`ripresa queues set narrow max_running=2`)');
+  expect((await cli(procs, db, ['tasks', 'show', byKey])).stdout).toContain('(`ripresa queues set keyed max_running_per_key=2`)');
   // The key's: cancelled by the operator.
   expect((await cli(procs, db, ['tasks', 'cancel', byKey])).stdout.trim()).toBe(`task ${byKey}: cancelled`);
-  // The queue's: its holder finishes (its worker completes it), which admits the held task.
-  await db.query("select ripresa_v1.complete($1, $2, $3, '{}')", [holder?.task_id, holder?.epoch, holder?.lease_token]);
+  // The queue's: an administrator raises the limit with the CLI, and tick's flow job admits the task.
+  expect((await cli(procs, db, ['queues', 'set', 'narrow', 'max_running=2'])).stdout.trim()).toBe('queue narrow: changed\n  max_running: 1 -> 2');
+  await db.query('select * from ripresa_v1.tick()');
   const freed = json<Show>(await cli(procs, db, ['tasks', 'show', byQueue, '--json']));
-  expect({ state: freed.task.state, flow: freed.task.flow }).toEqual({ state: 'ready', flow: null });
+  expect({ state: freed.task.state, flow: freed.task.flow, holder: holder?.task_id !== undefined }).toEqual({ state: 'ready', flow: null, holder: true });
 });
 
 test('walkthrough: waiting for a child, a message or a sleep: tasks list finds them, tasks show says what each waits for, the child by id, and tasks cancel ends each', async ({ db, procs }) => {
@@ -117,17 +123,19 @@ test('walkthrough: ready for a handler version no worker serves: doctor finds it
   expect(await versions()).toMatchObject({ status: 'ok' });
 });
 
-test('walkthrough: in a paused queue: queues shows it paused, tasks show says nothing in it is claimed until it is resumed, and a cancel or the resume frees the tasks', async ({ db, procs }) => {
+test('walkthrough: in a paused queue: queues shows it paused, tasks show says nothing in it is claimed until queues resume, and a cancel or the resume frees the tasks', async ({ db, procs }) => {
   await register(db, ['q']);
-  await db.query(`select * from ripresa_v1.put_queue('q', '{"paused": true}')`);
+  // The queue exists (an enqueue or put_queue made it); an administrator pauses it with the CLI.
+  await db.query(`select * from ripresa_v1.put_queue('q')`);
+  expect((await cli(procs, db, ['queues', 'pause', 'q'])).code).toBe(0);
   const [first, second] = await enqueue(db, 'q', 'job', 2) as [string, string];
   expect(await claim(db, 'q', 'job', 2)).toEqual([]);
   expect(json<{ queues: Array<{ queue: string; paused: boolean }> }>(await cli(procs, db, ['queues', '--json'])).queues).toEqual([expect.objectContaining({ queue: 'q', paused: true })]);
   expect((await cli(procs, db, ['queues'])).stdout).toMatch(/^q +yes /m);
-  expect((await cli(procs, db, ['tasks', 'show', first])).stdout).toMatch(new RegExp(`^queue: +q is paused: nothing in it is claimed until an administrator resumes it \\(select \\* from ripresa_v1.put_queue\\('q', '\\{"paused": false\\}'\\)\\), or \`ripresa tasks cancel ${first}\`$`, 'm'));
+  expect((await cli(procs, db, ['tasks', 'show', first])).stdout).toMatch(new RegExp(`^queue: +q is paused: nothing in it is claimed until an administrator resumes it \\(\`ripresa queues resume q\`\\), or \`ripresa tasks cancel ${first}\`$`, 'm'));
   expect((await cli(procs, db, ['tasks', 'cancel', first])).stdout.trim()).toBe(`task ${first}: cancelled`);
-  // The cause: the pause. An administrator resumes the queue, and the other task is claimed.
-  await db.query(`select * from ripresa_v1.put_queue('q', '{"paused": false}')`);
+  // The cause: the pause. An administrator resumes the queue with the CLI, and the other task is claimed.
+  expect((await cli(procs, db, ['queues', 'resume', 'q'])).stdout.trim()).toBe('queue q: resumed: its tasks are claimed again\n  paused: true -> false');
   expect((await cli(procs, db, ['tasks', 'show', second])).stdout).not.toContain('is paused');
   expect((await claim(db, 'q', 'job', 1)).map((l) => l.task_id)).toEqual([second]);
 });
