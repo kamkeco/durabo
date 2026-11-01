@@ -11,6 +11,9 @@ secret_values.py KEYS CURRENT declare MARKER             declares enc_every (hou
 secret_values.py KEYS CURRENT migrate                    app.migrate(): prints {"ran", "statuses", "schema_version"}
 secret_values.py KEYS CURRENT big SIZE                   enqueues enc_simple with a SIZE-character secret: prints
                                                           {"task_id"}, or the ValueProfileError's field and message
+secret_values.py KEYS CURRENT sizes QUEUE TASK=SIZE ...   enqueues each TASK with {"size": SIZE} on QUEUE, awaits
+                                                          each result: prints {"results": {"TASK=SIZE": value, or
+                                                          {"failed": {"type", "message"}}}}
 secret_values.py KEYS CURRENT work QUEUE                 a worker on QUEUE until SIGTERM. With $MARKER it also
                                                           declares enc_every, every second; with HEALTH=1 it
                                                           serves health and prints each body it reads there
@@ -23,7 +26,9 @@ database, FX_URL the ledger; no effect recorded there carries a value.
 The workload, enc_flow: a step and a transactional step (replayed after its first attempt fails), a
 sleep, a child (enc_child) that sends its parent a message, the producer's message, and a result
 holding all of them. enc_again continues as new; enc_wait waits for "go" between two steps;
-enc_simple returns its payload; enc_tick runs enc_every's occurrences.
+enc_simple returns its payload; enc_tick runs enc_every's occurrences. enc_big and enc_big_sync run
+a step and a transactional step returning SIZE characters, each stored or refused, then a step;
+enc_big_result returns SIZE characters.
 """
 
 from __future__ import annotations
@@ -128,6 +133,54 @@ async def enc_simple(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"simple": p["secret"]}
 
 
+def _refused(exc: ripresa.ValueProfileError) -> dict[str, str]:
+    return {"field": exc.field, "message": str(exc)}
+
+
+async def _big_tx(conn: Any, size: int) -> str:
+    await conn.execute("select 1")
+    return "x" * size
+
+
+@app.task("enc_big", queue="enc", max_attempts=1)
+async def enc_big(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    try:
+        out["step"] = {"stored": len(await ctx.step("big", lambda: "x" * p["size"]))}
+    except ripresa.ValueProfileError as exc:
+        out["step"] = _refused(exc)
+    try:
+        out["transaction"] = {"stored": len(await ctx.transaction("big", lambda conn: _big_tx(conn, p["size"])))}
+    except ripresa.ValueProfileError as exc:
+        out["transaction"] = _refused(exc)
+    out["after"] = await ctx.step("after", lambda: "goes on")  # a refusal leaves the attempt able to go on
+    return out
+
+
+@app.task("enc_big_sync", queue="enc", max_attempts=1)
+def enc_big_sync(ctx: ripresa.SyncContext, p: dict[str, Any]) -> dict[str, Any]:
+    def big_tx(conn: Any) -> str:
+        conn.execute("select 1")
+        return "x" * p["size"]
+
+    out: dict[str, Any] = {}
+    try:
+        out["step"] = {"stored": len(ctx.step("big", lambda: "x" * p["size"]))}
+    except ripresa.ValueProfileError as exc:
+        out["step"] = _refused(exc)
+    try:
+        out["transaction"] = {"stored": len(ctx.transaction("big", big_tx))}
+    except ripresa.ValueProfileError as exc:
+        out["transaction"] = _refused(exc)
+    out["after"] = ctx.step("after", lambda: "goes on")
+    return out
+
+
+@app.task("enc_big_result", queue="enc", max_attempts=2, retry=RetryPolicy.fixed(0))
+async def enc_big_result(ctx: Context, p: dict[str, Any]) -> str:
+    return "x" * p["size"]
+
+
 @app.task("enc_tick", queue="enc")
 async def enc_tick(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     effect(ctx, "tick")
@@ -177,6 +230,15 @@ async def main() -> dict[str, Any]:
             except ripresa.ValueProfileError as exc:
                 return {"error": "ValueProfileError", "field": exc.field, "message": str(exc)}
             return {"task_id": str(ref.task_id)}
+        if MODE == "sizes":
+            refs = {item: await app.enqueue(app.tasks[item.split("=")[0]], {"size": int(item.split("=")[1])}, queue=ARGS[0]) for item in ARGS[1:]}  # fmt: skip
+            results: dict[str, Any] = {}
+            for item, ref in refs.items():
+                try:
+                    results[item] = await app.result(ref.task_id, timeout=60)
+                except ripresa.TaskFailed as exc:
+                    results[item] = {"failed": {"type": exc.error.get("type"), "message": exc.error.get("message")}}
+            return {"results": results}
         if MODE == "migrate":
             done = await app.migrate()
             statuses = {str(m.version): m.status for m in done.migrations}

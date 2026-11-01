@@ -25,7 +25,7 @@ import json
 import re
 from typing import Protocol, cast, runtime_checkable
 
-from ._codec import JSON
+from ._codec import JSON, encode
 from ._conn import exact_loads
 from ._errors import CodecError, RipresaError, ValueProfileError
 from ._profile import MAX_JSON_BYTES, check_json, json_size
@@ -35,6 +35,10 @@ FORMAT = "ripresa/1"
 KEY_ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 """A key id, stored in the clear in each envelope."""
 _MEMBERS = frozenset({"encrypted", "key", "data"})
+STEP_BYTES = MAX_JSON_BYTES - 8
+"""The most a step's or a transaction's value may take as JSON: its checkpoint holds it as
+``{"ok": value}``, 8 bytes and a level more, and the engine checks the whole envelope against the
+profile (``put_checkpoint``, ``transaction_checkpoint``)."""
 
 
 @runtime_checkable
@@ -90,6 +94,22 @@ class Codec:
             raise ValueProfileError(
                 field, f"encrypted, it takes {size} bytes as JSON, more than the {max_bytes} allowed"
             )
+        return sealed
+
+    def step(self, value: object, field: str) -> JSON:
+        """A step's or a transaction's ``value``, encoded and sealed, as its checkpoint's
+        ``{"ok": value}`` holds it. The engine checks that whole envelope against the profile, so the
+        value, or its envelope when the application encrypts, may take at most ``STEP_BYTES`` and 63
+        levels: checked here, before the round trip, naming ``field``."""
+        sealed = self.seal(encode(value, field), field, max_bytes=STEP_BYTES)
+        try:
+            check_json(field, {"ok": sealed})
+        except ValueProfileError as exc:
+            raise ValueProfileError(
+                field,
+                f'a step\'s value is stored as {{"ok": value}}, so it may take at most {STEP_BYTES} bytes as JSON'
+                f" and 63 levels: {exc.args[1]}",
+            ) from None
         return sealed
 
     def open(self, stored: JSON, what: str) -> JSON:

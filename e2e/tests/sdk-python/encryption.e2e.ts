@@ -189,4 +189,48 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     expect(await script(python, KEYS, 'k1', 'big', String(size / 2))).toMatchObject({ task_id: expect.any(String) });
     expect((await db.query("select 1 from ripresa.tasks where queue = 'enc_big'")).length).toBe(2);
   });
+
+  // A step's checkpoint is {"ok": value}, 8 bytes more, and the engine checks the whole: a step's or a
+  // transactional step's value, or its envelope, may take 1,048,568 bytes. Each pair of sizes is the
+  // largest stored and the smallest refused, with and without encryption (with key k1, the envelope of
+  // n characters takes 51 + 4 * ceil((n + 30) / 3) bytes: 786,357 gives 1,048,567, 786,358 gives
+  // 1,048,571). Before, a value 1 to 8 bytes over passed the SDK's 1 MiB check and the engine refused
+  // its checkpoint ("value: ..."): the step's function had run, nothing was recorded, and the attempt
+  // could make no durable call after it.
+  test("a step's and a transactional step's value is checked inside its {\"ok\": ...} envelope, its ciphertext too, before the round trip: async and sync handlers; an encrypted result over 1 MiB fails its task without a retry", { timeout: 180_000 }, async ({ db, python }) => {
+    const stored = (n: number) => ({ step: { stored: n }, transaction: { stored: n }, after: 'goes on' });
+    const refused = (message: string) => ({
+      step: { field: "step 'big'", message: `step 'big': ${message}` },
+      transaction: { field: "transaction 'big'", message: `transaction 'big': ${message}` },
+      after: 'goes on',
+    });
+
+    await worker(python, '-', '-', 'enc_size_plain');
+    const plain = await script(python, '-', '-', 'sizes', 'enc_size_plain', 'enc_big=1048566', 'enc_big=1048567', 'enc_big_sync=1048566', 'enc_big_sync=1048567');
+    const over = refused('a step\'s value is stored as {"ok": value}, so it may take at most 1048568 bytes as JSON and 63 levels: 1048577 bytes as JSON, more than 1048576');
+    expect(plain).toEqual({ results: { 'enc_big=1048566': stored(1048566), 'enc_big=1048567': over, 'enc_big_sync=1048566': stored(1048566), 'enc_big_sync=1048567': over } });
+
+    await worker(python, KEYS, 'k1', 'enc_size');
+    const sealed = await script(python, KEYS, 'k1', 'sizes', 'enc_size', 'enc_big=786357', 'enc_big=786358', 'enc_big_sync=786357', 'enc_big_sync=786358', 'enc_big_result=800000');
+    const sealedOver = refused('encrypted, it takes 1048571 bytes as JSON, more than the 1048568 allowed');
+    expect(sealed).toEqual({
+      results: {
+        'enc_big=786357': stored(786357),
+        'enc_big=786358': sealedOver,
+        'enc_big_sync=786357': stored(786357),
+        'enc_big_sync=786358': sealedOver,
+        // 800,000 characters as an envelope: 51 + 4 * ceil(800,030 / 3) bytes.
+        'enc_big_result=800000': { failed: { type: 'value_profile', message: 'result: encrypted, it takes 1066759 bytes as JSON, more than the 1048576 allowed' } },
+      },
+    });
+    expect(await db.one("select failures, epoch from ripresa.tasks where task = 'enc_big_result'")).toEqual({ failures: 1, epoch: '1' });
+
+    // What was stored fills its checkpoint to the byte: 1,048,576 bytes plain, 1,048,575 encrypted.
+    const rows = await db.query<{ task: string; kind: string; bytes: number }>(
+      "select t.task, c.kind, octet_length(c.value::text) as bytes from ripresa.checkpoints c join ripresa.tasks t on t.id = c.task_id where c.name = 'big' and c.value ? 'ok'",
+    );
+    expect(rows.map((r) => `${r.task} ${r.kind} ${r.bytes}`).sort()).toEqual(
+      ['enc_big', 'enc_big_sync'].flatMap((t) => [`${t} step 1048575`, `${t} step 1048576`, `${t} transaction 1048575`, `${t} transaction 1048576`]).sort(),
+    );
+  });
 });

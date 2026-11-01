@@ -541,7 +541,7 @@ class Context(_Base):
                         await asyncio.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
-                plain = run.codec.seal(encode(value, f"step {name!r}"), f"step {name!r}")
+                plain = run.codec.step(value, f"step {name!r}")  # sealed, and checked inside {"ok": ...}
             except asyncio.CancelledError:
                 run.cancelled(seq, f"step {name!r}", " while its function ran")
                 raise
@@ -1088,7 +1088,7 @@ class SyncContext(_Base):
                         time.sleep(self._retrying(name, attempt, max_attempts, exc, policy))
                         attempt += 1
                         fn = reconcile or fn  # it has started: a retry reconciles
-                plain = run.codec.seal(encode(value, f"step {name!r}"), f"step {name!r}")
+                plain = run.codec.step(value, f"step {name!r}")  # sealed, and checked inside {"ok": ...}
             except Exception as exc:
                 delivered = run.step_failed(seq, name, exc)
                 if delivered is exc:

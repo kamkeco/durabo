@@ -132,7 +132,10 @@ the engine's answer) and `schema_version`.
 
 - `await ctx.step(name, fn, *, max_attempts=1, retry=None, timeout=None, returns=None)`: runs `fn`
   once and checkpoints its result; a replay returns the checkpoint without running `fn`. The first
-  run also returns the value decoded from its checkpoint, so both see the same thing.
+  run also returns the value decoded from its checkpoint, so both see the same thing. The value must
+  fit the value profile inside its checkpoint's `{"ok": value}`: 1,048,568 bytes and 63 levels (with
+  encryption, its envelope). A larger one fails the step with a `ValueProfileError` naming it, before
+  the round trip; so does a transactional step's, its transaction rolled back.
 - Durable calls take their sequence number **when they are made**, in program order: `ctx.step`,
   `ctx.sleep` and `ctx.race` check their arguments, take the number and return a coroutine, which
   runs the call when awaited or scheduled (`asyncio.gather`, `create_task`, `TaskGroup`). A call
@@ -539,7 +542,8 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   schedule's), every result and every step's and transactional step's value. Each is stored as
   `{"encrypted": "ripresa/1", "key": "<key id>", "data": "<base64>"}`, one JSON value like any
   other, so the engine's limits apply to it: with base64, a nonce and a tag, about three quarters of
-  the 1 MiB is left for the value's JSON (a message's a little less, inside its outcome envelope).
+  the 1 MiB is left for the value's JSON (a message's and a step's a little less, inside their
+  envelopes). A value whose envelope doesn't fit is refused before the round trip, naming it.
 - **Not encrypted, so visible to the engine, its operators and its backups:** queue, task, schedule,
   step and topic names, headers, idempotency keys, the error objects of failed tasks and steps (an
   exception's message is your code's text: keep secrets out of it), each value's size, the timing of

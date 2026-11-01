@@ -58,7 +58,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import PoolTimeout
 
-from ._codec import JSON, encode
+from ._codec import JSON
 from ._dberrors import TRANSIENT_RETRIES, answerless, backoff, db_message, transient, value_profile_error
 from ._errors import (
     ProtocolMismatch,
@@ -648,7 +648,7 @@ async def _attempt(
             # function, user code, starts only while it still can (Astra's audit, PYA-B3).
             run.check()
             value = await _function(run, name, fn, conn, timeout, hold)
-            plain = run.codec.seal(encode(value, f"transaction {name!r}"), f"transaction {name!r}")
+            plain = run.codec.step(value, f"transaction {name!r}")  # sealed, and checked inside {"ok": ...}
             run.check()  # the attempt may no longer act: nothing commits
             if conn.info.transaction_status == TransactionStatus.IDLE:
                 raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask
@@ -773,7 +773,7 @@ def _attempt_sync(
             value = _function_sync(run, name, fn, conn, timeout, hold)
             if inspect.isawaitable(value):
                 raise TypeError("a synchronous handler's transaction must be synchronous; use an async handler")
-            plain = run.codec.seal(encode(value, f"transaction {name!r}"), f"transaction {name!r}")
+            plain = run.codec.step(value, f"transaction {name!r}")  # sealed, and checked inside {"ok": ...}
             run.check()  # the attempt may no longer act: nothing commits
             if conn.info.transaction_status == TransactionStatus.IDLE:
                 raise _Refused("transaction_ended", None)  # the step's code ended it: no need to ask

@@ -182,7 +182,7 @@ def spawn_request(
 def message_json(field_name: str, payload: object, codec: Codec) -> JSON:
     """A message's payload in the value profile once wrapped in its outcome envelope (rule 2): at
     most 1,048,545 bytes as jsonb text and 63 levels deep, encrypted when the application encrypts."""
-    plain = codec.seal(encode(payload, field_name), field_name)
+    plain = codec.seal(encode(payload, field_name), field_name, max_bytes=MESSAGE_BYTES)
     try:
         check_json(field_name, {"outcome": "value", "value": plain})
     except ValueProfileError as exc:
