@@ -343,6 +343,8 @@ Totals follow by status and by (task, version). The exit status is 0 when nothin
 
 **Decision: a new operator read, `version_inventory`, counts each (queue, task, version)'s live tasks by state through one new partial index, shows the oldest, the live workers that register it and its drain, and keeps to the reads' rules; `ripresa versions` prints it.** `ready_versions` stays as it is (protocol 1).
 
+*Superseded in part* (the coordinator, after E18's design; merged into this branch before round 4's report): the inventory reads E18's per-key gauges, keeps a bounded probe for sleeping tasks and drops its own index, `tasks_versions`. E11's engine round makes that change, and with it the drain's exact count (section 2.6, step 5), which probes the index as written here. Until then this section describes the index's design, which round 4 doesn't revise.
+
 `version_inventory(p_queue text default null, p_live_ms int default 30000, p_after jsonb default null, p_limit int default 100)` returns one `jsonb` (file `860_inventory.sql`, observer and administrator):
 
 ```
@@ -376,7 +378,7 @@ Totals follow by status and by (task, version). The exit status is 0 when nothin
 `ripresa versions` prints a lower bound with `+` (`0+` included), an unknown as `?`, and `oldest` as `≥ <date>` when it isn't exact. It prints the stranded line only for `stranded` true, and says `unknown (more than 2,500 live workers)` for `null`.
 
 The drain never uses these capped fields. `drain_status`'s check (section 2.6, step 5) is one statement after the barrier. It probes the key's head in `tasks_ready` and in each `tasks_versions` state (exact by construction) and reads the whole running set, up to 10 × `cli_scan_rows()` (100,000) entries: `drain_status` is an administrator's call, not a page of a read. A larger running set makes the running part unknown: `live.running` is `null` and the state stays `draining`, never `empty`, until a call can read it whole. Each running entry costs an index tuple and a heap fetch; at 10,000 running tasks that is a few milliseconds a call.
-- **Cost.** One index entry on each transition into scheduled, held, waiting or quarantined (about 3 buffers). The bench gate gains `sleep_buffers` and keeps `enqueue_delayed_buffers`, and rebaselines both with the build. If E18's counters come per (queue, task, version, state) and exact for committed tasks, the counts read them, and the index serves only the oldest entry and the export's walk (decided after round 1: the index stays until E18's design shows such counters).
+- **Cost.** One index entry on each transition into scheduled, held, waiting or quarantined (about 3 buffers). The bench gate gains `sleep_buffers` and keeps `enqueue_delayed_buffers`, and rebaselines both with the build. If E18's counters come per (queue, task, version, state) and exact for committed tasks, the counts read them, and the index serves only the oldest entry and the export's walk (decided after round 1: the index stays until E18's design shows such counters; E18's design has, and the inventory moves to its gauges, as the note at the head of this section says).
 
 `ripresa versions [--queue Q] [--live-ms MS] [--json]` prints a row per key, `+` after a capped count, and says which keys are stranded:
 
