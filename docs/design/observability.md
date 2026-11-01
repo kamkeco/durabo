@@ -583,52 +583,117 @@ what an operator can do (`"actions"`: `resume`, `cancel`, `resume_queue`, `raise
 `start_worker`, `run_tick`); `message` is one English sentence built from the rest, which the CLI
 prints and the policy doesn't cover (like log messages). It is an observer read (Part 4, Q1).
 
-The reasons, checked in this order within each state; each row names what it reads:
+**How it classifies** (round 1's B4). Round 1 took the first matching row over what survives in a
+task's record, which can name a stale cause: a task that slept for 0 and then failed with a
+one-hour retry is `scheduled`, its last attempt `failed`, but its last checkpoint is still the
+sleep, and round 1 said `scheduled.sleep` (Astra). Now each state's reason comes from the row
+itself and the current attempt (the one of `tasks.epoch`), in an order that mirrors what the engine
+will do next:
 
-| State | `reason` | When | `facts` |
+1. **What `tick` or the next claim does first.** A passed start or total deadline of a task that
+   isn't running (the next claim fails it, `200_claim.sql:221-235`, as does the `deadlines` job);
+   for a running task, `tick`'s own precedence (`410_tick_running.sql:56-66`): a lost lease (with
+   a pending cancellation it ends cancelled, past a total deadline failed, else reaped), then an
+   enforced cancellation, then the total, run and progress deadlines.
+2. **How the task entered its state:** `entered_by` (2.1), never a surviving checkpoint.
+3. **Whether anything can take it now:** for a ready task, its queue's pause, then its limit's free
+   slot (with none, the next claim parks it, `200_claim.sql:249-257`), then a live serving worker,
+   then what is ahead of it.
+
+A bounded read never proves an absence it didn't finish: when the scan of live registrations stops
+at its cap without a match, the reason is `ready.worker_unknown`, not `ready.no_worker`. Workers
+that are draining (`workers.draining`, as `ready_versions` already excludes them) serve nothing.
+
+| State | `reason`, in order | When | `facts` |
 |---|---|---|---|
-| `scheduled` | `scheduled.overdue` | `run_at` has passed: only `tick`'s promotion is missing | `due_at`, the `promote` job's lag (as `maintenance_lag()` probes it) |
-| | `scheduled.sleep` | its last checkpoint is a sleep (`task_detail`'s `sleep`) | `step`, `seq`, `wake_at` |
-| | `scheduled.retry` | its current attempt ended `failed` or `lost` | `retry_at`, `attempt`, `failures`, `max_attempts`, `error_type`, `error_message` (500 characters) |
-| | `scheduled.continued` | `run` > 1 and its last attempt succeeded: `continue_as_new` with a delay | `run`, `run_at` |
-| | `scheduled.delayed` | otherwise: never claimed, its first `run_at` ahead | `run_at`, `start_deadline_at` |
-| `ready` | `ready.queue_paused` | its queue is paused | `queue` |
-| | `ready.no_worker` | no live worker (seen within 30 s) registers its queue and `(task, version)` | `task`, `version`, the versions live workers do serve (up to 10), `live_workers` |
-| | `ready.behind` | live workers serve it and ready tasks of its routing key are ahead of it in claim order | `ahead` (`{"count", "capped"}`, counted to 1,000 along `tasks_ready`), `live_workers` |
-| | `ready.next` | nothing is ahead of it: the next claim of a serving worker takes it | `live_workers`, `waiting_ms` since `run_at` |
-| `held` | `held.concurrency` | its limit exists (`task_detail`'s `flow`) | `limit` (`queue` or `key`), `key`, `max_running`, `in_use`, `owed`, `held` |
+| `scheduled` | `scheduled.past_deadline` | its start or total deadline has passed: `tick`'s `deadlines` job fails it | `deadline` (`start`, `total`), `at`, the `deadlines` job's lag |
+| | `scheduled.overdue` | `run_at` has passed: only `tick`'s promotion is missing | `due_at`, the `promote` job's lag (as `maintenance_lag()` probes it) |
+| | `scheduled.retry` | `entered_by` is `failed` or `lost`: the current attempt failed and the task waits for its retry | `retry_at`, `attempt`, `failures`, `max_attempts`, the current attempt's `outcome`, `error_type`, `error_message` (500 characters) |
+| | `scheduled.sleep` | `entered_by` is `suspended`: the current attempt slept; the sleep is the current epoch's checkpoint whose `wake_at` is `run_at` | `step`, `seq`, `wake_at` |
+| | `scheduled.continued` | `entered_by` is `succeeded`: `continue_as_new` with a delay | `run`, `run_at` |
+| | `scheduled.delayed` | `entered_by` is `create`: never claimed, its first `run_at` ahead | `run_at`, `start_deadline_at` |
+| `ready` | `ready.past_deadline` | its start or total deadline has passed: the next claim fails it, not runs it | `deadline`, `at` |
+| | `ready.queue_paused` | its queue is paused | `queue` |
+| | `ready.limit_full` | its queue's or key's concurrency limit has no free slot: the next claim parks it (`held`) | `limit` (`queue` or `key`), `key`, `max_running`, `in_use` (counted to the limit) |
+| | `ready.no_worker` | the scan of live, non-draining registrations of its queue ended under its cap, and none registers `(task, version)` | `task`, `version`, the versions live workers do serve (up to 10), `live_workers` |
+| | `ready.worker_unknown` | that scan reached its cap (1,000) without a match: absence unproven | `scanned`, `capped: true` |
+| | `ready.behind` | a serving worker is live and ready tasks of its routing key are ahead of it in claim order | `ahead` (`{"count", "capped"}`, counted to 1,000 along `tasks_ready`), `live_workers` |
+| | `ready.next` | nothing is ahead of it: the next claim of a serving worker takes it | `live_workers`, `waiting_ms` since `run_at`, `entered_by` (released, retried at once, woken, admitted, resumed, promoted) |
+| `held` | `held.past_deadline` | its start or total deadline has passed | `deadline`, `at`, the `deadlines` job's lag |
+| | `held.concurrency` | its limit exists (`task_detail`'s `flow`) | `limit` (`queue` or `key`), `key`, `max_running`, `in_use`, `owed`, `held` (each counted to its cap) |
 | | `held.limit_removed` | its limit was removed | the `flow` job's lag |
-| `running` | `running.lease_expired` | its lease has expired on the database clock | `worker_id`, `expired_at`, the `running` job's lag |
-| | `running.cancel_requested` | a cancellation is pending | `requested_at`, `enforced_at` (`cancel_requested_at` + `cancel_lease_ms`) |
-| | `running.past_deadline` | its run, progress or total deadline has passed and `tick` hasn't failed it yet | `deadline`, `at`, the `running` job's lag |
-| | `running.active` | otherwise | `worker_id`, its host and SDK as registered, `seen_ms_ago`, `attempt`, `started_at`, `lease_expires_at`, `deadline_at` |
-| `waiting` | `waiting.overdue` | its wait's deadline has passed and `tick` hasn't timed it out | `deadline_at`, the `waits` job's lag |
+| `running` | `running.lease_expired` | its lease has expired on the database clock | `worker_id`, `expired_at`, what `tick` will do (`cancel`, `fail` past its total deadline, `retry` or `fail` by the policy), the `running` job's lag |
+| | `running.cancel_due` | its pending cancellation's one lease has passed: `tick` enforces it | `requested_at`, `enforced_at` |
+| | `running.past_deadline` | its total, run or progress deadline has passed, in that order, and `tick` hasn't failed it yet | `deadline`, `at`, the `running` job's lag |
+| | `running.cancel_requested` | a cancellation is pending, not yet due | `requested_at`, `enforced_at` (`cancel_requested_at` + `cancel_lease_ms`) |
+| | `running.active` | otherwise | `worker_id`, its host and SDK as registered, `draining`, `seen_ms_ago`, `attempt`, `started_at` (`entered_at`), `lease_expires_at`, `deadline_at` |
+| `waiting` | `waiting.past_deadline` | the task's own total or start deadline has passed: `tick` fails it | `deadline`, `at` |
+| | `waiting.overdue` | its wait's deadline has passed and `tick` hasn't timed it out | `deadline_at`, the `waits` job's lag |
 | | `waiting.message` | a `receive` wait | `topic`, `step`, `since`, `deadline_at` |
 | | `waiting.children` | a child wait | `mode` (`all`, `first`), `children`, `open` (`{"count", "capped"}` through `tasks_open_children`), the first 10 `child_ids`, `deadline_at` |
 | `quarantined` | `quarantined.<type>` for `nondeterminism`, `undecodable_checkpoint`, `value_profile`, `unknown_task`, `maintenance_error` | its error's type is one of those | the error's own fields that hold no value (`seq`, `kind`, `name`; `job`, `sqlstate`) and its message |
 | | `quarantined.other` | any other type | `error_type`, `error_message` |
 | `succeeded` | `succeeded` | | `finished_at`, `attempts`, `run`, `expire_at` |
 | `failed` | `failed.deadline` | its error is `deadline_exceeded` | `deadline` (`start`, `run`, `progress`, `total`), `finished_at` |
-| | `failed.exhausted` | `failures` reached `max_attempts` | `attempts`, `error_type`, `error_message`, `lost` (its last attempt's lease expired) |
+| | `failed.exhausted` | `failures` reached `max_attempts` | `attempts`, `error_type`, `error_message`, `lost` (`entered_by` is `lost`: its last attempt's lease expired) |
 | | `failed.not_retried` | otherwise: a non-retryable error, the `none` policy, or a retry that would fall at or after its total deadline | `error_type`, `error_message`, `attempts`, `max_attempts` |
-| `cancelled` | `cancelled.cascade` | its error is `cancelled` (`parent_finished`, `abandoned`) | `reason`, `parent_id` |
-| | `cancelled.enforced` | its error is `cancel_enforced` | `requested_at`, `finished_at` |
-| | `cancelled.requested` | an audit row records a `cancel` | `actor`, `on_behalf_of`, `at`, and whether its worker acknowledged it |
-| | `cancelled.other` | none of these (a cancel that predates the audit) | `finished_at` |
+| `cancelled` | `cancelled.cascade` | `entered_by` is `cancel` and its error is `cancelled` (`parent_finished`, `abandoned`) | `reason`, `parent_id` |
+| | `cancelled.enforced` | its error is `cancel_enforced` (`entered_by` `cancelled`, by `tick`) | `requested_at`, `finished_at` |
+| | `cancelled.acknowledged` | `entered_by` is `cancelled` from `running`: its worker stopped at the request | `requested_at`, `finished_at`, the request's audit row |
+| | `cancelled.at_end` | `entered_by` is `failed`, `released`, `suspended` or `succeeded` from `running`: the attempt ended otherwise while a cancellation was pending | the attempt's `outcome`, `requested_at`, the request's audit row |
+| | `cancelled.requested` | `entered_by` is `cancel` with an audit row: cancelled before it ran again | `actor`, `on_behalf_of`, `at` |
+| | `cancelled.other` | none of these (a cancel that predates the audit, or a row from before `entered_by`) | `finished_at` |
 
 Every `ready`, `scheduled`, `held` and `waiting` reason adds `queue_paused` to its facts when the
 queue is paused, and every reason adds a `resumed` fact (actor, time) when the latest audit row is a
-`resume`. `since` is known for `scheduled.sleep` (the sleep's checkpoint), `ready` (`run_at`),
-`running` (the attempt's `started_at`), `waiting` (the wait's `created_at`), a quarantine a worker
-made (its attempt's `ended_at`) and every final state (`finished_at`), and is null for the rest: no
-column records when a task changed state, and adding one would add a write to every transition.
+`resume`. `since` is `entered_at`, known for every state now (2.1). A task last changed before the
+build (its `entered_by` the column's default for old rows) gets the state's last reason that needs
+no provenance, or `<state>.unknown` where every one would.
 
 **What it reads.** Everything `task_detail` reads, through the same internal helpers (its at most
-4,085 entries), plus four probes, each bounded: the live workers' registrations (`workers_seen`
-from now less 30 s, up to 1,000), the tasks ahead in `tasks_ready` (to 1,000), the open children
+4,085 entries), plus five probes, each bounded: the live, non-draining registrations of its queue
+(`workers_seen` from now less 30 s, up to 1,000; reaching the cap proves nothing, hence
+`ready.worker_unknown`), its limit's free slots (`flow_free`, one entry: is there one) and its
+`in_use` counted to the limit, the tasks ahead in `tasks_ready` (to 1,000), the open children
 (`tasks_open_children`, to 1,000), and one job's due head as `maintenance_lag()` probes it. At most
 about 7,100 entries, within `cli_scan_rows()`, and in practice a few dozen (Part 3.2 times
 `task_detail` on the large database). It keeps the operator reads' planner settings and plan guard.
+
+**Adversarial precedence tests** (`metrics/explain.e2e.ts`, beside Astra's journal fixtures, which
+become tests as they are: a sleep for 0 then a one-hour retry, a ready head parked by a full slot
+with a serving worker and nothing ahead, 100 such heads and the claim's give-up row, a ready head
+past its start deadline failed by the claim). One test per pair of causes that can hold at once,
+each built through the API and the clock fixture, asserting the reason that wins:
+
+| Pair | Expected |
+|---|---|
+| sleep for 0, then a failure with a one-hour retry | `scheduled.retry` |
+| a failure retried at once, then a sleep for an hour | `scheduled.sleep` |
+| a failure, then `continue_as_new` with a delay | `scheduled.continued` |
+| a retry due but not promoted, and a passed total deadline | `scheduled.past_deadline` |
+| a sleep over but not promoted | `scheduled.overdue` |
+| a passed start deadline, a paused queue and a serving worker | `ready.past_deadline` |
+| a paused queue and a full limit | `ready.queue_paused` |
+| a full limit, a serving worker and nothing ahead | `ready.limit_full` |
+| a full limit and no worker | `ready.limit_full` |
+| no worker and tasks ahead | `ready.no_worker` |
+| only a draining worker registers its version | `ready.no_worker` |
+| 1,000 live registrations of the queue before the one that serves it | `ready.worker_unknown` |
+| a serving worker and 1,001 tasks ahead | `ready.behind`, `ahead.capped` |
+| held, its start deadline passed | `held.past_deadline` |
+| held behind a removed limit, its total deadline passed | `held.past_deadline` |
+| a lost lease and a pending cancellation | `running.lease_expired` (`tick` will cancel) |
+| a lost lease and a passed total deadline | `running.lease_expired` (`tick` will fail) |
+| a cancellation due and a passed total deadline | `running.cancel_due` |
+| a passed total and run deadline | `running.past_deadline`, `total` |
+| a passed run and progress deadline | `running.past_deadline`, `run` |
+| a pending cancellation not yet due and a passed progress deadline | `running.past_deadline` |
+| waiting, its wait overdue and its total deadline passed | `waiting.past_deadline` |
+| waiting on a message, its wait overdue | `waiting.overdue` |
+| failed by a lost lease on its last attempt | `failed.exhausted`, `lost` |
+| a failure while a cancellation was pending | `cancelled.at_end`, outcome `failed` |
+| a release while a cancellation was pending | `cancelled.at_end`, outcome `released` |
+| a cascade, then an admin cancel attempt | `cancelled.cascade` |
 
 **No values.** No payload, headers, result or checkpoint value; of an error, its type, its
 value-free fields and its message cut at 500 characters, as `task_detail`'s attempts show (SDK
