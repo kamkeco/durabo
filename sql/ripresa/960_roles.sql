@@ -8,7 +8,7 @@
 --   producer       enqueues, sends messages, reads results, declares schedules
 --   worker         claims, the lease-owned transitions, tick, declares schedules
 --   observer       the read-only functions, and every view in ripresa_v1 (E18)
---   administrator  cancels, resumes, configures queues and notifications, pauses schedules
+--   administrator  cancels, resumes, purges, configures queues and notifications, pauses schedules
 --
 -- Clients never touch tables: every ripresa_v1 function is SECURITY DEFINER with a fixed
 -- search_path, and no role but the owner has any privilege in the ripresa schema.
@@ -77,6 +77,8 @@ from (values
   ('worker', 'continue_as_new(uuid,bigint,uuid,jsonb,jsonb)'),                           -- E06
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
+  -- Deleting finished tasks before their time (E17): an operator's, audited.
+  ('administrator', 'purge(uuid[],text)'),
   ('administrator', 'put_queue(text,jsonb)'),
   ('administrator', 'configure_notifications(text,jsonb)'),
   -- Schedules (E10). Declaring them is the application's, from whichever process starts it, so
@@ -326,31 +328,95 @@ as $$
   from changes as c
 $$;
 
+-- The owner check: every object in Ripresa's schemas belongs to the schemas' owner (the owner of
+-- ripresa), or this fails (42501) naming each one that doesn't, with its owner, ten at most. Every
+-- kind of object a schema holds that has an owner: both schemas themselves, relations of every kind
+-- (indexes and composite types included), routines, types (arrays and multiranges included),
+-- operators, operator classes and families, collations, conversions, text search configurations
+-- and dictionaries, statistics objects, and extensions whose objects live there. Another role's
+-- object there is that role's to replace or alter, and its privileges only that role can change, so
+-- no convergence can make them exact. Its callers: apply_grants (configure_grants, migration_finish),
+-- and every migration report that converges, before anything else (migration_converge, 973), so a
+-- step that gives an object away commits nothing even when every ACL is as it found it.
+-- p_caller names the caller in the message.
+create function ripresa.owner_check(p_caller text) returns void
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+  v_owner oid;
+  v_wrong text[];
+begin
+  select n.nspowner into v_owner from pg_namespace as n where n.nspname = 'ripresa';
+  with objects (class, object, owner) as (
+    select 'pg_namespace'::regclass, n.oid, n.nspowner from pg_namespace as n where n.nspname in ('ripresa', 'ripresa_v1')
+    union all
+    select 'pg_class'::regclass, c.oid, c.relowner from pg_class as c
+    where c.relnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_proc'::regclass, p.oid, p.proowner from pg_proc as p
+    where p.pronamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_type'::regclass, t.oid, t.typowner from pg_type as t
+    where t.typnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_operator'::regclass, o.oid, o.oprowner from pg_operator as o
+    where o.oprnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_opclass'::regclass, o.oid, o.opcowner from pg_opclass as o
+    where o.opcnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_opfamily'::regclass, o.oid, o.opfowner from pg_opfamily as o
+    where o.opfnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_collation'::regclass, o.oid, o.collowner from pg_collation as o
+    where o.collnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_conversion'::regclass, o.oid, o.conowner from pg_conversion as o
+    where o.connamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_ts_config'::regclass, o.oid, o.cfgowner from pg_ts_config as o
+    where o.cfgnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_ts_dict'::regclass, o.oid, o.dictowner from pg_ts_dict as o
+    where o.dictnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_statistic_ext'::regclass, o.oid, o.stxowner from pg_statistic_ext as o
+    where o.stxnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+    union all
+    select 'pg_extension'::regclass, o.oid, o.extowner from pg_extension as o
+    where o.extnamespace in ('ripresa'::regnamespace, 'ripresa_v1'::regnamespace)
+  ),
+  labels (label) as (
+    select format('%s (%s)', pg_describe_object(x.class, x.object, 0), coalesce(r.rolname::text, x.owner::text))
+    from objects as x left join pg_roles as r on r.oid = x.owner
+    where x.owner <> v_owner
+  )
+  select array_agg(l.label order by l.label) into v_wrong from labels as l;
+  if v_wrong is not null then
+    raise exception using errcode = '42501',
+      message = format('%s: these objects in Ripresa''s schemas belong to another role than their owner %s, so their privileges '
+                       'can''t be made exact: %s%s', p_caller, v_owner::regrole, array_to_string(v_wrong[1:10], ', '),
+                       case when cardinality(v_wrong) > 10 then format(', and %s more', cardinality(v_wrong) - 10) else '' end),
+      hint = 'Give them to the owner (ALTER ... OWNER TO), or drop them, then try again.';
+  end if;
+end $$;
+
 -- Makes every privilege in Ripresa's schemas exactly what the mapping says (privilege_changes),
--- and fails (42501) when it can't: an object there that the owner doesn't own, whose privileges
--- only its own owner can change, or anything left over afterwards. Rows for roles that no longer
--- exist are forgotten first. Returns each change: action (grant, revoke, revoke grant option or
--- forget), grantee, privilege (lowercase; null for forget), and the object.
+-- and fails (42501) when it can't: an object there that the owner doesn't own (owner_check), whose
+-- privileges only its own owner can change, or anything left over afterwards. Rows for roles that
+-- no longer exist are forgotten first. Returns each change: action (grant, revoke, revoke grant
+-- option or forget), grantee, privilege (lowercase; null for forget), and the object.
 create function ripresa.apply_grants()
 returns table (action text, grantee text, privilege text, object text)
 language plpgsql
 as $$
 #variable_conflict use_column
 declare
-  v_owner oid;
   v_problem text;
   r record;
 begin
-  select n.nspowner into v_owner from pg_namespace as n where n.nspname = 'ripresa_v1';
-  select string_agg(x.label, ', ' order by x.label) into v_problem from (
-    select distinct ripresa.object_label(case when p.kind = 'column' then 'table' else p.kind end, p.object) as label
-    from ripresa.present_privileges() as p where p.owner <> v_owner) as x;
-  if v_problem is not null then
-    raise exception using errcode = '42501',
-      message = format('configure_grants: these objects in Ripresa''s schemas belong to another role than its owner %s, '
-                       'so their privileges can''t be made exact: %s', v_owner::regrole, v_problem),
-      hint = 'Give them to the owner (ALTER ... OWNER TO), then call configure_grants again.';
-  end if;
+  perform ripresa.owner_check('configure_grants');
 
   for r in
     delete from ripresa.role_grantees as g

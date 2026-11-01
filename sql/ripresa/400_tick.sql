@@ -8,7 +8,10 @@
 -- (b) 40001 and 40P01 are never caught: they abort the tick, and the caller reruns it. Only a row's
 --     own deterministic errors (tick_error_kind 'data') isolate and quarantine it;
 -- (c) a job never waits on a lock: it takes every row it will touch, related rows included, with
---     SKIP LOCKED before changing anything, and skips and reschedules what it can't take;
+--     SKIP LOCKED before changing anything, and skips and reschedules what it can't take. Every
+--     row a unit's transition and its triggers write counts: a lock on a task's row doesn't cover
+--     a row of another table that names it (its wait, its messages), which another transaction
+--     can hold alone;
 -- (d) locked or failing rows never starve the others: they are skipped or deferred, and the job goes
 --     on past them;
 -- (e) a job reports when its next item falls due even when it is skipped;
@@ -17,7 +20,13 @@
 --     from the batch's ids or an index head, under tick's own planner settings (490_tick_api.sql),
 --     whatever the statistics say: a related row, or whether a row is set aside, is probed per row
 --     with a scalar subquery, which the planner never hashes, never asked with a NOT EXISTS it can
---     hash over the whole table (one under an OR, or an anti-join).
+--     hash over the whole table (one under an OR, or an anti-join). A batch's rows are probed by
+--     key from unnest() through a lateral subquery the planner can't flatten (OFFSET 0), every
+--     other filter outside the probe, then written by key, or by the row a probe found where the
+--     key has two columns (tick_undefer); a statement that writes the rows it reads takes them by
+--     key = any (array), every other filter in a scalar subquery (promote_rows). Beside a filter
+--     the planner can match against a partial index's predicate, = any (array) can read that
+--     index, which early statistics call empty, and on 15 and 16 a job's range of deferrals.
 -- 405_tick_promote.sql is the template for new jobs.
 
 -- Finished tasks per queue, by finish time: the reads of finished tasks (930-940).
@@ -118,7 +127,13 @@ create table ripresa.tick_deferrals (
   message text,
   primary key (job, task_id)
 );
-create index tick_deferrals_due on ripresa.tick_deferrals (job, until, task_id);
+-- A job's deferrals by when they are due again, for the statements below that read them in that
+-- order, which name the job as job::int. No probe of one task's deferral can use it (rule g):
+-- its key is that expression and until, and task_id is only carried. With job as its first column,
+-- statistics that call a job's range small (taken before the job deferred much) made the planner
+-- answer `job = $1 and task_id = $2` from the job's whole range here instead of from the primary
+-- key, task_id a key column or not, reading every deferral of the job for each probe.
+create index tick_deferrals_due on ripresa.tick_deferrals ((job::int), until) include (task_id);
 
 -- The halving a job's budget cut short (rule d), at most one a job: the rows left of the slice that
 -- raised last, none of which has run since, so they are known to raise together. tick_next
@@ -155,24 +170,52 @@ begin
   return v_n;
 end $$;
 
--- A job's deferred rows due again, at most p_limit, after dropping the deferrals of tasks gone: the
--- rows of a halving the budget cut short first (tick_bisections), then the others, oldest first.
+-- Deletes job p_job's deferrals of p_ids, each found by its key (rule g), then by its row: asked
+-- with d.job = p_job and d.task_id = any (p_ids), 15 and 16 can read the job's whole range of the
+-- primary key and filter it by task id, as they cost = any (array) as one descent per element and
+-- statistics taken before the job deferred much make the range look small. The job's lock
+-- serializes every writer of its deferrals. Returns the rows deleted.
+create function ripresa.tick_undefer(p_job int, p_ids uuid[]) returns int
+language plpgsql
+as $$
+declare
+  v_n int;
+begin
+  delete from ripresa.tick_deferrals as d
+  where d.ctid = any (array(
+    select x.ctid from unnest(p_ids) as k(id)
+    cross join lateral (select d.ctid from ripresa.tick_deferrals as d
+                        where d.job = p_job and d.task_id = k.id offset 0) as x));
+  get diagnostics v_n = row_count;
+  return v_n;
+end $$;
+
+-- A job's deferred rows due again, at most p_limit: the rows of a halving the budget cut short
+-- first (tick_bisections), then the others, oldest first. Those of tasks gone are done with: their
+-- deferrals are deleted and they aren't returned, so a call writes at most p_limit rows whatever is
+-- due, the deletes of the deferrals its caller's batch would have deleted (rule f), and deferrals
+-- of many tasks gone are cleared over as many calls as it takes. Each task probed by its id (rule g).
 create function ripresa.tick_deferred_due(p_job int, p_now timestamptz, p_limit int) returns uuid[]
 language plpgsql
 as $$
 declare
   v_ids uuid[];
+  v_gone uuid[];
 begin
-  delete from ripresa.tick_deferrals as d
-  where d.job = p_job and d.until <= p_now
-    and (select t.id from ripresa.tasks as t where t.id = d.task_id) is null;
   v_ids := array(select i.id from ripresa.tick_bisections as b cross join lateral unnest(b.ids) as i(id)
                  where b.job = p_job
                    and (select d.until from ripresa.tick_deferrals as d where d.job = p_job and d.task_id = i.id) <= p_now
                  limit p_limit);
-  return v_ids || array(select d.task_id from ripresa.tick_deferrals as d
-                        where d.job = p_job and d.until <= p_now and d.task_id <> all (v_ids)
-                        order by d.until, d.task_id limit p_limit - cardinality(v_ids));
+  v_ids := v_ids || array(select d.task_id from ripresa.tick_deferrals as d
+                          where d.job::int = p_job and d.until <= p_now and d.task_id <> all (v_ids)
+                          order by d.until limit p_limit - cardinality(v_ids));
+  v_gone := array(select k.id from unnest(v_ids) as k(id)
+                  where (select t.id from ripresa.tasks as t where t.id = k.id) is null);
+  if cardinality(v_gone) = 0 then
+    return v_ids;
+  end if;
+  perform ripresa.tick_undefer(p_job, v_gone);
+  return array(select k.id from unnest(v_ids) with ordinality as k(id, n) where k.id <> all (v_gone) order by k.n);
 end $$;
 
 -- When a job's earliest deferred row is due again.
@@ -180,7 +223,7 @@ create function ripresa.tick_deferred_next(p_job int) returns timestamptz
 language plpgsql stable
 as $$
 begin
-  return (select d.until from ripresa.tick_deferrals as d where d.job = p_job order by d.until, d.task_id limit 1);
+  return (select d.until from ripresa.tick_deferrals as d where d.job::int = p_job order by d.until limit 1);
 end $$;
 
 -- Records a row a job could neither process nor quarantine (design rule 6), and warns. A plain
@@ -197,11 +240,44 @@ begin
   raise warning 'ripresa: tick job % could not process task %: % (%)', p_job, p_task_id, p_message, p_sqlstate;
 end $$;
 
+-- Takes, without waiting, the wait rows a transition of p_ids deletes (rule c), besides the task
+-- rows the caller holds: each task's own, which every way out of waiting deletes (the trigger in
+-- 500_waits.sql), and with p_parents its parent's, which a child's final transition resolves when
+-- it satisfies it. A lock on a wait row alone doesn't conflict with its task's row lock, and a
+-- caller's own transaction can hold one, so the task's lock doesn't cover it. Returns the ids whose
+-- waits are all held now, or don't exist, in p_ids' order; the others are left for a later pass.
+-- Each wait is probed by its key (rule g). Nothing else can make a wait for a task whose row the
+-- caller holds: registration holds it too.
+create function ripresa.tick_lock_waits(p_ids uuid[], p_parents boolean) returns uuid[]
+language plpgsql
+as $$
+declare
+  v_ids uuid[];
+begin
+  v_ids := array(
+    select k.id from unnest(p_ids) as k(id)
+    left join lateral (select w.task_id from ripresa.waits as w where w.task_id = k.id offset 0
+                       for update skip locked) as h on true
+    where h.task_id is not null
+       or (select w.task_id from ripresa.waits as w where w.task_id = k.id) is null);
+  if p_parents then
+    v_ids := array(
+      select k.id from unnest(v_ids) as k(id)
+      left join lateral (select t.parent_id from ripresa.tasks as t where t.id = k.id offset 0) as t on true
+      left join lateral (select w.task_id from ripresa.waits as w where w.task_id = t.parent_id offset 0
+                         for update skip locked) as h on true
+      where t.parent_id is null or h.task_id is not null
+         or (select w.task_id from ripresa.waits as w where w.task_id = t.parent_id) is null);
+  end if;
+  return v_ids;
+end $$;
+
 -- Takes, without waiting, the rows a transition of p_ids touches besides the task rows the caller
--- holds (rule c): for running tasks their lease and current attempt, and with p_parents the parent
--- a trigger (E06) writes when a child finishes, child before parent. Returns the ids whose rows are
--- all held now, or don't exist; the others are left for a later pass. Whether a row that isn't held
--- exists is a probe by its key for each id (rule g).
+-- holds (rule c): for running tasks their lease and current attempt, with p_parents the parent a
+-- trigger (E06) writes when a child finishes, child before parent, and the waits it deletes
+-- (tick_lock_waits). Returns the ids whose rows are all held now, or don't exist; the others are
+-- left for a later pass. Whether a row that isn't held exists is a probe by its key for each id
+-- (rule g).
 create function ripresa.tick_lock_related(p_ids uuid[], p_running boolean, p_parents boolean)
 returns uuid[]
 language plpgsql
@@ -236,7 +312,89 @@ begin
                      and (t.parent_id is null or h.id is not null
                           or (select p.id from ripresa.tasks as p where p.id = t.parent_id) is null));
   end if;
-  return v_ids;
+  return ripresa.tick_lock_waits(v_ids, p_parents);
+end $$;
+
+-- The longest prefix of p_ids, the units of a batch in order, which the caller holds with their
+-- related rows, whose transitions write at most p_budget rows (rule f), each counted by what it
+-- will really write, its triggers' rows included (E06's, 500_waits.sql; flow control's,
+-- 750_flow.sql):
+-- - p_extra rows of the job's own a unit (the delete of its deferral or of its queue entry);
+-- - nothing more for a task that's gone or final; for p_kind 'cancel' (the cascade) and a running
+--   task, its request, unless it was asked already;
+-- - otherwise its row, and for p_kind 'running' (the task leaves running) its lease and attempt,
+--   for 'final' (deadlines: it fails) a waiting task's wait, for 'cancel' a waiting task's wait and
+--   its checkpoint; the slots it holds, three rows each (the holder, the token or debt it pays, a
+--   held task the token admits), and its place in its queue's count;
+-- - and, since it may end final (a task leaving running may), its parent's row and, once per
+--   parent wait, for the unit that satisfies it, the resolution: the wait, its checkpoint, the
+--   parent's row and the rows it records (every child for mode all, the winner for first).
+-- When even the first doesn't fit, it's taken alone if p_alone: a unit can't be split, so it makes
+-- a batch of its own, the one exception to the bound (contract section 8, rule f): a child's
+-- transition with the resolution of its parent's wait of up to 1,000 children writes at most
+-- 1,015 rows, its deferral, its two slots and its count included. o_rows: what the prefix writes.
+create function ripresa.tick_prefix(p_ids uuid[], p_kind text, p_budget int, p_extra int, p_alone boolean,
+  out o_ids uuid[], out o_rows int)
+language plpgsql
+as $$
+declare
+  v_id uuid;
+  v_task record;
+  -- A row of ripresa.waits (500_waits.sql, created after this file).
+  v_wait record;
+  v_cost int;
+  -- Per parent wait met so far: the children it still waits for, those of the prefix not counted.
+  v_parents uuid[] := '{}';
+  v_left int[] := '{}';
+  v_at int;
+begin
+  o_ids := '{}';
+  o_rows := 0;
+  foreach v_id in array coalesce(p_ids, '{}') loop
+    -- The task, its parent and its slots, each probed by its key (rule g).
+    select t.state, t.cancel_requested, t.parent_id, t.counted, p.state as parent_state,
+           (select count(*)::int from ripresa.flow_slots as s where s.task_id = t.id) as slots
+    into v_task
+    from ripresa.tasks as t left join ripresa.tasks as p on p.id = t.parent_id
+    where t.id = v_id;
+    v_cost := p_extra;
+    if not found or v_task.state in ('succeeded', 'failed', 'cancelled') then
+      null;
+    elsif p_kind = 'cancel' and v_task.state = 'running' then
+      v_cost := v_cost + case when v_task.cancel_requested then 0 else 1 end;
+    else
+      v_cost := v_cost + 1 + 3 * v_task.slots + case when v_task.counted then 1 else 0 end
+        + case when p_kind = 'running' then 2
+               when v_task.state = 'waiting' then case when p_kind = 'cancel' then 2 else 1 end
+               else 0 end;
+      if v_task.parent_state is not null then
+        v_cost := v_cost + 1;
+        if v_task.parent_state = 'waiting' then
+          select * into v_wait from ripresa.waits as w where w.task_id = v_task.parent_id;
+          if found and v_wait.kind = 'wait' and v_id = any (v_wait.children) then
+            v_at := array_position(v_parents, v_task.parent_id);
+            if v_at is null then
+              v_parents := v_parents || v_task.parent_id;
+              v_left := v_left || case when v_wait.mode = 'first' then 1 else
+                (select count(*)::int from unnest(v_wait.children) as k(id)
+                 cross join lateral (select ct.state from ripresa.tasks as ct where ct.id = k.id offset 0) as ct
+                 where ct.state not in ('succeeded', 'failed', 'cancelled')) end;
+              v_at := cardinality(v_parents);
+            end if;
+            v_left[v_at] := v_left[v_at] - 1;
+            if v_left[v_at] = 0 then
+              v_cost := v_cost + 3 + case when v_wait.mode = 'all' then cardinality(v_wait.children) else 1 end;
+            end if;
+          end if;
+        end if;
+      end if;
+    end if;
+    if o_rows + v_cost > p_budget and (cardinality(o_ids) > 0 or not p_alone) then
+      exit;
+    end if;
+    o_ids := o_ids || v_id;
+    o_rows := o_rows + v_cost;
+  end loop;
 end $$;
 
 -- Quarantines a row that made a maintenance job fail (T13), from whatever state it's in. The caller

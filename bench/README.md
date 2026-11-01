@@ -113,6 +113,7 @@ size, and measures:
 | `claim_buffers_growth` | that over the same on S; 1.0 is constant cost, and each extra index level adds a buffer per probe | baseline + 10%, ceiling 1.5 |
 | `claim_locked10_buffers` | a claim on L that steps over 10 heads another transaction holds | baseline + 10% |
 | `claim_p50_ratio` | claim p50 on L over p50 on S, 300 calls each, alternating | ceiling 1.5 |
+| `complete_buffers` | one `complete` of a task claimed in a queue that exists: a final transition, which also ends the attempt, drops the lease and stores `expire_at` | baseline + 10% |
 | `enqueue_buffers` | one `enqueue` | baseline + 10% |
 | `enqueue_delayed_buffers` | one `enqueue` with `delay_ms`: a scheduled task, which `tasks_scheduled` and the CLI's `tasks_listed` (E19) each index | baseline + 10% |
 | `enqueue_many_buffers_per_task` | `enqueue_many` of 100 tasks, per task | baseline + 10% |
