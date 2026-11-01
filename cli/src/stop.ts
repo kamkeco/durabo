@@ -74,6 +74,7 @@ export async function stopSessions(dbs: readonly Db[], settings: Settings, start
   const second = connect(settings, {
     limits: { connectMs: Math.max(1, Math.ceil(left())), statementMs: 0, queryMs: 0, keepAliveMs: 10_000, idleInTransactionMs: 0 },
     applicationName: 'ripresa-stop',
+    connectBound: true,
   }).then((db) => ({ db }), (error: unknown) => ({ error }));
   const aux = async (): Promise<Db | string> => {
     const got = await within(second, left());

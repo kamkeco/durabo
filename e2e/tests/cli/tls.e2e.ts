@@ -91,6 +91,43 @@ test('TLS has libpq\'s meaning against a server with TLS on, then off: each mode
   }
 });
 
+test('CLI Astra review 2, B1: a repeated URL parameter takes its last value, as libpq\'s does, and the URL wins over the variables: Astra\'s three URLs never connect with less security than their last value asks for, the same parameters in the opposite order connect with what their last value asks for, and node-postgres gets each parameter once, decoded as libpq decodes it, proven by pg_stat_ssl', { timeout: 180_000, skip: BIN === undefined ? 'no initdb and pg_ctl found: set RIPRESA_E2E_PG_BIN' : false }, async ({ procs }) => {
+  const server = await startTlsServer(BIN as string);
+  const home = mkdtempSync('/tmp/ripresa-tls-home-');
+  const at = (url: string, env: Record<string, string> = {}) => run(procs, server, home, url, env);
+  // The query as written, repeats and all.
+  const raw = (query: string, path = 'postgres') => `postgresql://ripresa@localhost:${server.port}/${path}?${query}`;
+  const right = encodeURIComponent(server.serverCert);
+  const wrong = encodeURIComponent(server.otherCert);
+  try {
+    // Astra's three URLs, which psql refuses (at 7a19862 the CLI took each parameter's first value and connected).
+    expect(await at(raw(`sslmode=disable&sslmode=verify-full&sslrootcert=${wrong}`))).toMatchObject({ code: 3, ssl: null, message: expect.stringContaining(`failed the check against root certificate file ${server.otherCert}, which sslmode=verify-full (sslmode in --url) makes`) });
+    expect(await at(raw(`sslmode=verify-full&sslrootcert=${right}&sslrootcert=${wrong}`))).toMatchObject({ code: 3, ssl: null, message: expect.stringContaining(`failed the check against root certificate file ${server.otherCert}`) });
+    const binding = await at(raw('channel_binding=disable&channel_binding=require'));
+    expect({ connected: binding.code === 0, ssl: binding.ssl }).toEqual({ connected: false, ssl: null });
+    // The same parameters in the opposite order: what the last value asks for.
+    expect(await at(raw(`sslmode=verify-full&sslmode=disable&sslrootcert=${wrong}`))).toMatchObject(encrypted(false));
+    expect(await at(raw(`sslmode=verify-full&sslrootcert=${wrong}&sslrootcert=${right}`))).toMatchObject(encrypted(true));
+    expect(await at(raw('channel_binding=require&channel_binding=disable'))).toMatchObject(encrypted(true));
+    // libpq reads ssl=true as sslmode=require, in its place among the repeats.
+    expect(await at(raw('ssl=true'))).toMatchObject(encrypted(true));
+    expect(await at(raw('ssl=true&sslmode=disable'))).toMatchObject(encrypted(false));
+    expect(await at(raw('sslmode=disable&ssl=true'))).toMatchObject(encrypted(true));
+    // The URL wins over the variables, the variables over the defaults.
+    expect(await at(raw('sslmode=require'), { PGSSLMODE: 'disable' })).toMatchObject(encrypted(true));
+    expect(await at(raw('sslmode=disable'), { PGSSLMODE: 'require' })).toMatchObject(encrypted(false));
+    expect(await at(raw('application_name=e2e'), { PGSSLMODE: 'disable' })).toMatchObject(encrypted(false));
+    // node-postgres gets the last application_name, with '+' kept as libpq keeps it (URLSearchParams reads a space).
+    expect(await at(raw('application_name=first&application_name=a+b%20c'))).toMatchObject(encrypted(true));
+    expect(await server.sql('select app from public.seen')).toEqual([{ app: 'a+b c' }]);
+    // dbname wins over the path, as in libpq (node-postgres would ignore it and use the path).
+    expect(await at(raw('dbname=nonexistent&dbname=postgres', 'nonexistent'))).toMatchObject(encrypted(true));
+  } finally {
+    server.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('a TLS setting or value the CLI doesn\'t implement is refused before connecting, exit 2, and so is a weaker sslmode with sslrootcert=system, a missing root certificate and a private key others can read (CLI Astra review 1, S1)', async ({ procs }) => {
   const dir = mkdtempSync('/tmp/ripresa-tls-refused-');
   try {
@@ -101,12 +138,27 @@ test('a TLS setting or value the CLI doesn\'t implement is refused before connec
     const refused: Array<[string, Record<string, string>, string]> = [
       ['?sslmode=no-verify', {}, "sslmode in --url: sslmode=no-verify isn't one of libpq's modes"],
       ['', { PGSSLMODE: 'verify' }, "PGSSLMODE: sslmode=verify isn't one of libpq's modes"],
-      ['?sslnegotiation=direct', {}, "sslnegotiation in --url: sslnegotiation=direct isn't implemented by the CLI (it accepts postgres), and it won't connect with weaker security than was asked"],
+      ['?sslnegotiation=direct', {}, "sslnegotiation in --url: sslnegotiation=direct isn't implemented by the CLI (it accepts postgres), and it won't connect other than as asked"],
       ['?gssencmode=require', {}, "gssencmode in --url: gssencmode=require isn't implemented by the CLI (it accepts disable)"],
       ['', { PGGSSENCMODE: 'prefer' }, "PGGSSENCMODE: gssencmode=prefer isn't implemented by the CLI"],
       ['?sslcrl=/tmp/root.crl', {}, "sslcrl in --url: sslcrl=/tmp/root.crl isn't implemented by the CLI"],
       ['?channel_binding=require', {}, "channel_binding=require isn't implemented by the CLI (it accepts disable or prefer)"],
-      ['?ssl=true', {}, "ssl in --url: ssl=true is node-postgres's setting, not libpq's"],
+      ['?ssl=1', {}, "ssl in --url: ssl isn't a libpq connection parameter (it is node-postgres's; the CLI reads libpq's sslmode), and libpq refuses it"],
+      // CLI Astra review 2, B1: every parameter as libpq reads it, the last occurrence winning.
+      ['?statement_timeout=1000', {}, "statement_timeout in --url: statement_timeout isn't a libpq connection parameter"],
+      ['?sslmode', {}, 'a URL query parameter without "=", which libpq refuses'],
+      ['?sslmode=require=x', {}, 'an extra "=" in the URL query parameter sslmode, which libpq refuses'],
+      ['?sslmode=%zz', {}, 'a malformed %-escape'],
+      ['?sslmode=disable&sslmode=verify', {}, "sslmode in --url: sslmode=verify isn't one of libpq's modes"],
+      ['?gssencmode=disable&gssencmode=prefer', {}, "gssencmode in --url: gssencmode=prefer isn't implemented by the CLI"],
+      ['?hostaddr=127.0.0.1', {}, "hostaddr in --url: hostaddr=127.0.0.1 isn't implemented by the CLI"],
+      ['', { PGHOSTADDR: '127.0.0.1' }, "PGHOSTADDR: hostaddr=127.0.0.1 isn't implemented by the CLI"],
+      ['?keepalives=0', {}, "keepalives in --url: keepalives=0 isn't implemented by the CLI (it accepts 1)"],
+      ['?client_encoding=LATIN1', {}, "client_encoding=LATIN1 isn't implemented by the CLI (it accepts UTF8)"],
+      ['?user=', {}, 'user in --url is empty, which libpq reads as given and node-postgres as missing'],
+      ['?host=a,b', {}, 'several hosts or ports'],
+      ['?connect_timeout=soon', {}, "connect_timeout in --url: connect_timeout=soon isn't an integer number of seconds"],
+      ['', { PGTZ: 'UTC' }, "PGTZ is set: libpq sends it as a session setting, which the CLI doesn't"],
       ['?sslrootcert=system&sslmode=require', {}, 'sslrootcert=system (sslrootcert in --url) needs sslmode=verify-full, as in libpq 16, but sslmode in --url says require'],
       ['?sslmode=verify-ca&sslrootcert=/nonexistent/root.crt', {}, 'root certificate file /nonexistent/root.crt (sslrootcert in --url) does not exist'],
       [`?sslmode=require&sslcert=${join(dir, 'client.crt')}&sslkey=${join(dir, 'client.key')}`, {}, `private key ${join(dir, 'client.key')} has group or world access`],
@@ -118,7 +170,7 @@ test('a TLS setting or value the CLI doesn\'t implement is refused before connec
       });
     }
     // libpq's defaults, spelled out, are what the CLI does: they pass, and the run goes on to connect.
-    const accepted = await cli(procs, null, ['version', '--json'], { url: `${base}?sslnegotiation=postgres&gssencmode=disable&channel_binding=prefer&sslsni=1&sslmode=disable`, env: { HOME: dir } });
+    const accepted = await cli(procs, null, ['version', '--json'], { url: `${base}?sslnegotiation=postgres&gssencmode=disable&channel_binding=prefer&sslsni=1&sslmode=disable&connect_timeout=5&client_encoding=utf-8&target_session_attrs=any&krbsrvname=postgres`, env: { HOME: dir } });
     expect({ code: accepted.code, kind: (JSON.parse(accepted.stderr) as { error: { kind: string } }).error.kind }).toEqual({ code: 3, kind: 'connection' });
   } finally {
     rmSync(dir, { recursive: true, force: true });

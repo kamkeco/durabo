@@ -1,9 +1,10 @@
 // TLS with libpq's meaning (CLI Astra review 1, S1). sslmode, sslrootcert, sslcert, sslkey and
-// sslpassword come from the URL's parameters, else PGSSLMODE, PGSSLROOTCERT, PGSSLCERT and
-// PGSSLKEY, else libpq's defaults: sslmode=prefer, and ~/.postgresql/root.crt, postgresql.crt and
-// postgresql.key when they exist. node-postgres never sees them: it would read them its own way
-// (prefer, require and verify-ca as verify-full, no fallback), so they leave the URL here and each
-// attempt gets its TLS options explicitly.
+// sslpassword come from the URL's parameters (the last occurrence of each, params.ts), else
+// PGSSLMODE, PGSSLROOTCERT, PGSSLCERT and PGSSLKEY, else libpq's defaults: sslmode=prefer, and
+// ~/.postgresql/root.crt, postgresql.crt and postgresql.key when they exist. node-postgres never
+// sees them: it would read them its own way (prefer, require and verify-ca as verify-full, no
+// fallback), so its URL goes without them (params.ts) and each attempt gets its TLS options
+// explicitly.
 //
 // As in libpq: disable never encrypts; allow tries plaintext, then TLS when the server refused the
 // plaintext connection; prefer tries TLS, then plaintext when TLS failed short of the network;
@@ -21,32 +22,10 @@ import { join } from 'node:path';
 import type { ConnectionOptions } from 'node:tls';
 
 import { CliError, usage } from './errors.ts';
+import type { ConnParams } from './params.ts';
 
 export type SslMode = 'disable' | 'allow' | 'prefer' | 'require' | 'verify-ca' | 'verify-full';
 const MODES: readonly string[] = ['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'];
-
-/** The URL parameters read here, which leave the URL before node-postgres gets it. */
-const OWN = ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'sslpassword'];
-
-/** libpq's other security settings: refused unless at a value that is what the CLI does anyway. */
-const UNSUPPORTED: ReadonlyArray<{ readonly param: string; readonly env?: string; readonly accept?: readonly string[] }> = [
-  { param: 'sslnegotiation', env: 'PGSSLNEGOTIATION', accept: ['postgres'] },
-  { param: 'gssencmode', env: 'PGGSSENCMODE', accept: ['disable'] },
-  { param: 'sslcrl', env: 'PGSSLCRL' },
-  { param: 'sslcrldir', env: 'PGSSLCRLDIR' },
-  { param: 'sslsni', env: 'PGSSLSNI', accept: ['1'] },
-  { param: 'sslcertmode', env: 'PGSSLCERTMODE', accept: ['allow'] },
-  { param: 'ssl_min_protocol_version', env: 'PGSSLMINPROTOCOLVERSION' },
-  { param: 'ssl_max_protocol_version', env: 'PGSSLMAXPROTOCOLVERSION' },
-  { param: 'sslcompression', env: 'PGSSLCOMPRESSION', accept: ['0'] },
-  { param: 'sslkeylogfile' },
-  { param: 'channel_binding', env: 'PGCHANNELBINDING', accept: ['disable', 'prefer'] },
-  { param: 'require_auth', env: 'PGREQUIREAUTH' },
-  { param: 'requirepeer', env: 'PGREQUIREPEER' },
-  // node-postgres's own, which aren't libpq's.
-  { param: 'ssl' },
-  { param: 'uselibpqcompat' },
-];
 
 const FIX = 'use libpq\'s settings the CLI implements: sslmode (disable, allow, prefer, require, verify-ca, verify-full), sslrootcert (a file, or system), sslcert, sslkey and sslpassword, or PGSSLMODE, PGSSLROOTCERT, PGSSLCERT and PGSSLKEY (docs/cli.md, Connecting)';
 
@@ -62,40 +41,6 @@ export interface Tls {
   readonly roots: string;
   /** node's TLS options for an encrypted attempt (verify-full adds the host). */
   readonly options: ConnectionOptions;
-  /** The URL without the parameters read here. */
-  readonly url: string | undefined;
-}
-
-/** The URL's query parameters, read as node-postgres reads them (pg-connection-string). */
-function urlParams(url: string): URLSearchParams {
-  const text = /( |%[^a-f0-9]|%[a-f0-9][^a-f0-9])/i.test(url) ? encodeURI(url).replace(/%25(\d\d)/g, '%$1') : url;
-  for (const candidate of [text, text.replace('@/', '@___DUMMY___/')]) {
-    try {
-      return new URL(candidate, 'postgres://base').searchParams;
-    } catch {
-      // node-postgres tries the same two, and reports a URL it can't read.
-    }
-  }
-  return new URLSearchParams();
-}
-
-/** The URL without the query parameters named, the rest of it byte for byte. */
-function withoutParams(url: string, names: ReadonlySet<string>): string {
-  const q = url.indexOf('?');
-  if (q < 0) return url;
-  const hash = url.indexOf('#', q);
-  const query = url.slice(q + 1, hash < 0 ? undefined : hash);
-  const kept = query.split('&').filter((pair) => {
-    const raw = (pair.split('=')[0] ?? '').replace(/\+/g, ' ');
-    let key = raw;
-    try {
-      key = decodeURIComponent(raw);
-    } catch {
-      // Kept as written: node-postgres will report it.
-    }
-    return !names.has(key);
-  });
-  return `${url.slice(0, q)}${kept.length > 0 ? `?${kept.join('&')}` : ''}${hash < 0 ? '' : url.slice(hash)}`;
 }
 
 function read(path: string, what: string, from: string): string {
@@ -112,26 +57,16 @@ function present(path: string): boolean {
   return s !== undefined && s.isFile();
 }
 
-/** The TLS settings for `url` (or the PG* variables alone), refused with exit 2 when libpq's meaning can't be kept. */
-export function tlsSettings(url: string | undefined, source: string, env: NodeJS.ProcessEnv = process.env, home: string = homedir()): Tls {
-  const params = url === undefined ? new URLSearchParams() : urlParams(url);
-  const get = (param: string, envName?: string): { value: string; from: string } | undefined => {
-    const value = params.get(param);
-    if (value !== null) return { value, from: `${param} in ${source}` };
-    const fromEnv = envName === undefined ? undefined : env[envName];
-    return fromEnv === undefined || fromEnv === '' ? undefined : { value: fromEnv, from: envName as string };
-  };
-  for (const u of UNSUPPORTED) {
-    const got = get(u.param, u.env);
-    if (got === undefined || (u.accept ?? []).includes(got.value)) continue;
-    const own = u.param === 'ssl' || u.param === 'uselibpqcompat';
-    throw usage(own
-      ? `${got.from}: ${u.param}=${got.value} is node-postgres's setting, not libpq's, and the CLI reads libpq's sslmode`
-      : `${got.from}: ${u.param}=${got.value} isn't implemented by the CLI${u.accept ? ` (it accepts ${u.accept.join(' or ')})` : ''}, and it won't connect with weaker security than was asked`, FIX);
+/** The TLS settings for the parameters (params.ts), refused with exit 2 when libpq's meaning can't be kept. */
+export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
+  const get = (keyword: string): { value: string; from: string } | undefined => params.get(keyword);
+  const binding = get('channel_binding');
+  if (binding !== undefined && binding.value !== 'disable' && binding.value !== 'prefer') {
+    throw usage(`${binding.from}: channel_binding=${binding.value} isn't implemented by the CLI (it accepts disable or prefer), and it won't connect with weaker security than was asked`, FIX);
   }
-  const rootGiven = get('sslrootcert', 'PGSSLROOTCERT');
+  const rootGiven = get('sslrootcert');
   const system = rootGiven?.value === 'system';
-  const modeGiven = get('sslmode', 'PGSSLMODE');
+  const modeGiven = get('sslmode');
   if (modeGiven !== undefined && !MODES.includes(modeGiven.value)) {
     throw usage(`${modeGiven.from}: sslmode=${modeGiven.value} isn't one of libpq's modes (disable, allow, prefer, require, verify-ca, verify-full)`, FIX);
   }
@@ -141,8 +76,7 @@ export function tlsSettings(url: string | undefined, source: string, env: NodeJS
     throw usage(`sslrootcert=system (${rootGiven?.from}) needs sslmode=verify-full, as in libpq 16, but ${modeGiven?.from} says ${mode}`,
       'drop sslmode (sslrootcert=system implies verify-full) or set it to verify-full; or point sslrootcert at a CA file');
   }
-  const stripped = url === undefined ? undefined : withoutParams(url, new Set(OWN));
-  if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', options: {}, url: stripped };
+  if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', options: {} };
 
   // The root certificates: system's, a file given, or ~/.postgresql/root.crt when it exists.
   const rootPath = rootGiven !== undefined && !system ? rootGiven.value : join(home, '.postgresql', 'root.crt');
@@ -161,11 +95,11 @@ export function tlsSettings(url: string | undefined, source: string, env: NodeJS
   }
 
   // The client certificate, sent when its file exists; then its key must exist and be private.
-  const certGiven = get('sslcert', 'PGSSLCERT');
+  const certGiven = get('sslcert');
   const certPath = certGiven?.value ?? join(home, '.postgresql', 'postgresql.crt');
   let client: Pick<ConnectionOptions, 'cert' | 'key' | 'passphrase'> = {};
   if (present(certPath)) {
-    const keyGiven = get('sslkey', 'PGSSLKEY');
+    const keyGiven = get('sslkey');
     const keyPath = keyGiven?.value ?? join(home, '.postgresql', 'postgresql.key');
     const key = statSync(keyPath, { throwIfNoEntry: false });
     if (key === undefined) throw usage(`certificate ${certPath} (${certGiven?.from ?? 'the default'}) is present, but not its private key ${keyPath} (${keyGiven?.from ?? 'the default'})`, 'point sslkey (or PGSSLKEY) at the certificate\'s private key');
@@ -185,7 +119,7 @@ export function tlsSettings(url: string | undefined, source: string, env: NodeJS
   };
   const attempts = mode === 'allow' ? [false, true] : mode === 'prefer' ? [true, false] : [true];
   const roots = system ? 'the system\'s root certificates (sslrootcert=system)' : ca !== undefined ? `root certificate file ${rootPath}` : 'none';
-  return { mode, modeSource, attempts, verify, roots, options, url: stripped };
+  return { mode, modeSource, attempts, verify, roots, options };
 }
 
 /** Failures that never reached TLS: the next attempt would fail the same way. */

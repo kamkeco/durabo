@@ -10,6 +10,7 @@ import pg from 'pg';
 import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripresa/admin';
 
 import { CliError, type Target, toCliError, usage } from './errors.ts';
+import { type ConnParams, connParams } from './params.ts';
 import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
 import { fallsBack, tlsError, tlsSettings } from './tls.ts';
 
@@ -151,6 +152,8 @@ export interface ConnectOptions {
   readonly applicationName?: string;
   /** What a signal's stop runs on the session after ROLLBACK (Db.onStop). */
   readonly onStop?: string;
+  /** limits.connectMs is a bound the URL's connect_timeout may shorten, never lengthen (a stop's). */
+  readonly connectBound?: boolean;
 }
 
 /**
@@ -161,6 +164,18 @@ export interface ConnectOptions {
  * wins over them, as on the Python SDK's listener.
  */
 export const READ_COMMITTED = '-c default_transaction_isolation=read\\ committed';
+
+/** node-postgres decodes text as UTF-8 and never sends client_encoding: the CLI asks for UTF8 in the startup options. */
+export const CLIENT_ENCODING = '-c client_encoding=UTF8';
+
+/** libpq's connect_timeout, in ms: 0 for none (zero or negative), at least 2 s; undefined when not given. */
+function connectTimeout(params: ConnParams): number | undefined {
+  const got = params.get('connect_timeout');
+  if (got === undefined) return undefined;
+  if (!/^\s*[-+]?\d+\s*$/.test(got.value)) throw usage(`${got.from}: connect_timeout=${got.value} isn't an integer number of seconds`, 'give connect_timeout in whole seconds (0 for no limit)');
+  const seconds = Number.parseInt(got.value, 10);
+  return seconds <= 0 ? 0 : Math.max(2, seconds) * 1000;
+}
 
 /**
  * node-postgres reads any other string as a path on host "base" (a keyword=value string becomes a
@@ -179,18 +194,31 @@ function checkUrl(settings: Settings): void {
  * `url` is the settings' URL without the TLS parameters (tls.ts). A URL node-postgres can't read is
  * a usage error.
  */
-export function newClient(settings: Settings, options: ConnectOptions, ssl: false | ConnectionOptions, url: string | undefined): { client: pg.Client; target: Target } {
+export function newClient(settings: Settings, options: ConnectOptions, ssl: false | ConnectionOptions, conn: ConnParams): { client: pg.Client; target: Target } {
   checkUrl(settings);
+  const limits = options.limits ?? producerLimits();
+  const timeout = connectTimeout(conn);
+  const connectMs = timeout === undefined ? limits.connectMs : !options.connectBound ? timeout : timeout === 0 ? limits.connectMs : Math.min(timeout, limits.connectMs);
   let client: pg.Client;
   try {
-    client = new pg.Client({ ...clientConfig(url ?? '', options.limits ?? producerLimits(), options.applicationName ?? 'ripresa-cli'), ssl });
+    client = new pg.Client({ ...clientConfig(conn.url ?? '', { ...limits, connectMs }, options.applicationName ?? 'ripresa-cli'), ssl });
   } catch (err) {
     throw usage(`${settings.source}: not a PostgreSQL URL (${err instanceof Error ? err.message : String(err)})`,
       'write it as postgresql://user:password@host:5432/database');
   }
-  // node-postgres resolved `options` from the URL, else PGOPTIONS; it sends them at connect.
-  const params = (client as unknown as { connectionParameters: { options?: string } }).connectionParameters;
-  params.options = params.options ? `${params.options} ${READ_COMMITTED}` : READ_COMMITTED;
+  // What node-postgres can't resolve as libpq does, set here (params.ts): the options, from the
+  // URL's last `options` (even empty), else PGOPTIONS, sent at connect with the CLI's own after
+  // them, so those win; the URL's dbname over its path.
+  const params = (client as unknown as { connectionParameters: { options?: string; database?: string; user?: string } }).connectionParameters;
+  const own = conn.get('options')?.value;
+  params.options = `${own ? `${own} ` : ''}${READ_COMMITTED} ${CLIENT_ENCODING}`;
+  const dbname = conn.query.get('dbname');
+  if (dbname !== undefined) {
+    // An empty one is libpq's default, the user's name.
+    const database = dbname === '' ? String(params.user ?? '') : dbname;
+    params.database = database;
+    (client as unknown as { database: string }).database = database;
+  }
   // A connection that fails later must not crash the process: the pending query reports it.
   client.on('error', () => undefined);
   // No password of its own (the URL's, or PGPASSWORD): the password file, read by pgpass.ts, which
@@ -214,17 +242,18 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
  */
 export async function connect(settings: Settings, options: ConnectOptions = {}): Promise<Db> {
   checkUrl(settings);
-  const tls = tlsSettings(settings.url, settings.source);
+  const conn = connParams(settings.url, settings.source);
+  const tls = tlsSettings(conn);
   let attempts = tls.attempts;
   let failure: { err: unknown; target: Target; host: string } | undefined;
   for (let i = 0; i < attempts.length; i++) {
     let encrypted = attempts[i] as boolean;
-    let made = newClient(settings, options, encrypted ? { ...tls.options } : false, tls.url);
+    let made = newClient(settings, options, encrypted ? { ...tls.options } : false, conn);
     const host = String(made.client.host ?? 'localhost');
     if (host.startsWith('/')) {
       // libpq uses no TLS over a Unix-domain socket.
       attempts = [false];
-      if (encrypted) made = newClient(settings, options, false, tls.url);
+      if (encrypted) made = newClient(settings, options, false, conn);
       encrypted = false;
     } else if (encrypted && tls.verify === 'full') {
       // The name the certificate must carry; node-postgres gives SNI only a name, never an address.

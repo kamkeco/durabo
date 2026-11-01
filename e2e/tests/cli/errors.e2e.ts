@@ -229,9 +229,9 @@ test('a setting in the URL\'s options that PostgreSQL refuses at connect is a us
     ['-c ripresanosuchsetting=1', /unrecognized configuration parameter "ripresanosuchsetting"/],
   ];
   for (const [option, message] of cases) {
-    const url = new URL(db.directUrl);
-    url.searchParams.set('options', option);
-    const stderr = await fails(procs, null, ['status'], 2, message, { url: url.toString() });
+    // %20 for the space: URLSearchParams would write '+', which libpq (and the CLI, B1) reads as a '+'.
+    const url = `${db.directUrl}${db.directUrl.includes('?') ? '&' : '?'}options=${encodeURIComponent(option)}`;
+    const stderr = await fails(procs, null, ['status'], 2, message, { url });
     expect(stderr).toMatch(/^ripresa: PostgreSQL refused a setting at \S+, database \S+, user \S+ \(settings from --url\): /);
     expect(stderr).toContain('fix: check the options parameter of the URL (options=-c name=value) and PGOPTIONS');
   }

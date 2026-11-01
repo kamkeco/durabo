@@ -18,6 +18,30 @@ The database comes from `--url`, else `RIPRESA_URL`, else the standard PostgreSQ
 may hold a password. Every message about a connection names the host, port, database and user,
 and where those settings came from; passwords are never shown.
 
+**Every parameter resolves as libpq resolves it** (CLI Astra review 2, B1). The URL's query is read
+as libpq reads it: each parameter one `key=value` pair (a pair without `=` or with a second one is
+refused), `%XX` decoded and `+` kept as a `+` (write a space as `%20`), `ssl=true` read as
+`sslmode=require`, and the **last** occurrence of a repeated parameter wins. A parameter in the URL
+wins over its variable, and the variable over the default. node-postgres gets a URL with only the
+parameters it resolves as libpq does (`host`, `port`, `user`, `password`, `application_name`,
+`fallback_application_name`), each once, at its last value; the CLI applies the others itself:
+the TLS settings below, `options` (the URL's, even empty, else `PGOPTIONS`), `dbname` (over the
+URL's path), `connect_timeout` (else `PGCONNECT_TIMEOUT`; whole seconds, at least 2, 0 or less for no
+limit; 10 s when neither is given) and `client_encoding` (else `PGCLIENTENCODING`; `UTF8` only,
+which the CLI always asks for: node-postgres decodes text as UTF-8). A parameter libpq doesn't know
+(`statement_timeout`, node-postgres's `ssl=1`, ...) is refused with exit 2, as libpq refuses it, and
+so is one of libpq's the CLI doesn't implement, unless at the value that is what it does anyway:
+`hostaddr`, `passfile` (use `PGPASSFILE`), `service`, `keepalives` (`1`), `keepalives_idle`,
+`keepalives_interval`, `keepalives_count`, `tcp_user_timeout`, `replication` (false),
+`target_session_attrs` (`any`), `load_balance_hosts` (`disable`), `min_protocol_version` (`3.0`),
+`max_protocol_version`, `gssdelegation` (`0`), the SCRAM keys and the OAuth settings, an empty
+`host`, `port`, `user` or `password`, several hosts, or their variables; `PGDATESTYLE`, `PGTZ` and
+`PGGEQO`, which libpq sends as session settings, are refused too. `krbsrvname` and `gsslib` are
+accepted without effect: the CLI doesn't implement GSSAPI, so a server that asks for it fails the
+connection. node-postgres's own variables, which libpq ignores (`PGBINARY`, `PGCLIENT_ENCODING`,
+`PGREPLICATION`), are ignored. Where no parameter or variable says, the CLI keeps node-postgres's
+defaults: host `localhost` (not libpq's socket directory), port 5432, the operating system's user.
+
 The password file (`PGPASSFILE`, else `~/.pgpass`) is read as libpq reads it, when the server asks
 for a password and neither the URL nor `PGPASSWORD` gives one (an empty `PGPASSWORD` counts as
 unset). Its lines match as libpq's do: the first whose host, port, database and user match gives
@@ -52,18 +76,17 @@ with exit 2, unless at the value that is what the CLI does anyway: `sslnegotiati
 only), `gssencmode` (`disable` only), `channel_binding` (`disable` or `prefer`), `sslsni` (`1`),
 `sslcertmode` (`allow`), `sslcompression` (`0`), and `sslcrl`, `sslcrldir`,
 `ssl_min_protocol_version`, `ssl_max_protocol_version`, `sslkeylogfile`, `require_auth` and
-`requirepeer`, or their variables; so are node-postgres's own `ssl` and `uselibpqcompat`, any other
-`sslmode`, and a `~/.postgresql/root.crl` when the certificate is checked (libpq would check that
-revocation list; the CLI doesn't read one). The CLI never connects with weaker security than was
+`requirepeer`, or their variables; so are any other `sslmode`, and a `~/.postgresql/root.crl` when
+the certificate is checked (libpq would check that revocation list; the CLI doesn't read one). The CLI never connects with weaker security than was
 asked. A failure of TLS itself (a server without it, a certificate that fails the check or doesn't
 name the host) exits 3, naming the `sslmode` and where it came from.
 
-Every connection has the SDK's producer limits: 10 s to connect, a 30 s statement timeout, a 35 s
-client-side query timeout, TCP keepalives. `migrate` has no statement timeout. Each statement is
-its own transaction, rerun after a serialization failure or deadlock (40001, 40P01). Every session
-runs at READ COMMITTED, whatever the role's or the database's default: the CLI adds
-`-c default_transaction_isolation=read\ committed` to the startup options, after the URL's own
-`options` (or `PGOPTIONS`), so it wins over them. Engine calls are designed for READ COMMITTED, and
+Every connection has the SDK's producer limits: 10 s to connect (or `connect_timeout`), a 30 s
+statement timeout, a 35 s client-side query timeout, TCP keepalives. `migrate` has no statement
+timeout. Each statement is its own transaction, rerun after a serialization failure or deadlock
+(40001, 40P01). Every session runs at READ COMMITTED, whatever the role's or the database's default:
+the CLI adds `-c default_transaction_isolation=read\ committed -c client_encoding=UTF8` to the
+startup options, after the URL's own `options` (or `PGOPTIONS`), so it wins over them. Engine calls are designed for READ COMMITTED, and
 `put_queue` refuses changes to per-key settings at REPEATABLE READ and SERIALIZABLE (25000).
 
 Reads need a role mapped to **observer** or **administrator**; `tasks cancel`, `tasks resume`,
