@@ -64,6 +64,16 @@ test('an install from before E17 is adopted as the base once 970 to 974 have run
       'migrate_adopt failed: 55000: migrate_adopt: this install isn\'t the one migration 1 describes: {"relation": "ripresa.e17_not_there"} doesn\'t hold',
     ]);
     expect((await s.query('select * from ripresa.migrations')).rows).toEqual([]);
+    // A development install from before retention was fixed at finish has no tasks.expire_at: the
+    // release's base requires it, so such an install isn't adopted as protocol 1.
+    await s.query('alter table ripresa.tasks rename column expire_at to e17_expire_at');
+    const old = await sqlError(migrate(client));
+    expect([old?.code, old?.message]).toEqual([
+      '55000',
+      'migrate_adopt failed: 55000: migrate_adopt: this install isn\'t the one migration 1 describes: {"column": ["ripresa.tasks", "expire_at"]} doesn\'t hold',
+    ]);
+    expect((await s.query('select * from ripresa.migrations')).rows).toEqual([]);
+    await s.query('alter table ripresa.tasks rename column e17_expire_at to expire_at');
 
     // The install it describes: adopted, once.
     const run = await migrate(client);

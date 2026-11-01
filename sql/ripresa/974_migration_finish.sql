@@ -7,14 +7,17 @@
 -- both schemas, the convergence configure_grants runs is applied with the stored role mapping
 -- (so a function the migration placed in ripresa.role_functions reaches the roles mapped onto
 -- its Ripresa roles), and the result is asserted. It updates configure_grants' lock row first, so
--- a concurrent configure_grants runs wholly before or after it. Keep it in step with 990.
+-- a concurrent configure_grants runs wholly before or after it. Keep it in step with 990. Every
+-- step's report converges too, in the step's own transaction (migration_converge, 973: Astra's E17
+-- B2), so no committed step left a function callable beyond its roles before this one.
 --
 -- Before all that, it refuses while a role other than the owner holds CREATE on either schema
 -- (review R2): migration_create_check (971_migrate_lock.sql), which migrate_lock runs too. Such a
 -- role could have created objects between the migration's steps, which run in many transactions;
 -- conditions count only the owner's objects, and apply_grants refuses objects another role owns,
 -- but the operator must learn of the grant, which the convergence would otherwise revoke without a
--- word. An install runs in one transaction, so 990 only asserts it.
+-- word. An install runs in one transaction, so 990 only asserts it. Then it checks every object's
+-- owner (owner_check, 960), as every converging report does, so its refusal names the migration.
 create function ripresa.migration_finish() returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -24,6 +27,7 @@ declare
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
+  perform ripresa.owner_check('migration');
   revoke all on schema ripresa from public;
   revoke all on schema ripresa_v1 from public;
   revoke all on all functions in schema ripresa from public;
@@ -70,7 +74,10 @@ end $$;
 -- first migration of every bundle until a release replaces the base (ADR 0009). A base has no
 -- steps: a database gets it from an install, or from migrate_adopt for an install from before
 -- E17, which adopt describes. sql/migrations/bundle.json carries exactly this migration, checksum
--- included, which e2e/tests/migrations/bundle.e2e.ts checks.
+-- included, which e2e/tests/migrations/bundle.e2e.ts checks. adopt.requires holds what protocol 1
+-- needs that an install without it may lack: tasks.expire_at, which every final transition stores
+-- since retention was fixed at finish, so a development install from before that isn't adopted as
+-- protocol 1.
 create function ripresa.migration_base() returns jsonb
 language sql immutable
 set search_path = pg_catalog, pg_temp
@@ -83,7 +90,8 @@ as $$
             'protocol', 1,
             'requires', jsonb_build_array(
               jsonb_build_object('relation', 'ripresa.installation'),
-              jsonb_build_object('function', 'ripresa_v1.hello(integer,jsonb)'))),
+              jsonb_build_object('function', 'ripresa_v1.hello(integer,jsonb)'),
+              jsonb_build_object('column', jsonb_build_array('ripresa.tasks', 'expire_at')))),
           'steps', jsonb_build_array()) as b) as x
 $$;
 

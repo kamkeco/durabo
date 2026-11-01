@@ -109,6 +109,7 @@ declare
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
+  perform ripresa.migration_fresh_check('migrate_load');
   perform ripresa.migration_bundle_check(p_bundle);
   for m in select e.value from jsonb_array_elements(p_bundle -> 'migrations') with ordinality as e (value, n) order by e.n loop
     i := i + 1;

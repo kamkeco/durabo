@@ -106,7 +106,8 @@ test.describe('tick rules', () => {
     await e.query(POISON);
     const poison: string[] = [];
     for (let i = 0; i < 16; i++) poison.push(await e.enqueue('q', 'job', { poison: i }, { delay_ms: 1000 }));
-    const healthy = await e.enqueue('q', 'job', { healthy: true }, { delay_ms: 1000 });
+    // A millisecond later, so it sorts behind them: ids made in the same millisecond sort at random.
+    const healthy = await e.enqueue('q', 'job', { healthy: true }, { delay_ms: 1001 });
     await e.advance(2000);
     let promoted = false;
     for (let tick = 0; tick < 3 && !promoted; tick++) {

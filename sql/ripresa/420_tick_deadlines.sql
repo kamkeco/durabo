@@ -39,8 +39,11 @@ begin
     case when not p_clear then ripresa.tick_deferred_next(3) end);
 end $$;
 
--- Job 3, deadlines (405_tick_promote.sql is the template). A task touches two rows, itself and its
--- parent, so a batch selects at most 250.
+-- Job 3, deadlines (405_tick_promote.sql is the template). A batch selects at most 250 tasks, and
+-- admits them by the rows their failures will write (tick_prefix, 400_tick.sql, rule f): two for
+-- most (the task and its parent), more for a waiting task's wait, a parent's wait the failure
+-- resolves with its records, or slots it frees; the rest, which this transaction holds, start the
+-- next batch. One that alone writes more than a batch runs alone.
 create function ripresa.tick_deadlines(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
 returns jsonb
 language plpgsql
@@ -54,6 +57,9 @@ declare
   v_after_id uuid := '00000000-0000-0000-0000-000000000000';
   v_clear boolean := ripresa.tick_deferred_next(3) is null;
   v_pass int := 0;
+  v_held uuid[];
+  v_sel int;
+  v_prefix record;
 begin
   if not ripresa.tick_lock(3) then
     return ripresa.tick_skipped(ripresa.deadlines_next_due(p_now));
@@ -82,15 +88,25 @@ begin
         limit 250
         for no key update skip locked);
       exit when cardinality(v_items) = 0;
-      v_after_due := (v_items[cardinality(v_items)]).due;
-      v_after_id := (v_items[cardinality(v_items)]).id;
     end if;
     v_pass := v_pass + 1;
     continue when cardinality(v_items) = 0;
-    -- A failed task's parent too, which E06's trigger writes, without waiting (rule c).
-    v_run := ripresa.tick_batch(v_run,
-      ripresa.tick_lock_related(array(select i.id from unnest(v_items) as i), false, true),
-      (select min(i.due) from unnest(v_items) as i), v_pass = 1);
+    -- A failed task's parent and the waits E06's trigger deletes too, without waiting (rule c),
+    -- then the prefix within the batch's rows (rule f), a deferral's delete each in a batch of
+    -- deferred rows; the rows after it are selected again, held already, by the next batch.
+    v_held := ripresa.tick_lock_related(array(select i.id from unnest(v_items) as i), false, true);
+    v_sel := cardinality(v_items);
+    v_prefix := ripresa.tick_prefix(v_held, 'final', ripresa.tick_batch_size(),
+      case when v_pass = 1 then 1 else 0 end, true);
+    if cardinality(v_prefix.o_ids) < cardinality(v_held) then
+      v_items := v_items[1:array_position(array(select i.id from unnest(v_items) as i),
+                                          v_prefix.o_ids[cardinality(v_prefix.o_ids)])];
+    end if;
+    if v_pass > 1 then
+      v_after_due := (v_items[cardinality(v_items)]).due;
+      v_after_id := (v_items[cardinality(v_items)]).id;
+    end if;
+    v_run := ripresa.tick_batch(v_run, v_prefix.o_ids, (select min(i.due) from unnest(v_items) as i), v_pass = 1);
     v_run.locked := v_run.locked + cardinality(v_items) - cardinality(v_run.ids);
     loop
       v_run := ripresa.tick_next(v_run);
@@ -105,7 +121,7 @@ begin
           v_run := ripresa.tick_failed(v_run, sqlstate, sqlerrm);
       end;
     end loop;
-    exit when v_run.more or (v_pass > 1 and cardinality(v_items) < 250);
+    exit when v_run.more or (v_pass > 1 and v_sel < 250 and cardinality(v_items) = v_sel);
   end loop;
   return ripresa.tick_report(v_run, ripresa.deadlines_next_due(p_now, v_clear and v_run.deferred + v_run.locked = 0), null);
 end $$;

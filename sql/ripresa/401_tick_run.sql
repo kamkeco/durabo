@@ -162,15 +162,15 @@ begin
   return p_run;
 end $$;
 
--- After a slice's statement ran: its counters; a deferred row it processed is done with.
+-- After a slice's statement ran: its counters; a deferred row it processed is done with (each
+-- deferral found by its key, tick_undefer).
 create function ripresa.tick_ok(p_run ripresa.tick_run, p_counts jsonb) returns ripresa.tick_run
 language plpgsql
 as $$
 begin
   p_run.counts := ripresa.tick_add_counts(p_run.counts, p_counts);
   if p_run.deferred_batch then
-    delete from ripresa.tick_deferrals as d
-    where d.job = p_run.job and d.task_id = any (p_run.ids[p_run.lo:p_run.hi]);
+    perform ripresa.tick_undefer(p_run.job, p_run.ids[p_run.lo:p_run.hi]);
   end if;
   return p_run;
 end $$;

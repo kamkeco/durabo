@@ -274,16 +274,19 @@ declare
   v_used int := 0;
 begin
   -- Ordered aggregates of one input, in p_names's order, each sorting its own input (no Sort node
-  -- reads a table): the rows, their plans and their places in p_names pair up by position.
-  select coalesce(array_agg(s order by n.i), '{}'),
-         coalesce(array_agg(ripresa.plan_schedule(s,
-           t.id is null or t.state in ('succeeded', 'failed', 'cancelled'), p_now) order by n.i), '{}'),
+  -- reads a table): the rows, their plans and their places in p_names pair up by position. Each
+  -- schedule, and its last task, probed by its key through a lateral subquery the planner can't
+  -- flatten (rule g): left to it, a join reads the whole primary key in a merge join when the
+  -- statistics are older than the table.
+  select coalesce(array_agg(x.s order by n.i), '{}'),
+         coalesce(array_agg(ripresa.plan_schedule(x.s,
+           l.id is null or l.state in ('succeeded', 'failed', 'cancelled'), p_now) order by n.i), '{}'),
          coalesce(array_agg(n.i order by n.i), '{}')
   into v_rows, v_plans, v_places
   from unnest(p_names) with ordinality as n (name, i)
-  join ripresa.schedules as s on s.name = n.name
-  left join ripresa.tasks as t on t.id = s.last_task_id
-  where s.state = 'active';
+  cross join lateral (select s from ripresa.schedules as s where s.name = n.name offset 0) as x
+  left join lateral (select t.id, t.state from ripresa.tasks as t where t.id = (x.s).last_task_id offset 0) as l on true
+  where (x.s).state = 'active';
 
   -- Admitted while their rows fit.
   for i in 1 .. cardinality(v_plans) loop
@@ -333,9 +336,9 @@ begin
   -- Fired: no longer parked. The job took the batch's parking records before firing it; one
   -- written since and held by another transaction is left, not waited for (E05's rule c).
   delete from ripresa.schedule_parked as k
-  where k.name in (select p.name from ripresa.schedule_parked as p
-                   where p.name = any (array(select x.name from unnest(v_plans) as x))
-                   order by p.name for update skip locked);
+  where k.name = any (array(select p.name from ripresa.schedule_parked as p
+                            where p.name = any (array(select x.name from unnest(v_plans) as x))
+                            order by p.name for update skip locked));
 
   return (
     select jsonb_build_object(
@@ -372,7 +375,7 @@ as $$
 begin
   begin
     delete from ripresa.schedule_parked as k
-    where k.name in (select p.name from ripresa.schedule_parked as p where p.name = p_name for update skip locked);
+    where k.name = any (array(select p.name from ripresa.schedule_parked as p where p.name = p_name for update skip locked));
     if p_sqlstate = '22023' and not ripresa.zone_resolves((select s.time_zone from ripresa.schedules as s where s.name = p_name)) then
       p_message := format('time_zone %s no longer resolves in PostgreSQL''s time-zone data (%s): give the schedule a zone that does, '
         || 'after ripresa.refresh_time_zones() if the data changed', quote_literal(
@@ -492,6 +495,7 @@ declare
   v_more boolean := false;
   v_held text[];
   v_skip text[];
+  v_prev uuid[];
   v_m int;
   v_locked int := 0;
   v_result jsonb;
@@ -537,6 +541,42 @@ begin
       v_names := array(select d.name from unnest(v_names) with ordinality as d (name, i)
                        where d.name <> all (v_skip) order by d.i);
       v_locked := v_locked + cardinality(v_skip);
+    end if;
+    -- Then each schedule's previous occurrence, whose state its overlap decision reads
+    -- (fire_schedules; allow reads none). It's another row than the schedule, which a resume or a
+    -- finish changes alone, so the schedule's lock doesn't guard it: it's taken FOR SHARE, so that
+    -- a snapshot older than a change committed to it since raises 40001 (rule b) instead of
+    -- deciding on a state it no longer has, and SKIP LOCKED, so that one another transaction holds
+    -- now (a worker finishing it, an administrator resuming it) passes its schedule over, counted
+    -- in locked and still due. The lock is taken in a scope rolled back at once, which releases
+    -- it: a decision on the state committed when it was taken is right, a change committed later
+    -- following the tick, and holding it to commit would make the occurrence's worker wait for the
+    -- tick. One scope a batch, charged first (rule a).
+    if (select s.name from ripresa.schedules as s
+        where s.name = any (v_names) and s.overlap <> 'allow' and s.last_task_id is not null limit 1) is not null then
+      if v_subxacts + 1 > p_subxacts then
+        v_more := true;
+        exit;
+      end if;
+      v_subxacts := v_subxacts + 1;
+      begin
+        v_prev := array(select t.id from ripresa.tasks as t
+                        where t.id = any (array(select s.last_task_id from ripresa.schedules as s
+                                                where s.name = any (v_names) and s.overlap <> 'allow'))
+                        order by t.id for share skip locked);
+        raise exception using errcode = 'RP9SG', message = 'ripresa: releasing the previous occurrences';
+      exception
+        when sqlstate 'RP9SG' then
+          null;
+      end;
+      v_skip := array(select s.name from ripresa.schedules as s
+                      where s.name = any (v_names) and s.overlap <> 'allow' and s.last_task_id <> all (v_prev)
+                        and (select t.id from ripresa.tasks as t where t.id = s.last_task_id) is not null);
+      if cardinality(v_skip) > 0 then
+        v_names := array(select d.name from unnest(v_names) with ordinality as d (name, i)
+                         where d.name <> all (v_skip) order by d.i);
+        v_locked := v_locked + cardinality(v_skip);
+      end if;
     end if;
     v_m := cardinality(v_names);
 
