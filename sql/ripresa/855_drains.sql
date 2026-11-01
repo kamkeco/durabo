@@ -151,11 +151,11 @@ create index tasks_versions on ripresa.tasks (queue, task, handler_version, stat
 -- nextval and its commit; drain_ack's one row holds the value the last committed drain (or tick's
 -- catch-up) wrote. Both are the owner's only. It fails closed: the install takes the sequence's
 -- first value, so the two start equal at 1, and a null on either side differs from the other.
+-- drain_ack has no index, so a check takes two relation locks (the sequence's and the table's),
+-- not a third on an index the planner would open; the install writes its one row, and every other
+-- statement updates it.
 create sequence ripresa.drain_signal cache 1;
-create table ripresa.drain_ack (
-  one boolean primary key default true check (one),
-  v bigint not null
-);
+create table ripresa.drain_ack (v bigint not null);
 insert into ripresa.drain_ack (v) values (nextval('ripresa.drain_signal'));
 
 -- The drain check of every way of creating a task: enqueue, enqueue_many, spawn and schedule
