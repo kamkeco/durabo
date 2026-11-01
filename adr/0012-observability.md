@@ -73,8 +73,8 @@ first.
 ## Consequences
 
 - Each transition costs one insert: +4 buffers on an enqueue, +6 on a claim, a release or a sleep;
-  a completion, a failure and a quarantine cost 5 fewer than today, since their two updates of the
-  task become one (remeasured in round 2). No worker call waits on anything new.
+  a completion, a failure and a quarantine cost 5 to 7 fewer than today, since their two updates of
+  the task become one (remeasured in round 2 and by Astra; today's count varies by two between runs). No worker call waits on anything new.
 - Every writer of a task's state, now and in later epics, sets `entered_by` and `entered_at` in the
   update that changes it; one that forgets is counted with outcome `unknown`, which the tests
   refuse.

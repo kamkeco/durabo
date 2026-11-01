@@ -218,6 +218,17 @@ No engine writer disables triggers or uses `session_replication_role` (Astra's a
 which isn't counted; below), and flow control's next slice, whose new writers follow the same rule
 (`entered_by` in the state's update), as must any later epic's.
 
+**Handoff checklist for writers built later.** Each sets `entered_by` and `entered_at` in the
+update that changes `state`, and ends an attempt only through `end_running`, so the attempt's
+outcome and the delta can't disagree: flow control's next slice (its new holds and admissions);
+E11's `patched`, whose corrupt-replay quarantine (contract, "Changing workflow code (E11)",
+`patched`, `exists` with a stored value that isn't `{"seq": <int>}`) is `end_running('quarantined')`
+with the `corrupt_checkpoint` error, recording the call's response as `put_checkpoint` does, in one
+update (Astra); E17's move of finished tasks out of `ripresa.tasks`, the final state set before the
+delete (below); and the CLI's slice 6 `rerun` (decided for 1.0), which, if it moves a finished task
+back to a live state rather than enqueueing a new one, is a new operation code in the closed
+vocabulary. The counts test (2.9) runs each through the randomized workload once it is in `main`.
+
 The gauges per routing key give E11 exact live counts per version and state (STATUS: "the
 inventory's index stays until E18's design shows exact counters per version and state"). A
 `scheduled` task that sleeps and one that waits for its retry are one state, but their
@@ -248,8 +259,9 @@ Why (c):
    of its queue committed first (probe `/tmp/e18/probe_rr.py`). That breaks "no new wait on a
    worker-facing call" and adds a retry to every E08 transactional step that enqueues.
 2. **It is the cheapest write:** as designed in round 2, 4 buffers on an enqueue and 6 on a claim, a
-   release or a sleep, and 5 fewer than `main` on a completion, a failure or a quarantine, whose
-   two updates of the task become one (Part 3.1), against 5 to 9 more for every other candidate on
+   release or a sleep, and 5 to 7 fewer than `main` on a completion, a failure or a quarantine,
+   whose two updates of the task become one (Part 3.1; `main`'s own count varies by two buffers
+   between runs: complete 49 here, 51 in Astra's rerun, 44 with the design in both), against 5 to 9 more for every other candidate on
    every call. Provenance makes no other candidate cheaper: (a), (b) and (b″) would need the same
    two columns and the same one-statement writers, and still pay their own row on every transition.
 3. **Writers never read the counters,** so a long transaction elsewhere can't slow them. (b′)'s
@@ -636,8 +648,8 @@ computes claim latency and step durations as OpenTelemetry histograms.**
 
 | Latency | Computed by | How | Cost |
 |---|---|---|---|
-| schedule-to-start: from when a task last became ready to its claim | the engine | the trigger reads the claimed row: `progress_at` (the claim's fence time) less the old `run_at` | none: it rides on the claim's delta |
-| attempt duration: from the claim to the attempt's end, per outcome (`succeeded`, `failed` with lost and cancelled, `suspended` for sleeps, waits and releases) | the engine | the trigger reads the attempt's `started_at` by its primary key at every transition out of `running`, and `fence_now()` | one probe of `attempts` on each attempt end (Part 3.1, the `full` variant) |
+| schedule-to-start: from when a task last became ready to its claim | the engine | the trigger reads the claimed row: `NEW.entered_at` (the claim's fence time) less `OLD.run_at` | none: it rides on the claim's delta |
+| attempt duration: from the claim to the attempt's end, per outcome (`succeeded`, `failed` with lost and cancelled, `suspended` for sleeps, waits and releases) | the engine | the trigger reads `NEW.entered_at − OLD.entered_at`: on a transition out of `running` the old row's `entered_at` is the claim's time (2.1) | none: it rides on the attempt's last delta, with no read of `attempts` |
 | claim latency: a claim call's round trip | the SDK | `ripresa.client.operation.duration` with `ripresa.operation = claim` | a clock read per call |
 | step duration, and every call's round trip | the SDK | `ripresa.step.duration`; `ripresa.client.operation.duration` by operation | a clock read per step and call |
 
@@ -793,7 +805,7 @@ that are draining (`workers.draining`, as `ready_versions` already excludes them
 | | `failed.exhausted` | `failures` reached `max_attempts` | `attempts`, `error_type`, `error_message`, `lost` (`entered_by` is `lost`: its last attempt's lease expired) |
 | | `failed.not_retried` | otherwise: a non-retryable error, the `none` policy, or a retry that would fall at or after its total deadline | `error_type`, `error_message`, `attempts`, `max_attempts` |
 | `cancelled` | `cancelled.cascade` | `entered_by` is `cancel` and its error is `cancelled` (`parent_finished`, `abandoned`) | `reason`, `parent_id` |
-| | `cancelled.enforced` | its error is `cancel_enforced` (`entered_by` `cancelled`, by `tick`) | `requested_at`, `finished_at` |
+| | `cancelled.enforced` | `entered_by` is `cancelled` and the attempt that transition ended, the current one, has error type `cancel_enforced` and was ended by `tick` (its `operation`), never `tasks.error` alone, which `resume` keeps (`950_admin.sql:225–228`) | `requested_at`, `finished_at` |
 | | `cancelled.acknowledged` | `entered_by` is `cancelled` from `running`: its worker stopped at the request | `requested_at`, `finished_at`, the request's audit row |
 | | `cancelled.at_end` | `entered_by` is `failed`, `released`, `suspended` or `succeeded` from `running`: the attempt ended otherwise while a cancellation was pending | the attempt's `outcome`, `requested_at`, the request's audit row |
 | | `cancelled.requested` | `entered_by` is `cancel` with an audit row: cancelled before it ran again | `actor`, `on_behalf_of`, `at` |
@@ -1123,8 +1135,12 @@ for any label added later.
   through the API and the clock fixture (an overdue sleep without `tick`; a lease past its expiry; a
   worker registered for version 1 and a task of version 2; a held task behind a full key and behind
   a removed limit; each quarantine type; each final cause), asserting `reason` and `facts`; one more
-  per state that no reason is missing (a property over the state machine's transitions); the entry
-  budget at two backlog sizes; the canary in no output; the role matrix.
+  per state that no reason is missing (a property over the state machine's transitions); the
+  precedence pairs of 2.5, with resume then cancel (a task cancelled by enforcement, resumed and
+  cancelled again before it runs reads `cancelled.requested`, though `tasks.error` still says
+  `cancel_enforced`, which `resume` keeps, `950_admin.sql:225–228`; resumed, claimed and
+  enforced again reads `cancelled.enforced` from that attempt); the entry budget at two backlog
+  sizes; the canary in no output; the role matrix.
 
 **The rest of the engine's behaviour** (`metrics/counts.e2e.ts`, `metrics/fold.e2e.ts`):
 
@@ -1211,7 +1227,7 @@ envelope on the reference machine.
 | **1. Engine: provenance, counts, rounds, scrape, demand, repair** | a new `ws/observability` builder; the writers' changes with each file's owner (Part 4, Q12) | **B1:** `050_tables.sql` (`tasks.entered_by`, `tasks.entered_at`, in place of the decided `claimed_at`); `ripresa.end_running` in `300_leases.sql` replacing each `end_attempt` and `leave_running` pair and `fail_attempt`'s first update; every writer of 2.1's table setting both columns in its one update (`110`, `200`, `300`, `310`, `400`, `405`, `410`, `420`, `500`, `520`, `530`, `750`, `760`, `950`); `900_metrics_counts.sql` (deltas with `xact`, `kind`, `op`; the trigger). **B3, S2:** `901_metrics_fold.sql` (rounds: seal, fold, apply, publish; `metric_published`, the cut tables, `metric_key_dir`; the `metrics` job at READ COMMITTED, 99 deltas a batch). **S4, S5:** `905_metrics_read.sql` (`metrics` and `demand` with static branches, `metric_key_now`). **B2:** `915_metrics_repair.sql` (`recount_metrics`, its witness table). One line in `490_tick_api.sql`; `960_roles.sql`; `scripts/check-sql.allow` (`width_bucket`, `pg_current_snapshot`, `pg_visible_in_snapshot`, `pg_snapshot_xmin`, `pg_current_xact_id`, and E11's barrier reads if E18 builds them first: `pg_stat_get_activity`,
 `pg_stat_clear_snapshot`, `pg_prepared_xact`); the contract's "Observability (E18)" made final; `docs/versioning.md`'s five lines | `metrics/counts` (the randomized events and histograms against `attempts`, B1's cases, `unknown` refused), `fold` (rounds, a late commit, a round over several ticks, REPEATABLE READ skips), `scrape` (default and heavy; B3's pinned prefix and long writer; S5's flat one-queue read), `repair` (B2: two repairs, sequential and overlapping; racing a writer and a round), `demand` (S4), plans, budget, the access matrix; `bench/gate.py`'s numbers (Part 3.1's round 2 column) | yes |
 | **2. Engine: `explain`** | the same builder, after round 1 (it reads `entered_by`, the cut's routing keys and `maintenance_lag`'s probes) | `910_explain.sql` (B4's order: deadlines and `tick`'s precedence, `entered_by` and the current attempt, pause, free slot, non-draining workers with `worker_unknown`, what's ahead); `task_detail`'s reads moved into internal helpers both share (`932`, with the CLI's owner) | `metrics/explain`: a test per reason, the 27 precedence pairs of 2.5 and Astra's journal fixtures, budget, canary, access | yes |
-| **3. Python SDK** | the Python SDK's builder | `ripresa[otel]` extra; spans in `_worker.py`, `_run.py`, `_context.py`, `_waits.py`, `_transaction.py`, started with automatic exception recording off and recording only `error.type`, `exception.type` and `ripresa.error.code` (B5); header propagation in the producer (`_app.py`, `_task.py`) with S3's drop-whole policy and its counter; batch spans for mixed queues; `message {name}`; metrics; `Lease.log`'s attributes and the `otel*` filter on every emitting logger (S1); `enable_logging(json=True)`; README sections | `sdk-python/otel` (the connected trace; B5's canary in an exception, a database error and a validator, with and without `debug_values`; S3's near-limit headers), `logs` (S1), zero cost without the package (the import graph has no `opentelemetry`) | yes |
+| **3. Python SDK** | the Python SDK's builder | `ripresa[otel]` extra; the pinned semantic-conventions release verified against its published text for every `messaging.*` name, and recorded (2.6, as already required); spans in `_worker.py`, `_run.py`, `_context.py`, `_waits.py`, `_transaction.py`, started with automatic exception recording off and recording only `error.type`, `exception.type` and `ripresa.error.code` (B5); header propagation in the producer (`_app.py`, `_task.py`) with S3's drop-whole policy and its counter; batch spans for mixed queues; `message {name}`; metrics; `Lease.log`'s attributes and the `otel*` filter on every emitting logger (S1); `enable_logging(json=True)`; README sections | `sdk-python/otel` (the connected trace; B5's canary in an exception, a database error and a validator, with and without `debug_values`; S3's near-limit headers), `logs` (S1), zero cost without the package (the import graph has no `opentelemetry`) | yes |
 | **4. CLI** | `ws/cli` | `tasks show`'s `why:` line and `--json` `explain`; `ripresa metrics [--queue] [--json]` printing `metrics()` as OpenMetrics text or a table; `doctor` reading `ripresa_metrics_unfolded`, `ripresa_metrics_exact`, the `tick` lag and suggesting `recount_metrics` | `cli/explain`, `cli/metrics`, `cli/doctor` | yes |
 | **5. Conformance** | `ws/conformance` | span reporting in the runner protocol; the cases of 2.9, B5's and S3's included | the Python runner | yes (TypeScript's runner in 1.1) |
 | **6. Bench** | the engine builder or `ws/perf` | `bench/metrics.py` (1M pending, 10M finished: the default read, `p_fresh`, the fold with its apply step, per-key cardinality to 100,000 keys); gate numbers (round 1) | the envelope run | yes |
@@ -1222,7 +1238,20 @@ envelope on the reference machine.
 with the design): enqueue 13 → 17, delayed 10 → 14, `enqueue_many` 11.13 → 16.16 a task, claim 43
 → 49, claim of 10 41.4 → 47.4 a task, complete 49 → 44, fail with a scheduled retry 46 → 41, with an
 immediate one 50 → 45, final 49 → 44, quarantine 46 → 41, release 40 → 46, sleep 46 → 52, sleep for
-0 50 → 56. The gate's baseline moves to these numbers in round 1.
+0 50 → 56. Astra's rerun (`/tmp/rv_e18b_cost.py`, same method, under the bench lock) gave the same
+numbers with the design and `main`'s complete and quarantine two higher (51, 48), so the saving on
+those calls is 5 to 7 buffers, not a fixed 5. Round 3 changes none of these: its protocols are in
+the fold and the reads. The gate's baseline moves to round 1's measured numbers.
+
+**The prototype's limits, kept in view** (Astra): the prototype (`/tmp/e18r2/`, `/tmp/e18r3/`) keeps
+no queue gauges in the queue's cut row and exports no histogram, so the scrape's full shape is
+measured first by round 1's `bench/gate.py` numbers and round 6's `bench/metrics.py`; its exact-now
+branches still filter with optional predicates (`p_queue is null or ...`), where the build writes a
+static branch, with an equality index condition, for every promised path (`metrics` one queue and
+all, default and `p_fresh`; `demand`; `metric_key_now`; the edges', latencies' and queues' reads),
+and S5's test holds each to it; and its enqueue doesn't set creation's `entered_at`, which the build
+does. Its hot-path costs are therefore indicative, and round 1's gate numbers are the acceptance
+measure.
 
 ## Part 3: measurements
 

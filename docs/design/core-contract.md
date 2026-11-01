@@ -1116,4 +1116,5 @@ metric. A failure records the exception's type (`error.type`, one `exception` ev
 `exception.type` only) and, for Ripresa's own errors, `ripresa.error.code`; never the exception's
 message or traceback, whatever `debug_values` says, which governs logs only. With OpenTelemetry
 absent it does nothing at all. Its log records carry `ripresa_task_id`,
-`ripresa_epoch`, `ripresa_worker_id` and, under a recording span, `otelTraceID` and `otelSpanID`.
+`ripresa_epoch`, `ripresa_worker_id` and, under a valid span context, recording or not, `otelTraceID`
+and `otelSpanID` (with `otelTraceSampled` false for a non-recording one), as [observability](observability.md) 2.7's S1 filter gives them.
