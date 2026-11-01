@@ -3,6 +3,7 @@
   "format": 1,
   "id": "cancel/forced-one-lease-after-request",
   "title": "a cancellation the holder never acknowledges is forced one lease after the request, though renewals continue",
+  "description": "Round 9: the holder's acknowledge_cancel is held unsent, so the engine never hears it within one lease, whatever the SDK does once the cancellation reaches it (its testing observer ends the hold at after_checkpoint then: runner-protocol.md, \"The SDK testing observer\"); one lease after the request, tick enforces it (cancel_enforced).",
   "guarantees": [
     "cancellation",
     "T5",
@@ -64,6 +65,7 @@
       "point": "after_checkpoint",
       "op": 0
     },
+    {"do": "hold_call", "runner": "A", "call": "acknowledge_cancel", "wait": false},
     {
       "do": "cancel",
       "task": "t1",
@@ -91,7 +93,8 @@
       "do": "await_state",
       "task": "t1",
       "state": "cancelled"
-    }
+    },
+    {"do": "release_call", "runner": "A"}
   ],
   "expect": {
     "t1": {
