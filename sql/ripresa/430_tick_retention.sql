@@ -107,23 +107,32 @@ begin
     limit greatest(p_room - v_history, 0) for update skip locked));
   get diagnostics v_n = row_count;
   v_history := v_history + v_n;
+  -- In the primary key's order, which wait_results_child (child_id, task_id, recorded) doesn't
+  -- give: with statistics taken before a parent recorded a child, a scan of that index for task_id
+  -- costs as little as a probe, and reads every recorded result (rule g). So does the probe below.
   delete from ripresa.wait_results as r where r.ctid = any (array(
     select r2.ctid from ripresa.wait_results as r2 where r2.task_id = any (p_ids)
+    order by r2.task_id, r2.seq, r2.idx
     limit greatest(p_room - v_history, 0) for update skip locked));
   get diagnostics v_n = row_count;
   v_history := v_history + v_n;
+  -- Each task probed by its id, its filters outside the probe (rule g): beside t.id = any (p_ids),
+  -- the state filter makes tasks_finished and tasks_expire candidates, which statistics taken
+  -- before any task finished cost as empty, and a scan of either reads every finished task.
   with gone as (
     select t.id, t.queue, t.idempotency_key, t.finished_at,
            case when v_moved and t.idempotency_key is not null
                 then coalesce((select p.expire_at from ripresa.purge_expiry as p
                                where p.task_id = t.id and p.finished_at = t.finished_at), t.expire_at)
                 else t.expire_at end as expire_at
-    from ripresa.tasks as t
-    where t.id = any (p_ids) and t.state in ('succeeded', 'failed', 'cancelled')
+    from unnest(p_ids) as k(id)
+    cross join lateral (select t.id, t.state, t.queue, t.idempotency_key, t.finished_at, t.expire_at
+                        from ripresa.tasks as t where t.id = k.id offset 0) as t
+    where t.state in ('succeeded', 'failed', 'cancelled')
       and (select 1 from ripresa.checkpoints as c where c.task_id = t.id limit 1) is null
       and (select 1 from ripresa.attempts as a where a.task_id = t.id limit 1) is null
       and (select 1 from ripresa.messages as m where m.task_id = t.id limit 1) is null
-      and (select 1 from ripresa.wait_results as r where r.task_id = t.id limit 1) is null
+      and (select 1 from ripresa.wait_results as r where r.task_id = t.id order by r.seq, r.idx limit 1) is null
       and (select 1 from ripresa.waits as w where w.task_id = t.id) is null
       and (select 1 from ripresa.leases as l where l.task_id = t.id) is null
   ), reserved as (
@@ -137,7 +146,7 @@ begin
     -- By key, never a join, which stale statistics turn into a scan of the whole index (rule g).
     delete from ripresa.purge_expiry as p where v_moved and p.task_id = any (array(select g.id from gone as g))
   )
-  delete from ripresa.tasks as t using gone where t.id = gone.id;
+  delete from ripresa.tasks as t where t.id = any (array(select g.id from gone as g));
   get diagnostics v_deleted = row_count;
   return jsonb_build_object('deleted', v_deleted, 'history', v_history);
 end $$;
@@ -298,14 +307,19 @@ begin
     v_items := array(select row(t.expire_at, t.id, null)::ripresa.tick_item from ripresa.tasks as t
                      where t.id = any (v_ids) and t.state in ('succeeded', 'failed', 'cancelled')
                      order by t.id for update skip locked);
-    delete from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = any (v_ids)
-      and ((select t.id from ripresa.tasks as t
-            where t.id = d.task_id and t.state in ('succeeded', 'failed', 'cancelled')) is null
-           or d.task_id = any (array(select i.id from unnest(v_items) as i
-                                     where i.due > p_now or i.due >= ripresa.max_ts())));
+    -- Each task and each deferral probed by its key, the filters outside the probes (rule g).
+    perform ripresa.tick_undefer(4, array(
+      select k.id from unnest(v_ids) as k(id)
+      left join lateral (select t.state from ripresa.tasks as t where t.id = k.id offset 0) as t on true
+      where t.state is null or t.state not in ('succeeded', 'failed', 'cancelled')
+         or k.id = any (array(select i.id from unnest(v_items) as i
+                              where i.due > p_now or i.due >= ripresa.max_ts()))));
     update ripresa.tick_deferrals as d set until = ripresa.add_ms_saturating(p_now, 1000)
-    where d.job = 4 and d.task_id = any (v_ids) and d.until <= p_now
-      and d.task_id <> all (array(select i.id from unnest(v_items) as i));
+    where d.ctid = any (array(
+      select x.ctid from unnest(v_ids) as k(id)
+      cross join lateral (select d.ctid, d.until from ripresa.tick_deferrals as d
+                          where d.job = 4 and d.task_id = k.id offset 0) as x
+      where x.until <= p_now and k.id <> all (array(select i.id from unnest(v_items) as i))));
     v_items := array(select i from unnest(v_items) as i where i.due <= p_now and i.due < ripresa.max_ts());
     -- Every id due counts a unit: one not taken has its deferral deleted or moved.
     v_history := (v_run.counts ->> 'history')::int;

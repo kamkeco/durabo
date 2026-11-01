@@ -20,7 +20,11 @@
 --     from the batch's ids or an index head, under tick's own planner settings (490_tick_api.sql),
 --     whatever the statistics say: a related row, or whether a row is set aside, is probed per row
 --     with a scalar subquery, which the planner never hashes, never asked with a NOT EXISTS it can
---     hash over the whole table (one under an OR, or an anti-join).
+--     hash over the whole table (one under an OR, or an anti-join). A batch's rows are probed by
+--     key from unnest() through a lateral subquery the planner can't flatten (OFFSET 0), every
+--     other filter outside the probe, then written by key, or by the row a probe found where the
+--     key has two columns (tick_undefer): beside a filter, = any (array) can read a partial index
+--     whose predicate early statistics call empty, and on 15 and 16 a job's range of deferrals.
 -- 405_tick_promote.sql is the template for new jobs.
 
 -- Finished tasks per queue, by finish time: the reads of finished tasks (930-940).
@@ -164,6 +168,26 @@ begin
   return v_n;
 end $$;
 
+-- Deletes job p_job's deferrals of p_ids, each found by its key (rule g), then by its row: asked
+-- with d.job = p_job and d.task_id = any (p_ids), 15 and 16 can read the job's whole range of the
+-- primary key and filter it by task id, as they cost = any (array) as one descent per element and
+-- statistics taken before the job deferred much make the range look small. The job's lock
+-- serializes every writer of its deferrals. Returns the rows deleted.
+create function ripresa.tick_undefer(p_job int, p_ids uuid[]) returns int
+language plpgsql
+as $$
+declare
+  v_n int;
+begin
+  delete from ripresa.tick_deferrals as d
+  where d.ctid = any (array(
+    select x.ctid from unnest(p_ids) as k(id)
+    cross join lateral (select d.ctid from ripresa.tick_deferrals as d
+                        where d.job = p_job and d.task_id = k.id offset 0) as x));
+  get diagnostics v_n = row_count;
+  return v_n;
+end $$;
+
 -- A job's deferred rows due again, at most p_limit: the rows of a halving the budget cut short
 -- first (tick_bisections), then the others, oldest first. Those of tasks gone are done with: their
 -- deferrals are deleted and they aren't returned, so a call writes at most p_limit rows whatever is
@@ -188,7 +212,7 @@ begin
   if cardinality(v_gone) = 0 then
     return v_ids;
   end if;
-  delete from ripresa.tick_deferrals as d where d.job = p_job and d.task_id = any (v_gone);
+  perform ripresa.tick_undefer(p_job, v_gone);
   return array(select k.id from unnest(v_ids) with ordinality as k(id, n) where k.id <> all (v_gone) order by k.n);
 end $$;
 

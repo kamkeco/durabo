@@ -889,11 +889,14 @@ begin
     if v_deferred and not v_alone then
       -- Deferred rows due again that no part took (gone from its work, or held) are done with: the
       -- selectors find them again while they still have work. (A) kept a row for each. Each is
-      -- probed by its key (rule g): tick_deferrals_due's range would read every due deferral.
+      -- probed by its key, then deleted by its row (rule g): tick_deferrals_due's range would read
+      -- every due deferral, and d.job = 11 and d.task_id = any (...) the job's whole range of the
+      -- primary key on 15 and 16 (tick_undefer, 400_tick.sql).
       delete from ripresa.tick_deferrals as d
-      where d.job = 11 and d.task_id = any (array(
-        select k.id from unnest(v_due) as k(id)
-        cross join lateral (select d.until from ripresa.tick_deferrals as d where d.job = 11 and d.task_id = k.id offset 0) as d
+      where d.ctid = any (array(
+        select d.ctid from unnest(v_due) as k(id)
+        cross join lateral (select d.ctid, d.until from ripresa.tick_deferrals as d
+                            where d.job = 11 and d.task_id = k.id offset 0) as d
         where d.until <= p_now));
     end if;
     exit when not v_deferred and v_frontier is null and v_queue.o_examined = 0

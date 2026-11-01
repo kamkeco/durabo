@@ -103,19 +103,26 @@ async function freezeStatistics(s: pg.Client): Promise<void> {
 }
 
 /**
- * The indexes through which tick_deferrals was searched for a task by its id: a probe of whether a
- * row is set aside reads its one key, never the job's range of tick_deferrals_due (rule g). An index
- * condition on a later key column isn't counted as rows removed, so planProblems can't see that.
+ * The indexes through which `relation` was searched by `key`, each marked "(filter)" where the key
+ * was only a filter on what the index condition read: a probe by key reads its one key from an
+ * index led by it (rule g), never tick_deferrals' range of a job, a partial index of tasks, or
+ * wait_results_child, led by another column. An index condition on a later key column isn't
+ * counted as rows removed, and a range doesn't read more than 1,000 rows on every install, so
+ * planProblems can't see either.
  */
-function deferralProbes(plans: StatementPlan[]): string[] {
+function keyProbes(plans: StatementPlan[], relation: string, key: string): string[] {
+  const named = new RegExp(`(^|[^a-z_.])${key} = `);
   const found = new Set<string>();
   const visit = (n: PlanNode): void => {
-    if (n['Relation Name'] === 'tick_deferrals' && /task_id = /.test(`${String(n['Index Cond'] ?? '')} ${String(n['Filter'] ?? '')}`)) {
-      found.add(String(n['Index Name'] ?? n['Node Type']));
+    if (n['Relation Name'] === relation) {
+      const index = String(n['Index Name'] ?? n['Node Type']);
+      if (named.test(String(n['Index Cond'] ?? ''))) found.add(index);
+      else if (named.test(String(n['Filter'] ?? ''))) found.add(`${index} (filter)`);
     }
     for (const child of n.Plans ?? []) visit(child);
   };
-  for (const p of plans) visit(p.plan);
+  // PostgreSQL's own foreign-key checks, which it plans itself, are left out.
+  for (const p of plans) if (!p.query.startsWith('SELECT 1 FROM ONLY ')) visit(p.plan);
   return [...found].sort();
 }
 
@@ -150,7 +157,8 @@ const DID: Record<string, string> = {
  * running tasks whose lease ran out, tasks past their start deadline, due scheduled tasks, waits past
  * their deadline among 2,000 that aren't, a finished parent whose children the cascade cancels,
  * queued cancellations and abandoned children, finished tasks past their expire_at with history
- * and keys, reservations run out, and 5 due schedules among 1,000 (995 of the others parked until later).
+ * and keys, reservations run out, 5 due schedules among 1,000 (995 of the others parked until later),
+ * and deferred rows due again for every job's batch of them.
  */
 async function growDue(s: pg.Client): Promise<void> {
   await tasks(s, 4, 20, { ...RUNNING, max_attempts: '3', retry: `'{"kind": "fixed", "delay_ms": 1000}'` });
@@ -194,6 +202,11 @@ async function growDue(s: pg.Client): Promise<void> {
                  union all
                  select 'q', 'gone-' || g, ${id(14, 'g')}, ${AT} - interval '9 days', ${AT} - interval '1 hour' from generate_series(1, 20) as g`);
   for (const job of [10, 11]) await defer(s, job, 1, 1, 1500, `${AT} + interval '1 hour'`);
+  // Deferred rows due again, so every job's batch of them runs: 10 of retention's candidates, 10
+  // tasks the cascade has no work for, and for every job 10 tasks gone.
+  await defer(s, 4, 8, 41, 50, `${AT} - interval '1 second'`);
+  await defer(s, 11, 1, 1501, 1510, `${AT} - interval '1 second'`);
+  for (const job of [1, 2, 3, 4, 10, 11]) await defer(s, job, 9, 1, 10, `${AT} - interval '1 second'`);
   // Schedules: 1,000, of which 5 are due, and 995 of the others parked until later.
   await s.query(`select * from ripresa_v1.put_schedule('template', '{"every_ms": 1000, "queue": "q", "task": "job"}')`);
   await s.query(
@@ -382,7 +395,9 @@ test.describe("tick's jobs plan every statement as index probes over grown table
       );
       expect(did).toEqual(Object.fromEntries(Object.keys(DID).map((job) => [job, true])));
       expect(planProblems(plans)).toEqual([]);
-      expect(deferralProbes(plans)).toEqual(['tick_deferrals_pkey']);
+      expect(keyProbes(plans, 'tick_deferrals', 'task_id')).toEqual(['tick_deferrals_pkey']);
+      expect(keyProbes(plans, 'tasks', 'id').filter((index) => !['tasks_pkey', 'tasks_running'].includes(index))).toEqual([]);
+      expect(keyProbes(plans, 'wait_results', 'task_id').filter((index) => index !== 'wait_results_pkey')).toEqual([]);
     });
   }
 
