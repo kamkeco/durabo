@@ -352,7 +352,11 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
       const worker = { ...scenario.worker, ...(isObject(a.worker ?? null) ? (toPlain(a.worker!) as object) : {}) };
       const runner = await RunnerProcess.start({
         procs, label, spec: options.runner, policy, ...(options.args ? { args: options.args } : {}),
-        start: { protocol: 1, database_url: url.toString(), worker, handlers: toPlain(obj(Object.entries(scenario.handlers))) },
+        start: {
+          protocol: 1, database_url: url.toString(), worker, handlers: toPlain(obj(Object.entries(scenario.handlers))),
+          // The unit of the SDK duration API the scenario is for: the reference runner emulates it.
+          duration_unit: scenario.durationUnit ?? options.runner.duration_unit ?? 'ms',
+        },
       });
       runners.set(label, { runner, proxy });
       events.set(label, runner.events);

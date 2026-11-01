@@ -45,6 +45,10 @@
       "items": { "type": "string" },
       "uniqueItems": true
     },
+    "duration_unit": {
+      "description": "The unit of the SDK duration API the scenario is for, when a fraction of a millisecond decides the outcome: ms (the API refuses it) or s (the API rounds it up to whole milliseconds on the wire). Played by the runners whose duration_unit (runners.json) is the same, and by the reference runner, told the unit in its start command.",
+      "enum": ["ms", "s"]
+    },
     "clock": {
       "description": "The virtual database clock at the start. Default 2030-01-01T00:00:00.000Z.",
       "$ref": "#/$defs/instant"

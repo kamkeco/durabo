@@ -48,6 +48,8 @@ export interface Scenario {
   errorTypes: string[];
   pending?: { waits_for: string; reason?: string };
   requires: string[];
+  /** The unit of the SDK duration API the scenario is for (a fraction of a millisecond), when it matters: see plays(). */
+  durationUnit?: DurationUnit;
   clock: string;
   queues: Record<string, JsonObject>;
   worker: Worker;
@@ -78,6 +80,19 @@ export interface RunnerSpec {
   known?: KnownEntry[];
   /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
   pending?: Record<string, string>;
+  /** The unit the SDK's duration API takes: `ms` (refuses a fraction) or `s` (rounds it up to whole milliseconds). */
+  duration_unit?: DurationUnit;
+}
+
+export type DurationUnit = 'ms' | 's';
+
+/**
+ * Whether a runner plays a scenario at all: a scenario written for one duration unit is played by
+ * the runners whose SDK API takes it, and by the reference runner, which emulates both (it is told
+ * the unit in its start command). Not pending for the others: it doesn't apply to their API.
+ */
+export function plays(runner: RunnerSpec, scenario: Scenario): boolean {
+  return scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit;
 }
 
 const schema = parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;
@@ -215,6 +230,7 @@ export function loadScenario(file: string): Scenario {
     errorTypes,
     ...(pending === undefined ? {} : { pending: { waits_for: str(pending.waits_for, ''), ...(typeof pending.reason === 'string' ? { reason: pending.reason } : {}) } }),
     requires: (raw.requires ?? []) as string[],
+    ...(raw.duration_unit === 'ms' || raw.duration_unit === 's' ? { durationUnit: raw.duration_unit } : {}),
     clock: str(raw.clock, '2030-01-01T00:00:00.000Z'),
     queues: (raw.queues ?? {}) as Record<string, JsonObject>,
     worker: {

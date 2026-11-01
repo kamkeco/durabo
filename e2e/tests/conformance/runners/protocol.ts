@@ -29,6 +29,8 @@ export interface StartCommand {
   database_url: string;
   worker: WorkerOptions;
   handlers: Record<string, Instruction[]>;
+  /** The unit of the SDK duration API the scenario is for (runner-protocol.md, "Commands"): the reference runner emulates it. */
+  duration_unit?: 'ms' | 's';
 }
 
 export type Command =
@@ -194,6 +196,44 @@ function encodeObject(value: Record<string, unknown>, path: string, literal: boo
 }
 
 const MAX_DURATION_MS = 3_153_600_000_000; // 100 years (contract section 4)
+
+/**
+ * The unit of the SDK duration API the reference runner plays (the start command's duration_unit):
+ * a millisecond API refuses a fraction of a millisecond; a seconds API rounds it up to whole
+ * milliseconds on the wire, as the Python SDK does (scenario-format.md, "Durations").
+ */
+let durationUnit: 'ms' | 's' = 'ms';
+
+export function setDurationUnit(unit: unknown): void {
+  durationUnit = unit === 's' ? 's' : 'ms';
+}
+
+function durationText(value: unknown): string | undefined {
+  if (typeof value === 'number') return String(value);
+  if (value === null || typeof value !== 'object') return undefined;
+  const tagged = value as Record<string, unknown>;
+  return typeof tagged.$int === 'string' ? tagged.$int : typeof tagged.$float === 'string' ? tagged.$float : undefined;
+}
+
+/** A finite, non-negative fraction of a millisecond rounded up, under a seconds API; anything else as it is. */
+function roundedUp(n: number): number {
+  return durationUnit === 's' && Number.isFinite(n) && n >= 0 && !Number.isInteger(n) ? Math.ceil(n) : n;
+}
+
+/** Enqueue options as the API of the runner's duration unit sends them: under a seconds API, each fractional `*_ms` rounded up. */
+export function optionsInUnit(options: Record<string, unknown>): Record<string, unknown> {
+  if (durationUnit !== 's') return options;
+  const up = (v: unknown): unknown => {
+    const n = Number(durationText(v));
+    return Number.isFinite(n) && n >= 0 && !Number.isInteger(n) ? Math.ceil(n) : v;
+  };
+  const out: Record<string, unknown> = { ...options };
+  if (out.delay_ms !== undefined) out.delay_ms = up(out.delay_ms);
+  if (out.deadlines !== null && typeof out.deadlines === 'object' && !Array.isArray(out.deadlines)) {
+    out.deadlines = Object.fromEntries(Object.entries(out.deadlines as Record<string, unknown>).map(([k, v]) => [k, k.endsWith('_ms') ? up(v) : v]));
+  }
+  return out;
+}
 const MIN_INSTANT = Date.parse('1970-01-01T00:00:00Z');
 const MAX_INSTANT = Date.parse('9999-12-31T00:00:00Z');
 
@@ -202,13 +242,8 @@ const MAX_INSTANT = Date.parse('9999-12-31T00:00:00Z');
  * before the operation takes a sequence number: an integer from 0 to 100 years.
  */
 export function durationMs(value: unknown, path: string): number {
-  let text: string | undefined;
-  if (typeof value === 'number') text = String(value);
-  else if (value !== null && typeof value === 'object') {
-    const tagged = value as Record<string, unknown>;
-    text = typeof tagged.$int === 'string' ? tagged.$int : typeof tagged.$float === 'string' ? tagged.$float : undefined;
-  }
-  const n = Number(text);
+  const text = durationText(value);
+  const n = roundedUp(Number(text));
   if (text === undefined || !Number.isInteger(n) || n < 0 || n > MAX_DURATION_MS) {
     throw new ValueProfileError(`${path}: must be an integer from 0 to ${MAX_DURATION_MS}, not ${text ?? 'that'}`);
   }

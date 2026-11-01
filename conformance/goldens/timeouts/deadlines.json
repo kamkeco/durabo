@@ -79,11 +79,6 @@
       "state": "never enqueued",
       "producer_calls": [],
       "worker_calls": []
-    },
-    "t-run-fraction": {
-      "state": "never enqueued",
-      "producer_calls": [],
-      "worker_calls": []
     }
   }
 }

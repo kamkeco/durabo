@@ -11,8 +11,8 @@ import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
 import {
-  type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, operationName, PROTOCOL,
-  Protocol, type StartCommand, ValueProfileError, type WorkerOptions,
+  type Command, durationMs, encodeTagged, type HandlerOutcome, instant, type Instruction, type KillPoint, operationName, optionsInUnit, PROTOCOL,
+  Protocol, setDurationUnit, type StartCommand, ValueProfileError, type WorkerOptions,
 } from '../protocol.ts';
 
 const SUPPORTS = ['step', 'group', 'sleep', 'complete', 'fail', 'block', 'keep_going', 'transaction', 'spawn', 'send', 'receive', 'wait', 'continue_as_new'];
@@ -366,6 +366,7 @@ export class SqlRunner {
     if (command.protocol !== PROTOCOL) throw new Error(`runner protocol ${PROTOCOL}, suite sent ${command.protocol}`);
     this.options = command.worker;
     this.handlers = command.handlers;
+    setDurationUnit(command.duration_unit); // the SDK API unit the scenario is for: a fraction refused (ms) or rounded up (s)
     // Step 5: every connection gets a statement timeout well under lease_ms / 3.
     const timeout = Math.max(500, Math.floor(this.options.lease_ms / 4));
     const config = { connectionString: command.database_url, statement_timeout: timeout, keepAlive: true };
@@ -390,7 +391,7 @@ export class SqlRunner {
   async enqueue(command: Extract<Command, { type: 'enqueue' }>): Promise<void> {
     try {
       const payload = encodeTagged(command.payload ?? null, 'payload') ?? 'null';
-      const options = encodeTagged(command.options ?? {}, 'options') ?? '{}';
+      const options = encodeTagged(optionsInUnit(command.options ?? {}), 'options') ?? '{}';
       const send = async (client: pg.Pool | pg.PoolClient): Promise<Array<{ task_id: string; created: boolean }>> => (await client.query<{ task_id: string; created: boolean }>(
         'select task_id, created from ripresa_v1.enqueue($1, $2, $3::jsonb, $4::jsonb)', [command.queue, command.task, payload, options])).rows;
       const rows = command.transaction === undefined ? await send(this.pool) : await this.inCallerTransaction(command.transaction, send);
@@ -1181,7 +1182,7 @@ export class SqlRunner {
       let args: unknown[];
       if (kind === 'spawn') {
         sql = 'select status, json_build_object(\'task_id\', child_id, \'created\', created)::text as value from ripresa_v1.spawn($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)';
-        args = [seq, name, ins.task, encodeTagged(ins.payload ?? null, 'payload') ?? 'null', encodeTagged(ins.options ?? {}, 'options') ?? '{}'];
+        args = [seq, name, ins.task, encodeTagged(ins.payload ?? null, 'payload') ?? 'null', encodeTagged(optionsInUnit((ins.options ?? {}) as Record<string, unknown>), 'options') ?? '{}'];
       } else if (kind === 'send') {
         const to = ins.to === 'parent' ? { task_id: o.parent } : isRecord(ins.to) && 'child' in ins.to ? { task_id: child(ins.to.child) } : ins.to;
         sql = 'select status, value::text as value from ripresa_v1.send($1, $2, $3, $4, $5, $6::jsonb, $7, $8::jsonb)';

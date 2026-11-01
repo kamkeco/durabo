@@ -29,6 +29,23 @@ test("conformance: the SQL runner reads RP003's bound from CONSTRAINT only, and 
   expect(problems).toMatch(/runner A refused op 2 of t1 attempt 1 at the null bound, not children/);
 });
 
+// Round 9, item 4: a fraction of a millisecond is refused by a millisecond API and rounded up by a
+// seconds API. The reference runner emulates the unit its start command names, so each of the pair
+// fails under the other unit: the scenarios tell the two APIs apart.
+for (const [id, other, reads] of [
+  ['timeouts/fractional-milliseconds', 's', /enqueue t-fraction: expected a value_profile rejection, got \{"event":"enqueued"/],
+  ['timeouts/fractional-milliseconds-rounded-up', 'ms', /enqueue t-run-fraction: \{"event":"rejected","id":\d+,"error":"value_profile"/],
+] as const) {
+  test(`conformance: ${id} fails a runner whose duration API takes ${other === 's' ? 'seconds' : 'milliseconds'} (round 9, item 4)`, { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
+    const scenario = loadScenarios().find((s) => s.id === id)!;
+    expect(scenario.durationUnit).toBe(other === 's' ? 'ms' : 's');
+    const runner = loadRunners().find((r) => r.reference)!;
+    expect((await play(scenario, { db, procs, network, clock }, { runner })).problems).toEqual([]);
+    const problems = (await play({ ...scenario, durationUnit: other }, { db, procs, network, clock }, { runner })).problems.join('\n\n');
+    expect(problems).toMatch(reads);
+  });
+}
+
 test("conformance: the SQL runner reads RP003's messages bound from CONSTRAINT only, for a durable send and the producer's", { timeout: 150_000 }, async ({ db, procs, network, clock }) => {
   // The messages bound: a durable send, then the producer's send through the runner (rule 12).
   const problems = await playWithUnnamedBound('waits/messages-bound', { db, procs, network, clock });

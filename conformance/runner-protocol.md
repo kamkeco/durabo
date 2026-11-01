@@ -13,7 +13,7 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 
 | Command | Fields | Answer |
 |---|---|---|
-| `start` | `protocol` (1), `database_url`, `worker`, `handlers` | `ready`, or `fatal` and exit |
+| `start` | `protocol` (1), `database_url`, `worker`, `handlers`, `duration_unit` | `ready`, or `fatal` and exit |
 | `enqueue` | `id`, `queue`, `task`, `payload`, `options`, `transaction` | `enqueued` or `rejected`, with the same `id` |
 | `cancel` | `id`, `task_id` | `cancel_result` with the same `id` |
 | `send` | `id`, `target`, `topic`, `payload` | `sent` or `rejected`, with the same `id` |
@@ -30,7 +30,7 @@ How the conformance suite drives a runner: a process that maps scenarios onto on
 | `poll_ms` | how long to wait after a claim found nothing; keep it short |
 | `shutdown_grace_ms` | on `stop`, how long running handlers get before their tasks are released |
 
-`handlers` maps each task name to its instruction list (scenario-format.md, "Handlers"). Answer `{"event": "ready", "runner": "<name>", "protocol": 1, "supports": ["step", "sleep", ...]}` once the worker is polling. `supports` lists the instruction kinds the runner maps; the suite fails a scenario that uses one the runner doesn't.
+`handlers` maps each task name to its instruction list (scenario-format.md, "Handlers"). `duration_unit` (`ms` or `s`) is the unit of the SDK duration API the scenario is written for (scenario-format.md, "Durations"): an SDK runner plays only scenarios of the unit its `runners.json` entry declares, and may ignore the field; the reference runner, which has no SDK, emulates it (a fraction of a millisecond refused under `ms`, rounded up to whole milliseconds under `s`). Answer `{"event": "ready", "runner": "<name>", "protocol": 1, "supports": ["step", "sleep", ...]}` once the worker is polling. `supports` lists the instruction kinds the runner maps; the suite fails a scenario that uses one the runner doesn't.
 
 **`enqueue`** goes through the SDK's producer API. `payload` and `options` are in the tagged value encoding (scenario-format.md, "Values"); option names are the contract's (`delay_ms`, `run_at`, `priority`, `max_attempts`, `retry`, `idempotency_key`, `headers`, `deadlines`), each mapped to the SDK's own way of saying it. Answer `{"event": "enqueued", "id", "task_id", "created"}`, or `{"event": "rejected", "id", "error": "value_profile", "message"}` when the SDK or the engine refused the value (SQLSTATE class 22, or the SDK's own value-profile error).
 

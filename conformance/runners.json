@@ -4,13 +4,15 @@
       "name": "sql",
       "description": "The SQL reference runner: a worker calling the ripresa_v1 functions directly, with no SDK",
       "command": ["node", "e2e/tests/conformance/runners/sql/main.ts"],
-      "reference": true
+      "reference": true,
+      "duration_unit": "ms"
     },
     {
       "name": "typescript",
       "description": "The TypeScript SDK's runner: the scenarios on the SDK's public API, a worker of sdk/typescript",
       "command": ["node", "e2e/workers/typescript/conformance.ts"],
       "reference": false,
+      "duration_unit": "ms",
       "requires": "sdk/typescript/node_modules/pg/package.json",
       "sdk": "sdk/typescript/package.json",
       "pending": {
@@ -102,6 +104,7 @@
       "description": "The Python SDK's runner: the scenarios on the SDK's public API, a worker of sdk/python (Python 1.0's release gate)",
       "command": ["python", "e2e/workers/python/conformance.py"],
       "reference": false,
+      "duration_unit": "s",
       "sdk": "sdk/python/pyproject.toml",
       "known": [
         {
@@ -162,7 +165,7 @@
       "pending": {
         "timeouts/at-their-time": "the Python SDK has no deadlines enqueue option (contract section 5, enqueue's options): EnqueueOptions lacks it",
         "timeouts/deadlines": "the Python SDK has no deadlines enqueue option (contract section 5, enqueue's options): EnqueueOptions lacks it",
-        "timeouts/fractional-milliseconds": "decision needed: the Python SDK's duration API takes seconds and rounds a fraction of a millisecond up, as STATUS allows an API in other units, where this scenario expects a millisecond API's refusal",
+        "timeouts/fractional-milliseconds-rounded-up": "the Python SDK has no deadlines enqueue option (contract section 5, enqueue's options): EnqueueOptions lacks it (t-run-fraction)",
         "fencing/keeps-going-with-e06-calls": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",
         "waits/cancel-cascade-from-waiting-parent": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",
         "waits/children-all-with-failure": "E06: main's Python SDK has no spawn, send, receive, child wait or continue_as_new (nor a producer send) until Python round 10 (ws/python-r5) merges",

@@ -10,7 +10,7 @@ import { goldenPath } from './harness/golden.ts';
 import { canonical, isObject, type Json, Num, parseJson } from './harness/json.ts';
 import { entryProblems } from './harness/known.ts';
 import { scenarioValues, SECRET_DIGITS } from './harness/logs.ts';
-import { CONFORMANCE, loadRunners, loadScenarios, ROOT, type Scenario, validate } from './harness/scenario.ts';
+import { CONFORMANCE, loadRunners, loadScenarios, plays, ROOT, type Scenario, validate } from './harness/scenario.ts';
 import { SDK_ERROR_TYPES, SECRET_MARKER } from './harness/trace.ts';
 
 /**
@@ -208,7 +208,10 @@ test("conformance: an SDK runner's known discrepancies and pending scenarios nam
       const s = byId.get(id);
       if (s === undefined) problems.push(`runners.json: ${runner.name} lists ${id}, but there is no such scenario`);
       else if (s.pending !== undefined) problems.push(`runners.json: ${runner.name} lists ${id}, which is pending for every runner (${s.pending.waits_for})`);
+      else if (!plays(runner, s)) problems.push(`runners.json: ${runner.name} lists ${id}, which is for a ${String(s.durationUnit)} API, and it doesn't play it (its duration_unit is ${runner.duration_unit ?? 'ms'})`);
     }
+    // Round 9, item 4: every runner declares the unit its SDK's duration API takes.
+    if (runner.duration_unit !== 'ms' && runner.duration_unit !== 's') problems.push(`runners.json: ${runner.name} declares no duration_unit (ms or s)`);
     // Each known entry is structural (harness/known.ts; review B2): one task, the paths it differs at, both values.
     for (const k of runner.known ?? []) problems.push(...entryProblems(k).map((p) => `runners.json: ${runner.name}'s known ${p}`));
     for (const id of Object.keys(runner.pending ?? {})) if ((runner.known ?? []).some((k) => k.scenario === id)) problems.push(`runners.json: ${runner.name} lists ${id} as both known and pending`);
