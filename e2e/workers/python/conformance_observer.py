@@ -1,7 +1,8 @@
 """Kill points and handler_done for the Python SDK's conformance runner (conformance.py), seen from
 outside the SDK. The protocol wants them from an observer the SDK offers for testing
-(conformance/runner-protocol.md, "The SDK testing observer"), which the Python SDK doesn't have yet.
-Until it does, this stands in for it, in the runner's process only, never in the SDK's files:
+(conformance/runner-protocol.md, "The SDK testing observer"): an SDK with ``ripresa.testing``'s
+``boundary()`` gets conformance_boundary.py instead. Until ``main``'s SDK has it, this stands in for
+it, in the runner's process only, never in the SDK's files:
 
 - at psycopg's level, where every engine call of the worker's main path passes: ``AsyncCursor.execute``
   of the SDK's own connections. It sees each ``ripresa_v1`` call with its arguments and its answer
@@ -61,6 +62,7 @@ class AttemptState:
     ending: str | None = None  # the outcome an answer gave the attempt
     done: bool = False
     doubt: set[int] = field(default_factory=set)  # transactional checkpoints whose COMMIT got no answer, by seq
+    continuing: bool = False  # the handler called continue_as_new (the SDK's attempt_ended says completed)
 
 
 def _status(rows: list[dict[str, Any]]) -> str:

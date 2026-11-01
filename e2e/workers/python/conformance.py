@@ -2,8 +2,9 @@
 it): the suite's commands mapped onto the SDK's public API. The producer side uses the App
 (``Task.enqueue``, with a caller's own connection for a transaction; ``app.cancel``); the worker is
 ``app.worker()`` with the start command's options; each task's handler runs its instruction list
-through the Context (conformance_handlers.py). Kill points and handler_done come from
-conformance_observer.py until the SDK has its testing observer (``boundary()``).
+through the Context (conformance_handlers.py). Kill points and handler_done come from the SDK's
+testing observer, ``ripresa.testing``'s ``boundary()``, when it has one (conformance_boundary.py),
+and from the stand-in otherwise (conformance_observer.py).
 
     python e2e/workers/python/conformance.py            (the suite starts it, from the repository root)
     python e2e/workers/python/conformance.py <defect>   (broken-runners.e2e.ts: the SDK misconfigured, CONFIG_DEFECTS)
@@ -39,7 +40,15 @@ from ripresa import ValueProfileError
 
 import conformance_errors
 import conformance_handlers as handlers
+from conformance_boundary import Boundary
 from conformance_observer import AttemptState, Observer
+
+try:  # the SDK's testing observer (Python round 12): the runner then needs no stand-in
+    import ripresa.testing
+
+    HAS_BOUNDARY = True
+except ImportError:
+    HAS_BOUNDARY = False
 
 PROTOCOL = 1
 SUPPORTS = [
@@ -141,7 +150,7 @@ def plain(value: Any, seen: set[int] | None = None) -> Any:
 
 
 protocol = Protocol()
-observer = Observer(protocol.emit, protocol.kill_point)
+observer: Boundary | Observer = (Boundary if HAS_BOUNDARY else Observer)(protocol.emit, protocol.kill_point)
 payloads: dict[str, Any] = {}  # each started task's payload: only the leaky-logger defect reads it
 
 
@@ -190,7 +199,11 @@ def runtime() -> handlers.Runtime:
         if defect == "leaky-logger":
             payloads[task_id] = payload
 
-    return handlers.Runtime(protocol.emit, kill_point, attempt, started)
+    def spawned(child_id: str, parent_id: str) -> None:
+        if isinstance(observer, Boundary):
+            observer.spawned(child_id, parent_id)
+
+    return handlers.Runtime(protocol.emit, kill_point, attempt, started, spawned)
 
 
 class Runner:
@@ -227,6 +240,8 @@ class Runner:
             "handle_signals": False, "wake_ups": False,
         }  # fmt: skip
         settings.update(CONFIG_DEFECTS.get(defect or "", {}))
+        if isinstance(observer, Boundary):
+            settings["boundary"] = observer
         self.worker = self.app.worker(**settings)
         self.running = asyncio.ensure_future(self.worker.run())
         self.running.add_done_callback(self._ended)

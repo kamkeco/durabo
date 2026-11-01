@@ -111,6 +111,10 @@ def enqueue_options(options: Any) -> dict[str, Any]:
             out["retry"] = retry_policy(value)
         elif key in ("priority", "max_attempts", "idempotency_key", "headers", "queue"):
             out[key] = native(value)
+        elif key == "deadlines" and hasattr(ripresa, "Deadlines"):
+            # The SDK's Deadlines (Python round 12, 799512b): each *_ms member a duration, a null one absent.
+            members = {k.removesuffix("_ms"): milliseconds(v) for k, v in native(value).items() if v is not None}
+            out["deadlines"] = ripresa.Deadlines(**members)  # type: ignore[attr-defined]
         else:
             raise conformance_errors.Unsupported(f"the Python SDK has no enqueue option {key}")
     return out
@@ -155,11 +159,13 @@ class Runtime:
     def __init__(
         self, emit: Emit, kill_point: Callable[..., Awaitable[None]], attempt: Callable[[str], Any],
         started: Callable[[str, Any], None] = lambda task_id, payload: None,
+        spawned: Callable[[str, str], None] = lambda child_id, parent_id: None,
     ) -> None:  # fmt: skip
         self.emit = emit
         self.kill_point = kill_point
         self.attempt = attempt
         self.started = started
+        self.spawned = spawned  # a child this handler spawned, and its parent: boundary() names no parent
 
 
 def applies(ins: dict[str, Any], ctx: ripresa.Context) -> bool:
@@ -383,6 +389,7 @@ async def e06(
     kind, task_id, attempt = ins["op"], str(ctx.task_id), ctx.epoch
     rejected = ins.get("rejected") is not None
     if kind == "continue_as_new":
+        state.continuing = True  # the SDK's attempt_ended calls a continued attempt completed
         await ctx.continue_as_new(
             native(ins.get("payload")), **({"delay": milliseconds(ins["delay_ms"])} if "delay_ms" in ins else {})
         )
@@ -397,6 +404,7 @@ async def e06(
                 str(ins["task"]), native(ins.get("payload")), **named, **enqueue_options(ins.get("options"))
             )
             children[name] = child
+            rt.spawned(str(child.task_id), task_id)
             values[name] = {"task_id": str(child.task_id), "created": child.created}
         elif kind == "send":
             to = ins["to"]
