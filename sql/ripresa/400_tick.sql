@@ -23,8 +23,10 @@
 --     hash over the whole table (one under an OR, or an anti-join). A batch's rows are probed by
 --     key from unnest() through a lateral subquery the planner can't flatten (OFFSET 0), every
 --     other filter outside the probe, then written by key, or by the row a probe found where the
---     key has two columns (tick_undefer): beside a filter, = any (array) can read a partial index
---     whose predicate early statistics call empty, and on 15 and 16 a job's range of deferrals.
+--     key has two columns (tick_undefer); a statement that writes the rows it reads takes them by
+--     key = any (array), every other filter in a scalar subquery (promote_rows). Beside a filter
+--     the planner can match against a partial index's predicate, = any (array) can read that
+--     index, which early statistics call empty, and on 15 and 16 a job's range of deferrals.
 -- 405_tick_promote.sql is the template for new jobs.
 
 -- Finished tasks per queue, by finish time: the reads of finished tasks (930-940).

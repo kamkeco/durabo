@@ -6,10 +6,11 @@
 -- planned them all again on every call, and an idle tick paid for that planning.
 
 -- promote's set-based statement for one slice of a batch. A row's outcome never depends on the
--- other rows of the slice, so halving finds a bad row. Each task probed by its id, its filters
--- outside the probe, then written by id (rule g): beside t.id = any (p_ids), the filters make
--- tasks_scheduled and tasks_listed candidates, which statistics taken before any task was
--- scheduled cost as empty, and a scan of either reads every scheduled task.
+-- other rows of the slice, so halving finds a bad row. Each task read by its id, its filters in a
+-- scalar subquery (rule g): beside t.id = any (p_ids), filters the planner can match against the
+-- predicates of tasks_scheduled and tasks_listed make those indexes candidates, which statistics
+-- taken before any task was scheduled cost as empty, and a scan of either reads every scheduled
+-- task. A probe of each id before the write (retention_rows) would read every row twice.
 create function ripresa.promote_rows(p_ids uuid[], p_now timestamptz) returns int
 language plpgsql
 as $$
@@ -17,10 +18,7 @@ declare
   v_n int;
 begin
   update ripresa.tasks as t set state = 'ready'
-  where t.id = any (array(
-    select k.id from unnest(p_ids) as k(id)
-    cross join lateral (select t.state, t.run_at from ripresa.tasks as t where t.id = k.id offset 0) as t
-    where t.state = 'scheduled' and t.run_at <= p_now));
+  where t.id = any (p_ids) and (select t.state = 'scheduled' and t.run_at <= p_now);
   get diagnostics v_n = row_count;
   return v_n;
 end $$;
