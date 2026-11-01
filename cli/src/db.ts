@@ -234,9 +234,14 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
       'write it as postgresql://user:password@host:5432/database');
   }
   // What node-postgres can't resolve as libpq does, set here (params.ts): the options, from the
-  // URL's last `options` (even empty), else PGOPTIONS, sent at connect with the CLI's own after
-  // them, so those win; the URL's dbname over its path.
-  const params = (client as unknown as { connectionParameters: { options?: string; database?: string; user?: string } }).connectionParameters;
+  // URL's last `options` (an empty one is none), else PGOPTIONS, sent at connect with the CLI's own
+  // after them, so those win; the URL's dbname over its path; application_name, from the URL, else
+  // PGAPPNAME, else the CLI's own name, its fallback as psql's is (an empty one sends none, the
+  // fallback included, as in libpq: CLI Astra review 3, B4).
+  const params = (client as unknown as { connectionParameters: { options?: string; database?: string; user?: string; application_name?: string; fallback_application_name?: string | undefined } }).connectionParameters;
+  const app = conn.get('application_name');
+  params.application_name = app === undefined ? options.applicationName ?? 'ripresa-cli' : app.value;
+  params.fallback_application_name = undefined;
   const own = conn.get('options')?.value;
   params.options = `${own ? `${own} ` : ''}${READ_COMMITTED} ${CLIENT_ENCODING}`;
   const dbname = conn.query.get('dbname');
@@ -250,8 +255,12 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
   client.on('error', () => undefined);
   // No password of its own (the URL's, or PGPASSWORD): the password file, read by pgpass.ts, which
   // reports its problems through the CLI's output, rather than by node-postgres's pgpass module.
+  // An empty password parameter is libpq's none, so the file's, PGPASSWORD and the URL's user
+  // information unread; an empty passfile parameter libpq's default file, PGPASSFILE unread (B4).
   const auth = client as unknown as { password: unknown };
-  if (auth.password === null || auth.password === undefined) auth.password = (params: PassFileQuery) => passwordFromFile(params);
+  const noPassword = conn.query.get('password') === '';
+  const fileEnv: NodeJS.ProcessEnv = { ...process.env, ...(noPassword ? { PGPASSWORD: undefined } : {}), ...(conn.query.get('passfile') === '' ? { PGPASSFILE: undefined } : {}) };
+  if (noPassword || auth.password === null || auth.password === undefined) auth.password = (params: PassFileQuery) => passwordFromFile(params, fileEnv);
   const host = String(client.host ?? 'localhost');
   const where = host.startsWith('/') ? `socket ${host}/.s.PGSQL.${client.port}` : `${host}:${client.port}`;
   const target: Target = {

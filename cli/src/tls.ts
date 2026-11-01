@@ -96,7 +96,10 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   }
   if (mode === 'disable') return { mode, modeSource, attempts: [false], verify: 'none', roots: 'none', revocation: 'none', options: {}, channelBinding, bindingSource };
 
-  // The root certificates: system's, a file given, or ~/.postgresql/root.crt when it exists.
+  // The root certificates: system's, a file given, or ~/.postgresql/root.crt when it exists. An
+  // empty sslrootcert is that default, as in libpq, even after a file and over PGSSLROOTCERT: an
+  // empty value is never a file name (params.ts; CLI Astra review 3, B4), nor are sslcrl's, sslcert's
+  // and sslkey's.
   const rootPath = rootGiven !== undefined && !system ? rootGiven.value : join(home, '.postgresql', 'root.crt');
   let ca: string | undefined;
   if (!system && present(rootPath)) ca = read(rootPath, 'root certificate file', rootGiven?.from ?? 'the default');
@@ -106,13 +109,12 @@ export function tlsSettings(params: ConnParams, home: string = homedir()): Tls {
   }
   const verify = mode === 'verify-full' ? 'full' : ca !== undefined ? 'ca' : 'none';
   // Revocation as libpq's (fe-secure-openssl.c): only with a root certificate file, never with
-  // sslrootcert=system or without one: sslcrl (an empty one counts as not given), else
+  // sslrootcert=system or without one: sslcrl (an empty one is the default, as in libpq), else
   // ~/.postgresql/root.crl. A file that doesn't exist is no revocation check, as in libpq (a
   // warning when sslcrl named it). One that exists is checked for the whole chain, each certificate
   // against its issuer's list: node's crl sets OpenSSL's CRL_CHECK and CRL_CHECK_ALL, as libpq
   // does. One that isn't a PEM revocation list is refused, where libpq would check nothing.
-  const crlGiven = get('sslcrl');
-  const crlNamed = crlGiven !== undefined && crlGiven.value !== '' ? crlGiven : undefined;
+  const crlNamed = get('sslcrl');
   let crl: string | undefined;
   let revocation = 'none';
   if (ca !== undefined) {

@@ -23,19 +23,41 @@ as libpq reads it: each parameter one `key=value` pair (a pair without `=` or wi
 refused), `%XX` decoded and `+` kept as a `+` (write a space as `%20`), `ssl=true` read as
 `sslmode=require`, and the **last** occurrence of a repeated parameter wins. A parameter in the URL
 wins over its variable, and the variable over the default. node-postgres gets a URL with only the
-parameters it resolves as libpq does (`host`, `port`, `user`, `password`, `application_name`,
-`fallback_application_name`), each once, at its last value; the CLI applies the others itself:
-the TLS settings below, `options` (the URL's, even empty, else `PGOPTIONS`), `dbname` (over the
-URL's path), `connect_timeout` (else `PGCONNECT_TIMEOUT`; whole seconds, at least 2, 0 or less for no
-limit; 10 s when neither is given) and `client_encoding` (else `PGCLIENTENCODING`; `UTF8` only,
-which the CLI always asks for: node-postgres decodes text as UTF-8). A parameter libpq doesn't know
+parameters it resolves as libpq does (`host`, `port`, `user`, `password`), each once, at its last
+value; the CLI applies the others itself: the TLS settings below, `options` (else `PGOPTIONS`),
+`dbname` (over the URL's path), `application_name` (else `PGAPPNAME`, else the command's own name,
+`ripresa-cli` or `ripresa-migrate`, which is the CLI's fallback as `psql` is psql's, so the URL's
+`fallback_application_name` has no effect, as in psql), `connect_timeout` (else
+`PGCONNECT_TIMEOUT`; whole seconds, at least 2, 0 or less for no limit; 10 s when neither is given)
+and `client_encoding` (else `PGCLIENTENCODING`; `UTF8` only, which the CLI always asks for:
+node-postgres decodes text as UTF-8).
+
+**An empty value means what it means to libpq** (CLI Astra review 3, B4). It is given: an empty
+parameter in the URL hides its variable, and an empty variable counts as set. libpq then reads most
+empty values as the default: an empty `sslrootcert`, `sslcrl`, `sslcert` or `sslkey` is
+`~/.postgresql/root.crt`, `root.crl`, `postgresql.crt` or `postgresql.key` (never a file name, so
+`sslmode=require&sslrootcert=` checks the server against `~/.postgresql/root.crt` when it exists,
+as psql does, even after another `sslrootcert` or over `PGSSLROOTCERT`); an empty `host`, `port` or
+`user` is the CLI's default (below), the URL's own and the variable unread; an empty `password` is
+none, so the password file's, the URL's own and `PGPASSWORD` unread; an empty `passfile` is
+`~/.pgpass`, `PGPASSFILE` unread; an empty `options` or `client_encoding` is none, and an empty
+`application_name` sends none at all; an empty `hostaddr`, `sslcrldir`, `sslpassword`,
+`replication`, `requirepeer`, `gssdelegation`, `ssl_max_protocol_version`, `sslkeylogfile` or OAuth
+setting is the default. libpq refuses an empty `sslmode`, `channel_binding`, `connect_timeout`,
+`gssencmode`, `sslnegotiation`, `sslcertmode`, `target_session_attrs`, `load_balance_hosts`,
+`service`, `keepalives` setting, `tcp_user_timeout`, protocol version or SCRAM key, and so does the
+CLI (exit 2). An empty `sslsni`, `sslcompression`, `ssl_min_protocol_version` or `require_auth`
+means something of its own (no SNI, compression allowed, no minimum, no method allowed), which the
+CLI doesn't implement: refused, exit 2.
+
+A parameter libpq doesn't know
 (`statement_timeout`, node-postgres's `ssl=1`, ...) is refused with exit 2, as libpq refuses it, and
 so is one of libpq's the CLI doesn't implement, unless at the value that is what it does anyway:
 `hostaddr`, `passfile` (use `PGPASSFILE`), `service`, `keepalives` (`1`), `keepalives_idle`,
 `keepalives_interval`, `keepalives_count`, `tcp_user_timeout`, `replication` (false),
 `target_session_attrs` (`any`), `load_balance_hosts` (`disable`), `min_protocol_version` (`3.0`),
-`max_protocol_version`, `gssdelegation` (`0`), the SCRAM keys and the OAuth settings, an empty
-`host`, `port`, `user` or `password`, several hosts, or their variables; `PGDATESTYLE`, `PGTZ` and
+`max_protocol_version`, `gssdelegation` (`0`), the SCRAM keys and the OAuth settings, several
+hosts, or their variables; `PGDATESTYLE`, `PGTZ` and
 `PGGEQO`, which libpq sends as session settings, are refused too. `krbsrvname` and `gsslib` are
 accepted without effect: the CLI doesn't implement GSSAPI, so a server that asks for it fails the
 connection. node-postgres's own variables, which libpq ignores (`PGBINARY`, `PGCLIENT_ENCODING`,
@@ -75,7 +97,7 @@ Unix-domain socket never uses TLS.
 
 **Revocation lists, as libpq checks them** (slice 5). When the server's certificate is checked
 against a root certificate file, it is also checked against the revocation list `sslcrl` names
-(else `PGSSLCRL`; an empty value counts as none), else `~/.postgresql/root.crl`: PEM, one list or
+(else `PGSSLCRL`; an empty value is this default), else `~/.postgresql/root.crl`: PEM, one list or
 more. As in libpq, once a list is given every certificate of the server's chain is checked, each
 against its issuer's list (OpenSSL's `CRL_CHECK_ALL`), so the file must hold a current list from
 each CA of the chain, its root included. A revoked certificate exits 3 naming the list and where it

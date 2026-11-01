@@ -156,7 +156,11 @@ test('a TLS setting or value the CLI doesn\'t implement is refused before connec
       ['', { PGHOSTADDR: '127.0.0.1' }, "PGHOSTADDR: hostaddr=127.0.0.1 isn't implemented by the CLI"],
       ['?keepalives=0', {}, "keepalives in --url: keepalives=0 isn't implemented by the CLI (it accepts 1)"],
       ['?client_encoding=LATIN1', {}, "client_encoding=LATIN1 isn't implemented by the CLI (it accepts UTF8)"],
-      ['?user=', {}, 'user in --url is empty, which libpq reads as given and node-postgres as missing'],
+      // CLI Astra review 3, B4: an empty value libpq refuses is refused (tls-empty.e2e.ts compares each with psql).
+      ['?sslmode=', {}, 'sslmode in --url: sslmode is empty, which libpq refuses too'],
+      ['', { PGSSLMODE: '' }, 'PGSSLMODE: sslmode is empty, which libpq refuses too'],
+      ['?keepalives=', {}, 'keepalives in --url: keepalives is empty, which libpq refuses too'],
+      ['?sslsni=', {}, "sslsni in --url: sslsni= isn't implemented by the CLI (it accepts 1)"],
       ['?host=a,b', {}, 'several hosts or ports'],
       ['?connect_timeout=soon', {}, "connect_timeout in --url: connect_timeout=soon isn't an integer number of seconds"],
       ['', { PGTZ: 'UTC' }, "PGTZ is set: libpq sends it as a session setting, which the CLI doesn't"],
@@ -171,7 +175,8 @@ test('a TLS setting or value the CLI doesn\'t implement is refused before connec
       });
     }
     // libpq's defaults, spelled out, are what the CLI does: they pass, and the run goes on to connect.
-    const accepted = await cli(procs, null, ['version', '--json'], { url: `${base}?sslnegotiation=postgres&gssencmode=disable&channel_binding=prefer&sslsni=1&sslmode=disable&connect_timeout=5&client_encoding=utf-8&target_session_attrs=any&krbsrvname=postgres`, env: { HOME: dir } });
+    // So are the empty values libpq reads as not given (B4).
+    const accepted = await cli(procs, null, ['version', '--json'], { url: `${base}?sslnegotiation=postgres&gssencmode=disable&channel_binding=prefer&sslsni=1&sslmode=disable&connect_timeout=5&client_encoding=utf-8&target_session_attrs=any&krbsrvname=postgres&hostaddr=&replication=&sslcrldir=&requirepeer=&gssdelegation=&client_encoding=`, env: { HOME: dir, PGSSLKEY: '', PGHOSTADDR: '' } });
     expect({ code: accepted.code, kind: (JSON.parse(accepted.stderr) as { error: { kind: string } }).error.kind }).toEqual({ code: 3, kind: 'connection' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
