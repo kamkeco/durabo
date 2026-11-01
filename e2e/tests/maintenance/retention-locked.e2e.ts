@@ -2,7 +2,8 @@
 // rule c and Retention). A task can finish again after retention read it as expired: resumed, then
 // cancelled or completed, with the expire_at its queue's retention gives it then. Neither a row the
 // job set aside earlier, nor a candidate whose version changed between the sweep's read and its
-// lock, may be deleted on the expire_at the task no longer has.
+// lock, may be deleted on the expire_at the task no longer has. Nor may one whose new expire_at is
+// ripresa.max_ts(), the value that never passes (contract section 4), when the clock reaches it.
 //
 // The race is forced inside the sweep: the test database's own copy of tick_retention waits at a
 // gate (an advisory-lock barrier) in the statement that locks the candidates, after its snapshot and
@@ -21,6 +22,9 @@ const CAPS = [
 const WEEK = 7 * 24 * 3600 * 1000;
 const TICK_SQL = 'select * from ripresa_v1.tick(null, 60000)';
 const weekAfter = (at: string) => new Date(Date.parse(at) + WEEK);
+// ripresa.max_ts(), and a second before it: a week's retention from then saturates to max_ts().
+const MAX_TS = '9999-12-31T00:00:00.000Z';
+const EVE = '9999-12-30T23:59:59.000Z';
 
 /** Makes the test database's tick_retention wait at `gate` in the sweep's lock of its candidates. */
 async function gateSweepLock(db: TestDb, gate: Gate): Promise<void> {
@@ -62,6 +66,36 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
     expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [child])).toEqual([]);
   });
 
+  test('a task it set aside, then resumed and finished again with the expire_at that never passes, stays when the clock reaches it', async ({
+    db,
+    sessions,
+  }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 0 });
+    const id = await e.enqueue('q', 'job', {});
+    expect((await e.fail(await e.claimOne('q', { caps: CAPS }), BOOM, false)).status).toBe('failed');
+    // Expired at once, but another session holds its attempt: set aside for a second.
+    const holder = await sessions.holding('holder', 'select 1 from ripresa.attempts where task_id = $1 for update', [id]);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, locked: 1, errors: 0 });
+    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [id])).toEqual([{ reason: 'locked' }]);
+    await holder.rollback();
+
+    // Resumed and completed a second before max_ts() with a week's retention: its expire_at saturates.
+    await e.putQueue('q', { retention_ms: WEEK });
+    await e.setNow(EVE);
+    expect(await e.query('select ripresa_v1.resume($1) as s', [id])).toEqual([{ s: 'resumed' }]);
+    expect(await e.complete(await e.claimOne('q', { caps: CAPS }), 'done')).toBe('ok');
+    expect(await e.query('select expire_at from ripresa.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(MAX_TS) }]);
+
+    // At max_ts() its deferral is due: the task stays, and the deferral is done with.
+    await e.setNow(MAX_TS);
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 0, errors: 0 });
+    expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
+      { state: 'succeeded', expire_at: new Date(MAX_TS) },
+    ]);
+    expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [id])).toEqual([]);
+  });
+
   for (const level of LEVELS) {
     test(`a task resumed and cancelled after a ${level} sweep read it as expired, before its lock, stays until its new expire_at`, async ({
       db,
@@ -90,6 +124,39 @@ test.describe('retention decides on the expire_at of the row it locked', () => {
       expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
         { state: 'cancelled', expire_at: weekAfter(T0) },
       ]);
+    });
+
+    test(`a task resumed and completed with the expire_at that never passes, after a ${level} sweep at that instant read it as expired, stays`, async ({
+      db,
+      sessions,
+    }) => {
+      const e = await Engine.open(db);
+      await e.putQueue('q', { retention_ms: 0 });
+      const id = await e.enqueue('q', 'job', {});
+      expect((await e.fail(await e.claimOne('q', { caps: CAPS }), BOOM, false)).status).toBe('failed');
+
+      // A sweep at max_ts() reads it as expired, and stops before its lock. Meanwhile, a second before
+      // max_ts(), it is resumed and completed with a week's retention: its expire_at saturates.
+      const gate = await sessions.gate('candidate lock');
+      await gateSweepLock(db, gate);
+      const ticker = await sessionAt(sessions, 'ticker', level);
+      await ticker.query("select set_config('ripresa.fake_now', $1, false)", [MAX_TS]);
+      await ticker.begin();
+      const pending = ticker.start<{ report: Record<string, Record<string, unknown>> }>(TICK_SQL);
+      await gate.waitForWaiters(1);
+      await e.setNow(EVE);
+      await e.putQueue('q', { retention_ms: WEEK });
+      expect(await e.query('select ripresa_v1.resume($1) as s', [id])).toEqual([{ s: 'resumed' }]);
+      expect(await e.complete(await e.claimOne('q', { caps: CAPS }), 'done')).toBe('ok');
+      expect(await e.query('select expire_at from ripresa.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(MAX_TS) }]);
+      await gate.open();
+      const [tick] = await settle(level, ticker, pending, TICK_SQL, []);
+
+      expect(tick!.report.retention).toMatchObject({ deleted: 0, errors: 0 });
+      expect(await e.query('select state, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
+        { state: 'succeeded', expire_at: new Date(MAX_TS) },
+      ]);
+      expect(await e.query('select reason from ripresa.tick_deferrals where job = 4 and task_id = $1', [id])).toEqual([]);
     });
   }
 });
