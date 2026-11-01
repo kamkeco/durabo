@@ -204,15 +204,16 @@ class Run:
 
     async def observe(self, point: BoundaryPoint, *, go_on: bool = True, **where: Any) -> bool:
         """The testing observer at ``point``, awaited on this attempt's own path until it returns or
-        the signal aborts. True when it returned; False when the hold was aborted or the observer
-        raised (logged: the attempt then stops as at a shutdown). An abort by the worker's stop marks
-        the lease ``stopping``, so the stop handling follows. With ``go_on`` an abort raises the
-        attempt's control flow, and the operation that came next never runs. Called only when
-        ``observer`` is set: absent, it costs nothing."""
+        the signal aborts: then it, and what it started, is cancelled, and waited for until it has
+        ended (it is a piece of the attempt: ``testing.hold``). True when it returned; False when the
+        hold was aborted or the observer raised (logged: the attempt then stops as at a shutdown). An
+        abort by the worker's stop marks the lease ``stopping``, so the stop handling follows. With
+        ``go_on`` an abort raises the attempt's control flow, and the operation that came next never
+        runs. Called only when ``observer`` is set: absent, it costs nothing."""
         observer, signal = self.observer, self.signal
         assert observer is not None and signal is not None
         info = BoundaryInfo(task_id=self.task_id, epoch=self.claimed.epoch, **where)
-        raised = await hold(observer, point, info, signal)
+        raised = await hold(observer, point, info, signal, self.lease)
         if raised is not None:
             self.lease.log(logging.WARNING, "task %s: the testing observer raised at %s (%s); the attempt stops",
                            self.task_id, point, describe(raised))  # fmt: skip

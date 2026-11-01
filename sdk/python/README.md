@@ -479,8 +479,14 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
 - `info` has the task id and epoch, and where they apply the operation's `seq`, `kind`, `name`,
   `replayed` and an `outcome`. It never holds a payload, a value, a result or an error's content.
 - `signal` aborts when the attempt may no longer act: its lease is lost, its task's cancellation
-  reaches the worker, or the worker stops. The hold then ends at once, and the worker goes on
-  with its stop handling, never with the operation that came next.
+  reaches the worker, or the worker stops. The hold then ends: the observer is cancelled if it's
+  still running, and the worker goes on with its stop handling once it has ended, never with the
+  operation that came next.
+- The observer is user code of the attempt, like its handler, and so is every task or
+  `asyncio.to_thread` job it starts. Once the signal aborts, all of it is cancelled (again every
+  100 ms), and the attempt doesn't release or forget its lease until it has ended. Whatever still
+  runs at the attempt's local lease deadline gets `stuck_handler`'s treatment: with `"exit"`, the
+  default, the process ends; with `"warn"`, it runs on unguarded, and the attempt still waits for it.
 - An observer that raises is logged, and the attempt stops as at a shutdown: its task is released.
 
 ## Known limits of this slice

@@ -101,6 +101,7 @@ class _Slot:
     lease: Lease
     runner: asyncio.Future[None] | None = None
     handler: asyncio.Future[Any] | None = None
+    job: asyncio.Future[Any] | None = None  # a sync handler's, once it is handed to the executor
     warned: bool = False
 
 
@@ -987,6 +988,7 @@ class Worker:
                     entry_sync = functools.partial(_enter_sync, run, task, sync_ctx, claimed.payload)
                     call = functools.partial(contextvars.copy_context().run, entry_sync)
                     job = loop.run_in_executor(self._executor, call)
+                    slot.job = job
                     job.add_done_callback(run.settled)
                     returned = await job
                 run.check()
@@ -1251,7 +1253,7 @@ class Worker:
         if slot.handler is not None:
             if not slot.handler.done():
                 slot.handler.cancel()  # again and again: a handler may catch CancelledError
-        elif lease.running > 0 and not slot.warned and lease.reason in ("lost", "deadline"):
+        elif slot.job is not None and not slot.job.done() and not slot.warned and lease.reason in ("lost", "deadline"):
             slot.warned = True
             lease.log(
                 logging.WARNING,

@@ -27,11 +27,19 @@ The points, in the order an attempt passes them, and what has committed when eac
 
 ``signal`` aborts when the attempt may no longer act: its lease lost (a renewal said so, a call
 answered ``lease_lost``, or the local deadline passed), its task's cancellation reached the worker,
-or the worker stopped it (``worker_ready``'s: once the worker is stopping). A hold then ends at
-once: the worker stops waiting for the observer, cancels it if it is still running, and carries on
-with its stop handling (acknowledge, release, or nothing after a lost lease), never with the
-operation that came next. An observer that raises is the test's error, not the task's: it is
+or the worker stopped it (``worker_ready``'s: once the worker is stopping). A hold then ends: the
+worker cancels the observer, and what it started, if still running, and carries on with its stop
+handling (acknowledge, release, or nothing after a lost lease) once all of it has ended, never with
+the operation that came next. An observer that raises is the test's error, not the task's: it is
 logged, and the attempt stops as at a shutdown, its lease released.
+
+The observer, and every task or default-executor job it starts, is user code of the attempt it is
+called for, tracked like its handler (STATUS: a testing observer's work is part of the attempt):
+once the signal aborts it is cancelled, again every 100 ms, and the attempt neither releases nor
+forgets its lease until it has ended. The lease-deadline exit rule covers it: still running at the
+attempt's local lease deadline, it ends the process (``stuck_handler="exit"``, the default), or
+runs on unguarded and is still waited for (``"warn"``). An observer that ignores its signal and
+its cancellation can't outlive the lease, nor act beside the task's next attempt.
 
 ``info`` names the attempt and the operation: never a payload, a value, a result, an error's
 content or a lease token.
@@ -43,7 +51,10 @@ import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
+
+if TYPE_CHECKING:
+    from ._lease import Lease, Work
 
 __all__ = ["Boundary", "BoundaryInfo", "BoundaryPoint", "BoundarySignal"]
 
@@ -108,28 +119,90 @@ class Boundary(Protocol):
 
 
 async def hold(
-    observer: Boundary, point: BoundaryPoint, info: BoundaryInfo, signal: BoundarySignal
+    observer: Boundary,
+    point: BoundaryPoint,
+    info: BoundaryInfo,
+    signal: BoundarySignal,
+    lease: Lease | None = None,
 ) -> BaseException | None:
-    """Awaits ``observer`` at ``point`` until it returns or ``signal`` aborts (then it is cancelled).
-    It always starts, and runs until its first ``await`` even when the signal has aborted already
-    (``attempt_ended`` after a lost lease, say). Returns what it raised, if anything. Internal: the
-    worker's."""
-    from ._work import untracked  # the observer is the test's code, not a piece of the attempt
+    """Awaits ``observer`` at ``point`` until it returns or ``signal`` aborts. It always starts, and
+    runs until its first ``await`` even when the signal has aborted already (``attempt_ended`` after
+    a lost lease, say). Returns what it raised, if anything. Internal: the worker's.
 
-    with untracked():
-        call = asyncio.ensure_future(observer(point, info, signal))
+    The observer runs as a piece of ``lease``'s attempt, started by the piece calling (none at the
+    runner's own points), so what it starts is tracked too and the watchdog fences all of it (PY12-B1).
+    Once the signal has aborted, it and what it started are cancelled, again every 100 ms, and the
+    hold returns only when all of it has ended: the attempt's stop handling, its release and the
+    keeper's forgetting of its lease come after. At ``worker_ready`` there is no attempt (``lease``
+    None): nothing is tracked, and an abort cancels the observer without waiting for it."""
+    from ._work import adopt, current, untracked
+
+    parent = current()
+    call: asyncio.Future[None] = asyncio.ensure_future(_observing(observer(point, info, signal)))
+    root = adopt(call, lease, parent) if lease is not None else None
     try:
         await asyncio.sleep(0)
         if not call.done() and not signal.aborted:
-            with untracked():
+            with untracked():  # the SDK's own wait, not the attempt's
                 aborted = asyncio.ensure_future(signal.wait())
             try:
-                await asyncio.wait({call, aborted}, return_when=asyncio.FIRST_COMPLETED)
+                either: set[asyncio.Future[Any]] = {call, aborted}
+                await asyncio.wait(either, return_when=asyncio.FIRST_COMPLETED)
             finally:
                 aborted.cancel()
-    finally:
-        if not call.done():
-            call.cancel()
+        if signal.aborted:
+            if root is None:
+                call.cancel()
+            else:
+                await _settle(call, root)
+    except BaseException:
+        # The attempt's own task is cancelled (the worker is going away): the observer is cancelled
+        # too, and what still runs of it is the watchdog's, as any work of the attempt.
+        _cancel(call, root)
+        raise
     if call.done() and not call.cancelled():
         return call.exception()
     return None
+
+
+async def _observing(awaitable: Awaitable[None]) -> None:
+    """The observer's task. It is the attempt's code even when the point is reached inside
+    ``ripresa.untracked()``: what it starts is tracked."""
+    from ._work import track_here
+
+    track_here()
+    await awaitable
+
+
+def _descendants(root: Work) -> list[Work]:
+    """The pieces of the attempt that ``root`` started, however deep, still running."""
+    return [work for work in root.lease.pieces() if work is not root and root in work.line()]
+
+
+def _cancel(call: asyncio.Future[None], root: Work | None) -> None:
+    if not call.done():
+        call.cancel()
+    for work in _descendants(root) if root is not None else ():
+        task = work.task
+        if task is not None and not task.done():
+            task.cancel()
+
+
+async def _settle(call: asyncio.Future[None], root: Work) -> None:
+    """The hold was aborted: cancels the observer and what it started, again every 100 ms, until
+    all of it has ended. A job in a thread can't be cancelled: it is waited for. Whatever still runs
+    at the attempt's local lease deadline is the watchdog's: it ends the process
+    (``stuck_handler="exit"``) or, with ``"warn"``, runs on and is still waited for, as a handler
+    that ignores its cancellation is."""
+    while True:
+        rest = _descendants(root)
+        tasks: list[asyncio.Future[Any]] = [w.task for w in rest if w.task is not None and not w.task.done()]
+        if not call.done():
+            tasks.append(call)
+        if not tasks and not rest:
+            return
+        _cancel(call, root)
+        if tasks:
+            await asyncio.wait(tasks, timeout=0.1)
+        else:
+            await asyncio.sleep(0.01)

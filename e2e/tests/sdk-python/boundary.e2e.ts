@@ -5,7 +5,11 @@
 // handling, never with the operation that came next. e2e/workers/python/boundary.py records every
 // point. At f9ba44e there was no observer: Worker took no boundary.
 
+import type { FxEntry } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { enqueue, taskEffects, taskRow, waitForEffect } from './support.ts';
+
+const EXIT_STUCK_HANDLER = 70;
 
 interface Event {
   readonly point: string;
@@ -32,8 +36,25 @@ async function observed(python: { run: (script: string, args: string[], opts: { 
   return JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as Out;
 }
 
-const of = (out: Out, id: string | undefined): Omit<Event, 'task_id'>[] =>
+const of = (out: Pick<Out, 'events'>, id: string | undefined): Omit<Event, 'task_id'>[] =>
   out.events.filter((e) => e.task_id === id).map(({ task_id: _id, ...rest }) => rest);
+
+/** What the observer of attempt 1 did itself, and the task it started: boundary.py's stubborn ticks. */
+const observerWork = (effects: FxEntry[], id: string): FxEntry[] =>
+  effects.filter((e) => e.attempt === 1 && (e.effect === `${id}/observer` || e.effect === `${id}/child`));
+
+/** The lease's expiry on the database's clock, as boundary.py read it once the hold began (ms). */
+function leaseExpiry(effects: FxEntry[], id: string): number {
+  const lease = effects.find((e) => e.effect === `${id}/lease`);
+  expect(lease, 'the lease entry').toBeDefined();
+  return (lease?.detail as { expires_ms: number }).expires_ms;
+}
+
+function pointEntry(effects: FxEntry[], id: string, point: string, epoch: number): FxEntry {
+  const entry = effects.find((e) => e.effect === `${id}/point:${point}` && e.attempt === epoch);
+  expect(entry, `${point} of attempt ${epoch}`).toBeDefined();
+  return entry as FxEntry;
+}
 
 const FLOW = [
   { point: 'after_claim', epoch: 1 },
@@ -103,5 +124,71 @@ test.describe('python sdk: the testing observer, boundary(point, info, signal)',
     const out = await observed(python, 'raises');
     expect(of(out, out.ids[0]).filter((e) => e.epoch === 1)).toEqual([FLOW[0], { point: 'attempt_ended', epoch: 1, outcome: 'released' }]);
     expect(out.effects.filter((e) => e.endsWith('@1'))).toEqual([]);
+  });
+
+  // Astra's PY12-B1: at da65435 the observer ran untracked, and an aborted hold cancelled it without
+  // waiting, so one that ignored its signal and swallowed its cancellation acted on past the lease and
+  // beside the next attempt, while attempt_ended already said lease_lost. Now the observer, and what
+  // it starts, is tracked work of the attempt, like its handler. boundary.py's stubborn observer, held
+  // at after_claim with a 4 s lease, ignores both for 9 s, and so does a task it starts; the script
+  // holds the task's row lock, so no renewal gets through.
+  test("an observer that ignores its signal and swallows its cancellation is the attempt's work: the process ends at the local lease deadline, and nothing of it acts after the lease or beside the next attempt", { timeout: 120_000 }, async ({ db, fx, python }) => {
+    const id = await enqueue(db, 'bnd_effect', 'bnd_effect', {});
+    const a = await python.spawn('boundary.py', ['stubborn', 'exit', id], { name: 'worker-a' });
+    await waitForEffect(fx, id, 'lease', { phase: 'expires', timeoutMs: 30_000 });
+    const b = await python.spawn('boundary.py', ['takeover', id], { name: 'worker-b' });
+
+    const exit = await a.waitForExit({ timeoutMs: 30_000 });
+    expect(exit.code, a.output()).toBe(EXIT_STUCK_HANDLER);
+    expect(a.output()).toContain(`task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
+    expect((await b.waitForExit({ timeoutMs: 60_000 })).code, b.output()).toBe(0);
+
+    const effects = await taskEffects(fx, id);
+    const work = observerWork(effects, id);
+    expect(new Set(work.map((e) => e.effect))).toEqual(new Set([`${id}/observer`, `${id}/child`]));
+    expect(work.filter((e) => e.at.getTime() >= leaseExpiry(effects, id))).toEqual([]);
+    const handler = effects.filter((e) => e.effect === `${id}/handler`);
+    expect(handler.map((e) => `${e.attempt}@${e.pid}`)).toEqual([`2@${b.pid}`]);
+    expect(work.filter((e) => e.at.getTime() >= Math.min(...handler.map((h) => h.at.getTime())))).toEqual([]);
+    expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded' });
+  });
+
+  test("with stuck_handler='warn', that observer runs on unguarded past the deadline, and its attempt ends only once it and its task have ended: nothing of it beside the next attempt", { timeout: 120_000 }, async ({ db, fx, python }) => {
+    const id = await enqueue(db, 'bnd_effect', 'bnd_effect', {});
+    const run = await python.run('boundary.py', ['stubborn', 'warn', id], { name: 'worker-a', timeoutMs: 90_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    expect(run.process.output()).toContain(`task ${id} (epoch 1): user code of this attempt is still running at its local lease deadline`);
+    expect(run.process.output()).toContain("stuck_handler='warn': it keeps running unguarded");
+    const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as { events: Event[]; state: string };
+    expect(out.state).toBe('succeeded');
+    expect(of(out, id).filter((e) => e.epoch === 1)).toEqual([FLOW[0], { point: 'attempt_ended', epoch: 1, outcome: 'lease_lost' }]);
+
+    const effects = await taskEffects(fx, id);
+    const work = observerWork(effects, id);
+    expect(new Set(work.map((e) => e.effect))).toEqual(new Set([`${id}/observer`, `${id}/child`]));
+    expect(work.some((e) => e.at.getTime() >= leaseExpiry(effects, id))).toBe(true); // unguarded, as 'warn' says
+    const ended = pointEntry(effects, id, 'attempt_ended', 1);
+    expect(Math.max(...work.map((e) => e.id))).toBeLessThan(ended.id);
+    const handler = effects.filter((e) => e.effect === `${id}/handler`);
+    expect(handler.map((e) => e.attempt)).toEqual([2]);
+    expect(ended.id).toBeLessThan(Math.min(...handler.map((e) => e.id)));
+  });
+
+  test('an observer that ends when cancelled, and the task it started, let the attempt end at once: a stop releases it, both cancelled first, long before its lease runs out', { timeout: 120_000 }, async ({ db, fx, python }) => {
+    const id = await enqueue(db, 'bnd_effect', 'bnd_effect', {});
+    const run = await python.run('boundary.py', ['polite', id], { timeoutMs: 90_000 });
+    expect(run.code, run.process.output()).toBe(0);
+    const out = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}') as { events: Event[]; state: string };
+    expect(of(out, id)).toEqual([FLOW[0], { point: 'attempt_ended', epoch: 1, outcome: 'released' }]);
+
+    const effects = await taskEffects(fx, id);
+    const cancelled = effects.filter((e) => e.phase === 'cancelled');
+    expect(cancelled.map((e) => e.effect).sort()).toEqual([`${id}/child`, `${id}/observer`]);
+    const ended = pointEntry(effects, id, 'attempt_ended', 1);
+    expect(Math.max(...cancelled.map((e) => e.id))).toBeLessThan(ended.id);
+    // Its lease is 60 s: an attempt waiting for its deadline would end 57 s on.
+    expect(ended.at.getTime()).toBeLessThan(leaseExpiry(effects, id) - 30_000);
+    expect(effects.filter((e) => e.effect === `${id}/handler`)).toEqual([]);
+    expect(await taskRow(db, id)).toMatchObject({ failures: 0 });
   });
 });
