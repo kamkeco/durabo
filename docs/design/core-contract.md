@@ -985,17 +985,22 @@ tables are internal; their numbers reach clients only through the functions belo
 
 **Snapshots.** The writer decides nothing and never waits or raises `40001`. The `metrics` job locks
 the deltas it folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and adds exactly their
-sums to the totals, in one statement. Every read of the counts reads the totals and the visible
-deltas in one statement, so it is exact for its snapshot at every isolation level.
+sums to the totals, in one statement. A run whose batches end with one that finds no visible delta
+has folded exactly the transitions that batch's snapshot sees, and records that time and that it
+drained in `ripresa.metric_fold`, in the same transaction: its totals are the counts as of that
+snapshot. A read of the counts reads either those totals with that row (as of the last drained
+fold), or the totals and the visible deltas (exact for its own snapshot), in one statement; both are
+exact at every isolation level.
 
 **The `metrics` job** (number 80, after `retention`, section 8): batches of 150 deltas, oldest
 first, until none is left or the time budget ends (the first batch always); no exception scope;
-`next_due_at` now when it stopped with deltas left, else `null`; report `folded`.
+`next_due_at` now when it stopped with deltas left, else `null`; report `folded`. A run that folded
+nothing rewrites `ripresa.metric_fold` only when it is more than 10 s old.
 
 | Function | Returns | Bounds | Roles |
 |---|---|---|---|
-| `metrics(p_queue text default null, p_histograms boolean default true)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics | the totals (queues × transitions, routing keys × states, queues × histogram rows), one `tasks_ready` probe per routing key with ready tasks, and at most 20,001 unfolded deltas; past 20,000 every count is inexact and `ripresa_metrics_unfolded` says 20,001 | observer (Part 4, Q1 of the design asks about administrator) |
-| `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, oldest_ready_age_ms bigint, exact boolean)` for one queue | the counts as `metrics(p_queue)` reads them; when those are inexact, `tasks_ready` counted to `p_cap` and the running set | observer |
+| `metrics(p_queue text default null, p_histograms boolean default true, p_fresh boolean default false)` | `setof (name text, queue text, label text, le double precision, value double precision)`: one row per sample of [observability](observability.md) 2.8's engine metrics, as of the last drained fold (`ripresa_metrics_age_seconds`), or with `p_fresh` (and after a fold that didn't drain) for its own snapshot | the totals (queues × transitions, routing keys × states, queues × histogram rows), one `tasks_ready` probe per routing key with ready tasks, and with `p_fresh` at most 20,001 unfolded deltas; past 20,000 every count is inexact and `ripresa_metrics_unfolded` says 20,001 | observer (Part 4, Q1 of the design asks about administrator) |
+| `demand(p_queue text, p_cap int default 10000)` | `(ready bigint, running bigint, oldest_ready_age_ms bigint, exact boolean)` for one queue | the counts as of the last drained fold while it is less than 10 s old; else `tasks_ready` counted to `p_cap` and the running set | observer |
 | `explain(p_task_id uuid)` | `jsonb` or `NULL`: `{"task_id", "state", "reason", "since", "facts", "next", "message"}`, `reason` one of [observability](observability.md) 2.5's codes | `task_detail`'s reads plus live workers (to 1,000), tasks ahead (to 1,000), open children (to 1,000) and one job's due head: within `cli_scan_rows()`; the operator reads' planner settings | observer |
 | `recount_metrics(p_queue text, p_options jsonb default '{}')` | `setof (task text, version int, state text, was bigint, now bigint)`, the corrections it inserted | the queue's live tasks; raises `25000` at READ COMMITTED before reading anything; options `on_behalf_of`, `reason`; audited | administrator |
 

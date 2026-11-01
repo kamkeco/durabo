@@ -162,8 +162,9 @@ Why (c):
    shape, or a scrape that reads every key's every transition and bucket (an early prototype of
    that read 2,500 rows and planned for 12 ms a call).
 
-Its price is that the scrape adds what isn't folded yet, so its cost follows the fold (2.2): `tick`
-folds every second, and the scrape caps what it adds and says so. (b″) is the alternative: rows
+Its price is that the counts lag the transitions by one fold: a default scrape reads the last
+drained fold's consistent cut, about a second old while workers call `tick`, and an exact-now
+scrape adds the unfolded deltas at a cost that follows them (2.2). (b″) is the alternative: rows
 bounded by concurrency even without `tick` (144–169 after 140,000 transitions), at 8 to 9 buffers a
 transition and the long-transaction walk. Its writer must update by id: by `ctid`, as `flow_counts`
 does, a row another transaction updated after the statement's snapshot is missed and a new one
@@ -233,8 +234,10 @@ stayed at `main`'s (Part 3.1).
 - (d) Nothing starves: the oldest deltas go first, and a delta another transaction holds (only a
   writer's own, invisible until it commits) is taken by a later batch.
 - (e) It reports `next_due_at` now while it stopped with deltas left (`more`), and `null` otherwise:
-  unfolded deltas are never overdue work, since the scrape is exact either way, so an idle install's
-  `tick` waits as long as before.
+  unfolded deltas are never overdue work, since a scrape is exact either way, so an idle install's
+  `tick` waits as long as before. A run that drained records its snapshot's time and `drained` in
+  a one-row table (`ripresa.metric_fold`); a run that folded nothing rewrites it only when it is
+  more than 10 s old, so an idle install writes it once in 10 s and a scrape's age stays meaningful.
 - (f) A batch folds 150 deltas, touching at most 450 rows: the deltas, and at most as many totals
   and latency rows. Batches repeat until no delta is left or the time budget ends, the first one
   always.
@@ -249,8 +252,10 @@ index scan steps over them until vacuum: section 7's envelope, paid by `tick`, n
 ### 2.2 The scrape: `ripresa_v1.metrics()`
 
 **Decision: one function, `ripresa_v1.metrics(p_queue text default null, p_histograms boolean
-default true)`, returning `setof (name text, queue text, label text, le double precision, value
-double precision)`: one row per sample.** `name` is the metric's name with its unit suffix (2.8);
+default true, p_fresh boolean default false)`, returning `setof (name text, queue text, label text,
+le double precision, value double precision)`: one row per sample; by default the counts as of the
+last fold that drained the deltas, and with `p_fresh` the counts of the scrape's own snapshot.**
+`name` is the metric's name with its unit suffix (2.8);
 `queue` is null for an install-wide sample; `label` is the metric's one other label, whose key 2.8
 names per metric (`state`, `outcome`, `job`); `le` is a histogram bucket's upper bound. Rows map onto
 any SQL exporter (sql_exporter, the OpenTelemetry Collector's `sqlquery` receiver, Grafana's
@@ -263,11 +268,22 @@ few reads (counts, latencies, health) cost a round trip and a snapshot each, so 
 wouldn't agree with each other; a view can't take a queue, set the planner settings below or be
 planned once. The role table's "`SELECT` on every view in `ripresa_v1` (E18)" stays unused.
 
+**As of the last drained fold.** A fold that runs its batches until one finds no visible delta has
+folded exactly the transitions its last batch's snapshot sees: the totals it commits are a
+consistent cut, the counts as of that snapshot. It records that time and that it drained in a
+one-row table, in the same transaction. A default scrape reads that row and the totals in one
+statement and reports the cut's age (`ripresa_metrics_age_seconds`, about a second while workers
+call `tick`), and reads no delta, so neither the transition rate nor the dead deltas a fold leaves
+until vacuum cost it anything. When the last fold stopped on its budget with deltas left, its totals
+are no cut, and the scrape adds the unfolded deltas as `p_fresh` does. `p_fresh` adds them always:
+exact for the scrape's own snapshot, at about a microsecond per unfolded delta and a tenth of that
+per dead one (Part 3.2), for tests, `explain` and anyone who needs this instant.
+
 **What one call reads,** in one statement and so one snapshot (2.1):
 
 | Part | Reads | Bounded by |
 |---|---|---|
-| unfolded deltas | up to 20,001 rows, aggregated once into at most one row per key, transition and bucket | the cap; about one second of transitions while `tick` runs |
+| unfolded deltas, with `p_fresh` or after a fold that didn't drain | up to 20,001 rows, aggregated once into at most one row per key, transition and bucket | the cap; about one second of transitions while `tick` runs |
 | `metric_edges`, `metric_gauges`, `metric_latency` | every row of the queue, or of all | queues × ~25 transitions; routing keys × 6 states; queues × 4 × 17 buckets |
 | the oldest ready task | one probe of `tasks_ready` per routing key whose `ready` gauge is positive | routing keys with work |
 | queues, live workers | `ripresa.queues`; `workers_seen` from now less 30 s | queues; live workers |
@@ -280,17 +296,22 @@ and sorts off, as the operator reads: a SQL function is planned again on every c
 index. `metrics(p_queue)` reads only that queue's rows, and the deltas of all (they have no queue
 index: a scrape of one queue reads the same deltas as a scrape of all).
 
-**Its cost** (Part 3.2): with 1M pending and 10M finished tasks on :55442, the measurements below
-the target; it doesn't read a task row but one head per routing key with work, so the history and
-the backlog don't change it. What changes it is the unfolded deltas: aggregating them costs about
-a microsecond each, so the 5 ms target holds while the fold keeps up, which `tick` does every
-second at the rates measured. The prototype folded 150 deltas in 7 to 20 ms on the loaded machine.
+**Its cost** (Part 3.2): with 1M pending and 10M finished tasks on :55442, a scrape of all 10
+queues and 100 routing keys took 3.5 ms at the median (mean 4.2, p95 6.7, p99 9.3; 414 buffers), one
+queue's 0.55 ms, and `maintenance_lag()`'s probes 0.5 ms more. It reads no task row but one head
+per routing key with work, so the history and the backlog don't change it; the head probes are
+most of its buffers. So the target holds at the median on the shared machine (load average 7 while
+it timed), not at the 95th percentile, and E16's reference machine certifies it. With `p_fresh`,
+unfolded deltas add 0.6 ms at 500, 2.4 ms at 2,000 and 5.3 ms at 5,000, and 20,000 dead deltas a fold
+left before vacuum add 1.8 ms: hence the default. The fold took 2.2 ms per batch of 150, about
+69,000 deltas a second.
 
 **Exactness, field by field:**
 
-- Counts (gauges, totals, histograms): exact for the scrape's snapshot while at most 20,000 deltas
-  are unfolded. Past the cap, `ripresa_metrics_unfolded` says 20,001 and every count is inexact:
-  `tick` has stopped folding, which `ripresa_tick_lag_seconds` shows too.
+- Counts (gauges, totals, histograms): exact as of the last drained fold, whose age the scrape
+  reports; with `p_fresh`, or after a fold that didn't drain, exact for the scrape's snapshot while
+  at most 20,000 deltas are unfolded. Past the cap, `ripresa_metrics_unfolded` says 20,001 and every
+  count is inexact: `tick` has stopped folding, which `ripresa_tick_lag_seconds` shows too.
 - The oldest ready task's age: the oldest head of claim order over the queue's routing keys. Exact
   when a routing key's ready tasks share a priority; with mixed priorities a lower bound (a task
   behind a higher-priority head may be older).
@@ -342,11 +363,11 @@ triggers:
     authenticationRef: { name: ripresa-observer }
 ```
 
-- `ready` and `running` come from the counters, as `metrics('orders')` reads them, while they are
-  exact. When they aren't (more than 20,000 unfolded deltas, which happens when no worker has run
-  `tick` for a while: a deployment scaled to zero while producers enqueue), `ready` is counted
-  through `tasks_ready` up to `p_cap` (exact below it, `p_cap` with `exact` false at it) and
-  `running` through the running set, which worker concurrency bounds. Either way the read is
+- `ready` and `running` come from the counters as of the last drained fold while that fold is
+  less than 10 s old. When it is older, which happens when no worker runs `tick` (a deployment scaled
+  to zero while producers enqueue), `ready` is counted through `tasks_ready` up to `p_cap` (exact
+  below it, `p_cap` with `exact` false at it) and `running` through the running set, which worker
+  concurrency bounds. Either way the read is
   bounded, and the case that matters most, waking from zero, is the one where the counters can be
   stale.
 - Demand is ready plus running, not the ready backlog alone: a deployment sized on the backlog
@@ -558,7 +579,8 @@ user code under the lease-deadline rule, as `Lease.log` tracks them today.
 | `ripresa_maintainer_missing` | gauge | none | E17's status of the owner-run maintainer (STATUS, E17 decision 3: "E18 exports it") |
 | `ripresa_workers_live` | gauge, workers | none | workers seen within 30 s |
 | `ripresa_notification_queue_usage_ratio` | gauge, ratio | none | above 0.5 no wake-ups are sent |
-| `ripresa_metrics_unfolded` | gauge, deltas | none | 2.2's cap: 20,001 means inexact |
+| `ripresa_metrics_age_seconds` | gauge, s | none | how old the last drained fold's cut is (2.2) |
+| `ripresa_metrics_unfolded` | gauge, deltas | none | the deltas a scrape added; 20,001, the cap, means inexact |
 
 **SDK metrics** (OpenTelemetry names; a Prometheus exporter adds the unit suffix):
 `ripresa.client.operation.duration`, `ripresa.step.duration`, `ripresa.worker.slots.used`,
