@@ -80,7 +80,10 @@ end $$;
 --
 -- First it refuses (42501) while a role other than the owner holds CREATE on the schemas, as
 -- migration_finish does, so a grant made during the run stops it instead of being revoked without a
--- word. Then it updates configure_grants' lock row, so a concurrent configure_grants runs wholly
+-- word. Then it checks every object's owner (owner_check, 960: 42501 naming each object another
+-- role owns), before the fast path below, since a step that gives an object away can leave every
+-- ACL as it found it, privilege_changes empty, and the object that role's to replace. Then it
+-- updates configure_grants' lock row, so a concurrent configure_grants runs wholly
 -- before or after it: in a step whose lock blocks writes, the wait stays within the step's
 -- lock_timeout, which the client set for the message holding the statement, this report and COMMIT
 -- (55P03, retried); at REPEATABLE READ or SERIALIZABLE, a configure_grants committed after the
@@ -96,37 +99,55 @@ as $$
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
+  perform ripresa.owner_check('migration');
   update ripresa.grants_lock set calls = calls + 1;
   if exists (select 1 from ripresa.privilege_changes()) then
     perform * from ripresa.apply_grants();
   end if;
 end $$;
 
--- Whether this transaction may have changed what the privileges on Ripresa's objects depend on: a
--- batch's again report converges only then (Astra's E17 B2, "Cost"). Converging every report reads
--- about a thousand buffers, which made each run of a 500-row batch about half again as long; every
--- other report converges always. It reads this backend's counts of the rows its transaction
--- inserted, updated and deleted in the catalogs the privileges and the role map are made of (the
--- pg_stat_xact_* counts): a live subtransaction's counts are added in, a finished one's are merged
+-- Whether this transaction wrote a row of relation p_rel: inserted, updated or deleted one, by this
+-- backend's counts (migration_grants_touched says when they can be trusted).
+create function ripresa.migration_written(p_rel regclass) returns boolean
+language sql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+  select pg_stat_get_xact_tuples_inserted(p_rel) + pg_stat_get_xact_tuples_updated(p_rel)
+         + pg_stat_get_xact_tuples_deleted(p_rel) > 0
+$$;
+
+-- Whether this transaction may have changed what the convergence checks: a batch's again report
+-- converges only then (Astra's E17 B2, "Cost"). Converging every report reads about a thousand
+-- buffers, which made each run of a 500-row batch about half again as long; every other report
+-- converges always. It reads this backend's counts of the rows its transaction inserted, updated and
+-- deleted (the pg_stat_xact_* counts) in every catalog the convergence reads: those the privileges
+-- and the role map are made of, and those that record the owner of an object in the schemas
+-- (owner_check, 960). A live subtransaction's counts are added in, a finished one's are merged
 -- whether it committed or not, so a catalog row a subtransaction wrote with its own xid counts
 -- too; no flush empties them inside a transaction (only an idle session's, after it), so counts left
 -- by an earlier transaction can only make it converge needlessly. TRUNCATE zeroes a table's counts,
 -- but gives the table a new file, an update of pg_class, which counts. A catalog can't be written
--- uncounted while track_counts is on: so when it is off, or the current role could turn it off
--- (SET or ALTER SYSTEM on it, which a superuser always has), the answer is true.
+-- uncounted while track_counts is on: so when it is off, or the current role could turn it off, the
+-- answer is true. A role could turn it off when it, or any role it is a member of, which it can SET
+-- ROLE to inside the step and back before the report, has SET or ALTER SYSTEM on it, which a
+-- superuser always has.
 create function ripresa.migration_grants_touched() returns boolean
 language sql volatile
 set search_path = pg_catalog, pg_temp
 as $$
   select current_setting('track_counts') <> 'on'
-      or has_parameter_privilege('track_counts', 'SET')
-      or has_parameter_privilege('track_counts', 'ALTER SYSTEM')
+      or exists (select 1 from pg_roles as r
+                 where pg_has_role(r.oid, 'MEMBER')
+                   and (has_parameter_privilege(r.oid, 'track_counts', 'SET')
+                        or has_parameter_privilege(r.oid, 'track_counts', 'ALTER SYSTEM')))
       or exists (select 1
                  from unnest(array['pg_catalog.pg_proc', 'pg_catalog.pg_class', 'pg_catalog.pg_attribute', 'pg_catalog.pg_type',
                                    'pg_catalog.pg_namespace', 'pg_catalog.pg_authid', 'ripresa.role_functions',
-                                   'ripresa.role_grantees']::regclass[]) as t (rel)
-                 where pg_stat_get_xact_tuples_inserted(t.rel) + pg_stat_get_xact_tuples_updated(t.rel)
-                       + pg_stat_get_xact_tuples_deleted(t.rel) > 0)
+                                   'ripresa.role_grantees', 'pg_catalog.pg_operator', 'pg_catalog.pg_opclass',
+                                   'pg_catalog.pg_opfamily', 'pg_catalog.pg_collation', 'pg_catalog.pg_conversion',
+                                   'pg_catalog.pg_ts_config', 'pg_catalog.pg_ts_dict', 'pg_catalog.pg_statistic_ext',
+                                   'pg_catalog.pg_extension']::regclass[]) as t (rel)
+                 where ripresa.migration_written(t.rel))
 $$;
 
 -- The lock_timeout a step's statements run under: its lock budget when its lock blocks writes,

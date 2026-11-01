@@ -16,7 +16,8 @@
 -- role could have created objects between the migration's steps, which run in many transactions;
 -- conditions count only the owner's objects, and apply_grants refuses objects another role owns,
 -- but the operator must learn of the grant, which the convergence would otherwise revoke without a
--- word. An install runs in one transaction, so 990 only asserts it.
+-- word. An install runs in one transaction, so 990 only asserts it. Then it checks every object's
+-- owner (owner_check, 960), as every converging report does, so its refusal names the migration.
 create function ripresa.migration_finish() returns void
 language plpgsql volatile
 set search_path = pg_catalog, pg_temp
@@ -26,6 +27,7 @@ declare
 begin
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
+  perform ripresa.owner_check('migration');
   revoke all on schema ripresa from public;
   revoke all on schema ripresa_v1 from public;
   revoke all on all functions in schema ripresa from public;
