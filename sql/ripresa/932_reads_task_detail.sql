@@ -84,9 +84,11 @@ $$;
 -- (ripresa.idempotency_keys, one per queue that has it, by its primary key), each with its task as
 -- a page shows it (no values), or task null once retention deleted the task while the reservation
 -- lives on until reserved_until. With p_queue, one lookup; without, one per queue in name order
--- after p_after (the previous call's next), two index entries a queue, so a call probes at most
--- half the budget's queues and says where to go on. The key is never returned, and errors name
--- only the field (the value profile's rule). Returns {"tasks": [{"queue", "task_id",
+-- after p_after (the previous call's next). Each lookup is charged to the budget as it happens (CLI
+-- Astra review 3, S10): the queue's entry and its reservation's, and the task's when the queue has
+-- the key, so a call probes 5,000 queues that don't have it, 3,333 that all do, and stops before a
+-- queue it might not finish, saying where to go on (the entry that tells it more remain on top).
+-- The key is never returned, and errors name only the field (the value profile's rule). Returns {"tasks": [{"queue", "task_id",
 -- "reserved_until", "task"}], "probed": queues looked in, "next": the last queue probed when more
 -- remain, else null}. A producer's read alone (960_roles.sql; CLI Astra review 3, B5): it confirms a
 -- guessed key, which the producer's enqueue already does.
@@ -101,37 +103,62 @@ set enable_sort = off
 set enable_incremental_sort = off
 as $$
 declare
-  v_max int := ripresa.cli_scan_rows() / 2;
-  v_queues text[];
+  v_budget int := ripresa.cli_scan_rows();
+  v_spent int := 0;
+  v_probed int := 0;
+  v_last text := p_after;
+  v_more boolean := false;
   v_q text;
+  v_task_id uuid;
+  v_until timestamptz;
   v_items jsonb[] := '{}';
-  v_item jsonb;
 begin
   perform ripresa.check_text('key', p_key, 512);
   if p_queue is not null then
     perform ripresa.check_name('queue', p_queue);
-    v_queues := array[p_queue];
-  elsif p_after is null then
-    v_queues := array(select q.name from ripresa.queues as q order by q.name limit v_max + 1);
-  else
+  elsif p_after is not null then
     perform ripresa.check_name('after', p_after);
-    v_queues := array(select q.name from ripresa.queues as q where q.name > p_after order by q.name limit v_max + 1);
   end if;
-  foreach v_q in array v_queues[1:v_max] loop
-    select jsonb_build_object('queue', k.queue, 'task_id', k.task_id, 'reserved_until', ripresa.iso(k.expires_at),
-             'task', (select jsonb_build_object(
-                'task_id', r.id, 'queue', r.queue, 'task', r.task, 'state', r.state, 'version', r.handler_version,
-                'priority', r.priority, 'run_at', ripresa.iso(r.run_at), 'enqueued_at', ripresa.iso(r.enqueued_at),
-                'started_at', ripresa.iso(r.started_at), 'finished_at', ripresa.iso(r.finished_at), 'epoch', r.epoch,
-                'failures', r.failures, 'max_attempts', r.max_attempts, 'cancel_requested', r.cancel_requested,
-                'parent_id', r.parent_id, 'error_type', r.error_type)
-              from ripresa.cli_task_rows as r where r.id = k.task_id))
-      into v_item
+  loop
+    if p_queue is not null then
+      exit when v_probed = 1;
+      v_q := p_queue;
+    else
+      -- Room for the next queue's entry and its reservation's, or stop: the entry that tells more
+      -- remain is on top of the budget.
+      if v_spent + 2 > v_budget then
+        v_more := exists (select from ripresa.queues as q where q.name > v_last);
+        exit;
+      end if;
+      if v_last is null then
+        select q.name into v_q from ripresa.queues as q order by q.name limit 1;
+      else
+        select q.name into v_q from ripresa.queues as q where q.name > v_last order by q.name limit 1;
+      end if;
+      exit when not found;
+      v_spent := v_spent + 1;
+    end if;
+    v_spent := v_spent + 1;
+    select k.task_id, k.expires_at into v_task_id, v_until
       from ripresa.idempotency_keys as k where k.queue = v_q and k.key = p_key;
     if found then
-      v_items := v_items || v_item;
+      -- Its task's lookup needs room too; without it the queue goes to the next call, whole.
+      if p_queue is null and v_spent + 1 > v_budget then
+        v_more := true;
+        exit;
+      end if;
+      v_spent := v_spent + 1;
+      v_items := v_items || jsonb_build_object('queue', v_q, 'task_id', v_task_id, 'reserved_until', ripresa.iso(v_until),
+        'task', (select jsonb_build_object(
+           'task_id', r.id, 'queue', r.queue, 'task', r.task, 'state', r.state, 'version', r.handler_version,
+           'priority', r.priority, 'run_at', ripresa.iso(r.run_at), 'enqueued_at', ripresa.iso(r.enqueued_at),
+           'started_at', ripresa.iso(r.started_at), 'finished_at', ripresa.iso(r.finished_at), 'epoch', r.epoch,
+           'failures', r.failures, 'max_attempts', r.max_attempts, 'cancel_requested', r.cancel_requested,
+           'parent_id', r.parent_id, 'error_type', r.error_type)
+         from ripresa.cli_task_rows as r where r.id = v_task_id));
     end if;
+    v_probed := v_probed + 1;
+    v_last := v_q;
   end loop;
-  return jsonb_build_object('tasks', to_jsonb(v_items), 'probed', least(cardinality(v_queues), v_max),
-    'next', case when cardinality(v_queues) > v_max then v_queues[v_max] end);
+  return jsonb_build_object('tasks', to_jsonb(v_items), 'probed', v_probed, 'next', case when v_more then v_last end);
 end $$;

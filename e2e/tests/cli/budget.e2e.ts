@@ -170,3 +170,30 @@ test('every read function reads at most its budget of index entries a call, at t
   }
   console.log(`index entries read a call, at 260 and 520 ready tasks a queue: ${JSON.stringify(reads)}`);
 });
+
+test('find_tasks_by_key charges every lookup to the budget, the task\'s too: 5,001 queues that each reserve the key for a live task take two pages within the budget, with stale and then fresh statistics, and list every task once (CLI Astra review 3, S10)', { timeout: 240_000 }, async ({ db }) => {
+  const s = await db.session();
+  const n = 5_001;
+  const key = 'invoice-2026-shared';
+  // Statistics taken while the tables were empty: stale once the queues and tasks exist.
+  await s.query('analyze ripresa.queues, ripresa.idempotency_keys, ripresa.tasks');
+  for (let done = 0; done < n; done += 1000) {
+    const items = Array.from({ length: Math.min(1000, n - done) }, (_, i) => ({ queue: `k${String(done + i).padStart(5, '0')}`, task: 'job', payload: {}, options: { idempotency_key: key } }));
+    await s.query('select count(*) from ripresa_v1.enqueue_many($1::jsonb)', [JSON.stringify(items)]);
+  }
+  const queues = Array.from({ length: n }, (_, i) => `k${String(i).padStart(5, '0')}`);
+  for (const stats of ['stale', 'fresh'] as const) {
+    if (stats === 'fresh') await s.query('vacuum analyze ripresa.queues, ripresa.idempotency_keys, ripresa.tasks');
+    const walk = await pages<{ tasks: Array<{ queue: string; task: { state: string } | null }>; probed: number }>(
+      s, `select ripresa_v1.find_tasks_by_key('${key}', null, $1)`, (next) => next);
+    // 3,333 queues, reservations and tasks and the entry that tells more remain, then 1,668 of each.
+    // At e1099db one page read 15,001 entries: 5,001 queues, 5,000 reservations and 5,000 tasks.
+    const read = walk.map((p) => p.read);
+    expect({ stats, pages: walk.length, probed: walk.map((p) => p.page.probed), over: read.filter((r) => r > BUDGET + 1) }, JSON.stringify(read)).toEqual({
+      stats, pages: 2, probed: [3_333, n - 3_333], over: [],
+    });
+    expect(walk.flatMap((p) => p.page.tasks.map((t) => t.queue))).toEqual(queues);
+    expect(walk.every((p) => p.page.tasks.every((t) => t.task?.state === 'ready'))).toBe(true);
+    console.log(`find_tasks_by_key, ${stats} statistics: index entries read a page ${JSON.stringify(read)}`);
+  }
+});

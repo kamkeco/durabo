@@ -330,12 +330,13 @@ from business identifiers. Who may see a result is judged by the role the CLI lo
 
 The task an idempotency key names (keys are scoped to a queue), through
 `ripresa_v1.find_tasks_by_key`: with `--queue`, one lookup of that queue's reservation; without,
-each queue's in name order, up to 5,000 queues a call, after which it prints a cursor to go on from
-(`--after`, with the same `--key`). Each match shows the task as `tasks list` does, or `deleted by
-retention` while its key stays reserved, until `RESERVED UNTIL`. The key goes to the engine as a
-bound parameter and is never shown back: not in the output, a cursor or an error (the shell's
-history and the process list are the operator's). Exit 6 when no task holds it in what was probed.
-JSON: `{"tasks": [{"queue", "task_id", "reserved_until", "task"}], "probed", "next"}`.
+each queue's in name order, within the read budget, every lookup charged as it happens (a queue's,
+its reservation's, its task's): up to 5,000 queues a call, 3,333 when each has the key, after which
+it prints a cursor to go on from (`--after`, with the same `--key`). Each match shows the task as
+`tasks list` does, or `deleted by retention` while its key stays reserved, until `RESERVED UNTIL`.
+The key goes to the engine as a bound parameter and is never shown back: not in the output, a
+cursor or an error (the shell's history and the process list are the operator's). Exit 6 when no
+task holds it in what was probed. JSON: `{"tasks": [{"queue", "task_id", "reserved_until", "task"}], "probed", "next"}`.
 
 **It needs a login with the producer role** (CLI Astra review 3, B5); any other exits 5, saying so,
 with the same error whether or not a task holds the key. Applications build idempotency keys from

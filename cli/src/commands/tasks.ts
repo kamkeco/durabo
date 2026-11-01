@@ -28,10 +28,11 @@ export const tasksFind: CommandSpec<Ctx> = {
     { name: 'after', type: 'string', value: '<cursor>', help: 'go on probing the queues after the cursor the previous run printed' },
   ],
   details: [
-    'Without --queue, each queue\'s reservation is looked up in turn, up to 5,000 queues a call, which then prints a cursor',
-    'to go on from. A task retention deleted shows as such while its key stays reserved. Exit 6 when no task holds the key',
-          '(in every queue probed). Needs a login with the producer role: a key is the application\'s, and confirming a guessed',
-      'one is a producer\'s read, as enqueueing with it already is, not an operator\'s (docs/cli.md).',
+    'Without --queue, each queue\'s reservation is looked up in turn, up to 5,000 queues a call (3,333 when each has the',
+    'key: its task is looked up too, within the same budget), which then prints a cursor to go on from. A task retention',
+    'deleted shows as such while its key stays reserved. Exit 6 when no task holds the key (in every queue probed).',
+    'Needs a login with the producer role: a key is the application\'s, and confirming a guessed one is a producer\'s read,',
+    'as enqueueing with it already is, not an operator\'s (docs/cli.md).',
   ].join('\n'),
   async run(ctx) {
     const key = ctx.str('key');
