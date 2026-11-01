@@ -970,7 +970,9 @@ A behaviour an older SDK can't handle arrives behind a new protocol version that
 
 **Counts.** Every transition of a task writes one row to `ripresa.metric_deltas` in its own
 transaction and subtransaction, from an `AFTER ... FOR EACH ROW` trigger on `ripresa.tasks`: an
-insert (`-` → state), an update of `state`, and the delete of a task that isn't final (state → `-`).
+insert (`-` → state), an update of `state` or of the routing key (a key that changes is the old
+key's exit, state → `-`, and the new key's entry, `-` → state), and the delete of a task that isn't
+final (state → `-`).
 The row holds the routing key, the two states, a cause (`''`; `continued` when `run` grows; for a
 transition that charges a failure or enters `failed`, `cancelled` or `quarantined` with a new error,
 the error's type when it is one of `lease_expired`, `deadline_exceeded`, `cancel_enforced`,
