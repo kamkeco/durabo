@@ -20,6 +20,10 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   tick_idle_buffers_growth       that over an idle tick on S
   tick_promote_buffers_per_task  buffers of the tick that promotes 5,000 due tasks, per task
   recovery_overshoot_ms          recovery past a 1 s lease after a killed worker, worst of 3 trials
+  burst_fresh_keys_ratio         32 claimers taking 1,000 tasks of fresh concurrency keys one at a
+                                 time at READ COMMITTED, with no back-off: claim calls per task, over
+                                 the same for 1,000 tasks of keys whose limits exist; only calls made
+                                 while more than 128 tasks were left count (review B7)
 
 A number gated against the baseline fails more than 10% above it; a ceiling is a design limit
 that holds whatever the baseline. Timing checks are re-measured once
@@ -34,6 +38,7 @@ import contextlib
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -71,8 +76,10 @@ GATES = {
     "tick_idle_buffers_growth": (True, 1.5),
     "tick_promote_buffers_per_task": (True, None),
     "recovery_overshoot_ms": (False, 1000),
+    "burst_fresh_keys_ratio": (True, 1.5),
 }
 TIMED = {"claim_p50_ratio", "recovery_overshoot_ms"}
+BURST_TASKS, BURST_CLAIMERS = 1_000, 32
 
 
 def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
@@ -90,6 +97,97 @@ def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
 
 def tick_buffers(conn) -> float:
     return call_buffers(conn, "select * from ripresa_v1.tick(null, 100)", None, rollback=False)
+
+
+def burst_setup(conn) -> None:
+    """Two queues with a per-key limit of 1: burst_existing, with BURST_TASKS tasks of keys whose
+    limits exist (one claim of a task of each made them, and those tasks completed), and burst_fresh,
+    with BURST_TASKS tasks of keys no claim has seen yet."""
+
+    def enqueue(queue: str, prefix: str) -> None:
+        items = [
+            {"queue": queue, "task": "job", "payload": i, "options": {"concurrency_key": f"{prefix}{i}"}}
+            for i in range(BURST_TASKS)
+        ]
+        conn.execute("select count(*) from ripresa_v1.enqueue_many(%s::jsonb)", (json.dumps(items),))
+
+    for queue in ("burst_existing", "burst_fresh"):
+        conn.execute("select ripresa_v1.put_queue(%s, '{\"max_running_per_key\": 1}')", (queue,))
+    enqueue("burst_existing", "k")
+    conn.execute(claims.CLAIM, (claims.WORKER, "burst_existing", claims.CAPS, BURST_TASKS, 3600000)).fetchall()
+    conn.execute(
+        """select count(ripresa_v1.complete(t.id, t.epoch, t.lease_token, 'null')) from ripresa.tasks as t
+           where t.queue = 'burst_existing' and t.state = 'running'"""
+    )
+    enqueue("burst_existing", "k")
+    enqueue("burst_fresh", "f")
+
+
+def burst(url: str, queue: str) -> dict:
+    """BURST_CLAIMERS threads claim one task at a time from `queue`, at READ COMMITTED and again at
+    once whatever they got, until they have all BURST_TASKS. A claim made while more than twice the
+    claimers' number of tasks are left always has a ready task no other claim holds, unless something
+    serializes the claims; the tail, where claimers spin while the last tasks go, depends on
+    scheduling, so only the calls before it count (`calls_per_task`). The count of tasks left lags
+    the server's by the replies threads haven't counted yet, so the margin is four times the
+    claimers' number."""
+    claimed: set = set()
+    mutex = threading.Lock()
+    t = {"calls": 0, "empty": 0, "body_calls": 0, "body_claimed": 0}
+    barrier = threading.Barrier(BURST_CLAIMERS + 1, timeout=120)
+    done = threading.Event()
+    errors: list = []
+    deadline = time.monotonic() + 300
+
+    def claimer() -> None:
+        worker = str(uuid.uuid4())
+        try:
+            with connect(url) as conn:
+                conn.execute("set default_transaction_isolation = 'read committed'")
+                barrier.wait()
+                while not done.is_set():
+                    if time.monotonic() > deadline:
+                        raise RuntimeError(f"{queue}: {len(claimed)} of {BURST_TASKS} claimed in 300 s")
+                    with mutex:
+                        body = BURST_TASKS - len(claimed) > 4 * BURST_CLAIMERS
+                    rows = conn.execute(claims.CLAIM, (worker, queue, claims.CAPS, 1, 3600000)).fetchall()
+                    ids = [r[0] for r in rows if r[0] is not None]
+                    with mutex:
+                        t["calls"] += 1
+                        t["empty"] += not ids
+                        t["body_calls"] += body
+                        t["body_claimed"] += len(ids) if body else 0
+                        claimed.update(ids)
+                        if len(claimed) >= BURST_TASKS:
+                            done.set()
+        except BaseException as error:  # noqa: BLE001 - reported below
+            errors.append(error)
+            done.set()
+            barrier.abort()
+
+    threads = [threading.Thread(target=claimer, daemon=True) for _ in range(BURST_CLAIMERS)]
+    for th in threads:
+        th.start()
+    try:
+        barrier.wait()
+    except threading.BrokenBarrierError:
+        pass
+    start = time.perf_counter()
+    for th in threads:
+        th.join()
+    seconds = time.perf_counter() - start
+    if errors:
+        raise errors[0]
+    return {**t, "seconds": round(seconds, 3), "calls_per_task": t["body_calls"] / max(t["body_claimed"], 1)}
+
+
+def burst_fresh_keys(url: str) -> tuple[float, dict]:
+    """burst_fresh_keys_ratio, and both bursts' counts."""
+    with connect(url) as conn:
+        burst_setup(conn)
+    existing = burst(url, "burst_existing")
+    fresh = burst(url, "burst_fresh")
+    return fresh["calls_per_task"] / existing["calls_per_task"], {"existing": existing, "fresh": fresh}
 
 
 def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
@@ -150,6 +248,8 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
 
     numbers["recovery_overshoot_ms"] = recovery_overshoot(s, url_s)
+    # Last, so its 3,000 tasks and 2,000 key limits weigh on no other number.
+    numbers["burst_fresh_keys_ratio"], extra["burst"] = burst_fresh_keys(url_s)
     s.close()
     l_.close()
     return numbers, extra
