@@ -1,11 +1,20 @@
 -- Reads for the CLI and the web UI (E19), part 3: one task in detail.
 
+-- A count read to 1,001 entries, as task_detail shows it: {"count" (at most 1,000), "capped"}.
+create function ripresa.cli_bounded(p_read bigint) returns jsonb
+language sql immutable
+as $$ select jsonb_build_object('count', least(p_read, 1000), 'capped', p_read > 1000) $$;
+
 -- Everything about a task an operator needs to see why it is where it is, as one JSON object, or
 -- NULL when the task is unknown (or retention deleted it): its row without payload or headers
 -- (the payload's size instead), result and error as ripresa_v1.task returns them, its lease, its
 -- wait, its last 20 attempts newest first, how many checkpoints it has ({"count", "capped"}, at
--- most 1,000 counted), and up to 50 audit entries (in no particular order). Every part is read by
--- its index: at most 1,075 entries in all, well within ripresa.cli_scan_rows().
+-- most 1,000 counted), and up to 50 audit entries (in no particular order). A held task's flow
+-- names the concurrency limit it waits for (E09, held_by): the queue's own or its key's, the limit,
+-- whether suspended tasks keep their slots, and the slots in use, owed by a lowered limit, and the
+-- tasks held for it, each counted to 1,000 ({"count", "capped"}), from that limit's own rows by
+-- their keys, never flow_status over every key. Every part is read by its index: at most 4,080
+-- entries in all, well within ripresa.cli_scan_rows().
 --
 -- Who sees what (contract, "Operator reads (E19)"): the result goes only to a caller that may
 -- already read it through ripresa_v1.task, which the role map gives to producers and observers
@@ -35,6 +44,13 @@ as $$
     'attempt_deadline_at', ripresa.iso(t.attempt_deadline_at), 'progress_at', ripresa.iso(t.progress_at),
     'run_ms', t.run_ms, 'progress_ms', t.progress_ms, 'parent_id', t.parent_id, 'root_id', t.root_id,
     'error', t.error, 'payload_bytes', octet_length(t.payload::text), 'result_bytes', octet_length(t.result::text),
+    'concurrency_key', t.flow_key,
+    'flow', (select jsonb_build_object('limit', case when k.key is null then 'queue' else 'key' end, 'queue', k.queue, 'key', k.key,
+                                       'max_running', k.max_running, 'keep_slots', k.keep_slots,
+                                       'in_use', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.flow_slots as s where s.key_id = k.id limit 1001) as x)),
+                                       'owed', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.flow_owed as o where o.key_id = k.id limit 1001) as x)),
+                                       'held', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = k.id limit 1001) as x)))
+             from ripresa.flow_keys as k where t.state = 'held' and k.id = t.held_by),
     'lease_expires_at', (select ripresa.iso(l.expires_at) from ripresa.leases as l where l.task_id = t.id),
     'wait', (select jsonb_build_object('kind', w.kind, 'name', w.name, 'seq', w.seq, 'topic', w.topic,
                                        'children', cardinality(w.children), 'mode', w.mode,

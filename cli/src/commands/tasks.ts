@@ -95,8 +95,38 @@ interface Attempt {
   readonly error_message: string | null;
 }
 
+/** The concurrency limit a held task waits for (task_detail's flow), its counts read to 1,000. */
+interface Flow {
+  readonly limit: 'queue' | 'key';
+  readonly queue: string;
+  readonly key: string | null;
+  readonly max_running: number;
+  readonly keep_slots: boolean;
+  readonly in_use: { count: number; capped: boolean };
+  readonly owed: { count: number; capped: boolean };
+  readonly held: { count: number; capped: boolean };
+}
+
+/** What holds a held task and what an operator can do: the lines of `tasks show`'s "held by". */
+export function holdingLimit(id: string, state: string, flow: Flow | null): string[] {
+  if (state !== 'held') return [];
+  if (flow === null) return ['a concurrency limit since removed: tick\'s flow job admits it at its next run (`ripresa doctor` checks that tick runs)'];
+  const which = flow.limit === 'key' ? `the limit of concurrency key ${JSON.stringify(flow.key)} in queue ${flow.queue}` : `queue ${flow.queue}'s own limit`;
+  const setting = flow.limit === 'key' ? 'max_running_per_key' : 'max_running';
+  const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
+  return [
+    `${which}: at most ${int(flow.max_running)} running, ${n(flow.in_use)} in use, ${n(flow.owed)} owed, ${n(flow.held)} held for it`,
+    ...(flow.owed.count > 0 ? [`the limit was lowered: tasks that finish pay back the ${n(flow.owed)} owed slot(s) before any held task starts`] : []),
+    ...(flow.keep_slots ? ['suspended tasks keep their slots in it (keep_slots): a sleeping or waiting holder still counts'] : []),
+    `it starts once a slot frees: when a task holding one finishes (\`ripresa tasks list --state running --queue ${flow.queue}\`), or once an administrator raises the limit (select * from ripresa_v1.put_queue('${flow.queue}', '{"${setting}": ${flow.max_running + 1}}')); or cancel it: \`ripresa tasks cancel ${id}\``,
+  ];
+}
+
 interface TaskDetail extends TaskItem {
   readonly idempotency_key: string | null;
+  readonly concurrency_key: string | null;
+  /** A held task's: the concurrency limit it waits for (E09); null otherwise, or for a limit since removed. */
+  readonly flow: Flow | null;
   readonly started_at: string | null;
   readonly epoch: number;
   readonly worker_id: string | null;
@@ -119,7 +149,7 @@ interface TaskDetail extends TaskItem {
 
 export const tasksShow: CommandSpec<Ctx> = {
   path: ['tasks', 'show'],
-  summary: 'one task in detail: state, timing, lease, wait, attempts, result or error, audit',
+  summary: 'one task in detail: state, timing, lease, wait, the limit holding it, attempts, result or error, audit',
   args: [{ name: 'task-id', help: 'the task\'s id' }],
   details: [
     'The payload isn\'t shown, only its size. The result is shown to a role mapped to observer or producer, the roles',
@@ -144,6 +174,8 @@ export const tasksShow: CommandSpec<Ctx> = {
       ['priority', String(task.priority)],
     ];
     if (task.idempotency_key !== null) lines.push(['key', task.idempotency_key]);
+    if (task.concurrency_key !== null) lines.push(['concurrency key', task.concurrency_key]);
+    holdingLimit(task.task_id, task.state, task.flow).forEach((line, i) => lines.push([i === 0 ? 'held by' : '', line]));
     if (task.worker_id !== null) lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}`]);
     if (task.start_deadline_at !== null || task.total_deadline_at !== null) lines.push(['deadlines', `start ${time(task.start_deadline_at)}, total ${time(task.total_deadline_at)}`]);
     if (task.wait !== null) {
@@ -160,7 +192,7 @@ export const tasksShow: CommandSpec<Ctx> = {
     }
     if (task.error !== null) lines.push(['error', excerpt(task.error)]);
     const width = Math.max(...lines.map(([k]) => k.length)) + 2;
-    ctx.out(lines.map(([k, v]) => `${`${k}:`.padEnd(width)}${v}`).join('\n'));
+    ctx.out(lines.map(([k, v]) => `${(k === '' ? '' : `${k}:`).padEnd(width)}${v}`).join('\n'));
     if (task.attempts.length > 0) {
       ctx.out('\nattempts (newest first, at most 20):');
       ctx.out(table(task.attempts, [

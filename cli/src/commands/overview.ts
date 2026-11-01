@@ -105,11 +105,30 @@ interface QueueItem {
   readonly default_lease_ms: number;
   readonly counts: Record<string, Count>;
   readonly oldest_finished_at: string | null;
+  /** Flow control's settings (E09), null for no limit. */
+  readonly flow: {
+    readonly max_running: number | null;
+    readonly max_running_per_key: number | null;
+    readonly keep_slots: boolean;
+    readonly keep_slots_per_key: boolean;
+    readonly max_outstanding: number | null;
+  };
+}
+
+/** A queue's flow-control limits, for the queues table: `-` for none. */
+export function limits(f: QueueItem['flow']): string {
+  const keep = (k: boolean) => (k ? ' (keeps slots)' : '');
+  const parts = [
+    f.max_running === null ? '' : `running ${int(f.max_running)}${keep(f.keep_slots)}`,
+    f.max_running_per_key === null ? '' : `per key ${int(f.max_running_per_key)}${keep(f.keep_slots_per_key)}`,
+    f.max_outstanding === null ? '' : `outstanding ${int(f.max_outstanding)}`,
+  ].filter(Boolean);
+  return parts.length === 0 ? '-' : parts.join(', ');
 }
 
 export const queues: CommandSpec<Ctx> = {
   path: ['queues'],
-  summary: 'queues with their settings and task counts per state',
+  summary: 'queues with their settings, flow control\'s limits included, and task counts per state',
   flags: [
     { name: 'limit', type: 'int', value: '<n>', help: 'queues per page, 1 to 100 (default 50)' },
     { name: 'after', type: 'string', value: '<cursor>', help: 'the next page, from the cursor the previous page printed' },
@@ -130,7 +149,8 @@ export const queues: CommandSpec<Ctx> = {
       { header: 'PAUSED', value: (q) => (q.paused ? 'yes' : 'no') },
       ...['ready', 'scheduled', 'running', 'waiting', 'held', 'quarantined', 'failed'].map((s) => ({ header: s.toUpperCase(), value: c(s), right: true })),
       { header: 'RETENTION', value: (q) => duration(q.retention_ms), right: true },
-      { header: 'OLDEST FINISHED', value: (q) => time(q.oldest_finished_at) },
+      { header: 'LIMITS', value: (q) => limits(q.flow) },
+        { header: 'OLDEST FINISHED', value: (q) => time(q.oldest_finished_at) },
     ]));
     ctx.out(`\ncounts stop at ${int(QUEUE_CAP)} ("${int(QUEUE_CAP)}+") per state until E18's metrics`);
     if (page.capped) ctx.out('(this page read 10,000 index entries, its budget, and stopped early: the next page counts the rest)');

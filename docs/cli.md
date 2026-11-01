@@ -130,10 +130,13 @@ budget's share of each: 6,000 ready, 6,000 scheduled and 5,100 running tasks sho
 
 ### `queues [--limit <n>] [--after <cursor>]`
 
-Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, and
-when the oldest finished task finished. JSON: `{"queues": [{"queue", "paused", "retention_ms",
-"default_max_attempts", "default_lease_ms", "default_retry", "created_at", "updated_at", "counts":
-{"<state>": {"count", "capped"}}, "oldest_finished_at"}], "next", "capped", "count_cap"}`. A queue whose
+Queues by name, 50 a page (at most 100): paused, task counts per state up to 1,000, retention, flow
+control's limits (`LIMITS`: `running <n>`, `per key <n>`, either with `(keeps slots)`, and
+`outstanding <n>`; `-` for none), and when the oldest finished task finished. JSON: `{"queues":
+[{"queue", "paused", "retention_ms", "default_max_attempts", "default_lease_ms", "default_retry",
+"flow": {"max_running", "max_running_per_key", "keep_slots", "keep_slots_per_key",
+"max_outstanding"}, "created_at", "updated_at", "counts": {"<state>": {"count", "capped"}},
+"oldest_finished_at"}], "next", "capped", "count_cap"}` (a limit is null when the queue has none). A queue whose
 counts the page's budget can't finish goes to the next page; running tasks are counted among the
 first 1,111 of the running set, read once a page.
 
@@ -173,6 +176,15 @@ One task: state, attempts used, times, idempotency key, its worker and lease, de
 parent, payload size (never the payload), result or error, its last 20 attempts, its checkpoints
 (counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
 JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
+
+A task held by flow control (E09) shows its concurrency key and, under `held by:`, the limit holding
+it: its key's (`max_running_per_key`) or its queue's own (`max_running`), at most how many run, the
+slots in use, those a lowered limit still owes and the tasks held for it (each counted to 1,000),
+whether suspended tasks keep their slots, and what an operator can do: wait for a holder to finish
+(`ripresa tasks list --state running --queue <q>`), raise the limit with `put_queue` as an
+administrator, or cancel the task. JSON: `concurrency_key`, and `flow`: `{"limit": "queue" or "key",
+"queue", "key", "max_running", "keep_slots", "in_use", "owed", "held"}`, null for a task that isn't
+held. It's read from that limit's own rows by their keys, never `flow_status` over every key.
 
 The result is shown to a role mapped to observer or producer, the roles that read it through
 `task`; a role mapped to administrator alone sees its size (`result_bytes`, like `payload_bytes`)
