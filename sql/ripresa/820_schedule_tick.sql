@@ -576,9 +576,10 @@ begin
           raise;
         when others then
         -- E05's rule (b): only a schedule's own error, a held row or a full queue (RP001,
-        -- backpressure) is handled here. Anything else (resource, connection or configuration
+        -- backpressure) is handled here, and a drained version (RP004, E11), which quarantines
+        -- the schedule. Anything else (resource, connection or configuration
         -- errors) aborts the tick, which the caller runs again.
-        if ripresa.tick_error_kind(sqlstate) = 'fatal' and sqlstate <> 'RP001' then
+        if ripresa.tick_error_kind(sqlstate) = 'fatal' and sqlstate not in ('RP001', 'RP004') then
           raise;
         end if;
         if v_lo = v_hi then

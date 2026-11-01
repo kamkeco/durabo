@@ -82,3 +82,62 @@ export function history(r: Runner, taskId: string) {
     [taskId],
   );
 }
+
+/** drain_version, as the runner's role. */
+export async function drain(r: Runner, queue: string, task: string, version: number, options: Record<string, unknown> = {}): Promise<string> {
+  const sql = 'select ripresa_v1.drain_version($1, $2, $3, $4) as s';
+  return (await r.one<{ s: string }>(sql, [queue, task, version, JSON.stringify(options)])).s;
+}
+
+/** undrain_version, as the runner's role. */
+export async function undrain(r: Runner, queue: string, task: string, version: number, options: Record<string, unknown> = {}): Promise<string> {
+  const sql = 'select ripresa_v1.undrain_version($1, $2, $3, $4) as s';
+  return (await r.one<{ s: string }>(sql, [queue, task, version, JSON.stringify(options)])).s;
+}
+
+export type Live = Record<'ready' | 'scheduled' | 'held' | 'waiting' | 'quarantined' | 'running', boolean | null>;
+
+export interface DrainStatus {
+  state: 'settling' | 'draining' | 'empty' | 'not_draining';
+  generation: string | null;
+  live: Live | null;
+  waiting_for: Record<string, string | number | null> | null;
+  schedules: number;
+  drained_at: string | null;
+  settled_at: string | null;
+}
+
+export const DRAIN_STATUS_SQL = 'select ripresa_v1.drain_status($1, $2, $3) as s';
+
+/**
+ * drain_status, as the CLI calls it: at READ COMMITTED in a transaction of its own (whatever the
+ * database's default level), or else as a statement of the caller's open transaction.
+ */
+export async function drainStatus(r: Runner, queue: string, task: string, version: number, own = true): Promise<DrainStatus> {
+  if (!own) return (await r.one<{ s: DrainStatus }>(DRAIN_STATUS_SQL, [queue, task, version])).s;
+  await r.query('begin isolation level read committed');
+  try {
+    const { s } = await r.one<{ s: DrainStatus }>(DRAIN_STATUS_SQL, [queue, task, version]);
+    await r.query('commit');
+    return s;
+  } catch (err) {
+    await r.query('rollback').catch(() => undefined);
+    throw err;
+  }
+}
+
+/** The key's drain row as stored, read as the owner; null when the key isn't drained. */
+export async function drainRow(r: Runner, queue: string, task: string, version: number) {
+  const rows = await r.query<{ mark: string; horizon: string | null; settled_at: Date | null; actor: string; on_behalf_of: string | null; reason: string | null }>(
+    `select mark::text as mark, horizon::text as horizon, settled_at, actor, on_behalf_of, reason
+       from ripresa.version_drains where queue = $1 and task = $2 and version = $3`,
+    [queue, task, version],
+  );
+  return rows[0] ?? null;
+}
+
+/** The queue's drains counter. */
+export async function drainsOf(r: Runner, queue: string): Promise<number | null> {
+  const rows = await r.query<{ drains: number }>('select drains from ripresa.queues where name = $1', [queue]);
+  return rows[0]?.drains ?? null;
+}
