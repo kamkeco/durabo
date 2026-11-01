@@ -130,9 +130,12 @@ logging) is the same in Python, TypeScript and the CLI:
 
 ```text
 connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s
-machinery_version()                 -- 42883: an install from before E17 (below)
+machinery_version()                 -- 42883: an install from before E17 (below); 3F000: nothing
+                                    -- installed: a client carrying the install files installs
+                                    -- them in one transaction and starts again here
 migrate_lock(): acquired; held: show the holder and the advice, ask again each second
-  (takeover, held by your login role: set role none; end it; set role to the owner; ask again)
+  (takeover, held by your login role: set role none; pg_terminate_backend(pid), no timeout;
+   look for it every 50 ms until it is gone or the deadline passes; set role to the owner; ask again)
 migrate_adopt(bundle)               -- adopted, or not needed
 migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress,
                                     -- replaced, registered

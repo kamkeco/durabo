@@ -1,17 +1,20 @@
 // The client's rules that every client builds from the loop's text (E17, Astra's E17 S1 to S3): a
 // committed report, a batch's again included, resets the errors in a row, and the run stops at the
 // 20th; every exit cleans up, by closing a session the client opened or by the finalizer on one the
-// caller owns, the error that ended the run reported first; and one deadline bounds the whole lock
-// acquisition, the own-login takeover's wait included. Contract: "Upgrades and history (E17)", "The
-// loop", calls 2 and 6 and "Every exit".
+// caller owns, the error that ended the run reported first; one deadline bounds the whole lock
+// acquisition, the own-login takeover's wait included; and a client that carries the install files
+// installs them where nothing is installed. Contract: "Upgrades and history (E17)", "The loop", calls
+// 1, 2 and 6 and "Every exit".
 
 import pg from 'pg';
 
+import { engineSql } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { backendPidOf } from '../../support/backends.ts';
 import { migrate } from '../../support/migrate.ts';
 import type { MigrateResult } from '../../support/migrate.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { sqlError, withScratch } from '../security/helpers.ts';
 import { FINISH, bundleWith, checksum, releaseBundle, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
@@ -170,5 +173,76 @@ test('one deadline bounds the whole acquisition: an own-login session that doesn
         await mine.end().catch(() => {});
       }
     });
+  });
+});
+
+test('the own-login takeover keeps the deadline within about 100 ms when the session it ends lingers: pg_terminate_backend without its timeout, then a look every 50 ms (round 6)', async () => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const bundle = JSON.stringify(releaseBundle());
+    await withLoginRoles(scratch, ['member'], async ({ member }) => {
+      await admin.query(`grant "${scratch.owner}" to "${member!.name}"`);
+      await admin.query(`grant pg_execute_server_program to "${member!.name}"`);
+      const stuck = new pg.Client({ connectionString: member!.url, application_name: 'e17-lingers' });
+      stuck.on('error', () => {});
+      await stuck.connect();
+      try {
+        await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
+        const pid = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
+        expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+        // A session that can't end for about 3 s once signalled: blocked writing to a program that
+        // never reads, the write restarted after the signal, until the program exits. The program
+        // ignores SIGTERM, which pg_terminate_backend sends to the backend's whole process group:
+        // a program that died of it would close the pipe, and the session would end at once.
+        await stuck.query('set role none');
+        const copying = stuck
+          .query(`copy (select repeat('x', 1000) from generate_series(1, 2000)) to program 'trap "" TERM; exec sleep 3'`)
+          .catch(() => undefined);
+        await waitUntil(
+          async () => ((await admin.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).rows.length > 0 ? true : undefined),
+          `session ${pid} isn't copying`,
+        );
+        let start = 0;
+        const error = await sqlError(
+          migrate({ url: member!.url, role: scratch.owner, bundle, takeover: true, lockWaitMs: 1_000, hook: (point) => void (point === 'lock' && (start = performance.now())) }),
+        );
+        // From the call to migrate_lock, which starts the deadline, to the end of the run's cleanup.
+        const late = Math.round(performance.now() - start - 1_000);
+        expect({ code: error?.code, message: error?.message, late: late < 100 ? 'under 100 ms' : `${late} ms` }).toEqual({
+          code: '55P03',
+          message: `session ${pid}, which holds the migration lock, didn't end before the lock's deadline`,
+          late: 'under 100 ms',
+        });
+        await copying;
+      } finally {
+        await stuck.end().catch(() => {});
+      }
+    });
+  });
+});
+
+test('a client that carries the install files installs them where nothing is installed, in one transaction that records the base, and starts again at call 1; a dry run never installs (round 6)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    const column: Step = { kind: 'tx', statement: 'alter table ripresa.tasks add column e17_c int', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 };
+    const bundle = JSON.stringify(await bundleWith(db, [{ name: 'a column', steps: [column, FINISH] }]));
+    const install = engineSql().files.map((f) => f.text);
+    const admin = await scratch.session();
+    const nothing = 'this database has no Ripresa install: install the engine first';
+    const without = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle }));
+    expect([without?.code, without?.message]).toEqual(['3F000', nothing]);
+    const dry = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle, install, dryRun: true }));
+    expect([dry?.code, dry?.message]).toEqual(['3F000', `${nothing}; a run would install it from the files this client carries`]);
+    expect((await admin.query("select count(*)::int as n from pg_namespace where nspname in ('ripresa', 'ripresa_v1')")).rows).toEqual([{ n: 0 }]);
+    const lines: string[] = [];
+    const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle, install, log: (line) => lines.push(line) });
+    expect(lines.slice(0, 2)).toEqual(['installed the engine, which recorded the bundle\'s base migration', 'machinery 1']);
+    expect(run.loaded.map((m) => `${m.version} ${m.status}`)).toEqual(['1 installed', '2 registered']);
+    expect(run.schemaVersion).toBe(2);
+    expect((await admin.query('select version, recorded_by, applied_at is not null as applied from ripresa.migrations order by version')).rows).toEqual([
+      { version: 1, recorded_by: 'install', applied: true },
+      { version: 2, recorded_by: 'load', applied: true },
+    ]);
+    expect((await admin.query("select pg_get_userbyid(nspowner) as owner from pg_namespace where nspname = 'ripresa'")).rows).toEqual([{ owner: scratch.owner }]);
   });
 });
