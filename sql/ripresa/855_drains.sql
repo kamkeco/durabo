@@ -144,18 +144,49 @@ alter table ripresa.queues add column drains int not null default 0 check (drain
 create index tasks_versions on ripresa.tasks (queue, task, handler_version, state, id)
   where state in ('scheduled', 'held', 'waiting', 'quarantined');
 
+-- The drain signal (design section 2.6, "REPEATABLE READ and SERIALIZABLE enqueues read the drain
+-- signal"; round 3's B5), the Snapshots rule's fourth mechanism (contract section 3): a signal
+-- outside MVCC, read after the transaction's xid is assigned. drain_signal is a sequence each drain
+-- advances before it commits, under drain_ack's row lock, so one drain at a time is between its
+-- nextval and its commit; drain_ack's one row holds the value the last committed drain (or tick's
+-- catch-up) wrote. Both are the owner's only. It fails closed: the install takes the sequence's
+-- first value, so the two start equal at 1, and a null on either side differs from the other.
+create sequence ripresa.drain_signal cache 1;
+create table ripresa.drain_ack (
+  one boolean primary key default true check (one),
+  v bigint not null
+);
+insert into ripresa.drain_ack (v) values (nextval('ripresa.drain_signal'));
+
 -- The drain check of every way of creating a task: enqueue, enqueue_many, spawn and schedule
 -- occurrences through enqueue_checked, after an idempotency key's reservation (a repeated key still
 -- returns its task), and continue_as_new, after its cancellation check, into the version given or
 -- kept. RP004 when the key is drained, with nothing written. p_drains is the queue's counter as the
 -- caller read it (null: read here); version_drains is probed only when it is above 0. A drain
 -- applies to the calls whose snapshot sees it: drain_status's barrier waits for the READ COMMITTED
--- calls that missed it.
+-- calls that missed it. At REPEATABLE READ and SERIALIZABLE, whose snapshot may be imported from
+-- another transaction (which the barrier can't see), it first reads the drain signal, on every
+-- queue: it assigns the transaction's xid, then compares the sequence's last value with drain_ack as
+-- the snapshot reads it, and raises 40001 when they differ, which they do whenever a drain committed
+-- after the snapshot (design section 2.6, "Why it is enough"). It runs as the owner (every caller
+-- is SECURITY DEFINER), so 18's null for a caller without the sequence's privileges never reaches
+-- it, and a null would differ anyway. A READ COMMITTED check reads neither.
 create function ripresa.drain_check(p_queue text, p_task text, p_version int, p_drains int default null)
 returns void
 language plpgsql
 as $$
 begin
+  if current_setting('transaction_isolation') in ('repeatable read', 'serializable') then
+    -- The xid first: a check that read the signal before it could miss a drain whose barrier's
+    -- horizon then precedes this transaction's xid (VersionDrain's SignalBeforeXid).
+    perform pg_current_xact_id();
+    if pg_sequence_last_value('ripresa.drain_signal') is distinct from (select a.v from ripresa.drain_ack as a) then
+      raise exception 'a version drain committed after this transaction''s snapshot'
+        using errcode = 'serialization_failure',
+          detail = 'The drain signal is ahead of drain_ack as this snapshot reads it: a drain committed after it, or one rolled back that tick hasn''t caught up yet.',
+          hint = 'Retry the transaction: a new snapshot sees the drain (RP004) or none.';
+    end if;
+  end if;
   if coalesce(p_drains, (select q.drains from ripresa.queues as q where q.name = p_queue), 0) > 0 then
     if exists (select 1 from ripresa.version_drains as d
                where d.queue = p_queue and d.task = p_task and d.version = p_version) then
@@ -169,8 +200,10 @@ end $$;
 -- Drains a version: every way of creating a task of (p_queue, p_task, p_version) then raises
 -- RP004, for the calls whose snapshot sees the drain; drain_status says when the others have ended
 -- and no live task is left. The drain's mark is its own transaction's xid. Creates the queue if it
--- doesn't exist, so the counter is on its row. Options: on_behalf_of (1-255 bytes), reason (1-1,000
--- bytes). Audited. Status: draining (recorded now) or already_draining.
+-- doesn't exist, so the counter is on its row. It locks drain_ack's row first and advances the drain
+-- signal before it commits: a REPEATABLE READ or SERIALIZABLE check whose snapshot misses the drain
+-- then raises 40001. Options: on_behalf_of (1-255 bytes), reason (1-1,000 bytes). Audited. Status:
+-- draining (recorded now) or already_draining.
 create function ripresa_v1.drain_version(p_queue text, p_task text, p_version int, p_options jsonb default '{}')
 returns text
 language plpgsql security definer
@@ -183,6 +216,7 @@ begin
   perform ripresa.check_name('task', p_task);
   perform ripresa.check_int('version', p_version, 1, 2147483647);
   v_opts := ripresa.admin_options(p_options);
+  perform 1 from ripresa.drain_ack as a for update;
   perform ripresa.ensure_queue(p_queue);
   insert into ripresa.version_drains (queue, task, version, drained_at, actor, on_behalf_of, reason, mark)
   values (p_queue, p_task, p_version, ripresa.now(), session_user,
@@ -193,6 +227,7 @@ begin
     return 'already_draining';
   end if;
   update ripresa.queues as q set drains = q.drains + 1 where q.name = p_queue;
+  update ripresa.drain_ack as a set v = nextval('ripresa.drain_signal');
   perform ripresa.audit('drain_version', null, v_opts.o_on_behalf_of, jsonb_build_object(
     'queue', p_queue, 'task', p_task, 'version', p_version, 'reason', v_opts.o_reason));
   return 'draining';
@@ -222,6 +257,31 @@ begin
   perform ripresa.audit('undrain_version', null, v_opts.o_on_behalf_of, jsonb_build_object(
     'queue', p_queue, 'task', p_task, 'version', p_version, 'reason', v_opts.o_reason));
   return 'undrained';
+end $$;
+
+-- tick's catch-up of the drain signal, on each run (design section 2.6, "Catching up"). A drain that
+-- rolled back has advanced the sequence anyway, and so has a crash, after which a sequence resumes
+-- past the values it logged ahead: until drain_ack catches up, every check at REPEATABLE READ and
+-- SERIALIZABLE raises 40001. When the two differ, it takes drain_ack's row with SKIP LOCKED (a
+-- drain holding it is in flight, and the next tick looks again) and writes the sequence's last
+-- value, read under the lock, where no drain is between its nextval and its commit, so the value
+-- covers finished drains only. Two reads and no lock when they agree; never waits. Returns whether
+-- it wrote.
+create function ripresa.catch_up_drain_signal() returns boolean
+language plpgsql
+as $$
+declare
+  v_last bigint := pg_sequence_last_value('ripresa.drain_signal');
+begin
+  if v_last is null or v_last = (select a.v from ripresa.drain_ack as a) then
+    return false;
+  end if;
+  perform 1 from ripresa.drain_ack as a for update skip locked;
+  if not found then
+    return false;
+  end if;
+  update ripresa.drain_ack as a set v = coalesce(pg_sequence_last_value('ripresa.drain_signal'), a.v);
+  return true;
 end $$;
 
 -- drain_status's steps, each a function of its own so a test can run them in any order (round 3's
