@@ -176,8 +176,20 @@ def main() -> None:
     parser.add_argument("--health-port", type=int, default=None, help="the worker's health_port option (0: any)")
     parser.add_argument("--liveness-bound", type=float, default=None, help="the worker's liveness_bound option")
     parser.add_argument("--stuck-claims-after", type=int, default=None, help="claims after the first N never answer")
+    parser.add_argument(
+        "--default-logging", action="store_true", help="no logging configured: what Python's last resort shows"
+    )
     args = parser.parse_args()
-    ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
+    if args.default_logging:
+        # Nothing configured, as in an application that never touches logging: records reach
+        # Python's last-resort handler, WARNING and above. Its format only gains the level and the
+        # logger, so a test can tell each record's level (Python round 12, item 14).
+        resort = logging.StreamHandler(sys.stderr)
+        resort.setLevel(logging.WARNING)
+        resort.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        logging.lastResort = resort
+    else:
+        ripresa.enable_logging(logging.DEBUG if args.debug else logging.INFO)
     if args.renewal_name is not None:
         _name_renewal(args.renewal_name)
     if args.transactions_name is not None:
