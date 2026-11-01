@@ -34,6 +34,47 @@ export function outline(r: Runner, taskId: string): Promise<{ last_seq: number; 
   return r.one('select * from ripresa_v1.replay_outline($1)', [taskId]);
 }
 
+export interface Barrier {
+  horizon: string | null;
+  passed: boolean;
+  waiting_for: Record<string, string | number | null> | null;
+}
+
+const BARRIER_SQL = 'select horizon::text as horizon, passed, waiting_for from ripresa.xact_barrier($1::xid8, $2::xid8, $3)';
+
+/**
+ * ripresa.xact_barrier, in a READ COMMITTED transaction of its own (`own`, whatever the database's
+ * default level), or else as a statement of the caller's.
+ */
+export async function barrier(r: Runner, mark: string, horizon: string | null = null, xids = true, own = true): Promise<Barrier> {
+  if (!own) return r.one<Barrier>(BARRIER_SQL, [mark, horizon, xids]);
+  await r.query('begin isolation level read committed');
+  try {
+    const row = await r.one<Barrier>(BARRIER_SQL, [mark, horizon, xids]);
+    await r.query('commit');
+    return row;
+  } catch (err) {
+    await r.query('rollback').catch(() => undefined);
+    throw err;
+  }
+}
+
+/** A committed change whose mark is its own transaction's xid, as drain_version records it. */
+export async function change(r: Runner): Promise<string> {
+  await r.query('begin');
+  const { mark } = await r.one<{ mark: string }>('select pg_current_xact_id()::text as mark');
+  await r.query('commit');
+  return mark;
+}
+
+/** The xid of the runner's transaction, assigned if it has none. */
+export async function xidOf(r: Runner): Promise<string> {
+  return (await r.one<{ xid: string }>('select pg_current_xact_id()::text as xid')).xid;
+}
+
+/** An xid8 as the activity views show it: its 32-bit xid. */
+export const xid32 = (xid8: string): string => (BigInt(xid8) % 2n ** 32n).toString();
+
 /** Every row of the task's history, patches included, in seq order. */
 export function history(r: Runner, taskId: string) {
   return r.query<{ seq: number; kind: string; name: string; value: unknown }>(
