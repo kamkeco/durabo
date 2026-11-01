@@ -643,3 +643,76 @@ envelope on the reference machine.
 | **6. Bench** | the engine builder or `ws/perf` | `bench/metrics.py` (1M pending, 10M finished); gate numbers (round 1) | the envelope run | yes |
 | **7. E11's inventory** | E11's engine round | `version_inventory` reads `metric_gauges`; its index dropped if the coordinator agrees (Part 4, Q3) | E11's inventory tests | with E11 |
 | 1.1 | | TypeScript SDK spans, metrics and logs under the same names; attempt-to-attempt links (protocol 2, Part 4, Q4); `baggage` as an opt-in; `ripresa metrics --listen` as an exporter | | no |
+
+## Part 3: measurements
+
+All timings ran on 127.0.0.1:55442 (PostgreSQL 17.11, durable settings) under the bench lock,
+`select pg_advisory_lock(20261028, 1)` held by a dedicated session to `postgres` for each whole run
+(bench/common.py's `bench_lock`), in bench databases created and dropped by the run. Probes ran on
+:55440 in scratch databases named `e18_*`, dropped afterwards. The machine is shared: its load
+average was 12 to 37 during the runs, so throughput is indicative and buffers are the exact measure.
+The scripts and their JSON results are under `/tmp/e18/` (named below); nothing of them is committed.
+
+### 3.1 The counters' write cost (`/tmp/e18/bench_counters.py`)
+
+Each candidate is `main`'s engine (b4150eb) plus one file, `905_metric_counts.sql`
+(`/tmp/e18/variants/*.sql`), installed by bench/common.py's `install_engine` from
+`/tmp/e18/eng-<variant>`. Per variant, in two runs of two rounds each, interleaved forward and back:
+buffers of one call from `EXPLAIN (ANALYZE, BUFFERS)` (bench/common.py's `call_buffers`: nested
+statements and their triggers included, as bench/gate.py measures); 32 claimer processes draining
+20,000 ready tasks (claim with limit 1, then 10; complete per task); 32 producer processes making 300
+single-task enqueues each; a sampler of `pg_stat_activity` every 20 ms counting the samples in which
+a session of the database waited on a lock; and at the end, every derived gauge against the table.
+bench/drain.py's worker can't be reused: it passes a claim's give-up row (`task_id` null, section 7)
+to `complete` and dies (`bench/drain.py:67`), so the script has its own loop.
+
+| Variant | enqueue | delayed | `enqueue_many`, per task | claim | claim of 10, per task | complete | fail, retry |
+|---|---|---|---|---|---|---|---|
+| `main` | 13 | 10 | 11.13 | 43 | 41.4–43.3 | 49–51 | 47–49 |
+| (a) one row per key, upsert | 18 | 16 | 16.13 | 50 | 47.5–49.4 | 56–58 | 54–56 |
+| (b) 16 shards by backend, upsert | 18 | 16 | 16.13 | 50 | 47.5 | 56 | 54 |
+| (b′) adaptive, by `ctid` (`flow_counts`) | 20 | 17 | 18.13 | 51 | 51.3 | 59 | 57 |
+| (b″) adaptive, by id | 21 | 18 | 19.13 | 52 | 52.3 | 60 | 58 |
+| (c) deltas, no index | 15 | 12 | 13.15 | 46 | 44.4–46.3 | 52–54 | 50–52 |
+| (c) deltas with an identity key, through a function | 20 | 17 | 19.16 | 52 | 52.3 | 60 | 58 |
+| **the prototype**: (c) with its key, cause, `ms` and the attempt probe, inserted by the trigger itself | **17** | **14** | **16.16** | **49** | 47.4–49.3 | **57–59** | **55–57** |
+
+The prototype's `complete` and `fail` include the attempt probe of 2.3 (about 3 buffers); with
+`tasks.claimed_at` (Part 4, Q5) they would cost about what a claim adds. Calling a SQL function from
+the trigger cost 3 buffers more than inserting directly.
+
+| Variant | waits, claim of 1 (`transactionid` samples) | waits, claim of 10 | waits, 32 producers | tasks/s, claim of 1 | tasks/s, claim of 10 | enqueues/s | unfolded rows at the end |
+|---|---|---|---|---|---|---|---|
+| `main` | 37–53% (368–791) | 56–57% | 0–13% | 892–1,356 | 1,253–1,937 | 3,706–6,856 | – |
+| (a) | 94–95% (19,336–22,285) | 91–92% | 67–78% | 582–616 | 489–707 | 655–2,111 | 10 |
+| (b) | 80–84% (1,842–4,907) | 84–87% | 34–44% | 562–1,057 | 1,010–1,129 | 1,800–5,631 | 88 |
+| (b′) | 46% (510–534) | 48–55% | 0–3% | 1,075–1,189 | 734–1,268 | 3,517–5,218 | 6,425–6,540 |
+| (b″) | 47–52% (602–640) | 51–60% | 1% | 916–954 | 1,263–1,311 | 1,374–3,440 | 144–169 |
+| (c) | 45–53% (568–1,331) | 52–59% | 0–2% | 495–1,069 | 1,097–1,422 | 1,857–6,477 | 132,242–141,442 |
+| the prototype | 41–50% (468–706) | 51–53% | 1–2% | 803–1,045 | 1,169–1,436 | 2,958–3,308 | 141,442 |
+
+`main`'s own waits are a claim's: `/tmp/e18/probe_waits.py` sampled the waiting statements with
+their blockers and found `complete` waiting on a concurrent `claim` (666 of 1,000 samples), holding
+a tuple lock on `ripresa.tasks`. A claim's `FOR NO KEY UPDATE SKIP LOCKED` that meets a head another
+transaction has just claimed locks the row's newest version to recheck it, and keeps the lock to its
+commit although the recheck fails, so the head's own worker waits for that claim to commit. It is not
+E18's (Part 4, Q8); the counters add nothing to it except (a) and (b), which wait on their own rows.
+Every variant's gauges equalled the table at the end of every run.
+
+**Isolation** (`/tmp/e18/probe_rr.py`, `probe_rr2.py`, :55440): a producer whose REPEATABLE READ
+transaction took its snapshot before another session's enqueue into the same queue committed, then
+enqueued: (a) raised `40001`; (b′) and (c) committed. (b′)'s update path alone raised `40001` (a
+row a committed transaction updated after the snapshot can't be locked at REPEATABLE READ, `SKIP
+LOCKED` or not), which is why its writer inserts at REPEATABLE READ and SERIALIZABLE; and
+`flow_counts` itself, `main`'s admission count, raised `40001` the same way for a queue with
+`max_outstanding` (Part 4, Q7).
+
+**Exactness** (`/tmp/e18/probe_full.py`, :55440, the prototype): after a workload of claims,
+completions, retries, final failures, sleeps, releases and quarantines, the gauges equalled the table
+before any fold (289 deltas), after a fold of 37 and after folding all; under 8 writer threads and a
+thread folding 10 deltas at a time, 300 comparisons in one statement each found no difference; a
+REPEATABLE READ scrape gave the same answer before and after 50 other transitions and a fold.
+
+### 3.2 The scrape (`/tmp/e18/bench_scrape.py`)
+
+SCRAPE_RESULTS
