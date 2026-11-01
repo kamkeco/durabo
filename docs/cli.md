@@ -109,7 +109,7 @@ fix. Exit 1 when a check found a problem.
 | `tick` | tick's jobs behind by more than 30 s: the oldest overdue scheduled task, expired lease, due schedule, passed deadline, timed-out wait or queued cancellation. The contract says to call `tick` at least once a second (section 6, item 4), so an install that calls it from a once-a-minute cron is unhealthy, and doctor says so whenever it runs more than 30 s after something fell due | yes: a scheduled task 9 min overdue on the virtual clock, and 45 s, as a minute cron leaves it |
 | `quarantine` | quarantined tasks (up to 5 listed) and schedules | yes |
 | `versions` | ready tasks whose (queue, task, version) no live worker (seen within 30 s, not draining) has registered | yes: version 2 ready, worker of version 1; the worker going quiet |
-| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings) | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0 |
+| `retention` | finished tasks outliving their queue's retention by more than an hour (a problem); `retention_ms` 0 or over 90 days (warnings); a probe that couldn't see, the 20 finished tasks that expire first all set aside by retention (a warning: whether retention keeps up is unknown, never "keeps up") | yes: 8 days after a finish with 7 days' retention; `retention_ms` 0; twenty heads set aside with an overdue task behind them |
 
 Checks that need the engine or the observer role say `skip` when they can't run. JSON:
 `{"target", "checks": [{"check", "status": "ok"|"warn"|"problem"|"skip", "summary", "details": [...], "fix"?}], "problems", "warnings"}`.

@@ -8,7 +8,8 @@
 -- the budget stopped says capped: its row is what it found in what it read, or, when that was
 -- nothing, a row with no due_at or lag_ms that says how far it got; retention reads finished tasks
 -- in the order of their expire_at (E17), past the tasks it set aside (tick_deferrals, job 4), 20 at
--- most, two entries each, well within what the budget has left.
+-- most, two entries each, well within what the budget has left: when all 20 are set aside, it says
+-- so in a capped row, since a task behind them may be overdue.
 create function ripresa_v1.maintenance_lag()
 returns table (job text, due_at timestamptz, lag_ms bigint, item text, capped boolean)
 language plpgsql stable security definer
@@ -27,6 +28,8 @@ declare
   r record;
   v_best timestamptz;
   v_item text;
+  v_read int;
+  v_head boolean;
 begin
   capped := false;
   -- promote: the scheduled task due first.
@@ -103,12 +106,17 @@ begin
   end if;
   -- retention: the finished task whose expire_at passed first, of those retention hasn't set aside
   -- (an expire_at at the profile's last instant never passes), looking at 20 at most: two entries a
-  -- task, its entry in tasks_expire and the probe for its deferral.
+  -- task, its entry in tasks_expire and the probe for its deferral. When all 20 are set aside, the
+  -- head is unknown: a capped row with no due_at or lag_ms says so, rather than no row.
   v_best := null;
+  v_read := 0;
+  v_head := false;
   for r in select t.id, t.queue, t.expire_at as at from ripresa.tasks as t
            where t.state in ('succeeded', 'failed', 'cancelled') and t.expire_at < ripresa.max_ts()
            order by t.expire_at, t.id limit 20 loop
+    v_read := v_read + 1;
     continue when exists (select 1 from ripresa.tick_deferrals as d where d.job = 4 and d.task_id = r.id);
+    v_head := true;
     if r.at <= v_now then
       v_best := r.at;
       v_item := format('task %s of queue %s', r.id, r.queue);
@@ -118,6 +126,10 @@ begin
   if v_best is not null then
     job := 'retention'; due_at := v_best; item := v_item; capped := false;
     lag_ms := ripresa.ms_between(due_at, v_now);
+    return next;
+  elsif not v_head and v_read = 20 then
+    job := 'retention'; due_at := null; lag_ms := null; capped := true;
+    item := 'the first 20 finished tasks in expiry order are all set aside by retention (tick_deferrals, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown';
     return next;
   end if;
 end $$;

@@ -185,6 +185,43 @@ test('retention falling behind: finished tasks outlive their queue\'s retention'
   expect(r.by.retention?.details[0]).toMatch(/^oldest past retention: task \S+ of queue q, due 2030-01-08 00:00:00Z$/);
 });
 
+test('retention\'s probe, its twenty heads all set aside, says it can\'t see past them, and doctor warns instead of "retention keeps up" (CLI Astra review 1, S3)', async ({ db, procs }) => {
+  // Astra's probe, on the virtual clock: 21 tasks finished with the default 7 days of retention, the
+  // first 20 in expiry order at T0 and set aside by retention (job 4's deferrals), the 21st an hour
+  // later and not set aside; eight days later all 21 are past their expiry.
+  const s = await at(db, T0);
+  const finished = async (n: number): Promise<string[]> => {
+    const ids = (await s.query<{ id: string }>("select (ripresa_v1.enqueue('q', 'job', '{}', '{}')).task_id as id from generate_series(1, $1::int)", [n])).rows.map((r) => r.id);
+    await s.query('select count(ripresa_v1.cancel(id)) from unnest($1::uuid[]) as id', [ids]);
+    return ids;
+  };
+  const heads = await finished(20);
+  await s.query("select set_config('ripresa.fake_now', '2030-01-01T01:00:00Z', false)");
+  await finished(1);
+  await s.query("insert into ripresa.tick_deferrals (job, task_id, reason, until) select 4, id, 'locked', '2030-02-01T00:00:00Z' from unnest($1::uuid[]) as id", [heads]);
+  const later = { PGOPTIONS: '-c ripresa.fake_now=2030-01-09T00:00:00Z' };
+  await s.query("select set_config('ripresa.fake_now', '2030-01-09T00:00:00Z', false)");
+  // At 1887f27: no row at all, and doctor said "retention keeps up in 1 queue(s)".
+  expect((await s.query("select job, due_at, lag_ms, capped, item from ripresa_v1.maintenance_lag() where job = 'retention'")).rows).toEqual([{
+    job: 'retention', due_at: null, lag_ms: null, capped: true,
+    item: 'the first 20 finished tasks in expiry order are all set aside by retention (tick_deferrals, until they can go); the probe reads no further, so whether a task behind them is overdue is unknown',
+  }]);
+  const blind = await doctor(procs, db.directUrl, later);
+  expect({ code: blind.code, retention: blind.by.retention }).toMatchObject({
+    code: 0,
+    retention: {
+      status: 'warn', summary: expect.stringMatching(/^whether retention keeps up is unknown: /),
+      details: [expect.stringMatching(/^retention's probe: the first 20 finished tasks in expiry order are all set aside/), 'queue q: finished tasks kept 7 d'],
+      fix: expect.stringContaining('from ripresa.tick_deferrals where job = 4'),
+    },
+  });
+  // One head no longer set aside: the probe finds it, a day past its expiry, and nothing is unknown.
+  await s.query('delete from ripresa.tick_deferrals where job = 4 and task_id = $1', [heads[19]]);
+  const seen = await doctor(procs, db.directUrl, later);
+  expect(seen.by.retention).toMatchObject({ status: 'problem', summary: "retention is 24 h behind: finished tasks outlive their queue's retention" });
+  expect(seen.by.retention?.details.filter((d) => d.startsWith('retention\'s probe'))).toEqual([]);
+});
+
 test('a transaction-pooling pooler: LISTEN never delivers, and doctor says how it knows, whether the pooler hands out server connections in turn or LIFO', async ({ db, procs }) => {
   // In turn, one connection's transactions move between server processes. LIFO, PgBouncer's
   // default, gives a client alone on the pooler the server connection it just used, which hides

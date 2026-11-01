@@ -301,8 +301,10 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
   }
   const retention = (await maintenanceLag(db)).filter((l) => l.job === 'retention');
   const behind = overdue(retention).filter((l) => l.lag_ms > RETENTION_LAG_MS);
+  // The probe stopped before it found the head: whether retention keeps up is unknown, never "ok".
+  const blind = retention.filter((l) => l.capped && l.due_at === null);
   const details = [
-    ...retention.filter((l) => l.capped && l.due_at === null).map((l) => `retention's probe: ${l.item}`),
+    ...blind.map((l) => `retention's probe: ${l.item}`),
     ...queues.map((q) => `queue ${q.queue}: finished tasks kept ${q.retention_ms === 0 ? 'not at all' : duration(q.retention_ms)}`),
   ];
   if (behind.length > 0) {
@@ -312,13 +314,17 @@ export async function checkRetention(db: Db, f: Facts): Promise<CheckResult> {
   }
   const none = queues.filter((q) => q.retention_ms === 0);
   const long = queues.filter((q) => q.retention_ms > 90 * 86_400_000);
-  if (none.length > 0 || long.length > 0) {
+  if (blind.length > 0 || none.length > 0 || long.length > 0) {
     const what = [
+      blind.length ? 'whether retention keeps up is unknown: the finished tasks that expire first are all set aside by retention, and the probe reads no further' : '',
       none.length ? `${none.map((q) => q.queue).join(', ')} delete${none.length === 1 ? 's' : ''} finished tasks at once: results and idempotency keys don't outlive completion` : '',
       long.length ? `${long.map((q) => q.queue).join(', ')} keep${long.length === 1 ? 's' : ''} finished tasks over 90 days: the history grows with the workload` : '',
     ].filter(Boolean).join('; ');
-    return result('retention', 'warn', what, details,
-      'set each queue\'s retention_ms to how long producers need results, as an administrator: select * from ripresa_v1.put_queue(\'<queue>\', \'{"retention_ms": 604800000}\')');
+    const fixes = [
+      blind.length ? 'see why retention sets them aside, as the engine\'s owner: select task_id, reason, until, streak, message from ripresa.tick_deferrals where job = 4 order by until limit 20 (a task whose history or reservation another transaction holds goes once it is released, tick retrying it at until)' : '',
+      none.length || long.length ? 'set each queue\'s retention_ms to how long producers need results, as an administrator: select * from ripresa_v1.put_queue(\'<queue>\', \'{"retention_ms": 604800000}\')' : '',
+    ].filter(Boolean).join('; ');
+    return result('retention', 'warn', what, details, fixes);
   }
   if (queues.length === 0) return result('retention', 'ok', 'no queues yet');
   return result('retention', 'ok', `retention keeps up${queues.length > 0 ? ` in ${queues.length} queue(s)` : ''}`, details);
