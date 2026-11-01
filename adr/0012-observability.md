@@ -46,8 +46,9 @@ first.
   physical bound of 20,000 index entries, and says it can't answer past it. E11 gets the same
   exact-now read per routing key. **`ripresa_v1.demand(p_queue)`** gives an autoscaler ready plus
   running plus due work, falling back to capped index counts when the cut is stale.
-  **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at REPEATABLE READ by inserting
-  corrections computed from one snapshot.
+  **`ripresa_v1.recount_metrics(p_queue)`** repairs drift at REPEATABLE READ or SERIALIZABLE: its
+  first write is a per-queue witness row, so of two concurrent repairs the second raises `40001`,
+  and it inserts corrections computed from one snapshot against everything the counts hold in it.
 - **`ripresa_v1.explain(p_task_id)`** classifies a task by a reason code per state and cause, with
   its facts and what happens next, from `task_detail`'s reads plus four bounded probes; it holds no
   values.

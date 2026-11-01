@@ -303,16 +303,39 @@ counts test (2.9) covers it.
 **Drift and its repair.** The counts drift only when a transition bypasses the trigger:
 `session_replication_role = replica`, a disabled trigger, writes by hand to the tasks or metric
 tables (all the owner's or a superuser's), or a bug. `ripresa_v1.recount_metrics(p_queue text)`
-(administrator, audited) repairs a queue: it runs only at REPEATABLE READ or SERIALIZABLE (`25000`
-at READ COMMITTED, before it reads anything), counts the queue's live tasks per routing key and
-state through their indexes (`tasks_ready`, `tasks_listed`, `tasks_running`, `tasks_held`), reads
-the counters' gauges in the same snapshot, and inserts one correcting delta per difference
-(`-` → state, `n` the difference). Transitions committed after its snapshot carry their own deltas
-and ones in flight are in neither read, so once it commits the gauges equal the table, whatever
-folds ran meanwhile. It reads the queue's live tasks, not its history: a repair, not a routine
-call. `ripresa doctor` compares the gauges with the bounded counts of `task_counts` where those are
-exact (below their cap) and suggests it. Monotonic totals aren't repaired: Prometheus reads a reset
-as a counter restart.
+(administrator, audited) repairs a queue, in this order:
+
+1. It runs only at REPEATABLE READ or SERIALIZABLE: `25000` at READ COMMITTED, before it reads
+   anything.
+2. **Its first write is the queue's witness row** (round 1's B2): `insert into
+   ripresa.metric_repairs (queue, ...) ... on conflict (queue) do update set repairs = repairs + 1`.
+   Under its transaction snapshot, PostgreSQL lets the first updater of a row win: if another repair
+   of the queue committed after this one's snapshot was taken (whenever that was, even before the
+   call), this write raises `40001`; if one is in progress, it waits for it and then raises `40001`,
+   or goes on if that one rolled back. Two repairs that both saw the same drift can't both commit:
+   the second fails before computing anything, and its retry takes a fresh snapshot that holds the
+   first's correction. An advisory lock wouldn't do: taken after the snapshot, the second would
+   still compute from the old one (Astra).
+3. In the same snapshot it counts the queue's live tasks per routing key and state through their
+   indexes (`tasks_ready`, `tasks_listed`, `tasks_running`, `tasks_held`) and compares them with
+   everything the counts hold for that snapshot: each key's newest cut row of any generation, the
+   open round's pending rows and every visible delta from `low`, uncapped. Never the default read
+   (a published cut, older than the snapshot) nor `p_fresh`'s bounded read: either could count a
+   transition twice or not at all.
+4. It inserts one correcting delta per difference, kind `repair` (`-` → state, `n` the
+   difference), which moves gauges only: never an enqueue, an edge or an event.
+
+Transitions committed after its snapshot carry their own deltas and ones in flight are in neither
+read, so once it commits the gauges equal the table, whatever rounds ran meanwhile (Astra's single
+repair racing a writer and a fold held already; the witness adds the two-repair case). It reads the
+queue's live tasks, not its history: a repair, not a routine call. `ripresa doctor` compares the
+gauges with the bounded counts of `task_counts` where those are exact (below their cap) and suggests
+it. Monotonic totals aren't repaired: Prometheus reads a reset as a counter restart. The prototype
+(`/tmp/e18r2/probe_b2.py`, Part 3.3): without the witness, two REPEATABLE READ repairs of one
+missing ready task left the gauge at 2 for 1 task; with it, the second raised `40001` (and, while
+the first was still open, waited on its row first), its retry found nothing to correct, and the
+gauge was 1; a repair whose snapshot predated a writer's enqueue and a published round corrected
+the missing task and the gauge ended at 2 for 2.
 
 **No new wait on a worker-facing call.** The writer is an insert; workers never read or lock a
 delta or a total; the fold locks only deltas and the tables no worker touches. The measured waits
@@ -873,8 +896,11 @@ for any label added later.
 - no wait: with an enqueue left open in another session, `enqueue`, `claim`, `complete` and the
   fold run under `lock_timeout = 1ms` without error, and the fold leaves the open delta;
 - `recount_metrics` repairs a drift made by hand (a delta deleted as the owner) and raises `25000`
-  at READ COMMITTED before reading; the `metrics` job's plans, its `subxacts` (0), its idle
-  `next_due_at` (null) and its report when skipped.
+  at READ COMMITTED before reading; two concurrent REPEATABLE READ repairs that both see the drift:
+  the second raises `40001` (sequential snapshots) or waits and raises it (overlapping), and the
+  gauges end equal to the table; a repair whose snapshot predates a writer's transition and a
+  published round ends equal to the table; its corrections move no event counter; the `metrics`
+  job's plans, its `subxacts` (0), its idle `next_due_at` (null) and its report when skipped.
 
 **Conformance across SDKs** (E14; the Python runner in 1.0, TypeScript's in 1.1): the runner reports
 the spans its SDK made, without values (name, kind, trace and parent ids, attribute keys and the
@@ -1091,6 +1117,7 @@ from the lock table.
 | `bench_r2.py` | :55442, bench lock | the hot path's buffers, `main`, round 1, round 2 (3.1, `bench_r2.json`) |
 | `probe_b1.py` | :55440, `e18r2_b1` | Astra's B1 cases and a randomized check of events against `attempts` (3.1) |
 | `probe_b3.py` | :55440, `e18r2_b3` | the reads under a pinned dead prefix and a long write transaction (3.2) |
+| `probe_b2.py` | :55440, `e18r2_b2` | two REPEATABLE READ repairs without the witness (gauge 2 for 1 task) and with it (`40001`, sequential and overlapping; gauge 1), a repair racing a writer and a round (2 for 2), `25000` at READ COMMITTED (2.1) |
 
 ## Part 4: open questions for the coordinator
 
