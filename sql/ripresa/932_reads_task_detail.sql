@@ -13,8 +13,10 @@ as $$ select jsonb_build_object('count', least(p_read, 1000), 'capped', p_read >
 -- names the concurrency limit it waits for (E09, held_by): the queue's own or its key's, the limit,
 -- whether suspended tasks keep their slots, and the slots in use, owed by a lowered limit, and the
 -- tasks held for it, each counted to 1,000 ({"count", "capped"}), from that limit's own rows by
--- their keys, never flow_status over every key. Every part is read by its index: at most 4,080
--- entries in all, well within ripresa.cli_scan_rows().
+-- their keys, never flow_status over every key. For a stuck task's other causes (E19's walkthrough):
+-- whether its lease expired on the database clock, its child wait's first 10 children, the sleep a
+-- scheduled task is in (its last checkpoint), and whether its queue is paused. Every part is read
+-- by its index: at most 4,085 entries in all, well within ripresa.cli_scan_rows().
 --
 -- Who sees what (contract, "Operator reads (E19)"): the result goes only to a caller that may
 -- already read it through ripresa_v1.task, which the role map gives to producers and observers
@@ -52,8 +54,13 @@ as $$
                                        'held', ripresa.cli_bounded((select count(*) from (select 1 from ripresa.tasks as h where h.state = 'held' and h.held_by = k.id limit 1001) as x)))
              from ripresa.flow_keys as k where t.state = 'held' and k.id = t.held_by),
     'lease_expires_at', (select ripresa.iso(l.expires_at) from ripresa.leases as l where l.task_id = t.id),
+    'lease_expired', (select l.expires_at <= ripresa.now() from ripresa.leases as l where l.task_id = t.id),
+    'queue_paused', (select q.paused from ripresa.queues as q where q.name = t.queue),
+    'sleep', (select jsonb_build_object('name', c.name, 'seq', c.seq, 'wake_at', c.value ->> 'wake_at')
+              from (select c.seq, c.kind, c.name, c.value from ripresa.checkpoints as c where c.task_id = t.id order by c.seq desc limit 1) as c
+              where t.state = 'scheduled' and c.kind = 'sleep'),
     'wait', (select jsonb_build_object('kind', w.kind, 'name', w.name, 'seq', w.seq, 'topic', w.topic,
-                                       'children', cardinality(w.children), 'mode', w.mode,
+                                       'children', cardinality(w.children), 'child_ids', to_jsonb(w.children[1:10]), 'mode', w.mode,
                                        'deadline_at', ripresa.iso(w.deadline_at), 'since', ripresa.iso(w.created_at))
              from ripresa.waits as w where w.task_id = t.id),
     'attempts', to_jsonb(array(

@@ -131,6 +131,11 @@ interface TaskDetail extends TaskItem {
   readonly epoch: number;
   readonly worker_id: string | null;
   readonly lease_expires_at: string | null;
+  /** On the database clock; null without a lease. */
+  readonly lease_expired: boolean | null;
+  readonly queue_paused: boolean | null;
+  /** A scheduled task's sleep: its last checkpoint. */
+  readonly sleep: { name: string; seq: number; wake_at: string } | null;
   readonly cancel_requested_at: string | null;
   readonly start_deadline_at: string | null;
   readonly total_deadline_at: string | null;
@@ -141,7 +146,7 @@ interface TaskDetail extends TaskItem {
   readonly result_bytes: number | null;
   readonly error: unknown;
   readonly payload_bytes: number;
-  readonly wait: { kind: string; name: string; topic: string | null; children: number | null; mode: string | null; deadline_at: string | null; since: string } | null;
+  readonly wait: { kind: string; name: string; topic: string | null; children: number | null; child_ids: string[] | null; mode: string | null; deadline_at: string | null; since: string } | null;
   readonly attempts: Attempt[];
   readonly checkpoints: { count: number; capped: boolean };
   readonly audit: Array<{ at: string; actor: string; on_behalf_of: string | null; action: string; details: unknown }>;
@@ -176,12 +181,21 @@ export const tasksShow: CommandSpec<Ctx> = {
     if (task.idempotency_key !== null) lines.push(['key', task.idempotency_key]);
     if (task.concurrency_key !== null) lines.push(['concurrency key', task.concurrency_key]);
     holdingLimit(task.task_id, task.state, task.flow).forEach((line, i) => lines.push([i === 0 ? 'held by' : '', line]));
-    if (task.worker_id !== null) lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}`]);
+    if (task.worker_id !== null) {
+      lines.push(['worker', `${task.worker_id}, lease until ${time(task.lease_expires_at)}${task.lease_expired ? ' (expired: its worker stopped renewing it; tick takes the task back, and `ripresa doctor` says whether tick runs)' : ''}`]);
+    }
+    if (task.queue_paused && !['succeeded', 'failed', 'cancelled'].includes(task.state)) {
+      lines.push(['queue', `${task.queue} is paused: nothing in it is claimed until an administrator resumes it (select * from ripresa_v1.put_queue('${task.queue}', '{"paused": false}')), or \`ripresa tasks cancel ${task.task_id}\``]);
+    }
+    if (task.sleep !== null) lines.push(['sleeping', `until ${time(task.sleep.wake_at)} (${task.sleep.name}): it runs again then, or \`ripresa tasks cancel ${task.task_id}\` ends it`]);
     if (task.start_deadline_at !== null || task.total_deadline_at !== null) lines.push(['deadlines', `start ${time(task.start_deadline_at)}, total ${time(task.total_deadline_at)}`]);
     if (task.wait !== null) {
       const w = task.wait;
       const what = w.kind === 'receive' ? `a message on ${w.topic ?? '?'}` : `${w.mode === 'first' ? 'the first' : 'all'} of ${w.children ?? '?'} children`;
       lines.push(['waiting', `for ${what} (${w.name}) since ${time(w.since)}${w.deadline_at ? `, until ${time(w.deadline_at)}` : ''}`]);
+      if (w.child_ids !== null && w.child_ids.length > 0) {
+        lines.push(['children', `${w.child_ids.join(', ')}${(w.children ?? 0) > w.child_ids.length ? `, and ${int((w.children ?? 0) - w.child_ids.length)} more` : ''} (\`ripresa tasks show <id>\`; a child cancelled or finished counts as done)`]);
+      }
     }
     if (task.parent_id !== null) lines.push(['parent', `${task.parent_id} (root ${task.root_id ?? '-'})`]);
     lines.push(['payload', `${int(task.payload_bytes)} bytes (not shown)`], ['checkpoints', `${int(task.checkpoints.count)}${task.checkpoints.capped ? '+' : ''}`]);

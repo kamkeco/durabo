@@ -207,6 +207,14 @@ parent, payload size (never the payload), result or error, its last 20 attempts,
 (counted to 1,000) and its audit entries. Exit 6 when it doesn't exist or retention deleted it.
 JSON: `{"task": {...}}`, as `ripresa_v1.task_detail` returns it.
 
+For a task that looks stuck, it says why (E19's walkthrough, each case a test in
+e2e/tests/cli/walkthrough.e2e.ts): a lease that expired on the database clock (its worker stopped
+renewing it; tick takes the task back), a paused queue (nothing in it is claimed until an
+administrator resumes it with `put_queue`), the children a wait is for (the first 10, by id), the
+sleep a scheduled task is in and until when, a quarantined task's error, and the limit holding a held
+task (below). JSON: `lease_expired`, `queue_paused`, `wait.child_ids`, `sleep` (`{"name", "seq",
+"wake_at"}` or null).
+
 A task held by flow control (E09) shows its concurrency key and, under `held by:`, the limit holding
 it: its key's (`max_running_per_key`) or its queue's own (`max_running`), at most how many run, the
 slots in use, those a lowered limit still owes and the tasks held for it (each counted to 1,000),
