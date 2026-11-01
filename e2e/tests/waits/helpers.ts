@@ -5,8 +5,44 @@
 import type pg from 'pg';
 
 import { expect } from '../../fixtures/index.ts';
-import type { Session, Sessions } from '../../fixtures/index.ts';
-import { type Claimed, type Engine, type Lease, T0, sqlError } from '../engine/helpers.ts';
+import type { Session, Sessions, TestDb } from '../../fixtures/index.ts';
+import { type Claimed, type Engine, type Lease, T0, pause, sqlError } from '../engine/helpers.ts';
+
+/** A tick's report: one object per job. */
+export type TickReport = Record<string, Record<string, unknown>>;
+
+/**
+ * Runs a tick on `e` with no lock_timeout, watching its backend from another connection: if it ever
+ * waits on a heavyweight lock, the wait event is recorded and the tick cancelled, so a regression
+ * fails here instead of hanging. Returns the wait event (null when it never waited) and the report.
+ */
+export async function tickWatched(db: TestDb, e: Engine): Promise<{ blocked: string | null; report: TickReport | null }> {
+  await e.query('set lock_timeout = 0');
+  expect((await e.one<{ v: string }>("select current_setting('lock_timeout') as v")).v).toBe('0');
+  const pid = await e.pid();
+  let settled = false;
+  const pending = e.tick(60_000).then(
+    (t) => t.report as TickReport,
+    () => null,
+  );
+  void pending.finally(() => {
+    settled = true;
+  });
+  let blocked: string | null = null;
+  while (!settled) {
+    const [row] = await db.query<{ type: string | null; event: string | null }>(
+      'select wait_event_type as type, wait_event as event from pg_stat_activity where pid = $1',
+      [pid],
+    );
+    if (row?.type === 'Lock') {
+      blocked = row.event;
+      await db.query('select pg_cancel_backend($1)', [pid]);
+      break;
+    }
+    await pause(5);
+  }
+  return { blocked, report: await pending };
+}
 
 /** The isolation levels a session may default to: engine calls can't choose theirs. */
 export const LEVELS = ['read committed', 'repeatable read', 'serializable'] as const;
@@ -120,6 +156,18 @@ export function continueAsNew(r: Runner, l: Lease, payload: unknown, options: Re
     JSON.stringify(payload),
     JSON.stringify(options),
   ]);
+}
+
+/**
+ * Deletes a task the way retention does, every row that names it first: nothing cascades from the
+ * task row (430_tick_retention.sql), so a plain delete of a task with history fails with 23503.
+ * The retention guard still decides whether the task row goes.
+ */
+export async function deleteTask(r: Runner, taskId: string): Promise<void> {
+  for (const table of ['checkpoints', 'attempts', 'messages', 'wait_results']) {
+    await r.query(`delete from ripresa.${table} where task_id = $1`, [taskId]);
+  }
+  await r.query('delete from ripresa.tasks where id = $1', [taskId]);
 }
 
 /** The checkpoint stored for seq, or undefined. */

@@ -9,6 +9,9 @@ import { Engine, sqlError } from '../engine/helpers.ts';
 import { quoteIdent, withRoles } from '../security/helpers.ts';
 
 const DAY = 86_400_000;
+// ripresa.max_ts(), and a second before it: a week's retention from then saturates to max_ts().
+const MAX_TS = '9999-12-31T00:00:00.000Z';
+const EVE = '9999-12-30T23:59:59.000Z';
 
 type Row = { task_id: string; status: string };
 
@@ -157,6 +160,35 @@ test.describe('purge', () => {
       task_id: big,
       created: false,
     });
+  });
+
+  test("at max_ts(), a task purge schedules gets its finished_at as its expire_at, since one at the bound never passes, and the retention job deletes it; its key's reservation runs out at the bound", async ({
+    db,
+    sessions,
+  }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { retention_ms: 7 * DAY });
+    // Completed a second before max_ts() with a week's retention: its expire_at saturates to max_ts().
+    await e.setNow(EVE);
+    const id = await finished(e, 'late');
+    expect(await e.query('select finished_at, expire_at from ripresa.tasks where id = $1', [id])).toEqual([
+      { finished_at: new Date(EVE), expire_at: new Date(MAX_TS) },
+    ]);
+
+    // At max_ts() another session holds its attempt, so purge can't delete its history: scheduled.
+    await e.setNow(MAX_TS);
+    const holder = await sessions.holding('holder', 'select 1 from ripresa.attempts where task_id = $1 for update', [id]);
+    expect(await purge(e, [id])).toEqual([{ task_id: id, status: 'scheduled' }]);
+    await holder.rollback();
+    // Brought forward to its finished_at, a retention of 0, not to now, which as an expire_at never passes.
+    expect(await e.query('select expire_at from ripresa.tasks where id = $1', [id])).toEqual([{ expire_at: new Date(EVE) }]);
+
+    // The retention job deletes it at once. Its key's reservation, a week past the bound, saturates
+    // to max_ts() and runs out there, as a lease does: dropped in the same tick.
+    expect((await e.tick(60_000)).report.retention).toMatchObject({ deleted: 1, keys_expired: 1, errors: 0 });
+    expect(await e.query('select 1 from ripresa.tasks where id = $1', [id])).toEqual([]);
+    expect(await reservation(e, 'late')).toBeUndefined();
+    expect(await e.query('select 1 from ripresa.purge_expiry')).toEqual([]);
   });
 
   test('only an administrator may purge, at most 1,000 ids a call and with a reason', async ({ db }) => {

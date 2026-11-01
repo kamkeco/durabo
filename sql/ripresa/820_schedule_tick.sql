@@ -495,6 +495,7 @@ declare
   v_more boolean := false;
   v_held text[];
   v_skip text[];
+  v_prev uuid[];
   v_m int;
   v_locked int := 0;
   v_result jsonb;
@@ -540,6 +541,42 @@ begin
       v_names := array(select d.name from unnest(v_names) with ordinality as d (name, i)
                        where d.name <> all (v_skip) order by d.i);
       v_locked := v_locked + cardinality(v_skip);
+    end if;
+    -- Then each schedule's previous occurrence, whose state its overlap decision reads
+    -- (fire_schedules; allow reads none). It's another row than the schedule, which a resume or a
+    -- finish changes alone, so the schedule's lock doesn't guard it: it's taken FOR SHARE, so that
+    -- a snapshot older than a change committed to it since raises 40001 (rule b) instead of
+    -- deciding on a state it no longer has, and SKIP LOCKED, so that one another transaction holds
+    -- now (a worker finishing it, an administrator resuming it) passes its schedule over, counted
+    -- in locked and still due. The lock is taken in a scope rolled back at once, which releases
+    -- it: a decision on the state committed when it was taken is right, a change committed later
+    -- following the tick, and holding it to commit would make the occurrence's worker wait for the
+    -- tick. One scope a batch, charged first (rule a).
+    if (select s.name from ripresa.schedules as s
+        where s.name = any (v_names) and s.overlap <> 'allow' and s.last_task_id is not null limit 1) is not null then
+      if v_subxacts + 1 > p_subxacts then
+        v_more := true;
+        exit;
+      end if;
+      v_subxacts := v_subxacts + 1;
+      begin
+        v_prev := array(select t.id from ripresa.tasks as t
+                        where t.id = any (array(select s.last_task_id from ripresa.schedules as s
+                                                where s.name = any (v_names) and s.overlap <> 'allow'))
+                        order by t.id for share skip locked);
+        raise exception using errcode = 'RP9SG', message = 'ripresa: releasing the previous occurrences';
+      exception
+        when sqlstate 'RP9SG' then
+          null;
+      end;
+      v_skip := array(select s.name from ripresa.schedules as s
+                      where s.name = any (v_names) and s.overlap <> 'allow' and s.last_task_id <> all (v_prev)
+                        and (select t.id from ripresa.tasks as t where t.id = s.last_task_id) is not null);
+      if cardinality(v_skip) > 0 then
+        v_names := array(select d.name from unnest(v_names) with ordinality as d (name, i)
+                         where d.name <> all (v_skip) order by d.i);
+        v_locked := v_locked + cardinality(v_skip);
+      end if;
     end if;
     v_m := cardinality(v_names);
 
