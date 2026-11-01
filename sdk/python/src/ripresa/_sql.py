@@ -147,9 +147,9 @@ def enqueue_options(
     if deadlines is not None:
         if not isinstance(deadlines, Deadlines):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ValueProfileError("deadlines", "must be a Deadlines")
-        found = deadlines.to_json()
-        if found:
-            opts["deadlines"] = cast("dict[str, JSON]", found)
+        # As given, an empty object included: Deadlines() is sent as {}, as the reference runner
+        # sends a scenario's deadlines whose members are all null (conformance, timeouts/at-their-time).
+        opts["deadlines"] = cast("dict[str, JSON]", deadlines.to_json())
     return opts
 
 
