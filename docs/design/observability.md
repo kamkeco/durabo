@@ -693,10 +693,12 @@ the trigger cost 3 buffers more than inserting directly.
 
 `main`'s own waits are a claim's: `/tmp/e18/probe_waits.py` sampled the waiting statements with
 their blockers and found `complete` waiting on a concurrent `claim` (666 of 1,000 samples), holding
-a tuple lock on `ripresa.tasks`. A claim's `FOR NO KEY UPDATE SKIP LOCKED` that meets a head another
-transaction has just claimed locks the row's newest version to recheck it, and keeps the lock to its
-commit although the recheck fails, so the head's own worker waits for that claim to commit. It is not
-E18's (Part 4, Q8); the counters add nothing to it except (a) and (b), which wait on their own rows.
+a tuple lock on `ripresa.tasks`. The likely cause (the probe shows the wait and the table, not the
+statement inside the claim): a claim's `FOR NO KEY UPDATE SKIP LOCKED` that meets a head another
+worker claimed after the claim's snapshot locks the row's newest version to recheck it, and keeps
+that lock to its commit although the recheck fails, so the head's own worker's `complete` waits for
+the claim to commit. It is not E18's (Part 4, Q8); the counters add no wait to it but (a)'s and
+(b)'s, which wait on their own rows.
 Every variant's gauges equalled the table at the end of every run.
 
 **Isolation** (`/tmp/e18/probe_rr.py`, `probe_rr2.py`, :55440): a producer whose REPEATABLE READ
@@ -716,3 +718,47 @@ REPEATABLE READ scrape gave the same answer before and after 50 other transition
 ### 3.2 The scrape (`/tmp/e18/bench_scrape.py`)
 
 SCRAPE_RESULTS
+
+## Part 4: open questions for the coordinator
+
+1. **Roles.** The brief gives `metrics()` and `explain()` the observer role. The nine operator reads
+   go to observers and administrators, and `tasks show`, an administrator's tool, would lose its
+   `why:` line for an administrator who isn't also an observer. *Recommendation:* `explain` and
+   `metrics` for both operator roles (neither holds a value an administrator can't already read
+   through `task_detail`); `demand` for observers (an autoscaler's login); `recount_metrics` for
+   administrators, audited.
+2. **Insert-only deltas (c) or adaptive shards (b″).** (c) is the cheapest write (+4 buffers on an
+   enqueue, +6 on a claim, as built), never reads the counters, and lets the fold shape the totals;
+   the scrape's cost then follows the unfolded deltas, which `tick` keeps to about a second of
+   transitions. (b″) keeps the scrape bounded even when nothing calls `tick`, at +8 to +9 buffers a
+   transition, one write per shape, and a probe that walks the row versions a long transaction
+   keeps. *Recommendation:* (c).
+3. **E11's inventory index.** The per-key gauges give exact counts per version for every live state
+   but "sleeping" (a kind of `scheduled` a promotion can't tell apart). *Recommendation:* E11 reads
+   the gauges, keeps a bounded probe for sleeping tasks (a lower bound past its cap), and drops its
+   partial index; if sleeping must be exact, a `tasks.sleeping` flag set by `sleep` and read by the
+   trigger would split the gauge, at no extra write (the transitions write the row anyway).
+4. **Links between attempts.** A link from an attempt's span to the previous attempt's needs that
+   span's context, which only its worker knew. *Recommendation:* 1.1, protocol 2: the calls that end
+   an attempt take its `traceparent`, stored on the attempt row, and the next claim returns it. 1.0
+   connects the attempts as siblings under the producer's span, which E18's Done-when asks for.
+5. **`tasks.claimed_at`.** The attempt-duration histogram reads the attempt's `started_at` by its key
+   at every attempt's end (about 3 buffers). A column the claim sets in the update it already makes
+   costs nothing and removes the probe. *Recommendation:* add it, in round 1 with the engine core's
+   owner (`050_tables.sql`, `200_claim.sql`).
+6. **The scrape's cap and the buckets.** 20,000 unfolded deltas (2.2) and the 16 boundaries of 2.3
+   become 1.0 promises (the cap's flag, the buckets). *Recommendation:* as proposed.
+7. **Flow control's admission count at REPEATABLE READ** (found in passing). `flow_count_add`
+   raises `40001` for a REPEATABLE READ producer whenever another enqueue into its queue (with
+   `max_outstanding`) committed after its snapshot (probe `/tmp/e18/probe_rr2.py`), which "Flow
+   control (E09)", Admission, doesn't say; and its update by `ctid` misses rows updated after its
+   statement's snapshot, inserting new ones. *Recommendation:* E09's owner makes it insert at
+   REPEATABLE READ and SERIALIZABLE and update by id, as (b″) does, or documents both.
+8. **`main`'s claim/complete wait** (found in passing, 3.1): with 32 claimers on one queue, a
+   `complete` waits for a concurrent `claim` that stepped over its task. *Recommendation:* E04's
+   owner confirms the cause and either documents it in section 7 or has the claim release such a
+   row (a short subtransaction would cost a scope; skipping by `xmax` before locking may not).
+9. **The role table's views line.** "`SELECT` on every view in `ripresa_v1` (E18)" anticipated E18
+   views; E18 adds none (2.2). *Recommendation:* keep the mechanism, reword the line.
+10. **The bench's drain.** `bench/drain.py` dies on a claim's give-up row (3.1). *Recommendation:*
+    the bench's owner fixes its worker loop; until then no 32-worker drain on `main` is trustworthy.
