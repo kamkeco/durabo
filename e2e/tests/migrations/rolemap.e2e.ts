@@ -138,8 +138,10 @@ const MEMBERSHIPS =
 for (const change of ['grants', 'revokes'] as const) {
   test(`a batch run that ${change} a role membership fails its again report with 42501: nothing commits, and the memberships stay as the operator left them`, async ({ db }) => {
     await withScratch(async (scratch) => {
-      // A non-superuser owner, which can't turn track_counts off: the again report converges, and so
-      // checks memberships, only because its counts saw pg_auth_members written.
+      // A non-superuser owner, which can't turn track_counts off, and a run whose session writes no
+      // other catalog before the batch (its function is there before the run, since counts an earlier
+      // step's transaction left unflushed would make the report converge anyway): the again report
+      // converges, and so checks memberships, only because its counts saw pg_auth_members written.
       await scratch.install();
       const owner = await scratch.session(true);
       const admin = await scratch.session();
@@ -151,12 +153,12 @@ for (const change of ['grants', 'revokes'] as const) {
         if (change === 'revokes') await owner.query(`grant ${w} to ${p}`);
         const member = `pg_has_role('${producer!.name}', '${worker!.name}', 'MEMBER')`;
         const body = change === 'grants' ? `if not ${member} then grant ${w} to ${p}; return next 1; end if;` : `if ${member} then revoke ${w} from ${p}; return next 1; end if;`;
-        const plan = [tx(`create function ripresa.e17_member() returns setof int language plpgsql as $$ begin ${body} end $$`), batch('select * from ripresa.e17_member()'), FINISH];
-        const bundle = JSON.stringify(await bundleWith(db, [{ name: `a batch that ${change} a membership`, steps: plan }]));
+        await owner.query(`create function ripresa.e17_member() returns setof int language plpgsql as $$ begin ${body} end $$`);
+        const bundle = JSON.stringify(await bundleWith(db, [{ name: `a batch that ${change} a membership`, steps: [batch('select * from ripresa.e17_member()'), FINISH] }]));
         const error = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle }));
-        expect([error?.code, error?.message]).toEqual(['42501', `migration 2 step 2 (batch, run) failed: 42501: ${MEMBERSHIPS}`]);
+        expect([error?.code, error?.message]).toEqual(['42501', `migration 2 step 1 (batch, run) failed: 42501: ${MEMBERSHIPS}`]);
         const state = await admin.query('select step, done_at is not null as done, attempts from ripresa.migration_steps where version = 2 order by step');
-        expect(state.rows.map((s) => `${s.step} ${s.done ? 'done' : 'not done'} ${s.attempts}`)).toEqual(['1 done 1', '2 not done 1', '3 not done 0']);
+        expect(state.rows.map((s) => `${s.step} ${s.done ? 'done' : 'not done'} ${s.attempts}`)).toEqual(['1 not done 1', '2 not done 0']);
         expect((await admin.query(`select ${member} as member`)).rows).toEqual([{ member: change === 'revokes' }]);
       });
     });
