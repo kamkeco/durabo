@@ -137,6 +137,30 @@ test.describe('python sdk: waits, mailboxes and child workflows (E06)', () => {
     expect(await attempts(db, later)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'succeeded' }]);
   });
 
+  // E06 (Python round 12, item 15): a message whose payload is null is a Received with value None,
+  // never taken for the timeout, which is TimedOut: in the attempt the send wakes, which reads the
+  // receive's checkpoint, and in the attempt that takes a queued null at once. The tasks' _outcome
+  // maps Received to {"outcome": "value", "value": ...} and TimedOut to {"outcome": "timeout"}.
+  for (const task of ['inbox', 'inbox_sync'] as const) {
+    test(`a received null message and a receive's timeout are told apart (${task})`, { timeout: 90_000 }, async ({ db, python }) => {
+      const send = (id: string): Promise<unknown> => db.one("select status from ripresa_v1.send(jsonb_build_object('task_id', $1::uuid), 'n', 'null'::jsonb)", [id]);
+      const queued = await enqueue(db, 'waits', task, { topic: 'n', timeout: 30 });
+      expect(await send(queued)).toEqual({ status: 'queued' });
+      const woken = await enqueue(db, 'waits', task, { topic: 'n', timeout: 30 });
+      const timed = await enqueue(db, 'waits', task, { topic: 'n', timeout: 1 });
+      await python.worker(PARENTS, { name: 'py-parents' });
+      await expect.poll(() => taskState(db, woken), { timeout: 30_000 }).toBe('waiting');
+      await send(woken);
+      for (const id of [queued, woken, timed]) await expect.poll(() => taskState(db, id), { timeout: 30_000 }).toBe('succeeded');
+      expect((await taskRow(db, queued)).result).toEqual({ outcome: 'value', value: null });
+      expect((await taskRow(db, woken)).result).toEqual({ outcome: 'value', value: null });
+      expect((await taskRow(db, timed)).result).toEqual({ outcome: 'timeout' });
+      expect(await attempts(db, queued)).toEqual([{ epoch: 1, outcome: 'succeeded' }]);
+      expect(await attempts(db, woken)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'succeeded' }]);
+      expect(await attempts(db, timed)).toEqual([{ epoch: 1, outcome: 'waiting' }, { epoch: 2, outcome: 'succeeded' }]);
+    });
+  }
+
   test("a durable send: delivered to a waiting receive, and not sent again when the sender's replay passes it", { timeout: 60_000 }, async ({ db, fx, python }) => {
     const target = await enqueue(db, 'waits', 'inbox', { topic: 'ping' });
     await python.worker(PARENTS, { name: 'py-parents' });
