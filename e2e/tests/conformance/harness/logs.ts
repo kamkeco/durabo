@@ -176,6 +176,13 @@ function loggedKeys(v: Json): string[] {
   return out;
 }
 
+/**
+ * Names an SDK's logs give their own attempt metadata ("task ... continued as new (run 1 ends",
+ * "epoch 2", "attempt 1 of 3", "seq 0"): a scalar of the same name can't be told from it by name, so
+ * it isn't looked for by that name (a sentinel still is, by its value).
+ */
+const METADATA_NAMES = new Set(['run', 'epoch', 'attempt', 'seq']);
+
 /** Every scalar of the values handed: its own key names it, or, for a whole value (or its array's items), the names it was handed with. */
 function scalars(handed: readonly HandedValue[], metadata: ReadonlySet<string>): Scalar[] {
   const out: Scalar[] = [];
@@ -185,7 +192,8 @@ function scalars(handed: readonly HandedValue[], metadata: ReadonlySet<string>):
     if (typeof v === 'string' && (metadata.has(v) || UUID.test(v) || TIMESTAMP.test(v))) return; // metadata a log may carry
     const sentinel = v instanceof Num && v.text.replace(/\D/g, '').includes(SECRET_DIGITS);
     const shown = v instanceof Num ? v.text : JSON.stringify(v).slice(0, 40);
-    out.push({ value: v, names: names.map(words).filter((w) => w.length > 0), texts: scalarTexts(v), sentinel, shown });
+    const named = names.map(words).filter((w) => w.length > 0 && !(w.length === 1 && METADATA_NAMES.has(w[0]!)));
+    out.push({ value: v, names: named, texts: scalarTexts(v), sentinel, shown });
   };
   for (const h of handed) visit(h.value, [...h.names, ...h.whole], h.names);
   return out;
