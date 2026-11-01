@@ -761,7 +761,48 @@ REPEATABLE READ scrape gave the same answer before and after 50 other transition
 
 ### 3.2 The scrape (`/tmp/e18/bench_scrape.py`)
 
-SCRAPE_RESULTS
+One bench database with `main`'s engine plus the prototype (`/tmp/e18/eng-full`: `905` the deltas,
+trigger, totals and fold; `945` the scrape, an earlier form of 2.2's read that always adds the
+unfolded deltas, so its zero-delta numbers are the default read's), built and timed under one bench
+lock from 17:06 to 17:37 (load average 35 at the start, 7 during the timings):
+
+- 10 queues × 10 task names (100 routing keys); rows written with `session_replication_role =
+  replica` (no triggers): 10,000,000 `succeeded`, 900,000 `ready`, 100,000 `scheduled`; then 500
+  claimed through the API, so 899,500 ready and 500 running; `ripresa.tasks` 5.6 GB. The gauges
+  seeded by a recount per routing key (200 rows), the per-queue transitions with 25 kinds each (250
+  rows), the histograms (680 rows); 50 registered workers. `VACUUM ANALYZE`, `CHECKPOINT`.
+- Each read timed client-side over 200 calls (100 for the slower ones) after 20 unrecorded ones,
+  from a fresh session per delta level, and its buffers taken from `EXPLAIN (ANALYZE, BUFFERS)`.
+
+| Read | p50 ms | mean | p95 | p99 | buffers |
+|---|---|---|---|---|---|
+| `metrics()`, all queues, nothing unfolded | **3.54** | 4.20 | 6.72 | 9.34 | 414 |
+| `metrics('q3')`, one queue | **0.55** | 0.60 | 0.87 | 1.25 | 54 |
+| `metrics()` with 500 unfolded deltas | 4.18 | 4.38 | 5.60 | 6.81 | 414 |
+| with 2,000 | 5.95 | 6.35 | 9.66 | 10.38 | 429 |
+| with 5,000 | 8.88 | 9.55 | 14.25 | 15.86 | 460 |
+| with 20,001 (the cap) | 22.74 | 25.59 | 34.02 | 83.13 | 615 |
+| with 20,001 dead deltas just folded, before vacuum | 5.33 | 5.96 | 9.79 | 12.85 | 619 |
+| `maintenance_lag()` (500 running) | 0.49 | 0.61 | 1.00 | 1.62 | 2,270 |
+| `task_detail(a ready task)` (`explain`'s reads but four probes) | 0.51 | 0.61 | 1.20 | 1.85 | 27 |
+| `task_counts()`, capped, for comparison | 1.29 | 1.45 | 2.74 | 2.79 | 5,325 |
+
+The fold folded the 20,001 deltas in 134 calls of 150, 291 ms in all (2.2 ms a call, about 69,000
+deltas a second); an idle fold just after read 56 buffers, the dead entries it left, until vacuum.
+The scrape's buffers don't grow with the backlog or the history: it reads the totals and one head
+per routing key with work (most of its 414 buffers). The same prototype on a database of 1,000
+tasks read 216 buffers for the same rows: the difference is the head probes' depth in a 900,000-entry
+`tasks_ready`.
+
+### 3.3 Probes, in short
+
+| Probe (`/tmp/e18/`) | Server | Shows |
+|---|---|---|
+| `probe_rr.py` | :55440, `e18_a`, `e18_b2`, `e18_c` | a REPEATABLE READ producer after another's enqueue: (a) `40001`, (b′) and (c) commit; every variant's gauges equal the table |
+| `probe_rr2.py` | :55440, `e18_b2` | (b′)'s update path and `flow_counts` raise `40001` at REPEATABLE READ |
+| `probe_full.py` | :55440, `e18_full` | the prototype exact before, during and after folds, under 8 writers, and at REPEATABLE READ |
+| `probe_waits.py` | :55440, `e18_waits` | `main`'s `complete` waiting on a concurrent `claim`, a tuple lock on `ripresa.tasks` |
+| `bench_counters.py`, `bench_scrape.py` | :55442, bench lock | Parts 3.1 and 3.2 (`bench_counters1.json`, `bench_counters2.json`, `bench_scrape.json`) |
 
 ## Part 4: open questions for the coordinator
 
