@@ -487,7 +487,8 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
   100 ms), and the attempt doesn't release or forget its lease until it has ended. Whatever still
   runs at the attempt's local lease deadline gets `stuck_handler`'s treatment: with `"exit"`, the
   default, the process ends; with `"warn"`, it runs on unguarded, and the attempt still waits for it.
-- An observer that raises is logged, and the attempt stops as at a shutdown: its task is released.
+- An observer that raises, when it's called or when what it returned is awaited, is logged, and
+  the attempt stops as at a shutdown: its task is released, and no failure is charged.
 
 ## Known limits of this slice
 

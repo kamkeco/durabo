@@ -17,6 +17,7 @@ its info, and runs one task:
           cancel/forced-one-lease-after-request).
   stop    bnd_flow, held at before_complete in its second attempt: the worker is stopped meanwhile.
   raises  the observer raises at bnd_flow's first after_claim.
+  sync_raises  as raises, from a plain function that raises before it returns an awaitable.
 
 boundary.py stubborn exit|warn TASK_ID, boundary.py polite TASK_ID, boundary.py takeover TASK_ID
 
@@ -51,6 +52,7 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Awaitable
 from typing import Any, Literal
 
 import psycopg
@@ -147,9 +149,22 @@ async def _held(info: BoundaryInfo) -> None:
         await _polite("observer", epoch)
 
 
-async def observer(point: BoundaryPoint, info: BoundaryInfo, signal: BoundarySignal) -> None:
+def _event(point: BoundaryPoint, info: BoundaryInfo) -> None:
     seen = {key: value for key, value in dataclasses.asdict(info).items() if value is not None}
     EVENTS.append({"point": point, **{k: str(v) if k == "task_id" else v for k, v in seen.items()}})
+
+
+def sync_observer(point: BoundaryPoint, info: BoundaryInfo, signal: BoundarySignal) -> Awaitable[None]:
+    """sync_raises: a callable observer, not an async one, that raises before returning an awaitable
+    at bnd_flow's first after_claim (PY12-S1)."""
+    if point == "after_claim" and info.epoch == 1 and str(info.task_id) == TARGET.get("id"):
+        _event(point, info)
+        raise RuntimeError("the test's synchronous observer fails")
+    return observer(point, info, signal)
+
+
+async def observer(point: BoundaryPoint, info: BoundaryInfo, signal: BoundarySignal) -> None:
+    _event(point, info)
     if EFFECT_ID is not None and str(info.task_id) == EFFECT_ID:
         mark(f"point:{point}", str(info.outcome or ""), info.epoch)
         if MODE in ("stubborn", "polite") and point == "after_claim" and info.epoch == 1:
@@ -296,7 +311,7 @@ async def main() -> dict[str, Any]:
     if MODE == "cancel_lost":
         _hold_acknowledge()
     worker = app.worker(queues=["bnd"], concurrency=3, lease=3, poll_interval=0.1, shutdown_grace=30,
-                        handle_signals=False, boundary=observer)  # fmt: skip
+                        handle_signals=False, boundary=sync_observer if MODE == "sync_raises" else observer)  # fmt: skip
     running = asyncio.ensure_future(worker.run())
     async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as db:
         if MODE == "lost":
@@ -318,7 +333,7 @@ async def main() -> dict[str, Any]:
             query = "select id, state from ripresa.tasks where id = any(%s)"
             rows = await (await db.execute(query, ([ref.task_id for ref in refs],))).fetchall()
             states = {str(row[0]): str(row[1]) for row in rows}
-            epoch = {"lost": 1, "raises": 1, "stop": 2}.get(MODE)
+            epoch = {"lost": 1, "raises": 1, "sync_raises": 1, "stop": 2}.get(MODE)
             ended = any(e["point"] == "attempt_ended" and e.get("epoch") == epoch for e in EVENTS)
             settled = all(s in ("succeeded", "failed", "cancelled") for s in states.values())
             if (settled and epoch is None) or (epoch is not None and ended):

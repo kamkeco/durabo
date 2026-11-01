@@ -30,8 +30,9 @@ answered ``lease_lost``, or the local deadline passed), its task's cancellation 
 or the worker stopped it (``worker_ready``'s: once the worker is stopping). A hold then ends: the
 worker cancels the observer, and what it started, if still running, and carries on with its stop
 handling (acknowledge, release, or nothing after a lost lease) once all of it has ended, never with
-the operation that came next. An observer that raises is the test's error, not the task's: it is
-logged, and the attempt stops as at a shutdown, its lease released.
+the operation that came next. An observer that raises, while it is called (before it returns an
+awaitable) or while it is awaited, is the test's error, not the task's: it is logged, and the
+attempt stops as at a shutdown, its lease released, nothing charged.
 
 The observer, and every task or default-executor job it starts, is user code of the attempt it is
 called for, tracked like its handler (STATUS: a testing observer's work is part of the attempt):
@@ -138,7 +139,7 @@ async def hold(
     from ._work import adopt, current, untracked
 
     parent = current()
-    call: asyncio.Future[None] = asyncio.ensure_future(_observing(observer(point, info, signal)))
+    call: asyncio.Future[None] = asyncio.ensure_future(_observing(observer, point, info, signal))
     root = adopt(call, lease, parent) if lease is not None else None
     try:
         await asyncio.sleep(0)
@@ -165,13 +166,16 @@ async def hold(
     return None
 
 
-async def _observing(awaitable: Awaitable[None]) -> None:
-    """The observer's task. It is the attempt's code even when the point is reached inside
-    ``ripresa.untracked()``: what it starts is tracked."""
+async def _observing(observer: Boundary, point: BoundaryPoint, info: BoundaryInfo, signal: BoundarySignal) -> None:
+    """The observer's task. Calling the observer is part of it: what the call raises before it
+    returns an awaitable is the observer's error like what the awaitable raises, logged and the
+    attempt released, never charged to the task (PY12-S1); and the call's own code is tracked. It is
+    the attempt's code even when the point is reached inside ``ripresa.untracked()``: what it starts
+    is tracked."""
     from ._work import track_here
 
     track_here()
-    await awaitable
+    await observer(point, info, signal)
 
 
 def _descendants(root: Work) -> list[Work]:

@@ -126,6 +126,15 @@ test.describe('python sdk: the testing observer, boundary(point, info, signal)',
     expect(out.effects.filter((e) => e.endsWith('@1'))).toEqual([]);
   });
 
+  // Astra's PY12-S1: at da65435 an exception raised while calling the observer, before it returned
+  // an awaitable, escaped the hold and failed the task (failures 1, attempt_ended failed).
+  test('a callable observer that raises before it returns an awaitable is the test\'s error too: released, nothing charged', { timeout: 120_000 }, async ({ db, python }) => {
+    const out = await observed(python, 'sync_raises');
+    expect(of(out, out.ids[0]).filter((e) => e.epoch === 1)).toEqual([FLOW[0], { point: 'attempt_ended', epoch: 1, outcome: 'released' }]);
+    expect(out.effects.filter((e) => e.endsWith('@1'))).toEqual([]);
+    expect(await taskRow(db, out.ids[0] ?? '')).toMatchObject({ failures: 0 });
+  });
+
   // Astra's PY12-B1: at da65435 the observer ran untracked, and an aborted hold cancelled it without
   // waiting, so one that ignored its signal and swallowed its cancellation acted on past the lease and
   // beside the next attempt, while attempt_ended already said lease_lost. Now the observer, and what
