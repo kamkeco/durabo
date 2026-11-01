@@ -253,7 +253,8 @@ test.describe('python sdk: migrate (E17)', () => {
             const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
             expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
             await stuck.query('reset role');
-            const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 3'").catch(() => {});
+            // Stuck for 10 s: long enough that the migrator, a process still to start, meets it stuck under load.
+            const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 10'").catch(() => {});
             await expect.poll(async () => (await admin.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).rows.length, { timeout: 10_000 }).toBe(1);
             const options = { bundle: file.path, role: scratch.owner, takeover: true, lock_wait: 1 };
             const own = await migrator(python, member!.url, ['--time-lock', '--options', JSON.stringify(options)]);
@@ -291,7 +292,8 @@ test.describe('python sdk: migrate (E17)', () => {
     try {
       const { pid } = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!;
       expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
-      const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 3'").catch(() => {});
+      // Stuck for 10 s, as above.
+      const copying = stuck.query("copy (select 1) to program 'trap '''' TERM; sleep 10'").catch(() => {});
       await expect.poll(async () => (await db.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).length, { timeout: 10_000 }).toBe(1);
       const options = { bundle: file.path, takeover: true, lock_wait: 0.1 };
       const own = await migrator(python, db.directUrl, ['--time-lock', '--options', JSON.stringify(options)]);
