@@ -119,8 +119,8 @@ removes them; on a busy table, keep autovacuum keeping up.
 | 6 | the task or schedule doesn't exist; for `migrate`, the migration lock stayed held by another session |
 | 7 | refused in the current state: cancelling a finished task, resuming one that isn't quarantined, failed or cancelled; for `migrate`, a migration step failed |
 | 70 | internal: anything unexpected, an engine error with its SQLSTATE included |
-| 130 | interrupted (SIGINT, Ctrl-C), the command's sessions closed first |
-| 143 | stopped by SIGTERM, the command's sessions closed first |
+| 130 | interrupted (SIGINT, Ctrl-C), once the command's sessions have ended, or after 5 s naming those that haven't |
+| 143 | stopped by SIGTERM, likewise |
 
 Every error prints `ripresa: <what happened>` and `  fix: <what to do>` on stderr. No stack trace is
 ever printed: a top-level handler maps every error, rejected promise and uncaught exception.
@@ -325,12 +325,23 @@ migration lock is held, 7 a step failed, 130 or 143 SIGINT or SIGTERM.
 
 **Every exit cleans up.** `migrate` runs the loop on a session it opens for the run, in autocommit,
 and closes it on every exit: success, a stop, an error before or during a step, a failed dry run,
-the lock's deadline, a lock taken in part, and SIGINT or SIGTERM, on which it closes every session of
-the command before it says so and exits 130 or 143 (a second signal exits at once). Closing ends the
-session: the server ends a statement still running within a second
-(`client_connection_check_interval`), rolls back what it had open and releases the migration lock,
-so the next run resumes. The error that ended the run is the one reported; a failure to close is
-added to it.
+the lock's deadline, a lock taken in part. Those exits close an idle session, which the server
+answers once it has ended it and released the migration lock, so the next run can start at once and
+resumes. The error that ended the run is the one reported; a failure to close is added to it.
+
+**SIGINT and SIGTERM.** Closing a socket proves nothing while a statement runs: the server would go
+on with it, holding the lock, until it next checked the connection. So on a signal `migrate` exits
+only once its session has ended. The CLI refuses anything further the run would send, and cancels
+the running statement from a second, short connection with the same settings (`pg_cancel_backend`
+of its own session). Then it runs the cleanup on its own session: `ROLLBACK` if a transaction is
+open, `migrate_unlock()`, the close. A statement still running 1 s after its cancel (a backend
+blocked writing to a program, say) has its session ended from the second connection instead
+(`pg_terminate_backend`: a role may end its own sessions). Either way the CLI looks for the session
+in `pg_stat_activity` every 50 ms, within 5 s of the signal, and says it ended, so the run holds no
+lock, only once it is gone; then it exits 130 or 143. A session still there at 5 s is named, with
+the lock released when it ends, and a second connection that can't be opened is said to leave the
+end unconfirmed; the exit code is the same. Every other command stops its sessions the same way. A
+second signal exits at once.
 
 **When the migration lock is held.** Another session holds it: another migration, the owner's
 maintenance pass, a client that lost its connection, or a session of a role that isn't a migrator.

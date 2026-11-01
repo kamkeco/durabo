@@ -189,10 +189,12 @@ export class EngineMigrator implements Migrator {
   /**
    * Every exit closes the session the run opened (contract, "The loop", "Every exit cleans up"):
    * success, a stop, an error before or during a step, a failed dry run, the lock's deadline, a
-   * lock taken in part, all through the one `finally` below; SIGINT and SIGTERM through main.ts,
-   * which closes every session of the command and exits 130 or 143. Closing ends the session,
-   * which rolls back what is open and releases its advisory locks. The error that ended the run is
-   * the one reported, a failure to close added to it.
+   * lock taken in part, all through the one `finally` below, on an idle session, whose close the
+   * server answers once it has ended it, its advisory locks released. SIGINT and SIGTERM go through
+   * main.ts and stop.ts instead: the statement in flight canceled (its session ended if it hasn't
+   * stopped within 1 s), ROLLBACK, migrate_unlock(), the close, and the session's end confirmed in
+   * pg_stat_activity before the CLI exits 130 or 143. The error that ended the run is the one
+   * reported, a failure to close added to it.
    */
   async apply(plan: MigrationPlan, open: () => Promise<Db>, o: ApplyOptions): Promise<MigrationResult> {
     if (plan.action === 'refuse') throw new CliError('schema', plan.summary, plan.fix);
@@ -285,7 +287,7 @@ export const migrateCommand: CommandSpec<Ctx> = {
       return;
     }
     if (!ctx.json && dryRun) ctx.out(`would ${plan.summary}, at ${db.target.description}:`);
-    const result = await migrator.apply(plan, () => ctx.open({ limits: LIMITS, applicationName: 'ripresa-migrate' }),
+    const result = await migrator.apply(plan, () => ctx.open({ limits: LIMITS, applicationName: 'ripresa-migrate', onStop: 'select ripresa.migrate_unlock() as status' }),
       { dryRun, role, takeover: ctx.bool('takeover'), lockWaitMs, ...(backoffMs === undefined ? {} : { backoffMs }), log: ctx.json ? () => undefined : (line) => ctx.out(line) });
     if (ctx.json) return ctx.emit({ dry_run: dryRun, plan, result });
     if (dryRun) {

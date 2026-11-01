@@ -45,13 +45,62 @@ export interface Hello {
   readonly test_install: boolean;
 }
 
+/** What a stop (stop.ts) gets from a session it halts. */
+export interface Halted {
+  /** The session's backend pid, from the server's BackendKeyData. */
+  readonly pid: number | null;
+  /** The program's calls in flight when it was halted, settled; undefined when none was. */
+  readonly inFlight: Promise<unknown> | undefined;
+}
+
 export class Db {
   readonly client: pg.Client;
   readonly target: Target;
+  /** What a stop runs on this session after ROLLBACK: migrate_unlock() on a migration's. */
+  readonly onStop: string | undefined;
+  readonly #raw: (text: string, values?: unknown[]) => Promise<pg.QueryResult>;
+  readonly #pending = new Set<Promise<unknown>>();
+  #halted = false;
 
-  constructor(client: pg.Client, target: Target) {
+  constructor(client: pg.Client, target: Target, onStop?: string) {
     this.client = client;
     this.target = target;
+    this.onStop = onStop;
+    const raw = client.query.bind(client) as (...args: unknown[]) => unknown;
+    this.#raw = (text, values) => raw(text, values ?? []) as Promise<pg.QueryResult>;
+    // Every call of the program goes through here: tracked while in flight, so a signal knows
+    // whether a statement runs, and refused once a signal has halted the session, so nothing the
+    // program does after it (a step's report, a retry) reaches the server.
+    (client as unknown as { query: (...args: unknown[]) => unknown }).query = (...args: unknown[]) => {
+      if (this.#halted) return Promise.reject(new CliError('interrupted', 'the command was stopped by a signal'));
+      const result = raw(...args);
+      if (result instanceof Promise) {
+        this.#pending.add(result);
+        const settle = (): void => {
+          this.#pending.delete(result);
+        };
+        result.then(settle, settle);
+      }
+      return result;
+    };
+  }
+
+  /** For a stop: the program's calls are refused from now on; the pid, and what was in flight. */
+  halt(): Halted {
+    this.#halted = true;
+    const pending = [...this.#pending];
+    const pid = (this.client as unknown as { processID: number | null }).processID;
+    return { pid: typeof pid === 'number' ? pid : null, inFlight: pending.length === 0 ? undefined : Promise.allSettled(pending) };
+  }
+
+  /** A stop's own statement, on a halted session. */
+  stopQuery(text: string, values: unknown[] = []): Promise<pg.QueryResult> {
+    return this.#raw(text, values);
+  }
+
+  /** Ends the connection, for a stop: once the server has ended the session when idle, at once otherwise. */
+  async end(): Promise<void> {
+    await this.client.end().catch(() => undefined);
   }
 
   /** One statement, its own transaction: rerun after 40001 or 40P01, mapped to a CliError. */
@@ -79,11 +128,15 @@ export class Db {
   }
 
   /**
-   * Ends the session: a statement in flight is cut off with the socket (node-postgres destroys it),
-   * which the server notices at once when idle, or within client_connection_check_interval while
-   * it runs. Returns what failed, if anything, for the caller to add to its own error.
+   * Ends the session. On an idle session the close is synchronous: the server closes the socket
+   * once the backend has exited, its locks released. A statement in flight is cut off with the
+   * socket (node-postgres destroys it), which the server notices only within
+   * client_connection_check_interval; a signal's stop (stop.ts) cancels it first instead, and once
+   * a stop has halted the session, closing it is the stop's alone. Returns what failed, if
+   * anything, for the caller to add to its own error.
    */
   async close(): Promise<unknown> {
+    if (this.#halted) return undefined;
     try {
       await this.client.end();
       return undefined;
@@ -96,6 +149,8 @@ export class Db {
 export interface ConnectOptions {
   readonly limits?: Limits;
   readonly applicationName?: string;
+  /** What a signal's stop runs on the session after ROLLBACK (Db.onStop). */
+  readonly onStop?: string;
 }
 
 /**
@@ -177,7 +232,7 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
     }
     try {
       await made.client.connect();
-      return new Db(made.client, made.target);
+      return new Db(made.client, made.target, options.onStop);
     } catch (err) {
       await made.client.end().catch(() => undefined);
       failure = { err, target: made.target, host };

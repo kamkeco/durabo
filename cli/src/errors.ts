@@ -27,9 +27,9 @@ export const EXIT = {
   refused: 7,
   /** A bug in the CLI: anything unexpected. */
   internal: 70,
-  /** Interrupted (Ctrl-C, SIGINT), its connections closed first. */
+  /** Interrupted (Ctrl-C, SIGINT), once its sessions have ended (stop.ts), or after 5 s naming those that haven't. */
   interrupted: 130,
-  /** Stopped by SIGTERM, its connections closed first. */
+  /** Stopped by SIGTERM, likewise. */
   terminated: 143,
 } as const;
 

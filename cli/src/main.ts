@@ -13,6 +13,7 @@ import { tasksCancel, tasksList, tasksResume, tasksShow } from './commands/tasks
 import { Ctx } from './context.ts';
 import { redact } from './db.ts';
 import { CliError, EXIT, toCliError, usage } from './errors.ts';
+import { CONFIRM_MS, stopMessage } from './stop.ts';
 import { captureProcessWarnings, takeWarnings } from './warnings.ts';
 
 captureProcessWarnings();
@@ -36,7 +37,7 @@ const EXITS = [
   'exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection · 4 no or incompatible engine ·',
   '             5 permission denied · 6 not found (migrate: the migration lock is held) ·',
   '             7 refused in the current state (migrate: a step failed) · 70 internal error ·',
-  '             130 SIGINT · 143 SIGTERM (the command\'s sessions closed first)',
+  '             130 SIGINT · 143 SIGTERM (the command\'s sessions stopped first, their end confirmed)',
 ].join('\n');
 
 let json = process.argv.includes('--json');
@@ -126,22 +127,30 @@ const failNow = (err: unknown): void => {
 process.on('uncaughtException', failNow);
 process.on('unhandledRejection', failNow);
 /**
- * SIGINT and SIGTERM: every session the command opened is closed first, then the CLI says so and
- * exits 130 or 143. Closing a migration's session ends its statement, rolls back what it had open
- * and releases the migration lock, so the next run resumes (contract, "The loop", "Every exit
- * cleans up"). The close is bounded at 3 s; a second signal exits at once.
+ * SIGINT and SIGTERM: every session the command opened is stopped and its end confirmed first
+ * (stop.ts: a statement in flight canceled, its session ended if it hasn't stopped within 1 s,
+ * ROLLBACK, migrate_unlock() on a migration's, the close, and each pid gone from pg_stat_activity
+ * within 5 s), then the CLI says what it confirmed and exits 130 or 143, so a migration's lock is
+ * free when it exits (contract, "The loop"; STATUS, "A migration client exits only once its
+ * server session has ended"). A second signal exits at once.
  */
 function interrupt(signal: 'SIGINT' | 'SIGTERM'): void {
+  const started = performance.now();
   const exit = signal === 'SIGINT' ? EXIT.interrupted : EXIT.terminated;
+  const kind = signal === 'SIGINT' ? 'interrupted' : 'terminated';
   if (stopping) process.exit(exit);
   stopping = true;
   process.exitCode = exit;
-  setTimeout(() => process.exit(exit), 3000).unref();
-  const closed = running === undefined ? Promise.resolve() : running.close();
-  void closed.then(() => {
-    report(new CliError(signal === 'SIGINT' ? 'interrupted' : 'terminated',
-      `${signal === 'SIGINT' ? 'interrupted' : 'stopped'} by ${signal}: the command's database sessions were closed first (a migration's statement ends with its session, what it had open rolls back, and the migration lock is released)`,
-      'run the command again: a stopped `ripresa migrate` resumes where it stopped'), () => process.exit(exit));
+  // A backstop past the stop's own bound: says so, and exits.
+  setTimeout(() => {
+    setTimeout(() => process.exit(exit), 500).unref();
+    report(new CliError(kind, `${signal === 'SIGINT' ? 'interrupted' : 'stopped'} by ${signal}: the command's sessions couldn't be stopped and their end confirmed in time`,
+      'check pg_stat_activity for the command\'s sessions (application ripresa-cli or ripresa-migrate) before running it again'), () => process.exit(exit));
+  }, CONFIRM_MS + 2_000).unref();
+  const stopped = running === undefined ? Promise.resolve({ sessions: [] }) : running.stop(started);
+  void stopped.then((done) => {
+    const { message, fix } = stopMessage(signal, done);
+    report(new CliError(kind, message, fix), () => process.exit(exit));
   });
 }
 process.on('SIGINT', () => interrupt('SIGINT'));
