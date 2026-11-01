@@ -410,3 +410,78 @@ show` prints `explain`'s `message` and `next` as its first line (`why:`) and kee
 walkthrough) leaves every other client to rebuild it, can't see the live workers or `tick`'s lag
 without more calls, and can't be tested across clients; folding it into `task_detail` would give the
 record a second job and a result-bearing read to a value-free question.
+
+### 2.6 OpenTelemetry in the Python SDK
+
+**Decision: the SDK emits spans and metrics through `opentelemetry-api` only, an optional extra
+(`pip install ripresa[otel]`), following the messaging conventions for enqueue and processing, with
+Ripresa's own `ripresa.*` names for the rest.** Without the package, nothing changes: the SDK checks
+one module-level flag set at import, and no code path imports or calls OpenTelemetry. With the
+package and no SDK configured, the API's tracer and meter are no-ops; Ripresa computes attributes
+only when `span.is_recording()`. `app.worker(..., tracer_provider=, meter_provider=)` and the same
+options on the producer client override the global providers. The TypeScript SDK emits the same
+names in 1.1 through `@opentelemetry/api`.
+
+**Convention version.** The messaging conventions are still at "development" status, so Ripresa
+pins one release: the newest semantic-conventions release when the SDK round is built, and no older
+than 1.27.0, the first with `messaging.operation.type` values `create`, `send`, `receive`, `process`
+and `settle` and with `messaging.operation.name`, the shape Ripresa's operations take. The tracer
+and meter carry its schema URL (`https://opentelemetry.io/schemas/<version>`), so a collector can
+translate. Ripresa's span names and `ripresa.*` attributes are the 1.0 promise; when a later
+convention renames a `messaging.*` attribute, a minor release emits both until the next major, as
+the policy's deprecation rule says for metrics and spans (2.8).
+
+**Spans.**
+
+| Operation | Span name | Kind | Parent and links | Attributes beyond the common ones |
+|---|---|---|---|---|
+| `enqueue`, `enqueue_many`, `ctx.spawn` | `send {queue}` | PRODUCER | the caller's current span; injects its context into the task's headers | `messaging.message.id` (the task id; for a batch, `messaging.batch.message_count` instead), `ripresa.enqueue.outcome` (`created`, `exists`) |
+| an attempt | `process {queue}` | CONSUMER | child of the context in the task's `traceparent`; a root when there is none (a schedule's task) or for a run after `continue_as_new` (a link to the original context instead, so one long-lived workflow doesn't grow one endless trace) | `messaging.message.id`, `ripresa.task.epoch`, `ripresa.task.run`, `ripresa.task.failures`, `ripresa.worker.id`, at its end `ripresa.attempt.outcome` |
+| a step | `step {name}` | INTERNAL | the attempt, or the enclosing step | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.step.retry` (its try within the attempt) |
+| a sleep | `sleep {name}` | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.sleep.wake_at` |
+| `receive`, `wait_tasks` | `receive {name}`, `wait {name}` | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.wait.mode`, `ripresa.wait.children`, `ripresa.wait.deadline_at`; on the replay that answers it, `ripresa.wait.outcome` (`message`, `children`, `timeout`, `cancelled`) |
+| a transactional step | `transaction {name}` | INTERNAL | the attempt; the application's own database spans nest inside | `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.transaction.isolation`, `ripresa.transaction.outcome` (`committed`, `rolled_back`, `reconciled`) |
+| a durable `send` (E06) | `send {name}` | INTERNAL | the attempt | `ripresa.step.seq`, `ripresa.step.replayed` |
+
+The common attributes on every span: `messaging.system = "ripresa"`, `messaging.destination.name`
+(the queue), `ripresa.task.id`, `ripresa.task.name`, `ripresa.task.version`; the two messaging spans
+add `messaging.operation.type` and `messaging.operation.name` (`send`, `process`). A step's name and
+a task's name are code identifiers, bounded by the application, so they may name spans; a wait's
+topic can carry business identifiers, so it is an attribute (`ripresa.wait.topic`), never a name.
+
+- **Trace context in headers.** The producer writes the W3C headers `traceparent` and `tracestate`
+  (the names W3C defines; they don't start with `ripresa-`, so producers may set them) from the
+  current context, unless the caller set them itself. Ripresa uses W3C's propagator itself, not the
+  global one, so a TypeScript producer and a Python worker agree whatever else an application
+  configures; `tracestate` is cut to 512 characters by W3C's rules, and `baggage` isn't carried
+  (it often holds user data). An invalid `traceparent` is ignored: the attempt starts a root.
+- **Between attempts.** Every attempt is a child of the producer's span, so one task's attempts are
+  siblings in one trace, ordered by time and numbered by `ripresa.task.epoch`. A span link from
+  attempt N+1 to attempt N needs attempt N's span context, which only its worker knew: carrying it
+  takes an engine column and a parameter on every call that ends an attempt (protocol 2). Part 4,
+  Q4 recommends 1.1 for it: the trace is connected without it, which is E18's Done-when.
+- **Parent to child.** `ctx.spawn`'s `send` span is the child's producer span: the child's attempts
+  are its children, so a workflow and its children are one trace. A spawn answered from a
+  checkpoint on replay doesn't enqueue again, and the child keeps pointing at the original span.
+- **Replays.** A step, sleep, wait or transactional step answered from its checkpoint is still a
+  span, with `ripresa.step.replayed = true` and no error: a trace shows what an attempt replayed.
+- **No values.** No payload, header value, result, checkpoint value or message body in any span,
+  attribute or event. A failure sets the span's status to error with `error.type` (the error's type
+  as stored) and records the exception as the logs may say it (2.7): type, the message cut at 2,000
+  characters and the traceback for a handler's own error; SQLSTATE and the primary message for a
+  database error, never its DETAIL, HINT, CONTEXT or statement; nothing quoted for the SDK's own
+  value errors. `debug_values` changes spans exactly as it changes logs.
+
+**SDK metrics,** for what the engine can't see (2.3), with the engine's bucket boundaries passed as
+the API's advisory `explicit_bucket_boundaries_advisory`:
+
+| Metric | Instrument, unit | Attributes |
+|---|---|---|
+| `ripresa.client.operation.duration` | histogram, `s` | `ripresa.operation` (`enqueue`, `claim`, `complete`, `fail`, `renew`, `put_checkpoint`, `tick`, ...), `error.type` on failure |
+| `ripresa.step.duration` | histogram, `s` | `ripresa.task.name`, `ripresa.step.kind`, `ripresa.step.outcome` |
+| `ripresa.worker.slots.used`, `ripresa.worker.slots.limit` | up-down counter and gauge, `{slot}` | `ripresa.worker.id` |
+| `ripresa.worker.ready` | gauge, `1` | `ripresa.worker.id` (1 when `health().ready`) |
+| `ripresa.tick.duration` | histogram, `s` | `ripresa.worker.id` |
+
+Claim latency is `ripresa.client.operation.duration{ripresa.operation=claim}`. Step names stay out of
+metric attributes (traces have them), so a metric's series are bounded by task names and kinds.
