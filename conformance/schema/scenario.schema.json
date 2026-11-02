@@ -425,7 +425,7 @@
           "anyOf": [{ "type": "object" }, { "type": "string" }]
         },
         "point": { "$ref": "#/$defs/matcher/properties/point" },
-        "call": { "description": "await_call, lose_reply and hold_call: a ripresa_v1 function name; lose_reply also COMMIT, a transactional step's own (E08).", "type": "string", "pattern": "^([a-z_]+|COMMIT)$" },
+        "call": { "description": "await_call, lose_reply, hold_call and release_call: a ripresa_v1 function name; lose_reply also COMMIT, a transactional step's own (E08). release_call: only the holds of that function (absent: all).", "type": "string", "pattern": "^([a-z_]+|COMMIT)$" },
         "op": { "type": "integer", "minimum": 0 },
         "name": { "description": "await_kill_point: the step's name, which tells a group's members apart (they share the group's op).", "type": "string" },
         "attempt": { "type": "integer", "minimum": 1 },

@@ -3,7 +3,7 @@
   "format": 1,
   "id": "cancel/forced-one-lease-after-request",
   "title": "a cancellation the holder never acknowledges is forced one lease after the request, though renewals continue",
-  "description": "Round 9: the holder's acknowledge_cancel is held unsent, so the engine never hears it within one lease, whatever the SDK does once the cancellation reaches it (its testing observer ends the hold at after_checkpoint then: runner-protocol.md, \"The SDK testing observer\"); one lease after the request, tick enforces it (cancel_enforced).",
+  "description": "Round 9: the holder's acknowledge_cancel is held unsent, so the engine never hears it within one lease, whatever the SDK does once the cancellation reaches it (its hold at after_checkpoint ends then: runner-protocol.md, \"Kill points\"); one lease after the request, tick enforces it (cancel_enforced). Round 10, item 3: the runner's renewals are held from before the request until the script's 20 s step, so the renewal that tells the worker of the cancellation runs at the request plus 20 s, however soon after the claim the SDK renews, and the next clock step waits for its answer.",
   "guarantees": [
     "cancellation",
     "T5",
@@ -66,6 +66,7 @@
       "op": 0
     },
     {"do": "hold_call", "runner": "A", "call": "acknowledge_cancel", "wait": false},
+    {"do": "hold_call", "runner": "A", "call": "renew", "every": true, "timeout_ms": 60000},
     {
       "do": "cancel",
       "task": "t1",
@@ -76,12 +77,7 @@
       "do": "advance_clock",
       "ms": 20000
     },
-    {
-      "do": "await_call",
-      "runner": "A",
-      "call": "renew",
-      "timeout_ms": 60000
-    },
+    {"do": "release_call", "runner": "A", "call": "renew"},
     {
       "do": "advance_clock",
       "ms": 10000

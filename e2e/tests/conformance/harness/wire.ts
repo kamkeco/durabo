@@ -750,12 +750,17 @@ export class RecordingProxy {
     return this.#holds.some((h) => h.app === app && h.conn !== undefined);
   }
 
-  /** Sends the calls held for `app` on, and disarms its holds. */
-  releaseCalls(app: string): void {
-    for (const hold of this.#holds.filter((h) => h.app === app)) {
-      this.#holds.splice(this.#holds.indexOf(hold), 1);
-      hold.conn?.release();
-    }
+  /**
+   * Sends the calls held for `app` on, and disarms its holds; with `fn`, only the holds of that
+   * function (round 10, item 3). Every hold goes before any call does, so a call sent on can't be
+   * caught again by an `every` hold not yet disarmed. Returns how many held calls it sent on.
+   */
+  releaseCalls(app: string, fn?: string): number {
+    const released = this.#holds.filter((h) => h.app === app && (fn === undefined || h.fn === fn));
+    for (const hold of released) this.#holds.splice(this.#holds.indexOf(hold), 1);
+    const conns = new Set(released.flatMap((h) => (h.conn === undefined ? [] : [h.conn])));
+    for (const conn of conns) conn.release();
+    return conns.size;
   }
 
   /**

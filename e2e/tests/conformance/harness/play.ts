@@ -501,8 +501,22 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
         await new Promise((r) => setTimeout(r, 10));
       }
     },
+    // With `call`, only that function's holds (round 10, item 3): a renewal released while the
+    // acknowledge_cancel it provokes stays held. Then until the calls it sent on have been answered,
+    // so the next clock step can't come while one still runs on the old time (setClock would wait
+    // only inFlightMs for it, and then fail the scenario).
     release_call: async (a) => {
-      recording.releaseCalls(`conformance-${String(a.runner ?? 'A')}`);
+      const app = `conformance-${String(a.runner ?? 'A')}`;
+      const fn = typeof a.call === 'string' ? a.call : undefined;
+      const from = recording.calls.length;
+      const released = recording.releaseCalls(app, fn);
+      if (fn === undefined || released === 0) return;
+      const pattern = new RegExp(`ripresa_v1"?\\s*\\.\\s*"?${fn}\\b`, 'i');
+      const deadline = Date.now() + waitMs(a);
+      while (recording.calls.slice(from).filter((c) => c.app === app && c.done && pattern.test(c.sql)).length < released) {
+        if (Date.now() > deadline) throw new Error(`runner ${String(a.runner ?? 'A')}: the ${released} ${fn} call(s) released weren't answered within ${waitMs(a)} ms`);
+        await new Promise((r) => setTimeout(r, 10));
+      }
     },
     // Review B3: until the runner was told the attempt's lease is lost (a renewal answered lost for
     // it, or a call of it answered lease_lost), then `after_ms` more on the suite's clock: the
