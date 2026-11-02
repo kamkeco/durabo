@@ -284,6 +284,53 @@ test('CLI slice 5, item 9: doctor reports silent workers, draining ones and stal
   expect((await doctor(procs, db.directUrl, at)).by.workers).toMatchObject({ status: 'ok', summary: 'no worker registered' });
 });
 
+// CLI Astra review 3, S11. At e1099db: ok, "1,000+ live worker(s), none silent, draining or stale",
+// with a draining worker behind the 1,001 live ones read; and a draining count of 1,001.
+test('a draining worker behind the 1,001 live workers worker_health reads: doctor says whether any is draining is unknown, never "none draining", and the draining count stops at 1,000 (CLI Astra review 3, S11)', { timeout: 120_000 }, async ({ db, procs }) => {
+  const now = '2030-01-01T00:10:00Z';
+  const at = { PGOPTIONS: `-c ripresa.fake_now=${now}` };
+  // 1,001 live workers seen now, written directly, and a draining one seen 10 s before them: the 1,002nd most recently seen.
+  await db.query(`insert into ripresa.workers (id, queues, capabilities, host, pid, registered_at, last_seen_at)
+                  select ('00000000-0000-4000-8000-' || lpad(to_hex(g), 12, '0'))::uuid, '{q}', '[{"task": "job", "version": 1}]', 'host-live', g, $1, $1
+                    from generate_series(1, 1001) as g`, [now]);
+  const hidden = '00000000-0000-4000-9000-000000000001';
+  await db.query(`insert into ripresa.workers (id, queues, capabilities, host, pid, draining, registered_at, last_seen_at)
+                  values ($1, '{q}', '[{"task": "job", "version": 1}]', 'host-drain', 7, true, $2::timestamptz - interval '10 s', $2::timestamptz - interval '10 s')`, [hidden, now]);
+  const observe = async () => {
+    const s = await db.session();
+    await s.query("select set_config('ripresa.fake_now', $1, false)", [now]);
+    const { rows } = await s.query<{ h: { live: unknown; draining: { count: number; capped: boolean } } }>('select ripresa_v1.worker_health(30000, 3600000, 10) as h');
+    const h = rows[0]?.h;
+    return { live: h?.live, draining: { count: h?.draining.count, capped: h?.draining.capped }, check: (await doctor(procs, db.directUrl, at)).by.workers };
+  };
+  const behind = await observe();
+  // Seen again now, it sorts first (ties by id, descending) and is found.
+  await db.query('update ripresa.workers set last_seen_at = $2 where id = $1', [hidden, now]);
+  const found = await observe();
+  // Every live worker draining: 1,001 read, counted to 1,000.
+  await db.query('update ripresa.workers set draining = true');
+  const all = await observe();
+  expect({ behind, found, all }).toMatchObject({
+    behind: {
+      live: { count: 1000, capped: true }, draining: { count: 0, capped: true },
+      check: {
+        status: 'warn', summary: '1,000+ live; whether any is draining is unknown beyond the 1,000 most recently seen, none of which is',
+        details: ['draining: none among the 1,000 most recently seen live workers, unknown beyond them; every registration: ripresa workers --all'],
+        fix: 'more workers are live than one call reads: `ripresa workers --all` pages through every registration by worker id, and its STATE column shows the draining ones',
+      },
+    },
+    found: {
+      draining: { count: 1, capped: true },
+      check: { status: 'warn', summary: '1,000+ live; 1+ draining', details: [expect.stringMatching(new RegExp(`^draining: worker ${hidden} on host-drain \\(pid 7\\), last seen `))] },
+    },
+    all: {
+      draining: { count: 1000, capped: true },
+      check: { status: 'warn', summary: '1,000+ live; 1,000+ draining', details: expect.arrayContaining(['draining: 990+ more']) },
+    },
+  });
+  expect(all.check?.details).toHaveLength(11);
+});
+
 
 test('a quarantined schedule at position 1,001 is found, and past the bound of 10,000 schedules doctor says unknown beyond it, never "none" (CLI Astra review 1, S4)', { timeout: 120_000 }, async ({ db, procs }) => {
   await db.query(`select * from ripresa_v1.put_schedule('s00000', '{"cron": "0 * * * *", "queue": "q", "task": "job", "payload": {}}')`);

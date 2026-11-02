@@ -196,7 +196,8 @@ end $$;
 -- heartbeat registers it again), oldest first. Each range is read to 1,001 entries at most, so
 -- each count stops at 1,000 (capped), and each list holds p_limit (1 to 100) workers, as
 -- list_workers shows them but without running. Returns {"live": {"count", "capped"}, "draining",
--- "silent", "stale": {"count", "capped", "workers"}}; draining counts among the live entries read.
+-- "silent", "stale": {"count", "capped", "workers"}}; draining counts among the live entries read,
+-- to 1,000 too, and is capped with them: a capped count of 0 is none among them, unknown beyond.
 create function ripresa_v1.worker_health(p_live_ms int default 30000, p_stale_ms int default 3600000, p_limit int default 20)
 returns jsonb
 language plpgsql stable security definer
@@ -225,7 +226,7 @@ begin
   v_ws := array(select x from ripresa.workers as x where x.last_seen_at >= v_live
                 order by x.last_seen_at desc, x.id desc limit v_cap + 1);
   v_live_n := cardinality(v_ws);
-  v_draining := jsonb_build_object('count', (select count(*) from unnest(v_ws) as w where w.draining), 'capped', v_live_n > v_cap,
+  v_draining := jsonb_build_object('count', least((select count(*) from unnest(v_ws) as w where w.draining), v_cap), 'capped', v_live_n > v_cap,
     'workers', to_jsonb(array(select ripresa.cli_worker_item(w, v_now, p_live_ms, '{}') - 'running'
                               from unnest(v_ws) as w where w.draining limit p_limit)));
   v_ws := array(select x from ripresa.workers as x where x.last_seen_at < v_live and x.last_seen_at >= v_stale

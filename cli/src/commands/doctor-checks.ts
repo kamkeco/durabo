@@ -278,16 +278,23 @@ export async function checkWorkers(db: Db, f: Facts): Promise<CheckResult> {
   const n = (c: { count: number; capped: boolean }) => `${int(c.count)}${c.capped ? '+' : ''}`;
   const who = (w: HealthWorker) => `worker ${w.worker_id}${w.host ? ` on ${w.host}` : ''}${w.pid !== null ? ` (pid ${w.pid})` : ''}${w.sdk ? `, ${w.sdk}` : ''}, last seen ${duration(w.seen_ms_ago)} ago`;
   const list = (s: HealthSet, kind: string) => [...s.workers.map((w) => `${kind}: ${who(w)}`), ...(s.count > s.workers.length ? [`${kind}: ${n({ count: s.count - s.workers.length, capped: s.capped })} more`] : [])];
-  const details = [...list(h.silent, 'silent'), ...list(h.draining, 'draining'), ...list(h.stale, 'stale')];
+  // Draining is counted among the live workers read: with more live than that and none of them
+  // draining, whether one beyond is draining is unknown, never "none" (CLI Astra review 3, S11).
+  const unknown = h.draining.capped && h.draining.count === 0;
+  const read = `the ${int(h.live.count)} most recently seen`;
+  const details = [...list(h.silent, 'silent'), ...list(h.draining, 'draining'),
+    ...(unknown ? [`draining: none among ${read} live workers, unknown beyond them; every registration: ripresa workers --all`] : []), ...list(h.stale, 'stale')];
   const what = [
     h.silent.count > 0 ? `${n(h.silent)} silent (registered, no heartbeat within ${duration(LIVE_MS)})` : '',
     h.draining.count > 0 ? `${n(h.draining)} draining` : '',
+    unknown ? `whether any is draining is unknown beyond ${read}, none of which is` : '',
     h.stale.count > 0 ? `${n(h.stale)} stale registration(s) (not seen for ${duration(STALE_MS)})` : '',
   ].filter(Boolean);
   if (what.length === 0) return result('workers', 'ok', h.live.count === 0 ? 'no worker registered' : `${n(h.live)} live worker(s), none silent, draining or stale`);
   const fixes = [
     h.silent.count > 0 ? `a silent worker stopped heartbeating: it hangs, was stopped without draining, or can't reach the database; check its process on its host and restart it if it hangs. Its leases run out and tick takes its tasks back (see tick); after ${duration(STALE_MS)} it counts as stale` : '',
     h.draining.count > 0 ? 'a draining worker claims nothing more and exits once its running tasks finish: nothing to do unless it stays draining, when one of its tasks may not be ending (`ripresa tasks list --state running`)' : '',
+    unknown ? 'more workers are live than one call reads: `ripresa workers --all` pages through every registration by worker id, and its STATE column shows the draining ones' : '',
     h.stale.count > 0 ? `a stale registration is what an exited process left: claims never read it, so it costs only its row; to remove them, as the engine's owner: delete from ripresa.workers where last_seen_at < now() - interval '1 hour' (a worker still alive registers again at its next heartbeat)` : '',
   ].filter(Boolean).join('; ');
   return result('workers', 'warn', `${n(h.live)} live; ${what.join(', ')}`, details, fixes);
