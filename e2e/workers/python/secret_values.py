@@ -17,6 +17,11 @@ secret_values.py KEYS CURRENT sizes QUEUE TASK=SIZE ...   enqueues each TASK wit
 secret_values.py KEYS CURRENT work QUEUE                 a worker on QUEUE until SIGTERM. With $MARKER it also
                                                           declares enc_every, every second; with HEALTH=1 it
                                                           serves health and prints each body it reads there
+secret_values.py KEYS CURRENT cross QUEUE MARKER         PY13-B1: hands app another App's handle, items and
+                                                          references (the other App encrypts with key k-other
+                                                          when app doesn't, and doesn't when app does), then
+                                                          its own, and a Child to the other App's send: prints
+                                                          what each call did (see cross)
 
 KEYS is "-" for an application without encryption, else id=seed pairs ("k1=a,k2=b"), each key the
 SHA-256 of its seed, and CURRENT the current key id. READ_PLAINTEXT=1: App(read_plaintext=True).
@@ -35,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -42,9 +48,11 @@ import sys
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import psycopg
 import ripresa
 from ripresa import Context, RetryPolicy
 from ripresa.encryption import AesGcmSiv
@@ -187,6 +195,103 @@ async def enc_tick(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     return {"tick": p["secret"]}
 
 
+OTHER: list[ripresa.App] = []  # cross: the App with the other encryption policy
+
+
+@app.task("enc_cross", queue="enc")
+async def enc_cross(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Spawns a child no worker runs, then sends it a message from the other App's send, and from app's."""
+    child = await ctx.spawn(enc_simple, {"secret": p["secret"]}, queue=p["queue"] + "_child")
+    out: dict[str, Any] = {"child": str(child.task_id)}
+    try:
+        out["other"] = (await OTHER[0].send(child, "note", {"secret": p["secret"]})).delivery
+    except ripresa.ValueProfileError as exc:
+        out["other"] = _refused(exc)
+    out["own"] = (await app.send(child, "note", {"secret": p["secret"]})).delivery
+    return out
+
+
+async def _other_simple(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    return p
+
+
+async def cross(queue: str, marker: str) -> dict[str, Any]:
+    """PY13-B1: app enqueues only its own tasks. Another App's handle, items (alone, and in a batch with
+    app's own) and references are refused, on both facades and in the caller's transaction, before any
+    database call (app's pools are still unopened, the caller's transaction never began); a hand-built
+    item too. Then app's own handle and items (the positive control), and an attempt of enc_cross on
+    QUEUE_parent, whose Child (on QUEUE_child) the other App's send refuses. No worker runs QUEUE."""
+    other = ripresa.App(DSN) if KEYS != "-" else ripresa.App(DSN, encryption=AesGcmSiv({"k-other": hashlib.sha256(b"other").digest()}, current="k-other"))  # fmt: skip
+    OTHER.append(other)
+    foreign = other.task("enc_simple", queue=queue)(_other_simple)
+    payload = {"secret": marker}
+    out: dict[str, Any] = {}
+
+    async def call(case: str, make: Callable[[], Any]) -> None:
+        try:
+            done = make()
+            out[case] = "accepted: " + json.dumps(await done if inspect.isawaitable(done) else done, default=str)
+        except ripresa.ValueProfileError as exc:
+            out[case] = _refused(exc)
+
+    def mixed() -> list[Any]:
+        return [enc_simple.item(payload, queue=queue), foreign.item(payload)]
+
+    try:
+        await call("enqueue", lambda: app.enqueue(foreign, payload))
+        await call("enqueue_many", lambda: app.enqueue_many([foreign.item(payload)]))
+        await call("sync enqueue_many", lambda: app.sync.enqueue_many([foreign.item(payload)]))
+        await call("mixed", lambda: app.enqueue_many(mixed()))
+        await call("sync mixed", lambda: app.sync.enqueue_many(mixed()))
+        built = ripresa.EnqueueItem(enc_simple, queue, payload, {"handler_version": 1})
+        await call("by hand", lambda: app.enqueue_many([built]))
+        async with await psycopg.AsyncConnection.connect(DSN) as conn:
+            await call("mixed in a transaction", lambda: app.enqueue_many(mixed(), conn=conn))
+            transaction = conn.info.transaction_status.name
+        unopened = [app._pool is None, app.sync._pool is None]  # pyright: ignore[reportPrivateUsage]
+
+        # The other App's own references, then handed to app.
+        ref = await foreign.enqueue({"other": "own"})
+        sync_ref = foreign.sync.enqueue({"other": "own"})
+        await call("send", lambda: app.send(ref, "note", payload))
+        await call("sync send", lambda: app.sync.send(sync_ref, "note", payload))
+        await call("result", lambda: app.result(ref, timeout=1))  # type: ignore[arg-type]
+        await call("info", lambda: app.info(ref))  # type: ignore[arg-type]
+        await call("cancel", lambda: app.cancel(ref))  # type: ignore[arg-type]
+        await call("sync result", lambda: app.sync.result(sync_ref, timeout=1))  # type: ignore[arg-type]
+        foreign_state = [info.state for info in (await ref.info(), sync_ref.info()) if info is not None]
+
+        # The positive control: app's own handle and items, through every entry point.
+        own = [
+            (await enc_simple.enqueue(payload, queue=queue)).task_id,
+            (await app.enqueue(enc_simple, payload, queue=queue)).task_id,
+            (await app.enqueue_many([enc_simple.item(payload, queue=queue)]))[0].task_id,
+            app.sync.enqueue_many([enc_simple.item(payload, queue=queue)])[0].task_id,
+        ]
+
+        # A Child belongs to the App whose worker spawned it.
+        worker = app.worker(queues=[queue + "_parent"], poll_interval=0.1, lease=10, concurrency=2)
+        running = asyncio.ensure_future(worker.run())
+        parent = await enc_cross.enqueue({"secret": marker, "queue": queue}, queue=queue + "_parent")
+        spawned = await parent.result(timeout=60)
+        worker.stop()
+        await running
+        return {
+            "refused": out,
+            "transaction": transaction,
+            "unopened": unopened,
+            "foreign": [str(ref.task_id), str(sync_ref.task_id)],
+            "foreign_state": foreign_state,
+            "own": [str(i) for i in own],
+            "parent": str(parent.task_id),
+            "spawned": spawned,
+        }
+    finally:
+        app.sync.close()
+        await other.close()
+        other.sync.close()
+
+
 async def health(worker: ripresa.Worker, running: asyncio.Future[None]) -> None:
     """Reads the worker's health endpoints until it stops, and prints every body."""
     while not running.done():
@@ -246,6 +351,8 @@ async def main() -> dict[str, Any]:
         if MODE == "declare":
             enc_tick.schedule("enc_every", every=3600, payload={"secret": ARGS[0]})
             return {"statuses": {r.name: r.status for r in await app.reconcile_schedules()}}
+        if MODE == "cross":
+            return await cross(ARGS[0], ARGS[1])
         if os.environ.get("MARKER"):
             enc_tick.schedule("enc_every", every=1, payload={"secret": os.environ["MARKER"]}, overlap="allow")
         worker = app.worker(

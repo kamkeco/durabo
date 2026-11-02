@@ -32,6 +32,7 @@ from ._profile import (
 from ._sql import enqueue_options
 
 if TYPE_CHECKING:
+    from ._app import App
     from ._encryption import Codec
     from ._task import Task
 
@@ -49,11 +50,13 @@ class Child(Generic[R]):
     ``ctx.wait_first``. ``created`` is False when the spawn's idempotency key was held already:
     ``task_id`` is then that task, a child of this one (and one it can wait for) only if this task
     spawned it. A child spawned from a task definition carries its result type, which its outcome
-    is decoded into."""
+    is decoded into. ``app`` is the App whose worker spawned it: only that App's ``send`` takes it
+    as a target, since its task reads messages with that App's encryption (PY13-B1)."""
 
     task_id: uuid.UUID
     created: bool
     result_type: Any = field(default=Any, repr=False, compare=False)
+    app: App | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

@@ -288,12 +288,12 @@ class _Base:
         if found is None:
             args = (request.task, Jsonb(request.payload), Jsonb(request.options))
             row = await run.op(SPAWN, args, seq, "spawn", name)
-            return Child(row["child_id"], bool(row["created"]), request.result_type)
+            return Child(row["child_id"], bool(row["created"]), request.result_type, run.rt.app)
         stored = stored_child(found.value)
         if stored is None:
             not_spawn = CodecError('not {"task_id": a task id, "created": a boolean}')
             await run.undecodable(f"checkpoint {seq} (spawn {name!r})", not_spawn)
-        return Child(stored[0], stored[1], request.result_type)
+        return Child(stored[0], stored[1], request.result_type, run.rt.app)
 
     async def _send(self, seq: int, name: str, target: JSON, topic: str, body: JSON) -> SendResult:
         run = self._run

@@ -59,12 +59,14 @@ def check_options(options: Mapping[str, object], known: frozenset[str] = ENQUEUE
 
 @dataclass(frozen=True)
 class EnqueueItem(Generic[R]):
-    """One validated item for ``enqueue_many``, made by ``Task.item``."""
+    """One validated item for ``enqueue_many``, made by ``Task.item``. It belongs to the App whose task
+    made it (``app``), whose encryption sealed its payload: only that App enqueues it (PY13-B1)."""
 
     task: Task[Any, R]
     queue: str
     payload: JSON
     options: dict[str, JSON]
+    app: App | None = field(default=None, repr=False, compare=False)
 
     def to_json(self) -> dict[str, JSON]:
         return {"queue": self.queue, "task": self.task.name, "payload": self.payload, "options": self.options}
@@ -102,7 +104,8 @@ class Task(Generic[P, R]):
         return f"Task({self.name!r}, queue={self.queue!r}, version={self.version})"
 
     def item(self, payload: P, **options: Unpack[EnqueueOptions]) -> EnqueueItem[R]:
-        """Validates one enqueue without sending it, for ``app.enqueue_many``."""
+        """Validates one enqueue without sending it, for this task's App's ``enqueue_many``: the
+        payload is sealed with that App's encryption, and no other App enqueues the item."""
         check_options(options)
         opts = enqueue_options(
             version=self.version,
@@ -116,7 +119,7 @@ class Task(Generic[P, R]):
             deadlines=options.get("deadlines"),
         )
         queue = check_name("queue", options.get("queue", self.queue))
-        return EnqueueItem(self, queue, self.app.codec.seal(encode(payload, "payload"), "payload"), opts)
+        return EnqueueItem(self, queue, self.app.codec.seal(encode(payload, "payload"), "payload"), opts, self.app)
 
     async def enqueue(
         self, payload: P, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Unpack[EnqueueOptions]

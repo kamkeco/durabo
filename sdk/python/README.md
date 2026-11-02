@@ -93,6 +93,12 @@ the engine's answer) and `schema_version`.
   task for good; `run` (each attempt) and `progress` (between two checkpoints) fail the attempt as
   `deadline_exceeded`, which the retry policy may run again. `ctx.spawn` takes it too.
 - `await app.enqueue_many([handle.item(payload, ...), ...], conn=None)`: all or nothing.
+- A task handle, an item, a task reference and a `Child` belong to the App that made them, whose
+  encryption policy their values are stored under: `app.enqueue`, `enqueue_many` and `send`, on
+  `app` and `app.sync`, refuse another App's with `ValueProfileError` naming it (`task`,
+  `items[i]`, `target`) and saying it belongs to another App, before any database call, so a batch
+  holding one writes nothing. An item must come from `Task.item`. `cancel`, `info` and `result`
+  take a task id and read it with the App you call; a reference's own methods use its App.
 - `await app.cancel(id)`, `await app.info(id)`, `await ref.result(timeout=)` (polls; raises
   `TaskFailed`, `TaskCancelled` or `ResultTimeout`).
 - Without `conn`, calls run on the app's pool (`app.sync` has its own), in autocommit. A pooled
@@ -544,6 +550,8 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
   other, so the engine's limits apply to it: with base64, a nonce and a tag, about three quarters of
   the 1 MiB is left for the value's JSON (a message's and a step's a little less, inside their
   envelopes). A value whose envelope doesn't fit is refused before the round trip, naming it.
+  An App takes only its own handles, items and references ("Producers"), so another App's,
+  encrypted differently or not at all, never stores a value under the wrong policy.
 - **Not encrypted, so visible to the engine, its operators and its backups:** queue, task, schedule,
   step and topic names, headers, idempotency keys, the error objects of failed tasks and steps (an
   exception's message is your code's text: keep secrets out of it), each value's size, the timing of

@@ -233,4 +233,63 @@ test.describe('python sdk: the encryption hook (E20)', () => {
       ['enc_big', 'enc_big_sync'].flatMap((t) => [`${t} step 1048575`, `${t} step 1048576`, `${t} transaction 1048575`, `${t} transaction 1048576`]).sort(),
     );
   });
+
+  // PY13-B1 (Astra's focused review of Python round 13): App.enqueue sealed with the handle's App, and
+  // both enqueue_many facades sent each item's payload as the App that made it had sealed it, so
+  // App(encryption=...) given a plain App's handle or item stored plaintext, and returned a reference
+  // reading with the wrong codec. A handle, an item, a task reference and a Child belong to the App
+  // that made them: another App's is refused, naming the argument, before any database call. The
+  // other App encrypts (key k-other) when the receiving one doesn't, and doesn't when it does.
+  test("an App enqueues only its own tasks: another App's handle, item or reference is refused, naming it, before any database call, and a mixed batch writes nothing; both facades, encrypted receiving plain and plain receiving encrypted", { timeout: 180_000 }, async ({ db, python }) => {
+    const POLICY = 'each App stores its values under its own encryption policy';
+    const task = { field: 'task', message: `task: belongs to another App: enqueue it with the App that registered it (${POLICY})` };
+    const item = (i: number) => ({ field: `items[${i}]`, message: `items[${i}]: belongs to another App: enqueue it with the App whose task made it (${POLICY})` });
+    const target = { field: 'target', message: `target: belongs to another App: send to it with the App that made it (${POLICY})` };
+    const notAnId = { field: 'task_id', message: 'task_id: must be a task id (a UUID)' }; // refs never reach another App's reads
+    type Cross = { refused: unknown; unopened: boolean[]; transaction: string; foreign: string[]; foreign_state: string[]; own: string[]; parent: string; spawned: { child: string } };
+
+    for (const [keys, queue] of [[KEYS, 'enc_cross_a'], ['-', 'enc_cross_b']]) {
+      const MARKER = `MARKER-${randomBytes(8).toString('hex')}`;
+      const out = (await script(python, keys, 'k1', 'cross', queue, MARKER)) as unknown as Cross;
+      expect(out.refused, keys).toEqual({
+        enqueue: task,
+        enqueue_many: item(0),
+        'sync enqueue_many': item(0),
+        mixed: item(1),
+        'sync mixed': item(1),
+        'by hand': { field: 'items[0]', message: 'items[0]: must be an item Task.item made' },
+        'mixed in a transaction': item(1),
+        send: target,
+        'sync send': target,
+        result: notAnId,
+        info: notAnId,
+        cancel: notAnId,
+        'sync result': notAnId,
+      });
+      // Before any database call: neither of the App's pools was opened, and the caller's transaction never began.
+      expect(out.unopened, keys).toEqual([true, true]);
+      expect(out.transaction, keys).toBe('IDLE');
+      expect(out.foreign_state, keys).toEqual(['ready', 'ready']); // the other App's references work through it
+      // A Child belongs to the App whose worker spawned it: the other App's send refuses it, its own's queues the message.
+      expect(out.spawned, keys).toEqual({ child: expect.any(String), other: target, own: 'queued' });
+
+      // What was written: the App's own four tasks, the other App's two, the parent and its child; nothing a refused call made.
+      const rows = await db.query<{ id: string; payload: unknown }>('select id, payload from ripresa.tasks where queue like $1', [`${queue}%`]);
+      const ownWrites = [...out.own, out.parent, out.spawned.child];
+      expect(rows.map((r) => r.id).sort(), keys).toEqual([...ownWrites, ...out.foreign].sort());
+      const payload = (id: string) => rows.find((r) => r.id === id)?.payload;
+      if (keys === KEYS) {
+        // Encrypted, receiving a plain App's: everything it wrote is an envelope, and the marker is in no row of the schema.
+        for (const id of ownWrites) expect(payload(id), id).toEqual({ ...ENVELOPE, key: 'k1' });
+        for (const id of out.foreign) expect(payload(id), id).toEqual({ other: 'own' });
+        expect(await rowsHolding(db, MARKER)).toEqual([]);
+      } else {
+        // Plain, receiving an encrypted App's: it stores plaintext, as it's configured to, and the other App's
+        // key is in that App's own two tasks alone.
+        for (const id of out.own) expect(payload(id), id).toEqual({ secret: MARKER });
+        for (const id of out.foreign) expect(payload(id), id).toEqual({ ...ENVELOPE, key: 'k-other' });
+        expect((await rowsHolding(db, 'k-other')).length).toBe(2);
+      }
+    }
+  });
 });

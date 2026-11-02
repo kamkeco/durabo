@@ -35,7 +35,7 @@ from ._profile import MAX_BATCH, RetryPolicy, check_int, check_seconds, check_te
 from ._schedules import Reconciled, Schedule, items, owner_name, reconciled
 from ._sql import CANCEL, ENQUEUE_MANY, RECONCILE_SCHEDULES, SEND, TASK, CancelOutcome, TaskInfo, first
 from ._task import EnqueueItem, SyncTaskRef, Task, TaskDecorator, TaskRef, outcome
-from ._waits import SendResult, message_json, target_json, task_uuid
+from ._waits import Child, SendResult, message_json, target_json, task_uuid
 from ._work import untracked
 
 if TYPE_CHECKING:
@@ -229,16 +229,20 @@ class App:
     async def enqueue(
         self, task: Task[Any, R], payload: Any, *, conn: psycopg.AsyncConnection[Any] | None = None, **options: Any
     ) -> TaskRef[R]:
-        """``task.enqueue(payload, ...)``; prefer the handle's method, which is type-checked."""
+        """``task.enqueue(payload, ...)``; prefer the handle's method, which is type-checked. ``task``
+        must be this App's (``@app.task``): another App's raises ``ValueProfileError`` naming it."""
+        _own_task(self, task)
         return (await self.enqueue_many([task.item(payload, **options)], conn=conn))[0]
 
     async def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.AsyncConnection[Any] | None = None
     ) -> list[TaskRef[R]]:
-        """Enqueues all items or none, in one call; returns refs in request order."""
+        """Enqueues all items or none, in one call; returns refs in request order. Each item must be
+        one this App's tasks made (``Task.item``): another App's raises ``ValueProfileError`` naming
+        it (``items[i]``) before any database call, so the batch writes nothing."""
         if not items:
             return []
-        _check_batch(items)
+        _check_batch(items, self)
         rows = await self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
         return [
             TaskRef(row["task_id"], bool(row["created"]), self, items[i].task.result_type) for i, row in enumerate(rows)
@@ -254,8 +258,10 @@ class App:
         final: nothing is stored) or ``not_found``, and the task it reached. The payload must fit the
         value profile inside its outcome envelope (1,048,545 bytes, 63 levels). With ``conn`` it runs
         inside your open transaction: rolling it back unsends the message. ``TaskBound`` (RP003) when
-        the task holds its queue's bound of unconsumed messages."""
-        args = _send_args(target, topic, payload, self.codec)
+        the task holds its queue's bound of unconsumed messages. A task reference or a ``Child``
+        another App made raises ``ValueProfileError`` naming ``target``: its task reads messages with
+        that App's encryption, so send with that App. A task id is sent with this App's."""
+        args = _send_args(target, topic, payload, self)
         return _sent(await self._rows(SEND, args, conn))
 
     async def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
@@ -365,9 +371,10 @@ class SyncApp:
     def enqueue_many(
         self, items: Sequence[EnqueueItem[R]], *, conn: psycopg.Connection[Any] | None = None
     ) -> list[SyncTaskRef[R]]:
+        """``App.enqueue_many``, synchronously: this App's items only."""
         if not items:
             return []
-        _check_batch(items)
+        _check_batch(items, self.app)
         rows = self._rows(ENQUEUE_MANY, (Jsonb([item.to_json() for item in items]),), conn)
         return [
             SyncTaskRef(row["task_id"], bool(row["created"]), self.app, items[i].task.result_type)
@@ -376,7 +383,7 @@ class SyncApp:
 
     def send(self, target: Any, topic: str, payload: Any, *, conn: psycopg.Connection[Any] | None = None) -> SendResult:
         """Sends a message to a task's mailbox; see ``App.send``."""
-        return _sent(self._rows(SEND, _send_args(target, topic, payload, self.app.codec), conn))
+        return _sent(self._rows(SEND, _send_args(target, topic, payload, self.app), conn))
 
     def cancel(self, task_id: uuid.UUID | str) -> CancelOutcome:
         return cast("CancelOutcome", first(self._rows(CANCEL, (_uuid(task_id),))[0]))
@@ -417,11 +424,36 @@ class SyncApp:
         self.close()
 
 
-def _send_args(target: Any, topic: str, payload: Any, codec: Codec) -> tuple[Any, ...]:
-    """The producer's send's target, topic and payload, checked as the engine would (E06 rule 2)."""
+# Why an App takes only its own handles, items and references (PY13-B1): what it stores is sealed
+# with its encryption, or left plain without one, and a task reads with its own App's.
+_OWN = "each App stores its values under its own encryption policy"
+
+
+def _own_task(app: App, task: object) -> None:
+    """``App.enqueue``'s ``task``: a handle of this App's, refused before ``Task.item`` seals anything."""
+    if not isinstance(task, Task):
+        raise ValueProfileError("task", "must be a task handle (@app.task)")
+    if task.app is not app:
+        raise ValueProfileError("task", f"belongs to another App: enqueue it with the App that registered it ({_OWN})")
+
+
+def _maker(made: object) -> App | None:
+    """The App a task handle, a task reference or a ``Child`` belongs to; None for anything else."""
+    if isinstance(made, (Task, TaskRef, SyncTaskRef, Child)):
+        return made.app
+    return None
+
+
+def _send_args(target: Any, topic: str, payload: Any, app: App) -> tuple[Any, ...]:
+    """The producer's send's target, topic and payload, checked as the engine would (E06 rule 2). A
+    task reference or a ``Child`` belongs to the App that made it, whose encryption its task reads
+    messages with: another App's is refused (PY13-B1). A task id names no App."""
+    owner = _maker(target)
+    if owner is not None and owner is not app:
+        raise ValueProfileError("target", f"belongs to another App: send to it with the App that made it ({_OWN})")
     to = target_json(target)
     check_text("topic", topic, 255)
-    return (Jsonb(to), topic, Jsonb(message_json("payload", payload, codec)))
+    return (Jsonb(to), topic, Jsonb(message_json("payload", payload, app.codec)))
 
 
 def _sent(rows: list[dict[str, Any]]) -> SendResult:
@@ -463,8 +495,10 @@ def _readable(fd: int) -> bool:
     return bool(readable)
 
 
-def _check_batch(items: Sequence[object]) -> None:
-    """``enqueue_many``'s items: 1 to 1,000 of what ``Task.item`` makes (PY-3: the SDK's error)."""
+def _check_batch(items: Sequence[object], app: App) -> None:
+    """``enqueue_many``'s items: 1 to 1,000 of what ``Task.item`` makes (PY-3: the SDK's error), each
+    made by one of ``app``'s tasks, with its encryption (PY13-B1): all checked before any database
+    call, so a batch holding another App's item writes nothing."""
     if isinstance(items, (str, bytes)) or not isinstance(items, Sequence):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ValueProfileError("items", "must be a list of the items Task.item makes")
     if len(items) > MAX_BATCH:
@@ -472,6 +506,12 @@ def _check_batch(items: Sequence[object]) -> None:
     for i, item in enumerate(items):
         if not isinstance(item, EnqueueItem):
             raise ValueProfileError(f"items[{i}]", "must be an item Task.item made")
+        if item.app is None:  # built by hand: no App sealed its payload
+            raise ValueProfileError(f"items[{i}]", "must be an item Task.item made")
+        if item.app is not app or item.task.app is not app:  # pyright: ignore[reportUnknownMemberType]
+            raise ValueProfileError(
+                f"items[{i}]", f"belongs to another App: enqueue it with the App whose task made it ({_OWN})"
+            )
 
 
 def _uuid(value: uuid.UUID | str) -> uuid.UUID:

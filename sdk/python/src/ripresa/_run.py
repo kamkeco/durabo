@@ -36,7 +36,7 @@ import weakref
 from collections.abc import Coroutine, Generator, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, NoReturn, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NoReturn, Protocol, TypeVar, cast
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -84,6 +84,9 @@ from ._waits import stored_problem
 from ._work import current, untracked
 from .testing import Boundary, BoundaryInfo, BoundaryPoint, BoundarySignal, hold
 
+if TYPE_CHECKING:
+    from ._app import App
+
 wlog = log.getChild("worker")
 T = TypeVar("T")
 # How an engine call fails past the worker's retries: a database error, no connection, or the
@@ -114,6 +117,7 @@ class Runtime(Protocol):
     """What a run needs from its worker."""
 
     checkpoint_page: int
+    app: App  # whose tasks it runs: a child it spawns belongs to it
     codec: Codec  # how values are stored: the app's encryption, if it has one
 
     async def fetch(
