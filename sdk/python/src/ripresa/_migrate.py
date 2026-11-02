@@ -28,6 +28,7 @@ import hashlib
 import math
 import os
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -279,6 +280,81 @@ def _primary(exc: psycopg.Error) -> str:
     return primary if isinstance(primary, str) and primary else type(exc).__name__
 
 
+# The engine's refusals of the loop, each with its own fix after the engine's message (core contract,
+# "Upgrades and history (E17)"; E17's machinery rounds 6 and 7; Python round 14, Part 2 item 2).
+_FIX_OWNED: Final = (
+    "give those objects to the owner of Ripresa's schemas (ALTER ... OWNER TO) or drop them, and correct the"
+    " migration so that no step gives an object away or creates one as another role; the step isn't recorded"
+    " (a tx, batch or check step's work is rolled back with its report), and the next migrate() runs it again"
+)
+_FIX_MEMBERS: Final = (
+    "role memberships, like the cluster's roles, role settings, tablespaces, parameter privileges and databases,"
+    " belong to the operator, and a release never changes them: take the GRANT or REVOKE of a role (or the other"
+    " cluster-wide change) out of the migration, which reaches roles only through the role map that"
+    " configure_grants applies; nothing of the step committed, and the next migrate() runs it again"
+)
+_FIX_TRACK_COUNTS: Final = (
+    "turn track_counts on for the migration's session (it is on by default: look for track_counts = off in"
+    " postgresql.conf, ALTER SYSTEM, ALTER DATABASE ... SET and ALTER ROLE ... SET), since the engine checks what"
+    " each step's transaction wrote from its counts of rows written; then run migrate() again"
+)
+_FIX_TRACK_COUNTS_STEP: Final = (
+    "take the change of track_counts out of the migration's statement: a step must leave it on, since its report"
+    " checks what the step wrote from the transaction's counts of rows written; nothing of the step committed,"
+    " and the next migrate() runs it again"
+)
+_FIX_REINDEX: Final = (
+    "a nontx step's REINDEX ... CONCURRENTLY would be recorded as done without running, since the indexes it"
+    " rebuilds meet its postcondition already: a bundle rebuilds an index as a new one (CREATE INDEX"
+    " CONCURRENTLY, then DROP INDEX CONCURRENTLY of the old one), or keeps the REINDEX as a nontx step's cleanup;"
+    " migrate with the bundle this SDK ships, or correct this one: no step ran"
+)
+_FIX_READ_COMMITTED: Final = (
+    "Ripresa's migration loop must run at READ COMMITTED: migrate() opens its session at READ COMMITTED, so a"
+    " step changed the session's isolation level (SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL,"
+    " or default_transaction_isolation without LOCAL); take that out of the migration, then run migrate() again"
+)
+_ENGINE_FUNCTION: Final = re.compile(r"PL/pgSQL function (?:ripresa\.)?(\w+)\(")
+
+
+def _engine_call(exc: psycopg.Error) -> str | None:
+    """The engine's function an error inside a step came out of, as the error's context names it
+    (the outermost of ``ripresa``'s): ``migrate_begin`` or a report (``migrate_done``,
+    ``migrate_cleaned``, ``migrate_started``); None for an error of the step's statement itself."""
+    try:
+        context = exc.diag.context
+    except BaseException:  # noqa: BLE001 - a broken error object names no function
+        return None
+    found = _ENGINE_FUNCTION.findall(context) if isinstance(context, str) else []
+    return str(found[-1]) if found else None
+
+
+def _fix(code: str | None, primary: str, call: str | None) -> str | None:
+    """What to do about one of the engine's refusals, or None for another error. ``call`` is the
+    engine's function that refused: the loop's call outside a step, ``_engine_call`` inside one. Call
+    1's 42501 ("only the owner migrates") is ``machinery``'s; no other refusal gets that text."""
+    loop_call = call is not None and call.startswith("migrate_")
+    if code == "42501" and "belong to another role than their owner" in primary:
+        return _FIX_OWNED  # owner_check, at a report: an object another role owns
+    if code == "42501" and loop_call and ("role memberships" in primary or "cluster's roles" in primary):
+        return _FIX_MEMBERS  # a report: the step wrote pg_auth_members (round 7: any cluster-wide catalog)
+    if code == "55000" and loop_call and "track_counts" in primary:
+        return _FIX_TRACK_COUNTS_STEP if "turned off in the step" in primary else _FIX_TRACK_COUNTS
+    if code == "22023" and "a REINDEX ... CONCURRENTLY rebuilds" in primary:
+        return _FIX_REINDEX  # migrate_load: a nontx step's statement (as its cleanup, it's allowed)
+    if code == "25000" and loop_call:
+        return _FIX_READ_COMMITTED  # E17's round 7: every migrate_* call at REPEATABLE READ or SERIALIZABLE
+    return None
+
+
+def _refused(where: str, exc: psycopg.Error, call: str | None) -> str:
+    """``where: SQLSTATE: the engine's message``, then the fix when the error is one of the engine's
+    refusals (``_fix``)."""
+    primary = _primary(exc)
+    fix = _fix(exc.sqlstate, primary, call)
+    return f"{where}: {exc.sqlstate}: {primary}" + (f"; {fix}" if fix else "")
+
+
 def _pause(errors: int) -> float:
     """Call 6's back-off before going back to call 5: 200 ms doubling up to 5 s, jittered between
     half and one and a half times."""
@@ -318,7 +394,7 @@ class _Loop:
     def outside(self, call: str, exc: psycopg.Error) -> MigrationError:
         if self.conn.closed or self.conn.broken:
             return self.ended(exc)
-        return MigrationError(f"{call}: {exc.sqlstate}: {_primary(exc)}", sqlstate=exc.sqlstate, call=call)
+        return MigrationError(_refused(call, exc, call), sqlstate=exc.sqlstate, call=call)
 
     def stopped(self) -> None:
         """Raises once the caller gave up on the run: checked before every statement (``execute``,
@@ -562,7 +638,7 @@ class _Loop:
                 self.sleep(pause)
                 continue
             raise MigrationError(
-                f"{where}: {code}: {_primary(failure)}",
+                _refused(where, failure, _engine_call(failure)),
                 sqlstate=code,
                 version=version,
                 step=step,
@@ -658,9 +734,12 @@ class _Loop:
             ).fetchone()
         except psycopg.Error as cleanup:
             gone = " (the session ended)" if self.conn.closed or self.conn.broken else ""
+            fix = _fix(exc.sqlstate, _primary(exc), _engine_call(exc))
+            fix = fix or _fix(cleanup.sqlstate, _primary(cleanup), call)  # migrate_failed's own refusal
             raise MigrationError(
                 f"{where}: {exc.sqlstate}: {_primary(exc)}; then {call} failed{gone}: {cleanup.sqlstate}:"
-                f" {_primary(cleanup)}", sqlstate=exc.sqlstate, call=call, version=version, step=step,
+                f" {_primary(cleanup)}" + (f"; {fix}" if fix else ""),
+                sqlstate=exc.sqlstate, call=call, version=version, step=step,
             ) from None  # fmt: skip
 
 

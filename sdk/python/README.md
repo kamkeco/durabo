@@ -76,6 +76,15 @@ the engine's answer) and `schema_version`.
 - A step that fails is recorded by the engine; a lock timeout, serialization failure or deadlock is
   tried again after a back-off, up to 20 in a row. Anything else raises `MigrationError`, naming
   the call or the step, its SQLSTATE and message; the next run resumes where this one stopped.
+- The engine's refusals each add their own fix after its message: a step's report refused (`42501`)
+  for an object in Ripresa's schemas another role owns (give it to the owner, and keep steps from
+  giving objects away) or for a step that changed role memberships (the operator's: a release
+  reaches roles through the role map); `track_counts` off at `migrate_begin` (turn it on for the
+  session) or turned off by a step (`55000`: take that out of the statement); a nontx `REINDEX ...
+  CONCURRENTLY` refused at load (`22023`: rebuild an index as a new one, or keep the `REINDEX` as a
+  cleanup); and any `migrate_*` call at REPEATABLE READ or SERIALIZABLE (`25000`: the loop runs at
+  READ COMMITTED, so a step changed the session's level). Only the first call's `42501` says that
+  only the owner migrates.
 - An install from before migrations, or a partial or damaged one, is refused, saying what to do.
   Once migrated, a database that doesn't speak this SDK's protocol raises `ProtocolMismatch`. A
   worker that meets one on any connection of its own (its pool's, the listener's, the renewal
