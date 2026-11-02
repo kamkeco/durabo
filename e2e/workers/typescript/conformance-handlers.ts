@@ -223,12 +223,23 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
     const children = new Map<string, string>(); // each spawn's child id, by the spawn's name
     const attempt = ctx.epoch;
     // A step's function: the stand-in for user code, reporting its kill points and its effect.
-    const body = (ins: Instruction, op: number) => async (call: { signal: AbortSignal }): Promise<unknown> => {
+    const body = (ins: Instruction, op: number, started?: () => void) => async (call: { signal: AbortSignal }): Promise<unknown> => {
       const name = String(ins.name);
       await rt.killPoint('before_step', state, op, name);
       if (call.signal.aborted) throw call.signal.reason as Error;
       rt.emit({ event: 'effect', task_id: ctx.taskId, attempt, op, name });
-      if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) await untilAborted(call.signal);
+      started?.(); // an escaped step's handler goes on now (round 10, item 4)
+      // Round 10, item 4: a body that never returns and ignores its abort (contract section 6, item 8):
+      // the SDK ends the process (status 70) at the local lease deadline.
+      if (ins.stuck === true || (Array.isArray(ins.stuck) && ins.stuck.includes(attempt))) await new Promise<never>(() => {});
+      if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) {
+        // An escaped body reports after_effect once aborted and settles only when the suite continues
+        // it: a script holds it there, to see that nothing ends the attempt meanwhile (round 10, item 4).
+        await untilAborted(call.signal).catch(async (error: unknown) => {
+          if (started !== undefined) await rt.killPoint('after_effect', state, op, name);
+          throw error as Error;
+        });
+      }
       const raises = ins.raises as { error: unknown; retryable?: boolean; on_attempts?: number[]; rebuildable?: boolean } | undefined;
       const fails = raises !== undefined && (raises.on_attempts === undefined || raises.on_attempts.includes(attempt));
       await rt.killPoint('after_effect', state, op, name);
@@ -250,6 +261,16 @@ export function handlerFor(instructions: readonly Instruction[], rt: Runtime): H
           case 'step': {
             const name = String(ins.name);
             state.ops.set(name, { op });
+            if (ins.awaited === false) {
+              // Round 10, item 4, escaped work: started and never awaited; the handler goes on once the
+              // body has started, and the SDK aborts it when the handler settles.
+              let started!: () => void;
+              const begun = new Promise<void>((resolve) => (started = resolve));
+              const escaped = ctx.step(name, body(ins, op, started), stepOptions(ins));
+              escaped.catch(() => {}); // aborted when the handler settles: nobody awaits it
+              await Promise.race([begun, escaped.then(() => {}, () => {})]);
+              break;
+            }
             try {
               values.push([name, await ctx.step(name, body(ins, op), stepOptions(ins))]);
             } catch (error) {

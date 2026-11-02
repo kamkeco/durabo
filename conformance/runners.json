@@ -21,7 +21,9 @@
         "transactions/failure-rolls-back": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "transactions/kill-after-checkpoint": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
         "transactions/lost-commit-answer": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
-        "transactions/values-stay-out-of-logs": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)"
+        "transactions/values-stay-out-of-logs": "E08: main's TypeScript SDK has no ctx.transaction (TypeScript round 10's, paused until 1.1)",
+        "replay/no-seq-after-handler-cancel": "contract section 6, item 19(c): a TypeScript handler can't cancel a durable call while it runs (ctx.step takes no signal of the handler's own), so it has no cancellation of its own to make (round 10, item 4)",
+        "fencing/late-claim-reply-dropped": "contract section 6, item 5: the SDK's client-side query timeout (0.9 × lease / 3, conn.ts workerLimits) gives up on a claim held longer and claims again at once, so a held claim can't reach it more than half a lease after it was sent; its guard (worker.ts #late) is for a reply processed late, which a blocked event loop would make (round 10, item 4)"
       },
       "known": [
         {
@@ -160,6 +162,15 @@
           "why": "Enqueue options run_at and delay together are refused with a bare ValueError, not the SDK's ValueProfileError, so the application can't catch the refusal as a value-profile error (contract section 6, item 17: invalid input maps to the SDK's value-profile error). For Python round 12; blocks Python 1.0.",
           "differences": [
             {"path":"rejected","expected":"value_profile","actual":"ValueError"}
+          ]
+        },
+          {
+          "id": "PY-4", "scenario": "fencing/late-claim-reply-dropped", "task": "t1",
+          "why": "A claim reply that arrived with less than half the lease left is dropped unrun (Run.admit), but then released (Worker._after: `if run.dropped` calls release), so the task is claimable at once instead of when its lease runs out. Contract section 6, item 5: \"The SDK doesn't release it; its lease runs out and tick recovers the task.\" For Python round 14 (conformance round 10, item 4).",
+          "differences": [
+            {"path":"error","expected":{"message":"the lease expired before the attempt finished","type":"lease_expired"},"actual":null},
+            {"path":"attempts[0]","expected":{"attempt":1,"outcome":"lost","error":{"message":"the lease expired before the attempt finished","type":"lease_expired"}},"actual":{"attempt":1,"outcome":"released"}},
+            {"path":"worker_calls","expected":[{"call":"claim","args":{"queue":"q"},"result":"t1@1"},{"call":"claim","args":{"queue":"q"},"result":"t1@2"},{"call":"checkpoints"},{"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},{"call":"complete","lease":"t1@2","args":{"result":{"reserve":{"seat":"12A"}}},"result":"ok"}],"actual":[{"call":"claim","args":{"queue":"q"},"result":"t1@1"},{"call":"release","lease":"t1@1","args":{},"result":"ok"},{"call":"claim","args":{"queue":"q"},"result":"t1@2"},{"call":"checkpoints"},{"call":"put_checkpoint","lease":"t1@2","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},{"call":"complete","lease":"t1@2","args":{"result":{"reserve":{"seat":"12A"}}},"result":"ok"}]}
           ]
         }
       ],

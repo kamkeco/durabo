@@ -225,15 +225,43 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
         values: dict[str, Any] = {}  # each durable call's value by name, for "echo": "steps"
         children: dict[str, Any] = {}  # each spawn's child handle, by the spawn's name
 
-        def body(ins: dict[str, Any], op: int) -> Callable[[], Awaitable[Any]]:
+        def body(ins: dict[str, Any], op: int, started: asyncio.Event | None = None) -> Callable[[], Awaitable[Any]]:
             # A step's function: the stand-in for user code, reporting its kill points and its effect.
             async def run() -> Any:
                 name = str(ins["name"])
                 await rt.kill_point("before_step", state, op, name)
                 rt.emit({"event": "effect", "task_id": task_id, "attempt": attempt, "op": op, "name": name})
+                if started is not None:
+                    started.set()  # an escaped step's handler goes on now (round 10, item 4)
+                stuck = ins.get("stuck")
+                if stuck is True or (isinstance(stuck, list) and attempt in stuck):
+                    # Round 10, item 4: a body that never returns and ignores its abort (contract section
+                    # 6, item 8): the SDK ends the process (status 70) at the local lease deadline.
+                    while True:
+                        try:
+                            await asyncio.sleep(3600)
+                        except asyncio.CancelledError:
+                            continue
                 hangs = ins.get("hangs")
                 if hangs is True or (isinstance(hangs, list) and attempt in hangs):
-                    await _forever()
+                    if started is None:
+                        await _forever()
+                    else:
+                        try:
+                            await _forever()
+                        except asyncio.CancelledError:
+                            # An escaped body reports after_effect once cancelled and settles only when the
+                            # suite continues it, whatever cancellations come meanwhile (the SDK repeats its
+                            # own every 100 ms): a script holds it there, to see nothing ends the attempt
+                            # meanwhile. The hold is untracked, so the SDK cancels only the body itself.
+                            with ripresa.untracked():
+                                hold = asyncio.ensure_future(rt.kill_point("after_effect", state, op, name))
+                            while not hold.done():
+                                try:
+                                    await asyncio.shield(hold)
+                                except asyncio.CancelledError:
+                                    continue
+                            raise
                 raises = ins.get("raises")
                 fails = raises is not None and (raises.get("on_attempts") is None or attempt in raises["on_attempts"])
                 await rt.kill_point("after_effect", state, op, name)
@@ -264,8 +292,30 @@ def handler_for(instructions: list[dict[str, Any]], rt: Runtime) -> Callable[[ri
                 if kind == "step":
                     name = str(ins["name"])
                     state.ops[name] = (op, None)
+                    if ins.get("awaited") is False:
+                        # Round 10, item 4, escaped work: started and never awaited; the handler goes on
+                        # once the body has started, and the SDK aborts it when the handler settles.
+                        started = asyncio.Event()
+                        escaped = asyncio.ensure_future(ctx.step(name, body(ins, op, started), **step_options(ins)))
+                        escaped.add_done_callback(lambda t: t.cancelled() or t.exception())  # observed
+                        await asyncio.wait(
+                            {escaped, asyncio.ensure_future(started.wait())}, return_when=asyncio.FIRST_COMPLETED
+                        )
+                        continue
                     try:
-                        values[name] = await ctx.step(name, body(ins, op), **step_options(ins))
+                        if "handler_timeout_ms" in ins:
+                            # Round 10, item 4 (contract section 6, item 19(c)): the handler cancels the
+                            # call itself (asyncio.wait_for, as asyncio.timeout would), catches the
+                            # cancellation and goes on.
+                            limit = int(native(ins["handler_timeout_ms"])) / 1000
+                            try:
+                                values[name] = await asyncio.wait_for(
+                                    ctx.step(name, body(ins, op), **step_options(ins)), limit
+                                )
+                            except asyncio.TimeoutError:
+                                continue
+                        else:
+                            values[name] = await ctx.step(name, body(ins, op), **step_options(ins))
                     except Exception as exc:  # control flow is a BaseException: it passes
                         if not catches(ins):
                             raise

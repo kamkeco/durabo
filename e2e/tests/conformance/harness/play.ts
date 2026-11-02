@@ -371,6 +371,19 @@ export async function play(scenario: Scenario, fx: PlayFixtures, options: PlayOp
     kill: async (a) => runnerFor(a.runner).kill(),
     pause: async (a) => runnerFor(a.runner).proc.pause(),
     resume: async (a) => runnerFor(a.runner).proc.resume(),
+    // Round 10, item 4: an exit the script expects, such as status 70 from a handler stuck past its
+    // local lease deadline (contract section 6, item 8). The runner is gone: the script's end skips
+    // it, as it does every runner no longer running, so no handler_done is asked of it.
+    await_exit: async (a) => {
+      const runner = runnerFor(a.runner);
+      const exit = await runner.proc.waitForExit({ timeoutMs: waitMs(a) });
+      if (exit.code !== num(a.code)) throw new Error(`runner ${runner.label} exited with ${JSON.stringify(exit)}, not code ${String(num(a.code))}`);
+    },
+    // Round 10, item 4: time on the suite's own clock while the database clock stands still, for what
+    // a runner measures on its own (a claim reply held past half the lease).
+    wait_real_time: async (a) => {
+      await new Promise((r) => setTimeout(r, num(a.ms) ?? 0));
+    },
     network: async (a) => {
       const proxy = runners.get(String(a.runner ?? 'A'))?.proxy;
       if (proxy === undefined) throw new Error(`no runner ${String(a.runner)}`);

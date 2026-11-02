@@ -211,6 +211,9 @@
               "hangs": { "description": "The body never returns by itself (on these attempts, or all when true): it ends when the step is aborted.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
               "caught": { "description": "The handler catches the step's failure and goes on: true, or what the catch receives, compared on every attempt that runs or replays the step.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/received" }] },
               "key": { "description": "The body returns the idempotency key the SDK hands out for this step (contract section 6, item 20), its own task id written {task}: <task>:<seq>:<name> in run 1, <task>:r<run>:<seq>:<name> from run 2. Instead of returns.", "const": true },
+              "stuck": { "description": "Round 10: the body never returns and ignores its abort (on these attempts, or all when true): aborted (a lost lease, a cancellation), it still runs at the local lease deadline, so the SDK ends the process with status 70 (contract section 6, item 8), as the reference runner does too.", "anyOf": [{ "type": "boolean" }, { "$ref": "#/$defs/attempts" }] },
+              "handler_timeout_ms": { "description": "Round 10: the handler cancels the call itself once it has run this long on the worker's own clock (Python: asyncio.timeout around ctx.step), catches the cancellation and goes on; the attempt takes no further seq (contract section 6, item 19(c)).", "type": "integer", "minimum": 1 },
+              "awaited": { "description": "Round 10, escaped work: false makes the handler start the step without awaiting it; it goes on once the body has started, and the SDK aborts the body when the handler settles and waits for it before it writes the outcome (contract section 6, item 8).", "const": false },
               "on_attempts": { "$ref": "#/$defs/attempts" }, "on_runs": { "$ref": "#/$defs/runs" }
             }
           }
@@ -389,7 +392,7 @@
         "do": {
           "enum": ["start", "stop", "kill", "pause", "resume", "network", "enqueue", "cancel", "resume_task",
                    "await_kill_point", "continue", "await_state", "await_handler", "await_call", "lose_reply", "hold_call", "release_call", "corrupt", "lock_task", "unlock_task",
-                   "advance_clock", "set_clock", "tick", "send", "await_told"]
+                   "advance_clock", "set_clock", "tick", "send", "await_told", "await_exit", "wait_real_time"]
         },
         "runner": { "$ref": "#/$defs/runner" },
         "worker": { "$ref": "#/$defs/worker" },
@@ -431,7 +434,8 @@
         "attempt": { "type": "integer", "minimum": 1 },
         "state": { "type": "string" },
         "outcome": { "enum": ["completed", "failed", "suspended", "lease_lost", "cancelled", "released", "quarantined", "continued", "aborted"] },
-        "ms": { "type": "integer" },
+        "ms": { "description": "advance_clock: how far the database clock moves; wait_real_time: how long the suite waits on its own clock.", "type": "integer" },
+        "code": { "description": "await_exit: the exit status the runner's process must end with.", "type": "integer" },
         "after_ms": { "description": "await_told: how long past the moment the runner was told the attempt's lease is lost, on the suite's clock.", "type": "integer", "minimum": 0 },
         "at": { "$ref": "#/$defs/instant" },
         "timeout_ms": { "type": "integer", "minimum": 1 }

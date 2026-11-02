@@ -50,6 +50,12 @@ export interface Running {
   abort: AbortController;
   /** Real time of the last successful renewal (step 5's local deadline). */
   renewedAt: number;
+  /** A `stuck` step body runs (round 10, item 4): it ignores its abort, so the process exits at the deadline. */
+  stuck?: boolean;
+  /** The handler settled with escaped steps left (item 9): they are aborted and no longer renewed for. */
+  ending?: boolean;
+  /** The steps the handler started without awaiting them (round 10, item 4), and what aborts them. */
+  escaped?: { abort: AbortController; work: Array<Promise<unknown>> };
 }
 
 interface StoredCheckpoint {
@@ -69,6 +75,9 @@ class Stop extends Error {
     this.outcome = outcome;
   }
 }
+
+/** The handler's own cancellation of a durable call (round 10, item 4; contract section 6, item 19(c)). */
+class HandlerCancelled extends Error {}
 
 /** A user error raised by a step or by the handler: what `fail` writes. */
 class UserError extends Error {
@@ -437,10 +446,12 @@ export class SqlRunner {
                 j ->> 'lease_expires_at' as lease_expires_at, c.more, c.run::text as run
            from ripresa_v1.claim($1, $2, $3, $4, $5) as c cross join lateral (select to_jsonb(c) - 'payload' as j) as x`,
         [this.workerId, queue, JSON.stringify(this.capabilities()), free, this.options.lease_ms]);
-      // A claim reply that took more than half the lease to arrive is given back without running
-      // the task (STATUS, SDK lease safety); so is one that arrives once the worker is stopping.
+      // A claim reply that arrives with less than half the lease left, measured from when the claim
+      // was sent, is dropped without running the task and without releasing it: its lease runs out
+      // and tick recovers the task (contract section 6, item 5; round 10, item 4). One that arrives
+      // once the worker is stopping is given back.
       const late = Date.now() - sent > this.options.lease_ms / 2;
-      for (const row of rows) this.launch(row, late || this.stopping);
+      for (const row of rows) this.launch(row, late ? 'late' : this.stopping ? 'stopping' : undefined);
       // Rows with more = true: the claim gave up on heads others held, so claim again at once for
       // the slots still free (contract section 6, item 3). This runner does after any claim that got work.
       if (rows.some((r) => r.more)) return 0;
@@ -459,20 +470,25 @@ export class SqlRunner {
   // Step 4: renew every held lease in one call every lease_ms / 3, on its own connection.
   // Step 5: abort a handler whose lease hasn't been renewed for 2 × lease_ms / 3. An SDK also exits
   // the process if an aborted handler is still running at its lease deadline (STATUS, SDK lease
-  // safety); this runner may skip that, by the coordinator's decision: it runs no user code, and its
-  // handlers stop as soon as they are aborted.
+  // safety). This runner runs no user code and its handlers stop as soon as they are aborted, so by
+  // the coordinator's decision it needn't, except for a `stuck` step body, the stand-in for user code
+  // that ignores its abort (round 10, item 4): with one running in an aborted attempt, it exits with
+  // status 70 at the deadline less item 7's margin, as an SDK does (contract section 6, items 7, 8).
   async renewLoop(): Promise<void> {
     const every = Math.floor(this.options.lease_ms / 3);
+    const deadline = (2 * this.options.lease_ms) / 3;
+    const margin = Math.min(1000, Math.max(100, 0.05 * this.options.lease_ms));
     let renewing: Promise<void> | undefined;
     while (!this.stopping || this.running.size > 0) {
       await new Promise((r) => setTimeout(r, Math.min(every, 250)));
       // The local deadline holds even while a renewal hangs (contract section 6, item 7).
       for (const r of this.running.values()) {
-        if (Date.now() - r.renewedAt > (2 * this.options.lease_ms) / 3) r.abort.abort(new Stop('lease_lost'));
+        if (Date.now() - r.renewedAt > deadline) r.abort.abort(new Stop('lease_lost'));
+        if (r.stuck === true && (r.abort.signal.aborted || r.ending === true) && Date.now() - r.renewedAt >= deadline - margin) this.exitStuck(r);
       }
       if (renewing !== undefined) continue; // one renewal at a time
-      // Only work that hasn't been aborted is renewed (item 6).
-      const due = [...this.running.values()].filter((r) => !r.abort.signal.aborted && Date.now() - r.renewedAt >= every);
+      // Only work that hasn't been aborted is renewed (items 6 and 9).
+      const due = [...this.running.values()].filter((r) => !r.abort.signal.aborted && r.ending !== true && Date.now() - r.renewedAt >= every);
       if (due.length === 0) continue;
       renewing = this.renew(due).finally(() => {
         renewing = undefined;
@@ -508,10 +524,11 @@ export class SqlRunner {
     if (status === 'cancel_requested') r.abort.abort(new Stop('cancelled'));
   }
 
-  launch(row: Claimed, giveBack = false): void {
+  launch(row: Claimed, why?: 'late' | 'stopping'): void {
     const lease: Lease = { taskId: row.task_id, epoch: row.epoch, token: row.lease_token };
     const running: Running = { lease, abort: new AbortController(), renewedAt: Date.now() };
-    if (giveBack) running.abort.abort(new Stop('released')); // released before the handler starts
+    if (why === 'late') running.abort.abort(new Stop('lease_lost')); // dropped: nothing runs, nothing is called
+    else if (why === 'stopping') running.abort.abort(new Stop('released')); // released before the handler starts
     this.running.set(row.task_id, running);
     this.runTask(row, running)
       .catch((error: unknown) => {
@@ -569,7 +586,9 @@ export class SqlRunner {
       const unreplayed = (): boolean => [...stored.keys()].some((k) => k >= seq);
       // One step at seq `s`: replayed from its checkpoint, or run, encoded and checkpointed. Its
       // value is the stored one, also when put_checkpoint found the seq taken (the first write wins).
-      const runStep = async (ins: Instruction, s: number, op: number): Promise<StepOutcome> => {
+      // `own`: the body's signal when the handler has one of its own for the call (an escaped step's,
+      // a handler timeout's), and what the body calls once it has started (round 10, item 4).
+      const runStep = async (ins: Instruction, s: number, op: number, own?: { signal: AbortSignal; started?: () => void }): Promise<StepOutcome> => {
         const name = ins.name as string;
         const replay = stored.get(s);
         if (replay !== undefined) {
@@ -587,7 +606,7 @@ export class SqlRunner {
         const timeout = ins.timeout_ms === undefined ? undefined : durationMs(ins.timeout_ms, 'timeout_ms');
         // A step's idempotency key (contract section 6, item 20), its task id written {task}: run 1's has no run.
         const key = `{task}:${run === 1 ? '' : `r${run}:`}${s}:${name}`;
-        const ran = await this.timed(timeout, name, abort.signal, (signal) => this.runStepBody(ins, attempt, lease, op, signal, key)); // reports its own effect
+        const ran = await this.timed(timeout, name, own?.signal ?? abort.signal, (signal) => this.runStepBody(ins, attempt, lease, op, signal, key, own?.started)); // reports its own effect
         // A step whose function returned keeps its checkpoint at an abort while the lease is held
         // (contract section 6, item 9): a cancellation or shutdown that came meanwhile stops the
         // attempt after the write; a lost lease stops it before.
@@ -632,7 +651,45 @@ export class SqlRunner {
             checkName(ins, op);
             const s = seq++;
             await flush();
-            const outcome = await runStep(ins, s, op);
+            if (ins.awaited === false) {
+              // Round 10, item 4, escaped work (contract section 6, items 8 and 9): the step is started
+              // and never awaited. The handler goes on once the body has started (its effect); the body
+              // is aborted when the handler settles, and waited for before anything ends the attempt
+              // (settleEscaped). A body that returned first keeps its checkpoint.
+              const escaped = running.escaped ??= { abort: new AbortController(), work: [] };
+              if (escaped.work.length === 0) abort.signal.addEventListener('abort', () => escaped.abort.abort(abort.signal.reason), { once: true });
+              let started!: () => void;
+              const begun = new Promise<void>((resolve) => {
+                started = resolve;
+              });
+              const work = runStep(ins, s, op, { signal: escaped.abort.signal, started }).catch(() => undefined); // nobody awaits its failure
+              escaped.work.push(work);
+              await Promise.race([begun, work]);
+              continue;
+            }
+            // Round 10, item 4 (contract section 6, item 19(c)): with handler_timeout_ms the handler
+            // cancels the call itself once it has run that long on the worker's clock, as Python's
+            // asyncio.timeout would, and catches the cancellation. It lands in the body; a record
+            // write runs to its end, and the cancellation is then delivered in place of its value.
+            // Either way the call had started, so the attempt takes no further seq.
+            const own = ins.handler_timeout_ms === undefined ? undefined
+              : { abort: new AbortController(), cancelled: new HandlerCancelled(`step ${String(name)}: cancelled by its handler`) };
+            const timer = own === undefined ? undefined : setTimeout(() => own.abort.abort(own.cancelled), Number(ins.handler_timeout_ms));
+            const stop = (): void => own?.abort.abort(abort.signal.reason);
+            if (own !== undefined) abort.signal.addEventListener('abort', stop, { once: true });
+            let outcome: StepOutcome | undefined;
+            try {
+              outcome = await runStep(ins, s, op, own === undefined ? undefined : { signal: own.abort.signal });
+            } catch (error) {
+              if (own === undefined || error !== own.cancelled) throw error;
+            } finally {
+              clearTimeout(timer);
+              abort.signal.removeEventListener('abort', stop);
+            }
+            if (outcome === undefined || (own !== undefined && own.abort.signal.reason === own.cancelled)) {
+              holed = this.handlerCancelled(s, op) ?? holed;
+              continue;
+            }
             if ('error' in outcome) {
               if (catches(ins)) {
                 // What the handler's catch receives, live or replayed (review B4).
@@ -694,6 +751,7 @@ export class SqlRunner {
                 break;
               }
             }
+            await this.settleEscaped(lease, false); // a suspending call waits for the attempt's escaped steps (item 9)
             const outcome = await this.sleep(lease, seq, ins, args, op, attempt, abort.signal, replay !== undefined);
             seq++;
             if (outcome !== undefined) return outcome;
@@ -768,6 +826,7 @@ export class SqlRunner {
             if (hole !== undefined) throw hole;
             await flush();
             const s = seq++;
+            if (ins.op === 'receive' || ins.op === 'wait') await this.settleEscaped(lease, false); // a suspending call (item 9)
             const r = await this.durable({ ins, seq: s, op, attempt, lease, parent: row.parent_id ?? null, stored, handles, signal: abort.signal });
             if ('end' in r) return r.end;
             if ('rejected' in r) holed = `the ${ins.op} at seq ${s} (operation ${op}), which the engine refused at ${r.rejected === null ? 'a per-task' : `the ${r.rejected}`} bound (RP003)`;
@@ -933,6 +992,33 @@ export class SqlRunner {
     this.protocol.emit({ event: 'caught', task_id: lease.taskId, attempt, op, name, error: received });
   }
 
+  /** A `stuck` body still runs at the lease deadline of its aborted attempt: the process ends (round 10, item 4). */
+  exitStuck(r: Running): void {
+    process.stderr.write(`task ${r.lease.taskId}: a step body still runs at the lease deadline after its abort: exiting with status 70\n`);
+    process.exit(70);
+  }
+
+  /** What a later durable call names when it fails at once after the handler cancelled the step at `seq` (item 19(c)). */
+  handlerCancelled(seq: number, op: number): string | undefined {
+    return `the step at seq ${seq} (operation ${op}), which its handler cancelled`;
+  }
+
+  /**
+   * The attempt's escaped steps (round 10, item 4): before a call that ends the attempt they are
+   * aborted (`stop`) and no longer renewed for, then waited for; before a suspending call they are
+   * only waited for (contract section 6, items 8 and 9). A stuck one waits here until the exit.
+   */
+  async settleEscaped(lease: Lease, stop: boolean): Promise<void> {
+    const running = this.running.get(lease.taskId);
+    const escaped = running?.escaped;
+    if (running === undefined || escaped === undefined) return;
+    if (stop) {
+      running.ending = true;
+      if (!escaped.abort.signal.aborted) escaped.abort.abort(new Error('the handler settled'));
+    }
+    await Promise.all(escaped.work);
+  }
+
   /** One engine call, sent again after a lost connection, deadlock or serialization failure. */
   async call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
     for (let tries = 1; ; tries++) {
@@ -988,14 +1074,25 @@ export class SqlRunner {
    * every invocation is counted (review F11). Returns the value it produced, still in the tagged
    * encoding (the codec runs apart from it), or the error it raised.
    */
-  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal, key?: string): Promise<{ value: unknown } | { error: Failure; retryable: boolean }> {
+  async runStepBody(ins: Instruction, attempt: number, lease: Lease, op: number, signal?: AbortSignal, key?: string, started?: () => void): Promise<{ value: unknown } | { error: Failure; retryable: boolean }> {
     this.protocol.emit({ event: 'effect', task_id: lease.taskId, attempt, op, name: ins.name });
+    started?.(); // an escaped step's handler goes on now (round 10, item 4)
+    if (ins.stuck === true || (Array.isArray(ins.stuck) && ins.stuck.includes(attempt))) {
+      // Round 10, item 4: a body that never returns and ignores its abort (contract section 6, item 8).
+      // Once the attempt is aborted, the renewal loop ends the process with status 70 at the deadline.
+      const running = this.running.get(lease.taskId);
+      if (running !== undefined) running.stuck = true;
+      await new Promise<never>(() => {});
+    }
     if (ins.hangs === true || (Array.isArray(ins.hangs) && ins.hangs.includes(attempt))) {
       // A body that never returns by itself: it ends when the step is aborted (its timeout, or the attempt stopping).
       await new Promise<void>((resolve) => {
         if (signal === undefined || signal.aborted) resolve();
         else signal.addEventListener('abort', () => resolve(), { once: true });
       });
+      // An escaped one reports after_effect once aborted, and settles only when the suite continues it:
+      // a script holds it there to see that nothing ends the attempt meanwhile (round 10, item 4).
+      if (ins.awaited === false) await this.protocol.killPoint('after_effect', { task_id: lease.taskId, attempt, op, name: String(ins.name) });
       throw (signal?.reason as Error | undefined) ?? new Error('aborted');
     }
     const raises = ins.raises as { error: { type: string; message: string }; retryable?: boolean; on_attempts?: number[]; rebuildable?: boolean } | undefined;
@@ -1016,7 +1113,8 @@ export class SqlRunner {
   async timed<R>(timeoutMs: number | undefined, name: string, attempt: AbortSignal, body: (signal: AbortSignal) => Promise<R>): Promise<R | { error: Failure; retryable: boolean }> {
     const step = new AbortController();
     const stop = (): void => step.abort(attempt.reason);
-    attempt.addEventListener('abort', stop, { once: true });
+    if (attempt.aborted) stop(); // a handler's own cancellation may come before the body starts (round 10, item 4)
+    else attempt.addEventListener('abort', stop, { once: true });
     let timer: NodeJS.Timeout | undefined;
     try {
       const running = body(step.signal);
@@ -1056,6 +1154,7 @@ export class SqlRunner {
 
   /** Step 6: a replay that reaches `seq` with another kind or name diverged; quarantine with the diff. */
   async diverged(lease: Lease, seq: number, kind: string, name: string, stored: StoredCheckpoint | undefined, why?: string): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true);
     const has = stored === undefined ? 'another operation' : `${stored.kind} "${stored.name}"`;
     const reason = { type: 'nondeterminism', message: why !== undefined ? `operation ${seq} (${kind} "${name}"): ${why}` : `operation ${seq}: the handler ran ${kind} "${name}", the history has ${has}` };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
@@ -1083,6 +1182,7 @@ export class SqlRunner {
 
   /** Step 6: a checkpoint the runner can't decode quarantines the task, naming the operation, never the value. */
   async undecodable(lease: Lease, seq: number, stored: StoredCheckpoint): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true);
     const reason = { type: 'undecodable_checkpoint', message: `operation ${seq} (${stored.kind} "${stored.name}"): its stored value can't be decoded` };
     const [row] = await this.call<{ status: string }>('select ripresa_v1.quarantine($1, $2, $3, $4) as status', [...this.leaseArgs(lease), JSON.stringify(reason)]);
     return row!.status === 'quarantined' ? 'quarantined' : 'lease_lost';
@@ -1112,6 +1212,7 @@ export class SqlRunner {
 
   /** The handler returned before replaying everything recorded: quarantine, naming no values. */
   async unreplayed(lease: Lease, seq: number, stored: Map<number, StoredCheckpoint>): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true);
     const first = Math.min(...[...stored.keys()].filter((k) => k >= seq));
     const c = stored.get(first)!;
     const reason = { type: 'nondeterminism', message: `the handler returned before operation ${first} (${c.kind} "${c.name}"), which the history has` };
@@ -1316,6 +1417,7 @@ export class SqlRunner {
 
   /** Rule 11: the run continues as new: the attempt ends as an outcome does, never returning to the handler. */
   async continueAsNew(lease: Lease, ins: Instruction, signal: AbortSignal): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true);
     if (signal.aborted) throw signal.reason as Error;
     const options = { ...(ins.delay_ms === undefined ? {} : { delay_ms: durationMs(ins.delay_ms, 'delay_ms') }) };
     const [row] = (await this.call<{ status: string }>('select status from ripresa_v1.continue_as_new($1, $2, $3, $4::jsonb, $5::jsonb)',
@@ -1347,6 +1449,7 @@ export class SqlRunner {
 
   /** Step 7: the handler returned. A result the value profile refuses fails the task (OI-12). */
   async finish(lease: Lease, attempt: number, op: number, result: string, signal: AbortSignal): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true); // nothing ends the attempt while its user code runs (item 9)
     await this.checkpointGate('before_complete', lease, attempt, signal, op);
     let status: string;
     try {
@@ -1364,6 +1467,7 @@ export class SqlRunner {
 
   /** Step 7: the handler raised. Non-retryable errors say so; the engine decides about retries. */
   async fail(lease: Lease, attempt: number, error: UserError, signal: AbortSignal): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true);
     try {
       await this.checkpointGate('before_fail', lease, attempt, signal, error.op);
     } catch (stop) {
@@ -1389,6 +1493,7 @@ export class SqlRunner {
 
   /** The worker stopped the handler: acknowledge a cancellation (step 4), release on shutdown (step 8). */
   async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
+    await this.settleEscaped(lease, true);
     if (outcome === 'cancelled') {
       const [row] = await this.call<{ status: string }>('select ripresa_v1.acknowledge_cancel($1, $2, $3) as status', this.leaseArgs(lease));
       return row!.status === 'cancelled' ? 'cancelled' : 'lease_lost';

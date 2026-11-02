@@ -136,6 +136,14 @@ const cases: Array<{ defect: string; what: string; scenario: string; reads?: Reg
     reads: /state predicate broken \(T22\): no cancellation is pending on a task that can still be promoted, claimed or woken, task t-century/,
     corrupts: ['S'],
   },
+  // Round 10, item 4: one per new scenario (contract section 6, items 5, 8, 9 and 19(c)).
+  {
+    defect: 'release-late-claim', what: 'releases a claim whose reply came late, as the reference runner did until round 10', scenario: 'fencing/late-claim-reply-dropped',
+    reads: /t1: attempts is \["released","succeeded"\], expected \["lost","succeeded"\]/,
+  },
+  { defect: 'no-stuck-exit', what: 'never ends its process for a step body that ignores its abort', scenario: 'recovery/stuck-handler-exits', reads: /did not exit within \d+ ms/, timesOut: true },
+  { defect: 'complete-beside-escaped', what: 'completes while a step its handler started without awaiting still runs', scenario: 'lifecycle/unawaited-step-aborted', reads: /task t1 is succeeded, not running/ },
+  { defect: 'seq-after-handler-cancel', what: 'runs a durable call after its handler cancelled one', scenario: 'replay/no-seq-after-handler-cancel', reads: /step after ran 1 time\(s\), expected 0/ },
 ];
 
 // Review 5's S1: a runner that sends the option members the engine defaults (TypeScript's SDK sends

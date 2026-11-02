@@ -295,8 +295,8 @@ const defects: Record<string, new () => SqlRunner> = {
   },
   /** The review's decode-unsafe-number exactly as it wrote it: each claimed payload goes through JSON.parse and JSON.stringify. */
   'decode-unsafe-payload': class extends SqlRunner {
-    override launch(row: Parameters<SqlRunner['launch']>[0], giveBack?: boolean): void {
-      super.launch({ ...row, payload: JSON.stringify(JSON.parse(row.payload)) }, giveBack);
+    override launch(row: Parameters<SqlRunner['launch']>[0], why?: 'late' | 'stopping'): void {
+      super.launch({ ...row, payload: JSON.stringify(JSON.parse(row.payload)) }, why);
     }
   },
   /** Makes a caller's producer call on a connection of its own, outside the caller's transaction (review F12). */
@@ -468,6 +468,30 @@ const defects: Record<string, new () => SqlRunner> = {
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
       return outcome === 'released' ? 'released' : super.stopped(lease, outcome);
+    }
+  },
+  // Round 10, item 4: one per new scenario.
+  /** Gives a claim whose reply came late back (release), as the reference runner did until round 10, instead of letting its lease run out (item 5). */
+  'release-late-claim': class extends SqlRunner {
+    override launch(row: Parameters<SqlRunner['launch']>[0], why?: 'late' | 'stopping'): void {
+      super.launch(row, why === 'late' ? 'stopping' : why);
+    }
+  },
+  /** Never ends its process for a step body that ignores its abort past the lease deadline (item 8). */
+  'no-stuck-exit': class extends SqlRunner {
+    override exitStuck(): void {}
+  },
+  /** Aborts the steps its handler didn't await once the handler settles, but completes without waiting for them (items 8 and 9). */
+  'complete-beside-escaped': class extends SqlRunner {
+    override async settleEscaped(lease: Lease, stop: boolean): Promise<void> {
+      const escaped = this.running.get(lease.taskId)?.escaped;
+      if (stop && escaped !== undefined && !escaped.abort.signal.aborted) escaped.abort.abort(new Error('the handler settled'));
+    }
+  },
+  /** Goes on numbering durable calls after its handler cancelled one (item 19(c)). */
+  'seq-after-handler-cancel': class extends SqlRunner {
+    override handlerCancelled(): undefined {
+      return undefined;
     }
   },
 };

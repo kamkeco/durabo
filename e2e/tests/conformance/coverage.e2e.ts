@@ -200,6 +200,7 @@ const NOT_CHANNELS: Readonly<Record<string, string>> = {
   'step.timeout_ms': "a step's local timeout, never stored: the SDK's step_timeout error names it (Python: \"step timed out after 0.05 s\"), and an error's message may be logged",
   'group.timeout_ms': "a grouped step's local timeout, as step.timeout_ms",
   'sleep.until': 'an instant: timestamps are metadata a log may carry, which the audit never looks for',
+  'step.handler_timeout_ms': "the handler's own timer around the call (Python's asyncio.timeout), never handed to the SDK",
 };
 
 /**
@@ -209,8 +210,8 @@ const NOT_CHANNELS: Readonly<Record<string, string>> = {
  * (NOT_CHANNELS), so a field added to the format, whatever its type, is classified before it is used.
  */
 const STRUCTURE: Readonly<Record<'instruction' | 'script', ReadonlySet<string>>> = {
-  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs']),
-  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms']),
+  instruction: new Set(['op', 'name', 'task', 'queue', 'topic', 'to', 'children', 'mode', 'cancel_on_timeout', 'steps', 'raises', 'error', 'retryable', 'hangs', 'caught', 'key', 'echo', 'then', 'child', 'ends', 'rejected', 'bound', 'on_attempts', 'on_runs', 'stuck', 'awaited']),
+  script: new Set(['do', 'runner', 'worker', 'grace_ms', 'mode', 'task', 'via', 'rollback', 'wait', 'every', 'blocked', 'transaction', 'topic', 'target', 'delete_wait_result', 'expect', 'point', 'call', 'op', 'name', 'attempt', 'state', 'outcome', 'ms', 'after_ms', 'at', 'timeout_ms', 'code']),
 };
 
 /** Every field of the format (`task.payload`, `sleep.delay_ms`, `script.message`), from its schema. */
