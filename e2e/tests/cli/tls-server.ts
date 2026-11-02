@@ -4,7 +4,8 @@
 // localhost alone (no address), so it is its own CA; another self-signed certificate is the wrong
 // CA; a client CA signs a certificate for the role certuser, whose key also exists encrypted.
 // pg_hba: certuser by certificate over TLS, sslonly refused without TLS, scramuser by SCRAM and
-// pwuser by a cleartext password (both PASSWORD; CLI Astra review 2, B2), everyone else trusted.
+// pwuser by a cleartext password (both PASSWORD; CLI Astra review 2, B2), md5user by an MD5
+// password, stored as MD5 (PASSWORD; CLI Astra review 3, S13), everyone else trusted.
 // With `signedByCa` (CLI slice 5, item 6) the server's certificate is signed by a test CA instead,
 // which issues two revocation lists: one revoking nothing, one revoking the server's certificate.
 //
@@ -168,6 +169,7 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
       'hostnossl all sslonly all reject',
       'host all scramuser all scram-sha-256',
       'host all pwuser all password',
+      'host all md5user all md5',
       'host all all all trust', '',
     ].join('\n'));
     execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-l', join(dir, 'server.log'), '-w', '-t', '60', 'start'], { stdio: 'pipe' });
@@ -183,6 +185,7 @@ export async function startTlsServer(bin: string | undefined, options: { signedB
     };
     await sql(`create role certuser login; create role sslonly login;
       create role scramuser login password '${PASSWORD}'; create role pwuser login password '${PASSWORD}';
+      set password_encryption = 'md5'; create role md5user login password '${PASSWORD}'; reset password_encryption;
       create schema ripresa_v1; grant usage on schema ripresa_v1 to public;
       create table public.seen (app text, ssl boolean, version text, client_dn text);
       grant insert on public.seen to public;

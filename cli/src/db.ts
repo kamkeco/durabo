@@ -12,7 +12,7 @@ import { clientConfig, type Limits, owned, producerLimits, PROTOCOL } from 'ripr
 import { CliError, type Target, toCliError, usage } from './errors.ts';
 import { type ConnParams, connParams } from './params.ts';
 import { type PassFileQuery, passwordFromFile } from './pgpass.ts';
-import { BINDING_REFUSED, fallsBack, type Tls, tlsError, tlsSettings } from './tls.ts';
+import { BINDING_REFUSED, BINDING_UNENFORCEABLE, fallsBack, type Tls, tlsError, tlsSettings } from './tls.ts';
 
 declare const __RIPRESA_CLI_VERSION__: string | undefined;
 
@@ -272,47 +272,100 @@ export function newClient(settings: Settings, options: ConnectOptions, ssl: fals
 }
 
 /**
- * Connects with libpq's TLS semantics (tls.ts): the attempts the mode makes, in order, the next one
- * only when the one before failed as libpq would go on from; plaintext alone over a Unix-domain
- * socket. The last failure is reported, a failure of TLS itself with the mode that asked for it.
+ * The private node-postgres handlers channel_binding=require replaces, each with the connection
+ * event pg's Client._attachListeners binds it to when connect() starts. A node-postgres upgrade must
+ * never leave one of these requests to a handler no longer replaced (CLI Astra review 3, S13): each
+ * name must be a function before it is replaced, and its event's one listener, bound, once
+ * connect() attached them, or the connection fails before anything is sent.
  */
+const HOOKS = {
+  _handleAuthCleartextPassword: 'authenticationCleartextPassword',
+  _handleAuthMD5Password: 'authenticationMD5Password',
+  _handleAuthSASL: 'authenticationSASL',
+  _handleAuthSASLFinal: 'authenticationSASLFinal',
+} as const;
+type Hook = keyof typeof HOOKS;
+
+/** A replacement's name, which the listener bound to it carries as "bound <name>". */
+const hookName = (name: Hook): string => `ripresa channel_binding=require ${name}`;
+
+interface BindingGuard {
+  /** Fails the connection unless each event's listener is its replacement: right after connect() is called. */
+  attached(): void;
+  /** Whether a SCRAM-SHA-256-PLUS exchange finished, its server signature verified. */
+  bound(): boolean;
+}
+
 /**
  * channel_binding=require, as libpq's check_expected_areq (CLI Astra review 2, B2): a password
  * request (cleartext or MD5) is refused before any password is sent, SASL without
  * SCRAM-SHA-256-PLUS on a TLS connection before the exchange starts, and AuthenticationOk unless a
  * SCRAM-SHA-256-PLUS exchange finished first, its server signature verified (trust, cert, ...).
- * Each refusal fails the connection before the CLI runs anything on it.
+ * Each refusal fails the connection before the CLI runs anything on it; connect() checks bound()
+ * again once connected. A handler to replace that is missing throws here (BINDING_UNENFORCEABLE).
  */
-function requireBinding(client: pg.Client, encrypted: boolean): void {
+function requireBinding(client: pg.Client, encrypted: boolean): BindingGuard {
   type Handler = (msg: { mechanisms?: string[] }) => void;
-  const c = client as unknown as Record<'_handleAuthCleartextPassword' | '_handleAuthMD5Password' | '_handleAuthSASL' | '_handleAuthSASLFinal', Handler> & {
+  const c = client as unknown as Record<Hook, Handler | undefined> & {
     saslSession: { mechanism: string } | null;
-    connection: { emit(event: 'error', err: Error): void; once(event: 'authenticationOk', fn: () => void): void };
+    connection: {
+      emit(event: 'error', err: Error): void;
+      once(event: 'authenticationOk', fn: () => void): void;
+      listeners(event: string): Array<{ readonly name: string }>;
+      stream: { destroy(): void };
+    };
+  };
+  const unenforceable = (message: string): Error => Object.assign(new Error(message), { code: BINDING_UNENFORCEABLE });
+  // Each handler replaced must be there, a function, before it is replaced (S13).
+  const absent = (Object.keys(HOOKS) as Hook[]).filter((name) => typeof c[name] !== 'function');
+  if (absent.length > 0) throw unenforceable(`node-postgres has no ${absent.map((name) => `${name} function`).join(', ')} to replace`);
+  const original = (name: Hook): Handler => (c[name] as Handler).bind(client);
+  const hook = (name: Hook, fn: Handler): void => {
+    c[name] = Object.defineProperty(fn, 'name', { value: hookName(name) });
   };
   const refuse = (message: string): void => {
     c.connection.emit('error', Object.assign(new Error(message), { code: BINDING_REFUSED }));
   };
   const unsupported = (): void => refuse('channel binding required but not supported by the server\'s authentication request');
-  c._handleAuthCleartextPassword = unsupported;
-  c._handleAuthMD5Password = unsupported;
-  const sasl = c._handleAuthSASL.bind(client);
-  c._handleAuthSASL = (msg) => {
+  hook('_handleAuthCleartextPassword', () => unsupported());
+  hook('_handleAuthMD5Password', () => unsupported());
+  const sasl = original('_handleAuthSASL');
+  hook('_handleAuthSASL', (msg) => {
     if (encrypted && (msg.mechanisms ?? []).includes('SCRAM-SHA-256-PLUS')) sasl(msg);
     else refuse('channel binding is required, but the server did not offer an authentication method that supports channel binding');
-  };
+  });
   let bound = false;
-  const final = c._handleAuthSASLFinal.bind(client);
-  c._handleAuthSASLFinal = (msg) => {
+  const final = original('_handleAuthSASLFinal');
+  hook('_handleAuthSASLFinal', (msg) => {
     const plus = c.saslSession?.mechanism === 'SCRAM-SHA-256-PLUS';
     final(msg);
     // finalizeSession verified the server's signature when it cleared the session.
     bound = plus && c.saslSession === null;
-  };
+  });
   c.connection.once('authenticationOk', () => {
     if (!bound) refuse('channel binding required, but the server authenticated the client without channel binding');
   });
+  return {
+    attached: () => {
+      // Each event's one listener must be its replacement, bound: what pg calls for that request (S13).
+      const unheard = (Object.entries(HOOKS) as Array<[Hook, string]>).filter(([name, event]) => {
+        const heard = c.connection.listeners(event);
+        return heard.length !== 1 || heard[0]?.name !== `bound ${hookName(name)}`;
+      });
+      if (unheard.length === 0) return;
+      // The socket is still connecting: closed now, it carries nothing.
+      c.connection.stream.destroy();
+      c.connection.emit('error', unenforceable(`node-postgres's connection doesn't call the CLI's replacement for ${unheard.map(([name, event]) => `${event} (${name})`).join(', ')}`));
+    },
+    bound: () => bound,
+  };
 }
 
+/**
+ * Connects with libpq's TLS semantics (tls.ts): the attempts the mode makes, in order, the next one
+ * only when the one before failed as libpq would go on from; plaintext alone over a Unix-domain
+ * socket. The last failure is reported, a failure of TLS itself with the mode that asked for it.
+ */
 export async function connect(settings: Settings, options: ConnectOptions = {}): Promise<Db> {
   checkUrl(settings);
   const conn = connParams(settings.url, settings.source);
@@ -332,9 +385,18 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
       // The name the certificate must carry; node-postgres gives SNI only a name, never an address.
       (made.client as unknown as { connectionParameters: { ssl: ConnectionOptions } }).connectionParameters.ssl.host = host;
     }
-    if (tls.channelBinding === 'require') requireBinding(made.client, encrypted);
     try {
-      await made.client.connect();
+      const guard = tls.channelBinding === 'require' ? requireBinding(made.client, encrypted) : undefined;
+      const connecting = made.client.connect();
+      // Awaited below; should a check fail first, never an unhandled rejection.
+      connecting.catch(() => undefined);
+      // connect() attached node-postgres's listeners and nothing was read yet: they must call the replacements.
+      guard?.attached();
+      await connecting;
+      // Authenticated without a verified SCRAM-SHA-256-PLUS exchange, should AuthenticationOk's refusal not have come.
+      if (guard !== undefined && !guard.bound()) {
+        throw Object.assign(new Error('channel binding required, but the server authenticated the client without channel binding'), { code: BINDING_REFUSED });
+      }
       return new Db(made.client, made.target, options.onStop);
     } catch (err) {
       await made.client.end().catch(() => undefined);
@@ -346,6 +408,10 @@ export async function connect(settings: Settings, options: ConnectOptions = {}):
   if ((err as { code?: unknown }).code === BINDING_REFUSED) {
     throw new CliError('connection', `${(err as Error).message} at ${target.description}, and channel_binding=require (${tls.bindingSource}) refuses that`,
       'have the server authenticate this role with scram-sha-256 over TLS (pg_hba.conf, a SCRAM password), which binds the session to its certificate; or connect with channel_binding=prefer');
+  }
+  if ((err as { code?: unknown }).code === BINDING_UNENFORCEABLE) {
+    throw new CliError('connection', `channel_binding=require (${tls.bindingSource}) can't be enforced by this CLI: ${(err as Error).message}; nothing was sent to ${target.description}`,
+      'this CLI was built with a node-postgres whose authentication handlers it doesn\'t know: use a released ripresa CLI (`ripresa version` names this one), or connect with channel_binding=prefer, which needs none of them');
   }
   throw tlsError(err, tls, ` at ${target.description}`, host) ?? toCliError(err, target, 'connect');
 }

@@ -74,6 +74,12 @@ async function ensureBuilt(): Promise<void> {
   }
 }
 
+/** The bundle, built if stale, even when RIPRESA_CLI_BIN names the single executable: to copy it. */
+export async function cliBundle(): Promise<string> {
+  await ensureBuilt();
+  return BUNDLE;
+}
+
 /** The command that runs the CLI. */
 export async function cliCommand(): Promise<string[]> {
   const bin = process.env.RIPRESA_CLI_BIN;
@@ -93,6 +99,8 @@ export interface CliOptions {
   readonly url?: string | null;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly timeoutMs?: number;
+  /** Another bundle to run with this Node instead of the CLI under test (a mutated copy of it). */
+  readonly bundle?: string;
 }
 
 /** Variables a developer's shell may set that would point the CLI elsewhere. */
@@ -103,7 +111,7 @@ const CLEAN_ENV: Record<string, undefined> = Object.fromEntries(
 /** Starts the CLI and returns its process, for a test that stops it or runs another beside it. */
 export async function startCli(procs: Processes, db: Pick<TestDb, 'directUrl'> | null, args: readonly string[], options: CliOptions = {}): Promise<ManagedProcess> {
   const url = options.url === undefined ? db?.directUrl : options.url;
-  const command = [...(await cliCommand()), ...args, ...(url ? ['--url', url] : [])];
+  const command = [...(options.bundle === undefined ? await cliCommand() : [process.execPath, options.bundle]), ...args, ...(url ? ['--url', url] : [])];
   return procs.spawn(`ripresa-${args[0] ?? 'cli'}`, command, { env: { ...CLEAN_ENV, ...options.env } });
 }
 

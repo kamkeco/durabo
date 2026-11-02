@@ -58,6 +58,11 @@ export interface Tls {
 
 /** An error's code when channel_binding=require refused the server's authentication (db.ts). */
 export const BINDING_REFUSED = 'RIPRESA_CHANNEL_BINDING';
+/**
+ * An error's code when channel_binding=require couldn't be enforced: a node-postgres handler it
+ * replaces is missing, or isn't what the connection calls (db.ts; CLI Astra review 3, S13).
+ */
+export const BINDING_UNENFORCEABLE = 'RIPRESA_CHANNEL_BINDING_HOOKS';
 
 function read(path: string, what: string, from: string): string {
   try {
@@ -175,8 +180,9 @@ function networkOnly(err: unknown): boolean {
 
 /** libpq's fallback: whether the attempt that failed goes on to the next one. */
 export function fallsBack(tls: Tls, encrypted: boolean, err: unknown): boolean {
-  // channel_binding=require refused the authentication: no other attempt can bind either.
-  if ((err as { code?: unknown } | undefined)?.code === BINDING_REFUSED) return false;
+  // channel_binding=require refused the authentication, or can't be enforced: no other attempt can bind either.
+  const code = (err as { code?: unknown } | undefined)?.code;
+  if (code === BINDING_REFUSED || code === BINDING_UNENFORCEABLE) return false;
   // prefer: TLS failed (refused, a handshake or a check that failed, the server's error on it): plaintext.
   if (tls.mode === 'prefer' && encrypted) return !networkOnly(err);
   // allow: the server refused the plaintext connection (an error it sent): TLS.

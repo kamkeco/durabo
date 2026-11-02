@@ -119,7 +119,11 @@ and otherwise falls back as libpq does (SCRAM-SHA-256, or the method the server 
 password request (cleartext or MD5), refused before any password is sent; SASL without
 SCRAM-SHA-256-PLUS, or without TLS; and a server that authenticates the client without a
 SCRAM-SHA-256-PLUS exchange whose server signature it verified (trust, a client certificate). Each
-exits 3, naming `channel_binding=require` and where it came from.
+exits 3, naming `channel_binding=require` and where it came from. `require` works by replacing
+node-postgres's handlers for these requests, which are not its public interface, so before each
+connection the CLI checks that each one it replaces is there and is what node-postgres calls for
+its request; when one isn't (a node-postgres this CLI wasn't built for), it exits 3 before
+anything is sent, saying which (CLI Astra review 3, S13).
 
 libpq's other security settings are refused before connecting,
 with exit 2, unless at the value that is what the CLI does anyway: `sslnegotiation` (`postgres`
