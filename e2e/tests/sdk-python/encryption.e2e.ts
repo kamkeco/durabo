@@ -248,7 +248,7 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     const notAnId = { field: 'task_id', message: 'task_id: must be a task id (a UUID)' }; // refs never reach another App's reads
     type Cross = { refused: unknown; unopened: boolean[]; transaction: string; foreign: string[]; foreign_state: string[]; own: string[]; parent: string; spawned: { child: string } };
 
-    for (const [keys, queue] of [[KEYS, 'enc_cross_a'], ['-', 'enc_cross_b']]) {
+    for (const [keys, queue] of [[KEYS, 'enc_cross_a'], ['-', 'enc_cross_b']] as const) {
       const MARKER = `MARKER-${randomBytes(8).toString('hex')}`;
       const out = (await script(python, keys, 'k1', 'cross', queue, MARKER)) as unknown as Cross;
       expect(out.refused, keys).toEqual({
