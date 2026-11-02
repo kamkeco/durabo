@@ -5,6 +5,7 @@
 // forever; a handler that runs on after its suspension ends the process a second later.
 
 import { expect, test } from '../../fixtures/index.ts';
+import type { ExitStatus, ManagedProcess } from '../../support/processes.ts';
 import { waitUntil } from '../../support/wait.ts';
 import { dbNow, enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
@@ -15,6 +16,24 @@ import { dbNow, enqueue, fxSummary, sleep, taskEffects, taskRow, taskState, wait
 const WORKER = ['--queues', 'work', '--lease', '10', '--concurrency', '2', '--poll', '0.1'];
 const SHORT_LEASE = ['--queues', 'work', '--lease', '2', '--concurrency', '2', '--poll', '0.1'];
 const EXIT_STUCK_HANDLER = 70;
+
+/**
+ * The process ended at or after the local lease deadline of attempt `epoch` of task `id`, which the
+ * abort at 2/3 of the lease precedes: the watchdog's exit (70) at the deadline or, when it couldn't run
+ * by then on a loaded machine, the faulthandler backstop's (1, with its traceback dump), half the
+ * margin later. exit_now writes the watchdog's CRITICAL record best-effort and ends the process 20 ms
+ * later whatever happens, so the record names the attempt when it was written, and may be missing.
+ */
+function endedAtDeadline(a: ManagedProcess, status: ExitStatus, id: string, epoch: number): void {
+  expect(a.output()).toMatch(new RegExp(`task ${id}: lease not renewed for \\S+ s \\(2/3 of the lease\\); aborting its handler`));
+  if (status.code === 1) {
+    expect(a.output()).toMatch(/Timeout \(0:00:\d\d(\.\d+)?\)!/);
+    return;
+  }
+  expect(status.code, a.output()).toBe(EXIT_STUCK_HANDLER);
+  const critical = /CRITICAL ripresa\.worker: task (\S+) \(epoch (\d+)\): user code of this attempt is still running (.+?) \(/.exec(a.output());
+  if (critical !== null) expect(critical.slice(1, 4)).toEqual([id, String(epoch), 'at its local lease deadline']);
+}
 
 test.describe('python sdk: tracked work', () => {
   // Section 6 item 9 (decided: suspending calls drain, they don't abort): the sleep waits for no
@@ -305,15 +324,18 @@ test.describe('python sdk: user callbacks', () => {
   // work for the lease-deadline exit rule. Here a handler blocks on the quarantine record a replay
   // that returned early logs once its handler has settled: nothing else of the attempt runs, and
   // its lease isn't renewed any more. Before, the worker sat in the log handler while the lease
-  // expired and another worker could take the task over.
+  // expired and another worker could take the task over. Renewals stop when the handler settles, a
+  // third of a lease at most after the last one, so the local deadline comes within a lease of the
+  // block, and the backstop half the margin later: the wait allows three leases, well inside the
+  // handler's 30 s. Once under load the watchdog's CRITICAL record was lost (endedAtDeadline), and
+  // the test, which required it, failed though the process had ended (70) and nothing late ran.
   test("a log handler that blocks on a task's event after its handler settled ends the process at the local lease deadline (70); the outcome isn't written", { timeout: 90_000 }, async ({ db, python }) => {
-    const args = ['--queues', 'flow', '--lease', '6', '--concurrency', '1', '--poll', '0.1'];
+    const LEASE_S = 6;
+    const args = ['--queues', 'flow', '--lease', String(LEASE_S), '--concurrency', '1', '--poll', '0.1'];
     const a = await python.worker([...args, '--slow-log', 'quarantined: replay diverged'], { name: 'worker-a' });
     const id = await enqueue(db, 'flow', 'shrink', { secs: 0.2 });
     await a.waitForLine(/slow log handler: blocking 30 s on a record of quarantine/, { timeoutMs: 30_000 });
-    const status = await a.waitForExit({ timeoutMs: 20_000 });
-    expect(status.code).toBe(EXIT_STUCK_HANDLER);
-    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 2\\): user code of this attempt is still running at its local lease deadline`));
+    endedAtDeadline(a, await a.waitForExit({ timeoutMs: 3 * LEASE_S * 1000 }), id, 2);
     expect(a.output()).not.toMatch(/slow log handler: returned/);
     // The quarantine wasn't written by worker-a: another worker replays the task and writes it.
     expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '2' });
@@ -340,13 +362,11 @@ test.describe('python sdk: user callbacks', () => {
       await blocker.query('select 1 from ripresa.tasks where id = $1 for no key update', [id]);
       await db.query('insert into public.work_signal values ($1)', [id]);
       await a.waitForLine(new RegExp(`slow log handler: blocking 30 s on a record of _fetch_timed`), { timeoutMs: 30_000 });
-      const status = await a.waitForExit({ timeoutMs: 20_000 });
-      expect(status.code).toBe(EXIT_STUCK_HANDLER);
+      endedAtDeadline(a, await a.waitForExit({ timeoutMs: 20_000 }), id, 1);
     } finally {
       await blocker.query('rollback');
     }
     expect(a.output()).toMatch(new RegExp(`task ${id}: database call failed \\(.*\\); reconnecting, retry 1 of 3`));
-    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
     expect(a.output()).not.toMatch(/slow log handler: returned/);
     // worker-a wrote no outcome: another worker runs the task again and completes it.
     expect(await taskRow(db, id)).toMatchObject({ state: 'running', epoch: '1' });
@@ -366,9 +386,7 @@ test.describe('python sdk: user callbacks', () => {
     const a = await python.worker([...args, '--slow-log', 'lease renewal connected'], { name: 'worker-a' });
     const id = await enqueue(db, 'work', 'pause', { secs: 30 });
     await a.waitForLine(/slow log handler: blocking 30 s on a record of _connection/, { timeoutMs: 30_000 });
-    const status = await a.waitForExit({ timeoutMs: 20_000 });
-    expect(status.code).toBe(EXIT_STUCK_HANDLER);
-    expect(a.output()).toMatch(new RegExp(`task ${id} \\(epoch 1\\): user code of this attempt is still running at its local lease deadline`));
+    endedAtDeadline(a, await a.waitForExit({ timeoutMs: 20_000 }), id, 1);
     expect(a.output()).not.toMatch(/slow log handler: returned/);
   });
 });

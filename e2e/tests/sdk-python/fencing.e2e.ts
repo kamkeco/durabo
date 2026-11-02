@@ -6,6 +6,7 @@
 // and SIGSTOP tests, and reset is "dropped connections".
 
 import { expect, test } from '../../fixtures/index.ts';
+import { waitUntil } from '../../support/wait.ts';
 import { dbNow, enqueue, fxSummary, seconds, sleep, taskEffects, taskRow, taskState, waitForEffect } from './support.ts';
 
 const WORKER = ['--queues', 'fencing', '--lease', '2', '--concurrency', '1', '--poll', '0.2'];
@@ -84,9 +85,18 @@ test.describe('python sdk: leases', () => {
     expect(await taskRow(db, id)).toMatchObject({ failures: 1, result: { ok: true, epoch: 2 } });
   });
 
-  test('dropped connections: the worker reconnects, keeps its lease and runs every step once', { timeout: 90_000 }, async ({ db, fx, python }) => {
-    const worker = await python.worker(WORKER);
-    const id = await enqueue(db, 'fencing', 'slow', { step_secs: 3, body: 'async' });
+  // Not a test of lease timing: its property is that the worker reconnects and keeps its lease, so
+  // its lease is the 10 s of every such test (STATUS, lease lengths in tests), and its step lasts one
+  // and a half leases, so the attempt outlives the lease granted before the kill: it can finish only
+  // if the renewer reconnected and renewed (every third of a lease) while it ran. With the 2 s lease
+  // it had, a renewal round trip over 1.3 s on a loaded machine aborted the attempt though the renewer
+  // had reconnected; its record write, in flight on the recovering pool, ran past the local deadline,
+  // and the process ended (70) with the task running, which the 20 s poll waited out.
+  test('dropped connections: the worker reconnects, keeps its lease and runs every step once', { timeout: 120_000 }, async ({ db, fx, python }) => {
+    const LEASE_S = 10;
+    const STEP_S = 1.5 * LEASE_S;
+    const worker = await python.worker(['--queues', 'fencing', '--lease', String(LEASE_S), '--concurrency', '1', '--poll', '0.2']);
+    const id = await enqueue(db, 'fencing', 'slow', { step_secs: STEP_S, body: 'async' });
     await waitForEffect(fx, id, 's2', { phase: 'start', attempt: 1 });
 
     // The renewer opens its connection at the first renewal and reports it with its backend pid.
@@ -98,10 +108,28 @@ test.describe('python sdk: leases', () => {
     );
     expect(killed.filter((k) => k.ok).map((k) => k.pid)).toContain(renewer);
     expect(killed.length).toBeGreaterThanOrEqual(2);
+    const expiry = async (): Promise<number> =>
+      (await db.query<{ expires_at: Date }>('select expires_at from ripresa.leases where task_id = $1', [id]))[0]?.expires_at.getTime() ?? 0;
+    const atKill = await expiry();
 
-    await expect.poll(() => taskState(db, id), { timeout: 20_000 }).toBe('succeeded');
+    // Until the task is final or the worker is gone: kept, the lease lets the attempt finish its step;
+    // lost, it expires within a lease of the kill and the worker ends (70) or runs the task again.
+    let renewed = atKill;
+    await waitUntil(
+      async () => {
+        renewed = Math.max(renewed, await expiry());
+        return !worker.running || ['succeeded', 'failed', 'cancelled', 'quarantined'].includes(await taskState(db, id)) ? true : undefined;
+      },
+      'the task is final, or the worker has ended',
+      { timeoutMs: (STEP_S + 2 * LEASE_S) * 1000, intervalMs: 100 },
+    );
+    expect(worker.running, worker.output()).toBe(true);
+    // The lease was kept: a renewal after the kill extended it (renew refuses a lease once it has
+    // expired), and the attempt that held it, epoch 1, finished, every fenced call of it accepted.
+    expect(renewed).toBeGreaterThan(atKill);
+    expect(await taskRow(db, id)).toMatchObject({ state: 'succeeded', epoch: '1', failures: 0, result: { ok: true, epoch: 1 } });
     expect(await fxSummary(fx, id)).toEqual({ 's1/done@1': 1, 's2/start@1': 1, 's2/end@1': 1, 's3/done@1': 1 });
-    expect(await taskRow(db, id)).toMatchObject({ failures: 0, result: { ok: true, epoch: 1 } });
+    expect(worker.output()).not.toMatch(/lease not renewed|lost the lease|lease is lost/);
     // Never silent: the failure and the recovery are both logged.
     expect(worker.output()).toMatch(/WARNING ripresa\.worker: lease renewal failed/);
     expect(worker.output()).toMatch(/WARNING ripresa\.worker: renewal connection re-established/);
