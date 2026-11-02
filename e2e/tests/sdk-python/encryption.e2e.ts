@@ -55,7 +55,8 @@ test.describe('python sdk: the encryption hook (E20)', () => {
     await worker(python, KEYS, 'k1', 'enc', { MARKER });
     const flow = await enqueue(python, KEYS, 'k1', 'enc', 'enc_flow', MARKER);
     const again = await enqueue(python, KEYS, 'k1', 'enc', 'enc_again', MARKER);
-    for (const id of [flow, again]) await expect.poll(() => taskState(db, id), { timeout: 90_000 }).toBe('succeeded');
+    const control = await enqueue(python, KEYS, 'k1', 'enc', 'enc_control', MARKER);
+    for (const id of [flow, again, control]) await expect.poll(() => taskState(db, id), { timeout: 90_000 }).toBe('succeeded');
     await expect.poll(async () => (await db.query("select 1 from ripresa.tasks where task = 'enc_tick' and state = 'succeeded'")).length, { timeout: 30_000 }).toBeGreaterThan(0);
 
     // The round trip: what the producer reads with its keys is what the handlers returned.
@@ -70,19 +71,40 @@ test.describe('python sdk: the encryption hook (E20)', () => {
       },
     });
     expect(await script(python, KEYS, 'k1', 'result', again)).toEqual({ value: { again: MARKER, round: 2 } });
+    const controlled = (await script(python, KEYS, 'k1', 'result', control)).value as { race: unknown; charge: unknown };
+    expect([JSON.stringify({ first: MARKER }), JSON.stringify({ second: MARKER })]).toContain(JSON.stringify(controlled.race));
+    expect(controlled.charge).toEqual({ charge: MARKER });
     expect(await taskRow(db, flow)).toMatchObject({ failures: 1 }); // its first attempt failed, and the retry replayed both steps
 
     // What the database holds: envelopes, in every place a value goes.
     const tasks = await db.query<{ task: string; payload: unknown; result: unknown }>('select task, payload, result from ripresa.tasks order by task');
-    expect(new Set(tasks.map((t) => t.task))).toEqual(new Set(['enc_flow', 'enc_child', 'enc_again', 'enc_tick']));
+    expect(new Set(tasks.map((t) => t.task))).toEqual(new Set(['enc_flow', 'enc_child', 'enc_again', 'enc_control', 'enc_tick']));
     for (const t of tasks) {
       expect(t.payload, t.task).toEqual(ENVELOPE);
       if (t.result !== null) expect(t.result, t.task).toEqual(ENVELOPE);
     }
+    // Every checkpoint of every kind the SDK writes (Python round 14, Part 2 item 5): a value of the
+    // application's is an envelope; all else is the SDK's control metadata, of the forms the README's
+    // residue lists ("Encryption") and the contract's item 22.
     const checkpoints = await db.query<{ kind: string; name: string; value: Record<string, unknown> }>('select kind, name, value from ripresa.checkpoints order by task_id, seq');
-    const values = checkpoints.filter((c) => ['step', 'transaction', 'receive'].includes(c.kind));
-    expect(values.map((c) => `${c.kind} ${c.name}`).sort()).toEqual(['receive hello', 'receive note', 'step remember', 'transaction record']);
-    for (const c of values) expect(c.kind === 'receive' ? c.value.value : c.value.ok, `${c.kind} ${c.name}`).toEqual(ENVELOPE);
+    const kinds = new Set<string>();
+    for (const c of checkpoints) {
+      const what = `${c.kind} ${c.name}`;
+      kinds.add(c.name.startsWith('ripresa:') ? c.name : c.kind);
+      if (c.name === 'ripresa:race') expect(c.value, what).toEqual({ ok: expect.any(Number) });
+      else if (c.name === 'ripresa:started') expect(c.value, what).toEqual({ ok: { step: 'charge', epoch: 1 } });
+      else if (c.kind === 'step' || c.kind === 'transaction') expect(c.value, what).toEqual({ ok: ENVELOPE });
+      else if (c.kind === 'receive') expect(c.value, what).toEqual({ outcome: 'value', value: ENVELOPE });
+      else if (c.kind === 'wait') expect(c.value, what).toEqual({ outcome: 'value', value: { mode: 'all', count: 1 } });
+      else if (c.kind === 'spawn') expect(c.value, what).toEqual({ task_id: expect.any(String), created: true });
+      else if (c.kind === 'send') expect(c.value, what).toEqual({ task_id: expect.any(String), delivery: expect.stringMatching(/^(delivered|queued)$/) });
+      else if (c.kind === 'sleep') expect(c.value, what).toEqual({ wake_at: expect.any(String) });
+      else throw new Error(`a checkpoint the README's residue doesn't list: ${what} ${JSON.stringify(c.value)}`);
+    }
+    expect([...kinds].sort()).toEqual(['receive', 'ripresa:race', 'ripresa:started', 'send', 'sleep', 'spawn', 'step', 'transaction', 'wait']);
+    // The race's loser checkpoints too, unless the completion aborted it first: either way, as an envelope.
+    const named = checkpoints.map((c) => `${c.kind} ${c.name}`).filter((n) => !n.startsWith('step ripresa:') && n !== 'step second');
+    expect(named.sort()).toEqual(['receive hello', 'receive note', 'send note', 'sleep sleep', 'spawn enc_child', 'step charge', 'step first', 'step remember', 'transaction record', 'wait wait']);
     const schedule = await db.one<{ payload: unknown }>("select spec -> 'payload' as payload from ripresa.schedules where name = 'enc_every'");
     expect(schedule.payload).toEqual(ENVELOPE);
     expect(await rowsHolding(db, MARKER)).toEqual([]);

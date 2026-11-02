@@ -30,7 +30,8 @@ database, FX_URL the ledger; no effect recorded there carries a value.
 
 The workload, enc_flow: a step and a transactional step (replayed after its first attempt fails), a
 sleep, a child (enc_child) that sends its parent a message, the producer's message, and a result
-holding all of them. enc_again continues as new; enc_wait waits for "go" between two steps;
+holding all of them. enc_control writes the SDK's other control records: a race between two steps
+and a step with a reconcile function. enc_again continues as new; enc_wait waits for "go" between two steps;
 enc_simple returns its payload; enc_tick runs enc_every's occurrences. enc_big and enc_big_sync run
 a step and a transactional step returning SIZE characters, each stored or refused, then a step;
 enc_big_result returns SIZE characters.
@@ -117,6 +118,19 @@ async def enc_flow(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
         "note": note.value,
         "hello": hello.value,
     }
+
+
+async def _second(secret: str) -> dict[str, str]:
+    await asyncio.sleep(0.05)
+    return {"second": secret}
+
+
+@app.task("enc_control", queue="enc")
+async def enc_control(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    secret = p["secret"]
+    won = await ctx.race(ctx.step("first", lambda: {"first": secret}), ctx.step("second", lambda: _second(secret)))
+    charged = await ctx.step("charge", lambda: {"charge": secret}, reconcile=lambda: {"charge": secret})
+    return {"race": won, "charge": charged}
 
 
 @app.task("enc_again", queue="enc")

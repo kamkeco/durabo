@@ -14,7 +14,11 @@ plain value where only encrypted ones are read: a worker quarantines the task th
 Encrypted: every payload (enqueued, sent as a message, spawned, continued as new, a schedule's),
 every result, and every step's and transaction's value. Not encrypted, so visible to the engine,
 its operators and its backups: queue, task, schedule, step and topic names, headers, idempotency
-keys, error objects, the size of each value and the timing of everything.
+keys, error objects, the size of each value, the timing of everything, and the SDK's control
+metadata, which holds no value of the application's: ``ctx.race``'s winner index
+(``ripresa:race``), a reconciled step's started marker (``ripresa:started``: its name and epoch),
+sleep records, wait records (an outcome's kind; a child wait's mode, count and children), spawn and
+send records (the task reached; created or delivered), and a transactional step's transaction id.
 
 The envelope, with the reference cipher's layout (``ripresa.encryption``), is the core contract's
 section 6, item 22: the Python SDK's 1.0 format, which the TypeScript SDK adopts in 1.1.

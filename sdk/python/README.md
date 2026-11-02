@@ -568,7 +568,14 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 - **Not encrypted, so visible to the engine, its operators and its backups:** queue, task, schedule,
   step and topic names, headers, idempotency keys, the error objects of failed tasks and steps (an
   exception's message is your code's text: keep secrets out of it), each value's size, the timing of
-  everything, and which schedules' payloads are equal (they're encrypted deterministically, below).
+  everything, which schedules' payloads are equal (they're encrypted deterministically, below), and
+  the SDK's control metadata, the records the engine and replays read: `ctx.race`'s winner index (its
+  `ripresa:race` step), the started marker of a step with a reconcile function (`ripresa:started`:
+  the step's name and the attempt's epoch), sleep records (when the task wakes), wait records (a
+  receive's or a child wait's outcome kind, value, timeout or cancelled, and a child wait's mode,
+  count and children: their ids and states), spawn and send records (the task reached, and whether
+  it was created or the message delivered), and a transactional step's transaction id. None holds a
+  value of yours: messages, children's results and every other value in them are envelopes.
   A ciphertext isn't bound to the row it was written for: whoever can write the tables can move one
   to another task or checkpoint, though not read or change it.
 - **Reading:** an envelope is decrypted with the key it names. One the keys can't decrypt (a key
