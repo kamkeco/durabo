@@ -13,6 +13,7 @@
 import type pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
+import { planProblems, statementPlans } from '../claims/helpers.ts';
 import { WORKER_ID } from './helpers.ts';
 
 const BUDGET = 10_000;
@@ -196,4 +197,57 @@ test('find_tasks_by_key charges every lookup to the budget, the task\'s too: 5,0
     expect(walk.every((p) => p.page.tasks.every((t) => t.task?.state === 'ready'))).toBe(true);
     console.log(`find_tasks_by_key, ${stats} statistics: index entries read a page ${JSON.stringify(read)}`);
   }
+});
+
+// CLI Astra review 3, S12. schema_migrations calls ripresa.schema_version(), whose backward scan of
+// migrations_pkey passed every migration registered but not applied: with 12,000 of them one call
+// read 13,002 index entries, its nested plan removing 12,000 rows by filter, stale or fresh.
+// Decided: E17's machinery round 7 keeps the version in one exact record (1c25e61,
+// ripresa.migration_applied). Until round 7 is in main this test skips, saying why; it runs once it is.
+test('schema_migrations reads its page and one record however many migrations are registered: 12,000 registered but not applied above applied version 1, three pages each reading its page by index and a few entries more, with stale and then fresh statistics (CLI Astra review 3, S12)', { timeout: 120_000 }, async ({ db }) => {
+  const s = await db.session();
+  const exact = (await s.query<{ ok: boolean }>("select to_regclass('ripresa.migration_applied') is not null as ok")).rows[0]?.ok === true;
+  test.skip(!exact, "until E17's machinery round 7 is in main: ripresa.schema_version() scans past every migration registered but not applied (13,002 index entries a call with 12,000 of them) until round 7 (1c25e61) reads one exact record, ripresa.migration_applied (CLI Astra review 3, S12)");
+  const PAGE = 1_000;
+  // Statistics from when version 1 alone was there, kept stale: autovacuum off for the table.
+  await s.query('alter table ripresa.migrations set (autovacuum_enabled = false)');
+  await s.query('analyze ripresa.migrations');
+  await s.query(`insert into ripresa.migrations (version, name, checksum, steps, recorded_by, registered_at)
+                 select v, 'registered ' || v, encode(sha256(v::text::bytea), 'hex'), 1, 'load', '2030-01-01T00:00:00Z' from generate_series(2, 12001) as v`);
+  // Index entries and rows read by sequential scans, from Ripresa's indexes and tables, across one call.
+  const counts = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)) filter (where c.relkind = 'i'), 0)::int as entries,
+                         coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)) filter (where c.relkind = 'r'), 0)::int as scanned
+                    from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind in ('i', 'r')`;
+  const cost = async (sql: string): Promise<{ entries: number; scanned: number }> => {
+    await s.query('begin');
+    try {
+      const before = (await s.query<{ entries: number; scanned: number }>(counts)).rows[0];
+      await s.query(sql);
+      const after = (await s.query<{ entries: number; scanned: number }>(counts)).rows[0];
+      return { entries: (after?.entries ?? 0) - (before?.entries ?? 0), scanned: (after?.scanned ?? 0) - (before?.scanned ?? 0) };
+    } finally {
+      await s.query('rollback');
+    }
+  };
+  const seen: unknown[] = [];
+  for (const stats of ['stale', 'fresh'] as const) {
+    if (stats === 'fresh') await s.query('vacuum analyze ripresa.migrations');
+    for (const after of [0, 6_000, 11_500]) {
+      const sql = `select ripresa_v1.schema_migrations(${after}, ${PAGE})`;
+      const read = await cost(sql);
+      const page = (await s.query<{ page: { schema_version: number; migrations: Array<{ version: number }>; next: number | null } }>(`${sql} as page`)).rows[0]?.page;
+      seen.push({
+        stats, after, version: page?.schema_version, first: page?.migrations[0]?.version, rows: page?.migrations.length, next: page?.next,
+        // Its page and the entry that tells more remain, and the version's record.
+        read: read.entries <= PAGE + 1 + 3 && read.scanned <= 3 ? 'its page and a few' : read,
+        problems: planProblems(await statementPlans(s, sql), PAGE + 1),
+      });
+    }
+  }
+  const want = (stats: string) => [
+    { stats, after: 0, version: 1, first: 1, rows: PAGE, next: 1_000, read: 'its page and a few', problems: [] },
+    { stats, after: 6_000, version: 1, first: 6_001, rows: PAGE, next: 7_000, read: 'its page and a few', problems: [] },
+    { stats, after: 11_500, version: 1, first: 11_501, rows: 501, next: null, read: 'its page and a few', problems: [] },
+  ];
+  expect(seen).toEqual([...want('stale'), ...want('fresh')]);
 });
