@@ -92,6 +92,32 @@ test.describe('python sdk: schedules declared in code (E10)', () => {
     for (const name of ['sch_a', 'sch_b', 'sch_d']) expect([x[name], y[name]].sort()).toEqual(['created', 'unchanged']);
   });
 
+  // Astra's follow-up to Python round 13: the engine's reconcile always locks and writes the owner's
+  // row in ripresa.schedule_owners before it reads the set (830_schedule_api.sql), which serializes
+  // concurrent reconciles and refuses a stale REPEATABLE READ snapshot, and was decided to stay. So
+  // "nothing changed" means no schedule, task or audit row: every row of every table of the schema,
+  // with its ctid and xmin, is the same after such a reconcile but that one.
+  test("a reconcile with nothing changed, through either facade, changes no schedule, task or audit row: it writes only the owner's row in ripresa.schedule_owners, which serializes reconciles", { timeout: 120_000 }, async ({ db, python }) => {
+    const everyRow = async (): Promise<Map<string, string[]>> => {
+      const tables = await db.query<{ t: string }>("select format('%I.%I', schemaname, tablename) as t from pg_tables where schemaname = 'ripresa' order by 1");
+      expect(tables.length).toBeGreaterThan(10);
+      const out = new Map<string, string[]>();
+      for (const { t } of tables) out.set(t, (await db.query<{ r: string }>(`select x.ctid::text || ' ' || x.xmin::text || ' ' || x::text as r from ${t} as x order by 1`)).map((r) => r.r));
+      return out;
+    };
+    const owner = async (): Promise<number> => Number((await db.one<{ changes: string }>('select changes from ripresa.schedule_owners where owner = $1', [OWNER])).changes);
+    expect(await declared(python, 'v2')).toEqual({ sch_a: 'created', sch_b: 'created', sch_d: 'created' });
+    const tasks = await db.query('select id from ripresa.tasks');
+    for (const facade of [[], ['sync']]) {
+      const [before, changes] = [await everyRow(), await owner()];
+      expect(await declared(python, 'v2', ...facade)).toEqual({ sch_a: 'unchanged', sch_b: 'unchanged', sch_d: 'unchanged' });
+      const after = await everyRow();
+      expect([...after.keys()].filter((t) => JSON.stringify(after.get(t)) !== JSON.stringify(before.get(t))), facade.join()).toEqual(['ripresa.schedule_owners']);
+      expect(await owner()).toBe(changes + 1);
+    }
+    expect(await db.query('select id from ripresa.tasks')).toEqual(tasks);
+  });
+
   test('a worker reconciles before its first claim, and the occurrences tick creates run as its tasks', { timeout: 120_000 }, async ({ db, python }) => {
     const run = await python.run('schedules.py', ['worker', OWNER, 'fires'], { timeoutMs: 90_000 });
     expect(run.code, run.process.output()).toBe(0);

@@ -334,6 +334,10 @@ report.schedule("hourly-sync", every=3600, overlap="skip", missed="latest")
   left alone, and the worker logs it as an error.
 - Workers starting at once reconcile one after the other (the engine serializes on the owner's row):
   the first creates, the others find the schedules unchanged, and nothing is created twice.
+- A reconcile with nothing changed (every schedule `unchanged`) changes no schedule, task or audit
+  row. It writes one row only: the owner's row in `ripresa.schedule_owners`, which every reconcile
+  locks and writes before it reads the set, so concurrent reconciles queue up and a REPEATABLE READ
+  transaction whose snapshot predates another's change fails with `40001` rather than act on it.
 
 ## Workers
 
