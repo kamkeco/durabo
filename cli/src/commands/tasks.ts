@@ -337,6 +337,37 @@ export const tasksResume: CommandSpec<Ctx> = {
   },
 };
 
+/**
+ * tasks rerun (CLI slice 6, item 10): a finished task run again as a new task, through the engine's
+ * audited rerun, which copies what the task was asked to do and admits it as any enqueue.
+ */
+export const tasksRerun: CommandSpec<Ctx> = {
+  path: ['tasks', 'rerun'],
+  summary: 'run a finished task again as a new task, with its payload and settings, and print the new id (audited)',
+  args: [{ name: 'task-id', help: 'the id of a succeeded, failed or cancelled task' }],
+  flags: ADMIN_FLAGS,
+  details: [
+    'Needs the administrator role. The new task has the original\'s queue, task, version, payload, headers, priority,',
+    'attempt and retry settings and concurrency key, and is ready now, without the original\'s idempotency key: its',
+    'handler runs again in full, so it must be safe to repeat (a charge, an email). The original stays as it was.',
+    'Exit 0 rerun, 7 not finished (its state is shown) or the queue\'s max_outstanding refused it, 6 no such task.',
+  ].join('\n'),
+  async run(ctx) {
+    const id = ctx.uuid(0);
+    const db = await ctx.db();
+    const row = await db.one<{ status: string; task_id: string | null }>('select status, task_id from ripresa_v1.rerun($1, $2::jsonb)', [id, JSON.stringify(ctx.adminOptions())]);
+    if (row.status === 'rerun') {
+      if (ctx.json) ctx.emit({ task_id: id, status: row.status, new_task_id: row.task_id });
+      else ctx.out(`task ${id}: rerun as task ${row.task_id} (ripresa tasks show ${row.task_id})`);
+      return EXIT.ok;
+    }
+    if (row.status !== 'not_finished') return report(ctx, id, row.status, {});
+    const { state } = await db.one<{ state: string | null }>("select ripresa_v1.task_detail($1) ->> 'state' as state", [id]);
+    const resume = state === 'quarantined' ? ' (`ripresa tasks resume` resumes a quarantined one)' : '';
+    return report(ctx, id, row.status, { not_finished: { message: `not finished: it is ${state ?? 'gone'}; only succeeded, failed and cancelled tasks rerun${resume}`, exit: EXIT.refused } }, { state });
+  },
+};
+
 function report(ctx: Ctx, id: string, status: string, outcomes: Record<string, { readonly message: string; readonly exit: number }>, extra: Record<string, unknown> = {}): number {
   if (status === 'not_found') throw new CliError('not_found', `no task ${id}`, 'check the id; retention deletes finished tasks after their queue\'s retention period');
   const outcome = outcomes[status] ?? { message: status, exit: EXIT.internal };

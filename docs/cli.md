@@ -143,7 +143,7 @@ startup options, after the URL's own `options` (or `PGOPTIONS`), so it wins over
 `put_queue` refuses changes to per-key settings at REPEATABLE READ and SERIALIZABLE (25000).
 
 Reads need a role mapped to **observer** or **administrator**, but `tasks find`, which needs
-**producer** (below); `tasks cancel`, `tasks resume`, `schedules pause` and `schedules resume` need
+**producer** (below); `tasks cancel`, `tasks resume`, `tasks rerun`, `schedules pause` and `schedules resume` need
 **administrator** (contract, "Roles, privileges and audit (E20)"). Map a login role, as the
 engine's owner:
 
@@ -361,6 +361,23 @@ JSON: `{"task_id", "status": "cancelled"|"cancel_requested"|"already_finished"}`
 Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a fresh
 attempt budget. Exit 0 resumed, 7 not resumable (its state is shown), 6 not found. JSON:
 `{"task_id", "status": "resumed"|"not_resumable", "state"?}`.
+
+### `tasks rerun <task-id> [--reason <text>] [--on-behalf-of <who>]`
+
+Runs a finished task (succeeded, failed or cancelled) again as a new task, through the engine's
+`ripresa_v1.rerun` (contract, section 5, "Administration"), and prints the new task's id. The new
+task has what the original was asked to do: its queue, task, version, payload, headers (but the
+engine's own, a schedule occurrence's), priority, `max_attempts` and retry policy, per-attempt
+deadlines and concurrency key. It is ready now, a task of its own (no parent), without the
+original's idempotency key, which stays the original's, and without start or total deadlines,
+which were the original's times; it is admitted as any enqueue is, so a queue at its
+`max_outstanding` refuses it (exit 7) and a concurrency limit may hold it. Its handler runs again
+in full: rerun only what is safe to repeat (a charge, an email). The original is left as it was.
+Audited `rerun` on the new task, with the original's id (`rerun_of`), `--on-behalf-of` and
+`--reason`. An unfinished task is refused (exit 7, its state shown; a quarantined one resumes with
+`tasks resume`), and so is one that retention or `purge` deleted, its payload gone with it (exit
+6, as for an unknown id). JSON: `{"task_id", "status": "rerun"|"not_finished", "new_task_id"?,
+"state"?}`.
 
 ### `schedules [list] [--limit <n>] [--after <cursor>]`
 

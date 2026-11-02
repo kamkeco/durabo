@@ -160,6 +160,11 @@ export function toCliError(err: unknown, target?: Target, phase?: Phase): CliErr
   if (state === '25006') {
     return new CliError('connection', `the server${where} is read-only: ${text}`, 'connect to the primary, not a standby');
   }
+  // A queue's max_outstanding refused a new task (contract, "Flow control (E09)"): tasks rerun's.
+  if (state === 'RP001') {
+    return new CliError('refused', `the queue refused the new task${where}: ${text}`,
+      'the queue holds as many outstanding tasks as its max_outstanding allows: run the command again once some finish, or raise the limit (ripresa queues set <queue> max_outstanding=<n>)');
+  }
   if (state !== undefined && /^(08|53|57P0)/.test(state)) {
     return new CliError('connection', `PostgreSQL${where} is unavailable: ${text}`, 'check the server, then run the command again');
   }

@@ -27,7 +27,9 @@ test('usage errors: exit 2, saying what was expected', async ({ db, procs }) => 
   const id = randomUUID();
   const cases: Array<[string[], RegExp]> = [
     [['frobnicate'], /unknown command `frobnicate`/],
-    [['tasks'], /`ripresa tasks` needs a subcommand: tasks list, tasks show, tasks find, tasks cancel, tasks resume/],
+    [['tasks'], /`ripresa tasks` needs a subcommand: tasks list, tasks show, tasks find, tasks cancel, tasks resume, tasks rerun/],
+    [['tasks', 'rerun'], /`ripresa tasks rerun` needs <task-id>/],
+    [['tasks', 'rerun', 'not-a-uuid'], /task id "not-a-uuid" is not a UUID/],
     [['tasks', 'list', '--bogus'], /unknown flag --bogus for `ripresa tasks list`/],
     [['tasks', 'list', '-q'], /unknown option -q/],
     [['tasks', 'list', '--limit', 'ten'], /--limit must be an integer, not "ten"/],
@@ -209,7 +211,7 @@ test('with --json, a missing command is a usage error on stderr, and help is JSO
     });
   }
   const group = JSON.parse((await cli(procs, null, ['tasks', '--help', '--json'], { url: null })).stdout) as { commands: Array<{ command: string }> };
-  expect(group.commands.map((c) => c.command)).toEqual(['tasks list', 'tasks show', 'tasks find', 'tasks cancel', 'tasks resume']);
+  expect(group.commands.map((c) => c.command)).toEqual(['tasks list', 'tasks show', 'tasks find', 'tasks cancel', 'tasks resume', 'tasks rerun']);
 });
 
 test('a --url or RIPRESA_URL that isn\'t a postgres:// URL is refused before node-postgres reads it, and isn\'t shown: exit 2', async ({ db, procs }) => {

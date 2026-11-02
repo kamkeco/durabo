@@ -45,6 +45,8 @@ const MATRIX: Record<string, Role[]> = {
   'wake_release(text[],text[])': ['worker'],
   'wake_handover(text[])': ['worker'],
   'resume(uuid,jsonb)': ['administrator'],
+  // A finished task run again as a new one (CLI slice 6, item 10).
+  'rerun(uuid,jsonb)': ['administrator'],
   'purge(uuid[],text)': ['administrator'],
   'put_queue(text,jsonb)': ['administrator'],
   'configure_notifications(text,jsonb)': ['administrator'],
