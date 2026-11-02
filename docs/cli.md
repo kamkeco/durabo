@@ -369,6 +369,17 @@ Cancels at once, or for a running task requests it (the worker stops at its next
 cancels the task a lease later). Exit 0 cancelled or requested, 7 already finished, 6 not found.
 JSON: `{"task_id", "status": "cancelled"|"cancel_requested"|"already_finished"}`.
 
+**By filter** (CLI slice 6, item 12), `tasks cancel` and `tasks resume` without a task id take the
+filters of `tasks list` (`--queue`, `--state`, `--task`, `--parent`, `--worker`, `--error-type`,
+`--version`, `--enqueued-after`, `--enqueued-before`, at least one) and act on the tasks they
+select: a run lists up to 1,000 of them (in up to 20 pages, the order `tasks list` gives), then calls
+the engine once per task, each call audited with `--on-behalf-of` and `--reason`, prints each
+task's outcome and the counts, and prints `more: ...` with the cursor (`--after`) to go on from.
+`--dry-run` lists the tasks and acts on none. More than one task needs `--yes`: without it the run
+stops before any call (exit 2), saying how many match. Exit 0 once every task listed was called
+(each one's own outcome is shown: `already_finished`, `not_resumable`...), 6 when none matches.
+JSON: `{"action", "dry_run", "tasks": [{"task_id", "state", "status"?}], "counts", "next"}`.
+
 ### `tasks resume <task-id> [--reason <text>] [--on-behalf-of <who>]`
 
 Resumes a quarantined, failed or cancelled task: ready now, keeping its checkpoints, with a fresh

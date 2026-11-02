@@ -149,7 +149,8 @@ export function listFilters(ctx: Ctx, state: string | undefined): Record<string,
 
 /** The flags of `names` this invocation gave, as they would be typed again (a next page's command line). */
 export function givenFlags(ctx: Ctx, names: readonly string[]): string[] {
-  return names.flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${String(ctx.invocation.flags.get(f))}`] : []));
+  const word = (v: string): string => (/^[\w@%+=:,./-]+$/.test(v) ? v : `'${v.replaceAll("'", "'\\''")}'`);
+  return names.flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${word(String(ctx.invocation.flags.get(f)))}`] : []));
 }
 
 const ORDER = [
@@ -345,6 +346,93 @@ export const tasksShow: CommandSpec<Ctx> = {
   },
 };
 
+/** Bulk actions by filter (CLI slice 6, item 12): a run's bounds. */
+export const BULK_TASKS = 1_000;
+const BULK_PAGES = 20;
+const SELECT = ['queue', 'state', 'task', ...FILTER_FLAGS.map((f) => f.name)];
+
+const BULK_FLAGS: readonly FlagSpec[] = [
+  { name: 'queue', type: 'string', value: '<queue>', help: 'without a task id: the tasks of this queue' },
+  { name: 'state', type: 'string', value: '<state>', help: `without a task id: the tasks in this state (${STATES.join(', ')})` },
+  { name: 'task', type: 'string', value: '<name>', help: 'without a task id: the tasks of this name' },
+  ...FILTER_FLAGS,
+  { name: 'after', type: 'string', value: '<cursor>', help: 'without a task id: go on from the cursor the previous run printed' },
+  { name: 'dry-run', type: 'bool', help: 'without a task id: list the tasks it would act on, and act on none' },
+  { name: 'yes', type: 'bool', help: 'without a task id: act on every task selected, when more than one' },
+];
+
+const BULK_DETAILS = [
+  `Without a task id, the filters of \`ripresa tasks list\` select the tasks: it lists them as tasks list does, up to ${int(BULK_TASKS)} tasks`,
+  `(and ${BULK_PAGES} pages) a run, then calls the engine once per task, each call audited with --on-behalf-of and --reason, and`,
+  'prints the cursor to go on from. --dry-run lists them and acts on none; more than one task needs --yes (exit 2 otherwise,',
+  'before anything is done). Exit 0 once each was called (each task\'s outcome is shown), 6 when none matches.',
+].join('\n');
+
+/** A task id names the task alone: the filters select tasks only without one. */
+function noFilters(ctx: Ctx, action: string): void {
+  const given = [...SELECT, 'after', 'dry-run', 'yes'].filter((f) => ctx.invocation.flags.has(f));
+  if (given.length > 0) throw usage(`\`ripresa tasks ${action} <task-id>\` acts on that task alone, so --${given[0]} has nothing to select`, `drop the task id to act on the tasks the filters select: ripresa tasks ${action} --state ... --yes`);
+}
+
+/**
+ * tasks cancel|resume by filter (CLI slice 6, item 12): pages through list_tasks with the filters
+ * of tasks list, up to BULK_TASKS tasks and BULK_PAGES pages a run, then, unless --dry-run, calls
+ * cancel or resume once per task, each audited. More than one task needs --yes, refused before
+ * any call. The cursor printed goes on after the last task listed.
+ */
+async function bulk(ctx: Ctx, action: 'cancel' | 'resume'): Promise<number> {
+  if (!SELECT.some((f) => ctx.invocation.flags.has(f))) {
+    throw usage(`\`ripresa tasks ${action}\` needs a task id, or filters to select tasks (--queue, --state, --task, --parent, ...)`, `ripresa tasks ${action} <task-id>, or ripresa tasks ${action} --state <state> [filters] --dry-run`);
+  }
+  const state = ctx.str('state');
+  if (state !== undefined && !STATES.includes(state)) throw usage(`--state ${JSON.stringify(state)} is not a task state`, `states: ${STATES.join(', ')}`);
+  const filters = JSON.stringify(listFilters(ctx, state));
+  const db = await ctx.db();
+  const tasks: TaskItem[] = [];
+  let after: string | null = ctx.cursorJson(`tasks ${action}`);
+  let next: unknown = null;
+  for (let page = 0; page < BULK_PAGES && tasks.length < BULK_TASKS; page++) {
+    const p = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5, $6::jsonb) as page', [
+      ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, after, BULK_TASKS - tasks.length, filters,
+    ])).page;
+    tasks.push(...p.tasks);
+    next = p.next;
+    if (next === null) break;
+    after = JSON.stringify(next);
+  }
+  const cursor = next === null ? null : encodeCursor(next);
+  const more = cursor === null ? null : `ripresa tasks ${action} ${[...givenFlags(ctx, [...SELECT, 'reason', 'on-behalf-of']), ...(ctx.bool('dry-run') ? ['--dry-run'] : []), ...(ctx.bool('yes') ? ['--yes'] : []), `--after ${cursor}`].join(' ')}`;
+  if (tasks.length === 0 && cursor === null) throw new CliError('not_found', 'no tasks match', 'check the filters with `ripresa tasks list`, which takes the same ones');
+  const dryRun = ctx.bool('dry-run');
+  if (!dryRun && !ctx.bool('yes') && (tasks.length > 1 || (tasks.length === 1 && cursor !== null))) {
+    throw usage(`${int(tasks.length)}${cursor === null ? '' : '+'} tasks match, and \`ripresa tasks ${action}\` acts on more than one only with --yes: nothing was done`,
+      `list them with --dry-run, then run it again with --yes (each call is audited${ctx.str('reason') === undefined ? '; --reason says why' : ''})`);
+  }
+  const outcomes: Array<{ task_id: string; state: string; status: string }> = [];
+  if (!dryRun) {
+    const options = JSON.stringify(ctx.adminOptions());
+    for (const t of tasks) {
+      const { status } = await db.one<{ status: string }>(`select ripresa_v1.${action}($1, $2::jsonb) as status`, [t.task_id, options]);
+      outcomes.push({ task_id: t.task_id, state: t.state, status });
+    }
+  }
+  const counts: Record<string, number> = {};
+  for (const o of outcomes) counts[o.status] = (counts[o.status] ?? 0) + 1;
+  if (ctx.json) {
+    ctx.emit({ action, dry_run: dryRun, tasks: dryRun ? tasks.map((t) => ({ task_id: t.task_id, state: t.state })) : outcomes, counts, next: cursor });
+    return EXIT.ok;
+  }
+  if (dryRun) {
+    ctx.out(`would ${action} ${int(tasks.length)} task(s)${cursor === null ? '' : ' (more match beyond this run)'}:`);
+    for (const t of tasks) ctx.out(`  ${t.task_id}  ${t.queue}  ${t.task}@${t.version}  ${t.state}`);
+  } else {
+    for (const o of outcomes) ctx.out(`task ${o.task_id}: ${o.status} (was ${o.state})`);
+    ctx.out(`${action}: ${Object.entries(counts).map(([s, n]) => `${int(n)} ${s}`).join(', ') || 'none'}`);
+  }
+  if (more !== null) ctx.out(`more: ${more}`);
+  return EXIT.ok;
+}
+
 const CANCEL: Record<string, { readonly message: string; readonly exit: number }> = {
   cancelled: { message: 'cancelled', exit: EXIT.ok },
   cancel_requested: { message: 'running: cancellation requested; its worker stops it at its next renewal, or tick cancels it a lease from now', exit: EXIT.ok },
@@ -353,11 +441,16 @@ const CANCEL: Record<string, { readonly message: string; readonly exit: number }
 
 export const tasksCancel: CommandSpec<Ctx> = {
   path: ['tasks', 'cancel'],
-  summary: 'cancel a task: at once, or for a running one at its next renewal (audited)',
-  args: [{ name: 'task-id', help: 'the task\'s id' }],
-  flags: ADMIN_FLAGS,
-  details: 'Needs the administrator role. Exit 0 cancelled or requested, 7 already finished, 6 no such task.',
+  summary: 'cancel a task, or the tasks a filter selects: at once, or for a running one at its next renewal (audited)',
+  args: [{ name: 'task-id', help: 'the task\'s id; without it, the filters select the tasks', optional: true }],
+  flags: [...ADMIN_FLAGS, ...BULK_FLAGS],
+  details: [
+    'Needs the administrator role. Exit 0 cancelled or requested, 7 already finished, 6 no such task.',
+    BULK_DETAILS,
+  ].join('\n'),
   async run(ctx) {
+    if (ctx.args.length === 0) return bulk(ctx, 'cancel');
+    noFilters(ctx, 'cancel');
     const id = ctx.uuid(0);
     const db = await ctx.db();
     const { status } = await db.one<{ status: string }>('select ripresa_v1.cancel($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
@@ -372,11 +465,16 @@ const RESUME: Record<string, { readonly message: string; readonly exit: number }
 
 export const tasksResume: CommandSpec<Ctx> = {
   path: ['tasks', 'resume'],
-  summary: 'resume a quarantined, failed or cancelled task, keeping its checkpoints (audited)',
-  args: [{ name: 'task-id', help: 'the task\'s id' }],
-  flags: ADMIN_FLAGS,
-  details: 'Needs the administrator role. Exit 0 resumed, 7 not resumable (its state is shown), 6 no such task.',
+  summary: 'resume a quarantined, failed or cancelled task, or the tasks a filter selects, keeping their checkpoints (audited)',
+  args: [{ name: 'task-id', help: 'the task\'s id; without it, the filters select the tasks', optional: true }],
+  flags: [...ADMIN_FLAGS, ...BULK_FLAGS],
+  details: [
+    'Needs the administrator role. Exit 0 resumed, 7 not resumable (its state is shown), 6 no such task.',
+    BULK_DETAILS,
+  ].join('\n'),
   async run(ctx) {
+    if (ctx.args.length === 0) return bulk(ctx, 'resume');
+    noFilters(ctx, 'resume');
     const id = ctx.uuid(0);
     const db = await ctx.db();
     const { status } = await db.one<{ status: string }>('select ripresa_v1.resume($1, $2::jsonb) as status', [id, JSON.stringify(ctx.adminOptions())]);
