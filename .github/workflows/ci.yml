@@ -116,6 +116,17 @@ jobs:
         if: hashFiles('sdk/python/pyproject.toml') != ''
         with:
           python-version: '3.13'
+      # tests/cli's TLS tests start their own PostgreSQL with TLS, and with CI set fail without
+      # initdb and pg_ctl (e2e/tests/cli/tls-server.ts): the cli job's step (CLI slice 6, item 14).
+      - name: Provide initdb and pg_ctl for the TLS tests
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ] || [ ! -x /usr/lib/postgresql/16/bin/pg_ctl ]; then
+            sudo mkdir -p /etc/postgresql-common/createcluster.d
+            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ripresa-e2e.conf >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends postgresql-16
+          fi
+          echo "RIPRESA_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
       - name: Run the e2e suite
         run: scripts/e2e.sh
       - name: Keep the test output
@@ -176,6 +187,16 @@ jobs:
         if: hashFiles('sdk/python/pyproject.toml') != ''
         with:
           python-version: '3.13'
+      # As in the e2e job: the TLS tests' own server (CLI slice 6, item 14).
+      - name: Provide initdb and pg_ctl for the TLS tests
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ] || [ ! -x /usr/lib/postgresql/16/bin/pg_ctl ]; then
+            sudo mkdir -p /etc/postgresql-common/createcluster.d
+            echo 'create_main_cluster = false' | sudo tee /etc/postgresql-common/createcluster.d/ripresa-e2e.conf >/dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends postgresql-16
+          fi
+          echo "RIPRESA_E2E_PG_BIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
       - name: Run the e2e suite through PgBouncer
         run: scripts/e2e.sh
       - name: Show the PgBouncer log
