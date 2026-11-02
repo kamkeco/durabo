@@ -103,7 +103,7 @@ from (values
   -- The CLI and the web UI (E19, 930-940): keyset pages, bounded counts and doctor's reads, for
   -- the operators who watch (observer) and act (administrator).
   ('observer,administrator', 'task_counts(text,integer)'),
-  ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer)'),
+  ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer,jsonb)'),
   ('observer,administrator', 'task_detail(uuid)'),
   -- The lookup by idempotency key is the application's read (CLI Astra review 3, B5): it confirms a
   -- guessed business key and names its task, which only a producer's enqueue already admits

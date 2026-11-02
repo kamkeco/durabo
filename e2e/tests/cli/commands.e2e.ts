@@ -268,7 +268,7 @@ test('migrate installs into an empty database, lists what it would run with --dr
     expect((await cli(procs, null, ['status'], { url })).code).toBe(0);
 
     // A partial install is refused, with a fix, dry run or not.
-    await s.query('drop function ripresa_v1.list_tasks(text, text, text, jsonb, integer)');
+    await s.query('drop function ripresa_v1.list_tasks(text, text, text, jsonb, integer, jsonb)');
     for (const args of [['migrate'], ['migrate', '--dry-run']]) {
       const refused = await cli(procs, null, args, { url });
       expect({ code: refused.code, stack: stackTraceIn(refused.stderr) }).toEqual({ code: 4, stack: null });
@@ -290,7 +290,7 @@ test('help: the commands, a group\'s, and one command\'s flags and exit codes', 
   expect({ code: group.code, lines: group.stdout.split('\n').filter((l) => /^ {2}tasks /.test(l)).length }).toEqual({ code: 0, lines: 6 });
   const one = await cli(procs, null, ['tasks', 'list', '--help'], { url: null });
   expect(one.code).toBe(0);
-  expect(one.stdout).toMatch(/^usage: ripresa tasks list \[--queue <queue>\] \[--state <state>\] \[--task <name>\] \[--limit <n>\] \[--after <cursor>\]/);
+  expect(one.stdout).toMatch(/^usage: ripresa tasks list \[--queue <queue>\] \[--state <state>\] \[--task <name>\] \[--parent <task-id>\] \[--worker <worker-id>\] \[--error-type <type>\] \[--version <n>\] \[--enqueued-after <time>\] \[--enqueued-before <time>\] \[--limit <n>\] \[--after <cursor>\]/);
   expect(one.stdout).toContain('Order: without --state, newest first');
   const bare = await cli(procs, null, [], { url: null });
   expect({ code: bare.code, usage: bare.stdout.startsWith('usage: ripresa <command>') }).toEqual({ code: 2, usage: true });

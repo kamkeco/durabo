@@ -34,6 +34,13 @@ const CALLS = [
   "select ripresa_v1.find_tasks_by_key('nothing', null, null)",
   'select ripresa_v1.worker_health(3600000, 3600000, 100)',
   "select ripresa_v1.list_tasks(null, null, 'nothing', null, 1000)",
+  // Item 11's filters (CLI slice 6): row checks within the budget, the running set capped.
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"error_type": "nothing"}')`,
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"worker": "00000000-0000-4000-8000-000000000999"}')`,
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"version": 9}')`,
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"parent": "00000000-0000-4000-8000-000000000999"}')`,
+  `select ripresa_v1.list_tasks('b1', 'succeeded', null, null, 1000, '{"enqueued_after": "2000-01-01T00:00:00Z"}')`,
+  `select ripresa_v1.list_tasks(null, 'ready', null, null, 1000, '{"enqueued_before": "2000-01-01T00:00:00Z"}')`,
   'select ripresa_v1.list_schedules(null, 1000)',
 ];
 

@@ -37,6 +37,13 @@ test('usage errors: exit 2, saying what was expected', async ({ db, procs }) => 
     [['tasks', 'list', '--state', 'stuck'], /--state "stuck" is not a task state/],
     [['tasks', 'list', '--after', 'not a cursor!'], /--after "not a cursor!" is not a cursor from `ripresa tasks list`/],
     [['tasks', 'list', '--queue', 'bad queue'], /queue: must match/],
+    // Item 11's filters (CLI slice 6).
+    [['tasks', 'list', '--parent', 'nope'], /--parent "nope" is not a task id \(a UUID\)/],
+    [['tasks', 'list', '--worker', 'nope'], /--worker "nope" is not a worker id \(a UUID\)/],
+    [['tasks', 'list', '--worker', id, '--state', 'failed'], /--worker lists running tasks only, and --state is failed/],
+    [['tasks', 'list', '--version', '0'], /--version must be an integer from 1 to 2147483647/],
+    [['tasks', 'list', '--error-type', ''], /--error-type must be 1 to 255 bytes/],
+    [['tasks', 'list', '--enqueued-before', '2026-11-01'], /--enqueued-before "2026-11-01" is not an ISO 8601 time with Z or an offset/],
     [['tasks', 'show'], /`ripresa tasks show` needs <task-id>/],
     [['tasks', 'show', 'not-a-uuid'], /task id "not-a-uuid" is not a UUID/],
     [['tasks', 'show', id, 'extra'], /unexpected argument "extra"/],
@@ -207,7 +214,7 @@ test('with --json, a missing command is a usage error on stderr, and help is JSO
   for (const argv of [['help', 'tasks', 'list', '--json'], ['tasks', 'list', '--help', '--json']]) {
     const one = await cli(procs, null, argv, { url: null });
     expect({ code: one.code, doc: JSON.parse(one.stdout) }, argv.join(' ')).toMatchObject({
-      code: 0, doc: { command: { command: 'tasks list', usage: expect.stringMatching(/^ripresa tasks list /), flags: [{ name: 'queue' }, { name: 'state' }, { name: 'task' }, { name: 'limit' }, { name: 'after' }] } },
+      code: 0, doc: { command: { command: 'tasks list', usage: expect.stringMatching(/^ripresa tasks list /), flags: ['queue', 'state', 'task', 'parent', 'worker', 'error-type', 'version', 'enqueued-after', 'enqueued-before', 'limit', 'after'].map((name) => ({ name })) } },
     });
   }
   const group = JSON.parse((await cli(procs, null, ['tasks', '--help', '--json'], { url: null })).stdout) as { commands: Array<{ command: string }> };

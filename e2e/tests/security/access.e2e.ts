@@ -78,7 +78,7 @@ const MATRIX: Record<string, Role[]> = {
   // E19 (the CLI and the web UI): pages, bounded counts and doctor's reads are for the operators
   // who watch and act; doctor's own privilege check is for every role that connects.
   'task_counts(text,integer)': ['observer', 'administrator'],
-  'list_tasks(text,text,text,jsonb,integer)': ['observer', 'administrator'],
+  'list_tasks(text,text,text,jsonb,integer,jsonb)': ['observer', 'administrator'],
   'task_detail(uuid)': ['observer', 'administrator'],
   // A guessed key's task is the application's to learn, as its enqueue already lets it (CLI Astra review 3, B5).
   'find_tasks_by_key(text,text,text)': ['producer'],

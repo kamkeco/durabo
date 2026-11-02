@@ -79,11 +79,11 @@ test('the connecting role against the role map: unmapped, drifted, producer only
     });
     expect(statuses(nobody.by)).toMatchObject({ engine: 'skip', tick: 'skip', quarantine: 'skip' });
 
-    await db.query(`revoke execute on function ripresa_v1.list_tasks(text, text, text, jsonb, integer) from "${roles.drift}"`);
+    await db.query(`revoke execute on function ripresa_v1.list_tasks(text, text, text, jsonb, integer, jsonb) from "${roles.drift}"`);
     const drift = await doctor(procs, urls.drift as string);
     expect(drift.by.privileges).toMatchObject({
       status: 'problem', summary: `role ${roles.drift} lacks 1 function(s) its Ripresa roles give it`,
-      details: ['mapped to: observer', 'observer: ripresa_v1.list_tasks(text,text,text,jsonb,integer)'],
+      details: ['mapped to: observer', 'observer: ripresa_v1.list_tasks(text,text,text,jsonb,integer,jsonb)'],
       fix: expect.stringContaining("configure_grants('{}')"),
     });
 

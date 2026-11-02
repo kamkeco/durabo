@@ -171,3 +171,9 @@ function pg_current_xact_id   the id of the session's top-level transaction, ass
 function pg_stat_get_xact_tuples_inserted this transaction's count of rows inserted into a relation, subtransactions included
 function pg_stat_get_xact_tuples_updated  this transaction's count of rows updated in a relation, subtransactions included
 function pg_stat_get_xact_tuples_deleted  this transaction's count of rows deleted from a relation, subtransactions included
+
+# The CLI's reads (E19, CLI slice 6, item 11): an enqueue-time bound as a UUIDv7 id bound
+# (931_reads_task_pages.sql's cli_uuid_at), and list_tasks' filters in its cursor's listing.
+function lpad                 pads text on the left to a length (cli_uuid_at: twelve hex digits of milliseconds)
+function to_hex               an integer's hexadecimal text (cli_uuid_at: the milliseconds of a UUIDv7 prefix)
+function jsonb_strip_nulls    a JSON object without its null members (list_tasks: only the filters given go in the cursor)

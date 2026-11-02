@@ -107,20 +107,69 @@ const ADMIN_FLAGS: readonly FlagSpec[] = [
   { name: 'on-behalf-of', type: 'string', value: '<who>', help: 'who asked, for the audit log (default: RIPRESA_ON_BEHALF_OF, else the OS user)' },
 ];
 
+/** The filters of list_tasks' p_filters (CLI slice 6, item 11), shared with the bulk actions. */
+export const FILTER_FLAGS: readonly FlagSpec[] = [
+  { name: 'parent', type: 'string', value: '<task-id>', help: 'only the tasks this task spawned (its children), newest first' },
+  { name: 'worker', type: 'string', value: '<worker-id>', help: 'only the running tasks this worker holds (running tasks only)' },
+  { name: 'error-type', type: 'string', value: '<type>', help: 'only tasks whose error has this type (failed and quarantined ones carry one)' },
+  { name: 'version', type: 'int', value: '<n>', help: 'only this handler version' },
+  { name: 'enqueued-after', type: 'string', value: '<time>', help: 'only tasks enqueued at or after this time (ISO 8601 with Z or an offset; to the millisecond)' },
+  { name: 'enqueued-before', type: 'string', value: '<time>', help: 'only tasks enqueued before this time (ISO 8601 with Z or an offset)' },
+];
+
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}(:\d{2}(\.\d{1,9})?)?([Zz]|[+-]\d{2}(:?\d{2})?)$/;
+const UUID_TEXT = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** list_tasks' p_filters from the filter flags, each checked as the engine checks it, by its flag's name. */
+export function listFilters(ctx: Ctx, state: string | undefined): Record<string, string | number> {
+  const filters: Record<string, string | number> = {};
+  for (const [flag, member] of [['parent', 'parent'], ['worker', 'worker']] as const) {
+    const v = ctx.str(flag);
+    if (v === undefined) continue;
+    if (!UUID_TEXT.test(v)) throw usage(`--${flag} ${JSON.stringify(v)} is not ${flag === 'parent' ? 'a task' : 'a worker'} id (a UUID)`);
+    filters[member] = v.toLowerCase();
+  }
+  if (filters.worker !== undefined && state !== undefined && state !== 'running') {
+    throw usage(`--worker lists running tasks only, and --state is ${state}`, 'drop --state, or give --state running');
+  }
+  const error = ctx.str('error-type');
+  if (error !== undefined) {
+    if (error === '' || Buffer.byteLength(error) > 255) throw usage('--error-type must be 1 to 255 bytes');
+    filters.error_type = error;
+  }
+  if (ctx.invocation.flags.has('version')) filters.version = ctx.int('version', 1, 2147483647, 1);
+  for (const [flag, member] of [['enqueued-after', 'enqueued_after'], ['enqueued-before', 'enqueued_before']] as const) {
+    const v = ctx.str(flag);
+    if (v === undefined) continue;
+    if (!ISO_TIME.test(v) || Number.isNaN(Date.parse(v.replace(' ', 'T')))) throw usage(`--${flag} ${JSON.stringify(v)} is not an ISO 8601 time with Z or an offset`, 'for example 2026-11-01T09:00:00Z');
+    filters[member] = v;
+  }
+  return filters;
+}
+
+/** The flags of `names` this invocation gave, as they would be typed again (a next page's command line). */
+export function givenFlags(ctx: Ctx, names: readonly string[]): string[] {
+  return names.flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${String(ctx.invocation.flags.get(f))}`] : []));
+}
+
 const ORDER = [
   'Order: without --state, newest first (ids are UUIDv7); ready tasks in claim order; running ones by id;',
   'succeeded ones by queue descending, most recently finished first; any other state by queue descending, newest first.',
   'A page reads at most 10,000 index entries: a filter the index can\'t apply (a --task without a --queue,',
   'a --queue without a --state...) can end a page early with a cursor to go on from.',
+  'With --parent, a task\'s children newest first; with --worker, the running set by id. --version is an index',
+  'condition on ready tasks with --queue and --task, the enqueue-time range one on every listing by id (ids are',
+  'UUIDv7), and --error-type is checked row by row. The cursor carries the filters: go on with the same ones.',
 ].join('\n');
 
 export const tasksList: CommandSpec<Ctx> = {
   path: ['tasks', 'list'],
-  summary: 'a page of tasks, filtered by queue, state and task name',
+  summary: 'a page of tasks, filtered by queue, state, task name, parent, worker, error type, version and enqueue time',
   flags: [
     { name: 'queue', type: 'string', value: '<queue>', help: 'only this queue' },
     { name: 'state', type: 'string', value: '<state>', help: `only this state: ${STATES.join(', ')}` },
     { name: 'task', type: 'string', value: '<name>', help: 'only tasks of this name' },
+    ...FILTER_FLAGS,
     { name: 'limit', type: 'int', value: '<n>', help: 'tasks per page, 1 to 1000 (default 50)' },
     { name: 'after', type: 'string', value: '<cursor>', help: 'the next page, from the cursor the previous page printed' },
   ],
@@ -128,9 +177,10 @@ export const tasksList: CommandSpec<Ctx> = {
   async run(ctx) {
     const state = ctx.str('state');
     if (state !== undefined && !STATES.includes(state)) throw usage(`--state ${JSON.stringify(state)} is not a task state`, `states: ${STATES.join(', ')}`);
+    const filters = listFilters(ctx, state);
     const db = await ctx.db();
-    const page = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5) as page', [
-      ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50),
+    const page = (await db.one<{ page: TaskPage }>('select ripresa_v1.list_tasks($1, $2, $3, $4::jsonb, $5, $6::jsonb) as page', [
+      ctx.str('queue') ?? null, state ?? null, ctx.str('task') ?? null, ctx.cursorJson('tasks list'), ctx.int('limit', 1, 1000, 50), JSON.stringify(filters),
     ])).page;
     const next = page.next === null ? null : encodeCursor(page.next);
     if (ctx.json) return ctx.emit({ tasks: page.tasks, next, scanned: page.scanned, capped: page.capped });
@@ -149,9 +199,8 @@ export const tasksList: CommandSpec<Ctx> = {
       ctx.out(next === null ? 'no tasks match' : 'no matching tasks in the entries this page read');
     }
     if (next !== null) {
-      const filters = ['queue', 'state', 'task', 'limit'].flatMap((f) => (ctx.invocation.flags.has(f) ? [`--${f} ${String(ctx.invocation.flags.get(f))}`] : []));
       if (page.capped) ctx.out(`(this page read ${int(page.scanned)} index entries, its bound, and stopped early)`);
-      ctx.out(`more: ripresa tasks list ${[...filters, `--after ${next}`].join(' ')}`);
+      ctx.out(`more: ripresa tasks list ${[...givenFlags(ctx, ['queue', 'state', 'task', ...FILTER_FLAGS.map((f) => f.name), 'limit']), `--after ${next}`].join(' ')}`);
     }
   },
 };

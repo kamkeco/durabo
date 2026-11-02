@@ -53,6 +53,23 @@ test('every read function reaches growing tables by index and reads a bounded nu
     const page = (await s.query<{ page: { next: unknown } }>(`${first} as page`)).rows[0]?.page;
     if (page?.next) calls.push(`select ripresa_v1.list_tasks(${lit(queue)}, ${lit(state)}, ${lit(task)}, ${lit(JSON.stringify(page.next))}::jsonb, 20)`);
   }
+  // Item 11's filters (CLI slice 6), each on its first page and after its cursor: the parent's
+  // children and the id range by index, the worker within the running set, the version on
+  // tasks_ready's prefix with a queue and a task, enqueued_after bounding finished_at with a queue.
+  const since = '2000-01-01T00:00:00Z';
+  const filtered: Array<[string | null, string | null, string | null, Record<string, unknown>]> = [
+    [null, null, null, { parent: some?.id }], [null, 'running', null, { worker: WORKER_ID }], [null, null, null, { worker: WORKER_ID }],
+    [null, 'failed', null, { error_type: 'Boom' }], ['q1', 'ready', 'b', { version: 2 }], [null, null, null, { version: 2 }],
+    [null, null, null, { enqueued_after: since, enqueued_before: '2100-01-01T00:00:00Z' }], ['q1', 'succeeded', null, { enqueued_after: since }],
+    ['q2', 'scheduled', null, { enqueued_after: since }], [null, 'running', null, { enqueued_after: since }],
+  ];
+  for (const [queue, state, task, filters] of filtered) {
+    const args = `${lit(queue)}, ${lit(state)}, ${lit(task)}`;
+    const first = `select ripresa_v1.list_tasks(${args}, null, 20, ${lit(JSON.stringify(filters))}::jsonb)`;
+    calls.push(first);
+    const page = (await s.query<{ page: { next: unknown } }>(`${first} as page`)).rows[0]?.page;
+    if (page?.next) calls.push(`select ripresa_v1.list_tasks(${args}, ${lit(JSON.stringify(page.next))}::jsonb, 20, ${lit(JSON.stringify(filters))}::jsonb)`);
+  }
   calls.push(
     'select * from ripresa_v1.task_counts(null, 10000)',
     "select * from ripresa_v1.task_counts('q1', 1000)",

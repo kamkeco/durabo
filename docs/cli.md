@@ -288,14 +288,27 @@ JSON: `{"workers": [{"worker_id", "queues", "capabilities", "sdk", "host", "pid"
 "running_capped", "live_ms"}`: with `running_capped`, the running set has more tasks than the call
 reads, and each `running` is a lower bound (`3+`).
 
-### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--limit <n>] [--after <cursor>]`
+### `tasks list [--queue <q>] [--state <s>] [--task <name>] [--parent <task-id>] [--worker <worker-id>] [--error-type <type>] [--version <n>] [--enqueued-after <time>] [--enqueued-before <time>] [--limit <n>] [--after <cursor>]`
 
 A page of tasks, 50 by default (at most 1,000). Without `--state`, newest first (ids are UUIDv7);
 ready tasks in claim order (queue, task, version, claim rank); running ones by id; succeeded ones by
 queue descending (z to a), most recently finished first; any other state by queue descending,
 newest first. With a state, the
 queue is an index condition; `--task` is one for ready tasks of a queue; any other filter is checked
-row by row within the page's bound. JSON: `{"tasks": [{"task_id", "queue", "task", "state",
+row by row within the page's bound.
+
+The other filters (CLI slice 6, item 11): `--parent` lists a task's children (the tasks it
+spawned), newest first, through the index on `(parent_id, id)`; `--worker` lists the running tasks a
+worker holds, from the running set by id, so a running set larger than a page's bound ends the page
+early (capped) with a cursor; `--version` is an index condition on ready tasks with `--queue` and
+`--task`; `--enqueued-after` (inclusive) and `--enqueued-before` (exclusive) take ISO 8601 times with
+`Z` or an offset and are an id range, to the millisecond, since ids are UUIDv7: an index condition on
+every listing by id (no state, running, a parent's children, the other states with a queue), and for
+finished tasks of a queue `--enqueued-after` also bounds `finished_at`, since no task finishes before
+it was enqueued; `--error-type` is checked row by row (failed and quarantined tasks carry one).
+Each page's cursor carries its filters: a page goes on only with the same ones (exit 2 otherwise).
+
+JSON: `{"tasks": [{"task_id", "queue", "task", "state",
 "version", "priority", "run_at", "enqueued_at", "started_at", "finished_at", "epoch", "failures",
 "max_attempts", "cancel_requested", "parent_id", "error_type"}], "next", "scanned", "capped"}`.
 
