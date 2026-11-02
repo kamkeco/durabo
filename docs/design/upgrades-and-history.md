@@ -880,23 +880,35 @@ What to do:
 
 ## Concurrency protocols to model
 
-Each can lose or duplicate work if built carelessly. They are stated here precisely enough to
-model in TLA+ before the build (not written this round), with the broken variant each model must
-catch.
+Each can lose or duplicate work if built carelessly. P1 to P3 are modelled in TLA+, each with the
+broken variants TLC must catch: [`specs/TaskMove.tla`](../../specs/TaskMove.tla) for P1 and P3,
+[`specs/BucketRetire.tla`](../../specs/BucketRetire.tla) for P2 (`scripts/check-tla.sh --module
+TaskMove`, `--module BucketRetire`; what each models and leaves out is in
+[specs/README.md](../../specs/README.md)). P4 is the machinery's.
 
 ### P1. A final transition moves a task while others look it up
 
 Variables: per task, its row's place (`active`, `finished(b)`, gone) and its history rows' places.
 
 - **Finish(T)**, one transaction under T's row lock (`FOR UPDATE` of its active row, taken first, so
-  the transaction holds an xid before anything below): set the final state and `expire_at` on the
-  active row (E06's and E07's triggers fire as today); look T's bucket up in
-  `ripresa.history_buckets`: the bucket holding `expire_at` while it is `open`, else the first open
-  bucket after it, with `expire_at` raised to its start (P2), else the overflow table; insert T into
-  `finished(b)`; move T's history rows within the transition's bound (insert into `b`'s history,
-  delete from the live table; the rest is marked pending, P3); set the transaction-local marker
-  `ripresa.moving` to T's id, delete T from `ripresa.tasks`, clear the marker; commit. The lookup
-  never relies on the insert's error, and needs no exception block.
+  the transaction holds an xid before anything below):
+  1. set the final state, `expire_at` and E18's provenance (`entered_by`, `entered_at`) on the
+     active row in one `UPDATE`, so E06's, E07's and E18's triggers fire as today and E18 counts
+     the transition once (observability.md 2.1, its handoff checklist);
+  2. under REPEATABLE READ or SERIALIZABLE, read the bucket signal (P2, step 2): `40001` when a
+     closing or a retiring committed after the transaction's snapshot;
+  3. look T's bucket up in `ripresa.history_buckets`: the bucket holding `expire_at` while it is
+     `open`, else the first open bucket after it, with `expire_at` raised to its start, else the
+     overflow table (only when the clock jumped past every bucket `tick` created ahead); never by
+     the insert's error, and with no exception block;
+  4. insert T into `finished(b)`, and set its reservation's bucket to `b` (C);
+  5. move T's history rows, oldest first, while the rows moved total at most 1 MiB and 500 rows
+     (each row's stored size is recorded when it is written, as the value profile already
+     measures it; review F6), inserting into `b`'s history tables and deleting from the live ones;
+     mark the rest pending (P3);
+  6. set the transaction-local marker `ripresa.moving` to T's id, delete T from `ripresa.tasks`,
+     clear the marker; commit. E18 doesn't count the delete of a final task, so the move is one
+     transition.
 - **The retention guard** (`tasks_retention_guard`, BEFORE DELETE on `ripresa.tasks`, which skips
   any delete `retention_keeps` says to keep) lets a delete through when the marker names its row:
   the final transition's delete is a move, not a removal. Without it, a child finishing while its
@@ -916,54 +928,99 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   and finds it first (the lease-owned calls, `send`, a child's resolution of its parent), so no
   orphan can be written, and retention deletes history explicitly, as 430's job already does before
   the task row.
-- **Resume(T)**, the reverse: one statement takes T's row lock in `finished(b)`; later statements,
-  which see every batch job 72 committed while Resume waited for that lock (P3), read what to move
-  back and move T and its history to the live tables under the marker. It also moves T's finished
-  children out of a bucket being retired (P2), recording its xid there as keep-moves do.
-- **Read(T)** (`task`, `checkpoints`, `wait_results`, the OI-15 recorded-response lookup): one
-  statement, so one snapshot, over both places, or several statements of a `STABLE` function, which
-  share the caller's snapshot.
+- **Resume(T)**, the reverse: one statement takes T's row lock in `finished(b)`, waiting while a
+  batch of job 72 holds it; later statements, which see every batch committed during that wait
+  (P3), read what to move back and move T and its history to the live tables under the marker.
+  First it records itself in `b`'s row as a move out of `b` (`moved_mark`, P2 step 3), by an update
+  that requires `b` not retiring; when `b` is retiring the update finds nothing and Resume answers
+  `not_found`, as for a task retention deleted. T's row goes back into `ripresa.tasks` with its
+  final state, an insert E18's trigger skips because the marker names it (a move, not a creation:
+  an item for E18's handoff checklist), and the ordinary resume update then sets `ready` with
+  `entered_by = 'resume'`, the one transition counted. T's children stay where they are: one in a
+  retiring bucket goes with it, as an expired child of a finished parent may today.
+- **Read(T)** (`task`, `checkpoints`, `wait_results`, `result`, children's outcomes, the OI-15
+  recorded-response lookup): one statement, so one snapshot, over both places, active first and
+  the partitions newest first; or several statements of a `STABLE` function, which share the
+  caller's snapshot. Under REPEATABLE READ or SERIALIZABLE it reads the bucket signal first (P2,
+  step 5). Reads under a lease (a worker's replay of its running task, every lease-owned call)
+  read only the live tables: the task can't finish while its lease holds, so they never touch a
+  partition (review F7).
 - **LeaseCall(T)** (every lease-owned call, `send`, `cancel`): locks T's active row; when it finds
   none, answers from the finished row (`lease_lost`, `finished`, `already_finished`) in the same
-  statement, or retries its lookup once when both miss.
+  statement; when both miss, T moved between the two lookups, which Finish, Resume and Finish again
+  can do more than once, so it looks again until a lookup completes without having waited on a
+  row lock (review F13).
 
-Invariants: T is in exactly one place at every snapshot from its enqueue until its partition's
-detach; a Read returns T exactly once if it exists at the Read's snapshot; every history row of T
-is in exactly one place at every snapshot; history is never split between a resumed task's live
-tables and a finished partition. Broken variants: a Read in two statements with fresh snapshots
-(READ COMMITTED, `VOLATILE`), active first: Finish then Resume between them makes T vanish; a guard
-that skips the move's delete; the cascading keys kept.
+Invariants: T is in exactly one place until its partition goes (`OnePlace`); a Read returns T
+exactly once, or not at all once its bucket is gone (`ReadOnce`); every history row is in exactly
+one place (`HistoryOnce`); a live task's history is all in the live tables, so a resumed task
+replays with every checkpoint (`NoSplit`); nothing of a task is left in the live tables when its
+bucket goes (`NoOrphan`, P3).
+
+**Modelled:** `specs/TaskMove.tla`, one task with a history row that fits the transition's bound
+and one that doesn't, a parent that waits or doesn't, Finish twice and Resume once, job 72's
+batch, a reader, and the bucket's retirement collapsed to a step (58 states). TLC catches every
+broken variant: a Read in two statements with fresh snapshots, active first (`TwoReads` →
+`ReadOnce`: a Resume between them makes T vanish); a guard that skips the move's delete
+(`GuardSkips` → `OnePlace`: a kept child in both places, review F4); the cascading keys kept
+(`Cascade` → `HistoryOnce`: the delete takes the pending checkpoint, review F4); Resume reading
+what to move back in the statement that waited for the lock (`ResumeOneStatement` → `NoSplit`:
+the batch committed during the wait stays behind, the review's item 4); job 72 without the row
+lock (`NoLock72` → `NoSplit`); a bucket retired with history pending (`RetirePending` →
+`NoOrphan`). Its five witnesses are reached: a Resume that waited for a batch, a batch that moved,
+a task finished again after a resume, a retirement, a kept task's move through the guard.
 
 ### P2. Retiring a partition while tasks in it may still be needed
 
 A bucket `b` (one partition per table: tasks, attempts, checkpoints, wait results, messages, and a
-row of `ripresa.history_buckets`) goes `open` → `closing` → `sealed` → `retiring` → `detached` →
-dropped. Two waits make it safe, both "nothing of this database older than a mark is left": no
-backend (autovacuum workers aside) whose `backend_xmin` is at or before the mark, and for sealing
-also none whose `backend_xid` is older and no older prepared transaction (`pg_stat_activity` after
-`pg_stat_clear_snapshot()`, `pg_prepared_xacts`). Every role can read those columns; `xact_start`
-and `state` are hidden from all but `pg_read_all_stats`, so the owner can't rely on them. It is
-`CREATE INDEX CONCURRENTLY`'s wait for older snapshots, which `DETACH ... CONCURRENTLY` doesn't do:
-it waits only for transactions holding a lock on the partitioned table.
+row of `ripresa.history_buckets` with an id of its own, never reused: a range needed again after a
+clock jump gets a new bucket) goes `open` → `closing` → `sealed` → `retiring` → detached →
+dropped. Its two waits are `ripresa.xact_barrier` (docs/design/versioning.md, section 2.6; built
+on ws/e11-engine), used as specified, and P2 meets the caller's contract: each mark is an xid
+assigned no earlier than its change's own, the barrier runs once that change has committed, every
+writer the seal waits for has its REPEATABLE READ and SERIALIZABLE path closed, the detach's
+readers can't escape on an imported snapshot, and every result is fenced to its generation.
+`DETACH ... CONCURRENTLY` alone doesn't wait for older snapshots, only for transactions holding a
+lock on the partitioned table (review F1).
 
-1. **Closing.** `tick`, once `now ≥ b.hi`, marks `b` closing; from that commit a final
-   transition's lookup (P1) passes over `b`.
-2. **Sealing.** A pass of `tick` (or of the maintainer) whose transaction holds no xid yet reads
-   `b` as closing and records a new xid of its own as `b`'s seal mark (`pg_current_xact_id()`,
-   assigned after that read); `b` is sealed once nothing older than the mark is left, xids
-   included. A transition that chose `b` read it as open, before the closing committed: under READ
-   COMMITTED it already held its xid (it locks T first), so that xid is older than the mark; under
-   REPEATABLE READ or SERIALIZABLE its snapshot predates the closing, so its `backend_xmin` stays at
-   or before the mark until it ends. Either way sealing waits for it to commit or roll back, and
-   nothing chooses `b` afterwards. Sealing by the clock alone doesn't hold: with `retention_ms` 0
-   (allowed), or shorter than a transaction's age (an E08 step finishes inside the application's
-   transaction), a transition that fixed `expire_at` before `b.hi` can still be open after it, and
-   then commits into `b` after the keep scan (lost, when kept) or fails with `23514` once the
-   detach has begun (review F2). [`protocols.py`](../../research/e17/protocols.py), cases B and B2:
-   sealing waited for an open transition and for a REPEATABLE READ one whose snapshot predated the
-   closing (on xids alone it would have sealed under it), and the keep scan then found both; case
-   E: with `b`'s detach pending, the review's insert still fails with `23514` and the looked-up one
-   lands in the next bucket.
+1. **Closing.** `tick`, once `now ≥ b.hi`, marks `b` closing in one transaction that also locks
+   the ack row `ripresa.bucket_ack`, takes `nextval('ripresa.bucket_signal')` (a sequence, `CACHE
+   1`) and writes it there, and records its own xid as `b`'s `close_mark`. From that commit a final
+   transition's lookup (P1, step 3) passes over `b`. A closing is never undone.
+2. **Sealing:** `xact_barrier(close_mark)`, with `p_xids`: no other backend of the database with a
+   `backend_xmin` at or before the mark, read one backend at a time; then a new xid as the horizon;
+   then no backend's xid older than it, then no prepared transaction's. `b` is sealed when it
+   passes, and nothing that chose `b` is left:
+   - a READ COMMITTED transition looked `b` up at a snapshot taken before the closing committed,
+     inside a call whose own snapshot is older still, so the call's `backend_xmin` is at or before
+     the mark until the call ends; the xid it took at T's row lock, before the lookup, is then
+     below the horizon until its transaction ends, prepared or not (an E08 step's transaction
+     outlives its call);
+   - a REPEATABLE READ or SERIALIZABLE transition holding its own snapshot keeps its xmin at or
+     before the mark until it ends or prepares, and once prepared its xid, taken before, is below
+     the horizon;
+   - one whose snapshot was imported (`SET TRANSACTION SNAPSHOT`) after the barrier read its
+     backend is what the barrier doesn't cover (section 2.6's guarantee 3). So every final
+     transition at those levels reads the **bucket signal** right after T's row lock assigns its
+     xid: it compares `coalesce(pg_sequence_last_value('ripresa.bucket_signal'), 0)` with
+     `ripresa.bucket_ack` as its snapshot reads it, and raises `40001` when they differ, before it
+     looks up or writes. If its xid is below the horizon, step 4 waits for it. If above, the xid
+     came after the horizon, so after the closing's `nextval` and commit, and the sequence it reads
+     is at least the closing's value while its snapshot, older than the closing, reads an older ack
+     (section 2.6's "Why it is enough", the closing in the drain's place). READ COMMITTED
+     transitions read neither, so workers' calls pay nothing; the costs at the other two levels
+     are the drain signal's (section 2.6, round 4), on another sequence. `tick` catches the ack up
+     after a closing that rolled back, as it does `drain_ack`. Section 2.6's other two ways were
+     weighed: a share lock on `b`'s row at every final transition writes a tuple lock and makes
+     MultiXacts on the busiest row, and refusing the levels would refuse E08's transactional steps.
+
+   Sealing by the clock alone doesn't hold: with `retention_ms` 0 (allowed), or shorter than a
+   transaction's age, a transition that fixed `expire_at` before `b.hi` can still be open after it,
+   and commits into `b` after the keep scan (lost when kept) or fails with `23514` once the detach
+   has begun (review F2; [`protocols.py`](../../research/e17/protocols.py) cases B, B2 and E). Nor
+   does sealing against the mark alone, round 2's first text: a REPEATABLE READ transition that
+   takes its xid after the mark and prepares has no xmin and no xid older than the mark (E11's
+   `XidAtMarkRR`).
 3. **Keep-moves.** `tick`, once `b` is sealed and none of its tasks has history pending (P3), moves
    out of `b` every task the keep rule may need, now or later: its parent isn't final (whether or
    not it recorded the task, because `continue_as_new` deletes the records), it has children, or
@@ -971,40 +1028,93 @@ it waits only for transactions holding a lock on the partitioned table.
    looks only in `ripresa.tasks`, where L2 keeps neither finished children nor a finished parent:
    the parent's active row (locked `FOR SHARE SKIP LOCKED` as today; a held row keeps), children in
    `ripresa.tasks` or any `finished(b)` by `parent_id`, the finished row's cascade flag. A kept task
-   moves once, to the newest bucket that exists, under its row lock: its task row and history, its
-   idempotency reservation's bucket (C), the guard passed with the marker (P1), and the move's xid
-   recorded in `b`'s row (`moved_xid`, the greatest). Then `tick` marks `b` retiring.
-4. **Detach.** The owner's loop, once nothing older than `moved_xid` is left (snapshots only):
-   `DETACH PARTITION ... CONCURRENTLY` of `b`'s **task** table first, then of each history table;
-   `tick` then drops each detached table. An interrupted detach is finished as a migration's
-   `nontx` cleanup (`detach_pending`, then `FINALIZE`). The wait is for a reader whose snapshot
-   predates a keep-move: a REPEATABLE READ or SERIALIZABLE transaction (an application reading
-   `task(id)` in its own transaction, an E08 step) that touches the history tables only after the
-   detach plans without `b` and can't see the moved copy, inserted after its snapshot, so it finds
-   a kept task nowhere (review F1; `protocols.py` case A: the detach wasn't due while the reader
-   was open, and the reader found T exactly once, in `b`).
+   moves once, to the newest bucket that exists, under its row lock: its task row, its history in
+   batches of at most 8 MiB (each a short transaction under the finished row's lock, job 72's
+   shape), its idempotency reservation's bucket (C), the guard passed with the marker (P1). Every
+   move out of `b`, a keep-move or a Resume, records its xid in `b`'s row (`moved_mark =
+   greatest(moved_mark, pg_current_xact_id())`) by an update that requires `b` not retiring, so a
+   mover holds `b`'s row lock until it commits.
+4. **Retiring.** `tick` marks `b` retiring in one statement that locks `b`'s row `FOR UPDATE SKIP
+   LOCKED` (a mover still holds it: the next tick tries again), finds no task the keep rule needs
+   and none pending, and advances the bucket signal as the closing does. That commit freezes
+   `moved_mark`, the detach's mark: from then on nothing moves into or out of `b`.
+5. **Detach.** The owner's maintainer hands out `DETACH PARTITION ... CONCURRENTLY` of `b`'s
+   **task** table first, then of each history table, once `xact_barrier(moved_mark, p_xids =>
+   false)` (the snapshot step alone) has passed for the frozen mark: every snapshot a backend took
+   itself before the last move out of `b` is gone. With nothing moved out of `b` there is nothing
+   to wait for. The wait is for a reader whose snapshot predates a move: a statement or transaction
+   that reaches the partitioned tables only after the detach plans without `b` and can't see the
+   moved copy, inserted after its snapshot, so it finds the task nowhere (review F1;
+   `protocols.py` case A). A READ COMMITTED reader's statement snapshot is covered by the barrier;
+   a REPEATABLE READ or SERIALIZABLE reader of finished tasks reads the bucket signal first (P1),
+   which the retiring advanced, so one on an imported snapshot older than the retiring gets
+   `40001`. `tick` drops each detached table. An interrupted detach is derived from the catalog
+   (`pg_inherits.inhdetachpending`: `DETACH ... FINALIZE`), so it is idempotent by construction
+   (review F3).
+
+**Every result belongs to its bucket's generation** (section 2.6, round 3's B4). A call reads `b`'s
+row once, without a lock (a lock would assign its xid before the barrier's snapshot step): its id,
+state and mark. It writes what it computed by compare-and-set on the id and that mark (`update
+ripresa.history_buckets set seal_horizon = $h where id = $b and close_mark = $m and seal_horizon is
+null`, then `state = 'sealed' ... and state = 'closing'`). A detach is handed out only for a passed
+barrier whose mark equals the `moved_mark` the retiring froze, read again in a later statement: a
+result for an older mark (a barrier begun while keep-moves were still recording theirs) is dropped,
+and the barrier starts again. A compare-and-set that finds nothing reads the row again: if another
+call wrote first for the same mark, its result stands; otherwise the call drops its own. Marks are
+written once and ids are never reused, so no call settles a newer generation.
+
+**Where the barriers run.** `xact_barrier` takes its horizon in a READ COMMITTED transaction
+holding no xid. `tick`'s jobs write, so its sealing call comes first in `tick`, before the jobs, and
+only when the tick's transaction holds no xid and runs at READ COMMITTED (an SDK's autocommit
+`tick`); otherwise the next tick does it, and the report says why. A call that waits records its
+horizon (that write's xid is the horizon) and the next resumes at step 4 with `p_horizon`, which
+needs neither. The maintainer's `maintenance_next()`, called in autocommit, runs both barriers. A
+long transaction anywhere in the cluster keeps a seal waiting, since a snapshot's xmin is
+cluster-wide: conservative, as for E11's drains (accepted for 1.0, STATUS), and the status function
+(B) names what it waits for from `waiting_for`.
 
 The deletion takes effect when the task table's first detach transaction commits: from then on a
-new snapshot doesn't see `b`'s tasks, so a resume or a lookup answers `not_found` as for a task
-retention deleted, and the detach's second phase waits for every transaction holding the table
-(a resume that started before). Invariants: no task the keep rule needs at that commit is in `b`;
-no task is visible without its history (hence task table first: a resumed task replaying with
-missing checkpoints would run its steps again); a Read finds a kept task exactly once, however old
-its snapshot; no final transition fails, or commits into a bucket after its keep scan; a
-reservation never names a bucket other than its task's, so a key is never freed while its task
-exists. Broken variants: sealing by the clock alone; sealing on xids alone; a detach that doesn't
-wait for older snapshots; a keep-move that leaves the reservation behind; a guard that skips a
-keep-move's delete; history tables detached first; the keep check on the current rule only (not
-"parent not final"), with a `continue_as_new` of the parent between the check and the detach.
+new snapshot doesn't see `b`'s tasks, so a lookup answers `not_found` as for a task retention
+deleted, and the detach's second phase waits for every transaction holding the table. History
+tables go after the task table, so no task is visible without its history. Invariants: a fresh read
+finds a kept task exactly once, never lost with `b` and never in two places (`FreshReadOnce`); a
+read finds it exactly once, however old its snapshot (`ReadOnce`); no final transition fails for
+want of its partition (`NoTransitionFails`); a reservation names its task's bucket
+(`ReservationFollowsTask`), so a key is never freed while its task exists (`KeyHeld`); `b` goes
+(`EventuallyDetached`).
+
+**Modelled:** `specs/BucketRetire.tla`, with `xact_barrier` modelled as `specs/VersionDrain.tla`
+models it: one kept task whose final transition runs at READ COMMITTED, REPEATABLE READ, or
+REPEATABLE READ on an imported snapshot, may prepare, and reads the clock when its transaction
+starts; a reader by id at the same three levels; an exporter; `tick`'s closing, seal, keep-move and
+retiring; the maintainer's barrier, begun at any time after sealing, and the detach's two
+transactions (1,910,167 states; `BucketRetireLive`, 48,392, checks `EventuallyDetached`). TLC
+catches every broken variant: sealing by the clock alone (`ClockSeal`, review F2), every wait
+against the closing's mark with no horizon and no signal (`XidAtMark`), the barrier without the
+transitions' signal (`NoWriterSignal`), and a guard that skips the keep-move's delete
+(`GuardSkips`, review F4) violate `FreshReadOnce`; readers without the signal (`NoReaderSignal`), a
+detach that doesn't wait for older snapshots (`NoWait`, review F1) and a detach on an older mark's
+result (`NoFence`) violate `ReadOnce`; a keep-move that leaves the reservation behind (`LeaveKey`,
+review F5) violates `KeyHeld`. Its eight witnesses are reached (a seal waiting for a transition in
+`b`, a transition routed past a closed `b`, the signal refusing a transition and a reader, a seal
+waiting for a prepared transition, an old-snapshot reader finding the kept task, a result the fence
+dropped, a kept task's bucket detached). Not modelled: history rows and Resume (TaskMove), several
+tasks, the history tables' detach, the ack's catch-up.
 
 ### P3. History that moves after the final transition
 
-A task whose history exceeds the batch bound finishes with `history_pending`; `tick`'s history job
-moves its rows in batches, each under the finished task's row lock (`FOR UPDATE SKIP LOCKED`),
-inserting into `b` and deleting from the live tables in one transaction, and clears the flag with
-the last. Readers read both places (P1); Resume takes the same row lock and moves back what was
-moved. Invariants: every history row is in exactly one place at every snapshot; a partition is
-never retired while one of its tasks is pending (P2 step 1 checks).
+A task whose history exceeds the transition's bound (1 MiB or 500 rows) finishes with
+`history_pending`; `tick`'s history job (job 72, at READ COMMITTED only, skipped otherwise) moves its
+rows oldest first in batches of at most 8 MiB, each under the finished task's row lock (`FOR UPDATE
+SKIP LOCKED`), inserting into `b` and deleting from the live tables in one short transaction, and
+clears the flag with the last; its statements probe rows by key from `unnest()`, as section 8's
+rule (g) requires of every `tick` job. A 1 GiB history moves in about 128 batches, none writing more
+than a few milliseconds of WAL. Readers read both places (P1); Resume takes the same row lock in a
+statement of its own and reads what to move back in a later one. A bucket is never retired while
+one of its tasks is pending (P2, step 4): with no foreign keys left, the task's live rows would be
+orphaned when its bucket goes. Invariants, modelled with P1 in `specs/TaskMove.tla`: every history
+row is in exactly one place (`HistoryOnce`), never split from a resumed task (`NoSplit`), never left
+behind (`NoOrphan`); variants `NoLock72`, `ResumeOneStatement` and `RetirePending`.
 
 ### P4. The migration loop
 
