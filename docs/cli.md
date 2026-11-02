@@ -439,6 +439,19 @@ Exit 0 migrated or nothing to run, 3 the connection failed or was lost, 4 a data
 `CREATE` on the schemas granted to another role: revoke it, as `configure_grants('{}')` does), 6 the
 migration lock is held, 7 a step failed, 130 or 143 SIGINT or SIGTERM.
 
+**When the engine refuses a step or the bundle** (CLI slice 6, item 9), the error shows the
+engine's message, then a fix of its own, never the owner advice a role that isn't the owner gets:
+a report refused (42501) because an object in the schemas belongs to another role (give it to the
+owner or drop it, then run again; a step that gave it away is a broken release), or because the
+step wrote the cluster's roles, memberships, role settings, tablespaces, parameter privileges or
+databases (an event trigger of the database's, to disable for the migration, or a broken release;
+nothing of the step committed); `track_counts` off at `migrate_begin` (55000: turn it back on where
+it was turned off) or turned off by the step itself (a broken release); a nontx
+`REINDEX ... CONCURRENTLY` refused at load (22023, exit 4: rebuild an index as two steps instead);
+and, from E17's machinery round 7, a session at REPEATABLE READ or SERIALIZABLE (25000: a step's
+`SET`, or a pooler that drops the CLI's startup options, which ask for READ COMMITTED). Each but
+the bundle's exits 7.
+
 **Every exit cleans up.** `migrate` runs the loop on a session it opens for the run, in autocommit,
 and closes it on every exit: success, a stop, an error before or during a step, a failed dry run,
 the lock's deadline, a lock taken in part. Those exits close an idle session, which the server

@@ -8,7 +8,7 @@
 import type pg from 'pg';
 import { sqlstate } from 'ripresa/admin';
 
-import { CliError, type Target, toCliError } from './errors.ts';
+import { CliError, type ErrorKind, type Target, toCliError } from './errors.ts';
 
 export type Kind = 'tx' | 'batch' | 'check' | 'nontx';
 export type Phase = 'run' | 'cleanup';
@@ -100,6 +100,52 @@ function lost(error: unknown, target: Target): CliError {
   return mapped.kind === 'connection' ? new CliError('connection', mapped.message, RESUMES) : mapped;
 }
 
+const REPLACE = 'its release is broken and needs one whose migration replaces this one (docs/cli.md, migrate)';
+
+/**
+ * E17's refusals that need advice of their own (CLI slice 6, item 9; contract, "Upgrades and
+ * history (E17)", "Errors the calls raise"), known by SQLSTATE and the engine's message, which the
+ * error shows as it is. Each comes from the owner's own session, so none gets the advice call 1's
+ * 42501 gives a role that isn't the owner. 25000 and the 42501 of "the cluster's roles, role
+ * settings, ..." are E17's round 7, as its contract text has them.
+ */
+function refusal(code: string, message: string): { kind: ErrorKind; fix: string } | undefined {
+  if (code === '42501' && /belong to another role than their owner/.test(message)) {
+    return {
+      kind: 'refused',
+      fix: `a report makes every privilege in Ripresa's schemas exactly what the role map says, which it can't while an object there belongs to another role, so nothing of the step committed: give each object the message names to the owner (ALTER ... OWNER TO) or drop it, then ${RESUMES}; if the step itself gave one away, ${REPLACE}`,
+    };
+  }
+  if (code === '42501' && /migration step changed (role memberships|the cluster's roles)/.test(message)) {
+    return {
+      kind: 'refused',
+      fix: `nothing of the step committed: a release never writes the cluster's roles, memberships, role settings, tablespaces, parameter privileges or databases, which are the operator's. If an event trigger or a function of this database wrote them during the step (select evtname, evtevent, evtfoid::regproc from pg_event_trigger), disable it for the migration, then ${RESUMES}; otherwise ${REPLACE}`,
+    };
+  }
+  if (code === '55000' && /track_counts was turned off in the step's transaction/.test(message)) {
+    return { kind: 'refused', fix: `the step's statement turned track_counts off in its own transaction, so its report couldn't tell what the step wrote, and nothing of it committed: a release's step never does that, so ${REPLACE}` };
+  }
+  if (code === '55000' && /track_counts is off/.test(message)) {
+    return {
+      kind: 'refused',
+      fix: `the engine tells from a step's transaction's counts of rows written whether the step wrote the cluster's roles or memberships, so it runs no step while track_counts is off for this session: turn it back on (its default) where it was turned off (postgresql.conf or ALTER SYSTEM, ALTER DATABASE or ALTER ROLE ... SET, -c track_counts=off in PGOPTIONS or the URL's options), then run \`ripresa migrate\` again; nothing of the step ran`,
+    };
+  }
+  if (code === '22023' && /a REINDEX \.\.\. CONCURRENTLY rebuilds indexes that exist/.test(message)) {
+    return {
+      kind: 'schema',
+      fix: 'format 1 allows a REINDEX ... CONCURRENTLY only as a nontx step\'s cleanup: as a statement, its postcondition holds before it runs, so the step would be recorded done without running. Rebuild an index as two nontx steps instead, CREATE INDEX CONCURRENTLY of a new one and DROP INDEX CONCURRENTLY of the old; a release\'s bundle never has one, so run the bundle this CLI carries (unset RIPRESA_BUNDLE)',
+    };
+  }
+  if (code === '25000' && /migration loop runs at READ COMMITTED/.test(message)) {
+    return {
+      kind: 'refused',
+      fix: `the loop runs at READ COMMITTED, which the CLI asks for when it connects (-c default_transaction_isolation=read\\ committed), so something made this session's transactions REPEATABLE READ or SERIALIZABLE: a step's statement (SET default_transaction_isolation, SET SESSION CHARACTERISTICS), which a release never runs, or a pooler or proxy that drops the CLI's startup options in front of a server whose default is another level. Connected to PostgreSQL itself, ${RESUMES}`,
+    };
+  }
+  return undefined;
+}
+
 /**
  * A call of the loop outside a step failed: stop, naming the call, the SQLSTATE and the message
  * (contract, "The loop", call 6), with the exit code of what the engine said.
@@ -108,6 +154,9 @@ function callFailed(name: string, error: unknown, target: Target): CliError {
   const code = sqlstate(error);
   if (code === undefined) return lost(error, target);
   const message = `${name} failed at ${target.description}: ${code}: ${(error as Error).message}`;
+  // E17's refusals with advice of their own come first: a report's 42501 never gets the owner's.
+  const known = refusal(code, (error as Error).message);
+  if (known !== undefined) return new CliError(known.kind, known.kind === 'schema' ? `the engine refused the bundle: ${message}` : message, known.fix);
   if (code === '42501') {
     return /\bCREATE\b/.test((error as Error).message)
       ? new CliError('permission', message, 'revoke CREATE on the ripresa and ripresa_v1 schemas from every role but the owner (`select * from ripresa_v1.configure_grants(\'{}\')` does), then run migrate again')
@@ -442,10 +491,12 @@ export async function runLoop(client: pg.Client, target: Target, o: LoopOptions)
         throw callFailed(`migrate_failed (reporting migration ${row.version} step ${row.step}, ${row.kind}, ${row.phase}: ${message})`, failure, target);
       }
       const stopped = `migration ${row.version} step ${row.step} (${row.kind}, ${row.phase}) failed at ${target.description}: ${message}`;
-      if (!RETRYABLE.has(code)) {
-        throw new CliError('refused', stopped,
-          `fix what the message names (the step's data or the objects it needs), then ${RESUMES}; a migration that can never complete here needs a release that replaces it (docs/cli.md, migrate)`);
-      }
+        if (!RETRYABLE.has(code)) {
+          // A refusal with advice of its own (a report's 42501, track_counts' 55000, ...), else the step's own failure.
+          const known = refusal(code, (error as Error).message);
+          throw new CliError(known?.kind ?? 'refused', stopped, known?.fix
+            ?? `fix what the message names (the step's data or the objects it needs), then ${RESUMES}; a migration that can never complete here needs a release that replaces it (docs/cli.md, migrate)`);
+        }
       failures += 1;
       if (failures >= maxFailures) {
         throw new CliError('refused', `${stopped}, after ${failures} failed attempts in a row, so the run stops`,
