@@ -152,6 +152,62 @@ export async function failClaimsOn(db: TestDb, queue: string): Promise<void> {
   );
 }
 
+const COMMIT_GATE = 20261103;
+
+export interface CommitGate {
+  /** Waits until the step's COMMIT is in flight, held at the gate; its backend's pid. */
+  inFlight(): Promise<number>;
+  /** Waits until another backend waits on that COMMIT's locks (the SDK's probe, on the task's row). */
+  waitedOnBy(pid: number): Promise<void>;
+  /** Lets the COMMIT go on: it then runs the trigger's `end` and commits or fails. */
+  open(): Promise<void>;
+}
+
+/**
+ * Holds a transactional step's COMMIT in flight until the test opens the gate: the in-doubt tests
+ * (review 6's R6-4, review 7's F3, PYA-B1's probe), whose handler, tx_in_doubt, runs its step on a
+ * connection named tx-in-doubt through the test's proxy. A deferred constraint trigger on
+ * public.tx_ledger (which must exist) waits at COMMIT for an advisory lock the test's own session
+ * holds, then runs `end`. `inFlight` matches that backend running COMMIT and waiting on that lock,
+ * which only the step's COMMIT does. Matching on the statement's text alone raced (Python round 14):
+ * the SDK's own check of the application's connection (hello, engine_database) ends with a COMMIT of
+ * its own, so the cut could land before the step's COMMIT was sent, and a trigger that only slept
+ * could also let the COMMIT answer before a slow poll saw it. A cut made after `inFlight` lands on
+ * the step's COMMIT, sent and unanswered, every time.
+ */
+export async function commitGate(db: TestDb, end = 'return null;'): Promise<CommitGate> {
+  const gate = await db.session(); // the fixture closes it at teardown, so a failed test frees the COMMIT
+  await gate.query('select pg_advisory_lock($1::bigint)', [COMMIT_GATE]);
+  await db.query(`create function public.tx_slow_commit() returns trigger language plpgsql as $$ begin perform pg_advisory_xact_lock(${COMMIT_GATE}::bigint); ${end} end $$`);
+  await db.query('create constraint trigger tx_slow_commit after insert on public.tx_ledger deferrable initially deferred for each row execute function public.tx_slow_commit()');
+  return {
+    inFlight: () =>
+      waitUntil(
+        async () =>
+          (
+            await db.query<{ pid: number }>(
+              `select pid from pg_stat_activity
+                where datname = current_database() and application_name = 'tx-in-doubt' and state = 'active'
+                  and query = 'COMMIT' and wait_event_type = 'Lock' and wait_event = 'advisory'`,
+            )
+          )[0]?.pid,
+        "the step's COMMIT in flight, held at the gate",
+        { timeoutMs: 20_000, intervalMs: 20 },
+      ),
+    waitedOnBy: async (pid) => {
+      await waitUntil(
+        async () => ((await db.query('select 1 from pg_stat_activity where $1::int = any(pg_blocking_pids(pid))', [pid])).length > 0 ? true : undefined),
+        `a backend waiting on the COMMIT's (pid ${pid}) locks`,
+        { timeoutMs: 20_000, intervalMs: 20 },
+      );
+    },
+    open: async () => {
+      await gate.query('select pg_advisory_unlock($1::bigint)', [COMMIT_GATE]);
+    },
+  };
+}
+
+
 export async function dbNow(db: TestDb): Promise<Date> {
   return (await db.one<{ now: Date }>('select clock_timestamp() as now')).now;
 }

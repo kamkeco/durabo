@@ -7,8 +7,7 @@
 import type { TestDb } from '../../fixtures/index.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import { uniqueApplicationName } from '../../support/sessions.ts';
-import { waitUntil } from '../../support/wait.ts';
-import { enqueue, taskState } from './support.ts';
+import { commitGate, enqueue, taskState } from './support.ts';
 
 // A row of public.hello_refuse refuses every connection's hello, or, with an application name, only
 // that of the connections named so.
@@ -139,22 +138,19 @@ test.describe('python sdk: hello refused on one connection of the worker alone',
   test('a transaction pool\'s, for the probe after a COMMIT whose answer is lost: the attempt ends recording nothing, and the worker stops', { timeout: 60_000 }, async ({ db, network, python }) => {
     const pool = uniqueApplicationName('py-hello-tx');
     await refuse(db, pool); // wrapHello made public.tx_ledger
-    await db.query('create function public.tx_slow_commit() returns trigger language plpgsql as $$ begin perform pg_sleep(1.5); return null; end $$');
-    await db.query('create constraint trigger tx_slow_commit after insert on public.tx_ledger deferrable initially deferred for each row execute function public.tx_slow_commit()');
+    const gate = await commitGate(db); // the step's COMMIT stays in flight until the test opens the gate
     const proxy = await network.proxy();
     const worker = await python.spawn('worker.py', ['--queues', 'tx', '--lease', '10', '--concurrency', '2', '--poll', '0.1', '--transactions-name', pool], { name: 'worker' });
     const id = await enqueue(db, 'tx', 'tx_in_doubt', { url: proxy.url });
-    await waitUntil(
-      async () => ((await db.query("select 1 from pg_stat_activity where application_name = 'tx-in-doubt' and state = 'active' and query = 'COMMIT'")).length > 0 ? true : undefined),
-      'the step\'s COMMIT in flight',
-      { timeoutMs: 20_000, intervalMs: 10 },
-    );
-    proxy.reset();
+    await gate.inFlight();
+    proxy.reset(); // at the step's COMMIT itself, sent and unanswered: its answer is lost
     proxy.pass();
     const status = await worker.waitForExit({ timeoutMs: 30_000 });
     expect(status.code, worker.output()).not.toBe(0);
     expect(worker.output()).toMatch(new RegExp(`${STOPS.source} \\(a transaction pool's connection\\)`));
     expect(worker.output()).toMatch(new RegExp(`task ${id}: the COMMIT of transactional step 'debit' failed with no answer, and so did the call that asks whether it committed \\(ProtocolMismatch`));
+    expect(worker.output()).not.toMatch(new RegExp(`task ${id}.*(succeeded|failed on attempt|transactional step 'debit' (committed|did not commit))`));
     expect(await taskState(db, id)).toBe('running'); // abandoned: nothing recorded, the lease runs out
+    await gate.open();
   });
 });
