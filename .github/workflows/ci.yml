@@ -106,6 +106,16 @@ jobs:
         env:
           CONTAINER: ${{ job.services.postgres.id }}
         run: .github/scripts/tune-postgres.sh "$CONTAINER"
+      # One server of the matrix gets a streaming hot standby (E11): drain_status' 25006 and the
+      # export on a standby run against it, and skip visibly on the others.
+      - name: Start a hot standby of PostgreSQL ${{ matrix.postgres }}
+        if: matrix.postgres == '17'
+        env:
+          CONTAINER: ${{ job.services.postgres.id }}
+          IMAGE: postgres:${{ matrix.postgres }}-alpine
+        run: |
+          url=$(.github/scripts/start-standby.sh "$CONTAINER" "$IMAGE" 5433)
+          echo "RIPRESA_E2E_STANDBY_URL=$url" >>"$GITHUB_ENV"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
