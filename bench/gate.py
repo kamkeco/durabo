@@ -10,9 +10,13 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   claim_buffers_growth           that over the same on S: 1.0 is constant cost
   claim_locked10_buffers         buffers of a claim on L past 10 heads another transaction holds
   claim_p50_ratio                claim p50 on L over p50 on S, measured interleaved
+  claim_park_buffers             buffers of a claim that meets a ready task in a queue whose one slot is
+                                 taken (E09) and parks it: a transition into held (review B1)
   complete_buffers               buffers of one complete of a claimed task, in a queue that exists
   enqueue_buffers                buffers of one enqueue into a queue that exists
   enqueue_delayed_buffers        buffers of one enqueue with delay_ms: a scheduled task
+  enqueue_held_buffers           buffers of one enqueue that flow control holds, since its queue's one
+                                 slot is taken (E09): a held task (review B1)
   enqueue_new_queue_buffers      buffers of the first enqueue under a new queue name: it also creates
                                  the queue and assigns its wake shard
   enqueue_many_buffers_per_task  buffers of enqueue_many(100), per task
@@ -70,9 +74,11 @@ GATES = {
     "claim_buffers_growth": (True, 1.5),
     "claim_locked10_buffers": (True, None),
     "claim_p50_ratio": (False, 1.5),
+    "claim_park_buffers": (True, None),
     "complete_buffers": (True, None),
     "enqueue_buffers": (True, None),
     "enqueue_delayed_buffers": (True, None),
+    "enqueue_held_buffers": (True, None),
     "enqueue_new_queue_buffers": (True, None),
     "enqueue_many_buffers_per_task": (True, None),
     "heartbeat_buffers": (True, None),
@@ -102,6 +108,18 @@ def claim_p50_ratio(conn_s, conn_l, reps: int = 300) -> float:
 
 def tick_buffers(conn) -> float:
     return call_buffers(conn, "select * from ripresa_v1.tick(null, 100)", None, rollback=False)
+
+
+def expect_states(conn, queue: str, query: str, params, expected: dict) -> None:
+    """Runs one call in a transaction that's rolled back and checks the states it leaves the queue's
+    tasks in, so that a number measures the path it's named after."""
+    with conn.transaction(force_rollback=True):
+        conn.execute(query, params).fetchall()
+        rows = conn.execute(
+            "select state::text, count(*)::int from ripresa.tasks where queue = %s group by state", (queue,)
+        ).fetchall()
+    if dict(rows) != expected:
+        raise RuntimeError(f"{query} left {queue}'s tasks {dict(rows)}, not {expected}")
 
 
 def burst_setup(conn) -> None:
@@ -265,6 +283,23 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
         s, "select * from ripresa_v1.sleep(%s, %s, %s, 0, 'nap', null, 3600000)", claimed
     )
     s.execute(claims.COMPLETE, claimed)
+    # Flow control (E09) holding work (review B1): a queue whose one slot a claimed task takes, with a
+    # ready task beside it. An enqueue there is held, and a claim parks the ready task: each is a
+    # transition into held, which the CLI's tasks_listed (E19) and E11's tasks_versions each index.
+    # Each measured call rolls back, so both meet the same state every time; the queue is emptied after.
+    s.execute("select ripresa_v1.put_queue('limited', '{\"max_running\": 1}')")
+    claim_one = "select task_id, epoch, lease_token from ripresa_v1.claim(%s, %s, %s::jsonb, %s, %s)"
+    limited = (claims.WORKER, "limited", claims.CAPS, 1, 600000)
+    held_enqueue = "select * from ripresa_v1.enqueue('limited', 'job', '{}')"
+    s.execute(held_enqueue)
+    s.execute(held_enqueue)
+    taken = s.execute(claim_one, limited).fetchone()
+    expect_states(s, "limited", held_enqueue, None, {"running": 1, "ready": 1, "held": 1})
+    expect_states(s, "limited", claims.CLAIM, limited, {"running": 1, "held": 1})
+    numbers["enqueue_held_buffers"] = call_buffers(s, held_enqueue, None)
+    numbers["claim_park_buffers"] = call_buffers(s, claims.CLAIM, limited)
+    s.execute(claims.COMPLETE, taken)
+    s.execute(claims.COMPLETE, s.execute(claim_one, limited).fetchone())
     extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
 
     numbers["recovery_overshoot_ms"] = recovery_overshoot(s, url_s)

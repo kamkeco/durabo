@@ -1,6 +1,6 @@
 {
   "postgres_major": 17,
-  "engine_sql_hash": "21c97614dc78fc03",
+  "engine_sql_hash": "afac80d928188f34",
   "measured_on": "Apple M2, PostgreSQL 17.11 (Homebrew)",
   "numbers": {
     "claim_buffers": 49,
@@ -16,6 +16,8 @@
     "tick_promote_buffers_per_task": 14.6376,
     "complete_buffers": 49,
     "sleep_buffers": 50,
+    "enqueue_held_buffers": 21,
+    "claim_park_buffers": 31,
     "burst_fresh_keys_ratio": 1.0
   }
 }
