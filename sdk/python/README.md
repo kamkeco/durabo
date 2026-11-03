@@ -382,7 +382,9 @@ listener_dsn=None, reconcile_schedules=True)`:
   decoded), the worker checks that at least half of the lease is left, measured from before the
   claim or the last renew was sent. A claim whose reply came late (another worker may have taken
   the task over meanwhile), or a sync handler that waited long in the thread pool's queue, is
-  dropped without running and released, which the engine refuses if the lease is already gone.
+  dropped without running. It isn't released: its lease runs out and `tick` recovers the task, so
+  the next attempt can't start while the dropped one's lease still holds (contract, section 6,
+  item 5).
 - **No outcome while the attempt's code can still act.** The worker tracks the user code of each
   attempt: the handler, the step bodies it runs on their own (for a timeout), `ctx.race`'s tasks,
   and, through the task factory and default executor it installs on its loop, every task the

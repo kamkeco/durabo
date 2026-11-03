@@ -1131,9 +1131,8 @@ class Worker:
                 run.claimed.epoch,
                 flow,
             )
-            if run.dropped and await self._finish_call(run, RELEASE, ()) == "ok":
-                run.outcome = "released"
-                log(logging.INFO, "task %s: released, its lease still held: another worker can start it at once", tid)
+            # A late claim dropped unrun (Run.admit) isn't released either: its lease runs out and
+            # tick recovers the task (core contract, section 6, item 5; PY-4).
         elif isinstance(flow, Quarantined):
             # Decided by a durable call; recorded here, once none of the attempt's code runs (PYA-B4).
             run.outcome = "quarantined"

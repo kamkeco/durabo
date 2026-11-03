@@ -167,7 +167,6 @@ class Run:
         # Once the attempt is ending: the pieces of its code that may go on (the line of the piece
         # ending it), and what the durable calls of the others raise.
         self.ending: tuple[frozenset[Work], ControlFlow] | None = None
-        self.dropped = False  # admit() refused to start the handler
         # The database's time at the claim: from the claim itself once the engine returns it,
         # until then the lease's expiry less the lease this worker asked for.
         expires = claimed.lease_expires_at
@@ -288,11 +287,12 @@ class Run:
         """Right before user code first runs: raises unless the attempt may act and at least half
         the lease is left, measured from before the claim (or the last renew) was sent. A claim
         whose reply came late, or a sync handler that waited long in the executor's queue, runs
-        nothing: another worker may have taken the task over already. Safe from any thread."""
+        nothing: another worker may have taken the task over already. Nor is it released: its lease
+        runs out and ``tick`` recovers the task (core contract, section 6, item 5; PY-4). Safe from
+        any thread."""
         left = self.lease.left()
         if self.halt is None and left < self.lease.lease_s / 2:
             self.lease.mark("deadline")
-            self.dropped = True
             exc = LeaseLost(
                 f"task {self.task_id}: {max(left, 0.0):.2f} s of its {self.lease.lease_s:g} s lease were left when"
                 " its handler was to start, less than half: dropped without running it"
