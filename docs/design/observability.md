@@ -632,6 +632,38 @@ aborted and was retried by the next, and 200 runs rolled back in savepoints befo
 every probe returned at most 2 entries, buffers 6 and 9 for `metrics` and `demand`; after each
 history exact-now and the default read equal the table and no delta is left below `low`.
 
+*What the rule costs the fold* (`/tmp/e18r4/bench_fold.py`, :55442 under the bench lock, load 14
+to 31, so indicative). Round 3's fold against round 4's, 20,000 deltas after a warm-up round, runs
+of a 100 ms budget each in a transaction of its own until the round publishes; deltas folded a
+second of the runs' time, the median of three repetitions, with the first run's deltas (a tick's
+capacity) and the longest run:
+
+| workload | round 3 (99 a batch) | round 4 (99 a batch) | round 4, 495 a batch |
+|---|---|---|---|
+| one hot key | 78,000/s; first run 198–6,732; longest 105 ms | 135,000/s; 4,455–20,000; 125 ms | 229,000/s; 16,830–20,000; 105 ms |
+| 100 keys over 10 queues | 9,000/s; 891–2,772; 350 ms | 62,000/s; 3,564–12,474; 124 ms | 71,000/s; 495–19,305; 337 ms |
+| 10,000 keys over 10 queues | 500/s; 792–1,683; 1,220 ms | 8,900/s; 693–2,277; 384 ms | 11,100/s; 495–1,485; 279 ms |
+
+Writing a key's pending row once a run, not once a batch, is what round 3 paid for per batch, so
+round 4 folds faster on every workload (round 1's 69,000 a second was for its totals, without
+pending rows). The flush's cost a key is what bounds a run with many keys: 10,000 keys flush at
+about 0.05 to 0.07 ms a key, so such a run stops folding at 1,000 to 2,300 deltas. The first
+prototype estimated the flush at three times a delta's fold time, and its runs on that workload
+took up to 6.9 s of a 100 ms budget; it also deleted superseded pending rows through a join the planner ran
+as a nested loop over the round's rows. Measuring the cost a key, and deleting by the tid each
+key's own probe returned, brought the longest run to 1.4 to 3.8 times the budget, the flush of up
+to 2,300 keys being the excess. Rule (f)'s 99 deltas a fold batch stay: 495 gains little and makes
+a batch's time coarser. With `tick` every second (`bench_fold.py live`: `tick(null, 100)`, its
+metrics job last, 32 claimers claiming 10 and completing each, 8 producers, one queue, 60 s, load
+rising from 20 to 46): 1,410 transitions a second, 1,279 folded a second under load, 30 rounds
+published in 60 ticks (a round sealed in one tick and published in the next whenever the first
+ran out of budget), the metrics job's median 54 ms and longest 432 ms. The fold kept within 10% of
+the transitions and the unfolded deltas stayed under 7,700, well inside `K`, but grew over the last
+ten seconds (3,454 to 7,626) as the load rose, and were all folded two ticks after the load
+stopped. Round 3 would have run a second round in the same tick; round 4 can't publish twice in a
+run, so each tick folds at most one round's deltas, and a run that publishes early leaves its budget
+unused (Part 4, Q18).
+
 **The default read** takes `metric_published`'s newest row (the first entry of a backward scan of
 its key) and, per queue and per routing key in scope (routing keys from an insert-only directory,
 `metric_key_dir`), the newest cut row with `gen` at or below it: one index descent and one live
@@ -1713,3 +1745,15 @@ Round 3 adds:
     due_unknown, oldest_ready_age_ms)` replace `exact` and `as_of`, since no single time makes the
     three counts exact without exact-now's cost; they become 1.0 names with the function.
     *Recommendation:* as designed; the KEDA example in the docs uses `due_unknown`.
+18. **One publication a run caps a tick at one round** (R3-B1's rule, a consequence). A run that
+    publishes returns, its budget unused, and a run that runs out of budget mid-round leaves the
+    publication to the next tick, so with `tick` every second a round takes one or two ticks. In the
+    live run (2.2, "What the rule costs the fold") the fold kept within 10% of 1,410 transitions a
+    second and the unfolded deltas under 7,700, but they grew as the machine's load rose, and Q16's
+    trail adds to them before exact-now declines at `K`. The way out keeps R3-B1's bound: after it
+    publishes, a run may seal the next round and fold into its memory and flush, without applying
+    or publishing (its pending rows are of the round above the one a reader probes, so they add
+    nothing to its probes), at the cost of a second seal per run in the model and the build.
+    *Recommendation:* build the one-seal rule in round 1 as designed, measure the fold's lag at the
+    reference load in the bench's envelope run (round 6), and take the second seal only if the
+    unfolded deltas trail by more than a tick's transitions there.
