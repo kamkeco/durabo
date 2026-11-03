@@ -12,7 +12,7 @@ import pg from 'pg';
 import { expect, test } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
 import { sqlError, withScratch } from '../security/helpers.ts';
-import { FINISH, bundleWith, gone, indexState, releaseBundle, steps, withLoginRoles } from './helpers.ts';
+import { FINISH, bundleWith, gone, indexState, lingering, releaseBundle, steps, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
 const CALLS = [
@@ -130,6 +130,41 @@ test('a session of the owner left holding the lock is waited for, and taken over
   expect(run.schemaVersion).toBe(2);
   expect(lines).toContain(`took the migration lock over from session ${pid}`);
   await gone(db, pid);
+});
+
+test('the engine\'s takeover waits at most about 1 s for the session it ends: one still there after pg_terminate_backend is answered held, naming it, and the lock is taken once it is gone (round 7)', async ({ db }) => {
+  const stuck = new pg.Client({ connectionString: db.directUrl, application_name: 'e17-lingers' });
+  stuck.on('error', () => {});
+  await stuck.connect();
+  try {
+    const { pid, owner } = (await stuck.query<{ pid: number; owner: string }>('select pg_backend_pid() as pid, current_user as owner')).rows[0]!;
+    expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    // A holder that can't end for about 6 s once signalled: the takeover waited up to 5 s, twice.
+    const { copying } = await lingering(stuck, await db.session(), 6);
+    const s = await db.session();
+    const start = performance.now();
+    const held = (await s.query('select status, pid, holder, application, advice from ripresa.migrate_lock(true)')).rows[0];
+    const ms = Math.round(performance.now() - start);
+    expect({ ...held, ms: ms < 1_500 ? 'under 1.5 s' : `${ms} ms` }).toEqual({
+      status: 'held',
+      pid,
+      holder: owner,
+      application: 'e17-lingers',
+      advice:
+        `session ${pid} of the owner holds Ripresa's migration lock (advisory key (1380536402, 70)) and was asked to end (pg_terminate_backend), ` +
+        'but was still there 1 s later, likely blocked in a write or a program that ignores the signal: it ends once that returns. ' +
+        'Ask again, within your deadline, to take over once it is gone',
+      ms: 'under 1.5 s',
+    });
+    expect((await s.query('select ripresa.migration_locks_mine() as n')).rows).toEqual([{ n: 0 }]);
+    // Once the session has ended, the lock is free.
+    await copying;
+    await gone(db, pid);
+    expect((await s.query('select status from ripresa.migrate_lock(true)')).rows).toEqual([{ status: 'acquired' }]);
+    expect((await s.query('select ripresa.migrate_unlock() as u')).rows).toEqual([{ u: 'released' }]);
+  } finally {
+    await stuck.end().catch(() => {});
+  }
 });
 
 test('a stuck client that logged in as a member of the owner and set its role to it is named as a migrator, and a client of that login takes it over as the login role, never another login\'s session (review R1)', async () => {

@@ -141,6 +141,8 @@ function set_config           changes a setting; check-sql takes only a literal 
 function pg_backend_pid       this session's pid: whether it holds the migration lock, and which session does (971_migrate_lock.sql)
 function current_database     this database's name: the holder of the migration lock among the advisory locks of every database (971_migrate_lock.sql), and which database a connection reaches (700_transactions.sql's engine_database)
 function pg_terminate_backend ends the owner's own session holding the migration lock, only on the owner's explicit takeover (971_migrate_lock.sql); PostgreSQL lets a role end only sessions of roles it has the privileges of
+function pg_stat_clear_snapshot drops this transaction's cached copy of pg_stat_activity, so the takeover's next look for the session it ended reads it afresh (971_migrate_lock.sql); it takes no argument and reads no row
+function pg_sleep             the takeover's 50 ms pause between its looks for the session it ended, at most about 1 s in all (971_migrate_lock.sql), inside the owner's own call
 
 # Privileges, read from the catalogs by OID or by a name the catalogs resolve (960_roles.sql,
 # 990_finish.sql); none reads a relation's rows.
