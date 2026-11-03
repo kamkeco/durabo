@@ -689,6 +689,44 @@ key, `ripresa.metric_key_now(p_queue, p_task, p_version)` returning `(answered, 
 held, running, waiting, quarantined, as_of)`, `answered` false past the bound: E11's inventory and
 drain count (E18's build round 7) take it as "can't say".
 
+**E11's drain count on the per-key read** (build round 7). E11's engine round 1 found that its
+barrier's snapshot step compares each backend's `backend_xmin` with the drain's mark, and a
+snapshot's xmin is cluster-wide, so a long transaction anywhere in the cluster keeps `drain_status`
+`settling` while this database is busy (decided for 1.0: conservative, never a false `empty`). When
+round 7 moves the count onto `metric_key_now`, the read's "can't answer" and the barrier's settling
+combine in order, each conservative on its own:
+
+1. The barrier first, as built: `settling`, with its `waiting_for`, until it has passed. No count is
+   read before it passes: enqueues that missed the drain may still commit, so no count would be
+   final.
+2. Then the count, in a later READ COMMITTED statement of the call (versioning.md 2.6's exact
+   check): `metric_key_now` for the drained key. `answered` with every live state 0 gives `empty`,
+   final, since every enqueue that missed the drain has committed or aborted and the statement's
+   snapshot holds its delta, folded or within the bound; `answered` with a state above 0 gives
+   `draining` with the exact counts; `answered` false gives `draining` with each state of `live`
+   null, as `drain_status` already reports a count it can't finish (`live` per state "exact or
+   null", versioning.md 2.6, step 5), never `empty`. The next call reads the count
+   again (the barrier, once passed, is recorded with `settled_at` and not run again).
+
+What each wait means for a caller: the barrier waits on snapshots at or before the mark in this
+database, whose xmin a long transaction in any database can hold back, and on this database's
+transactions older than its horizon. The count declines while more than `K` = 20,000 delta ids
+were allocated since `low`: under a write transaction of this database older than that (Q14), while
+nothing calls `tick`, or past Q16's trail under sustained load; never for a transaction in another
+database, since the fold reads only this database's. One long write transaction of this database
+can cause both: while it runs the barrier waits on its xid and the count may decline; after it
+commits the barrier passes at the next call and the count answers within about two rounds, once a
+seal finds it ended and `low` moves past its deltas, so a caller may see `settling`, then `draining`
+with `live` null for a tick or two, then the exact counts or `empty`. Neither order can give a false
+`empty`, which needs the barrier passed and a count answered with zeros, in that order, in one call.
+`ripresa versions status` tells the two waits apart: `settling` names the backend or transaction it
+waits on (with the CLI's xmin hint, E11 round 1's decision); `draining` with `live` null says the
+counts are behind, showing `ripresa_metrics_unfolded` and the `tick` lag. `version_inventory` takes
+`answered` false the same way, the key's states null, as its contract's "every field says what it
+knows" already allows. R3-B1's bound holds for both reads: `drain_status` refuses a transaction that
+holds an xid, so it never runs inside a run of the job, and its statement passes at most one entry
+per probe of another transaction's open run.
+
 **The low-water mark.** A round's seal records `last` and the ids of this database's running
 transactions, its own included when it holds one. When a later seal finds that every one of them
 has ended (none is another backend's `backend_xid`, a prepared transaction's, or the checking
