@@ -82,6 +82,8 @@ from (values
   ('administrator', 'drain_version(text,text,integer,jsonb)'),                           -- E11
   ('administrator', 'undrain_version(text,text,integer,jsonb)'),                         -- E11
   ('administrator', 'drain_status(text,text,integer)'),                                  -- E11
+  -- E11: the version inventory is an operator read, of counts and ids, without values.
+  ('observer,administrator', 'version_inventory(text,integer,jsonb,integer)'),           -- E11
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
   -- Deleting finished tasks before their time (E17): an operator's, audited.

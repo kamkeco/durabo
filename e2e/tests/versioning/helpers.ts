@@ -136,6 +136,87 @@ export async function drainRow(r: Runner, queue: string, task: string, version: 
   return rows[0] ?? null;
 }
 
+/** A row of version_inventory's page. */
+export interface InventoryRow {
+  queue: string;
+  task: string;
+  version: number;
+  ready: number;
+  scheduled: number;
+  sleeping: number;
+  held: number;
+  waiting: number;
+  running: number | null;
+  quarantined: number;
+  capped: string[];
+  oldest: { task_id: string; state: string; enqueued_at: string; exact: boolean } | null;
+  ready_since: string | null;
+  workers: number;
+  stranded: boolean | null;
+  drain: { state: string; since: string } | null;
+}
+
+export interface Inventory {
+  versions: InventoryRow[];
+  running_seen: Array<{ key: [string, string, number]; count: number }>;
+  next: { key: [string, string, number] | null; running_after: string | null } | null;
+  capped: boolean;
+  running_exact: boolean;
+  workers_exact: boolean;
+}
+
+export const INVENTORY_SQL = 'select ripresa_v1.version_inventory($1, $2, $3::jsonb, $4) as v';
+
+/** version_inventory, as the runner's role. */
+export async function inventory(r: Runner, queue: string | null = null, after: unknown = null, limit = 100, liveMs = 30_000): Promise<Inventory> {
+  return (await r.one<{ v: Inventory }>(INVENTORY_SQL, [queue, liveMs, after === null ? null : JSON.stringify(after), limit])).v;
+}
+
+/** SQL for the id of row g (an SQL expression) of a series: series order first, then g. */
+export const seriesId = (series: number, g: string): string =>
+  `('00000000-0000-7000-${series.toString(16).padStart(4, '0')}-' || lpad(to_hex(${g}), 12, '0'))::uuid`;
+
+/** The id of row g of a series, as text. */
+export const seriesIdText = (series: number, g: number): string =>
+  `00000000-0000-7000-${series.toString(16).padStart(4, '0')}-${g.toString(16).padStart(12, '0')}`;
+
+export interface Grown {
+  queue: string;
+  task?: string;
+  version?: number;
+  state: 'ready' | 'scheduled' | 'held' | 'waiting' | 'quarantined' | 'running';
+  series: number;
+  /** Rows from + 1 to to. */
+  from?: number;
+  to: number;
+  /** SQL for the priority, given g. */
+  priority?: string;
+  /** Whether the run has started (started_at set): a scheduled task that slept, not a delayed one. */
+  started?: boolean;
+}
+
+/**
+ * Tasks straight into ripresa.tasks, as the owner, without the attempts, leases and waits the engine
+ * writes behind them; their queue must exist. Ready ones become ready in id order, a millisecond
+ * apart, at T0 less an hour.
+ */
+export async function grow(r: Runner, b: Grown): Promise<void> {
+  const at = "'2030-01-01T00:00:00Z'::timestamptz - interval '1 hour' + g * interval '1 ms'";
+  const running = b.state === 'running';
+  const started = running || b.started === true;
+  for (let start = b.from ?? 0; start < b.to; start += 25_000) {
+    await r.query(`
+      insert into ripresa.tasks (id, queue, task, state, priority, run_at, handler_version, payload, max_attempts, retry,
+        enqueued_at, root_id, epoch, started_at, worker_id, lease_token)
+      select ${seriesId(b.series, 'g')}, $1, $2, $3, ${b.priority ?? '0'}, ${b.state === 'scheduled' ? `${at} + interval '1 day'` : at}, $4, '{}', 1,
+        '{"kind": "none"}', ${at}, ${seriesId(b.series, 'g')}, ${started ? 1 : 0}, ${started ? at : 'null'},
+        ${running ? "'00000000-0000-4000-8000-0000000000c1'::uuid" : 'null'}, ${running ? 'md5(g::text)::uuid' : 'null'}
+      from generate_series($5::int, $6::int) as g`,
+      [b.queue, b.task ?? 'job', b.state, b.version ?? 1, start + 1, Math.min(b.to, start + 25_000)],
+    );
+  }
+}
+
 /** The queue's drains counter. */
 export async function drainsOf(r: Runner, queue: string): Promise<number | null> {
   const rows = await r.query<{ drains: number }>('select drains from ripresa.queues where name = $1', [queue]);

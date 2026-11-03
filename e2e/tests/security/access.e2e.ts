@@ -95,6 +95,8 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
+  // The version inventory is an operator read: counts and ids, no values.
+  'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
 };
 
 interface Fn {
