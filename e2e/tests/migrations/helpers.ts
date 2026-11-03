@@ -25,6 +25,15 @@ export type Step = Readonly<Record<string, unknown>>;
 /** The last step of every migration. */
 export const FINISH: Step = { kind: 'tx', statement: 'select ripresa.migration_finish()', locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 60_000 };
 
+/** A report's 42501 for a step that wrote these cluster-wide catalogs (migration_cluster_check, 973). */
+export const clusterRefusal = (catalogs: string): string =>
+  "migration: a migration step changed the cluster's roles, role settings, tablespaces, parameter privileges or databases, which belong to " +
+  `the operator, so nothing of the step commits (it wrote ${catalogs})`;
+
+/** What migrate_begin's and a report's 55000 say about track_counts, which the cluster check reads. */
+export const TRACK_COUNTS =
+  "the cluster's roles, role settings, tablespaces, parameter privileges or databases, which it reads from the transaction's counts of rows written";
+
 /**
  * The prototype's demo migration (research/e17/migrate/demo_bundle.json), an expand step of each
  * kind: a column (tx, under a 300 ms lock budget), its index built concurrently (nontx, cleaned up
@@ -188,6 +197,29 @@ export async function withLoginRoles<T>(
     }
     return fn(roles);
   });
+}
+
+/**
+ * Keeps `session`'s backend alive for about `seconds` once its termination is requested: a COPY TO
+ * PROGRAM whose program never reads and ignores SIGTERM, which pg_terminate_backend sends to the
+ * backend's whole process group (a program that died of it would close the pipe, and the session
+ * would end at once). The backend blocks writing to the pipe, the write restarted after the signal,
+ * until the program exits. The session's role needs pg_execute_server_program. Returns once the
+ * program has set its trap, which it says with a marker file that `admin`, a superuser, looks for
+ * (pg_stat_file): a signal sent before that would end the session at once, a race a busy machine
+ * loses. `copying` settles once the COPY ends.
+ */
+export async function lingering(session: pg.Client, admin: pg.Client, seconds: number): Promise<{ copying: Promise<unknown> }> {
+  const marker = `/tmp/ripresa-e17-lingers-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e9)}`;
+  const copying = session
+    .query(`copy (select repeat('x', 1000) from generate_series(1, 2000)) to program 'trap "" TERM; : > ${marker}; sleep ${seconds}; rm -f ${marker}'`)
+    .catch(() => undefined);
+  await waitUntil(
+    async () => ((await admin.query<{ ready: boolean }>('select (pg_stat_file($1, true)).size is not null as ready', [marker])).rows[0]?.ready ? true : undefined),
+    `the program of the session's COPY never set its trap (${marker})`,
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  return { copying };
 }
 
 /** Whether an index exists, and whether it is valid. */

@@ -37,30 +37,6 @@ begin
   end if;
 end $$;
 
--- migrate_adopt, migrate_load and migrate_next read the migrations as their snapshot sees them,
--- and the loop runs them in autocommit (contract, "The loop"). In a transaction begun earlier at
--- REPEATABLE READ or SERIALIZABLE, the snapshot can be older than the migration lock, and the call
--- would read the records as they were before another session's run: an older bundle's load would
--- miss a migration that session registered, and next would find nothing to do. So each first updates
--- ripresa.migration_calls' one row, which each of them updates: at those levels a snapshot older
--- than another session's committed call fails there with 40001, before anything is read; at READ
--- COMMITTED, where every statement reads afresh, nothing waits, since the lock's holder makes one
--- call at a time. Comparing transaction_timestamp() with statement_timestamp() can't tell an
--- autocommit call from one in an older transaction: a call with parameters, sent as Parse, Bind and
--- Execute, starts its transaction at Parse and its statement at Execute. The dry run's transaction
--- (BEGIN, adopt, load, plan, ROLLBACK) passes, since nothing else changes the row while it runs.
-create function ripresa.migration_fresh_check(p_call text) returns void
-language plpgsql volatile
-set search_path = pg_catalog, pg_temp
-as $$
-begin
-  update ripresa.migration_calls set calls = calls + 1;
-exception when serialization_failure then
-  raise exception using errcode = '40001', message = format(
-    'migrations: %s: this transaction''s snapshot is older than another session''s migration call, so it would read the '
-    'migrations as they were: the loop''s calls run in autocommit, each its transaction''s first statement', p_call);
-end $$;
-
 -- Refuses (42501) while a role other than the owner holds CREATE on ripresa or ripresa_v1, PUBLIC
 -- included (review S1: PUBLIC is grantee 0, which has no pg_roles row, so the join is a left
 -- join), naming each grant. migration_finish runs it before it changes anything (review R2), and
@@ -92,14 +68,17 @@ end $$;
 -- gives up (contract, "The loop"). Any role can take an advisory key, since they need no
 -- privilege, so the holder may not be a migrator at all (ADR 0009, "Who may hold the lock").
 -- p_takeover ends a holder that is a session of the owner (a stuck client, say) and takes its
--- place: taken over. pg_stat_activity names a session by its login role, never the role it set,
+-- place: taken over. It waits for that session at most about 1 s (round 7): a session still there
+-- then is answered held, so the client's one deadline decides what happens next (contract, "The
+-- loop", call 2). pg_stat_activity names a session by its login role, never the role it set,
 -- and only a role with the privileges of that login role may end it (review R1). So a stuck
 -- client that logged in as a member of the owner and set its role to the owner is answered
 -- held by your login role when this session logged in as that same role: the client itself
 -- ends it under its login role (SET ROLE NONE, pg_terminate_backend), sets its role again and
 -- calls again. The engine never changes role, and never ends another login role's session.
 -- Before any of that it refuses (42501) while a role other than the owner holds CREATE on the
--- schemas, as migration_finish does (review follow-up 1).
+-- schemas, as migration_finish does (review follow-up 1), reading the ACLs as they are when its
+-- statement starts: it refuses REPEATABLE READ and SERIALIZABLE first (migration_level_check, 970).
 create function ripresa.migrate_lock(p_takeover boolean default false)
 returns table (status text, pid int, holder name, application text, since timestamptz, state text, query text, advice text)
 language plpgsql volatile
@@ -110,12 +89,16 @@ declare
   v_key int;
   v_try int;
   v_took int;
-  v_owner name := ripresa.migration_owner();
+  v_owner name;
   v_lock text;
+  v_until timestamptz;
+  v_lingers boolean := false;
   h record;
 begin
+  perform ripresa.migration_level_check('migrate_lock');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_create_check();
+  v_owner := ripresa.migration_owner();
   foreach v_key in array array[ripresa.migration_lock_key(), ripresa.maintenance_lock_key()] loop
     continue when exists (select 1 from pg_locks as l
                           where l.locktype = 'advisory' and l.pid = pg_backend_pid() and l.granted and l.objsubid = 2
@@ -131,14 +114,40 @@ begin
       limit 1;
       continue when not found;
       if p_takeover and h.usename = v_owner and v_try < 3 then
-        perform pg_terminate_backend(h.pid, 5000);
-        v_took := h.pid;
-        continue;
+        -- Without a timeout, which would make the server wait for the session up to that long,
+        -- whatever the client's deadline: then a look for its pid every 50 ms, for about 1 s. Only
+        -- the pid's absence proves the session ended (pg_terminate_backend's answer doesn't), and a
+        -- backend leaves pg_stat_activity only after it released its locks (ShutdownPostgres runs
+        -- before the hook that clears its entry). pg_stat_clear_snapshot drops the transaction's
+        -- cached copy of pg_stat_activity, so each look reads it afresh. Gone: the lock is tried
+        -- again, as after any holder. Still there (blocked in a write, or in a program that
+        -- ignores the signal): held, saying so.
+        perform pg_terminate_backend(h.pid);
+        v_until := clock_timestamp() + interval '1 second';
+        loop
+          perform pg_stat_clear_snapshot();
+          exit when not exists (select 1 from pg_stat_activity as a where a.pid = h.pid);
+          if clock_timestamp() >= v_until then
+            v_lingers := true;
+            exit;
+          end if;
+          perform pg_sleep(0.05);
+        end loop;
+        if not v_lingers then
+          v_took := h.pid;
+          continue;
+        end if;
       end if;
       status := 'held'; pid := h.pid; holder := h.usename; application := h.application_name;
       since := h.backend_start; state := h.state; query := h.query;
       v_lock := case v_key when 70 then 'migration' else 'maintenance' end;
-      if h.usename = v_owner then
+      if v_lingers then
+        advice := format(
+          'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)) and was asked to end (pg_terminate_backend), '
+          'but was still there 1 s later, likely blocked in a write or a program that ignores the signal: it ends once that '
+          'returns. Ask again, within your deadline, to take over once it is gone',
+          h.pid, v_lock, ripresa.lock_space(), v_key);
+      elsif h.usename = v_owner then
         advice := format(
           'session %s of the owner holds Ripresa''s %s lock (advisory key (%s, %s)): another migration, a maintenance pass, '
           'or a client that lost its connection. Wait for it, or end it with select pg_terminate_backend(%s), '
@@ -190,6 +199,7 @@ declare
   v_key oid;
   v_held boolean := false;
 begin
+  perform ripresa.migration_level_check('migrate_unlock');
   perform ripresa.migration_owner_check();
   -- migrate_lock never takes a key this session holds, so each is held once.
   for v_key in select l.objid from pg_locks as l
@@ -707,9 +717,9 @@ declare
   v_max int;
   v_failed jsonb;
 begin
+  perform ripresa.migration_level_check('migrate_adopt');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
-  perform ripresa.migration_fresh_check('migrate_adopt');
   perform ripresa.migration_bundle_check(p_bundle);
   -- The first migration is checked whatever it is, so a bundle that doesn't start at version 1 is
   -- refused here too, before anything is recorded (Astra's E17 B3).
@@ -720,9 +730,6 @@ begin
   if exists (select 1 from ripresa.migrations) then
     return 'not needed';
   end if;
-  -- Locked, so at REPEATABLE READ or SERIALIZABLE an installation changed after this transaction's
-  -- snapshot fails the adoption with 40001 instead of being recorded as it was.
-  perform 1 from ripresa.installation for share;
   select count(*), min(i.protocol) into v_count, v_protocol from ripresa.installation as i;
   v_max := (select r.max from ripresa_v1.protocol_range() as r);
   if v_count <> 1 then

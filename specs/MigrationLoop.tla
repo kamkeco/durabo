@@ -51,15 +51,21 @@
 (* the MaxErrors-th attempt in a row fails (Astra's E17 S1).                *)
 (*                                                                          *)
 (* A tx or batch step's statement may also give an object of the schemas    *)
-(* away, leaving every ACL as it found it, or change a role membership. A   *)
-(* release that does is broken, and one that always does never applies, so  *)
-(* such a statement is a fault here, bounded with the others. Every report  *)
-(* that converges also checks every object's owner and its transaction's    *)
-(* writes to pg_auth_members, and refuses either with 42501: the step's     *)
-(* transaction rolls back, and the client stops. So the database after any  *)
-(* committed step matches the role map exactly: no function callable        *)
-(* beyond its roles, every object the owner's, every membership as the      *)
-(* operator left it.                                                        *)
+(* away, leaving every ACL as it found it, or write a cluster-wide catalog: *)
+(* a role, a membership, a role or database setting, a tablespace, a        *)
+(* parameter privilege or a database (round 7; round 6 checked memberships *)
+(* alone, and the model's write stood for that one; it stands for any of    *)
+(* them now, since the check refuses each the same way). A release that     *)
+(* does is broken, and one that always does never applies, so such a        *)
+(* statement is a fault here, bounded with the others. Every report that    *)
+(* converges also checks every object's owner and its transaction's writes  *)
+(* to those catalogs, and refuses either with 42501: the step's transaction *)
+(* rolls back, and the client stops. So the database after any committed    *)
+(* step matches the role map exactly: no function callable beyond its       *)
+(* roles, every object the owner's, the cluster as the operator left it.    *)
+(* Every call reads the state as it is when it runs, as at READ COMMITTED,  *)
+(* the only level the loop runs at (round 7: the others are refused with    *)
+(* 25000, tested on the engine): the model has no snapshots to refuse.      *)
 (*                                                                          *)
 (* Variant:                                                                 *)
 (*   "correct"         as built (review F3 fixed);                          *)
@@ -100,9 +106,9 @@
 (*                     a step that gives an object away and leaves every    *)
 (*                     ACL as it found it commits: must violate             *)
 (*                     RoleMapExact;                                        *)
-(*   "nomembercheck"   the report doesn't look at role memberships (round   *)
-(*                     5), so a step that changes one commits: must         *)
-(*                     violate RoleMapExact.                                *)
+(*   "nomembercheck"   the report doesn't look at the cluster-wide catalogs *)
+(*                     (round 5 had no membership check), so a step that    *)
+(*                     writes one commits: must violate RoleMapExact.       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets, Sequences
 
@@ -128,7 +134,7 @@ VARIABLES
     left,       \* the rows the batch step has left: runs still to report again
     errs,       \* errs[c]: c's count of failed attempts in a row
     open,       \* ghost: a function callable beyond its roles has committed
-    foreign,    \* ghost: a step committed an object of the schemas given away, or a membership changed
+    foreign,    \* ghost: a step committed an object of the schemas given away, or a cluster-wide catalog written
     streak,     \* ghost: streak[c], c's failed attempts since its last committed report
     badStop,    \* ghost: a client stopped on retries before MaxErrors failed in a row
     effect,     \* effect[s]: what step s's statements have left in the catalogs
@@ -153,7 +159,7 @@ counted == <<left, errs, open, streak, badStop>>
 (* "next" (calls migrate_next); "tx" (BEGIN and migrate_begin); "txstmt"   *)
 (* (the tx step's statement, in its transaction); "txdone" (migrate_done    *)
 (* and COMMIT); "txowner", "txmember" (the same, after a statement that     *)
-(* gave an object of the schemas away, or changed a role membership);       *)
+(* gave an object of the schemas away, or wrote a cluster-wide catalog);    *)
 (* "stray" (reports a tx step in a new transaction after its own rolled     *)
 (* back); "starting" (calls migrate_started); "stmt" (the nontx statement   *)
 (* begins); "stmt2" (its first transaction committed); "report" (calls      *)
@@ -296,7 +302,9 @@ TxBegin(c) ==
 
 \* The statement, inside the transaction: nothing shows before COMMIT. As a
 \* fault, bounded with the others, it gives an object of the schemas away,
-\* leaving every ACL as it found it, or changes a role membership.
+\* leaving every ACL as it found it, or writes a cluster-wide catalog (a
+\* membership, a role, a setting, a tablespace, a parameter privilege, a
+\* database: "txmember" keeps round 6's name).
 TxStmt(c) ==
     /\ pc[c] = "txstmt"
     /\ \/ /\ pc' = [pc EXCEPT ![c] = "txdone"]
@@ -308,7 +316,8 @@ TxStmt(c) ==
 
 \* What a converging report refuses with 42501, whatever privileges it
 \* changed: an object of the schemas another role owns (the owner check),
-\* and a write to pg_auth_members since migrate_begin (the membership check).
+\* and a write to a cluster-wide catalog since migrate_begin (the cluster
+\* check, round 6's membership check widened in round 7).
 Refused(c) ==
     \/ pc[c] = "txowner" /\ Variant # "noownercheck"
     \/ pc[c] = "txmember" /\ Variant # "nomembercheck"
@@ -497,7 +506,7 @@ AppliedOnce ==
 NoOpenFunction == ~open
 
 \* No committed step leaves an object of the schemas owned by another role, or
-\* a role membership changed: with NoOpenFunction, the database after any
+\* a cluster-wide catalog written: with NoOpenFunction, the database after any
 \* committed step matches the role map exactly.
 RoleMapExact == ~foreign
 
@@ -526,7 +535,7 @@ NeverRaced == ~\E c, d \in Clients : c # d /\ pc[c] = "locking" /\ Active(d)
 NeverStray == \A c \in Clients : pc[c] # "stray"
 \* A batch run reported again, then a retried error, and the client going on.
 NeverAgainThenRetried == ~(left < Rows /\ \E c \in Clients : streak[c] > 0 /\ pc[c] \notin {"idle", "locking"})
-\* A step's statement that gave an object away or changed a membership, before
-\* its report.
+\* A step's statement that gave an object away or wrote a cluster-wide catalog,
+\* before its report.
 NeverGaveAway == \A c \in Clients : pc[c] \notin {"txowner", "txmember"}
 =============================================================================

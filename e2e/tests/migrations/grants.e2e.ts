@@ -165,30 +165,28 @@ test('a batch run that creates a function in a subtransaction commits it with it
   });
 });
 
-for (const isolation of ['repeatable read', 'serializable'] as const) {
-  test(`at ${isolation}, a report meeting a configure_grants committed after its step's snapshot fails with 40001, and the loop runs the step again through migrate_failed and migrate_next`, async ({ db }) => {
-    const bundle = JSON.stringify(await bundleWith(db, [{ name: 'an administrator-only function', steps: [ADMIN_CANCEL, FINISH] }]));
-    let raced = false;
-    const run = await migrate({
-      url: db.directUrl,
-      bundle,
-      backoffMs: 1,
-      hook: async (point, client, row) => {
-        if (point === 'lock') await client.query(`set default_transaction_isolation = '${isolation}'`);
-        // After the step's statement, before its report: another session's configure_grants commits.
-        if (point === 'report' && row?.step === 1 && !raced) {
-          raced = true;
-          await db.query("select count(*) from ripresa_v1.configure_grants('{}')");
-        }
-      },
-    });
-    expect(outcome(run)).toEqual(['1 run 40001', '1 run done', '2 run applied']);
-    expect(await db.query('select attempts, last_error from ripresa.migration_steps where version = 2 and step = 1')).toEqual([
-      { attempts: 2, last_error: '40001: could not serialize access due to concurrent update' },
-    ]);
-    expect(await db.query("select has_function_privilege('public', 'ripresa_v1.e17_admin_cancel(uuid)', 'execute') as x")).toEqual([{ x: false }]);
+// The loop runs at READ COMMITTED (round 7: the other levels are refused with 25000, isolation.e2e.ts),
+// so a report reads the privileges as a configure_grants that committed during its step left them.
+test('a report after a configure_grants that committed during its step reads what it left and converges with it: the step is done at once', async ({ db }) => {
+  const bundle = JSON.stringify(await bundleWith(db, [{ name: 'an administrator-only function', steps: [ADMIN_CANCEL, FINISH] }]));
+  let raced = false;
+  const run = await migrate({
+    url: db.directUrl,
+    bundle,
+    backoffMs: 1,
+    hook: async (point, _client, row) => {
+      // After the step's statement, before its report: another session's configure_grants commits.
+      if (point === 'report' && row?.step === 1 && !raced) {
+        raced = true;
+        await db.query("select count(*) from ripresa_v1.configure_grants('{}')");
+      }
+    },
   });
-}
+  expect(raced).toBe(true);
+  expect(outcome(run)).toEqual(['1 run done', '2 run applied']);
+  expect(await db.query('select attempts, last_error from ripresa.migration_steps where version = 2 and step = 1')).toEqual([{ attempts: 1, last_error: null }]);
+  expect(await db.query("select has_function_privilege('public', 'ripresa_v1.e17_admin_cancel(uuid)', 'execute') as x")).toEqual([{ x: false }]);
+});
 
 test('a write-blocking step\'s report waits for configure_grants\' lock no longer than the step\'s lock_timeout, then the loop runs the step again', async ({ db }) => {
   const column: Step = {
