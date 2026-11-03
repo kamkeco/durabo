@@ -67,9 +67,11 @@ upgrade path at all.
   batch's `again` report converges only when its transaction's own row counts show a write to the
   catalogs or the role map, subtransactions included; where the owner could turn `track_counts`
   off, every report converges. A converging report also refuses (`42501`) a step that left an
-  object in the schemas owned by another role, or whose transaction wrote `pg_auth_members` after
-  `migrate_begin`: role memberships are the operator's, and a release never changes them. So the
-  database after every committed step matches the role map exactly (round 6). `migrate_begin`
+  object in the schemas owned by another role, or whose transaction wrote a cluster-wide catalog
+  after `migrate_begin` (roles, memberships, role and database settings, tablespaces, parameter
+  privileges, databases, and comments and labels on them; round 6 had memberships alone): they are
+  the operator's, and a release never changes them. So the database after every committed step
+  matches the role map exactly (round 6). `migrate_begin`
   refuses (`55000`) where `track_counts` is off, since nothing would count the step's writes.
 - A step whose lock conflicts with writes runs with `lock_timeout` = its budget, at least 1 ms; a
   `CONCURRENTLY` step has none.
@@ -91,8 +93,10 @@ names the session that holds it and says what to do, rather than the engine prev
 by `migrate_lock()`, which never waits, the answer names the holder's pid, role, application and
 statement as far as `pg_stat_activity` shows them; for a session of the owner (a lingering client,
 another migration, a maintenance pass) it advises waiting, ending it, or taking over (the owner may
-end its own sessions, and `migrate_lock(true)` does); for any other role's session, that it isn't a
-migrator and that its own role, a superuser or a member of `pg_signal_backend` can end it.
+end its own sessions, and `migrate_lock(true)` does, waiting at most about 1 s for the session to
+go and answering `held` if it hasn't, so the client's deadline decides); for any other role's
+session, that it isn't a migrator and that its own role, a superuser or a member of
+`pg_signal_backend` can end it.
 
 `pg_stat_activity` names a session by its login role, never the role it set, and
 `pg_terminate_backend` checks the caller's current role against that login role. So a client that
