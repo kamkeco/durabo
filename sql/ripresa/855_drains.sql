@@ -138,12 +138,14 @@ alter table ripresa.queues add column drains int not null default 0 check (drain
 
 -- A routing key's live tasks in the states that tasks_ready and the running set don't hold, each
 -- state's range in id (enqueue) order: drain_status's exact check probes each range's head, and the
--- version inventory (versioning.md section 2.5, E11's next round) counts them. Only transitions into
--- these states add an entry: a delayed enqueue, a sleep, a retry with a backoff, a wait, a
+-- version inventory (versioning.md section 2.5, 860_inventory.sql) counts them. An entry is added by
+-- a transition into these states: a delayed enqueue, a sleep, a retry with a backoff, a wait, a
 -- quarantine, and a hold, flow control's included (an immediate enqueue held, or a ready task a claim
--- parks, when its queue or key has no free slot). Completions, renewals, and claims and immediate
--- enqueues that flow control doesn't hold never touch it. The bench gate measures each kind:
--- enqueue_delayed_buffers, sleep_buffers, enqueue_held_buffers and claim_park_buffers.
+-- parks, when its queue or key has no free slot), and by a non-HOT update of a task that stays in one
+-- of them (as for every index on tasks). Completions, renewals, and claims and immediate enqueues that
+-- flow control doesn't hold never touch it. The bench gate measures representative scheduled and
+-- held inserts and updates (enqueue_delayed_buffers, sleep_buffers, enqueue_held_buffers,
+-- claim_park_buffers); retries, waits and quarantines pay the same one entry, unmeasured.
 create index tasks_versions on ripresa.tasks (queue, task, handler_version, state, id)
   where state in ('scheduled', 'held', 'waiting', 'quarantined');
 
