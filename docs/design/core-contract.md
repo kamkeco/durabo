@@ -1066,9 +1066,10 @@ allocated, then takes a snapshot, the greatest delta id it sees and this databas
 transactions (read as "Changing workflow code (E11)"'s barrier reads them, step 3), with its own
 transaction's xid when it held one as the job started; its batches lock, in id order, the deltas
 that snapshot sees (by the top-level transaction id each delta records) other than the sealing
-transaction's own, `FOR UPDATE SKIP LOCKED`, delete exactly those and fold exactly their sums into
-each key's one live pending row of the round (inserting the key's new cumulative row and deleting
-the one it supersedes), in one statement; then it applies each key's pending row into a cut row of
+transaction's own, `FOR UPDATE SKIP LOCKED`, and delete exactly those, one statement a batch,
+keeping their sums in the run's memory; the run then writes each key's one live pending row of the
+round once (its flush: the key's new cumulative row inserted, the one it supersedes deleted); then
+it applies each key's pending row into a cut row of
 the round's generation, written once and never updated, and publishes the generation in
 `ripresa.metric_published` with the seal's time and the low-water mark, below which every delta is
 folded or aborted. A later seal moves that mark only once every recorded transaction has ended, the
@@ -1084,15 +1085,26 @@ per-key read E11's drain calls (`ripresa.metric_key_now`) each raise `25000` at 
 SERIALIZABLE, before they read anything, and are VOLATILE, so their one statement takes a snapshot
 never older than the call; an imported snapshot exists only at those levels, so it is refused too.
 When built, they join section 3's isolation restrictions: they decide nothing, and a READ
-COMMITTED statement finds the newest generation, cut row and pending row first, since everything
-its snapshot can't see was written while it ran. A transaction another session holds keeps dead
-versions from vacuum, which cost these reads what they cost any read (section 7's envelope).
+COMMITTED statement sees every generation, cut row and pending row committed before it began, so
+above the newest it can see it passes only rows committed while it runs and those of a transaction
+still open; the job runs at most once per transaction (below), and a run writes at most one
+generation and, per key, one pending, one cut and one directory row, so an open run costs a probe
+at most one entry it can't see, however many times its transaction calls `tick` and however long it
+stays open. A transaction another session holds keeps dead versions from vacuum, which cost these
+reads what they cost any read (section 7's envelope).
 
-**The `metrics` job** (number 80, after `retention`, section 8): each batch one step of the open
-round (seal; fold 99 deltas, each touching at most two keys, two rows a key; apply at most 165 keys,
-three rows a key; publish), at most 500 rows with its own whatever one key's share of the round,
-the time budget checked between batches (the first batch always); no exception scope; `next_due_at`
-now while a round is open, else `null`; report `folded`, `applied`, `published`. A round with
+**The `metrics` job** (number 80, after `retention`, section 8) runs at most once per transaction:
+the fold's row records the transaction whose run last wrote it, and a later call in the same
+transaction skips the job, `{"skipped": true, "reason": "ran_in_transaction", "next_due_at"}`
+(`next_due_at` now while a round is open), so `tick`'s report lists it among the skipped jobs; a
+savepoint rolled back takes the mark with the run's writes. A run seals at most once and publishes
+at most once. Each batch is one step of the open round (seal; fold 99 deltas, deleted, their sums
+kept in the run's memory, 100 rows; the run's flush, at most 248 keys a batch, two rows a key, once
+per run when the round's fold ends or the run stops; apply at most 165 keys, three rows a key;
+publish), at most 500 rows with its own whatever one key's share of the round, the time budget
+checked between batches (the first batch always), the flush the run owes counted against it at its
+measured cost a key, and a run's keys at most 2,480; no exception scope; `next_due_at` now while a
+round is open, else `null`; report `folded`, `flushed`, `applied`, `published`. A round with
 nothing new publishes only when the published cut is more than 10 s old.
 
 | Function | Returns | Bounds | Roles |

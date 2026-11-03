@@ -1,9 +1,14 @@
 # Observability (E18): design
 
-> **Design round 3, 2026-11-02. Draft for Astra's review: nothing here is built.** Round 3 answers
-> the review of round 2 (R2-B1 to R2-B4): the fold's seal counts its own transaction (2.2), every
-> read runs at READ COMMITTED (2.2), one live pending row per key (2.2), and due work past the
-> demand walk's cap is unknown, never an exact 0 (2.4). Round 2 answered round 1's (B1 to B5, S1 to
+> **Design round 4, 2026-11-02. Draft for Astra's review: nothing here is built.** Round 4 answers
+> the review of round 3 (R3-B1): the `metrics` job runs once per transaction and writes each key's
+> pending row once per run, so an open run leaves a READ COMMITTED reader at most one entry to pass
+> per probe (2.2, "One run per transaction"), with its model, probes and the fold's throughput; how
+> E11's drain count combines the per-key read's "can't answer" with its barrier (2.2); the build
+> plan (2.10). Round 3 answered round 2's (R2-B1 to R2-B4): the fold's seal counts its own
+> transaction (2.2), every read runs at READ COMMITTED (2.2), one live pending row per key (2.2),
+> and due work past the demand walk's cap is unknown, never an exact 0 (2.4). Round 2 answered
+> round 1's (B1 to B5, S1 to
 > S5): provenance in the row (2.1), repairs behind a witness row (2.1), rounds that publish a
 > consistent cut and reads with a physical bound (2.2), `explain`'s order (2.5), value-free spans
 > (2.6), and the should-fix items where they belong. Its decisions are proposals until the
@@ -292,13 +297,15 @@ It stays for what counters can't give: the oldest ready task's age and the deman
   as for any table both read and write, which SDKs, running their own calls at READ COMMITTED,
   never do.
 - *The fold* decides that some deltas are now in the totals, in rounds (2.2): it locks the deltas a
-  batch folds by id (`FOR UPDATE SKIP LOCKED`), deletes exactly those and folds their sums into the
-  round's pending rows, in one statement; it later applies them into cut rows and publishes the
-  round. A delta in flight is invisible and stays. The folding transaction can be a writer too: the
-  job runs last in a tick whose earlier jobs write tasks, and an application may call `tick` twice
-  in one transaction. So its seal counts its own transaction among those that must end before the
-  low-water mark moves, and its round passes over its own deltas, which wait for a later round that
-  sees it committed (2.2, R2-B1). E11's barrier can leave its own backend out only because
+  batch folds by id (`FOR UPDATE SKIP LOCKED`) and deletes exactly those, keeping their sums in its
+  run's memory, and the run writes each key's pending row once (its flush); it later applies them
+  into cut rows and publishes the round. A delta in flight is invisible and stays. The job runs at
+  most once per transaction (R3-B1: a later `tick` call in the same transaction skips it, 2.2), but
+  the folding transaction can still be a writer: the job runs last in a tick whose earlier jobs
+  write tasks, and an application may enqueue in the transaction in which it calls `tick`. So its
+  seal counts its own transaction among those that must end before the low-water mark moves, and
+  its round passes over its own deltas, which wait for a later round that sees it committed (2.2,
+  R2-B1). E11's barrier can leave its own backend out only because
   `drain_status` refuses a transaction that already holds an xid and writes no task. The job runs at READ COMMITTED only, where
   each statement takes a fresh snapshot: called inside a REPEATABLE READ or SERIALIZABLE
   transaction it skips, as for another caller's lock, since a transaction snapshot older than the
@@ -387,17 +394,24 @@ stayed at `main`'s (Part 3.1).
   deltas are never overdue work, since a default read is a published cut either way, so an idle
   install's `tick` waits as long as before. A round with nothing new to fold publishes only when
   the published cut is more than 10 s old, inserting one row of `metric_published` and rewriting no
-  cut row, so an idle install writes once in 10 s and the cut's age stays meaningful.
-- (f) A batch touches at most 500 rows, the fold's own row included (S2 of round 1's review, and
-  R2-B3 for a hot key), with one live pending row per key (2.2): a fold batch takes 99 deltas, each
-  of which deletes itself and touches at most two keys, its routing key and its queue, and each key
-  a batch touches costs two rows, its new cumulative pending row and either the one it supersedes
-  (deleted) or, on the key's first appearance, its directory row; so 99 + 99 × 2 × 2 + 1 = 496. An
-  apply batch takes at most 165 keys, three rows each (its new cut row, its pending row deleted, the
-  cut row its newest published one superseded, deleted): 165 × 3 + 1 = 496; the batch that
-  publishes has fewer keys and adds the published row and the one ten generations old. No key, however
-  hot, costs a batch more than that, so publication never waits on a budget. The time budget is
-  checked only between batches; the first batch always runs.
+  cut row, so an idle install writes once in 10 s and the cut's age stays meaningful. It runs once
+  per transaction (R3-B1, 2.2): a later call in the same transaction reports `{"skipped": true,
+  "reason": "ran_in_transaction", "next_due_at"}`, `next_due_at` now while a round is open, and
+  `tick` lists it among its report's skipped jobs.
+- (f) A batch touches at most 500 rows, the fold's own row included (S2 of round 1's review, R2-B3
+  for a hot key, R3-B1 for the run), with one live pending row per key written once per run (2.2):
+  a fold batch takes 99 deltas, each of which deletes itself, and writes nothing else, their sums
+  kept in the run's memory: 99 + 1 = 100. The run's flush takes at most 248 keys a batch, two rows
+  each (the key's new cumulative pending row, and either the one it supersedes, deleted, or on the
+  key's first appearance its directory row): 248 × 2 + 1 = 497. An apply batch takes at most 165
+  keys, three rows each (its new cut row, its pending row deleted, the cut row its newest published
+  one superseded, deleted): 165 × 3 + 1 = 496; the batch that publishes has fewer keys and adds the
+  published row and the one ten generations old. No key, however hot, costs a batch more than that,
+  so publication never waits on a budget. The time budget is checked only between batches and the
+  first batch always runs; the flush, which the run owes for the deltas it deleted, counts against
+  it: the run stops folding once its time plus its flush's estimate reaches the budget, and before
+  a batch could take its keys past 2,480 (ten flush batches), so the flush overruns the budget by at
+  most that.
 - (g) Every statement is an index probe: the deltas' primary key from `low` in id order, the pending
   rows' `(round, key, batch descending)`, the cut rows' `(key, gen)`, a batch's keys probed from
   `unnest()` through a lateral subquery as rule (g) now prescribes. An idle tick reads the head of
@@ -452,8 +466,9 @@ takes, applies them and publishes; a default read reads the published cut alone.
    (`pg_visible_in_snapshot(xact, S_r)`: `xact` is the writer's top-level transaction id, which the
    delta records, since a row's `xmin` is a subtransaction's id when the writer ran in a savepoint
    and a snapshot lists only top-level ids) other than the sealing transaction's own (`xact <>
-   seal_xid`), lock them `FOR UPDATE SKIP LOCKED`, delete them and fold their sums into the round's
-   pending rows (one live row per key, below), one statement a batch. A delta in flight at the seal
+   seal_xid`), lock them `FOR UPDATE SKIP LOCKED`, delete them and keep their sums in the run's
+   memory, one statement a batch; the run writes each key's pending row once, its flush (one live
+   row per key and one run per transaction, below). A delta in flight at the seal
    is passed over; it commits later, the next seal sees it, and that round folds it. The sealing
    transaction's own deltas are passed over the same way, explicitly: a snapshot leaves its own
    transaction's xid out of its in-progress list (`GetSnapshotData`, procarray.c 15:2364–2369,
@@ -495,18 +510,24 @@ the lock's statement (`NoOvercount`).
 key's pending rows grew with the round, not with a batch: 60,000 deltas of one routing key left 607
 pending rows for it and 607 for its queue, and applying the key into its one insert-once cut row
 deleted 607 rows in one batch (Astra). Enforcing the 500-row rule would have stalled publication
-forever. Now each fold batch, for every key it touches, reads the key's live pending row of the
-round, inserts the new cumulative row (the old sums plus the batch's) under the next batch number,
-and deletes the old one, in the batch's one statement. The table's key is `(round, queue, task,
+forever. Round 3 had each fold batch, for every key it touched, read the key's live pending row of
+the round, insert the new cumulative row (the old sums plus the batch's) under the next batch number,
+and delete the old one, in the batch's one statement; round 4 does the same once per run, in the
+run's flush, with the sums of every batch of the run (R3-B1, "One run per transaction", below). The table's key is `(round, queue, task,
 version, batch)` with `batch` descending, so a key's live row is the first entry of its range, as
 its newest cut row is of `(key, gen)`: a pinned horizon keeps the superseded rows behind it, where
-neither the fold nor a read goes. Every requirement holds: a fold batch writes at most 496 rows and
-an apply batch at most 496 (rule (f) above), whatever one key's share of the round; the partial
-sums stay exact-now-readable at every point, since a fold batch's deletes and its new pending rows,
-and an apply batch's cut rows and its pending deletes, commit together; each cut row is still
-inserted once; nothing on the hot path changes. The directory row a routing key needs is written by
-the fold batch that first gives it a pending row, so the per-key reads find a key before its first
-cut row. On the round-3 prototype (`/tmp/e18r3/probe_b3.py`, every batch in a transaction of its
+neither the fold nor a read goes. Every requirement holds: a fold batch writes at most 100 rows, a
+flush batch at most 497 and an apply batch at most 496 (rule (f) above), whatever one key's share of
+the round; the partial sums stay exact-now-readable in every committed state, since a run's deletes
+and its flush, and an apply batch's cut rows and its pending deletes, commit together; each cut row
+is still inserted once; nothing on the hot path changes. The directory row a routing key needs is
+written by the flush that first gives it a pending row, so the per-key reads find a key before its
+first cut row. On the round-4 prototype (`/tmp/e18r4/probe_budget.py`, runs under a 20 ms budget,
+each in a transaction of its own, every batch's rows counted the same way): 60,000 deltas of one
+key, 16 runs, batches of at most 99 (fold), 4 (flush) and 5 (apply) rows; 1,000 keys of 60 deltas
+interleaved, two rounds (the second's flushes superseding pending rows its earlier runs wrote), 131
+and 121 runs, at most 99, 496 and 330 rows; one live pending row per key and exact-now equal to the
+table after every run checked, the published cut equal to the table. On the round-3 prototype (`/tmp/e18r3/probe_b3.py`, every batch in a transaction of its
 own, its rows counted from `pg_stat_xact_user_tables` before and after): Astra's 60,000 deltas of one
 key took 607 fold batches of at most 104 rows, left one live pending row for the key and one for
 its queue, and one apply batch of 7 rows published 60,000, exact-now answering 60,000 at every
@@ -516,6 +537,83 @@ batch touched 99 keys, took 6,061 fold batches of at most 300 rows and 7 apply b
 throughout; 99 queues of one key each, two deltas a key, gave the worst fold batch, 496 rows.
 Round 2's protocol as the control (99 deltas and one key a batch, as Astra ran it): 607 pending rows
 per key and apply batches of 609 rows.
+
+**One run per transaction** (R3-B1). READ COMMITTED gets rid of old snapshots, not of newer rows
+another transaction hasn't committed. Round 3 let the folder run any number of rounds in one
+transaction (an application calling `tick` again and again), and a reader looking for the newest
+committed generation passed every generation that transaction had written first (Astra: with the
+folder's transaction open over 0, 2,000 and 10,000 rounds, each with newly committed work, the
+newest-generation lookup cost 2, 25 and 120 buffers, a one-queue `metrics` 6, 30 and 125, `demand`
+9, 33 and 128). The same holds within one run for pending rows: round 3's fold batch wrote a key's
+new pending row each time, so a run of many batches over a hot key left as many uncommitted
+versions of it. Round 4 bounds both by a constant:
+
+- *The mark.* The fold's one row (`metric_fold`) records `run_xid`, the transaction whose run last
+  wrote it, set with `pg_current_xact_id()` by the run's one update of that row (the run's state,
+  written once as it returns). A later call compares it with `pg_current_xact_id_if_assigned()`: in
+  the transaction that ran, they're equal (a run's update assigned the xid), and the job skips with
+  `{"skipped": true, "reason": "ran_in_transaction", "next_due_at"}`, `next_due_at` now while a round
+  is open, so `tick`'s report lists it among its skipped jobs and its `next_due_at` says when to
+  call again. In any other transaction they differ (`xid8` is epoch-qualified, so a stale mark never
+  matches after wraparound). A savepoint rolled back over the run restores the row, the mark with
+  it, and a retry in the same transaction runs; a transaction that aborts leaves the row as it was,
+  and the next transaction's call runs. The transaction keeps holding the fold (`tick_lock(80)` and
+  the row's lock) until it ends, so other ticks skip the job meanwhile, as they did in round 3.
+- *One seal and one publication a run.* A run that has published returns; a round spread over
+  several runs takes several transactions.
+- *The sums in the run's memory.* A fold batch locks and deletes its deltas, and keeps their sums
+  per key in the run's own variables (arrays, compacted by key as they grow), writing nothing else.
+  The run writes each key's pending row once, its *flush*, when the round's fold ends or when the
+  run stops early: the key's new cumulative row under the round's next batch number, the row it
+  supersedes deleted, or on its first appearance its directory row, 248 keys a batch. The memory
+  exists only inside the one call of the job, whose writes commit or roll back together, so no
+  statement anywhere sees deltas deleted whose sums aren't in a pending row: another transaction
+  sees the deltas until the run's transaction commits, and the flush with them after; the run's own
+  transaction can't read between its batches. Exact-now and the per-key read are as exact as in
+  round 3, in every committed state.
+- *The budget.* A run stops folding once its elapsed time plus its flush's estimate reaches the
+  budget, the estimate being its keys at the flush's cost a key as earlier runs measured it (a
+  running average kept in the fold's row), and before a fold batch could take its keys past 2,480
+  (two keys a delta at most, so ten flush batches): the flush, which the run owes for the deltas it
+  deleted, overruns the budget by at most ten batches. Rule (f) holds for every batch: 100 rows a
+  fold batch, 497 a flush batch, 496 an apply batch.
+
+So an open run's transaction leaves at most one uncommitted generation and, per key, one pending,
+one cut and one directory version, however many times it calls `tick`, however many batches its
+run takes and however long it then stays open, and a READ COMMITTED probe passes at most one entry
+it can't see before the one it finds. The alternatives cost more: refusing `tick` in a transaction
+that already ran it would break an application's retry loop, where skipping reports what happened;
+committing per batch isn't open to a job inside `tick`'s one transaction (section 8); keeping a
+pending row per batch and having readers skip by a stored bound would put the bound in every read
+and a version per batch back into the index; and a reader that waited for or refused an open fold
+would make every read depend on the folder.
+
+Probes (`/tmp/e18r4/probe_r3b1.py` and Astra's own script run unchanged on the round-4 prototype,
+`/tmp/e18r4/run_astra_open_folder.py`, PostgreSQL 17, buffers on :55442 under the bench lock; the
+entries a probe returned from each index read from `pg_stat_get_xact_tuples_returned` before and
+after it, so a probe that finds its row first returns 1):
+
+| Astra's open folder: rounds attempted in one open transaction | 0 | 2,000 | 10,000 | after its commit |
+|---|---|---|---|---|
+| round 4: runs (the rest skipped) | 1 | 1 (1,999) | 1 (9,999) | |
+| newest-generation lookup, buffers / entries returned | 2 / 1 | 2 / 2 | 2 / 2 | 2 / 1 |
+| one-queue `metrics`, `demand` | 6, 9 | 6, 9 | 6, 9 | 6, 9 |
+| `p_fresh`, `metric_key_now` (their committed deltas in range: 0, 2,000, 10,000) | 10, 8 | 64, 62 | 278, 276 | 278, 276 |
+| control, round 3's rounds piling up (`many_runs`): lookup buffers / entries | 2 / 1 | 25 / 2,001 | 120 / 10,001 | 3 / 1 |
+| control: `metrics`, `demand`, `p_fresh`, `metric_key_now` | 6, 9, 10, 8 | 30, 33, 89, 87 | 125, 128, 394, 392 | 8, 11, 69, 67 |
+
+Astra's script itself gave 2, 6, 9 buffers at 0, 2,000 and 10,000 rounds on round 4 (its assertion
+that the reader's buffers grow tenfold fails, as it should) and reproduced its own numbers on the
+control. `p_fresh` and `metric_key_now` grow only by the committed deltas in their range, which
+`K` bounds. One run over a hot key (5,000 deltas, 51 fold batches, one flush), its transaction then
+left open while 5,000 and 10,000 further transitions committed: the lookup returned 2 entries, the
+key's pending probe 1, its cut probe 1, its directory probe 1, `metrics` and `demand` 4 and 7
+buffers throughout (6 and 9 after its commit); the control writing a pending row every batch
+(`flush_per_batch`, round 3's protocol inside one run) made the key's pending probe return 51. A
+run rolled back in a savepoint and retried in the same transaction, a run whose transaction
+aborted and was retried by the next, and 200 runs rolled back in savepoints before one was kept:
+every probe returned at most 2 entries, buffers 6 and 9 for `metrics` and `demand`; after each
+history exact-now and the default read equal the table and no delta is left below `low`.
 
 **The default read** takes `metric_published`'s newest row (the first entry of a backward scan of
 its key) and, per queue and per routing key in scope (routing keys from an insert-only directory,
@@ -543,9 +641,11 @@ and is VOLATILE, so its statement takes a snapshot when it runs, never older tha
 imported snapshot exists only at those two levels (`SET TRANSACTION SNAPSHOT` needs REPEATABLE READ
 or SERIALIZABLE), so it is refused too. When built, the four join section 3's isolation
 restrictions, with this safety argument: they decide nothing, and the restriction bounds their
-work; a READ COMMITTED statement's snapshot is newer than every generation published before it
-began, so a backward scan meets at most the entries written while it runs (the fold writes one
-generation a round, one batch at a time) before the newest it sees.
+work. A READ COMMITTED statement's snapshot sees every generation committed before it began, so a
+backward scan passes, above the newest it can see, only entries its snapshot can't: those committed
+while it runs, and those of a transaction still open, which is at most one run of the job, holding
+the fold. Round 3 claimed only the first kind; an open folder running round after round disproved
+it (R3-B1), and one run per transaction now bounds the second kind at one entry per probe (below).
 
 The envelope that remains is another session's: one that pins an old horizon keeps dead versions
 from vacuum, and they cost what they cost every PostgreSQL read, the envelope of `tasks_ready`
@@ -564,7 +664,7 @@ of any generation the key's live pending row of the open round and the deltas wi
 low + K` (`K` = 20,000), in one statement. A delta is never updated, so each id has at most one
 index entry, live or dead: the range visits at most `K` entries however many dead ones another
 session pins, and each key in scope costs two probes, its newest cut row and its live pending row,
-each the first entry its READ COMMITTED snapshot can see (2.2, below). Every delta below
+each passing at most one entry an open run wrote ("One run per transaction", above). Every delta below
 `low` is folded or aborted, so while the last id allocated is below `low + K` the sum is exact for
 the read's snapshot. Past that the read can't answer: `metrics(p_fresh => true)` returns the
 published cut with `ripresa_metrics_exact` 0. E11's per-key read is the same read for one routing
