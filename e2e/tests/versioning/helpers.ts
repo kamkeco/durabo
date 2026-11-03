@@ -217,6 +217,28 @@ export async function grow(r: Runner, b: Grown): Promise<void> {
   }
 }
 
+/** A line of export format 1. */
+export type Line = { type: string; task_id?: string } & Record<string, unknown>;
+
+export interface PageLine {
+  type: 'page';
+  next: { filter: Record<string, unknown>; path: string; key: unknown; task: Record<string, unknown> | null; txn: string | null } | null;
+  scanned: number;
+  bytes: number;
+}
+
+/** export_page, as the runner's role: the lines and the page line apart. */
+export async function exportPage(r: Runner, filter: unknown, after: unknown = null, limit = 100): Promise<{ lines: Line[]; page: PageLine }> {
+  const rows = await r.query<{ l: Line }>('select l from ripresa_v1.export_page($1::jsonb, $2::jsonb, $3) as e (l)', [
+    JSON.stringify(filter),
+    after === null ? null : JSON.stringify(after),
+    limit,
+  ]);
+  const last = rows.pop()?.l as unknown as PageLine;
+  if (last?.type !== 'page') throw new Error('export_page ended without its page line');
+  return { lines: rows.map((x) => x.l), page: last };
+}
+
 /** The queue's drains counter. */
 export async function drainsOf(r: Runner, queue: string): Promise<number | null> {
   const rows = await r.query<{ drains: number }>('select drains from ripresa.queues where name = $1', [queue]);

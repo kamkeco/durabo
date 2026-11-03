@@ -97,6 +97,8 @@ const MATRIX: Record<string, Role[]> = {
   'drain_status(text,text,integer)': ['administrator'],
   // The version inventory is an operator read: counts and ids, no values.
   'version_inventory(text,integer,jsonb,integer)': ['observer', 'administrator'],
+  // The export returns payloads, values and results: the observer's, never the administrator's alone.
+  'export_page(jsonb,jsonb,integer)': ['observer'],
 };
 
 interface Fn {

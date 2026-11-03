@@ -84,6 +84,9 @@ from (values
   ('administrator', 'drain_status(text,text,integer)'),                                  -- E11
   -- E11: the version inventory is an operator read, of counts and ids, without values.
   ('observer,administrator', 'version_inventory(text,integer,jsonb,integer)'),           -- E11
+  -- E11: the export returns payloads, values and results: the observer's, never the
+  -- administrator's alone (operators act on tasks without reading the data in them).
+  ('observer', 'export_page(jsonb,jsonb,integer)'),                                       -- E11
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
   -- Deleting finished tasks before their time (E17): an operator's, audited.
