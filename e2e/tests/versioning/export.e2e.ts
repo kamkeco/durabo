@@ -22,7 +22,7 @@ const REFUSED = expect.stringContaining('export continues a task only in the tra
 /** A running task with 33 steps of about 1 MiB each, which no one call returns whole. */
 async function bigTask(e: Engine, queue = 'q'): Promise<{ id: string; lease: Lease }> {
   const id = await e.enqueue(queue, 'job', { big: true });
-  const [lease] = (await e.claim(queue, { limit: 1 })) as [Lease];
+  const lease: Lease = await e.claimOne(queue);
   for (let seq = 0; seq < 33; seq++) await e.putCheckpoint(lease, seq, 'step', `s${seq}`, { ok: BIG });
   return { id, lease };
 }
