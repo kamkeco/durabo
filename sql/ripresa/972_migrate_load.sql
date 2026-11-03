@@ -104,13 +104,14 @@ declare
   v_version int;
   v_sum text;
   v_last int;
-  v_max int := (select coalesce(max(x.version), 0) from ripresa.migrations as x);
+  v_max int;
   v_old ripresa.migrations;
 begin
+  perform ripresa.migration_level_check('migrate_load');
   perform ripresa.migration_owner_check();
   perform ripresa.migration_lock_check();
-  perform ripresa.migration_fresh_check('migrate_load');
   perform ripresa.migration_bundle_check(p_bundle);
+  v_max := (select coalesce(max(x.version), 0) from ripresa.migrations as x);
   for m in select e.value from jsonb_array_elements(p_bundle -> 'migrations') with ordinality as e (value, n) order by e.n loop
     i := i + 1;
     perform ripresa.migration_check(m, i = 1, v_last);

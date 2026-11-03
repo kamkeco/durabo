@@ -2,16 +2,19 @@
 // records; a checksum is mandatory and covers the whole migration; a bundle that doesn't match
 // the database, skips a migration or carries an unqualified name is refused; an older client
 // leaves a newer bundle's unfinished migration alone; the machinery itself is upgraded by a
-// migration's steps; and a release creates and changes objects only in Ripresa's two schemas.
+// migration's steps; and a release creates and changes objects only in Ripresa's two schemas,
+// every object outside them compared by what it is as well as by its owner and ACL (outside.ts).
 // Contract: "Upgrades and history (E17)", "The bundle" and "What the engine guarantees".
 
 import { engineSql } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { MigrationError, migrate } from '../../support/migrate.ts';
-import { sqlError, withScratch } from '../security/helpers.ts';
+import { quoteIdent, sqlError, withScratch } from '../security/helpers.ts';
 import { BUNDLE_FILE, FINISH, bundleWith, checksum, releaseBundle } from './helpers.ts';
 import type { Bundle, Step } from './helpers.ts';
+import { changedObjects, outsideObjects } from './outside.ts';
+import type { OutsideObject } from './outside.ts';
 import { readFileSync } from 'node:fs';
 
 const COLUMN: Step = {
@@ -243,129 +246,10 @@ test('a bundle whose first migration isn\'t version 1 is refused before adoption
   });
 });
 
-/**
- * Every object of the database outside Ripresa's two schemas and the system's (pg_catalog,
- * information_schema, pg_toast, and the temporary schemas the server makes for sessions), with
- * its owner and ACL. That is the other schemas and what is in them (relations and their columns'
- * ACLs, routines, types, operators with their classes and families, collations, conversions, text
- * search objects, statistics, constraints, triggers, policies and rules), and the objects of no
- * schema: the database itself and its settings, extensions, languages, casts, transforms, access
- * methods, event triggers, foreign-data wrappers, servers and user mappings, publications,
- * subscriptions, default privileges and large objects. Roles, memberships, tablespaces and
- * parameter privileges are the cluster's, which other tests change at any moment; a step's
- * memberships are checked at its report instead.
- */
-const OUTSIDE = `
-with outside as (
-  select n.oid, n.nspname from pg_namespace as n
-  where n.nspname not in ('ripresa', 'ripresa_v1', 'pg_catalog', 'information_schema', 'pg_toast')
-    and n.nspname !~ '^pg_(toast_)?temp_'
-)
-select x.kind, x.name, x.owner, x.acl from (
-  select 'schema' as kind, o.nspname::text as name, pg_get_userbyid(n.nspowner)::text as owner, n.nspacl::text as acl
-    from pg_namespace as n join outside as o on o.oid = n.oid
-  union all
-  select 'relation ' || c.relkind::text, c.oid::regclass::text, pg_get_userbyid(c.relowner), c.relacl::text
-    from pg_class as c join outside as o on o.oid = c.relnamespace
-  union all
-  select 'column', c.oid::regclass::text || '.' || a.attname, null, a.attacl::text
-    from pg_attribute as a join pg_class as c on c.oid = a.attrelid join outside as o on o.oid = c.relnamespace
-    where a.attacl is not null
-  union all
-  select 'routine', p.oid::regprocedure::text, pg_get_userbyid(p.proowner), p.proacl::text
-    from pg_proc as p join outside as o on o.oid = p.pronamespace
-  union all
-  select 'type', t.oid::regtype::text, pg_get_userbyid(t.typowner), t.typacl::text
-    from pg_type as t join outside as o on o.oid = t.typnamespace
-  union all
-  select 'operator', p.oid::regoperator::text, pg_get_userbyid(p.oprowner), null
-    from pg_operator as p join outside as o on o.oid = p.oprnamespace
-  union all
-  select 'operator class', o.nspname || '.' || c.opcname, pg_get_userbyid(c.opcowner), null
-    from pg_opclass as c join outside as o on o.oid = c.opcnamespace
-  union all
-  select 'operator family', o.nspname || '.' || f.opfname, pg_get_userbyid(f.opfowner), null
-    from pg_opfamily as f join outside as o on o.oid = f.opfnamespace
-  union all
-  select 'collation', o.nspname || '.' || c.collname, pg_get_userbyid(c.collowner), null
-    from pg_collation as c join outside as o on o.oid = c.collnamespace
-  union all
-  select 'conversion', o.nspname || '.' || c.conname, pg_get_userbyid(c.conowner), null
-    from pg_conversion as c join outside as o on o.oid = c.connamespace
-  union all
-  select 'text search configuration', o.nspname || '.' || c.cfgname, pg_get_userbyid(c.cfgowner), null
-    from pg_ts_config as c join outside as o on o.oid = c.cfgnamespace
-  union all
-  select 'text search dictionary', o.nspname || '.' || d.dictname, pg_get_userbyid(d.dictowner), null
-    from pg_ts_dict as d join outside as o on o.oid = d.dictnamespace
-  union all
-  select 'text search parser', o.nspname || '.' || p.prsname, null, null
-    from pg_ts_parser as p join outside as o on o.oid = p.prsnamespace
-  union all
-  select 'text search template', o.nspname || '.' || t.tmplname, null, null
-    from pg_ts_template as t join outside as o on o.oid = t.tmplnamespace
-  union all
-  select 'statistics', o.nspname || '.' || s.stxname, pg_get_userbyid(s.stxowner), null
-    from pg_statistic_ext as s join outside as o on o.oid = s.stxnamespace
-  union all
-  select 'constraint', o.nspname || '.' || c.conname, null, null
-    from pg_constraint as c join outside as o on o.oid = c.connamespace
-  union all
-  select 'trigger', t.tgname || ' on ' || c.oid::regclass::text, null, null
-    from pg_trigger as t join pg_class as c on c.oid = t.tgrelid join outside as o on o.oid = c.relnamespace
-  union all
-  select 'policy', p.polname || ' on ' || c.oid::regclass::text, null, null
-    from pg_policy as p join pg_class as c on c.oid = p.polrelid join outside as o on o.oid = c.relnamespace
-  union all
-  select 'rule', r.rulename || ' on ' || c.oid::regclass::text, null, null
-    from pg_rewrite as r join pg_class as c on c.oid = r.ev_class join outside as o on o.oid = c.relnamespace
-  union all
-  select 'extension', e.extname, pg_get_userbyid(e.extowner), null
-    from pg_extension as e join pg_namespace as n on n.oid = e.extnamespace
-    where n.nspname not in ('ripresa', 'ripresa_v1')
-  union all
-  select 'database', d.datname, pg_get_userbyid(d.datdba), d.datacl::text
-    from pg_database as d where d.datname = current_database()
-  union all
-  select 'database setting', coalesce(pg_get_userbyid(nullif(s.setrole, 0))::text, 'every role'), null, s.setconfig::text
-    from pg_db_role_setting as s join pg_database as d on d.oid = s.setdatabase where d.datname = current_database()
-  union all
-  select 'language', l.lanname, pg_get_userbyid(l.lanowner), l.lanacl::text from pg_language as l
-  union all
-  select 'cast', format('%s as %s', c.castsource::regtype, c.casttarget::regtype), null, null
-    from pg_cast as c where c.oid >= 16384
-  union all
-  select 'transform', format('%s for %s', t.trftype::regtype, l.lanname), null, null
-    from pg_transform as t join pg_language as l on l.oid = t.trflang
-  union all
-  select 'access method', a.amname, null, null from pg_am as a where a.oid >= 16384
-  union all
-  select 'event trigger', e.evtname, pg_get_userbyid(e.evtowner), null from pg_event_trigger as e
-  union all
-  select 'foreign-data wrapper', w.fdwname, pg_get_userbyid(w.fdwowner), w.fdwacl::text from pg_foreign_data_wrapper as w
-  union all
-  select 'server', s.srvname, pg_get_userbyid(s.srvowner), s.srvacl::text from pg_foreign_server as s
-  union all
-  select 'user mapping', s.srvname || ' for ' || coalesce(pg_get_userbyid(nullif(u.umuser, 0))::text, 'public'), null, null
-    from pg_user_mapping as u join pg_foreign_server as s on s.oid = u.umserver
-  union all
-  select 'publication', p.pubname, pg_get_userbyid(p.pubowner), null from pg_publication as p
-  union all
-  select 'subscription', s.subname, pg_get_userbyid(s.subowner), null
-    from pg_subscription as s join pg_database as d on d.oid = s.subdbid where d.datname = current_database()
-  union all
-  select 'default privileges', coalesce(n.nspname::text, 'every schema') || ' ' || a.defaclobjtype::text, pg_get_userbyid(a.defaclrole), a.defaclacl::text
-    from pg_default_acl as a left join pg_namespace as n on n.oid = a.defaclnamespace
-    where n.nspname is null or n.nspname not in ('ripresa', 'ripresa_v1')
-  union all
-  select 'large object', l.oid::text, pg_get_userbyid(l.lomowner), l.lomacl::text from pg_largeobject_metadata as l
-) as x
-order by x.kind, x.name, x.owner, x.acl`;
-
-test('a release creates and changes objects only in Ripresa\'s two schemas: every migration of the shipped bundle, applied to a scratch install, leaves every object outside them as it was, with its owner and ACL, and so does the install (round 6)', async () => {
+test('a release creates and changes objects only in Ripresa\'s two schemas: every migration of the shipped bundle, applied to a scratch install, leaves every object outside them as it was, with its definition, owner and ACL, and so does the install (round 6; definitions in round 7)', async () => {
   await withScratch(async (scratch) => {
     const admin = await scratch.session();
-    const outside = async (): Promise<{ kind: string; name: string; owner: string | null; acl: string | null }[]> => (await admin.query(OUTSIDE)).rows;
+    const outside = (): Promise<OutsideObject[]> => outsideObjects(admin);
     const empty = await outside();
     // Not vacuous: the database itself and the schema public are there, with their owners.
     expect(empty.filter((o) => o.kind === 'database' || o.kind === 'schema').map((o) => `${o.kind} ${o.name} ${o.owner}`)).toEqual([
@@ -379,5 +263,50 @@ test('a release creates and changes objects only in Ripresa\'s two schemas: ever
     expect(run.schemaVersion).toBe(Number(releaseBundle().migrations.at(-1)?.version));
     expect((await admin.query('select count(*)::int as n from ripresa.migrations where applied_at is null')).rows).toEqual([{ n: 0 }]);
     expect(await outside()).toEqual(before);
+  });
+});
+
+const outsideStep = (statement: string): Step => ({ kind: 'tx', statement, locks: 'RowExclusiveLock', lock_budget_ms: 0, timeout_ms: 5_000 });
+
+test('the comparison sees what an object outside the two schemas is, not only who owns it: a throwaway migration that changes an existing outside function\'s body, adds a column, changes a trigger or a policy, or adds a table to a publication, and an ALTER DATABASE ... SET, each changes the listing (Astra\'s S1-R6)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const owner = await scratch.session(true);
+    // An application's objects in the schema public, the owner's, there before the migrations.
+    await owner.query(`
+      create function public.rv_existing() returns int language sql as 'select 1';
+      create table public.rv_t (a int);
+      create table public.rv_u (a int);
+      create function public.rv_trigger() returns trigger language plpgsql as 'begin return new; end';
+      create trigger rv_trigger before insert on public.rv_t for each row execute function public.rv_trigger();
+      create policy rv_policy on public.rv_t using (true);
+      create publication rv_pub for table public.rv_t`);
+    const controls: readonly (readonly [string, string, string])[] = [
+      ['a changed body of an existing outside function', "create or replace function public.rv_existing() returns int language sql as 'select 2'", 'routine public.rv_existing()'],
+      ['an added column', 'alter table public.rv_t add column b int', 'relation r public.rv_t'],
+      ['a changed trigger', 'create or replace trigger rv_trigger after insert on public.rv_t for each row execute function public.rv_trigger()', 'trigger rv_trigger on public.rv_t'],
+      ['a changed policy', 'alter policy rv_policy on public.rv_t using (false)', 'policy rv_policy on public.rv_t'],
+      ['a table added to an existing publication', 'alter publication rv_pub add table public.rv_u', 'publication rv_pub'],
+    ];
+    const migrations: { name: string; steps: Step[] }[] = [];
+    let before = await outsideObjects(admin);
+    const seen: unknown[] = [];
+    for (const [name, statement] of controls) {
+      migrations.push({ name, steps: [outsideStep(statement), FINISH] });
+      const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) });
+      const after = await outsideObjects(admin);
+      seen.push([name, run.schemaVersion, changedObjects(before, after)]);
+      before = after;
+    }
+    expect(seen).toEqual(controls.map(([name, , changed], i) => [name, 2 + i, [changed]]));
+    // ALTER DATABASE ... SET: a step that runs it fails its report, which refuses a write to the
+    // cluster's catalogs (cluster.e2e.ts), so it runs here as the operator would; the listing sees it.
+    const alter = `alter database ${quoteIdent(scratch.name)} set work_mem = '1MB'`;
+    migrations.push({ name: 'a database setting', steps: [outsideStep(alter), FINISH] });
+    const refused = await sqlError(migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) }));
+    expect([refused?.code, changedObjects(before, await outsideObjects(admin))]).toEqual(['42501', []]);
+    await admin.query(alter);
+    expect(changedObjects(before, await outsideObjects(admin))).toEqual(['database setting every role']);
   });
 });

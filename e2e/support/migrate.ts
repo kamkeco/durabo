@@ -96,7 +96,9 @@ export interface MigrateOptions {
   readonly install?: readonly string[];
   /**
    * The deadline of the whole lock acquisition, on a monotonic clock: every `held` retry, the
-   * own-login takeover's wait for the old session to end, and the calls after it. Default 60 s.
+   * own-login takeover's wait for the old session to end, and the calls after it, each under
+   * statement_timeout set to the time left (a call it cancels, 57014, ends the run with 55P03 once
+   * migrate_unlock() released what was taken). Default 60 s.
    */
   readonly lockWaitMs?: number;
   /**
@@ -229,52 +231,110 @@ async function machineryOrInstall(client: pg.Client, options: MigrateOptions, lo
   }
 }
 
+/** A call the acquisition's deadline cut: no time was left to make it, or statement_timeout canceled it. */
+const LATE = Symbol('late');
+
+/** The acquisition's one deadline, on the monotonic clock, and the session's own statement_timeout. */
+interface Deadline {
+  readonly at: number;
+  readonly sessionTimeout: string;
+}
+
+/**
+ * One acquisition call under the deadline (contract, "The loop", call 2; the CLI's slice 5, S7):
+ * statement_timeout set to the time left, as a statement of its own, and the session's value set
+ * back after it, so no call runs past the deadline on the server. No call once no time is left; a
+ * call that timeout cancels (57014) means the deadline passed. Either way: LATE.
+ */
+async function bounded<T>(client: pg.Client, deadline: Deadline, run: () => Promise<T>): Promise<T | typeof LATE> {
+  const left = Math.floor(deadline.at - monotonic());
+  if (left < 1) return LATE;
+  const restore = async (): Promise<void> => {
+    await client.query("select set_config('statement_timeout', $1, false)", [deadline.sessionTimeout]);
+  };
+  await client.query(`set statement_timeout = ${left}`);
+  let result: T | typeof LATE;
+  try {
+    result = await run();
+  } catch (error) {
+    if (sqlstate(error) !== '57014') {
+      await restore().catch(() => {});
+      throw error;
+    }
+    result = LATE;
+  }
+  await restore();
+  return result;
+}
+
+/**
+ * The deadline passed: releases whatever the session took (a canceled migrate_lock may hold key 70
+ * without 71), then stops with 55P03.
+ */
+async function lateStop(client: pg.Client, message: string): Promise<never> {
+  await client.query('select ripresa.migrate_unlock()');
+  throw new MigrationError(message, '55P03');
+}
+
 /**
  * Ends a session of this client's own login role that holds the lock with its role set to the
  * owner: only a role with the login role's privileges may end it, so as the login role (SET ROLE
- * NONE), and only while that pid is still a session of it; then sets the role back.
+ * NONE), and only while that pid is still a session of it; then sets the role back. Each call runs
+ * under the deadline: past it, the run stops with 55P03 naming the session.
  */
-async function endOwnSession(client: pg.Client, pid: number, deadline: number, options: MigrateOptions): Promise<void> {
+async function endOwnSession(client: pg.Client, pid: number, deadline: Deadline, options: MigrateOptions): Promise<void> {
   const role = (await client.query<{ role: string }>('select current_user as role')).rows[0]!.role;
   const alive =
     options.sessionAlive ?? (async (c: pg.Client, p: number): Promise<boolean> => (await c.query('select 1 from pg_stat_activity where pid = $1', [p])).rows.length > 0);
+  let late = false;
   await client.query('set role none');
   try {
-    // Without a timeout, which would wait for the session on the server whatever the deadline: its
-    // answer, false or a warning included, proves nothing, and the session is gone only once
-    // pg_stat_activity no longer shows it, looked for every 50 ms until the acquisition's deadline.
-    await client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]);
-    while (await alive(client, pid)) {
-      if (monotonic() >= deadline) {
-        throw new MigrationError(`session ${pid}, which holds the migration lock, didn't end before the lock's deadline`, '55P03');
-      }
-      await sleep(Math.min(50, Math.max(0, deadline - monotonic())));
+    // Without a timeout of its own, which would wait for the session on the server whatever the
+    // deadline: its answer, false or a warning included, proves nothing, and the session is gone
+    // only once pg_stat_activity no longer shows it, looked for every 50 ms until the deadline.
+    const asked = await bounded(client, deadline, () =>
+      client.query('select pg_terminate_backend(a.pid) from pg_stat_activity as a where a.pid = $1 and a.usename = session_user', [pid]),
+    );
+    late = asked === LATE;
+    while (!late) {
+      const there = await bounded(client, deadline, () => alive(client, pid));
+      if (there === false) break;
+      late = there === LATE || monotonic() >= deadline.at;
+      if (!late) await sleep(Math.min(50, Math.max(0, deadline.at - monotonic())));
     }
   } finally {
     await client.query("select set_config('role', $1, false)", [role]);
   }
+  if (late) await lateStop(client, `session ${pid}, which holds the migration lock, didn't end before the lock's deadline`);
 }
 
 async function takeLock(client: pg.Client, options: MigrateOptions, log: (line: string) => void): Promise<LockRow> {
-  const deadline = monotonic() + (options.lockWaitMs ?? 60_000);
+  const at = monotonic() + (options.lockWaitMs ?? 60_000);
+  const deadline: Deadline = { at, sessionTimeout: (await client.query<{ t: string }>("select current_setting('statement_timeout') as t")).rows[0]!.t };
   let said = '';
   let ended: number | null = null;
+  let last: LockRow | undefined;
+  const heldStop = (): Promise<never> =>
+    lateStop(client, last === undefined ? "the lock's deadline passed before migrate_lock answered" : `the migration lock is held: ${last.advice}`);
   for (;;) {
-    const lock = (await client.query<LockRow>('select * from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!;
+    const lock = await bounded(client, deadline, async () => (await client.query<LockRow>('select * from ripresa.migrate_lock($1)', [options.takeover ?? false])).rows[0]!);
+    if (lock === LATE) return heldStop();
+    // An answer that came back within its timeout is accepted, the deadline passed meanwhile or not.
+    if (lock.status === 'acquired' || lock.status === 'taken over') {
+      const from = lock.status === 'taken over' ? lock.pid : ended;
+      if (from !== null) log(`took the migration lock over from session ${from}`);
+      return lock;
+    }
+    last = lock;
     if (lock.status === 'held by your login role') {
       log(`ending session ${lock.pid} of this client's login role, which holds the migration lock with its role set to the owner`);
       await endOwnSession(client, lock.pid!, deadline, options);
       ended = lock.pid;
       continue;
     }
-    if (lock.status !== 'held') {
-      const from = lock.status === 'taken over' ? lock.pid : ended;
-      if (from !== null) log(`took the migration lock over from session ${from}`);
-      return lock;
-    }
     if (lock.advice !== said) log(`waiting for the migration lock: ${(said = lock.advice ?? '')}`);
-    if (monotonic() >= deadline) throw new MigrationError(`the migration lock is held: ${lock.advice}`, '55P03');
-    await sleep(Math.min(1_000, Math.max(0, deadline - monotonic())));
+    if (monotonic() >= deadline.at) return heldStop();
+    await sleep(Math.min(1_000, Math.max(0, deadline.at - monotonic())));
   }
 }
 
