@@ -13,10 +13,9 @@ import { expect, test } from '../../fixtures/index.ts';
 import type { TestDb } from '../../fixtures/index.ts';
 import { backendPidOf } from '../../support/backends.ts';
 import { migrate } from '../../support/migrate.ts';
-import type { MigrateResult } from '../../support/migrate.ts';
-import { waitUntil } from '../../support/wait.ts';
+import type { MigrateOptions, MigrateResult } from '../../support/migrate.ts';
 import { sqlError, withScratch } from '../security/helpers.ts';
-import { FINISH, bundleWith, checksum, releaseBundle, withLoginRoles } from './helpers.ts';
+import { FINISH, bundleWith, checksum, gone, lingering, releaseBundle, withLoginRoles } from './helpers.ts';
 import type { Step } from './helpers.ts';
 
 const outcome = (run: MigrateResult): string[] => run.events.map((e) => `${e.step} ${e.phase} ${e.status}`);
@@ -191,18 +190,11 @@ test('the own-login takeover keeps the deadline within about 100 ms when the ses
         await stuck.query("select set_config('role', $1, false)", [scratch.owner]);
         const pid = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
         expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
-        // A session that can't end for about 3 s once signalled: blocked writing to a program that
-        // never reads, the write restarted after the signal, until the program exits. The program
-        // ignores SIGTERM, which pg_terminate_backend sends to the backend's whole process group:
-        // a program that died of it would close the pipe, and the session would end at once.
+        // A session that can't end for about 3 s once signalled (helpers.ts's lingering, which
+        // waits until its program ignores the signal: before round 7 the test could signal it first
+        // on a busy machine, and the session ended at once).
         await stuck.query('set role none');
-        const copying = stuck
-          .query(`copy (select repeat('x', 1000) from generate_series(1, 2000)) to program 'trap "" TERM; exec sleep 3'`)
-          .catch(() => undefined);
-        await waitUntil(
-          async () => ((await admin.query("select 1 from pg_stat_activity where pid = $1 and state = 'active' and query like 'copy%'", [pid])).rows.length > 0 ? true : undefined),
-          `session ${pid} isn't copying`,
-        );
+        const { copying } = await lingering(stuck, admin, 3);
         let start = 0;
         const error = await sqlError(
           migrate({ url: member!.url, role: scratch.owner, bundle, takeover: true, lockWaitMs: 1_000, hook: (point) => void (point === 'lock' && (start = performance.now())) }),
@@ -220,6 +212,70 @@ test('the own-login takeover keeps the deadline within about 100 ms when the ses
       }
     });
   });
+});
+
+/** A run's error and how long after its deadline it ended, from the call to migrate_lock that starts it to the end of the cleanup. */
+async function timedRun(options: MigrateOptions & { lockWaitMs: number }): Promise<{ code: string | undefined; message: string | undefined; late: string }> {
+  let start = 0;
+  const error = await sqlError(migrate({ ...options, hook: (point) => void (point === 'lock' && (start = performance.now())) }));
+  const late = Math.round(performance.now() - start - options.lockWaitMs);
+  return { code: error?.code, message: error?.message, late: late < 150 ? 'under 150 ms' : `${late} ms` };
+}
+
+test('one deadline bounds every acquisition call: a look for the ended session slower than the time left is canceled by statement_timeout, and the run stops with 55P03 within the deadline plus 150 ms instead of taking the lock late (Astra\'s F1)', async () => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const bundle = JSON.stringify(releaseBundle());
+    // The holder logged in as the client's own login role and set its role to the owner, so the
+    // takeover is the client's own (held by your login role).
+    const holder = await scratch.session(true);
+    const pid = (await holder.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
+    expect((await holder.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    // Astra's control: each look waits 250 ms before it reads pg_stat_activity; the deadline is 50 ms.
+    const slow = async (client: pg.Client, p: number): Promise<boolean> => {
+      await client.query('select pg_sleep(0.25)');
+      return (await client.query('select 1 from pg_stat_activity where pid = $1', [p])).rows.length > 0;
+    };
+    expect(await timedRun({ url: scratch.directUrl, role: scratch.owner, bundle, takeover: true, lockWaitMs: 50, sessionAlive: slow })).toEqual({
+      code: '55P03',
+      message: `session ${pid}, which holds the migration lock, didn't end before the lock's deadline`,
+      late: 'under 150 ms',
+    });
+    // It took nothing: the next run takes the lock at once.
+    expect((await migrate({ url: scratch.directUrl, role: scratch.owner, bundle, lockWaitMs: 1_000 })).schemaVersion).toBe(1);
+  });
+});
+
+test('a held wait and the owner\'s takeover each end within the deadline plus 150 ms: migrate_lock runs under statement_timeout set to the time left, so the engine\'s wait for a session that lingers is cut at the deadline (round 7, F1)', async ({ db }) => {
+  const bundle = JSON.stringify(releaseBundle());
+  const stuck = new pg.Client({ connectionString: db.directUrl, application_name: 'e17-lingers' });
+  stuck.on('error', () => {});
+  await stuck.connect();
+  try {
+    const pid = (await stuck.query<{ pid: number }>('select pg_backend_pid() as pid')).rows[0]!.pid;
+    expect((await stuck.query('select status from ripresa.migrate_lock()')).rows).toEqual([{ status: 'acquired' }]);
+    // A held wait: the client asks about once a second, then stops at the deadline.
+    expect(await timedRun({ url: db.directUrl, bundle, lockWaitMs: 1_300 })).toEqual({
+      code: '55P03',
+      message:
+        `the migration lock is held: session ${pid} of the owner holds Ripresa's migration lock (advisory key (1380536402, 70)): another migration, ` +
+        `a maintenance pass, or a client that lost its connection. Wait for it, or end it with select pg_terminate_backend(${pid}), or take over ` +
+        '(the owner may end its own sessions)',
+      late: 'under 150 ms',
+    });
+    // The owner's takeover of a session that lingers once it is asked to end: the engine waits for it
+    // up to about 1 s, and statement_timeout cancels that call at the 600 ms deadline.
+    const { copying } = await lingering(stuck, await db.session(), 6);
+    expect(await timedRun({ url: db.directUrl, bundle, takeover: true, lockWaitMs: 600 })).toEqual({
+      code: '55P03',
+      message: "the lock's deadline passed before migrate_lock answered",
+      late: 'under 150 ms',
+    });
+    await copying;
+    await gone(db, pid);
+  } finally {
+    await stuck.end().catch(() => {});
+  }
 });
 
 test('a client that carries the install files installs them where nothing is installed, in one transaction that records the base, and starts again at call 1; a dry run never installs (round 6)', async ({ db }) => {

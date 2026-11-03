@@ -37,6 +37,32 @@ end $$;
 
 do $$ begin perform ripresa.migration_owner_check(); end $$;
 
+-- Every migrate_* function starts here, before it reads anything (round 7, Astra's S2-R6): the
+-- migration loop runs at READ COMMITTED (contract, section 3's isolation restrictions, and "The
+-- loop"), where each statement reads what committed before it started. At REPEATABLE READ or
+-- SERIALIZABLE a call reads the catalogs and the migrations through its transaction's snapshot,
+-- which can be older than the migration lock and than a grant: migrate_lock and a step's converging
+-- report would miss a GRANT CREATE on the schemas committed after it, so a step would commit while
+-- another role can create objects there, and migrate_adopt, migrate_load and migrate_next would read
+-- the records as they were before another session's run. So each refuses those levels with 25000,
+-- as patched and drain_status do (E11), a dry run's calls included. machinery_version() and
+-- schema_version() only read a version, and answer at any level.
+create function ripresa.migration_level_check(p_call text) returns void
+language plpgsql stable
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if current_setting('transaction_isolation') in ('repeatable read', 'serializable') then
+    raise exception using errcode = '25000',
+      message = format('migrations: %s: Ripresa''s migration loop runs at READ COMMITTED, not %s', p_call,
+                       upper(current_setting('transaction_isolation'))),
+      detail = 'Each of its calls reads the catalogs and the migrations as they are when its statement starts; a REPEATABLE READ '
+               'or SERIALIZABLE snapshot can be older than the migration lock, and than a grant of CREATE on Ripresa''s schemas.',
+      hint = 'Run the loop''s calls in autocommit or in READ COMMITTED transactions: set default_transaction_isolation to '
+             '''read committed'' for the migration session, as the loop''s clients do.';
+  end if;
+end $$;
+
 -- One row per migration this database has: recorded by the install that created it (install),
 -- by migrate_adopt for an install from before E17 (adopt), or registered from a bundle (load).
 create table ripresa.migrations (
@@ -49,6 +75,45 @@ create table ripresa.migrations (
   applied_at timestamptz,
   check ((recorded_by = 'load') or (steps = 0 and applied_at is not null))
 );
+
+-- The schema version, the highest migration applied, kept exact in one row (round 7, Astra's CLI
+-- review S12): schema_version() (973) read it by a backward scan of migrations_pkey that passed
+-- every newer migration registered but not applied, 13,002 index entries for 12,000 of them, and
+-- an index restricted to applied migrations would leave the cost to the planner's choice, which
+-- stale statistics can turn back to the primary key. The trigger keeps the row on every write to
+-- ripresa.migrations: a migration recorded applied (the install's base, an adoption,
+-- migrate_done's last step through migration_step_finish) raises it; a delete, a truncation or an
+-- update that takes an applied migration away, which no engine call makes, counts it again.
+create table ripresa.migration_applied (
+  one boolean primary key default true check (one),
+  version int not null default 0
+);
+insert into ripresa.migration_applied default values;
+
+create function ripresa.migration_applied_keep() returns trigger
+language plpgsql volatile
+set search_path = pg_catalog, pg_temp
+as $$
+begin
+  if tg_op = 'INSERT' or (tg_op = 'UPDATE' and (old.applied_at is null or (new.applied_at is not null and new.version = old.version))) then
+    if new.applied_at is not null then
+      update ripresa.migration_applied as a set version = new.version where a.one and a.version < new.version;
+    end if;
+  elsif tg_op = 'TRUNCATE' or old.applied_at is not null then
+    update ripresa.migration_applied as a
+    set version = coalesce((select max(m.version) from ripresa.migrations as m where m.applied_at is not null), 0)
+    where a.one;
+  end if;
+  return null;
+end $$;
+
+create trigger migration_applied_rows
+after insert or update or delete on ripresa.migrations
+for each row execute function ripresa.migration_applied_keep();
+
+create trigger migration_applied_truncate
+after truncate on ripresa.migrations
+for each statement execute function ripresa.migration_applied_keep();
 
 -- The steps of every migration registered from a bundle, and their progress. A step's members are
 -- the bundle's (contract, "The bundle"); started_at to last_error are the engine's.
@@ -106,16 +171,6 @@ create table ripresa.migration_begun (
   step int
 );
 insert into ripresa.migration_begun default values;
-
--- One row, which migrate_adopt, migrate_load and migrate_next each update before they read anything
--- (migration_fresh_check, 971): at REPEATABLE READ or SERIALIZABLE, a call whose snapshot is older
--- than another session's committed call fails there with 40001, instead of reading the migrations
--- as they were before that session's run (the loop's calls run in autocommit: contract, "The loop").
-create table ripresa.migration_calls (
-  one boolean primary key default true check (one),
-  calls bigint not null default 0
-);
-insert into ripresa.migration_calls default values;
 
 -- Lock modes as pg_locks names them, weakest first.
 create function ripresa.migration_lock_modes() returns text[]
