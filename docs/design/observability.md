@@ -491,15 +491,32 @@ those `S_r` sees, since round `r` folds each one `S_r` sees that no earlier roun
 earlier seal's deltas are visible in `S_r`) and none it doesn't. A late commit is folded by the
 first round whose seal sees it; a rollback's delta is never visible, nor a savepoint's rolled back
 inside a writer that commits (its row is dead, though its top-level xid commits). `specs/MetricRounds.tla`
-checks this, the low-water mark, the batch budget and the repair's witness with TLC (round 3: 19
-checks, all as expected, host JDK 21, two workers, one at a time). Its correct configurations: three
-writers, the first of which is also the folder, running rounds inside its own transaction before or
-after its insert and holding the fold until it commits, two of them on the hot key, so its live
-pending row spans two batches and the apply takes more than one (1,287,707 states); two writers
-that may roll their insert back in a savepoint and commit, the folder among them (61,231); the
-repair at READ COMMITTED beside a running fold, one lost delta, two repairs (316,440). Every
-reachability witness is reached, the folder's two rounds before its commit with its own delta then
-folded included. The broken variants are caught: round 1's partial fold publishing its totals
+checks this, the low-water mark, the batch budget, the repair's witness and, since round 4, what an
+open run costs a reader with TLC (round 4: 27 checks, all as expected, host JDK 21, two workers, one
+at a time, `/tmp/e18r4/tlc_all.log`). Every run of the job is a transaction's, a tick's (committed
+as the run ends) or the folder's; the folder's transaction runs the job once, before or after its
+insert, and holds the fold until it commits, as long as it likes while others commit. A run seals
+and publishes at most once, its fold batches take deltas into its memory, and its flush writes each
+key's pending row once. The model counts, per probe a reader makes, the entries an open run's
+transaction wrote that the reader can't see: generations, and per key the pending row of the round
+after the committed generation, the newest cut row and the directory row; `ReaderSkipsBounded`, at
+most one of each, holds in every state, open runs included, where the logical invariants hold in
+the states readers see (no run's transaction open). Its correct configurations: three writers, the
+first of which is also the folder, two of them on the hot key, so its live pending row spans two
+batches and the apply takes more than one (2,609,452 states); two writers that may roll their insert
+back in a savepoint and commit, the folder among them (88,387); the repair at READ COMMITTED beside a
+running fold, one lost delta, two repairs (704,328); and, for the abort and retry histories, a run of
+the folder's rolled back in a savepoint (the mark with it) and retried in its transaction, the
+folder's transaction aborted after its run, and a tick's run aborted, each restoring the fold's state
+at the run's start (585,164). Every reachability witness is reached: the folder passing over its own
+delta and a later round folding it, the bound reached (an open run's generation, and a key's pending
+and cut row, unseen at once), a writer committing while the folder holds its finished run open, a run
+stopped mid-fold with the round going on in a later one, a retried run publishing in the transaction
+whose savepoint rolled the first back, and a rolled-back run that had published. The broken variants
+are caught: R3-B1's two, a folder's transaction running the job again after its run, as round 3
+allowed (`ManyRuns`: a second uncommitted generation, `ReaderSkipsBounded`, 4,854 states), and round
+3's pending row written by every fold batch of a run (`FlushPerBatch`: two uncommitted pending rows of
+the hot key, `ReaderSkipsBounded`, 3,073 states); and as before: round 1's partial fold publishing its totals
 (`CutIsSnapshot`), a `low` that passes the last id folded without the horizon (`ExactNowCorrect`),
 a seal that leaves its own xid out (R2-B1, `ExactNowCorrect`: its own delta below `low` after it
 commits, in 12 steps), a round that folds its own transaction's delta (`CutIsSnapshot`), round 2's
