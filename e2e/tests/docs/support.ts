@@ -231,8 +231,17 @@ export interface BuildResult {
   readonly output: string;
 }
 
+/**
+ * Installs site/'s locked packages (from uv's cache, or the index when it lacks one), as CI's docs
+ * job does before it builds: the build that follows may then fetch nothing.
+ */
+export async function syncSite(): Promise<void> {
+  await promisify(execFile)('uv', ['sync', '--frozen', '--quiet', '--project', SITE_DIR], { timeout: 240_000 });
+}
+
 /** Runs scripts/build-docs.sh into `out`, with uv offline and every proxy pointing nowhere. */
 export async function buildSite(out: string, env: Readonly<Record<string, string>> = {}): Promise<BuildResult> {
+  await syncSite();
   const nowhere = 'http://127.0.0.1:9';
   try {
     const { stdout, stderr } = await promisify(execFile)(join(REPO_ROOT, 'scripts', 'build-docs.sh'), [out], {

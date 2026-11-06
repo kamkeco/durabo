@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 
 import { REPO_ROOT } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
-import { buildSite, PAGES_DIR, SITE_DIR } from './support.ts';
+import { buildSite, PAGES_DIR, SITE_DIR, syncSite } from './support.ts';
 
 /** The hook's mounts: repository path -> site path. */
 function mounts(): [string, string][] {
@@ -139,6 +139,7 @@ test.describe('docs: the site', () => {
       }
     };
     try {
+      await syncSite();
       for (const part of ['mkdocs.yml', 'hooks', 'docs']) cpSync(join(SITE_DIR, part), join(copy, part), { recursive: true });
       const config = readFileSync(join(copy, 'mkdocs.yml'), 'utf8').replace('paths: [../sdk/python/src]', `paths: [${JSON.stringify(join(REPO_ROOT, 'sdk', 'python', 'src'))}]`);
       writeFileSync(join(copy, 'mkdocs.yml'), config);
