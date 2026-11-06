@@ -608,7 +608,111 @@ app = ripresa.App(dsn, encryption=AesGcmSiv(keys, current="2026-11"))
 - **The format** is the core contract's section 6, item 22: a 1.0 promise, since encrypted data
   outlives a release. The TypeScript SDK adopts it in 1.1, to read and write the same values.
 
-## Testing observer
+## Testing
+
+`ripresa.testing` is the testing kit: virtual time, an in-process worker, named fault points, a
+pytest plugin and history helpers. Everything in it is for tests; none of it costs a production
+process more than a `None` check.
+
+```python
+import pytest
+from ripresa import testing
+from myproject.tasks import app, place_order
+
+@pytest.mark.asyncio
+async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
+    ref = await place_order.enqueue({"id": "A1"})
+    await ripresa_worker.drain(auto_advance=True)       # a day of ctx.sleep in milliseconds
+    await ripresa_worker.until(ref, "succeeded")
+    await testing.assert_once(ripresa_app, ref, "charge")
+```
+
+### Virtual time
+
+`testing.VirtualClock(start=None)` moves only when the test moves it: `clock.advance(seconds or
+timedelta)` and `clock.set(when)` (forward moves the monotonic time too; backward only the
+engine's instant). `testing.install_clock(app, clock)` puts one app on it, never the process (two
+apps can differ), before the app opens a connection:
+
+- The engine follows it on a test install: before an engine call, each of the app's own connections
+  (its producer pools, the worker's pool and transaction pools, the renewal connection and the
+  listener's session) sets `ripresa.fake_now` to the clock's instant if the clock moved since that
+  connection last set it. Durable sleeps, receive and wait timeouts, deadlines, lease expiry,
+  schedules and `tick` all move with it. A connection you pass as `conn=` is yours: set it there
+  yourself. On an install that isn't a test install the engine ignores the setting.
+- The SDK follows it for the leases (renewal cadence, the local lease deadline and its abort), a
+  suspension's grace, step and transaction retry back-offs, and `result()`'s `timeout`. Sleeps on
+  the clock end in deadline order when it moves, from any thread.
+- Real on purpose: libpq's and PostgreSQL's own timers (connect timeout, keepalives, TCP user
+  timeout, `statement_timeout`, `lock_timeout`); the worker's I/O cadences (claim polling, `tick`,
+  the listener's reconnects and pings, health) so a worker under a stopped clock still claims what
+  is due; `result()`'s polling pause; and step and transaction `timeout=`, which bound real work.
+- A jump can pass an attempt's abort and its local lease deadline at once: on a virtual clock, code
+  past a limit gets 1 s of real time to end before it counts as stuck, and the faulthandler
+  backstop (a real-time timer) is never armed.
+
+The real clock is the default, at the cost of one method call over `time.monotonic()`.
+
+### The in-process worker
+
+`async with testing.worker(app, queues=..., clock=..., **settings) as w:` runs the production worker
+(`app.worker(..., handle_signals=False)`, a 0.05 s poll by default, `boundary=testing.fault_boundary`)
+on the test's own event loop.
+
+- `await w.drain(auto_advance=False, timeout=30)`: claims and ticks until no task of its queues is
+  due or running. With `auto_advance=True` (a virtual clock), it then moves the clock to the next
+  due moment of those queues (a task's `run_at`, a wait's timeout, a start or total deadline, a
+  schedule's next fire), or, while only handlers asleep on the clock run (a step's retry back-off),
+  to the end of the earliest such sleep, and goes on until nothing is due.
+- `await w.until(ref, "succeeded", timeout=30)` and `w.stop()`; leaving the block stops the worker.
+- One difference from production: user code still running past a limit (the local lease deadline,
+  a suspension's grace) doesn't end the process with 70; the worker stops and the test gets
+  `testing.StuckHandler` from its next `drain`/`until` or at the block's exit.
+
+The helpers read as the test install's owner: `drain` reads `ripresa.tasks`, and
+`testing.history(app, ref)` returns a task's records (`Record(seq, kind, name, value)`, the `ok`
+value opened through the app's codec, decryption included); `testing.assert_once(app, ref, name)`
+asserts exactly one record of that name. Replaying a finished task's handler against its history
+isn't in the kit yet.
+
+### Fault points
+
+`testing.arm(point, action, at=1, times=1, seconds=0.0, error=None)` arms one point for the process;
+`testing.release(point)`, `testing.disarm(point=None)`, `testing.fired(point)`. The points
+(`testing.FAULT_POINTS`): `claim.sent` (a claim answered, before the SDK reads it),
+`checkpoint.before_write`, `checkpoint.committed_unanswered` (put_checkpoint committed, before its
+answer is read), `transaction.before_commit`, `transaction.commit_unanswered` (the step's COMMIT
+succeeded, before the SDK learns so), `renew.answer_lost`, `complete.before_send`, `listener.dropped`,
+and the ten boundary points below, which fire through `testing.fault_boundary` (a testing observer;
+`testing.worker` passes it). The actions: `hold` (until released, or until the attempt may no longer
+act at a boundary point), `raise` (`error`, by default a lost connection), `drop_answer` (a lost
+connection after the server did the work: the in-doubt paths), `delay` (real seconds) and `kill`
+(`os._exit(137)`, as a SIGKILL).
+
+Only `ripresa.testing` arms faults: the SDK never reads an environment variable for them, so a
+production process with a stray `RIPRESA_FAULTS` arms nothing. A runner script that wants it (E15's
+workbench) calls `testing.arm_from_env()` itself, which reads `point:action[@at][*times][=seconds]`
+entries separated by commas, `transaction.commit_unanswered:drop_answer@3` say.
+
+### The pytest plugin
+
+Opt-in, never a `pytest11` entry point, so installing ripresa changes no project's pytest run:
+`pip install 'ripresa[testing]'` (pytest, pytest-asyncio), then `pytest_plugins =
+["ripresa.testing.pytest"]` in a conftest or `pytest -p ripresa.testing.pytest`. Settings: ini
+`ripresa_app = myproject.tasks:app` (or `RIPRESA_APP`) and `ripresa_dsn` (or `RIPRESA_TEST_DSN`): a
+server and a login that may create databases. Fixtures:
+
+- `ripresa_template` (session): a template database installed by this SDK's own `migrate()` as a
+  test install, named by a hash of the engine it ships, made once and kept.
+- `ripresa_db`: a database copied from it for the test, dropped at teardown; its DSN.
+- `ripresa_app`: the app under test, on `ripresa_db`.
+- `ripresa_clock`: a `VirtualClock` installed on it.
+- `ripresa_worker`: `testing.worker(ripresa_app, clock=ripresa_clock)`.
+- `ripresa_faults`: `ripresa.testing`, every fault disarmed at teardown.
+
+The plugin never creates a role: roles are cluster-wide.
+
+### Testing observer
 
 `app.worker(..., boundary=observer)` awaits `observer(point, info, signal)` at fixed points of
 each attempt, on that attempt's own path, so a test can hold an attempt at a point (and let its
@@ -647,7 +751,7 @@ lists the points in order: `worker_ready`, `after_claim`, `after_checkpoint`, `b
 - A worker runs at most 1,000 handlers at once and 1,000 task types: the engine's batch limits.
 - Not in this slice yet: send/receive, child workflows, patches, continue as
   new, liveness endpoints (the listener's state and last ping aren't reported yet), OpenTelemetry,
-  the testing kit and packaged SQL files.
+  replaying a task's handler against its history in tests, and packaged SQL files.
 
 ## Development
 
