@@ -55,6 +55,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from ._clock import VirtualClock
+from ._testing_faults import FAULT_POINTS, KILL_STATUS, Armed, arm, arm_from_env, disarm, fault_boundary, fired, release
 from ._testing_worker import InProcessWorker, StuckHandler, worker
 
 if TYPE_CHECKING:
@@ -62,6 +63,9 @@ if TYPE_CHECKING:
     from ._lease import Lease, Work
 
 __all__ = [
+    "FAULT_POINTS",
+    "KILL_STATUS",
+    "Armed",
     "Boundary",
     "BoundaryInfo",
     "BoundaryPoint",
@@ -69,7 +73,13 @@ __all__ = [
     "InProcessWorker",
     "StuckHandler",
     "VirtualClock",
+    "arm",
+    "arm_from_env",
+    "disarm",
+    "fault_boundary",
+    "fired",
     "install_clock",
+    "release",
     "worker",
 ]
 

@@ -33,6 +33,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool, ConnectionPool, PoolTimeout
 
+from . import _faults
 from ._clock import pool_check, pool_check_sync
 from ._codec import debug_values as codec_debug
 from ._codec import decode
@@ -74,6 +75,7 @@ from ._sql import (
     FAIL,
     HEARTBEAT_WORKER,
     PROTOCOL_RANGE,
+    PUT_CHECKPOINT,
     QUARANTINE,
     RECONCILE_SCHEDULES,
     REGISTER_WORKER,
@@ -87,6 +89,16 @@ from ._transaction import EngineDatabase, engine_database
 from ._waits import profile_problem
 from ._work import CountingExecutor, begin, task_factory
 from .testing import Boundary, BoundaryInfo, BoundarySignal, hold
+
+# Named fault points on the pool's engine calls (``_faults.py``): before the call is sent, and after
+# it answered, before the SDK reads the answer.
+_FAULT_BEFORE: dict[str, str] = {PUT_CHECKPOINT: "checkpoint.before_write", COMPLETE: "complete.before_send"}
+_FAULT_AFTER: dict[str, str] = {PUT_CHECKPOINT: "checkpoint.committed_unanswered", CLAIM: "claim.sent"}
+
+
+def _fault_at(points: dict[str, str], sql: object) -> str | None:
+    return points.get(sql) if isinstance(sql, str) else None
+
 
 if TYPE_CHECKING:
     from ._app import App
@@ -485,11 +497,15 @@ class Worker:
         async def once() -> tuple[list[dict[str, Any]], float]:
             async with pool.connection() as conn:
                 await self._greet(conn)
+                if _faults.ARMED is not None and (point := _fault_at(_FAULT_BEFORE, sql)) is not None:
+                    await _faults.fire(point)
                 cur = conn.cursor(row_factory=dict_row)
                 sent = self._clock.now()
                 await cur.execute(sql, params)
                 rows = await cur.fetchall()
                 self._answered = time.monotonic()  # health(): the pool answered
+                if _faults.ARMED is not None and (point := _fault_at(_FAULT_AFTER, sql)) is not None:
+                    await _faults.fire(point)
                 return rows, sent
 
         while True:

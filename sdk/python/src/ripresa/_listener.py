@@ -36,6 +36,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from . import _faults
 from ._clock import REAL, Clock, sync_fake_now
 from ._conn import PROTOCOL, READ_COMMITTED, log
 from ._dberrors import no_answer_code
@@ -752,6 +753,8 @@ async def _execute(
     conn: psycopg.AsyncConnection[Any], query: Any, params: tuple[Any, ...] | None, rows: bool, clock: Clock = REAL
 ) -> list[dict[str, Any]]:
     await sync_fake_now(clock, conn)  # nothing with the real clock
+    if _faults.ARMED is not None:
+        await _faults.fire("listener.dropped")  # the session's call fails as on a lost connection
     async with conn.cursor(row_factory=dict_row) as cur:
         await cur.execute(query, params)
         return await cur.fetchall() if rows else []

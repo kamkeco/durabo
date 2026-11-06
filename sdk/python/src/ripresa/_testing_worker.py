@@ -26,6 +26,7 @@ import psycopg
 
 from ._clock import VirtualClock, sync_fake_now
 from ._errors import RipresaError
+from ._testing_faults import fault_boundary
 
 if TYPE_CHECKING:
     from ._app import App
@@ -203,6 +204,7 @@ async def worker(
     current = app.clock
     virtual = current if isinstance(current, VirtualClock) else None
     settings.setdefault("poll_interval", 0.05)
+    settings.setdefault("boundary", fault_boundary)  # faults armed at the ten boundary points
     w = app.worker(queues=queues, handle_signals=False, **settings)
     kit = InProcessWorker(app, w, virtual)
     kit.start()

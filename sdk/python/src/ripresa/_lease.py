@@ -60,6 +60,7 @@ from typing import Any, Literal, NoReturn
 import psycopg
 from psycopg.rows import dict_row
 
+from . import _faults
 from ._clock import REAL, Clock, sync_fake_now_sync
 from ._conn import log
 from ._errors import ProtocolMismatch
@@ -534,7 +535,10 @@ class Keeper:
         self._in_flight_since = time.monotonic()  # a hung call is an I/O timer: real time
         try:
             cur.execute(RENEW, (self._worker_id, payload, self._lease_ms))
-            return cur.fetchall(), sent
+            rows = cur.fetchall()
+            if _faults.ARMED is not None:
+                _faults.fire_sync("renew.answer_lost")  # renewed; the keeper never reads it
+            return rows, sent
         finally:
             self._in_flight_since = None
 
