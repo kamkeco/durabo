@@ -10,7 +10,11 @@ Two databases: S with 2,000 ready tasks and L with 100,000, so each has an index
   claim_buffers_growth           that over the same on S: 1.0 is constant cost
   claim_locked10_buffers         buffers of a claim on L past 10 heads another transaction holds
   claim_p50_ratio                claim p50 on L over p50 on S, measured interleaved
+  claim10_buffers_per_task       buffers of a claim of 10 on L, per task
   complete_buffers               buffers of one complete of a claimed task, in a queue that exists
+  fail_retry_buffers             buffers of one fail that schedules a retry (backoff 60 s)
+  fail_retry_now_buffers         the same with a zero backoff: the task is ready again at once
+  fail_final_buffers             buffers of one fail that isn't retryable: the task fails
   enqueue_buffers                buffers of one enqueue into a queue that exists
   enqueue_delayed_buffers        buffers of one enqueue with delay_ms: a scheduled task
   enqueue_new_queue_buffers      buffers of the first enqueue under a new queue name: it also creates
@@ -68,7 +72,11 @@ GATES = {
     "claim_buffers_growth": (True, 1.5),
     "claim_locked10_buffers": (True, None),
     "claim_p50_ratio": (False, 1.5),
+    "claim10_buffers_per_task": (True, None),
     "complete_buffers": (True, None),
+    "fail_retry_buffers": (True, None),
+    "fail_retry_now_buffers": (True, None),
+    "fail_final_buffers": (True, None),
     "enqueue_buffers": (True, None),
     "enqueue_delayed_buffers": (True, None),
     "enqueue_new_queue_buffers": (True, None),
@@ -204,6 +212,7 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     claim_s = call_buffers(s, claims.CLAIM, claims.claim_params(1))
     numbers["claim_buffers"] = call_buffers(l_, claims.CLAIM, claims.claim_params(1))
     numbers["claim_buffers_growth"] = numbers["claim_buffers"] / claim_s
+    numbers["claim10_buffers_per_task"] = call_buffers(l_, claims.CLAIM, claims.claim_params(10)) / 10
     with connect(url_l) as blocker, blocker.transaction(force_rollback=True):
         blocker.execute(claims.CLAIM, claims.claim_params(10, str(uuid.uuid4()))).fetchall()
         numbers["claim_locked10_buffers"] = call_buffers(l_, claims.CLAIM, claims.claim_params(1))
@@ -257,6 +266,21 @@ def measure(url_s: str, url_l: str) -> tuple[dict, dict]:
     ).fetchone()
     numbers["complete_buffers"] = call_buffers(s, claims.COMPLETE, claimed)
     s.execute(claims.COMPLETE, claimed)
+    # Failures (E18 rewrote them into one update of the task): each measured call rolls back.
+    fail = 'select * from ripresa_v1.fail(%s, %s, %s, \'{"type": "Boom", "message": "x"}\'::jsonb, %s)'
+    for name, delay_ms, retryable in (
+        ("fail_retry_buffers", 60000, True),
+        ("fail_retry_now_buffers", 0, True),
+        ("fail_final_buffers", 60000, False),
+    ):
+        options = json.dumps({"retry": {"kind": "fixed", "delay_ms": delay_ms}, "max_attempts": 5})
+        s.execute("select * from ripresa_v1.enqueue('other', 'job', '{}', %s::jsonb)", (options,))
+        t = s.execute(
+            "select task_id, epoch, lease_token from ripresa_v1.claim(%s, 'other', %s::jsonb, 1, 600000)",
+            (claims.WORKER, claims.CAPS),
+        ).fetchone()
+        numbers[name] = call_buffers(s, fail, (*t, retryable))
+        s.execute(claims.COMPLETE, t)
     extra = {"promoted": promoted, "claim_buffers_small": claim_s, "tick_idle_buffers_empty": empty_tick}
 
     numbers["recovery_overshoot_ms"] = recovery_overshoot(s, url_s)
