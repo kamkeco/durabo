@@ -2,8 +2,10 @@
 // workers running transactional steps are killed (SIGKILL) at random moments and replaced, until
 // enough attempts have been killed before a step's commit (inside its transaction), at its commit
 // (the checkpoint call or the COMMIT in flight) and after it. Every step's rows then exist exactly
-// once, written by the attempt whose checkpoint they committed with. 200 killed attempts in the
-// default suite, 10,000 with RIPRESA_E2E_HEAVY=1.
+// once, written by the attempt whose checkpoint they committed with; each killed attempt's write of
+// its step and its checkpoint of it are both there or both absent; and each task completed exactly
+// once (Python round 13, Part 3 item 3). 200 killed attempts in the default suite, 10,000 with
+// RIPRESA_E2E_HEAVY=1.
 //
 // Where each killed attempt was comes from public.tx_trace, which the workload writes on a
 // connection of its own: `start` (inside a step's transaction), `end` (its function returned: the
@@ -27,6 +29,8 @@ interface Killed {
   readonly phase: string;
   /** The attempt's own commit of the step it was at went through (its checkpoint has its epoch). */
   readonly committed: boolean;
+  /** The attempt's own write of that step is there (its ledger row has its epoch). */
+  readonly wrote: boolean;
   /** That step's checkpoint exists, from whichever attempt committed it (or was replayed). */
   readonly stored: boolean;
   readonly outcome: string | null;
@@ -41,11 +45,12 @@ function killedAttempts(db: TestDb, pids: number[]): Promise<Killed[]> {
        from public.tx_trace where pid = any($1::int[]) order by task_id, epoch, id desc)
      select l.phase, a.outcome,
        exists (select 1 from ripresa.checkpoints c where c.task_id = l.task_id and c.seq = l.step and c.epoch = l.epoch) as committed,
+       exists (select 1 from public.tx_ledger w where w.task_id = l.task_id and w.n = l.step and w.epoch = l.epoch) as wrote,
        exists (select 1 from ripresa.checkpoints c where c.task_id = l.task_id and c.seq = l.step) as stored,
        count(*)::int as n
      from last l left join ripresa.attempts a on a.task_id = l.task_id and a.epoch = l.epoch
      where a.outcome is distinct from 'succeeded'
-     group by 1, 2, 3, 4 order by 1, 2, 3, 4`,
+     group by 1, 2, 3, 4, 5 order by 1, 2, 3, 4, 5`,
     [pids],
   );
 }
@@ -56,6 +61,9 @@ const phase = (rows: Killed[], name: string) => total(rows.filter((r) => r.phase
 test.describe('python sdk: transactional steps under kills', () => {
   test(`workers killed before, at and after a transactional step's commit: every step's rows exist exactly once, with its checkpoint (${RUNS} killed attempts)`, { timeout: HEAVY ? 3_600_000 : 300_000 }, async ({ db, python }) => {
     await db.query('create table public.tx_ledger (task_id uuid not null, epoch bigint not null, n int not null)');
+    // killedAttempts looks up each attempt's own write: without the index, every count scans the
+    // ledger once per attempt, and the heavy run's counts slowed until it stalled (round 13).
+    await db.query('create index tx_ledger_write on public.tx_ledger (task_id, n, epoch)');
     await db.query(
       'create table public.tx_trace (id bigserial primary key, task_id uuid not null, epoch bigint not null, step int not null, phase text not null, pid int not null, at timestamptz not null default clock_timestamp())',
     );
@@ -111,5 +119,18 @@ test.describe('python sdk: transactional steps under kills', () => {
     for (const name of ['start', 'end', 'after']) expect(phase(rows, name)).toBeGreaterThanOrEqual(Math.floor(killedTotal * 0.05));
     expect(rows.filter((r) => r.outcome !== 'lost')).toEqual([]);
     expect(rows.filter((r) => (r.phase === 'start' && r.committed) || (r.phase === 'after' && !r.stored))).toEqual([]);
+    // Each killed attempt's write of the step it was at and its checkpoint of that step are both there
+    // or both absent, wherever the kill landed: the commit is the transaction's, all or nothing.
+    expect(rows.filter((r) => r.wrote !== r.committed)).toEqual([]);
+    // Each task completed exactly once: one succeeded attempt, its last, and no outcome after it.
+    expect(
+      await db.query(
+        `select t.id, count(a.*) filter (where a.outcome = 'succeeded')::int as succeeded, max(a.epoch) as last, t.epoch
+           from ripresa.tasks t left join ripresa.attempts a on a.task_id = t.id
+          group by t.id, t.epoch
+         having count(a.*) filter (where a.outcome = 'succeeded') <> 1
+             or max(a.epoch) filter (where a.outcome = 'succeeded') is distinct from t.epoch`,
+      ),
+    ).toEqual([]);
   });
 });

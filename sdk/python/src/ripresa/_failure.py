@@ -2,7 +2,10 @@
 
 Error objects follow the engine's error profile (core contract, section 4): a JSON object with
 ``type`` and ``message`` strings, at most 64 KiB as jsonb text, in the JSON value profile, so no
-NUL and no lone surrogates anywhere. Step failures a replay raises again are ``_stepfail``'s.
+NUL and no lone surrogates anywhere. An exception whose own type or message holds such text is one
+the value profile refuses: it is reported as the SDK's ``value_profile``, quoting nothing of it, and
+fails the task without a retry (section 6, items 15 and 17; PY-2). The fields the SDK adds (module,
+traceback) are cleaned instead. Step failures a replay raises again are ``_stepfail``'s.
 """
 
 from __future__ import annotations
@@ -16,10 +19,12 @@ import psycopg
 
 from ._codec import JSON
 from ._dberrors import db_message
-from ._errors import stored_type
+from ._errors import DATABASE_ERROR, VALUE_PROFILE, StepError, stored_type
 from ._profile import MAX_ERROR_BYTES, json_size
 
 _BAD_TEXT = re.compile("[\x00\ud800-\udfff]")
+_SQLSTATE = re.compile("[0-9A-Z]{5}")
+DATABASE_MESSAGE_CHARS = 2_000  # as a step error's message (StepError)
 CUT = "…"
 MESSAGE_CHARS = 2_000
 """How much of an exception's message the SDK logs, by default."""
@@ -39,12 +44,16 @@ def message_of(exc: BaseException) -> str:
         return f"<{type(exc).__name__}: str() failed>"
 
 
-def traceback_of(exc: BaseException, *, debug: bool = False, limit: int = TRACEBACK_CHARS) -> str:
+def traceback_of(
+    exc: BaseException, *, debug: bool = False, limit: int = TRACEBACK_CHARS, durable: bool = False
+) -> str:
     """The traceback of ``exc`` with its causes and contexts, as Python prints it, except that each
     exception is ``describe``d (a database error shows its primary message and SQLSTATE only) and,
     unless ``debug``, each frame shows its file, line and function without the line's source, which
-    can hold values (a SQL statement written out in the call, say). The tail is kept when it is
-    longer than ``limit``. Never raises."""
+    can hold values (a SQL statement written out in the call, say). A cause or context that is a
+    database error is ``DatabaseError: <message> (SQLSTATE <code>)`` (core contract, section 6, item
+    17): in a ``durable`` record its primary message as is, in the logs as ``describe`` gives it. The
+    tail is kept when it is longer than ``limit``. Never raises."""
     try:
         chain: list[tuple[BaseException, str]] = []
         current: BaseException | None = exc
@@ -69,13 +78,24 @@ def traceback_of(exc: BaseException, *, debug: bool = False, limit: int = TRACEB
             frames = _frames(item.__traceback__, debug)
             if frames:
                 parts.append("Traceback (most recent call last):\n" + "".join(frames))
-            parts.append(describe(item, debug=debug) + "\n")
+            parts.append(_described(item, debug, durable, wrapped=i > 0) + "\n")
             if i > 0:
                 parts.append(chain[i][1])  # how chain[i - 1], printed next, led to this one
         text = "".join(parts)
     except BaseException:  # noqa: BLE001 - a report never fails
         text = describe(exc, debug=debug)
     return text if len(text) <= limit else CUT + text[len(text) - limit :]
+
+
+def _described(item: BaseException, debug: bool, durable: bool, *, wrapped: bool) -> str:
+    """One exception of a traceback: a wrapped database error as item 17's ``DatabaseError``."""
+    stored = database_error(item) if wrapped and isinstance(item, psycopg.Error) else None
+    if stored is None:
+        return describe(item, debug=debug)
+    text = (
+        stored["message"] if durable or debug else db_message(cast("psycopg.Error", item)).rsplit(" (SQLSTATE ", 1)[0]
+    )
+    return f"{DATABASE_ERROR}: {text} (SQLSTATE {stored['sqlstate']})"
 
 
 def _frames(tb: TracebackType | None, debug: bool) -> list[str]:
@@ -140,19 +160,64 @@ def _cut(err: dict[str, JSON], key: str, limit: int, *, keep_tail: bool) -> None
     fits(lo)
 
 
+def database_error(exc: BaseException) -> dict[str, JSON] | None:
+    """How a database error is stored (core contract, section 6, item 17): an error psycopg raised
+    for one the server sent (it has an SQLSTATE), or the ``StepError`` a step failure of one became,
+    is ``{"type": "DatabaseError", "message", "sqlstate"}``, and nothing more of it. The message is
+    the server's primary message (``diag.message_primary``), never ``str()``, which adds the DETAIL
+    and the LINE context quoting the statement; bounded as a step error's message is. It is stored as
+    is, whatever the SQLSTATE and whatever ``debug_values``: an error of the application's own SQL is
+    its result, not a diagnostic (item 18's fixed descriptions are for the engine's errors over what
+    the SDK sent). None for any other exception. Never raises."""
+    try:
+        if isinstance(exc, StepError):
+            if exc.type_name != DATABASE_ERROR:
+                return None
+            code, text = exc.sqlstate, exc.message
+        elif isinstance(exc, psycopg.Error):
+            code = exc.sqlstate
+            primary = exc.diag.message_primary
+            text = primary if isinstance(primary, str) and primary else type(exc).__name__
+        else:
+            return None
+        if not isinstance(code, str) or _SQLSTATE.fullmatch(code) is None:
+            return None
+    except BaseException:  # noqa: BLE001 - an error object that can't be read is stored as any other
+        return None
+    if len(text) > DATABASE_MESSAGE_CHARS:
+        text = text[:DATABASE_MESSAGE_CHARS] + CUT
+    return {"type": DATABASE_ERROR, "message": clean_text(text), "sqlstate": code}
+
+
 def error_object(exc: BaseException, limit: int = MAX_ERROR_BYTES - 1024) -> dict[str, JSON]:
     """The error object a worker reports for an exception: its type (an SDK-made error's shared
     name, ``value_profile`` say), message and module, and as much of its traceback as fits in
-    ``limit`` bytes of jsonb text."""
+    ``limit`` bytes of jsonb text. A database error is ``database_error``'s object alone."""
+    stored = database_error(exc)
+    if stored is not None:
+        return stored
     cls = type(exc)
     message = db_message(exc) if isinstance(exc, psycopg.Error) else message_of(exc)
+    for field, text in (("type", stored_type(cls)), ("message", message)):
+        if _BAD_TEXT.search(text):
+            return refused_error(field)
     err: dict[str, JSON] = {
         "type": clean_text(stored_type(cls)),
         "message": clean_text(message or cls.__name__),
         "module": clean_text(cls.__module__),
-        "traceback": clean_text(traceback_of(exc)),
+        "traceback": clean_text(traceback_of(exc, durable=True)),
     }
     return bounded(err, limit)
+
+
+def refused_error(field: str) -> dict[str, JSON]:
+    """The ``value_profile`` error an exception the value profile refuses is reported as: the field
+    at fault named, nothing of its text quoted (the SDK's diagnostics carry no values)."""
+    return {
+        "type": VALUE_PROFILE,
+        "message": f"the exception's {field} holds a NUL or a lone surrogate, which the value profile refuses:"
+        " the task fails without a retry",
+    }
 
 
 def minimal_error(exc: BaseException, refused: BaseException) -> dict[str, JSON]:

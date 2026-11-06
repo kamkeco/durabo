@@ -12,7 +12,7 @@ there. Django isn't imported until ``connection()`` runs.
 from __future__ import annotations
 
 import importlib
-from typing import Any
+from typing import Any, cast
 
 import psycopg
 
@@ -32,4 +32,4 @@ def connection(using: str = "default") -> psycopg.Connection[Any]:
     raw: object = wrapper.connection
     if not isinstance(raw, psycopg.Connection):
         raise TypeError(f"ripresa needs Django's postgresql backend on psycopg 3, not {type(raw).__module__}")
-    return raw
+    return cast("psycopg.Connection[Any]", raw)  # type: ignore[redundant-cast]  # mypy: Any already; pyright: Unknown

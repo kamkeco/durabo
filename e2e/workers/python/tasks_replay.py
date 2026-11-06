@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import importlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import ripresa
@@ -70,6 +70,36 @@ async def nested_durable(ctx: Context, p: dict[str, Any]) -> dict[str, str]:
     out["sync"] = await ctx.step("outer_sync", nested_sync, timeout=5)
     out["reserved"] = _refused(lambda: ctx.step("ripresa:race", lambda: 1))
     out["next"] = await ctx.step("next", lambda: "ran")
+    return out
+
+
+_BAD_TIMEOUTS: list[Any] = [-1, 0, float("nan"), float("inf"), True, "1"]
+
+
+@app.task("bad_timeouts", queue="flow")
+async def bad_timeouts(ctx: Context, p: dict[str, Any]) -> list[str]:
+    """A step's and a transaction's timeout that isn't a positive finite number of seconds is refused
+    at the call, before it takes a number, so the step after takes seq 0 (Astra's audit, PYA-S2)."""
+    out = [_refused(functools.partial(ctx.step, "x", lambda: 1, timeout=t)) for t in _BAD_TIMEOUTS]
+    out += [_refused(functools.partial(ctx.transaction, "t", lambda c: 1, timeout=t)) for t in _BAD_TIMEOUTS]
+    await ctx.step("after", lambda: "after")
+    return out
+
+
+@app.task("bad_timeouts_sync", queue="flow")
+def bad_timeouts_sync(ctx: SyncContext, p: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    for kind in ("step", "transaction"):
+        for t in _BAD_TIMEOUTS:
+            try:
+                if kind == "step":
+                    ctx.step("x", lambda: 1, timeout=t)
+                else:
+                    ctx.transaction("t", lambda c: 1, timeout=t)
+                out.append("took a number")
+            except ripresa.ValueProfileError as exc:
+                out.append(f"ValueProfileError({exc.field})")
+    ctx.step("after", lambda: "after")
     return out
 
 
@@ -148,7 +178,7 @@ async def race_sleeps(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
     one.close()
     two.close()
     quick = ctx.step("quick", lambda: "ran")
-    until = asyncio.ensure_future(ctx.sleep_until(datetime.now(timezone.utc) + timedelta(seconds=0.1), name="until"))
+    until = asyncio.ensure_future(ctx.sleep_until(datetime.now(UTC) + timedelta(seconds=0.1), name="until"))
     out["mixed"] = _race_refusal(ctx, quick, until)
     until.cancel()
     out["quick"] = await quick
@@ -320,6 +350,34 @@ async def checkpoint_corrupt(ctx: Context, p: dict[str, Any]) -> str:
     except Exception as exc:  # noqa: BLE001 - what the test checks can't happen
         fx(ctx, "after", "done", fenced=False)
         return f"caught {type(exc).__name__}"
+
+
+@app.task("stored_child_task", queue="flow")
+async def stored_child_task(ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+    """Its result type takes any number, so only the profile's check can refuse a corrupt one."""
+    return {"n": 1}
+
+
+@app.task("stored_corrupt", queue="flow")
+async def stored_corrupt(ctx: Context, p: dict[str, Any]) -> str:
+    """A durable call of the kind the test corrupts (``p["kind"]``: step, sleep, receive or child),
+    its effect, then a receive of "go" that holds the run while the test corrupts what the call
+    stored (its checkpoint, or the child's row its wait recorded) and sends "go". The replay must
+    quarantine the task (undecodable_checkpoint) before the handler sees the value: no effect after
+    the call in that attempt (Astra's audit, PYA-B2)."""
+    kind = p["kind"]
+    if kind == "step":
+        await ctx.step("saved", lambda: 1, returns=Any)
+    elif kind == "sleep":
+        await ctx.sleep(0.05, name="saved")
+    elif kind == "receive":
+        await ctx.receive("first", returns=Any)
+    else:
+        await ctx.wait_all([await ctx.spawn(stored_child_task, {})])
+    fx(ctx, "saw", "done", fenced=False)
+    await ctx.receive("go")
+    fx(ctx, "after", "done", fenced=False)
+    return "done"
 
 
 @app.task("sleep_elapsed", queue="flow")

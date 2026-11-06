@@ -18,7 +18,7 @@ import types
 import typing
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any, Union, cast
 
 from ._errors import CodecError, ValueProfileError
@@ -60,7 +60,7 @@ def _to_plain(value: object, path: str) -> JSON:
         return {f.name: _to_plain(getattr(value, f.name), f"{path}.{f.name}") for f in dataclasses.fields(value)}
     if isinstance(value, datetime) and value.utcoffset() is not None:
         try:
-            return value.astimezone(timezone.utc).isoformat()  # in UTC, like every timestamp sent
+            return value.astimezone(UTC).isoformat()  # in UTC, like every timestamp sent
         except OverflowError:
             raise ValueProfileError(path, "is out of range in UTC") from None
     if isinstance(value, (datetime, date)):
@@ -169,9 +169,10 @@ _SHORT_OFFSET = re.compile(r"([+-]\d{2})(\d{2})?$")
 
 
 def parse_datetime(text: str) -> datetime:
-    """An ISO 8601 timestamp as other SDKs and PostgreSQL write it, on every Python this SDK runs
-    on: Python 3.10's ``fromisoformat`` takes neither a trailing ``Z`` nor fractions of other than
-    3 or 6 digits nor an offset of ``+HH`` or ``+HHMM``."""
+    """An ISO 8601 timestamp as other SDKs and PostgreSQL write it: a trailing ``Z`` (or ``z``),
+    fractions of any length, an offset of ``+HH`` or ``+HHMM``. Written for Python 3.10's
+    ``fromisoformat``, which took none of them; 3.11's, the oldest this SDK supports, takes them, and
+    this stays as it was (round 13: nothing that works changes only to use 3.11)."""
     value = text.strip()
     if value[-1:] in ("Z", "z"):
         value = value[:-1] + "+00:00"

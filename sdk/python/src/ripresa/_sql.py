@@ -10,10 +10,12 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime, timedelta
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, cast
 
 from ._codec import JSON
+from ._errors import ProtocolMismatch, ValueProfileError
 from ._profile import (
+    Deadlines,
     RetryPolicy,
     check_headers,
     check_int,
@@ -48,6 +50,16 @@ SLEEP: Final = "select * from ripresa_v1.sleep(%s, %s, %s, %s, %s, %s, %s)"
 # Transactional steps (E08): on the connection that runs the step's SQL, inside its transaction:
 # its id first, before the step's code runs, then the checkpoint, after it.
 CURRENT_XACT: Final = "select pg_current_xact_id()::text as xact_id"
+# Waits, mailboxes and child workflows (E06): lease-owned, fenced as (task, epoch, token, seq, name, ...).
+SPAWN: Final = "select * from ripresa_v1.spawn(%s, %s, %s, %s, %s, %s, %s, %s)"
+SEND_DURABLE: Final = "select * from ripresa_v1.send(%s, %s, %s, %s, %s, %s, %s, %s)"
+RECEIVE: Final = "select * from ripresa_v1.receive(%s, %s, %s, %s, %s, %s, %s)"
+WAIT_TASKS: Final = "select * from ripresa_v1.wait_tasks(%s, %s, %s, %s, %s, %s::uuid[], %s, %s, %s)"
+WAIT_RESULTS: Final = "select * from ripresa_v1.wait_results(%s, %s, %s, %s)"
+CONTINUE_AS_NEW: Final = "select * from ripresa_v1.continue_as_new(%s, %s, %s, %s, %s)"
+SEND: Final = "select * from ripresa_v1.send(%s, %s, %s)"  # the producer's, from outside any workflow
+# Schedules declared in code (core contract, "Schedules (E10)"): the owner's set made the list.
+RECONCILE_SCHEDULES: Final = "select name, status, next_fire_at from ripresa_v1.reconcile_schedules(%s, %s)"
 TRANSACTION_CHECKPOINT: Final = "select * from ripresa_v1.transaction_checkpoint(%s, %s, %s, %s, %s, %s, %s::xid8)"
 ENGINE_DATABASE: Final = "select id, database from ripresa_v1.engine_database()"
 # Wake-ups (E07): the shards come from the engine, on the pool; the wake_* calls run on the listener
@@ -59,14 +71,29 @@ WAKE_ARM: Final = "select channel, key, state from ripresa_v1.wake_arm(%s, %s)"
 WAKE_CHECK: Final = "select channel, state from ripresa_v1.wake_check(%s, %s)"
 WAKE_RELEASE: Final = "select * from ripresa_v1.wake_release(%s, %s) as handed_over"
 WAKE_HANDOVER: Final = "select * from ripresa_v1.wake_handover(%s) as handed_over"
-# The listener's own start time, on its own session: a session always sees its own row.
-OWN_START: Final = "select backend_start from pg_stat_activity where pid = pg_backend_pid()"
-BACKEND_START: Final = "select backend_start from pg_stat_activity where pid = %s"
-# An old listener backend as the pool sees it: no row once its PID is gone; its start time, NULL when
-# the pool's role can't see it; and only while that start time is the one recorded, the signal that
-# ends it (never by the PID alone: a new session may have reused it).
+# The listener's own backend, on its own session (a session always sees its own row): the server's
+# PID, which behind a session pooler the driver's isn't, and its start time as an integer, microseconds
+# since the Unix epoch (section 7, step 1), kept exactly and compared in SQL against the same
+# expression: never a timestamp's text, which depends on the session's TimeZone and DateStyle, nor a
+# driver's timestamp type (STATUS, "Section 7, both reviews of wake arming round 5"; Astra's C1).
+OWN_BACKEND: Final = (
+    "select pg_backend_pid() as pid, (extract(epoch from backend_start) * 1000000)::bigint as started"
+    " from pg_stat_activity where pid = pg_backend_pid()"
+)
+# The pool's view of the listener's session (step 1): no row, a null or false when the pool's role can't
+# see it. Its start time first, then its PID.
+BACKEND_SEEN: Final = (
+    "select (extract(epoch from backend_start) * 1000000)::bigint = %s::bigint as same"
+    " from pg_stat_activity where pid = %s"
+)
+# An old listener backend as the pool sees it (step 8), its start time first, then its PID: no row once
+# its PID is gone; hidden when the pool's role can't see its start time; and only while that start
+# time is the one recorded, the signal that ends it (never by the PID alone: a new session may have
+# reused it). ended is null for another start time, true once signalled, false if it went just now.
 END_BACKEND: Final = (
-    "select backend_start, case when backend_start = %s then pg_terminate_backend(pid) end as ended"
+    "select backend_start is null as hidden,"
+    " case when (extract(epoch from backend_start) * 1000000)::bigint = %s::bigint"
+    " then pg_terminate_backend(pid) end as ended"
     " from pg_stat_activity where pid = %s"
 )
 
@@ -94,11 +121,17 @@ def enqueue_options(
     retry: RetryPolicy | None = None,
     idempotency_key: str | None = None,
     headers: Mapping[str, str] | None = None,
+    deadlines: Deadlines | None = None,
 ) -> dict[str, JSON]:
-    """The ``p_options`` object of ``enqueue``, validated against the value profile."""
+    """The ``p_options`` object of ``enqueue``, validated against the value profile: every refusal
+    is a ``ValueProfileError`` naming the option (PY-3), never a bare ``ValueError`` or ``TypeError``."""
     opts: dict[str, JSON] = {"handler_version": check_int("handler_version", version, 1, 2_147_483_647)}
     if run_at is not None and delay is not None:
-        raise ValueError("pass run_at or delay, not both")
+        raise ValueProfileError("delay", "pass run_at or delay, not both")
+    if retry is not None and not isinstance(retry, RetryPolicy):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("retry", "must be a RetryPolicy")
+    if headers is not None and not isinstance(headers, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ValueProfileError("headers", "headers map strings to strings")
     if run_at is not None:
         opts["run_at"] = check_timestamp("run_at", run_at)
     if delay is not None:
@@ -113,7 +146,19 @@ def enqueue_options(
         opts["idempotency_key"] = check_text("idempotency_key", idempotency_key, 512)
     if headers:
         opts["headers"] = check_headers("headers", headers)
+    if deadlines is not None:
+        if not isinstance(deadlines, Deadlines):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise ValueProfileError("deadlines", "must be a Deadlines")
+        # As given, an empty object included: Deadlines() is sent as {}, as the reference runner
+        # sends a scenario's deadlines whose members are all null (conformance, timeouts/at-their-time).
+        opts["deadlines"] = cast("dict[str, JSON]", deadlines.to_json())
     return opts
+
+
+NO_RUN: Final = (
+    "a claimed row has no run column: the engine is older than this SDK, and idempotency keys name the"
+    " task's run (contract section 6, item 20); upgrade the engine"
+)
 
 
 @dataclass(frozen=True)
@@ -160,13 +205,21 @@ class ClaimedTask:
     root_id: uuid.UUID | None
     deadline_at: datetime | None
     now: datetime | None  # the database's time at the claim, once the engine returns it
+    # The task's run: 1, and one more at each continue_as_new (section 6, item 20's keys name it).
+    run: int
     # True when the claim stopped early (it skipped its share of locked heads): claim again at once.
     # Absent (None) until the hot path's claim returns it.
     more: bool | None = None
 
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> ClaimedTask:
+        """The row, or ``ProtocolMismatch`` for one without ``run``: it comes from an engine older
+        than this SDK, and reading it as run 1 would give every run run 1's idempotency keys."""
+        run = row.get("run")
+        if run is None:
+            raise ProtocolMismatch(NO_RUN)
         values: dict[str, Any] = {f.name: row.get(f.name) for f in fields(cls)}
+        values["run"] = int(run)
         return cls(**values)
 
     @property
