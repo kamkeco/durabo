@@ -536,3 +536,261 @@ but a call under a task, a tree and a key budget needs all or nothing, and a mul
 update can't say which budget refused); releasing a crashed call's hold (`ReleaseOnEnd`); budgets
 held in the SDK's memory (Pydantic AI's `UsageLimits` is per run and per process: it can't stop
 two workers, or a run that resumed elsewhere).
+
+### 2.5 Human approval
+
+**Decision: an approval is an E06 `receive` on the reserved topic `ripresa:approval:<name>` with a
+recorded timeout; only a new audited engine function, `decide`, sends to such a topic; the CLI
+gets `ripresa tasks approve` and `ripresa tasks reject`.**
+
+- **The handler.** `decision = await ctx.approval("refund", timeout=timedelta(days=2))` returns
+  `Approval(outcome, by, on_behalf_of, reason, data, decided_at)`, `outcome` being `approved`,
+  `rejected` or `timeout`; `ctx.require_approval(...)` raises `ApprovalRejected` or
+  `ApprovalTimedOut` instead (stored types `approval_rejected`, `approval_timed_out`, not
+  retryable). The wait is a receive like any (E06 SDK rules 1 to 11): it takes a `seq`, suspends
+  the task without a lease, and resolves once, with the message or `{"outcome": "timeout"}` at its
+  deadline, written by `tick`'s `waits` job and replayed as recorded, so a decision that arrives
+  after the timeout never changes a replay (the bug Absurd's #96 and #138 had,
+  `research/opus-report.md:11`). A late decision stays queued in the mailbox, unreceived.
+- **The message** `decide` writes is `{"decision": "approve" | "reject", "by": <session_user>,
+  "on_behalf_of": <text or null>, "reason": <text or null>, "data": <JSON or null, at most 64 KiB>,
+  "decided_at": <the fence time>}`. `by` is the authenticated role, as the audit's `actor` is
+  (`core-contract.md:543`), so a handler can trust who decided, which a producer's `send` can't
+  tell it.
+- **The function.** `decide(p_task_id uuid, p_name text, p_decision text, p_options jsonb default
+  '{}')` → `(status, delivery)`: `delivery` as `send`'s (`delivered`, `queued`, `finished`,
+  `not_found`), or status `already_decided` when a decision for that name is queued and not yet
+  received (one decision per wait; a second would sit unread). Options `on_behalf_of` (1 to 255
+  bytes), `reason` (1 to 1,000), `data`. It locks the task row and feeds the mailbox exactly as
+  `send` does (`510_mailboxes.sql:89`), so E06's lock protocol and `WaitMailbox.tla` cover it, and
+  writes an audit row (action `approve` or `reject`, the task, the name, the reason; never `data`)
+  in the same transaction. Roles: administrator (an operator at the CLI) and producer (an
+  application's approval endpoint). `send`, both forms, refuses a topic starting `ripresa:` with
+  `22023`, so no other path can forge an approval.
+- **The CLI.** `ripresa tasks approve <task-id> --name <name> [--reason <text>] [--on-behalf-of
+  <who>] [--data <json>]`, and `tasks reject` with the same flags; output and exit status as `tasks
+  cancel` (`docs/cli.md` on `ws/cli`, lines 366-382). `tasks show` and `explain` (E18) already show
+  a waiting task's topic (`waiting.message`), which names the approval. A list of pending approvals
+  is `tasks list --state waiting` filtered by topic prefix, a 1.1 addition with the UI.
+- **Pydantic AI's approvals** are deferred tools (`requires_approval=True`, which end a run with
+  `DeferredToolRequests.approvals`, `pydantic_ai/_deferred.py:30-60`): the integration's
+  `run_with_approvals` waits for one `ctx.approval` per call, named by the tool call's id, and
+  continues the run with the `DeferredToolResults` they give (2.7).
+
+Alternatives, rejected: an approval as a producer `send` (unaudited, and the sender's identity is
+whatever the payload says); a table of approvals beside the mailbox (a second wait primitive,
+against E06's one); a timeout measured by the SDK (not recorded, so a replay after a late decision
+takes the other branch).
+
+### 2.6 Step names that accept any text
+
+**Decision: nothing changes in the name profile, engine or SDK: step, wait, topic, transaction, log
+and stream-call names are already any UTF-8 text without NUL, 1 to 255 bytes. E22 adds a
+deterministic way to fit a longer name, and conformance vectors that hold every SDK to it.**
+
+- **What is already true.** The engine checks length only (`010_value_profile.sql:110-120`: "the
+  database is UTF8, so only the length needs checking"), and the Python SDK checks UTF-8 without
+  NUL or a lone surrogate and the length (`_profile.py:58-74`), for steps, sleeps, waits, topics,
+  spawns, sends and receives (`_context.py:223`, `:705`, `:834`, `:851`, `:877`, `:960`). Spaces,
+  slashes, quotes, `%`, `:`, `#`, emoji, CJK, right-to-left text and combining marks all pass
+  today. pgtask's failure (#6, a character set on step names, `research/pgtask-report.md:173`)
+  can't happen; Absurd's `x#2` suffixing (`research/pgtask-report.md:160`) can't either, since
+  Ripresa names don't carry the occurrence: the `seq` does.
+- **What stays bounded.** 255 bytes (a name is in every checkpoint row and compared on every
+  replay), no NUL (PostgreSQL's `text` can't hold it), valid UTF-8 (the database's encoding), and
+  the `ripresa:` prefix, the SDK's own. Names are compared byte for byte, never normalized: the
+  same code makes the same bytes, and normalizing would change identities already recorded.
+  Queue, task, schedule and patch names keep their pattern (`010_value_profile.sql:100-108`):
+  they're routing keys and identifiers in channels and keys, and frameworks don't choose them.
+- **Fitting a longer name.** A framework's generated names can pass 255 bytes (Pydantic AI's
+  `{agent}__mcp_server__{toolset}.call_tool:{tool}`, `durable_exec/_operation_names.py:64-92`,
+  with a long agent name or MCP server id). `ripresa.fit_name(text)` returns the text unchanged
+  when it fits, else its first bytes cut at a character boundary to leave room, then `~` and the
+  first 22 characters of the unpadded base32 SHA-256 of the whole text (128 bits): deterministic,
+  stable across SDKs, collision-free in practice, and recognisable in a trace. The integration
+  passes every name through it; `ctx.step` itself never shortens (a silent change of an
+  identity would surprise), and refuses a name over 255 bytes with the value-profile error, as
+  today.
+- **Conformance vectors** (`conformance/vectors/names.json`, normative like the codec vectors): a
+  name of each class above accepted and replayed; 255 bytes ending in a 4-byte character accepted,
+  256 refused; NUL refused; a lone surrogate refused by the SDK (Python, and TypeScript's
+  `String`); leading and trailing spaces kept; NFC and NFD forms of one word are two names; and
+  `fit_name`'s outputs for a set of long names.
+
+### 2.7 The Pydantic AI integration
+
+**Decision: a package of its own, `ripresa-pydantic-ai` (module `ripresa_pydantic_ai`), with
+`RipresaDurability`, a `BaseDurabilityCapability` whose backend is a `CallableOperationBackend`
+on Ripresa steps, for `pydantic-ai-slim` 2.66 and later 2.x.** Read from `pydantic-ai-slim`
+2.66.0 (installed with uv in `/tmp/e22/venv`), its durable-execution base and its Temporal, DBOS
+and Prefect integrations.
+
+**The interface** (`pydantic_ai/durable_exec/AGENTS.md:12-48`, `_operation_backend.py`,
+`_base.py:302-400`, `_spec.py`). An engine subclasses `BaseDurabilityCapability`, declares a
+`DurabilityEngineSpec`, says whether the code runs `in_durable_context`, and returns a
+`DurableOperationBackend`. A `CallableOperationBackend` implements one method, `execute(*,
+operation_id, name, body, cache_key, config)`: run `body` as one named durable unit, with
+`cache_key` "opaque hash inputs for engines that identify cached work by hash"
+(`_operation_backend.py:177-196`); the base owns naming (`JournalOperationNamer`: names are
+"persisted compatibility data" that "must essentially never change", `_operation_names.py:46-55`),
+result encoding, configuration and cache identity (the model request's is the model id, messages,
+settings, request parameters and run context, `_base.py:219-227`). Temporal registers activities
+ahead (`RegisteredOperationBackend`); DBOS runs steps in the workflow's process and wraps MCP and
+dynamic toolsets only, its users decorating function tools with `@DBOS.step`
+(`dbos/_durability.py:65-83`); Prefect runs tasks. Ripresa's steps take an async callback at the
+call, in the handler's process: the callable tier, like DBOS's execution model.
+
+**How Ripresa implements it.**
+
+| Spec field | Value | Why |
+|---|---|---|
+| `engine_name`, `durable_unit_noun`, `durable_container_noun` | `Ripresa`, `step`, `task` | |
+| `codec` | `JSON_CODEC`, with `serialization_failure` mapping to `ripresa.NonRetryable` | Ripresa stores JSON; a value that can't be encoded never will be |
+| `wrapped_toolset_kinds` | `function`, `mcp`, `dynamic` | there is no decorator for a function tool to be a step, so every tool call is one |
+| `toolset_lifecycles` | `function`: `enter-always`, `mcp`: `enter-in-durable-unit`, `dynamic`: `enter-never` | units run in the task's own process, as DBOS's do: one MCP session per run |
+| `sequential_tools_in_durable_context` | false | a durable call takes its `seq` synchronously when its coroutine first runs (contract section 6 item 11), so parallel tool calls started in one order take their `seq`s in that order |
+| `journal_discovery` | true | discovery is I/O |
+| `cancellation_error_types` | Ripresa's control flow (`LeaseLost`, `Cancelled`, `Suspended`, ...) | so a run Ripresa stops attaches its state like a cancelled one |
+| `tool_call_result_upgrade_lenient` | false | a new engine (`_spec.py:65-73`) |
+
+- `execute` runs `body` as `ctx.step(fit_name(name), body)` for tools and discovery, and as
+  `ctx.model_call(fit_name(name), request, body)` for `ModelRequestId`, with 2.1's request hash
+  computed over `cache_key` encoded by `JSON_CODEC` (so replay compares what Pydantic AI says
+  identifies the request) and usage from the `ModelResponse` (`usage`, `model_name`,
+  `provider_name`, and the cost `genai-prices` gives). Budgets: before a model request, a
+  reservation from `model_settings["max_tokens"]` and the messages' size (2.4), settled with the
+  response.
+- `in_durable_context` is true inside a Ripresa handler and false inside a step's function or
+  outside a task, where the capability is transparent and the agent runs normally, as DBOS's is.
+- `get_default_run_id` returns `<task_id>:r<run>:<seq>`, the next durable call's `seq`
+  (deterministic on replay, like contract section 6 item 20's keys), and
+  `get_default_conversation_id` `conversation_id_from_run_id` of it, as the other engines do;
+  `get_run_start_time` records the database time as a step, so a run's `timeout=` counts from its
+  first start.
+- **Streaming.** The capability's event stream handler runs inside the model-request step, where
+  Pydantic AI delivers model events live (`dbos/_durability.py:120-125` says the same of DBOS), and
+  appends them to the task's stream (2.3), batched every 50 ms; tool events, which Pydantic AI
+  routes through an event-handler unit, are appended without a checkpoint of their own and dropped
+  while the run is replaying (the run's next `seq` is still inside its recorded history), so a
+  replay neither repeats them in the stream nor writes a checkpoint per event.
+- **Approvals**: `run_with_approvals(ctx, agent, prompt, *, timeout)` runs the agent; while the
+  output is `DeferredToolRequests` with approvals, it waits for one `ctx.approval` per call (named
+  `tool:<tool_call_id>`) and runs again with the `DeferredToolResults` they give, `ToolDenied` for a
+  rejection or a timeout.
+- **The message log**: `run_turn(ctx, agent, prompt, *, log="conversation", window=40)` reads the
+  window (2.2), runs the agent with it as `message_history`, appends `result.new_messages()` and
+  calls `ctx.next_turn(...)`. `continue_every=N` ends a long autonomous run after N model requests
+  by appending the run's messages and continuing as new, resuming with `agent.run(message_history=
+  window)`; whether Pydantic AI resumes a tool loop exactly from such a history is the build's
+  first check (Part 4, Q2).
+- **Versions.** The engine-builder surface (`BaseDurabilityCapability`, `DurabilityEngineSpec`,
+  `CallableOperationBackend` with today's `execute` signature) is public from 2.36.0 (2026-08-29)
+  to 2.66.0 (2026-11-04), read from each wheel; `ConversationStore` from 2.65.0. Pydantic AI ships a
+  minor every few days, so the package supports the release current at its build and later 2.x
+  (`pydantic-ai-slim>=2.66,<3` today), its CI testing the floor and the latest weekly, and raises
+  the floor only in its own minor. Persisted names are Pydantic AI's journal names, pinned by a
+  test like Pydantic AI's own `test_durable_exec_compat.py`.
+- **Publishing** the package (PyPI, and the PR listing it in Pydantic AI's durable-execution docs)
+  waits for Duy. The epic's TypeScript integration (the Vercel AI SDK or the OpenAI Agents SDK)
+  moves to 1.1 with E13 (STATUS, 2026-10-31).
+
+### 2.8 Names and versioning
+
+**Decision: E22 adds SDK metrics, span attributes and stored error types in E18's scheme
+(`observability.md` 2.8); it adds no engine metric in 1.0; the GenAI attributes follow a pinned
+semantic-conventions release, as the messaging ones do.**
+
+- **SDK metrics** (OpenTelemetry, emitted only with the `otel` extra, `observability.md` 2.6):
+
+  | Metric | Instrument, unit | Attributes |
+  |---|---|---|
+  | `ripresa.agent.call.duration` | histogram, `s` | `ripresa.call.kind` (`model`, `tool`), `ripresa.call.outcome` (`ok`, `error`, `exhausted`), `ripresa.task.name`, `gen_ai.request.model` (model calls) |
+  | `ripresa.agent.tokens` | counter, `{token}` | `gen_ai.token.type` (`input`, `output`, `cache_read`, `cache_write`, `reasoning`), `gen_ai.request.model`, `ripresa.task.name` |
+  | `ripresa.agent.cost` | counter, `1` (micro-units) | `ripresa.cost.currency`, `gen_ai.request.model`, `ripresa.task.name` |
+  | `ripresa.budget.reservations` | counter, `{reservation}` | `ripresa.budget.outcome` (`reserved`, `exhausted`), `ripresa.budget.unit`, `ripresa.budget.scope` (`task`, `tree`, `key`) |
+  | `ripresa.stream.chunks`, `ripresa.log.entries` | counters, `{chunk}`, `{entry}` | `ripresa.task.name` |
+
+  Every try counts (2.1); replays count nothing. Ripresa doesn't emit GenAI's own
+  `gen_ai.client.token.usage`: Pydantic AI's instrumentation emits it for the same calls, and two
+  emitters of one metric would double the totals. Budget keys, log names and tool names stay out of
+  metric attributes (unbounded or many); model ids are the application's configured set.
+- **Spans.** A model or tool call is E18's `step {name}` span with `ripresa.step.kind` `model` or
+  `tool` (two new values of a closed vocabulary: a minor change), plus `gen_ai.operation.name`
+  (`chat`, `execute_tool`), `gen_ai.provider.name`, `gen_ai.request.model`,
+  `gen_ai.response.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`,
+  `gen_ai.tool.name`, `ripresa.call.tries` and `ripresa.budget.outcome`. A log append is `log
+  {log}` (INTERNAL; `ripresa.step.seq`, `ripresa.step.replayed`, `ripresa.log.count`); a log read is
+  the step `ripresa:log_read`'s span with `ripresa.log.name`; an approval is E06's `receive {name}`
+  with `ripresa.wait.topic` and `ripresa.approval.outcome` (`approved`, `rejected`, `timeout`).
+  Stream appends get no span (twenty a second would drown a trace); they're counted. No request
+  hash, prompt, response, chunk or decision `data` in any span (2.1).
+- **Stored error types** (contract section 6 item 17's list): `budget_exhausted`,
+  `approval_rejected`, `approval_timed_out`; `nondeterminism` for a changed request, with E11's
+  reason shape. **`RP003` constraints:** `max_log_entries`, `max_task_logs`. **Audit actions:**
+  `approve`, `reject`, `put_budget`.
+- **Versioning** (E01's policy, `docs/versioning.md`, with E18's five additions): every name above
+  is an addition, so a minor release may make it; once released, renaming or removing one is
+  major. The `gen_ai.*` attributes follow the pinned release like `messaging.*`: moving to one that
+  renames them emits both names until the next major. The checkpoint value shapes of 2.1 (`call`,
+  `request`, `usage`, `tries`, `result`) and 2.2 (`ripresa:log_read`'s `{"log", "from", "to"}`) are
+  protocol: a 1.x SDK reads every shape a 1.x SDK wrote. New engine functions and the `log` kind are
+  protocol 1 additions; a 1.0 SDK never meets a `log` checkpoint, since only code that appends to a
+  log writes one.
+
+### 2.9 Tests and conformance
+
+Each Done-when line has its test; all are e2e (rules: no unit tests), the timing ones gated behind
+`RIPRESA_E2E_HEAVY=1` with a default-suite version that asserts reads, not time.
+
+| Done-when | Test |
+|---|---|
+| 500 messages of 20 KB resume with under 10 ms of overhead | `e2e/tests/agents/resume.e2e.ts`: a Python agent whose log holds 500 messages of 20 KB, killed after its turn's model call; the resumed attempt's engine reads are only its run's checkpoints and its recorded window (counted from `pg_stat_statements` in the test's database, as `claims/envelope.e2e.ts` counts buffers: at most 200 buffers with a window of 40). Heavy: `bench/agents.py` times claim-to-next-call on the durable server, p50 under 10 ms with a window of 40, and reports today's layout beside it |
+| A crash mid-conversation repeats no finished model call | `e2e/tests/sdk-python/agents.e2e.ts`: a fake provider that counts its calls in a table; the worker exits (status 70, through the testing observer at `after_checkpoint`) after the 3rd of 5 model calls of a turn, and after the 2nd turn's append; restarted, the provider's count equals the distinct calls, and the transcript equals an uninterrupted run's |
+| A stream reader resumes from its cursor, no gaps or duplicates | `e2e/tests/agents/streams.e2e.ts`: a Python handler streaming 5,000 chunks from four concurrent calls; two readers in the test, over SQL, reconnecting at random, one at REPEATABLE READ; contiguous positions, every chunk once; the ring's gap reported with `first_position`; the watch: one notification per notifying transaction, none without a watch |
+| Concurrent calls never overspend | `e2e/tests/agents/budgets.e2e.ts` (engine: 32 connections reserving against one budget, a sampler; attempt ends charge in full; a stale settle refused; `40001` at REPEATABLE READ) and `e2e/tests/sdk-python/budgets.e2e.ts`, 2.4's E15 test with round 15's fault points |
+| Tested examples: tools, approvals, streaming | `e2e/tests/sdk-python/pydantic-ai.e2e.ts` runs `examples/tools.py`, `approvals.py` and `streaming.py` of `ripresa-pydantic-ai` with Pydantic AI's `FunctionModel` (no network): every tool called once across a crash; an approval approved, rejected (`decide` from the test and from `ripresa tasks reject`) and timed out (the clock fixture's `fake_now`); the stream read by a reader to the end |
+
+Besides: `log_append`'s fencing, `exists` on a repeat, `RP003` at both bounds, `continue_as_new` and
+`resume` keeping logs and streams, retention deleting them (and `purge`); `decide`'s audit row and
+`already_decided`, `send` refusing `ripresa:` topics in both forms; the access matrix
+(`e2e/tests/security/access.e2e.ts`) and the canary workload (no value of a log, stream, request or
+decision in any notification, error, audit row or log line); `check-sql.sh` on the new files;
+`specs/AgentBudget.tla` and `specs/StreamCursor.tla` in `check-tla.sh`.
+
+**Conformance** (what every SDK must do the same way; Python in 1.0, TypeScript's runner in 1.1):
+scenarios `agents/model-call-replay` (a recorded call replays without the provider; a changed
+request quarantines with E11's reason), `agents/log-append-replay`, `agents/log-read-range` (a turn
+replays the range it recorded although the log grew), `agents/stream-epoch-restart`,
+`agents/budget-crash-charged`, `agents/approval-timeout-recorded` (a decision after the timeout
+doesn't change the replay); vectors `conformance/vectors/request-hash.json` (JCS and SHA-256 over
+requests with non-ASCII text, key orders, `1.0` and `1e21` and `-0`, nested arrays) and
+`conformance/vectors/names.json` (2.6).
+
+**`bench/gate.py`** adds `log_append_buffers`, `log_window_buffers` (40 entries),
+`stream_append_buffers` (unwatched, and with the ring full), `budget_reserve_buffers`,
+`budget_settle_buffers` and `agent_resume_buffers`, gated like the others; `agent_resume_ms` and
+`budget_shared_calls_per_s` are reported, not gated, as timings on the shared machine are.
+
+### 2.10 The build plan
+
+| Round | Files | Tests | Owner | 1.0? |
+|---|---|---|---|---|
+| **Engine A**: the log, names | `320_logs.sql` (tables, `log_append`, `log_entries`, `log_tail`, `log_head`, the `log` kind's schema in `check_checkpoint_value`), `310_checkpoints.sql` (the kind), `430_tick_retention.sql` and `435_purge.sql` (the fifth table), `520_children.sql` (nothing: `continue_as_new` already keeps what it doesn't delete; a test proves it), `960_roles.sql`, `access.e2e.ts`, `conformance/vectors/names.json`, contract | `tests/agents/log*.e2e.ts`, the resume read count | engine builder (`ws/e22-engine`) | yes, if E22 stays |
+| **Engine B**: streams, approvals | `330_streams.sql` (`stream_append`, `stream_read`, `stream_channel`, `watch_stream`, the ring), `610_notify_api.sql` (the `streams` switch, E07's file), `510_mailboxes.sql` (`decide`; `send`'s topic refusal, E06's file), `960_roles.sql`, contract | `tests/agents/streams.e2e.ts`, `tests/waits/approvals.e2e.ts`, notify counts | engine builder | `send`'s refusal yes in any case (Part 4, Q4); the rest with E22 |
+| **Engine C**: budgets | `340_budgets.sql` (tables, `put_budget`, `budget_reserve`, `budget_settle`, `budget_status`, the attempt-end trigger), `110_enqueue.sql` and `520_children.sql` (the `budgets` option), `932_reads_task_detail.sql` (a task's budgets), `960_roles.sql`, `specs/AgentBudget.tla` checked against the SQL | `tests/agents/budgets.e2e.ts` | engine builder | yes, if E22 stays |
+| **Python P1**: the agent API | `sdk/python/src/ripresa/agents/` (`model_call`, `tool_call` with the request hash and usage, the log with its cache, `next_turn`, `approval`, the stream writer and reader, budgets), the replay fast path in `_run.py` (a replayed step without the full durable-call path: 162 ms for 500 today), `fit_name`, OpenTelemetry names (with E18's SDK round) | `tests/sdk-python/agents.e2e.ts`, `budgets.e2e.ts` (after round 15's fault points), conformance scenarios | Python builder, after rounds 14 and 15 | yes, if E22 stays |
+| **Python P2**: Pydantic AI | the `ripresa-pydantic-ai` package (`RipresaDurability`, the backend, `run_turn`, `run_with_approvals`, examples), its CI on the floor and latest Pydantic AI | `tests/sdk-python/pydantic-ai.e2e.ts` | Python builder | yes, if E22 stays; publishing waits for Duy |
+| **CLI**: approve, reject, follow | `tasks approve`, `tasks reject`, `tasks stream <id> [--from <position>]` (follows a stream, printing chunks as JSON lines), `tasks show` with budgets | `tests/cli/agents.e2e.ts` | CLI builder (`ws/cli`) | approve and reject yes, if E22 stays; `tasks stream` could be 1.1 |
+| **Conformance and bench** | 2.9's scenarios and vectors; `bench/agents.py`, the gate's new metrics | the runner on Python | conformance builder | with the rounds above |
+
+Order: Engine A, then B and C (both touch `960_roles.sql` and the contract: one after the other),
+P1 after A and C (it needs round 15's testing kit for the budget test), P2 after P1, the CLI after
+B. The ranges `320`–`349` are the coordinator's to assign (Part 4, Q1).
+
+**If E22 moves to 1.1,** nothing in 1.0 makes a 1.x promise E22 would break, but for one change:
+`send` refusing topics that start `ripresa:`. Made after 1.0, it would break an application that
+sends to such a topic, so it ships in 1.0 either way, in Engine B's first commit or alone (a
+dozen lines in `510_mailboxes.sql`, with its tests). Everything else is additive: new tables,
+functions, a checkpoint kind, queue settings, an enqueue option, SDK methods, metrics and span
+attributes, all minor under E01's policy. Step names already accept any text, so the epic's names
+line is met in 1.0 whatever happens (2.6), and the names vectors can land with conformance.
