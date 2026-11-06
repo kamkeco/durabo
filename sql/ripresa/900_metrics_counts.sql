@@ -103,18 +103,25 @@ create trigger tasks_metric_delete after delete on ripresa.tasks
 for each row when (old.state not in ('succeeded', 'failed', 'cancelled'))
 execute function ripresa.metric_moved();
 
--- TRUNCATE ripresa.tasks (test installs) leaves nothing to count: the deltas go with it, by a
--- TRUNCATE in the same transaction. TRUNCATE isn't MVCC-safe: a REPEATABLE READ or SERIALIZABLE
--- snapshot older than the reset sees the tasks table empty, so it must see the counts empty too
--- (a DELETE would leave it the old deltas: GPT-6 Astra's B1 on 1a), or, holding a lock on them
--- already, make the reset wait (or end in a deadlock), never see live gauges beside no task.
--- CONTINUE IDENTITY: delta ids only grow. The only TRUNCATE in the engine (check-sql's truncate
--- rule).
+-- TRUNCATE ripresa.tasks (test installs) leaves nothing to count: the deltas go with it, and the
+-- fold's pending and cut rows and its key directory (901_metrics_fold.sql), by one TRUNCATE in the
+-- same transaction. TRUNCATE isn't MVCC-safe: a REPEATABLE READ or SERIALIZABLE snapshot older
+-- than the reset sees the tasks table empty, so it must see the counts empty too (a DELETE would
+-- leave it the old rows: GPT-6 Astra's B1 on 1a), or, holding a lock on one of them already, make
+-- the reset wait (or end in a deadlock), never see live gauges beside no task. CONTINUE IDENTITY:
+-- delta ids only grow, so the published low-water marks stay below every new delta, and the
+-- published generations stay (an empty cut). The open round starts again from its seal; the fold's
+-- row is read by the fold alone, at READ COMMITTED. PL/pgSQL, so it may name the tables 901
+-- creates. The only TRUNCATE in the engine (check-sql's truncate rule).
 create function ripresa.metric_truncated() returns trigger
 language plpgsql
 as $$
 begin
-  truncate ripresa.metric_deltas continue identity;
+  truncate ripresa.metric_deltas, ripresa.metric_pending, ripresa.metric_queue_cut, ripresa.metric_key_cut,
+    ripresa.metric_key_dir continue identity;
+  update ripresa.metric_fold as f set phase = 's', snap = null, seal_max = null, seal_xid = null, seal_at = null,
+    passed = null, next_low = null, batch = 0, a_queue = null, a_task = null, a_version = null
+  where f.id = true;
   return null;
 end $$;
 create trigger tasks_metric_truncate after truncate on ripresa.tasks

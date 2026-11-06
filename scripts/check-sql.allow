@@ -204,3 +204,10 @@ function pg_stat_get_xact_tuples_deleted  this transaction's count of rows delet
 function lpad                 pads text on the left to a length (cli_uuid_at: twelve hex digits of milliseconds)
 function to_hex               an integer's hexadecimal text (cli_uuid_at: the milliseconds of a UUIDv7 prefix)
 function jsonb_strip_nulls    a JSON object without its null members (list_tasks: only the filters given go in the cursor)
+
+# The fold in rounds and the reads of the counts (E18, 901_metrics_fold.sql, 905_metrics_read.sql).
+function pg_current_snapshot  the statement's snapshot (the round's seal, S_r); it takes no argument
+function pg_visible_in_snapshot whether a transaction id is visible in a stored snapshot: computes from its two arguments alone
+function width_bucket         a latency's histogram bucket among the 16 fixed boundaries: computes from its arguments alone
+function split_part           a field of a totals key (e:<from>:<to>:<op>:<cause>), from its text alone
+function row_number           the ordinal of a row in demand's due walks, over no other row's values

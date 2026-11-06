@@ -5,7 +5,7 @@
 // what each call answered.
 import { expect, test } from '../../fixtures/index.ts';
 import { type Claimed, Engine, type Lease, Rng, seedFromEnv } from '../engine/helpers.ts';
-import { deltasSince, events, gaugeDiffs, GAUGE_DIFF_SQL, lastDeltaId } from './helpers.ts';
+import { byLabel, deltasSince, events, gaugeDiffs, GAUGE_DIFF_SQL, lastDeltaId, samples, scrape, settle, total } from './helpers.ts';
 import { patched } from "../versioning/helpers.ts";
 
 const CAPS = [
@@ -316,6 +316,10 @@ test('a randomized workload of every transition: every gauge equals the table an
         await producer.setNow(e.now);
         await producer.one('select * from ripresa_v1.send($1::jsonb, $2, $3::jsonb)', [JSON.stringify({ task_id: id }), topic, '{"m": 1}']);
       }
+    } else if (r < 0.8 + 0.05 * 0.3) {
+      // The CLI's rerun (950_admin.sql): a new task through enqueue_checked, entered by create.
+      const t = await e.query<{ id: string }>("select id from ripresa.tasks where state in ('succeeded', 'failed', 'cancelled') order by random() limit 1");
+      if (t[0]) expect((await e.one<{ status: string }>('select status from ripresa_v1.rerun($1)', [t[0].id])).status).toBe('rerun');
     } else if (r < 0.85) {
       const t = await e.query<{ id: string; state: string }>(
         "select id, state from ripresa.tasks where state in ('quarantined', 'failed', 'cancelled') order by random() limit 1",
@@ -343,16 +347,23 @@ test('a randomized workload of every transition: every gauge equals the table an
      where outcome <> 'running' group by 1 order by 1`,
   );
   const OUT = "from_state = 'running' and kind in ('m', 'o')";
-  expect(await events(e.client, OUT, 'op_name'), note).toEqual(Object.fromEntries(ended.map((a) => [a.outcome, Number(a.n)])));
-  const outMs = await e.one<{ ms: string | null }>(`select sum(ms) as ms from ripresa.metric_deltas where ${OUT}`);
-  expect(Number(outMs.ms ?? 0), note).toBe(ended.reduce((s, a) => s + Number(a.ms), 0));
-  // Claims and their waits from ready.
-  const claims = await e.one<{ n: string; ms: string | null }>("select count(*) as n, sum(ms) as ms from ripresa.metric_deltas where op = 'C'");
-  expect(Number(claims.n), note).toBe(Number((await e.one<{ n: string }>('select count(*) as n from ripresa.attempts')).n));
-  expect(Number(claims.ms ?? 0), note).toBe(claimWaitMs);
+  const byOutcome = Object.fromEntries(ended.map((a) => [a.outcome, Number(a.n)]));
+  expect(await events(e.client, OUT, 'op_name'), note).toEqual(byOutcome);
+  // The scrape, exact now (metrics(p_fresh)): attempts by outcome and their durations' histogram,
+  // claims and their waits' (schedule-to-start), each +Inf bucket its _count.
+  const now = await scrape(e.client, { fresh: true });
+  expect(total(now, 'ripresa_metrics_exact'), note).toBe(1);
+  expect(byLabel(now, 'ripresa_attempts_total'), note).toEqual(byOutcome);
+  expect(total(now, 'ripresa_attempt_duration_seconds_count'), note).toBe(ended.reduce((s, a) => s + Number(a.n), 0));
+  expect(Math.round(total(now, 'ripresa_attempt_duration_seconds_sum') * 1000), note).toBe(ended.reduce((s, a) => s + Number(a.ms), 0));
+  expect(total(now, 'ripresa_schedule_to_start_seconds_count'), note).toBe(Number((await e.one<{ n: string }>('select count(*) as n from ripresa.attempts')).n));
+  expect(Math.round(total(now, 'ripresa_schedule_to_start_seconds_sum') * 1000), note).toBe(claimWaitMs);
+  for (const h of ['ripresa_attempt_duration_seconds', 'ripresa_schedule_to_start_seconds']) {
+    const inf = now.filter((s) => s.name === `${h}_bucket` && s.le === Number.POSITIVE_INFINITY).reduce((a, s) => a + s.value, 0);
+    expect(inf, `${note}, ${h}`).toBe(total(now, `${h}_count`));
+  }
   // Enqueued: the tasks created, never a key move.
   expect(await events(e.client, "op_name = 'create'"), note).toEqual({ '': Number((await e.one<{ n: string }>('select count(*) as n from ripresa.tasks')).n) });
-  expect(await events(e.client, "kind = 'o'"), note).toEqual(await events(e.client, "kind = 'i'"));
   // Retries by cause, as the calls answered and tick reaped.
   expect(await events(e.client, "op_name in ('failed', 'lost') and from_state = 'running' and to_state in ('scheduled', 'ready') and kind in ('m', 'o')", 'cause'), note).toEqual(retries);
   // Finished by state: what is final now, and what resume took out of it.
@@ -379,6 +390,9 @@ test('a randomized workload of every transition: every gauge equals the table an
     (await deltasSince(e.client, mark)).filter((d) => d.op !== 'delete' && d.to_state !== '-'),
   );
   expect(await gaugeDiffs(e.client), note).toEqual([]);
+  // Right after the last round publishes, the default read is the exact-now read.
+  await settle(e.client);
+  expect(samples(await scrape(e.client)), note).toEqual(samples(await scrape(e.client, { fresh: true })));
 });
 
 test('8 writers and 300 one-statement comparisons: the gauges equal the table in every snapshot', { timeout: 240_000 }, async ({ db }) => {

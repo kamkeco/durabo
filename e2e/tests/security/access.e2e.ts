@@ -102,6 +102,9 @@ const MATRIX: Record<string, Role[]> = {
   'drain_version(text,text,integer,jsonb)': ['administrator'],
   'undrain_version(text,text,integer,jsonb)': ['administrator'],
   'drain_status(text,text,integer)': ['administrator'],
+  // E18 (observability): the scrape and the demand read (decided: observer and administrator).
+  'metrics(text,boolean,boolean)': ['observer', 'administrator'],
+  'demand(text,integer)': ['observer', 'administrator'],
 };
 
 interface Fn {
