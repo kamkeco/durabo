@@ -495,6 +495,10 @@ test('check-sql catches a writer of a task state without its provenance, and an 
        with x as (update ripresa.tasks set state = 'ready', entered_by = 'k' where id = p returning 1) select from x $$`,
     `create function ripresa.rv_ender(p uuid) returns void language sql as $$
        update ripresa.attempts set outcome = 'failed', ended_at = now() where task_id = p $$`,
+
+    // A TRUNCATE outside the reset of the counts (the truncate rule).
+    `create function ripresa.rv_truncate() returns void language plpgsql as $$
+       begin truncate ripresa.metric_deltas; end $$`,
     // Safe: no state, no outcome.
     `create function ripresa.rv_safe(p uuid) returns void language sql as $$
        update ripresa.tasks set progress_at = now() where id = p;
@@ -508,6 +512,8 @@ test('check-sql catches a writer of a task state without its provenance, and an 
     .filter((m): m is string => m !== undefined)
     .sort();
   expect(found).toEqual(['ripresa.promote_rows', 'ripresa.rv_cte_writer', 'ripresa.rv_ender']);
+  expect(result.out).toMatch(/^check-sql: truncate ripresa\.rv_truncate\(/m);
+  expect(result.out).not.toMatch(/^check-sql: (provenance|truncate) ripresa\.(rv_safe|metric_truncated)\(/m);
   expect(result.out).toContain('sets state without entered_by and entered_at');
   expect(result.out).toContain('sets state without entered_at:');
   expect(result.code).toBe(1);

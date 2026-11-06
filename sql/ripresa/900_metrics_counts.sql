@@ -103,13 +103,18 @@ create trigger tasks_metric_delete after delete on ripresa.tasks
 for each row when (old.state not in ('succeeded', 'failed', 'cancelled'))
 execute function ripresa.metric_moved();
 
--- TRUNCATE ripresa.tasks (test installs) leaves nothing to count: the deltas go with it. A delete,
--- not a TRUNCATE, which the static checks don't read inside a function (scripts/check-sql.mjs).
+-- TRUNCATE ripresa.tasks (test installs) leaves nothing to count: the deltas go with it, by a
+-- TRUNCATE in the same transaction. TRUNCATE isn't MVCC-safe: a REPEATABLE READ or SERIALIZABLE
+-- snapshot older than the reset sees the tasks table empty, so it must see the counts empty too
+-- (a DELETE would leave it the old deltas: GPT-6 Astra's B1 on 1a), or, holding a lock on them
+-- already, make the reset wait (or end in a deadlock), never see live gauges beside no task.
+-- CONTINUE IDENTITY: delta ids only grow. The only TRUNCATE in the engine (check-sql's truncate
+-- rule).
 create function ripresa.metric_truncated() returns trigger
 language plpgsql
 as $$
 begin
-  delete from ripresa.metric_deltas;
+  truncate ripresa.metric_deltas continue identity;
   return null;
 end $$;
 create trigger tasks_metric_truncate after truncate on ripresa.tasks
