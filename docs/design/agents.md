@@ -33,8 +33,10 @@ layout, L2, on `ws/e17-design` at ab7406f).
   broken variants round 1's retained-rows rule and a sequence would be). Notifications are opt-in
   per stream watch, like E07's result notifications.
 - **Budgets** are rows reserved with `FOR NO KEY UPDATE` in id order and settled under the lease;
-  an attempt that ends with a reservation unsettled is charged the whole reservation, so a crash,
-  a lost lease or an unknown outcome never undercounts (`specs/AgentBudget.tla`). One shared
+  an attempt that ends with reservations unsettled is charged all of them in full, so a crash,
+  a lost lease or an unknown outcome never undercounts (`specs/AgentBudget.tla`). A token or cost
+  reservation is a proven upper bound of the input plus `max_tokens`, or the call is refused;
+  every tool call, the Pydantic AI integration's included, reserves against `tool_calls`. One shared
   budget sustained about 1,600 calls a second at 32 sessions, and never overspent (Part 3.3).
 - **Approvals** are E06 receives on a reserved topic with an audited `decide` function and
   `ripresa tasks approve|reject` in the CLI.
@@ -1003,6 +1005,14 @@ Each Done-when line has its test; all are e2e (rules: no unit tests), the timing
 | A stream reader resumes from its cursor, no gaps or duplicates | `e2e/tests/agents/streams.e2e.ts`: a Python handler streaming 5,000 chunks from four concurrent calls; two readers in the test, over SQL, reconnecting at random, one at REPEATABLE READ; contiguous positions, every chunk once; the ring's gap reported with `first_position`; the watch: one notification per notifying transaction, none without a watch |
 | Concurrent calls never overspend | `e2e/tests/agents/budgets.e2e.ts` (engine: 32 connections reserving against one budget, a sampler; attempt ends charge in full; a stale settle refused; `40001` at REPEATABLE READ) and `e2e/tests/sdk-python/budgets.e2e.ts`, 2.4's E15 test with round 15's fault points |
 | Tested examples: tools, approvals, streaming | `e2e/tests/sdk-python/pydantic-ai.e2e.ts` runs `examples/tools.py`, `approvals.py` and `streaming.py` of `ripresa-pydantic-ai` with Pydantic AI's `FunctionModel` (no network): every tool called once across a crash; an approval approved, rejected (`decide` from the test and from `ripresa tasks reject`) and timed out (the clock fixture's `fake_now`); the stream read by a reader to the end |
+
+Round 2 strengthens these with the reproductions of Astra's findings, each failing on round 1's
+design: B1's ring wrap at three isolation levels (2.3), B2's hostile-text, missing-bound and image
+tests (2.4), B3's tool budgets through the real integration (2.7), S1's attempt ends with
+several holds (2.4), S2's equal and changed hashes (2.7), and the duplicate, late and reused
+approvals (2.5); every one is listed with its section. Crash-after-checkpoint shows no
+**checkpointed** call is repeated; a crash between the provider's answer and the checkpoint can
+bill twice, which the budget charges and the docs state (Astra).
 
 Besides: `log_append`'s fencing, `exists` on a repeat, `RP003` at both bounds, `continue_as_new` and
 `resume` keeping logs and streams, retention deleting them (and `purge`); `decide`'s audit row and
