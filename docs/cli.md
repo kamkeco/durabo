@@ -530,11 +530,13 @@ One deadline, `--lock-wait-ms` from the first try on a monotonic clock, bounds e
 acquisition: each retry while the lock is held, the takeover's wait for the old session to end, and
 the tries after it. Before each call the CLI sets `statement_timeout` to the time left, as its own
 statement, and puts the session's value back once it has the lock. So a call the engine holds (the
-owner's takeover waits inside `migrate_lock` for the session it ends) is canceled at the deadline,
-and once no time is left no further call is made. Either way the CLI releases whatever it took
-(`migrate_unlock()`: one key of the two, or what a canceled takeover got) and exits 6, naming the
-holder from the last answer, or saying that `migrate_lock` hadn't answered and how to find the
-holder. An answer the server gave within the time left is taken as it is. The own-login takeover
+owner's takeover waits inside `migrate_lock`, at most about 1 s, for the session it ends, and
+answers `held` if that session is still there, its advice saying it was asked to end) is canceled at
+the deadline, and once no time is left no further call is made. Either way the CLI releases whatever
+it took (`migrate_unlock()`: one key of the two, or what a canceled takeover got) and exits 6, naming
+the holder from the last answer (and a session of this login it ended on the way), or saying that
+`migrate_lock` hadn't answered and how to find the holder. An answer the server gave within the time
+left is taken as it is. The own-login takeover
 calls `pg_terminate_backend` without a timeout, whose answer proves nothing, and looks for the
 session in `pg_stat_activity` every 50 ms: a session that is still there at the deadline (a backend
 blocked in a write or a program handles the signal only once that returns) stops the run with exit

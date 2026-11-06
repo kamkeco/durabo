@@ -142,9 +142,12 @@ test('CLI Astra review 2, S7: the call after an own-login takeover stops at --lo
         const keys = await query(KEYS);
         await proc.settle(5_000);
         // At 7a19862 the call after the takeover waited about 10 s in the engine for the owner's session.
+        // Since E17's round 7 (fb06773) the engine waits about 1 s and answers held, saying it asked
+        // that session to end: the CLI asks again until --lock-wait-ms, then exits 6 with that answer.
         expect({ code: exit.code, late: late(ms, 1_500 + ALLOWANCE_MS), sessions, keys, stuck: (await query('select 1 from pg_stat_activity where pid = $1', [stuck.pid])).length })
           .toEqual({ code: 6, late: 0, sessions: 0, keys: [{ key: 71, pid: holder.pid }], stuck: 0 });
-        expect(proc.output('err')).toContain(`wasn't taken within --lock-wait-ms (1500 ms): migrate_lock hadn't answered by then (with --takeover the engine waits there for the session of the owner it ends), so it was canceled; session ${stuck.pid}, which held it before, was ended\n`);
+        expect(proc.output('err')).toContain(`is held: session ${holder.pid} of the owner holds Ripresa's maintenance lock (advisory key (`);
+        expect(proc.output('err')).toContain(`and was asked to end (pg_terminate_backend), but was still there 1 s later, likely blocked in a write or a program that ignores the signal: it ends once that returns. Ask again, within your deadline, to take over once it is gone; session ${stuck.pid}, which held it before, was ended\n`);
         await unblock(query, release);
         expect(String(await blocked)).toMatch(/terminating connection due to administrator command|COPY program|Connection terminated/);
       } finally {

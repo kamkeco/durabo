@@ -323,7 +323,9 @@ async function takeLock(client: pg.Client, target: Target, o: LoopOptions): Prom
   const late = (): CliError => (last === undefined
     ? new CliError('held', `the migration lock at ${target.description} wasn't taken within --lock-wait-ms (${o.lockWaitMs} ms): migrate_lock hadn't answered by then${o.takeover ? ' (with --takeover the engine waits there for the session of the owner it ends)' : ''}, so it was canceled${ended === null ? '' : `; session ${ended}, which held it before, was ended`}`,
       'find the session that holds it (select pid, usename, application_name, state, wait_event, query from pg_stat_activity where pid in (select pid from pg_locks where locktype = \'advisory\' and granted and classid = ripresa.lock_space()::oid)): a backend blocked in a write or a program ends only once that returns; then run `ripresa migrate` again, with a longer --lock-wait-ms')
-    : new CliError('held', `the migration lock at ${target.description} is held: ${last.advice}`, HELD_FIX));
+          // E17 round 7: the engine's takeover answers held when the owner's session it asked to end is
+      // still there about 1 s later; a session of this login it ended before is said too.
+      : new CliError('held', `the migration lock at ${target.description} is held: ${last.advice}${ended === null || ended === last.pid ? '' : `; session ${ended}, which held it before, was ended`}`, HELD_FIX));
   const ask = (): Promise<pg.QueryResult<LockRow>> => client.query<LockRow>('select status, pid, advice from ripresa.migrate_lock($1)', [o.takeover]);
   try {
     for (;;) {
