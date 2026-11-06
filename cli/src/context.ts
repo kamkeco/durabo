@@ -4,8 +4,9 @@
 
 import type { Invocation } from './args.ts';
 import { connect, type ConnectOptions, type Db, defaultOnBehalfOf, type Settings, settingsFrom } from './db.ts';
-import { usage } from './errors.ts';
+import { CliError, usage } from './errors.ts';
 import { decodeCursor } from './output.ts';
+import { type StopReport, stopSessions } from './stop.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -15,6 +16,7 @@ export class Ctx {
   readonly settings: Settings;
   readonly #open: Db[] = [];
   #main: Promise<Db> | undefined;
+  #stopped = false;
 
   constructor(invocation: Invocation, args: readonly string[], env: NodeJS.ProcessEnv = process.env) {
     this.invocation = invocation;
@@ -91,11 +93,23 @@ export class Ctx {
     return this.#main;
   }
 
-  /** Another connection, closed with the others. */
+  /** Another connection, closed with the others; none once a signal stopped the command. */
   async open(options: ConnectOptions = {}): Promise<Db> {
+    if (this.#stopped) throw new CliError('interrupted', 'the command was stopped by a signal');
     const db = await connect(this.settings, options);
+    if (this.#stopped) {
+      // Connected after the signal, it has run nothing: closed idle, which the server answers once it has ended it.
+      await db.close();
+      throw new CliError('interrupted', 'the command was stopped by a signal');
+    }
     this.#open.push(db);
     return db;
+  }
+
+  /** SIGINT or SIGTERM at `started` (performance.now()): every session stopped and its end confirmed (stop.ts). */
+  stop(started: number): Promise<StopReport> {
+    this.#stopped = true;
+    return stopSessions([...this.#open], this.settings, started);
   }
 
   out(text: string): void {
