@@ -59,16 +59,17 @@ function decode(html: string): string {
 }
 
 /** A copy of the site's configuration, hooks and pages in a scratch directory, built against this repository. */
-function siteCopy(): { dir: string; build: () => Promise<{ code: number; output: string }> } {
+function siteCopy(): { dir: string; build: (strict?: boolean) => Promise<{ code: number; output: string }> } {
   const dir = mkdtempSync(join(tmpdir(), 'ripresa-site-copy-'));
   for (const part of ['mkdocs.yml', 'hooks', 'docs']) cpSync(join(SITE_DIR, part), join(dir, part), { recursive: true });
   const config = readFileSync(join(dir, 'mkdocs.yml'), 'utf8').replace('paths: [../sdk/python/src]', `paths: [${JSON.stringify(join(REPO_ROOT, 'sdk', 'python', 'src'))}]`);
   writeFileSync(join(dir, 'mkdocs.yml'), config);
-  const build = async (): Promise<{ code: number; output: string }> => {
+  writeFileSync(join(dir, 'mkdocs-lax.yml'), config.replace(/^strict: true$/m, 'strict: false'));
+  const build = async (strict = true): Promise<{ code: number; output: string }> => {
     try {
       const { stdout, stderr } = await promisify(execFile)(
         'uv',
-        ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'mkdocs', 'build', '--strict', '-f', join(dir, 'mkdocs.yml'), '--site-dir', join(dir, 'build')],
+        ['run', '--project', SITE_DIR, '--frozen', '--offline', '--no-sync', 'mkdocs', 'build', ...(strict ? ['--strict'] : []), '-f', join(dir, strict ? 'mkdocs.yml' : 'mkdocs-lax.yml'), '--site-dir', join(dir, 'build')],
         { env: { ...process.env, RIPRESA_REPO: REPO_ROOT, NO_MKDOCS_2_WARNING: '1', UV_OFFLINE: '1' }, maxBuffer: 64 * 1024 * 1024, timeout: 240_000 },
       );
       return { code: 0, output: stdout + stderr };
@@ -205,15 +206,21 @@ test.describe('docs: the site', () => {
 
       const index = join(copy, 'docs', 'index.md');
       writeFileSync(index, readFileSync(index, 'utf8') + '\n' + refused.map((p, i) => `[canary ${i}](../../${p})`).join('\n') + '\n');
+      const leaked = (): string[] =>
+        existsSync(join(copy, 'build')) ? files(join(copy, 'build')).filter((f) => !statSync(f).isDirectory() && readFileSync(f, 'utf8').includes('CANARY')) : [];
+      // Even a build that isn't strict publishes nothing of any canary.
+      const lax = await run(false);
+      expect(lax.code, lax.output).toBe(0);
+      expect(leaked()).toEqual([]);
+      // The strict build fails, and names each link.
+      rmSync(join(copy, 'build'), { recursive: true, force: true });
       const result = await run();
       expect(result.code, result.output).not.toBe(0);
+      expect(leaked()).toEqual([]);
       for (const p of refused.filter((r) => !r.startsWith('../'))) {
         expect(result.output, `the build names the link to ${p}`).toContain(`links to '../../${p}', which the site doesn't publish`);
       }
       expect(result.output).toContain(`links to '../../../${id}-nowhere.txt', which the site doesn't publish: it leads outside the repository`);
-      // Nothing of any canary reached the build.
-      const leaked = existsSync(join(copy, 'build')) ? files(join(copy, 'build')).filter((f) => !statSync(f).isDirectory() && readFileSync(f, 'utf8').includes('CANARY')) : [];
-      expect(leaked).toEqual([]);
     } finally {
       for (const path of made) rmSync(path, { force: true });
       for (const path of dirsMade.reverse()) rmSync(path, { recursive: true, force: true });
