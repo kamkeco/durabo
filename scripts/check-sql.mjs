@@ -36,7 +36,8 @@
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
 //                (The owner's default privileges are the deployment's: the install doesn't
 //                change them unless asked to, so they aren't checked.)
-//   provenance   An UPDATE of ripresa.tasks that sets state, at any depth (a CTE's included), also
+//   provenance   An UPDATE of ripresa.tasks that sets state, at any depth (a CTE's included, and the
+//                update arm of a MERGE or of an INSERT ... ON CONFLICT DO UPDATE), also
 //                sets entered_by and entered_at, so the metric trigger reads the whole transition
 //                from OLD and NEW (E18, contract "Observability (E18)"); and only ENDERS end an
 //                attempt (an UPDATE of ripresa.attempts that sets outcome): end_running, and tick's
@@ -324,6 +325,15 @@ class Inspector {
       return;
     }
     if (kind === 'UpdateStmt') this.transition(body?.relation, body?.targetList, context, 'an UPDATE');
+    // The update arms of an upsert and of a MERGE write a transition as an UPDATE does.
+    if (kind === 'InsertStmt' && body?.onConflictClause?.action === 'ONCONFLICT_UPDATE') {
+      this.transition(body.relation, body.onConflictClause.targetList, context, 'an INSERT ... ON CONFLICT DO UPDATE');
+    }
+    if (kind === 'MergeStmt') {
+      for (const w of body?.mergeWhenClauses ?? []) {
+        if (w?.MergeWhenClause?.commandType === 'CMD_UPDATE') this.transition(body.relation, w.MergeWhenClause.targetList, context, 'a MERGE ... UPDATE');
+      }
+    }
     if (kind === 'TruncateStmt') this.truncate(body, context);
     if (kind === 'InsertStmt' || kind === 'MergeStmt') this.write(body, context);
     if (kind === 'FuncCall') this.call(body, context);
