@@ -6,9 +6,8 @@ workflow up where it stopped instead of starting it again. There is no other ser
 engine is SQL installed into a PostgreSQL 15 to 18 database you already have.
 
 What Ripresa guarantees, and what it can't, comes first on this site: a crash can make a step run
-twice, never make a recorded result disappear. The specification's
-[failure model](reference/spec/failure-model.md) states every guarantee, and its
-[traceability table](reference/spec/traceability.md) names the test that proves each one.
+twice, never make a recorded result disappear. The [failure model](failure-model.md) gives every
+guarantee and every exception, each guarantee with the test that proves it.
 
 ## Where to go
 

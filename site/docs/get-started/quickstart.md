@@ -23,7 +23,8 @@ Read this first: it is what the rest of the page shows.
 - **Code outside steps runs on every replay.** Keep it free of effects, and deterministic: the
   workflow must make the same steps in the same order every time it runs.
 
-The [failure model](../reference/spec/failure-model.md) has every guarantee and every exception.
+The [failure model](../failure-model.md) has every guarantee, every exception, and the test that
+proves each one.
 
 ## 1. Get Ripresa
 

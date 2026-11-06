@@ -72,6 +72,7 @@ nav:
   - Home: index.md
   - Get started:
       - Python quickstart: get-started/quickstart.md
+  - The failure model: failure-model.md
   - Reference:
       - Python SDK: reference/python-sdk.md
       - Python API: reference/python.md
