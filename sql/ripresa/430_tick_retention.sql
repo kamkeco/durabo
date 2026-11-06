@@ -14,7 +14,11 @@
 -- - History first: a task's checkpoints, attempts, messages and recorded child results (E06) are
 --   deleted in bounded chunks, without waiting, before the task row, every row counted against the
 --   batch's bound, so a long history or a full mailbox spans several batches or ticks, and the task
---   row goes only once nothing names it: its delete finds nothing else to lock.
+--   row goes only once nothing names it: its delete finds nothing else to lock. A deletion that
+--   spans batches is one-way once it starts (B4-R3): the transaction that deletes a task's first
+--   row of history without its row marks the row (tasks.deleting), and from that commit the task
+--   is gone for every action (resume and rerun answer not_found, the keep rule never keeps it).
+--   A task deleted whole in one batch is never marked.
 -- - The keep rule, ripresa.retention_keeps, asked for each candidate after its row is taken. A
 --   kept task is deferred and asked again later; the cursor passes over what the job set aside, so
 --   kept tasks don't cost a rescan every tick. It restarts from the start every
@@ -31,6 +35,17 @@ as $$ select false $$;
 create function ripresa.retention_recheck_ms() returns int
 language sql immutable
 as $$ select 60000 $$;
+
+-- Whether retention has begun deleting the task's history and left the task row for a later batch
+-- (contract section 8, "Retention"): written once, by retention_rows in the transaction that
+-- deletes the task's first row of history, never cleared, so the task is gone from that commit on.
+-- A column of the task row, so every call that locks the row reads it at every isolation level:
+-- under READ COMMITTED the lock waits for the deleting transaction and returns the marked row;
+-- under REPEATABLE READ or SERIALIZABLE a snapshot that predates the mark gets 40001 on the lock.
+-- E18's state-entry trigger doesn't fire on it: its WHEN clause watches state, queue, task and
+-- handler_version only, and the mark changes none of them (nor any other trigger on tasks, all
+-- of which are UPDATE OF state or epoch). No index names it, so its write is a HOT update.
+alter table ripresa.tasks add column deleting boolean not null default false;
 
 -- Nothing deletes a task's history by cascading from the task row: retention_rows drains every
 -- table that names a task first, in bounded chunks taken without waiting, so a table it forgot
@@ -81,7 +96,9 @@ create table ripresa.purge_expiry (
 -- into the task (expire_at - finished_at) past now, or past expire_at for a task gone before it,
 -- so a later change of the queue's retention doesn't move it either (nor a purge: purge_expiry). A
 -- row another transaction holds keeps its task for a later pass. Counts what a guard trigger lets
--- it delete, never more. Whether a task has history left is a probe by its id (rule g).
+-- it delete, never more. Whether a task has history left is a probe by its id (rule g). A task
+-- whose history it deleted some of and whose row stays is marked (tasks.deleting), in the same
+-- transaction, each by a probe of its id, once: only tasks whose history spans batches pay for it.
 create function ripresa.retention_rows(p_ids uuid[], p_now timestamptz, p_room int) returns jsonb
 language plpgsql
 as $$
@@ -89,33 +106,47 @@ declare
   v_n int;
   v_history int;
   v_deleted int;
+  -- The tasks whose history the drains deleted rows of, repeats allowed.
+  v_hit uuid[];
+  v_more uuid[];
   -- Whether any purge moved an expire_at: one look at a table that is usually empty, so that the
   -- slices of a call without one probe nothing more.
   v_moved boolean := (select true from ripresa.purge_expiry limit 1) is not null;
 begin
-  delete from ripresa.checkpoints as c where c.ctid = any (array(
-    select c2.ctid from ripresa.checkpoints as c2 where c2.task_id = any (p_ids)
-    limit greatest(p_room, 0) for update skip locked));
-  get diagnostics v_history = row_count;
-  delete from ripresa.attempts as a where a.ctid = any (array(
-    select a2.ctid from ripresa.attempts as a2 where a2.task_id = any (p_ids)
-    limit greatest(p_room - v_history, 0) for update skip locked));
-  get diagnostics v_n = row_count;
+  with d as (
+    delete from ripresa.checkpoints as c where c.ctid = any (array(
+      select c2.ctid from ripresa.checkpoints as c2 where c2.task_id = any (p_ids)
+      limit greatest(p_room, 0) for update skip locked))
+    returning c.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_history, v_hit from d;
+  with d as (
+    delete from ripresa.attempts as a where a.ctid = any (array(
+      select a2.ctid from ripresa.attempts as a2 where a2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning a.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
-  delete from ripresa.messages as m where m.ctid = any (array(
-    select m2.ctid from ripresa.messages as m2 where m2.task_id = any (p_ids)
-    limit greatest(p_room - v_history, 0) for update skip locked));
-  get diagnostics v_n = row_count;
+  v_hit := v_hit || v_more;
+  with d as (
+    delete from ripresa.messages as m where m.ctid = any (array(
+      select m2.ctid from ripresa.messages as m2 where m2.task_id = any (p_ids)
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning m.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
   -- In the primary key's order, which wait_results_child (child_id, task_id, recorded) doesn't
   -- give: with statistics taken before a parent recorded a child, a scan of that index for task_id
   -- costs as little as a probe, and reads every recorded result (rule g). So does the probe below.
-  delete from ripresa.wait_results as r where r.ctid = any (array(
-    select r2.ctid from ripresa.wait_results as r2 where r2.task_id = any (p_ids)
-    order by r2.task_id, r2.seq, r2.idx
-    limit greatest(p_room - v_history, 0) for update skip locked));
-  get diagnostics v_n = row_count;
+  with d as (
+    delete from ripresa.wait_results as r where r.ctid = any (array(
+      select r2.ctid from ripresa.wait_results as r2 where r2.task_id = any (p_ids)
+      order by r2.task_id, r2.seq, r2.idx
+      limit greatest(p_room - v_history, 0) for update skip locked))
+    returning r.task_id)
+  select count(*), array(select distinct d2.task_id from d as d2) into v_n, v_more from d;
   v_history := v_history + v_n;
+  v_hit := v_hit || v_more;
   -- Each task probed by its id, its filters outside the probe (rule g): beside t.id = any (p_ids),
   -- the state filter makes tasks_finished and tasks_expire candidates, which statistics taken
   -- before any task finished cost as empty, and a scan of either reads every finished task.
@@ -148,6 +179,13 @@ begin
   )
   delete from ripresa.tasks as t where t.id = any (array(select g.id from gone as g));
   get diagnostics v_deleted = row_count;
+  -- The mark, after the delete, so a task gone whole in this batch (or before: a deleted row isn't
+  -- found) is never marked; one the guard trigger kept with history deleted is. Its row is the
+  -- caller's already (retention and purge hold every task they pass here).
+  if cardinality(v_hit) > 0 then
+    update ripresa.tasks as t set deleting = true
+    where t.id = any (v_hit) and not t.deleting;
+  end if;
   return jsonb_build_object('deleted', v_deleted, 'history', v_history);
 end $$;
 
