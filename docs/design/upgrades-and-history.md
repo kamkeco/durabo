@@ -614,16 +614,77 @@ twice L1's CPU a read (review F7). So:
   footprint exceeds `max_locks_per_transaction` can, with every connection reading, exhaust it
   (`53200`). So the cap is the largest P whose widest read path fits, with 16 locks left for the
   rest of the caller's transaction: `F0 + f·P ≤ max_locks_per_transaction − 16`, F0 and f taken
-  from every supported read path (`task`, `result`, `checkpoints`, `wait_results`, children's
-  outcomes, the OI-15 lookup, `watch_result`, the dashboards' reads), each counted with its
-  custom plan. With `task(id)`'s 23 + 4P the widest, that is **6** at the default 64, on every
-  version, 22 at 128 and 38 at 192; every index added to the finished tables costs one lock a
-  partition and lowers it. The build pins it: an e2e test reads each path cold and asserts its
-  `pg_locks` count against the formula. Buckets widen until the longest retention plus two
-  buckets fits the cap: for a 7-day retention, 2-day buckets; for 90 days, 23-day ones at the
-  default, 5-day ones at 128. Short queues beside long ones no longer pay for the width in
-  lateness (B3: the row-delete cursor) but in row deletes, so the operator docs advise a larger
-  `max_locks_per_transaction` for installs with long retentions beside short ones.
+  from every supported read path, each counted with its custom plan.
+- **Every index and every history read counted** (round 4; Astra's S1-R3). Round 3 took
+  `task(id)` as the widest path and left out the new `history_from` index; Astra's fixture with
+  it gave 25 + 5P, so P = 4 at 64. Measured for round 4 (`/tmp/e17d4/e17d4_locks.py`, 17.11 on
+  :55440: `main`'s engine installed, so `ripresa.tasks` with its primary key and 14 more indexes
+  and the live history tables as they are, and L2's tables added as specified; every path cold,
+  in a new connection, under `plan_cache_mode = force_custom_plan`, running `main`'s function on
+  a finished task and then the statements L2 adds; locks on `ripresa` relations in `pg_locks`):
+
+  | Read path | round 3 as written | round 4 |
+  |---|---|---|
+  | `task`, `result`, `watch_result`, children's outcomes by `parent_id` | 26 + 5P | 22 + 3P |
+  | `checkpoints`, the OI-15 lookup (`attempts`) | 36 + 5P | 28 + 3P |
+  | `wait_results` (two indexes on the live table) | 37 + 5P | 29 + 3P |
+  | E22's `stream_read`, the log's read | 46 + 5P (heads and chunks; directory and entries) | 28 + 3P |
+  | `task_detail` (the CLI's, an operator read) | 64 + 5P | 52 + 3P |
+
+  (P ≥ 2; each member's history read in the task's bucket and `history_from`'s. Round 3's column
+  is the design as written, its twins pruned at planning; round 4's `checkpoints`, OI-15,
+  `wait_results`, E22 and `task_detail` rows sum two measured parts, the lookup's 22 + 3P and the
+  named partitions' 2 each with the live table's own locks. Raw counts in
+  `e17d4_locks_round3.out` and `_round4.out`.) At the default 64 round 3's text allowed P = 2
+  for `checkpoints` and none for E22's reads, below the three buckets retention by partition drop
+  needs. Round 4 brings the hot paths back to the cap round 3 claimed, by four changes:
+  - **No list index on the partitions.** The due list and the moves under way leave the finished
+    tables: `ripresa.retention_due (expire_at, task_id)`, a row per `row_delete` task written by
+    its final transition or keep-move and deleted with it, replaces the partial `finished_due`
+    index, and `ripresa.history_moves (task_id, bucket, from_bucket)`, a row while a task has
+    history pending or a keep-move's batches under way, written by the transaction that leaves
+    history behind and deleted by the batch that moves the last, replaces the partial index on
+    `history_from` (the column stays on the finished row, which readers read). No read names
+    either, so a finished partition carries only its id and `parent_id` indexes: f = 3 (the
+    partition and two indexes) instead of 5. The cursor's seek is then one descent of one index,
+    not one per partition.
+  - **An overflow task's history stays in the live tables.** The overflow table has no history
+    twins: P1's step 5 moves nothing for a task routed there (it is never dropped, only row-deleted,
+    so nothing is orphaned), readers already read the live tables, and the cursor deletes it
+    there. Two locks a member fewer in F0.
+  - **History reads name their partitions.** A member's finished rows are read from the task's
+    bucket's partition and `history_from`'s, named in a statement composed from the bucket ids
+    (`format('%I', ...)`, as `tick`'s DDL is, decisions 2), so a read locks those partitions and
+    their index (2 each) and never the twin's parent or its other partitions; a generic plan of
+    the same statement over the parent would lock every partition before pruning on 15 to 17
+    (measured: 13 locks at P = 8 against 6 named).
+  - **E22's reads name one member each:** `stream_read` reads the chunks (its `first_position` is
+    their minimum), the log's read its entries; the head, the directory and the count are written
+    and moved, not read by observers.
+
+  So `F0 + 3P ≤ max_locks_per_transaction − 16` with F0 = 29 (`wait_results`, the widest hot
+  path): the cap is **6** at the default 64 (29 + 18 = 47), **27** at 128 and **49** at 192, the
+  same on every version. `task_detail` and the dashboards (`930` to `940`) exceed it at any P
+  (`task_detail` takes 38 on `main` today, live tables only): the shared lock table is sized for
+  the average backend, so a few operator sessions above `max_locks_per_transaction` don't exhaust
+  it, and the cap bounds the paths every connection may run at once. A new index on the finished
+  tables, or a member a hot path reads, costs one lock a partition or two a read and lowers the
+  cap; the build's test reads each path cold and asserts its `pg_locks` count against these
+  formulas, so it can't happen unseen. Buckets widen until the longest retention plus two
+  buckets fits: for a 7-day retention, 2-day buckets; for 90 days, 23-day ones at the default,
+  4-day ones at 128 and 2-day ones at 192. **On 15 to 17** the fast path is 16 slots: a
+  long-lived session's generic plan of the lookup by id locks each partition and the one index it
+  uses (measured: 21 at P = 8, 5 + 2P), so at the cap of 6 a hot read takes 17 locks, one past the
+  fast path, and a history read 6 more (23); the cold, custom-planned first runs take 40 to 47,
+  24 to 31 outside it. The review's 36 locks at 16 partitions cost 28% `LockManager` waits at 16
+  clients on 17.11; at the cap the steady-state reads are half that, which is what the acceptance
+  benchmark (below) must show. Retention by partition drop stays as specified on 15 to 17: three
+  to six buckets a table at the default, the longest queue going within its bucket's width,
+  shorter queues beside it by the row-delete cursor; what the cap costs a 90-day install at the
+  default is 23-day buckets and row deletes for its short queues, and the operator docs advise
+  `max_locks_per_transaction = 128` (4-day buckets) for installs with long retentions beside
+  short ones. Short queues beside long ones pay for the width in row deletes, not in lateness
+  (B3: the row-delete cursor).
 - **The acceptance is the benchmark, on 17 and 18** (decided at round 1): the review's read
   benchmark at 16 and 32 readers, with L1's numbers beside L2's, at the cap's default. It passes
   when lock-manager waits (`LWLock:LockManager` and `Lock:*` samples) stay under about 10% of
@@ -730,15 +791,17 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   own width"). The queue's own width comes from its `retention_ms` and the cap, both known at the
   transition; nothing else is stored. A keep-move sets it true (the newest bucket ends far past an
   expired task's `expire_at`) and records the task in the deferrals (below). Only these rows are in
-  the cursor's index, `finished_due (expire_at, id) where row_delete`, a partial index on every
-  partition, so tasks that go with their bucket cost the cursor nothing, not even an index entry.
+  the cursor's due list, `ripresa.retention_due (expire_at, task_id)`, one unpartitioned table
+  written in the same transaction (round 4, S1-R3: round 3's partial index `finished_due` on every
+  partition cost every read a lock a partition), so tasks that go with their bucket cost the
+  cursor nothing, not even an index entry.
 - **Two timestamps.** `expire_at` stays the contract's logical expiry. The tables are partitioned
   by `bucket_at`, which equals `expire_at` unless the transition was routed past a closed bucket
   (P1, step 3) or a keep-move moved the task, when it is the start of the bucket the task is in.
   Retention, `purge`, the reservation's countdown and `history_status()` read `expire_at`; only
   routing reads `bucket_at`.
 - **The pass** (`tick`'s retention job, `430_tick_retention.sql`, READ COMMITTED, rule (g)): read
-  the cursor `(expire_at, id)` from `ripresa.retention_cursor`; probe `finished_due` for the first
+  the cursor `(expire_at, id)` from `ripresa.retention_cursor`; probe `retention_due` for the first
   row past it with `expire_at` at or before the pass's horizon (below); take up to a batch of such
   rows by key from `unnest()`, each `FOR UPDATE SKIP LOCKED`; for each, ask E06's keep rule (P2's,
   over both places), then delete its history in both places (the finished history tables and, if
@@ -844,11 +907,14 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   vacuum; this cursor never restarts.
 - **Idle cost, measured** (`/tmp/e17d3/e17d3_cursor.py`: 10,000,000 finished tasks in 7
   partitions of 23 days, 10% of them `row_delete`, PostgreSQL 17.11 on :55440, load average 18
-  to 25): the cursor's row and the seek past it read 22 buffers (one descent of each partition's
-  partial index and the cursor's row) and the deferrals' probe 1, both before and after 100,000
+  to 25; round 3's layout, before the due list left the partitions): the cursor's row and the
+  seek past it read 22 buffers (one descent of each partition's partial index and the cursor's
+  row) and the deferrals' probe 1, both before and after 100,000
   rows were deleted behind the cursor with no VACUUM; the whole pass, as one PL/pgSQL call, took
   0.044 ms of server time. The same seek without the cursor, from the oldest due row, read 6,074
-  buffers (33.5 ms) over the dead entries. So nothing a pass deleted is read again.
+  buffers (33.5 ms) over the dead entries. So nothing a pass deleted is read again. With the due
+  list one table (round 4) the seek is one descent of one index, so at most that; the build's
+  idle-pass test measures it.
 - **What it costs.** Each row-deleted task costs what L1's retention costs per task: a heap and
   index delete for the task row and every history row (the finished tables' id, `parent_id` and due
   indexes, the history tables' keys), their WAL (about 14 KB a task in the layouts' model, with
@@ -878,9 +944,11 @@ fresh vacuum.
 
 L2's check reads one row of `ripresa.history_buckets` (the oldest bucket neither emptied nor
 detached: 1 buffer), and once a bucket is sealed, one index probe each for pending moves and keep
-candidates in it. The row-delete cursor (above) adds its row, one descent of each partition's
-partial index and one probe of the deferrals: 23 buffers and 0.044 ms of server time measured at
-10M finished tasks, before and after deleting behind the cursor without VACUUM (round 3). Without a maintainer the fallback's emptied marks and cursor keep it there: a
+candidates in it. The row-delete cursor (above) adds its row, one descent of the due list (round
+3 measured one of each partition's partial index) and one probe of the deferrals: 23 buffers and
+0.044 ms of server time at 10M finished tasks with round 3's per-partition index, before and
+after deleting behind the cursor without VACUUM; the fence (round 4) adds nothing to a pass with
+nothing due. Without a maintainer the fallback's emptied marks and cursor keep it there: a
 bucket it emptied is never read again, so no pass walks what it deleted.
 Nothing in it depends on the history's size or the number of queues (the cursor's seek grows with
 the partition count, which the cap bounds), so it costs the same at 10M as at 2M: microseconds of
@@ -1103,8 +1171,10 @@ each, every one with its e2e tests:
 1. **Tables.** New `070_history.sql`: `history_buckets` (with row zero, the maintainer's last
    run), `ripresa.history_tables` and its first four rows, `finished` and its history tables
    partitioned by `bucket_at` with the logical `expire_at`, `row_delete` and `history_from`
-   beside it, the partial indexes `finished_due` and on `history_from`, `retention_cursor` and
-   `retention_deferred` (round 3, B3), the overflow table, E06's side table for final parents,
+   beside it (and `deleting`, round 4's B4-R3), only the id and `parent_id` indexes on the finished
+   tables, `retention_due` and `history_moves` (round 4's S1-R3, in place of round 3's partial
+   indexes), `retention_cursor` with its fence and `ripresa.retention_signal`, and
+   `retention_deferred` (round 3's B3, round 4's B3-R3), the overflow table (no history twins), E06's side table for final parents,
    `tasks_final_moved` with its `SECURITY DEFINER` function (D; round 3, B2). `050_tables.sql` and
    `060_constraints.sql`: `history_pending`, the stored sizes, the reservation's bucket, the
    constraints the finished tables mirror. The six foreign keys go (`050`, `430`, `500`).
@@ -1556,15 +1626,16 @@ lock on the partitioned table (review F1).
      bucket and `s`'s `moved_mark`; each later batch, under the finished row's lock `FOR UPDATE
      SKIP LOCKED`, moves the oldest rows still in `s` to `d`, records its xid in `s`'s
      `moved_mark` by the same update requiring `s` not retiring, and the last clears
-     `history_from`. A partial index on `history_from` (non-null rows only) lists the moves under
-     way; job 72 takes them with its pending tasks.
+     `history_from`. `ripresa.history_moves` lists the moves under way and the pending tasks
+     (round 4: a row from the transaction that leaves history behind to the batch that moves the
+     last; no partial index on the partitions, S1-R3); job 72 takes both from it.
    - *Readers* read the finished row and then, at the same snapshot (one statement, or a `STABLE`
      function's statements, which share the caller's), the history in the live tables, in the
      task's bucket and in the bucket `history_from` names: both locations, never the task's
      bucket alone, which round 2's text optimized to (:736 at ab7406f). A batch commits its
      inserts and deletes together, so one snapshot sees each row once.
    - *Neither bucket retires mid-move.* `s` doesn't retire while any finished row names it in
-     `history_from` (step 4's pending check reads the partial index), and the source's
+     `history_from` (step 4's pending check reads `history_moves` by bucket), and the source's
      `moved_mark` records each batch, so its detach's barrier waits for readers older than the
      last one. `d` holds the task row with `history_from` set, which counts as pending for `d`'s
      own keep-moves and retirement, so `d` can't seal past it either.

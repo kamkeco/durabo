@@ -39,9 +39,12 @@ that goes with its task.
   newest partition, its idempotency reservation with it, before the partition goes. When no
   maintenance loop runs, `tick` empties expired partitions row by row in bounded batches, marking
   each emptied, and `history_status()` reports the missing maintainer.
-- At most as many partitions a table as keep the widest read path's full lock footprint (every
-  relation and every index a custom plan locks: 23 + 4 a partition for a read by id) within
-  `max_locks_per_transaction` less 16: 6 at the default, on every version. No fast-path
+- At most as many partitions a table as keep the widest hot read path's full lock footprint
+  (every relation and every index a custom plan locks, every history read included: 29 + 3 a
+  partition for `wait_results`, round 4) within `max_locks_per_transaction` less 16: 6 at the
+  default, on every version. So the partitions carry only their id and `parent_id` indexes (the
+  due list and the moves under way are side tables no read names), an overflow task's history
+  stays in the live tables, and history reads name the partitions they read (round 4). No fast-path
   residency is promised on any version (18's slots are grouped by a hash of the relation); the
   16- and 32-reader benchmark on 17 and 18 is the acceptance, lock-manager waits under about 10%
   of active time. Buckets widen until the longest retention plus two buckets fits (round 3).
@@ -55,14 +58,21 @@ that goes with its task.
 - A final transition costs in proportion to the task's history up to its bound (1 MiB and 500
   rows), and moving a history doubles its WAL; a finished task read by id probes every live
   partition, so reads of finished tasks cost about twice L1's CPU, and most of their locks go to
-  the shared lock table (31 of 47 on 17 at six partitions), which the benchmark measures.
+  the shared lock table on a cold, custom-planned read (24 to 31 of 40 to 47 on 17 at six
+  partitions; a long-lived session's generic plan of the lookup takes 17), which the benchmark
+  measures.
 - Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards.
   The bucket width is global, set by the longest retention and the cap, so a task goes with its
   bucket only when that is within its own queue's width of its expiry; a task whose bucket ends
   later (a 1-day queue beside a 90-day one) is deleted row by row by a bounded cursor over a
-  partial index once its expiry passes (round 3). Each queue's retention holds to its own width,
-  and those deletes cost WAL, index deletes and vacuum in proportion to such tasks; a pass with
-  nothing due reads 23 buffers at 10M finished tasks and no dead row.
+  due list once its expiry passes (round 3), never past a row a transaction can still commit
+  behind it: a fence settled by `xact_barrier`, which reads only what an ordinary owner sees,
+  and a deferral each late final transition registers (round 4). Each queue's retention holds
+  to its own width, and those deletes cost WAL, index deletes and vacuum in proportion to such
+  tasks; a pass with nothing due reads at most 23 buffers at 10M finished tasks and no dead row.
+- A task whose deletion spans batches is marked in the first (`deleting`) and is gone from then
+  for Resume, `rerun`, keeps and moves (round 4), as `main`'s engine does since ws/tick-jobs
+  round 4.
 - Detaching needs owner credentials in a process of the deployment's (the CLI, or a worker given
   them); without it partitions are still created and retention still works, row by row, and the
   status function says so.
