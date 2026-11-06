@@ -749,15 +749,71 @@ would wait for the bucket's end; those are deleted row by row, by a bounded curs
   doesn't fit goes into `ripresa.retention_deferred (task_id, recheck_at)` with its recheck time
   (kept: a minute, doubling to an hour, as 0.1's job; locked: a second; history left: now), and the
   pass first takes due deferrals, oldest first, within the same bound.
-- **The horizon.** A final transition fixes `expire_at` from its transaction's start (`now()`, or
-  `tick`'s `v_now`), and can commit later. So the cursor never passes the start of the oldest
-  open transaction of the database (`pg_stat_activity.xact_start`, every backend but the job's)
-  nor, while a prepared transaction of the database exists, moves at all: a transition still
-  uncommitted then has its `expire_at` at or after the cursor and is found by a later pass.
-  Conservative, as the barriers are (P2): a long transaction holds back early deletion, never
-  correctness. The horizon is read only when the probe found something due, so a pass with
-  nothing to do never reads `pg_stat_activity`. 0.1's sweep instead restarts from the start every
-  minute, which walks every dead entry behind the cursor until vacuum; this cursor never restarts.
+- **The horizon: a fence, settled by the barrier, and the transitions' registration** (round 4;
+  Astra's B3-R3). A final transition fixes `expire_at` from its transaction's start (`now()`, or
+  `tick`'s `v_now`), and can commit much later, so the cursor must never pass a position behind
+  which a row can still commit unseen. Round 3 held the cursor at the oldest
+  `pg_stat_activity.xact_start`; the installing owner is an ordinary role (core-contract.md:524,
+  and no new privilege is asked of it: decided), and an ordinary role sees another login's
+  `xact_start`, `state`, `backend_type` and wait events as null, so the cursor passed a late
+  final row for good (Astra's `hidden_xact_start_late_commit`: `deleted:[2]`, row 1 left behind).
+  What every role sees is `backend_xid`, `backend_xmin` and `pg_prepared_xacts`: in
+  `pg_stat_get_activity` both are set under "Values available to all callers", before the
+  `HAS_PGSTAT_PERMISSIONS` branch that hides the rest, in REL_15_STABLE
+  (`pgstatfuncs.c:592-621`), REL_16 (`:335-364`), REL_17 (`:333-362`) and REL_18 (`:361-390`)
+  (read from the source; probed on 17.11 only: `/tmp/e17d4/e17d4_probe.py`, case
+  `visibility_to_ordinary_owner`: every field null but those two). E11's `xact_barrier` reads
+  exactly those, so the horizon is built on it, as P2's seal is:
+  - *The fence.* `ripresa.retention_cursor` holds the cursor `(expire_at, id)`, the **settled
+    fence** (a time: the seek deletes nothing past it), and the **published fence** with its
+    `mark` and the barrier's `horizon`. When the seek finds a due row past the settled fence,
+    `tick` publishes the next fence, its `v_now`, in a transaction of its own whose xid is the
+    mark, advancing `ripresa.retention_signal` (a sequence, `CACHE 1`) into the cursor's row, as
+    a closing does the bucket signal (P2, step 1). Then `xact_barrier(mark)`, run where the seal's
+    runs (first in `tick`, autocommit at READ COMMITTED, resumable from its recorded horizon):
+    once it passes, the settled fence becomes the published one, by a compare-and-set on the
+    mark.
+  - *The registration* (P1, step 3). Every final transition, after its row lock gave it an xid,
+    reads the published fence (one row, no lock) and, when its row is `row_delete` and its
+    `expire_at` is at or before it, inserts `(task_id, recheck_at = now)` into
+    `ripresa.retention_deferred` in its own transaction; at REPEATABLE READ and SERIALIZABLE also
+    when `coalesce(pg_sequence_last_value('ripresa.retention_signal'), 0)` differs from the
+    signal its snapshot reads in the cursor's row (its snapshot's fence may be stale). No error,
+    no retry: a stale reader registers.
+  - *Why nothing is left behind.* A transition T with `expire_at` at or before a settled fence
+    `f` either (a) read the fence `f` or a later one, or a stale signal, and registered, so its
+    deferral commits with its row and the pass takes it; or (b) read an older fence in a
+    snapshot taken before `f`'s publication committed. In (b), at READ COMMITTED its xid, taken at
+    the row lock before that statement, was assigned before the publication committed, so below
+    the barrier's horizon, and the barrier waits for it to commit, abort or, prepared, finish; at
+    REPEATABLE READ its own snapshot holds its xmin at or before the mark until it ends or
+    prepares (then its xid is below the horizon); a snapshot imported after the barrier read its
+    backend is the one case left, and its xid, assigned after the import and so after the
+    publication's `nextval`, reads the advanced sequence against its snapshot's older signal and
+    registers. So when `f` settles, every such row has committed (visible to the seek, which
+    starts from the cursor, behind which it can't lie unless it registered) or registered. A
+    transition that began before the fence with no xid, idle in its transaction (an ordinary
+    owner sees it with nothing at all), takes its xid after the barrier and is case (a): the
+    xids alone, without the registration, would miss it (`idle_no_xid_late_commit`: the barrier
+    passes at once and row 1 is left behind; with the registration it leaves by its deferral).
+  - *Costs.* At every final transition, one read of the cursor's row (a buffer, no lock, the
+    row updated once a fence), and a deferral insert only for a `row_delete` row whose
+    transaction began before the last fence (with `tick` every second, those that span a
+    tick); at REPEATABLE READ and SERIALIZABLE one `pg_sequence_last_value`. On `tick`, a
+    publication (one row update and a `nextval`) and a barrier call (the reads of
+    `pg_stat_activity` and `pg_prepared_xacts` that E11's drains make) per fence, only when the
+    seek has found something due past the settled fence, so a pass with nothing to do reads
+    neither. Deletion trails the clock by a tick and the barrier's wait. A long transaction
+    anywhere in the database holds the fence back while it lives, as it holds a seal (P2), and
+    progress resumes when it ends, which round 3's text didn't give: conservative, never
+    incorrect. `history_status()` reports the fence's `waiting_for`.
+  - *Overflow and long queues.* The overflow table's rows are in the same due list and the same
+    registration (`hidden_xact_start_late_commit`, overflow case: the barrier waits for the
+    writer's xid, then both rows go); a 1-day queue whose finishing transaction stays open past
+    its expiry is held for exactly as long (`one_day_queue_late_commit`).
+  Modelled: [`specs/RetentionFence.tla`](../../specs/RetentionFence.tla) (below, P1). 0.1's sweep
+  restarts from the start every minute, which walks every dead entry behind the cursor until
+  vacuum; this cursor never restarts.
 - **Idle cost, measured** (`/tmp/e17d3/e17d3_cursor.py`: 10,000,000 finished tasks in 7
   partitions of 23 days, 10% of them `row_delete`, PostgreSQL 17.11 on :55440, load average 18
   to 25): the cursor's row and the seek past it read 22 buffers (one descent of each partition's
@@ -1228,7 +1284,10 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
      start and the logical `expire_at` kept (B3, round 3), else the overflow table (only when the
      clock jumped past every bucket `tick` created ahead, or the cap stopped `tick` creating
      buckets: B); never by the insert's error, and with no exception block; and fix `row_delete`
-     (B, "Retention per queue inside a bucket");
+     (B, "Retention per queue inside a bucket"); for a `row_delete` row, read the cursor's
+     published fence (and at REPEATABLE READ or SERIALIZABLE the retention signal) and register
+     a deferral when `expire_at` is at or before it or the signal is stale (B, "The horizon";
+     round 4, Astra's B3-R3);
   4. set the transaction-local marker `ripresa.moving` to T's id (S2, round 3: before the move's
      first INSERT, not only its DELETE), insert T into `finished(b)`, and set its reservation's
      bucket to `b` (C);
@@ -1374,6 +1433,29 @@ the batch committed during the wait stays behind, the review's item 4); job 72 w
 lock (`NoLock72` → `NoSplit`); a bucket retired with history pending (`RetirePending` →
 `NoOrphan`). Its five witnesses are reached: a Resume that waited for a batch, a batch that moved,
 a task finished again after a resume, a retirement, a kept task's move through the guard.
+
+**Modelled, the cursor's horizon** (round 4; Astra's B3-R3): `specs/RetentionFence.tla`, a final
+transition that fixes `expire_at` when its transaction begins (retention 0) and commits late, at
+READ COMMITTED, REPEATABLE READ or REPEATABLE READ importing an exporter's snapshot, preparing
+or not, beside another transition's committed row with a later expiry; `tick`'s publication,
+`xact_barrier` as `VersionDrain` models it (one backend at a time, a new xid as the horizon, the
+backends' xids, then the prepared ones), the settling, and the pass (deferrals, then the seek from
+the cursor to the settled fence). `NoLeftBehind`: no committed row behind the cursor without a
+deferral naming it (880,784 states). Broken variants caught: round 3's horizon from the
+visible `xact_start`, null to an ordinary owner (`XactStart`: Astra's trace, the late row
+written, the other committed, the horizon past both, the other deleted, the late row committed
+behind the cursor, 341 states); the barrier without the registration (`XidOnly`: a transition
+begun before the fence with no xid); the registration without the barrier (`NoBarrier`); no
+signal at REPEATABLE READ (`NoSignal`: the import after the barrier read the backend). Its five
+witnesses are reached: a late row deleted through its deferral, the barrier waiting for the
+transition's xid and for its snapshot, a registration by the signal alone, both rows deleted.
+On 17.11 (`/tmp/e17d4/e17d4_probe.py`, two ordinary login roles, owner and writer) Astra's
+interleaving now ends with both rows deleted: the writer's registration read no fence, the
+barrier waited for its `backend_xid` (`waiting_for` its pid and xid), the pass while it was open
+deleted nothing, and after its commit the seek took rows 1 and 2; with the late row in the
+overflow table the same. A REPEATABLE READ writer whose snapshot predates the fence was waited
+for by its `backend_xmin` and registered by the signal (`stale: true`); one begun before the fence
+with no xid was passed over by the barrier and left by its deferral.
 
 ### P2. Retiring a partition while tasks in it may still be needed
 
