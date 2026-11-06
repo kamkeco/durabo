@@ -67,4 +67,52 @@ test.describe('admission room', () => {
     expect((await e.claim('q', { limit: 1 })).map((c) => c.task_id)).toEqual([held]);
     expect(await i7Violations(e.client)).toEqual({});
   });
+
+  // Review S2 of slice 4: the admitted probe counts at most 1,000 tasks, so above that it reported
+  // room the limit doesn't have, and one flow job admitted the whole held backlog beside it.
+  test('room is never overestimated: past 1,000 admitted tasks a limit has none, and the flow job admits nothing beyond real room', { timeout: 180_000 }, async ({ db }) => {
+    const e = await Engine.open(db);
+    await e.putQueue('q', { max_running: 1500 });
+    const enqueue = async (n: number) => {
+      for (let i = 0; i < n; i += 500) {
+        const items = Array.from({ length: Math.min(500, n - i) }, () => ({ queue: 'q', task: 'job', payload: null }));
+        await e.query('select * from ripresa_v1.enqueue_many($1)', [JSON.stringify(items)]);
+      }
+    };
+    const claimAll = async (n: number) => {
+      const out: Awaited<ReturnType<Engine['claim']>> = [];
+      while (out.length < n) {
+        const got = await e.claim('q', { limit: Math.min(100, n - out.length), leaseMs: 3_600_000 });
+        expect(got.length).toBeGreaterThan(0);
+        out.push(...got);
+      }
+      return out;
+    };
+    const inspect = () => e.one<{ free: number; admitted: number; held: number; running: number; room: number }>(`
+      select (select count(*)::int from ripresa.flow_free) as free,
+             (select count(*)::int from ripresa.tasks where state = 'ready' and held_by is not null) as admitted,
+             (select count(*)::int from ripresa.tasks where state = 'held') as held,
+             (select count(*)::int from ripresa.tasks where state = 'running') as running,
+             ripresa.flow_room((select id from ripresa.flow_keys where queue = 'q'), 500) as room`);
+    await enqueue(1500);
+    const holders = await claimAll(1500);
+    await enqueue(3000);
+    // Each holder's end frees its slot and admits one held task, until 1,000 are admitted and none
+    // claimed yet: from there the limit has no room, which never overestimates it (1,500 tokens).
+    for (const h of holders) expect(await e.complete(lease(h))).toBe('ok');
+    expect(await inspect()).toEqual({ free: 1500, admitted: 1000, held: 2000, running: 0, room: 0 });
+    expect((await e.tick()).report.flow).toMatchObject({ admitted: 0 });
+    expect(await inspect()).toEqual({ free: 1500, admitted: 1000, held: 2000, running: 0, room: 0 });
+    // Claims take 600 admitted tasks: 900 tokens beside 400 admitted, room 500, which the flow job
+    // fills and no more.
+    const running = await claimAll(600);
+    expect(await inspect()).toEqual({ free: 900, admitted: 400, held: 2000, running: 600, room: 500 });
+    expect((await e.tick()).report.flow).toMatchObject({ admitted: 500 });
+    expect(await inspect()).toEqual({ free: 900, admitted: 900, held: 1500, running: 600, room: 0 });
+    // 100 of them end: each admits one in its place, exactly the room it frees.
+    for (const r of running.slice(0, 100)) expect(await e.complete(lease(r))).toBe('ok');
+    await e.tick();
+    expect(await inspect()).toEqual({ free: 1000, admitted: 1000, held: 1400, running: 500, room: 0 });
+    expect(await i7Violations(e.client)).toEqual({});
+  });
 });

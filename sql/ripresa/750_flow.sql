@@ -214,7 +214,10 @@ end $$;
 -- (a token beside a debt pays it at the next claim, which then parks the task again: review 3's
 -- V1) minus the tasks it admitted that no claim has taken yet. Owed rows other transactions hold
 -- count too: a payment under way takes a token with each, and a free paying one adds no token. A
--- limit owing 1,000 or more has none until the payments bring that down. Three bounded probes.
+-- limit owing 1,000 or more has none until the payments bring that down, and one with 1,000 or more
+-- admitted tasks has none until claims take them (the probe counts no further, so a larger room it
+-- reported would overestimate: review S2 of slice 4). Room is never more than the limit has. Three
+-- bounded probes.
 create function ripresa.flow_room(p_key_id bigint, p_n int) returns int
 language plpgsql
 as $$
@@ -230,6 +233,9 @@ begin
   end if;
   select count(*) into v_admitted from (
     select 1 from ripresa.tasks as t where t.state = 'ready' and t.held_by = p_key_id limit 1000) as a;
+  if v_admitted >= 1000 then
+    return 0;
+  end if;
   select count(*) into v_free from (
     select 1 from ripresa.flow_free as f where f.key_id = p_key_id limit v_admitted + v_owed + p_n) as f;
   return greatest(least(p_n, v_free - v_owed - v_admitted), 0);
