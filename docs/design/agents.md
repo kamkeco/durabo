@@ -11,11 +11,10 @@ layout, L2, on `ws/e17-design` at ab7406f).
 
 ## Summary
 
-- **The resume problem is replay, not storage.** Today a task whose run holds 500 step checkpoints
+- **The resume problem is what a resume reads.** Today a task whose run holds 500 step checkpoints
   of 20 KB resumes in 248 ms on the durable server (p50): 88 ms loading 9.8 MB of history and
-  162 ms replaying 500 steps in the SDK (Part 1.5). Reading 10 MB can't take under 10 ms on any
-  hardware this project targets (the raw read alone is 76 ms), and no model takes 10 MB of
-  context. So the design never makes a resume read the whole conversation: the conversation lives
+  162 ms replaying 500 steps in the SDK (Part 1.5). Reading 10 MB takes 76 ms over psycopg on this
+  machine, far from 10 ms, and no model takes 10 MB of context. So the design never makes a resume read the whole conversation: the conversation lives
   in a **message log** that `continue_as_new` keeps, a turn is a run, and a resumed turn reads its
   own few checkpoints plus the window of the log it recorded reading. Measured on the prototype:
   0.4 ms with no window, 2.0 ms with the last 10 messages, 6.6 ms with the last 40 (800 KB), 0.6 ms
@@ -37,11 +36,12 @@ layout, L2, on `ws/e17-design` at ab7406f).
 - **Step names already accept any text** (1 to 255 bytes of UTF-8 without NUL, engine and SDK);
   what changes is a deterministic shortening helper for frameworks' longer names and conformance
   vectors.
-- **Pydantic AI** gets `RipresaDurability`, a `CallableOperationBackend` on Ripresa steps, for
-  `pydantic-ai-slim` 2.66 and later 2.x (the durable-exec base it builds on exists from 2.66 on in
-  the version read here).
-- **The build** is five engine rounds, two SDK rounds, one CLI round and conformance; 1.0 needs
-  the log, budgets, step usage and the Pydantic AI integration only if E22 stays in 1.0 (Part 2.10).
+- **Pydantic AI** gets `RipresaDurability` in a package of its own, a `CallableOperationBackend` on
+  Ripresa steps, for `pydantic-ai-slim` 2.66 and later 2.x (the public engine-builder surface it
+  uses exists, with today's signature, from 2.36.0).
+- **The build** is three engine rounds, two Python rounds, one CLI round, conformance and the bench
+  gate (2.10). If E22 moves to 1.1, only `send`'s refusal of `ripresa:` topics must ship in 1.0;
+  everything else is additive.
 
 ## Part 1: what exists
 
@@ -530,8 +530,7 @@ budget_id)`.
   provider.
 
 Alternatives, rejected: a counter on the queue's E09 rows (wrong semantics, above); a check
-followed by an unconditional update (`NoLock`, measured as overspending under contention by the
-model); reserving with `UPDATE ... WHERE spent + reserved + n <= limit` alone (right for one budget,
+followed by an unconditional update (`NoLock`: the model finds the overspend); reserving with `UPDATE ... WHERE spent + reserved + n <= limit` alone (right for one budget,
 but a call under a task, a tree and a key budget needs all or nothing, and a multi-row conditional
 update can't say which budget refused); releasing a crashed call's hold (`ReleaseOnEnd`); budgets
 held in the SDK's memory (Pydantic AI's `UsageLimits` is per run and per process: it can't stop
