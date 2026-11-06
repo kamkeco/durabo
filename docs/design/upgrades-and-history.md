@@ -844,6 +844,65 @@ Done-when 1: CI upgrades from every earlier release (before 1.0, the previous mi
 code while a mixed-version fleet runs a workload; no task fails or runs twice, and no enqueue is
 blocked longer than the declared lock budget.
 
+### The compat check
+
+The job's first part, for the round that builds the job (round 9 writes the design; nothing is
+built yet). It enforces A's compatible 1.x migration on each pair before the fleet starts, in about
+a minute, and fails the job on its own. It runs the previous release `from` and the current code,
+each installed fresh, and `from`'s install migrated by the current bundle one step at a time, the
+loop stopped after every committed step (the e2e support client, `e2e/support/migrate.ts`, can stop
+there; the CLI needn't).
+
+**What it compares.** Not only the final catalogs: a final diff misses a transient state between
+two steps and a rule a step broke and a later one repaired (Astra, round 8).
+
+1. *Per-call protocol-1 shapes and gates*, at every intermediate step and at the end: each
+   `ripresa_v1` function of `from` still exists with its argument names, types, order and
+   defaults, its result (a `RETURNS TABLE`'s columns and types, or its type), volatility,
+   strictness and security; and each call's protocol-1 answer keeps its shape as a checked-in
+   manifest states it (the members of each `jsonb` it returns, the enumerations each member and
+   column takes, the SQLSTATEs it raises), the manifest written from the contract and from what the
+   SDKs, the CLI and the conformance runner decode (Python `_sql.py`, `_run.py`, `_context.py`,
+   `_dberrors.py`; the CLI's `errors.ts` and command decoders; the runner's `runner.ts`). A new
+   option key, function or protocol version is listed in the manifest with its gate, and the call
+   without it answers as `from`'s did (2 and 3 below check that by running it).
+2. *Set inventories*: the members of every set an SDK decodes strictly, collected from the catalogs
+   and the bodies of `ripresa` and `ripresa_v1` (check constraints and enum labels on states,
+   statuses and outcomes; the literal SQLSTATEs of `raise ... using errcode`; checkpoint and error
+   envelope keys; `hello`'s and `protocol_range`'s answers), compared with `from`'s: a new member
+   fails the check unless the manifest names the gate that alone returns it. `protocol_range()`'s
+   minimum stays 1 and its maximum never falls.
+3. *Storage, per step*: from the catalogs before and after each step on the seeded install, a
+   rewritten existing table (its `relfilenode` changed), a column renamed or retyped, a `not null`
+   column added without a default, an index built on an existing table other than concurrently, a
+   `tx` step that updates or deletes an existing table's rows (statistics' tuple counts moved)
+   instead of a `batch` step, and a lock taken that's stronger than the step declares (the
+   sampler's `pg_locks`) each fail it; and so does any dropped object no declaration names.
+4. *The previous release's reachability, for each declared contraction*
+   (`sql/migrations/contractions.json`, A): the object is in `ripresa`, of the kind declared, and
+   dropped by the declared step; `unused_since` is `from` or earlier; and in `from`'s install
+   nothing reaches it: no `pg_depend` row from a function, view, default, constraint, trigger or
+   policy of `ripresa` or `ripresa_v1`, no function body of `from` naming it (qualified or not,
+   after `search_path` is resolved, and through the functions those call), no `tick` job of `from`,
+   and no source of `from`'s SDKs, CLI and conformance runner naming it. The current release's
+   bodies must not reach it either. The new bodies alone are not the test: the previous release's
+   functions are what workers call while the migration runs.
+5. *The old clients, at every intermediate step*: `from`'s Python and TypeScript SDKs, its CLI and
+   its conformance runner run against the database after each committed step (protocol 1: the
+   runner's suite, the CLI's read and admin commands, and a replay of histories `from`'s SDKs
+   stored before the migration, resumed by `from`'s SDKs), so a shape the manifest doesn't capture
+   still meets the decoders that would reject it.
+
+**What it can't prove.** Meanings: a call that keeps its shape and returns something else, or an
+already-known status an old function now returns where it didn't. Nested JSON shapes, types and
+bounds below what the manifest lists. SQLSTATEs computed at run time (from a variable or
+`format`), and DML or DDL hidden in a function another function calls. Whether a gate is correct:
+the check sees that a new value has a gate, not that the gate keeps it from every old caller. The
+old clients in 5 cover only what their suites exercise. Those stay with review, which reads every
+1.x migration against A's rules; the check makes the mechanical half fail before a reviewer reads.
+
+### The fleet run
+
 **What runs**, per pair (from-release, PostgreSQL version), in one job:
 
 1. Install `from` with its own installer (its SDK's `migrate()`), seed a history of 200,000 finished
