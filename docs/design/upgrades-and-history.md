@@ -1010,8 +1010,8 @@ where history lived.
 ### The layout's build: files and order
 
 Checked against `main` at 8f15668. The build runs alone over the engine-core and E06 files, after
-E11's engine round 1 (`ripresa.xact_barrier`, `855_drains.sql` on `ws/e11-engine`, in its trial
-merge `int/round23`) and E18's provenance columns (`entered_by`, `entered_at`: observability.md
+E11's engine round 1 (`ripresa.xact_barrier`, `855_drains.sql`, in `main` since d23e2fe, merged
+into this branch at round 3's end) and E18's provenance columns (`entered_by`, `entered_at`: observability.md
 2.1, on `ws/e18-design`) are in `main`, since P1 writes the one and P2 calls the other. New files
 are named by range (rules: 000 to 490 the engine, 950 to 999 administration). In order, one commit
 each, every one with its e2e tests:
