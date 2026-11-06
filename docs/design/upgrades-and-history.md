@@ -129,13 +129,16 @@ The client (prototype [`migrate/client.py`](../../research/e17/migrate/client.py
 logging) is the same in Python, TypeScript and the CLI:
 
 ```text
-connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s
+connect as the owner (or SET ROLE to it); set client_connection_check_interval = 1s and
+  default_transaction_isolation = read committed (every migrate_* call refuses the other levels, 25000)
 machinery_version()                 -- 42883: an install from before E17 (below); 3F000: nothing
                                     -- installed: a client carrying the install files installs
                                     -- them in one transaction and starts again here
 migrate_lock(): acquired; held: show the holder and the advice, ask again each second
   (takeover, held by your login role: set role none; pg_terminate_backend(pid), no timeout;
    look for it every 50 ms until it is gone or the deadline passes; set role to the owner; ask again)
+  (every one of these calls under statement_timeout = the time left on the one deadline, set back
+   after it; 57014 or no time left: migrate_unlock(), stop with 55P03 naming the holder)
 migrate_adopt(bundle)               -- adopted, or not needed
 migrate_load(bundle)                -- each migration: installed, adopted, applied, in progress,
                                     -- replaced, registered
@@ -157,6 +160,18 @@ schema_version(); migrate_unlock()
 The client never reruns a statement itself: after a retried error it asks `migrate_next`, which
 may hand out the cleanup first (the prototype's client reran the statement in place, which TLC
 catches as `MigrationLoopRetryInPlace`).
+
+The loop runs at READ COMMITTED (round 7, Astra's S2-R6), where each statement reads what
+committed before it started. Under REPEATABLE READ or SERIALIZABLE a call would read the catalogs
+and the migrations through a snapshot older than the migration lock and than a grant:
+`migrate_lock` and a step's converging report missed a `GRANT CREATE ON SCHEMA ripresa_v1`
+committed after the snapshot, and the step committed while that role kept `CREATE`. Round 5
+guarded `migrate_adopt`, `migrate_load` and `migrate_next` with a one-row table each updated first
+(`40001` on a stale snapshot), which a plain `GRANT` never writes. So every `migrate_*` function
+refuses those levels with `25000` before it reads anything, a dry run's included, as `patched` and
+`drain_status` do (E11), and round 5's table and the adoption's `FOR SHARE` lock, which served only
+those levels, are gone. `machinery_version()` and `schema_version()` only read a version and answer
+at any level. Every client already runs the loop at READ COMMITTED.
 
 Because the client decides nothing, the three implementations can't drift: the conformance suite
 (E14) runs the same scenario against each (the prototype's probe is that scenario). The loop holds
@@ -271,7 +286,12 @@ which its login role itself, a superuser or a member of `pg_signal_backend` can 
 logged in as that same role takes over on the client, as its login role (`held by your login
 role`: `SET ROLE NONE`, `pg_terminate_backend`, `SET ROLE` again; review R1); for another role's,
 that it isn't a migrator and its own role, a superuser or a member of `pg_signal_backend` can end
-it (ADR 0009, "Who may hold the lock").
+it (ADR 0009, "Who may hold the lock"). The engine's own takeover waits at most about 1 s (round
+7): `pg_terminate_backend(pid)` without a timeout, which would make the server wait up to that long
+whatever the client's deadline (it was 5 s), then a look for the pid in `pg_stat_activity` every
+50 ms, since only its absence proves the session ended; a session still there after about 1 s (one
+blocked in a write, or in a program that ignores the signal) is answered `held`, saying so, and the
+client's one deadline decides whether to ask again.
 
 Grants survive because every migration ends with `migration_finish()`, the same lock-down every
 install ends with: revoke everything from PUBLIC on both schemas, run the convergence of
@@ -293,9 +313,9 @@ choice: a schema's `ALTER DEFAULT PRIVILEGES` can't take it away), while every m
 `USAGE` on `ripresa_v1`. So every report converges too, in the step's own transaction
 (`migration_converge`, 973): `migrate_done`, a batch's `again` included, and `migrate_cleaned`.
 It refuses while another role holds `CREATE`, takes `configure_grants`' lock (a write-blocking
-step's report waits for it only within the step's `lock_timeout`, and at REPEATABLE READ or
-SERIALIZABLE a `configure_grants` committed after the step's snapshot fails it with `40001`, which
-the loop retries), and runs `apply_grants` when `privilege_changes` isn't empty. A nontx statement
+step's report waits for it only within the step's `lock_timeout`; the step's transaction is READ
+COMMITTED, so the statements after the lock read what a `configure_grants` that held it committed),
+and runs `apply_grants` when `privilege_changes` isn't empty. A nontx statement
 or cleanup commits before its report, so format 1 allows there only one statement that can't create
 or alter a routine, a type or a privilege: `CREATE [UNIQUE] INDEX CONCURRENTLY`, `DROP INDEX
 CONCURRENTLY`, `REINDEX ... CONCURRENTLY` and `ALTER TABLE ... DETACH PARTITION ... CONCURRENTLY`
@@ -327,19 +347,37 @@ that gives an object away (`ALTER ... OWNER TO`) can leave every ACL as it found
 is then the other role's to replace or alter. So every converging report runs `owner_check` (960)
 before `privilege_changes`' fast path, over every kind of object a schema holds that has an owner,
 and fails with `42501` naming each object another role owns: the step's transaction rolls back.
-**Role memberships are what they were before the step.** They are the operator's, through its own
-`GRANT`s of roles (`configure_grants` maps Ripresa's roles onto the roles it chose), and a release
-never changes them. `migrate_begin` records how many rows of `pg_auth_members` its transaction has
-written, by the backend's own counts, and a report in that transaction whose count is higher fails
-with `42501` ("a migration step changed role memberships"). The counts are the backend's own, so an
-operator's `GRANT` in another session during the step never counts against it, and an earlier
-transaction's unflushed counts are in the recorded start; comparing the memberships themselves
-would instead charge the step with an operator's concurrent change at READ COMMITTED. They are kept
-only while `track_counts` is on, so `migrate_begin` refuses (`55000`) where it is off, and the report
-refuses (`55000`) a step that turned it off. The `again` gate counts every catalog these checks read:
-`pg_auth_members`, and the catalogs recording the owners of operators, operator classes and
-families, collations, conversions, text search configurations and dictionaries, statistics objects
-and extensions, besides those above.
+**The cluster-wide catalogs are what they were before the step** (round 6 for role memberships,
+round 7 for the rest, after Astra's S1-R6): roles and their attributes (`pg_authid`), memberships
+(`pg_auth_members`), role-wide and per-database settings (`pg_db_role_setting`), tablespaces
+(`pg_tablespace`), parameter privileges (`pg_parameter_acl`), databases (`pg_database`), and comments
+and security labels on any of them (`pg_shdescription`, `pg_shseclabel`). They are the operator's,
+memberships through its own `GRANT`s of roles (`configure_grants` maps Ripresa's roles onto the roles
+it chose), and a release never changes them; other sessions change them at any moment, so the bundle
+test can't compare them. `migrate_begin` records how many rows of each its transaction has written,
+by the backend's own counts, and a report in that transaction where a count is higher fails with
+`42501` ("a migration step changed the cluster's roles, role settings, tablespaces, parameter
+privileges or databases, which belong to the operator", naming the catalogs). All eight are shared
+catalogs on 15 to 18, changed row by row (`CatalogTupleInsert`, `CatalogTupleUpdate`,
+`CatalogTupleDelete`), and each row counts in the backend's statistics for the relation, which
+`pg_stat_get_xact_tuples_*` read for a shared relation too: round 7's probe ran `ALTER ROLE ... SET`,
+`... IN DATABASE ... SET`, `CREATE ROLE`, `COMMENT ON ROLE` and `ON DATABASE`, `GRANT SET ON
+PARAMETER`, `ALTER DATABASE ... SET`, `GRANT` on a tablespace and on a database, `GRANT` of a role,
+`ALTER ROLE ... CONNECTION LIMIT` and an `ALTER ROLE` rolled back to a savepoint on 15, 16, 17 and
+18, and each raised its catalog's count, while `CREATE TABLE`, `CREATE FUNCTION` and `ALTER TABLE
+... OWNER TO`, which write `pg_shdepend`, raised none. `pg_shdepend` is left out on purpose: every
+`CREATE` of an owned object writes it. A nontx statement or cleanup commits before its report, and
+none that format 1 allows there (index builds, drops and rebuilds, partition detaches) writes these
+catalogs; `CREATE` and `DROP` of a database or a tablespace, which write them and can't run in a
+transaction block, aren't allowed there either. The counts are the backend's own, so an operator's
+change in another session during the step never counts against it, and an earlier transaction's
+unflushed counts are in the recorded start; comparing the catalogs themselves would instead charge
+the step with an operator's concurrent change at READ COMMITTED. They are kept only while
+`track_counts` is on, so `migrate_begin` refuses (`55000`) where it is off, and the report refuses
+(`55000`) a step that turned it off. The `again` gate counts every catalog these checks read: the
+eight, and the catalogs recording the owners of operators, operator classes and families,
+collations, conversions, text search configurations and dictionaries, statistics objects and
+extensions, besides those above.
 
 The other catalogs that record who may execute or use something, and what a report does about each:
 
@@ -1202,8 +1240,9 @@ client may also report a tx step after its transaction rolled back, in a new one
 The third step is a batch: each run that changes rows is reported `again` and commits, and the
 client begins the step again at once; every report converges the privileges in its own transaction
 (Astra's E17 B2), the batch's first run creating a function; a batch run may also, as a fault
-bounded with the others, give an object of the schemas away or change a role membership, which the
-report refuses (the owner and membership checks, round 6), rolling the step back; and a client counts its failed
+bounded with the others, give an object of the schemas away or write a cluster-wide catalog (a
+membership in round 6; since round 7 it stands for any of the eight the cluster check reads), which
+the report refuses (the owner and cluster checks), rolling the step back; and a client counts its failed
 attempts in a row, sets the count back at every committed report, `again` included, and stops when
 the `MaxErrors`-th fails (Astra's E17 S1).
 
@@ -1213,7 +1252,7 @@ at once (`MutualExclusion`); a step is done only with its effect in place, in or
 (`DoneInPlace`), and when the migration is recorded applied every step's effect is in place, the
 batch committed once for each of its runs (`AppliedOnce`); no committed step leaves a function
 callable beyond its roles (`NoOpenFunction`), nor an object of the schemas owned by another role or
-a role membership changed (`RoleMapExact`); a client stops on retried errors only once `MaxErrors`
+a cluster-wide catalog written (`RoleMapExact`); a client stops on retried errors only once `MaxErrors`
 attempts in a row have failed since its last committed report (`RetryStop`); with crashes bounded
 the migration is applied (`EventuallyApplied`). The model has one migration of an undone step
 (`CREATE INDEX CONCURRENTLY`), a completed one (`DETACH ... CONCURRENTLY`) and a batch of 2 runs
@@ -1221,8 +1260,10 @@ that change rows; with 2 clients, 3 runs each, 3 faults in all and `MaxErrors` =
 states, and reaches an interrupted cleanup, both kinds of cleanup, a skipped one, a race, a stray
 report, a retried error after an `again` that the client goes on from, and a run that gave an
 object away before its report. It doesn't model the two keys or a lock taken in part, roles beyond
-that function, that object and that membership, the gate's counts, bundle validation, adoption, dry runs,
-snapshots, protocol ranges or timing (specs/README.md). Broken variants TLC catches: the cleanup handed out with
+that function, that object and that write, the gate's counts, bundle validation, adoption, dry runs,
+snapshots or isolation levels (each call reads the state as it is, as at READ COMMITTED, the only
+level the loop runs at since round 7), protocol ranges or timing (specs/README.md). Round 7 changed
+only the model's comments, and its 20 checks ran again as expected. Broken variants TLC catches: the cleanup handed out with
 `started` cleared, so a client killed during it leaves the statement to be handed out again without
 its cleanup (the prototype, review F3; `CleanStart`); the statement handed out after a cleanup
 without the postcondition read again (F3's `DETACH`; `CleanStart`); a failed statement retried in
