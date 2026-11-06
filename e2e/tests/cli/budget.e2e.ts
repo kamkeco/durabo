@@ -210,11 +210,11 @@ test('find_tasks_by_key charges every lookup to the budget, the task\'s too: 5,0
 // migrations_pkey passed every migration registered but not applied: with 12,000 of them one call
 // read 13,002 index entries, its nested plan removing 12,000 rows by filter, stale or fresh.
 // Decided: E17's machinery round 7 keeps the version in one exact record (1c25e61,
-// ripresa.migration_applied). Until round 7 is in main this test skips, saying why; it runs once it is.
+// ripresa.migration_applied). The test skipped until round 7 reached main (fb06773); now the record
+// must be there, so its absence fails the test instead of skipping it.
 test('schema_migrations reads its page and one record however many migrations are registered: 12,000 registered but not applied above applied version 1, three pages each reading its page by index and a few entries more, with stale and then fresh statistics (CLI Astra review 3, S12)', { timeout: 120_000 }, async ({ db }) => {
   const s = await db.session();
-  const exact = (await s.query<{ ok: boolean }>("select to_regclass('ripresa.migration_applied') is not null as ok")).rows[0]?.ok === true;
-  test.skip(!exact, "until E17's machinery round 7 is in main: ripresa.schema_version() scans past every migration registered but not applied (13,002 index entries a call with 12,000 of them) until round 7 (1c25e61) reads one exact record, ripresa.migration_applied (CLI Astra review 3, S12)");
+  expect((await s.query<{ ok: boolean }>("select to_regclass('ripresa.migration_applied') is not null as ok")).rows).toEqual([{ ok: true }]);
   const PAGE = 1_000;
   // Statistics from when version 1 alone was there, kept stale: autovacuum off for the table.
   await s.query('alter table ripresa.migrations set (autovacuum_enabled = false)');

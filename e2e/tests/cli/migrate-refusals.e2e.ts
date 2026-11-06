@@ -3,9 +3,10 @@
 // an object in the schemas that another role owns, and for a step that changed role memberships;
 // 55000 where track_counts is off at migrate_begin, and for a step that turned it off; a nontx
 // REINDEX ... CONCURRENTLY refused at load with 22023. Each run shows the engine's message, then
-// its own fix, never the owner advice call 1's 42501 gets. E17's machinery round 7, in review and
-// not in main yet, adds 25000 for a session at REPEATABLE READ or SERIALIZABLE and widens the
-// report's 42501 to every cluster-wide catalog: their tests skip, saying why, until it is in main.
+// its own fix, never the owner advice call 1's 42501 gets. E17's machinery round 7 adds 25000 for a
+// session at REPEATABLE READ or SERIALIZABLE and widens the report's 42501 to every cluster-wide
+// catalog: their tests skipped until round 7 reached main (fb06773); now they run, and round 7's
+// checks must be installed.
 // Before this item, 8d14f26 gave each the step's generic fix ("fix what the message names ...") or
 // the bundle's ("run the bundle this CLI carries ...").
 
@@ -90,26 +91,31 @@ test('a nontx REINDEX ... CONCURRENTLY is refused at load, dry run or not: exit 
   expect(await steps(db, 2)).toEqual([]);
 });
 
-/** Whether E17's machinery round 7 is installed: its isolation check and its cluster check. */
-async function roundSeven(db: TestDb): Promise<boolean> {
-  const rows = await db.query<{ ok: boolean }>("select to_regprocedure('ripresa.migration_level_check(text)') is not null and to_regprocedure('ripresa.migration_cluster_check()') is not null as ok");
-  return rows[0]?.ok === true;
+/** E17's machinery round 7 is in main (fb06773): its isolation check and its cluster check are installed. */
+async function expectRoundSeven(db: TestDb): Promise<void> {
+  expect(await db.query<{ ok: boolean }>("select to_regprocedure('ripresa.migration_level_check(text)') is not null and to_regprocedure('ripresa.migration_cluster_check()') is not null as ok")).toEqual([{ ok: true }]);
 }
-const UNTIL_ROUND_7 = "until E17's machinery round 7 (ws/e17-machinery 346b0ee, in review) is in main: it refuses every migrate_* call at REPEATABLE READ and SERIALIZABLE with 25000 and widens a report's 42501 to every cluster-wide catalog (CLI slice 6, item 9)";
 
-test('25000 (E17 round 7): a step that set the session\'s transactions to SERIALIZABLE stops the run at migrate_next, exit 7, with the fix that names the step and poolers; the next run, at READ COMMITTED, resumes (CLI slice 6, item 9)', async ({ db, procs }) => {
-  test.skip(!(await roundSeven(db)), UNTIL_ROUND_7);
-  const migrations = [{ name: 'an isolation level', steps: [tx("set default_transaction_isolation = 'serializable'"), tx('select 1'), FINISH] }];
-  const run = await migrateWith(db, procs, migrations);
-  expect(run.code).toBe(7);
-  expect(run.error).toMatch(/^ripresa: migrate_next failed at [^\n]+: 25000: migrations: migrate_next: Ripresa's migration loop runs at READ COMMITTED, not SERIALIZABLE$/);
-  ownAdvice(run.fix, 'the loop runs at READ COMMITTED, which the CLI asks for when it connects (-c default_transaction_isolation=read\\ committed), so something made this session\'s transactions REPEATABLE READ or SERIALIZABLE');
-  expect(await migrateWith(db, procs, migrations)).toEqual({ code: 0, error: '', fix: '' });
-  expect((await steps(db, 2)).map((s) => s.done)).toEqual([true, true, true]);
+test('25000 (E17 round 7): a step that set the session\'s transactions to SERIALIZABLE, or to REPEATABLE READ, stops the run at migrate_next, exit 7, with the fix that names the step and poolers; the next run, at READ COMMITTED, resumes (CLI slice 6, item 9)', async ({ db, procs }) => {
+  await expectRoundSeven(db);
+  const migrations: { name: string; steps: Step[] }[] = [];
+  const levels = [
+    { level: 'SERIALIZABLE', statement: "set default_transaction_isolation = 'serializable'" },
+    { level: 'REPEATABLE READ', statement: 'set session characteristics as transaction isolation level repeatable read' },
+  ];
+  for (const [i, { level, statement }] of levels.entries()) {
+    migrations.push({ name: `an isolation level, ${level}`, steps: [tx(statement), tx('select 1'), FINISH] });
+    const run = await migrateWith(db, procs, migrations);
+    expect({ level, code: run.code }).toEqual({ level, code: 7 });
+    expect(run.error).toMatch(new RegExp(`^ripresa: migrate_next failed at [^\\n]+: 25000: migrations: migrate_next: Ripresa's migration loop runs at READ COMMITTED, not ${level}$`));
+    ownAdvice(run.fix, 'the loop runs at READ COMMITTED, which the CLI asks for when it connects (-c default_transaction_isolation=read\\ committed), so something made this session\'s transactions REPEATABLE READ or SERIALIZABLE');
+    expect(await migrateWith(db, procs, migrations)).toEqual({ code: 0, error: '', fix: '' });
+    expect((await steps(db, i + 2)).map((s) => s.done)).toEqual([true, true, true]);
+  }
 });
 
 test('the report\'s 42501 widened (E17 round 7): a step that changed a role\'s settings is refused like one that changed memberships, with the same fix, its setting left as it was (CLI slice 6, item 9)', async ({ db, procs }) => {
-  test.skip(!(await roundSeven(db)), UNTIL_ROUND_7);
+  await expectRoundSeven(db);
   await withRoles(db, ['tuned'], async ({ tuned }) => {
     const run = await migrateWith(db, procs, [{ name: 'a role setting', steps: [tx(`alter role ${quoteIdent(tuned as string)} set work_mem = '2MB'`), FINISH] }]);
     expect(run.code).toBe(7);
