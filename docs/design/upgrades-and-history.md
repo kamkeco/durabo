@@ -892,7 +892,7 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 
 | | L1 today | L2 by expiry | L3 by creation |
 |---|---|---|---|
-| resume of a finished task | update in place | moves the task and its history back, in one transaction under its row lock (P1); `not_found` once its bucket is retiring, as for a task retention deleted | moves the task row back; its history stays in its bucket, which makes it a straggler |
+| resume of a finished task | update in place | moves the task and its history back, in one transaction under its row lock (P1); `not_found` once its bucket is retiring or its deletion has begun (`deleting`, round 4), as for a task retention deleted | moves the task row back; its history stays in its bucket, which makes it a straggler |
 | `continue_as_new` | deletes the run's checkpoints and wait results | the same, in the live tables | the same, in its bucket |
 | E06's keeps | asked per row at deletion, under the rows' locks | asked once a bucket is sealed, by a keep rule that reads both places: every task its parent may still need is moved out, once, to the newest bucket, its history in 8 MiB batches (P2) | the same, moved to the late bucket |
 | idempotency reservations | expiry set when the task is deleted | the reservation records its task's bucket at the final transition, moves with it at a keep-move, and lives until that bucket is dropped plus the key's retention | the same mechanism; the drop time is less predictable (the bucket goes when its slowest task allows) |
@@ -995,7 +995,7 @@ Rules that hold whatever the policy:
   until then), so a maintainer running late can't free a key whose task still exists. A keep-move
   that left it behind would start the key's countdown when the old bucket goes, while a child kept
   for a parent's long wait lives on in the new one, and a producer retrying with that key would get
-  a second task (review F5). Resume clears the bucket again; job 72 moves history, never tasks. The reservations stay one unpartitioned table, because `(queue, key)` must be
+  a second task (review F5). Resume clears the bucket again; job 72 moves history, never tasks; a task whose deletion has begun keeps its reservation's bucket, and the countdown starts when the task row goes (round 4). The reservations stay one unpartitioned table, because `(queue, key)` must be
   unique across every partition; tick drops expired ones in batches of 500, as today. Only keyed
   tasks have one.
 - **Schedule occurrences** are tasks: their policy is `occurrence_retention_ms`, and their engine
@@ -1424,7 +1424,10 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   (P3), read what to move back and move T and its history to the live tables under the marker.
   First it records itself in `b`'s row as a move out of `b` (`moved_mark`, P2 step 3), by an update
   that requires `b` not retiring; when `b` is retiring the update finds nothing and Resume answers
-  `not_found`, as for a task retention deleted. T's row goes back into `ripresa.tasks` with its
+  `not_found`, as for a task retention deleted. So it answers when the row it locked carries
+  `deleting` (round 4, B4-R3: the cursor's first batch deleted part of T's history), at READ
+  COMMITTED after waiting for that batch, and with `40001` at REPEATABLE READ or SERIALIZABLE when
+  its snapshot predates the mark; `rerun` likewise. T's row goes back into `ripresa.tasks` with its
   final state, an insert E18's trigger skips because the row it inserts is final (a move, not a
   creation: E18's handoff, above), and the ordinary resume update then sets `ready` with
   `entered_by = 'resume'`, the one transition counted. T's children stay where they are: one in a
@@ -1570,12 +1573,19 @@ lock on the partitioned table (review F1).
      buckets' `moved_mark` (each update requiring the bucket not retiring, `not_found`
      otherwise), and clears `history_from`.
    Modelled in [`specs/KeepMove.tla`](../../specs/KeepMove.tla): a kept task with two history
-   rows, one batch each, Resume, a reader and both buckets' retirement (222 states); broken
+   rows, one batch each, Resume, a reader, both buckets' retirement and, since round 4, the
+   row-delete cursor's batches with the deletion mark and the parent resumed once after it
+   finished (1,982 states; 222 in round 3); broken
    variants caught: readers of the task's bucket alone (`TaskBucketOnly` → `ReadAll`), Resume
    moving back only the task's bucket (`ResumeOneSide` → `NoSplit`), the source retired mid-move
    (`RetireSource` → `HistoryOnce`), the destination retired with the task mid-move
-   (`RetireDest` → `NoOrphan`); its five witnesses reached (the move in two batches, a read and a
-   Resume between batches, Resume waiting for a batch, the destination gone with the task). Every
+   (`RetireDest` → `NoOrphan`), the cursor without the mark (`NoMark` → `NoSplit`: Astra's
+   `partial_history_then_resume`, a Resume between two of the cursor's batches revives T without
+   the row the first deleted); `MarkedStaysGone` (a marked task never live again) holds; its nine
+   witnesses reached (the move in two batches, a read and a Resume between batches, Resume waiting
+   for a batch, the destination gone with the task, and since round 4 Resume refused between the
+   cursor's batches, the task deleted over two batches, a reader finding it marked, the parent
+   resumed and the task still deleted). Every
    move out of `b`, a keep-move or a Resume, records its xid in `b`'s row (`moved_mark =
    greatest(moved_mark, pg_current_xact_id())`) by an update that requires `b` not retiring, so a
    mover holds `b`'s row lock until it commits.
@@ -1675,7 +1685,8 @@ A task whose history exceeds the transition's bound (1 MiB or 500 rows) finishes
 `history_pending`; `tick`'s history job (job 72, at READ COMMITTED only, skipped otherwise) moves its
 rows oldest first in batches of at most 8 MiB, each under the finished task's row lock (`FOR UPDATE
 SKIP LOCKED`), inserting into `b` and deleting from the live tables in one short transaction, and
-clears the flag with the last; its statements probe rows by key from `unnest()`, as section 8's
+clears the flag with the last; it never moves a task whose deletion has begun (`deleting`: the
+cursor deletes its rows wherever they are); its statements probe rows by key from `unnest()`, as section 8's
 rule (g) requires of every `tick` job. A 1 GiB history moves in about 128 batches, none writing more
 than a few milliseconds of WAL. Readers read both places (P1); Resume takes the same row lock in a
 statement of its own and reads what to move back in a later one. A bucket is never retired while
