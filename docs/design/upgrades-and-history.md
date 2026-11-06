@@ -850,7 +850,7 @@ changes only the catalog (E's rule), so its budget bounds the hold as well as th
 | beta | 2 | tx, one per table | AccessExclusiveLock (300 ms) | add the columns: `tasks.history_pending` (`not null default false`, catalog-only since PostgreSQL 11), the reservation's `bucket` on `ripresa.idempotency_keys`, each history table's stored size (null on 0.1's rows, measured with `pg_column_size` when they move: review F6) |
 | beta | 3 | tx, one per key | AccessExclusiveLock on the history table and on `ripresa.tasks` (300 ms) | drop the six foreign keys to `ripresa.tasks` (leases, attempts, checkpoints: `430`; waits, messages, wait results: `500`). They no longer cascade in 0.1, but each would refuse a move's delete while P3 has history pending (`23503`) (P1). Measured: `DROP CONSTRAINT` of a foreign key takes ACCESS EXCLUSIVE on both tables, catalog-only |
 | beta | 4 | tx | none | replace the bodies: the retention guard (the marker, P1), every function that finishes, resumes or reads a task (the files of "The layout's build" below), and `tick`'s jobs (the bucket job and job 72 join; job numbers never change), with bodies that read both places and write only the new one. A final transition sets its state on the active row first, as today, so E06's, E07's and E18's triggers fire, then moves its task. 0.1's finished tasks stay where they are: reads find them in `ripresa.tasks`, Resume updates them in place, and 0.1's retention branch deletes them through `tasks_expire` |
-| beta | 5 | tx | ShareRowExclusiveLock on `ripresa.tasks` (300 ms) | create `tasks_final_moved`, a constraint trigger `deferrable initially deferred`, after update of `state` when the new state is final: at commit it probes the row by id and raises `23514` if it is still in `ripresa.tasks`. It replaces the first round's `CHECK (state not in final)`, which every final transition would fail, since it sets the state on the active row before moving it (review F9); it fires only on the update, so 0.1's rows don't trip it |
+| beta | 5 | tx | ShareRowExclusiveLock on `ripresa.tasks` (300 ms) | create `tasks_final_moved`, a constraint trigger `deferrable initially deferred`, after update of `state` when the new state is final, its function `SECURITY DEFINER`: it probes T's row and raises `23514` if `ripresa.tasks` still holds it with a final state, so a Resume in the same transaction passes; every engine path that finishes sets it `DEFERRED` first, so a caller's `SET CONSTRAINTS ALL IMMEDIATE` can't fire it before the move (P1, B2). It replaces the first round's `CHECK (state not in final)`, which every final transition would fail, since it sets the state on the active row before moving it (review F9); it fires only on the update, so 0.1's rows don't trip it |
 | beta | 6 | tx | none | the role map rows of `maintenance_next` and `history_status`; `migration_finish()` |
 | beta | 7 | batch (optional) | row locks only | move 0.1's finished tasks with their history to their buckets, `FOR UPDATE SKIP LOCKED`, at most 50 tasks and 8 MiB a batch (review F6), through the marker; a task E06's keep rule keeps goes to the newest bucket. Without it, 0.1's retention removes them by `expire_at` within the longest `retention_ms` |
 | next | 1 | check | none | no final task left in `ripresa.tasks` (a walk of `tasks_expire`, which then holds only these); else stop: "0.1's finished tasks remain: they leave by retention by <date>, or run the beta's step 7" |
@@ -859,7 +859,10 @@ changes only the catalog (E's rule), so its budget bounds the hold as well as th
 | next | 4 | tx | none | `migration_finish()` |
 
 No `CHECK` and no `VALIDATE` in the contract: from the beta's step 5 every new final transition is
-checked at its commit, and the contract's step 1 established it for the rows 0.1 left.
+checked at its commit, and the contract's step 1 established it for the rows 0.1 left. Round 3
+weighed the plain `CHECK`, added `NOT VALID` and validated in the contract, with a final
+transition that never writes a final state into `ripresa.tasks`, and kept the trigger (P1, B2:
+the triggers on the final `UPDATE` stay where they are).
 
 Step beta.4 is what makes it online: from its commit, every call, from a worker of 0.1 or the beta,
 runs a body that accepts what the old bodies wrote, and no signature changes. The same holds for
@@ -1068,6 +1071,8 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
 
 - **Finish(T)**, one transaction under T's row lock (`FOR UPDATE` of its active row, taken first, so
   the transaction holds an xid before anything below):
+  0. `SET CONSTRAINTS ripresa.tasks_final_moved DEFERRED` (B2, round 3: below), so a caller's
+     `SET CONSTRAINTS ALL IMMEDIATE` can't make the check fire between step 1 and step 6;
   1. set the final state, `expire_at` and E18's provenance (`entered_by`, `entered_at`) on the
      active row in one `UPDATE`, so E06's, E07's and E18's triggers fire as today and E18 counts
      the transition once (observability.md 2.1, its handoff checklist);
@@ -1077,14 +1082,61 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
      `open`, else the first open bucket after it, with `expire_at` raised to its start, else the
      overflow table (only when the clock jumped past every bucket `tick` created ahead); never by
      the insert's error, and with no exception block;
-  4. insert T into `finished(b)`, and set its reservation's bucket to `b` (C);
+  4. set the transaction-local marker `ripresa.moving` to T's id (S2, round 3: before the move's
+     first INSERT, not only its DELETE), insert T into `finished(b)`, and set its reservation's
+     bucket to `b` (C);
   5. move T's history rows, oldest first, while the rows moved total at most 1 MiB and 500 rows
      (each row's stored size is recorded when it is written, as the value profile already
      measures it; review F6), inserting into `b`'s history tables and deleting from the live ones;
      mark the rest pending (P3);
-  6. set the transaction-local marker `ripresa.moving` to T's id, delete T from `ripresa.tasks`,
-     clear the marker; commit. E18 doesn't count the delete of a final task, so the move is one
-     transition.
+  6. delete T from `ripresa.tasks`, clear the marker; commit. E18 doesn't count the delete of a
+     final task, so the move is one transition.
+- **`tasks_final_moved`, the check that no final row stays in `ripresa.tasks`** (B2, round 3;
+  review F9). A constraint trigger, `deferrable initially deferred`, after update of `state` when
+  the new state is final, whose function asks for T's **current** row: it raises `23514` only when
+  `ripresa.tasks` holds T *with a final state*. Round 2's probed existence alone, which refused a
+  legitimate Finish and Resume in one transaction (the live row is `ready` at commit; Astra's
+  `deferred_finish_resume`), and assumed `initially deferred` meant commit time, which a caller's
+  `SET CONSTRAINTS ALL IMMEDIATE` undoes (Astra's `immediate_finish`: `23514` at the final
+  `UPDATE`, before the move). Each engine path that finishes a task sets the constraint
+  `DEFERRED` itself (step 0), inside its `SECURITY DEFINER` body, so the check runs at the
+  caller's commit, or when the caller next sets constraints immediate, both after the move: a
+  caller can't move the check into the window between the final `UPDATE` and the move. The
+  function is `SECURITY DEFINER` with a fixed `search_path`: a deferred trigger runs as whoever
+  the session is at commit, and the probe's commit under the caller's role failed with `42501`
+  until it was (round 3, `/tmp/e17d3/e17d3_probe.py`). On 17.11 that probe commits a Finish and a
+  Resume in one transaction (live row `ready`), a Finish under `ALL IMMEDIATE`, and both together
+  under `ALL IMMEDIATE`, and still refuses a final `UPDATE` with no move, at commit (deferred) or
+  at the call (immediate). Chosen over the alternative, a final transition that never writes a
+  final state into `ripresa.tasks` (it inserts the finished row and deletes the live one, and
+  `CHECK (state not in final)` is a plain constraint, `NOT VALID` until 0.1's finished rows are
+  gone), because that one moves every trigger that fires on the final `UPDATE` today onto the
+  finished table's insert or the live row's delete: E06's cascade and child resolution (`500`,
+  `530`), E07's wake and notify triggers (`600`, `620`), flow control's slot release and counts
+  (`750`, whose final `UPDATE` frees slots and decrements counts), and E18's counts and
+  provenance, which its round 1a is building on `ripresa.tasks` now; each would be rewritten and
+  retested, the finished partitions would carry those triggers on every insert, and the
+  contract release would add a `VALIDATE` scan. The cost of the choice: one primary-key probe of
+  a deleted row at each final transition's commit (two or three buffers), a `SET CONSTRAINTS` per
+  final transition (no I/O), an after-trigger event per final `UPDATE` held in the transaction's
+  memory until commit, and a check that is a trigger, not a constraint, so a session with
+  `session_replication_role = replica` (the owner only) skips it.
+- **E18's handoff, for its round 1a** (observability.md 2.1, "Deletes": the first of its two
+  ways). The final transition is counted by the deltas trigger on `ripresa.tasks` at the final
+  `UPDATE`, with its provenance, exactly as on `main`; the move's delete of the final row is
+  skipped by the trigger's existing `WHEN` clause (a final task's delete isn't counted); E18 needs
+  no trigger on the finished tables. Resume's reinsertion into `ripresa.tasks` carries the final
+  state and must not count as an enqueue: the `WHEN` clause of the insert trigger skips an
+  inserted row whose state is final, which only Resume's move back writes (enqueue never inserts
+  a final row), and the update to `ready` with `entered_by = 'resume'` is the one transition
+  counted. So E18's counts follow from the rows' states, not from the marker, which a caller
+  can't spoof into a skipped count (S2); the marker spans the move's INSERT and DELETE all the
+  same. A Finish and a Resume in one transaction count one final transition and one resume (the
+  probe's `deferred_finish_resume` and `immediate_finish_resume`, E18's counts included). Tests
+  for the layout's build: Astra's two cases (a Finish and a Resume in one transaction commits; a
+  Finish after `SET CONSTRAINTS ALL IMMEDIATE` commits), each checking E18's counts (one final
+  transition with its `entered_by`, one resume), and a final `UPDATE` without the move refused
+  under either mode.
 - **The retention guard** (`tasks_retention_guard`, BEFORE DELETE on `ripresa.tasks`, which skips
   any delete `retention_keeps` says to keep) lets a delete through when the marker names its row:
   the final transition's delete is a move, not a removal. Without it, a child finishing while its
@@ -1113,8 +1165,8 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   First it records itself in `b`'s row as a move out of `b` (`moved_mark`, P2 step 3), by an update
   that requires `b` not retiring; when `b` is retiring the update finds nothing and Resume answers
   `not_found`, as for a task retention deleted. T's row goes back into `ripresa.tasks` with its
-  final state, an insert E18's trigger skips because the marker names it (a move, not a creation:
-  an item for E18's handoff checklist), and the ordinary resume update then sets `ready` with
+  final state, an insert E18's trigger skips because the row it inserts is final (a move, not a
+  creation: E18's handoff, above), and the ordinary resume update then sets `ready` with
   `entered_by = 'resume'`, the one transition counted. T's children stay where they are: one in a
   retiring bucket goes with it, as an expired child of a finished parent may today.
 - **Read(T)** (`task`, `checkpoints`, `wait_results`, `result`, children's outcomes, the OI-15
@@ -1412,14 +1464,20 @@ checked only by a report that changed privileges, and memberships not at all (ro
    so a 1-day queue beside it is deleted up to 23 days late (C). *Recommended: adopt, with the
    operator docs advising 18, or a larger `max_locks_per_transaction` there, for read-heavy installs
    with long retentions.*
-4. **F9's check:** a deferred constraint trigger, `tasks_final_moved`, in place of `CHECK (state not
-   in final)`, which every final transition would fail; it costs one probe by id at the commit of
-   each final transition (D). *Recommended: adopt.*
-5. **E18's handoff:** the move's insert into `finished(b)` and Resume's reinsertion into
-   `ripresa.tasks` are moves, not creations, and the delete of a final task isn't a transition;
-   E18's trigger skips both while the marker `ripresa.moving` names the row, so the final transition
-   is counted once (P1; observability.md 2.1). *Recommended: put it on E18's checklist in its
-   current round.*
+4. **F9's check (B2, round 3):** a deferred constraint trigger, `tasks_final_moved`, in place of
+   `CHECK (state not in final)`, which every final transition would fail; it refuses only a row
+   still final at its check, and every finishing path sets it `DEFERRED` itself, so a Finish and a
+   Resume in one transaction, or a caller's `SET CONSTRAINTS ALL IMMEDIATE`, pass. It costs one
+   probe by id at the commit of each final transition and a `SET CONSTRAINTS` per transition (P1).
+   The alternative, no final state ever written into `ripresa.tasks` and a `NOT VALID` plain
+   `CHECK`, would move every trigger on the final `UPDATE` (E06, E07, flow control, E18) to the
+   finished tables. *Recommended: adopt.*
+5. **E18's handoff (round 3):** the final transition counted at the final `UPDATE` with its
+   provenance, as built; the move's delete skipped by the existing `WHEN` clause on a final row;
+   Resume's reinsertion skipped by a `WHEN` clause on an inserted final row, which only Resume
+   writes; the update to `ready` counted as the resume. No trigger on the finished tables, and no
+   count that depends on the marker (P1, "E18's handoff"; observability.md 2.1). *Recommended: put
+   it on E18's round 1a checklist now.*
 6. **The barrier waits for any long transaction in the cluster**, as E11's drains do (P2, "Where the
    barriers run"); `history_status()` names the holder. *Recommended: accept for 1.0, as for E11.*
 7. **Vacuum settings and guidance** of F into the install and the operator docs (E21), with E18
