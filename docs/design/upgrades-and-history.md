@@ -997,7 +997,8 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
   final parent) get a small side table written by the final transition, so no job scans partitions.
 - **History tables are a list, not a fixed set** (round 3). Attempts, checkpoints, messages and
   wait results are its first members; the list is a table, `ripresa.history_tables` (the live
-  table, its finished twin partitioned by `bucket_at`, its ordering key, its stored-size column),
+  table, its finished twin partitioned by `bucket_at`, its ordering key, its stored-size column,
+  and its `kind`, `rows` or `head`, round 4: below),
   which the move (P1), job 72 and keep-moves (P3, P2), `tick`'s bucket job (a partition of each
   twin per bucket), the maintainer's detach (each twin after the task table), the row-delete
   cursor and `purge`, and the readers' both-places reads all iterate, so a new member is one
@@ -1006,18 +1007,64 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
   row first (no foreign key, P1); an ordering key, so moves go oldest first and resume where a
   batch stopped; each row's stored size recorded when it is written, and no row larger than a
   batch; and, for every read path that names it, its indexes counted in the cap's footprint
-  ("Partitions and reads"), whose build test then covers it. **E22's two tables are the next
-  members** (docs/design/agents.md on `ws/e22-design`, 2.2's "E17's layout" and 2.3's
-  retention): `ripresa.log_entries` (with its per-log row in `ripresa.logs`) and
-  `ripresa.stream_chunks`. Each moves at the final transition within the transition's shared
-  bound (1 MiB and 500 rows over all members, oldest first), then in job 72's 8 MiB batches
-  (an append is at most 8 MiB, a chunk 64 KiB, so a batch always moves at least one); reads under
-  the lease (the agent's own log reads and stream appends) stay on the live tables, and
-  observers read both places, live first, at one snapshot, `history_from` included; the stream's
-  ring deletes only on appends, under the lease, so a finished stream is frozen and moves like
-  the log. E22's budget holds aren't history: its trigger charges and deletes them when the row
-  leaves `running`, on the final `UPDATE`, before the move (which is one more reason B2 keeps the
-  triggers on that `UPDATE`).
+  ("Partitions and reads"), whose build test then covers it. **E22's tables are the next
+  members** (docs/design/agents.md on `ws/e22-design` at eaa36adc, 2.2's "E17's layout" and 2.3,
+  round 2; Astra's point 7 at round 3), five of them in two kinds, which `history_tables` records
+  (`kind`):
+  - *Rows*, many a task, oldest first by their key: `ripresa.log_entries` and
+    `ripresa.stream_chunks`. Each moves at the final transition within the transition's shared
+    bound (1 MiB and 500 rows over all members), then in job 72's 8 MiB batches (an append is at
+    most 8 MiB, a chunk 64 KiB, so a batch always moves at least one).
+  - *Heads*, a few rows a task that the next append or log needs: the stream head
+    `ripresa.stream_heads` (one row, the next position, never trimmed), the log directory
+    `ripresa.logs` (a row per log, 16 at most) and its count `ripresa.log_counts` (one row). A
+    head member moves **whole in the transaction that moves the task row**, before any row member
+    and inside the same shared bound (at most 18 small rows, counted in it; a transition whose
+    heads alone would pass the bound can't exist), so it is never pending and never pins a
+    bucket; it moves so even when the task has no other history (a stream whose ring is empty, a
+    log directory with no entries left in the transition), and the keep-move's first
+    transaction moves it with the task row too. **Resume moves the heads back with the task
+    row**, in the statements after its lock (P1), so the head is in `ripresa.stream_heads` with
+    its `next_position` before the task is `ready`, and no append, which needs a claim and a
+    lease, can allocate a position before it is back: positions continue, and the seventeenth
+    log is still refused. Nothing but the task's deletion removes a head: the ring trims chunks
+    only.
+  - *Deletion with the task only.* The row-delete cursor deletes a task's row members in its
+    batches and its heads in the batch that deletes the task row, after every row member is
+    gone; `purge` does the same; a bucket's drop takes every member's partition after the task
+    table's (P2, step 5). A task marked `deleting` (round 4, above) has no lease, so nothing
+    appends while its batches run.
+  - *Budgets* (E22's 2.4). The budget rows the task owns (`scope` `task`, and `tree` for a root)
+    are not members: `ripresa.budgets` stays one unpartitioned table, since other tasks reserve
+    against a tree budget, and a member's writers must lock the owning task's row first. A task
+    that owns a budget row is therefore `row_delete` (fixed at its final transition, as a
+    keep-move fixes it), so it leaves by the cursor, whose last batch, with the task row,
+    deletes its task budgets and, for a root, its tree budgets; a root goes only after its
+    descendants (the keep rule keeps a finished task while it has children), so no descendant
+    is left to reserve against it. **Shared budgets never move and never leave with one task:**
+    a key budget is removed only by an administrator, and a tree budget only with its root.
+    What it costs: a budget-owning task pays L1's per-task delete (B, "What it costs") instead
+    of leaving with its bucket; open question 11 asks whether to avoid it.
+  - *Not history.* `ripresa.stream_watches` is deleted by the final transition (a finished task
+    has nothing to stream) and by `tick` once `until` has passed; it never moves, and Resume
+    doesn't restore it (a reader watches again). `ripresa.budget_holds` has no row left at the
+    final transition: E22's trigger charges and deletes them when the row leaves `running`, on
+    the final `UPDATE`, before the move (which is one more reason B2 keeps the triggers on that
+    `UPDATE`).
+  - *Reads.* Under the lease (the agent's own log reads and stream appends) they stay on the
+    live tables; observers read both places at one snapshot, `history_from` included, each read
+    naming one row member (`stream_read` the chunks, the log's read its entries: "Partitions and
+    reads", whose footprints count them); the stream's ring deletes only on appends, under the
+    lease, so a finished stream is frozen and moves like the log. The heads are in no read
+    footprint because no observer's read names them; the final transition, which writes every
+    member, names the bucket's partitions, so E22's five members add a constant to its lock count
+    (a live table, its key, a partition and its key each: E22's 2.2 counts ten for the live side),
+    independent of P and outside the read cap; the build's cold `pg_locks` test counts it too.
+  - *The build's tests* (E22's and the layout's): a stream with an empty ring and a log directory
+    finishing, keep-moved over two batches and resumed, its next append taking the head's next
+    position; a task with heads deleted over two of the cursor's batches, its heads gone only in
+    the last; the orphan checks of every member after each; a task budget and a root's tree
+    budget deleted with their task by the cursor, a key budget untouched.
 
 Why not L3, although it measured cheaper at the final transition and on reads (decided, with the
 review's reasons): its stragglers are E06's and E22's long-lived tasks, the ones with the largest
@@ -1169,7 +1216,8 @@ are named by range (rules: 000 to 490 the engine, 950 to 999 administration). In
 each, every one with its e2e tests:
 
 1. **Tables.** New `070_history.sql`: `history_buckets` (with row zero, the maintainer's last
-   run), `ripresa.history_tables` and its first four rows, `finished` and its history tables
+   run), `ripresa.history_tables` with its `kind` and its first four rows (E22's five, two `rows`
+   and three `head`, come with E22's build or this one, whichever merges second), `finished` and its history tables
    partitioned by `bucket_at` with the logical `expire_at`, `row_delete` and `history_from`
    beside it (and `deleting`, round 4's B4-R3), only the id and `parent_id` indexes on the finished
    tables, `retention_due` and `history_moves` (round 4's S1-R3, in place of round 3's partial
@@ -1389,10 +1437,11 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   4. set the transaction-local marker `ripresa.moving` to T's id (S2, round 3: before the move's
      first INSERT, not only its DELETE), insert T into `finished(b)`, and set its reservation's
      bucket to `b` (C);
-  5. move T's history rows, oldest first, while the rows moved total at most 1 MiB and 500 rows
-     (each row's stored size is recorded when it is written, as the value profile already
-     measures it; review F6), inserting into `b`'s history tables and deleting from the live ones;
-     mark the rest pending (P3);
+  5. move T's `head` members whole (E22's stream head, log directory and count: at most 18 small
+     rows, round 4), then its `rows` members' rows, oldest first, while the rows moved, heads
+     included, total at most 1 MiB and 500 rows (each row's stored size is recorded when it is
+     written, as the value profile already measures it; review F6), inserting into `b`'s history
+     tables and deleting from the live ones; mark the rest pending (P3); a head is never pending;
   6. delete T from `ripresa.tasks`, clear the marker; commit. E18 doesn't count the delete of a
      final task, so the move is one transition.
 - **`tasks_final_moved`, the check that no final row stays in `ripresa.tasks`** (B2, round 3;
@@ -1498,7 +1547,10 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   `deleting` (round 4, B4-R3: the cursor's first batch deleted part of T's history), at READ
   COMMITTED after waiting for that batch, and with `40001` at REPEATABLE READ or SERIALIZABLE when
   its snapshot predates the mark; `rerun` likewise. T's row goes back into `ripresa.tasks` with its
-  final state, an insert E18's trigger skips because the row it inserts is final (a move, not a
+  final state, its `head` members back into their live tables in the same statements (round 4,
+  E22: the stream head with its `next_position` and the log count, so positions continue and the
+  seventeenth log is still refused; nothing appends before them, since an append needs a claim
+  and T isn't `ready` yet), an insert E18's trigger skips because the row it inserts is final (a move, not a
   creation: E18's handoff, above), and the ordinary resume update then sets `ready` with
   `entered_by = 'resume'`, the one transition counted. T's children stay where they are: one in a
   retiring bucket goes with it, as an expired child of a finished parent may today.
@@ -1907,3 +1959,12 @@ checked only by a report that changed privileges, and memberships not at all (ro
     default like 15 to 17 until the benchmark says more partitions cost nothing there.
     *Recommended: adopt, and let the 18 benchmark propose a larger cap if its lock-manager waits
     stay far under 10% at 28 partitions.*
+11. **Budget-owning tasks leave by the row-delete cursor** (round 4, E22's tables). `ripresa.budgets`
+    stays unpartitioned (a tree budget is reserved against by other tasks), so a task owning a
+    `task` or `tree` budget is `row_delete` and pays L1's per-task delete instead of leaving with
+    its bucket. The alternative, a `task` budget as a `head` member (moved with the task, dropped
+    with its bucket) and only roots with tree budgets row-deleted, saves that delete for most
+    budgeted tasks at the cost of a sixth E22 member and a budget row in two places for
+    `budget_reserve` to find. *Recommended: row-delete for the beta (simple, correct, and the cost
+    is measured by E22's agent benchmark); revisit if budgeted tasks dominate an install's
+    finished tasks.*
