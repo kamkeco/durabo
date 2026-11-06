@@ -73,13 +73,6 @@
         }
       }
     },
-    "t-fraction": {
-      "queue": "q",
-      "task": "job",
-      "options": {
-        "delay_ms": 1.5
-      }
-    },
     "t-too-long": {
       "queue": "q",
       "task": "job",
@@ -148,13 +141,6 @@
     },
     {
       "do": "enqueue",
-      "task": "t-fraction",
-      "expect": {
-        "rejected": "value_profile"
-      }
-    },
-    {
-      "do": "enqueue",
       "task": "t-too-long",
       "expect": {
         "rejected": "value_profile"
@@ -202,9 +188,6 @@
       "state": "never enqueued"
     },
     "t-minus-infinite": {
-      "state": "never enqueued"
-    },
-    "t-fraction": {
       "state": "never enqueued"
     },
     "t-too-long": {

@@ -22,7 +22,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"copy ✓ ñ","seq":0,"value":{"ok":{"astral_math":"𝔘𝔫𝔦𝔠𝔬𝔡𝔢","bidi":"עברית and العربية","bom_inside":"\ufeffstart","cjk":"日本語のテキスト","controls":"\u0001\u001f\u007f","decomposed":"cafe\u0301","emoji":"😀","emoji_escaped":"😀","empty":"","escapes":"\"quoted\" \\ back/slash \b\f\n\r\t","max_bmp":"\uffff","max_code_point":"\udbff\udfff","precomposed":"café","separators":"a\u2028b\u2029c","ключ":"значение"}}},"result":"stored"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

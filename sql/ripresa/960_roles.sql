@@ -8,7 +8,7 @@
 --   producer       enqueues, sends messages, reads results, declares schedules
 --   worker         claims, the lease-owned transitions, tick, declares schedules
 --   observer       the read-only functions, and every view in ripresa_v1 (E18)
---   administrator  cancels, resumes, purges, configures queues and notifications, pauses schedules
+--   administrator  cancels, resumes, reruns, purges, configures queues and notifications, pauses schedules
 --
 -- Clients never touch tables: every ripresa_v1 function is SECURITY DEFINER with a fixed
 -- search_path, and no role but the owner has any privilege in the ripresa schema.
@@ -84,6 +84,8 @@ from (values
   ('administrator', 'drain_status(text,text,integer)'),                                  -- E11
   -- Administrators.
   ('administrator', 'resume(uuid,jsonb)'),
+  -- A finished task run again as a new one (CLI slice 6, item 10): an operator's, audited.
+  ('administrator', 'rerun(uuid,jsonb)'),
   -- Deleting finished tasks before their time (E17): an operator's, audited.
   ('administrator', 'purge(uuid[],text)'),
   ('administrator', 'put_queue(text,jsonb)'),
@@ -108,13 +110,20 @@ from (values
   -- The CLI and the web UI (E19, 930-940): keyset pages, bounded counts and doctor's reads, for
   -- the operators who watch (observer) and act (administrator).
   ('observer,administrator', 'task_counts(text,integer)'),
-  ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer)'),
+  ('observer,administrator', 'list_tasks(text,text,text,jsonb,integer,jsonb)'),
   ('observer,administrator', 'task_detail(uuid)'),
+  -- The lookup by idempotency key is the application's read (CLI Astra review 3, B5): it confirms a
+  -- guessed business key and names its task, which only a producer's enqueue already admits
+  -- (docs/security/threat-model.md, T26); no operator role gets it.
+  ('producer', 'find_tasks_by_key(text,text,text)'),
   ('observer,administrator', 'list_queues(text,integer,integer)'),
+  ('observer,administrator', 'queue(text)'),
   ('observer,administrator', 'list_workers(boolean,integer,jsonb,integer)'),
   ('observer,administrator', 'list_schedules(text,integer)'),
   ('observer,administrator', 'ready_versions(integer,integer,jsonb)'),
   ('observer,administrator', 'maintenance_lag()'),
+  ('observer,administrator', 'schema_migrations(integer,integer)'),
+  ('observer,administrator', 'worker_health(integer,integer,integer)'),
   -- doctor's check of the caller's own privileges against this map: every role that connects.
   ('producer,worker,observer,administrator', 'role_map()')
 ) as f (roles, signature)

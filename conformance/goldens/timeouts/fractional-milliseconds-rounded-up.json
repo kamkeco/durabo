@@ -1,0 +1,97 @@
+{
+  "scenario": "timeouts/fractional-milliseconds-rounded-up",
+  "tasks": {
+    "t-sleep": {
+      "state": "succeeded",
+      "epoch": 3,
+      "failures": 0,
+      "payload": null,
+      "result": "awake",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 2)",
+        "running → ready",
+        "ready → running (attempt 3)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"suspended"},
+        {"attempt":2,"outcome":"suspended"},
+        {"attempt":3,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"sleep","name":"fraction","value":{"wake_at":"2030-01-01T00:00:00.002000Z"},"attempt":1},
+        {"seq":1,"kind":"sleep","name":"zero","value":{"wake_at":"2030-01-01T00:00:00.002000Z"},"attempt":2}
+      ],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-sleep@1"},
+        {"call":"sleep","lease":"t-sleep@1","args":{"delay_ms":2,"name":"fraction","seq":0},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-sleep@2"},
+        {"call":"checkpoints"},
+        {"call":"sleep","lease":"t-sleep@2","args":{"delay_ms":0,"name":"zero","seq":1},"result":"suspended"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-sleep@3"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-sleep@3","args":{"result":"awake"},"result":"ok"}
+      ]
+    },
+    "t-fraction": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued scheduled",
+        "scheduled → ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"delay_ms":2},"payload":null,"queue":"q","task":"plain"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-fraction@1"},
+        {"call":"complete","lease":"t-fraction@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    },
+    "t-run-fraction": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": null,
+      "result": "ran",
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [],
+      "effects": [],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{"deadlines":{"run_ms":1}},"payload":null,"queue":"q","task":"plain"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-run-fraction@1"},
+        {"call":"complete","lease":"t-run-fraction@1","args":{"result":"ran"},"result":"ok"}
+      ]
+    }
+  }
+}

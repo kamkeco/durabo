@@ -3,11 +3,11 @@
 // with its reason, in conformance/normalization.md; keep the two in step.
 
 import { type ArgText, parseCalls, type Signatures } from './calls.ts';
-import { canonical, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
+import { canonical, canonicalNumber, isObject, type Json, type JsonObject, Num, obj, parseJson } from './json.ts';
 import type { WireCall } from './wire.ts';
 
 /** Calls about the session or about time, never about one task's progress (rule 3). */
-const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task']);
+const SESSION_CALLS = new Set(['hello', 'protocol_range', 'register_worker', 'heartbeat_worker', 'tick', 'renew', 'task', 'engine_database']);
 /**
  * Producer calls (rule 2): the runner's client API, driven by the script. They run concurrently with
  * the worker's own calls for the same task, so the two are kept as separate lists, each in order.
@@ -21,11 +21,38 @@ const OPTION_ARGS = new Set(['p_options', 'p_info']);
 function withoutNulls(value: Json): Json {
   if (value === null) return obj([]);
   if (!isObject(value)) return value;
-  return obj(Object.entries(value).filter(([, v]) => v !== null));
+  // A deadline that is null is no deadline (contract section 2), as absent: `deadlines` drops them too.
+  return obj(Object.entries(value).filter(([, v]) => v !== null).map(([k, v]) => [k, k === 'deadlines' && isObject(v) ? withoutNulls(v) : v]));
+}
+
+/**
+ * Option members equal to the engine's default count as absent too (rule 6; coordinator's decision
+ * on review 5's S1): a child wait's `cancel_on_timeout: true`, `handler_version: 1` on enqueue and
+ * spawn, and a spawn's `queue` when it is the caller's (`callerQueue`, the queue its claim named). An
+ * SDK may send them or leave them out (E06 SDK rules 4 and 6), and both must give one trace.
+ * `continue_as_new`'s `handler_version` keeps the run's version when absent, so it is never dropped.
+ */
+function withoutDefaults(fn: string, value: Json, callerQueue: string | undefined): Json {
+  if (!isObject(value)) return value;
+  const isDefault = (k: string, v: Json): boolean =>
+    (fn === 'wait_tasks' && k === 'cancel_on_timeout' && v === true)
+    || ((fn === 'enqueue' || fn === 'spawn') && k === 'handler_version' && v instanceof Num && canonicalNumber(v.text) === '1')
+    || (fn === 'spawn' && k === 'queue' && callerQueue !== undefined && v === callerQueue);
+  return obj(Object.entries(value).filter(([k, v]) => !isDefault(k, v)));
+}
+
+/**
+ * An option's `run_at` is an instant, and compares as one (rule 6): written as ripresa.iso() writes
+ * it, however the SDK wrote it (`2029-12-31T23:59:59Z` from the scenario, `...59.000Z` from a Date).
+ */
+function instantsCanonical(fn: string, value: Json): Json {
+  if (!isObject(value) || (fn !== 'enqueue' && fn !== 'spawn') || typeof value.run_at !== 'string') return value;
+  const at = isoMicros(value.run_at);
+  return at === undefined ? value : obj(Object.entries(value).map(([k, v]) => [k, k === 'run_at' ? at : v]));
 }
 
 /** Arguments that depend on the worker, not the scenario (rule 6). */
-const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq']);
+const DROPPED_ARGS = new Set(['p_worker_id', 'p_limit', 'p_lease_ms', 'p_capabilities', 'p_after_seq', 'p_xact_id']);
 /**
  * Rule 8: errors compare on their language-neutral fields only. SDKs add their own (module, args,
  * a traceback) and rebuild them their own way on replay. The engine's own errors keep the fields
@@ -50,7 +77,7 @@ export function normalizeError(value: Json, known: ReadonlySet<string>): Json {
 
 /** A checkpoint or step value with any error inside normalized: {"error": {...}} as above. */
 export function normalizeValue(kind: string, value: Json, known: ReadonlySet<string>): Json {
-  if (kind === 'step' && isObject(value) && isObject(value.error) && Object.keys(value).length === 1) {
+  if ((kind === 'step' || kind === 'transaction') && isObject(value) && isObject(value.error) && Object.keys(value).length === 1) {
     return obj([['error', normalizeError(value.error, known)]]);
   }
   return value;
@@ -67,6 +94,8 @@ export interface TraceContext {
 interface Lease {
   alias: string;
   epoch: string;
+  /** The claim's run (contract section 6, item 20): 1, then one more after each continue_as_new. */
+  run: string;
 }
 
 function textOf(arg: { value: ArgText } | undefined): string | null | undefined {
@@ -89,6 +118,10 @@ function typed(type: string, text: string | null, ctx: TraceContext, leases: Map
     case 'uuid[]': // a child wait's children (E06)
       return text.replace(/^\{|\}$/g, '').split(',').filter((x) => x !== '').map((id) => typed('uuid', id.replace(/"/g, ''), ctx, leases));
     case 'uuid': {
+      // As PostgreSQL reads it: hyphens and braces optional, any case (psycopg writes an array's
+      // UUIDs as 32 hex digits), so compare the canonical text.
+      const hex = text.replace(/[{}-]/g, '').toLowerCase();
+      if (/^[0-9a-f]{32}$/.test(hex)) text = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
       const alias = ctx.aliases.get(text);
       if (alias !== undefined) return alias;
       const lease = leases.get(text);
@@ -159,6 +192,14 @@ function answer(call: WireCall, fn: string): Json {
 export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<string, { producer: Json[]; worker: Json[] }> {
   const traces = new Map<string, { producer: Json[]; worker: Json[] }>();
   const leases = new Map<string, Lease>();
+  /** Each claimed task's queue, by alias, from its claim's `p_queue`: a spawn's default queue (rule 6). */
+  const queues = new Map<string, string>();
+  /**
+   * Each task's sleeps by run and seq, `alias:run:seq`: a later call at the same seq in the same run
+   * is a replay (rule 13). continue_as_new clears the task's checkpoints, so a new run's sleep at a
+   * seq an earlier run used is a new one, kept whole (round 8's S2).
+   */
+  const sleeps = new Map<string, string>();
   const push = (alias: string, entry: JsonObject): void => {
     const lists = traces.get(alias) ?? { producer: [], worker: [] };
     // The producer's send (E06) has no lease; a workflow's durable send has one.
@@ -175,16 +216,35 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
       const result = call.results.at(-1);
       if (fn === 'claim') {
         if (result === undefined || call.error !== undefined) continue;
-        const [id, ep, tok] = ['task_id', 'epoch', 'lease_token'].map((c) => result.columns.indexOf(c));
+        const [id, ep, tok, run] = ['task_id', 'epoch', 'lease_token', 'run'].map((c) => result.columns.indexOf(c));
         const queue = textOf(parsed.args.get('p_queue')) ?? null;
         for (const row of result.rows) {
           const alias = ctx.aliases.get(row[id!] ?? '') ?? '<unknown task>';
-          leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?' });
+          leases.set(row[tok!] ?? '', { alias, epoch: row[ep!] ?? '?', run: (run! >= 0 ? row[run!] : undefined) ?? '1' });
+          if (queue !== null) queues.set(alias, queue);
           push(alias, obj([['call', 'claim'], ['args', obj([['queue', queue]])], ['result', `${alias}@${row[ep!]}`]]));
         }
         continue;
       }
+      if (fn === 'enqueue_many') {
+          // Rule 12: an enqueue_many of N items is N enqueue calls, each its task's, its arguments as
+        // the item gave them and its answer the row in the same position: an SDK may enqueue one
+        // task through either (the Python SDK's Task.enqueue sends one item).
+        const items = parseJson(textOf(parsed.args.get('p_items')) ?? '[]');
+        const [id, created] = ['task_id', 'created'].map((c) => result?.columns.indexOf(c) ?? -1) as [number, number];
+        (Array.isArray(items) ? items : []).forEach((item, k) => {
+          if (!isObject(item)) return;
+          const row = call.error === undefined ? result?.rows[k] : undefined;
+          const alias = ctx.aliases.get(row?.[id] ?? '') ?? '<unknown task>';
+          const options = instantsCanonical('enqueue', withoutDefaults('enqueue', withoutNulls(item.options ?? null), undefined));
+          const args = obj([['options', options], ['payload', aliasIds(item.payload ?? null, ctx.aliases)], ['queue', item.queue ?? null], ['task', item.task ?? null]]);
+          const said: Json = call.error !== undefined ? obj([['error', call.error.code]]) : row === undefined ? null : row[created] === 't' ? 'created' : 'exists';
+          push(alias, obj([['call', 'enqueue'], ['args', args], ['result', said], ['rolled_back', call.rolledBack === true ? true : undefined]]));
+        });
+        continue;
+      }
       const args: Array<[string, Json]> = [];
+      const callerQueue = queues.get(ctx.aliases.get(textOf(parsed.args.get('p_task_id')) ?? '') ?? '');
       for (const [name, arg] of parsed.args) {
         if (LEASE_ARGS.includes(name) || DROPPED_ARGS.has(name)) continue;
         const text = textOf(arg) ?? null;
@@ -192,7 +252,7 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         // the contract stores it as JSON null (and an option object as {}).
         if (text === null && arg.type !== 'jsonb' && arg.type !== 'json') continue;
         let value = typed(arg.type, text, ctx, leases);
-        if (OPTION_ARGS.has(name)) value = withoutNulls(value);
+        if (OPTION_ARGS.has(name)) value = instantsCanonical(fn, withoutDefaults(fn, withoutNulls(value), callerQueue));
         if (name === 'p_error' || name === 'p_reason') value = normalizeError(value, ctx.knownErrors);
         if (name === 'p_value') value = normalizeValue(textOf(parsed.args.get('p_kind')) ?? 'step', value, ctx.knownErrors);
         args.push([name.replace(/^p_/, ''), value]);
@@ -223,9 +283,12 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         entry.push(['lease', genuine ? `${alias}@${epoch}` : `${alias}@${epoch} with a token no claim returned`]);
       }
       if (fn === 'checkpoints') {
-        // Rule 4: page size and prefetching vary; one entry per run of reads.
+        // Rule 4: page size and prefetching vary; one entry per run of reads. A first attempt's
+        // reads straight after its claim are left out: an SDK may skip them, since no checkpoint
+        // can exist before a task's first attempt (contract section 6, item 10).
         const last = traces.get(alias)?.worker.at(-1);
         if (isObject(last) && last.call === 'checkpoints') continue;
+        if (isObject(last) && last.call === 'claim' && last.result === `${alias}@1`) continue;
         push(alias, obj([['call', 'checkpoints']]));
         continue;
       }
@@ -242,6 +305,17 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
         const sig = ctx.signatures.get(fn)?.[0];
         if (sig?.params.some((p) => p.name === name) && !args.some(([k]) => k === short)) args.push([short, obj([])]);
       }
+      if (fn === 'sleep') {
+          // Rule 13: a replayed sleep's time is the stored one, whatever the call says (contract
+        // section 6, item 13): an SDK may repeat the duration or send the stored wake time.
+        // Only a later attempt's: a repeat within the attempt (a lost reply's) must be exact, and keeps them.
+        // Only within the run whose checkpoint it replays (round 8's S2).
+        const run = leases.get(textOf(parsed.args.get('p_lease_token')) ?? '')?.run ?? '?';
+        const at = `${alias}:${run}:${canonical(args.find(([k]) => k === 'seq')?.[1] ?? null)}`;
+        const first = sleeps.get(at);
+        if (first !== undefined && first !== epoch) args.splice(0, args.length, ...args.filter(([k]) => k !== 'wake_at' && k !== 'delay_ms'));
+        if (first === undefined) sleeps.set(at, epoch ?? '');
+      }
       args.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
       entry.push(['args', obj(args)], ['result', answer(call, fn)]);
       // Rule 11: a call whose transaction rolled back was made and answered, but had no effect.
@@ -250,6 +324,33 @@ export function buildTraces(calls: readonly WireCall[], ctx: TraceContext): Map<
     }
   }
   return traces;
+}
+
+/**
+ * When the runner whose connections carry `app` was first told that attempt `epoch` of task `id`
+ * lost its lease (the answer's `Date.now()` at the proxy): a renewal answering `lost` for that
+ * lease, or a lease-owned call of the attempt answered `lease_lost`. Undefined while it wasn't.
+ */
+export function toldLost(calls: readonly WireCall[], signatures: Signatures, app: string, id: string, epoch: string): number | undefined {
+  let at: number | undefined;
+  for (const call of calls) {
+    if (call.app !== app || !call.done || call.replyLost === true || call.rolledBack === true || call.answeredAt === undefined) continue;
+    for (const { fn, args } of parseCalls(call, signatures)) {
+      const result = call.results.at(-1);
+      let told = false;
+      if (fn === 'renew' && result !== undefined) {
+        const leases = parseJson(textOf(args.get('p_leases')) ?? '[]');
+        const sent = Array.isArray(leases) && leases.some((l) => isObject(l) && l.task_id === id && String(l.epoch instanceof Num ? l.epoch.text : l.epoch) === epoch);
+        const [tid, st] = ['task_id', 'status'].map((c) => result.columns.indexOf(c)) as [number, number];
+        told = sent && result.rows.some((row) => row[tid] === id && row[st] === 'lost');
+      } else if (textOf(args.get('p_task_id')) === id && textOf(args.get('p_epoch')) === epoch) {
+        const reply = answer(call, fn);
+        told = reply === 'lease_lost' || (isObject(reply) && reply.status === 'lease_lost');
+      }
+      if (told && (at === undefined || call.answeredAt < at)) at = call.answeredAt;
+    }
+  }
+  return at;
 }
 
 /** Error types every SDK makes itself (normalization.md, rule 3): their diagnostics are audited, then reduced to their type. */
@@ -267,6 +368,14 @@ const TERMINAL: Record<string, string[]> = {
  */
 const HANDLER_DONE_GRACE_MS = 100;
 /**
+ * TS-4 (coordinator's decision, "A call racing a renewal's lost across an SDK's threads"): a
+ * lease-owned call the fence refused, sent at most this long after the runner was told its lease
+ * was lost (a renewal answered lost, or a call answered lease_lost), is a race between the SDK's
+ * threads, which the fence exists for: the lease-deadline exit margin. A call the engine accepted,
+ * or one sent later, is a defect. A terminal answer gets no grace: the SDK ended the attempt itself.
+ */
+export const LOST_GRACE_MS = 1_000;
+/**
  * What an SDK diagnostic must never quote (review 2's nit): the strings inside a step's `ok` value,
  * never its error envelope (the handler's or the SDK's own text, which a diagnostic may repeat), and
  * only strings an SDK-made message can't hold by accident: a seeded marker (any string holding
@@ -280,6 +389,12 @@ export const SECRET_MARKER = 's3cr3t';
 const SECRET_MIN_LENGTH = 12;
 /** Session statements an SDK may send besides ripresa_v1 calls. Anything else is SQL the contract doesn't offer it. */
 const SESSION_SQL = /^\s*(set|reset|show|begin|start\s+transaction|commit|end|rollback|savepoint|release|listen|unlisten|discard|deallocate|select\s+1)\b|^\s*$/i;
+/**
+ * E08: a transactional step's own statements, which the contract has the SDK send (its transaction's
+ * id, contract "Transactional steps (E08)" rule 3) and the scenario's step write (scenario-format.md,
+ * `transaction`): application SQL, not SQL outside the contract.
+ */
+const STEP_SQL = /^\s*select\s+pg_current_xact_id\s*\(\s*\)(::text)?(\s+as\s+\w+)?\s*;?\s*$|^\s*insert\s+into\s+conformance\.ledger\b/i;
 
 /**
  * The safety audit, apart from equality (coordinator's decision on review F6 and F8): every lease
@@ -311,7 +426,7 @@ export function auditCalls(
   };
   for (const call of [...calls].sort((a, b) => a.n - b.n)) {
     const parsed = parseCalls(call, signatures);
-    if (parsed.length === 0 && !SESSION_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
+    if (parsed.length === 0 && !SESSION_SQL.test(call.sql) && !STEP_SQL.test(call.sql)) out.push(`the runner sent SQL outside ripresa_v1: ${call.sql.slice(0, 100)}`);
     for (const { fn, args } of parsed) {
       const text = (k: string): string | null | undefined => textOf(args.get(k));
       const result = call.results.at(-1);
@@ -344,7 +459,16 @@ export function auditCalls(
       const end = ended.get(lease);
       if (end !== undefined && end.answered !== undefined && (call.sent ?? 0) > end.answered && !end.replyLost) {
         const endFn = parseCalls(end, signatures)[0]?.fn ?? '';
-        out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${endFn} answered ${endFn === 'renew' ? 'lost' : canonical(answer(end, endFn))})`);
+        const endReply = answer(end, endFn);
+        const lost = endFn === 'renew' || endReply === 'lease_lost' || (isObject(endReply) && endReply.status === 'lease_lost');
+        const reply = answer(call, fn);
+        const refused = call.done && (reply === 'lease_lost' || (isObject(reply) && reply.status === 'lease_lost'));
+        const after = call.sentAt !== undefined && end.answeredAt !== undefined ? call.sentAt - end.answeredAt : undefined;
+        // TS-4: refused by the fence within the grace after a lost lease was told: a race, allowed.
+        if (!(lost && refused && after !== undefined && after <= LOST_GRACE_MS)) {
+          const why = !lost ? '' : !refused ? ', and the engine accepted it' : after === undefined ? '' : `, ${after} ms after it was told, past the ${LOST_GRACE_MS} ms grace for a call racing the loss (TS-4)`;
+          out.push(`${fn} sent for ${lease} after the runner was told the attempt had ended (${endFn} answered ${endFn === 'renew' ? 'lost' : canonical(endReply)})${why}`);
+        }
       }
       const doneAt = handlerDone.get(lease);
       if (doneAt !== undefined && call.sentAt !== undefined && call.sentAt > doneAt + HANDLER_DONE_GRACE_MS) {
@@ -378,8 +502,9 @@ export function auditCalls(
       }
       for (const error of diagnostics) {
         if (!SDK_ERROR_TYPES.includes(String(error.type))) continue;
-        const extra = Object.keys(error).filter((x) => !['type', 'message', 'retryable', 'seq', 'kind', 'name'].includes(x));
-        if (extra.length > 0) out.push(`${fn} for ${lease}: the ${String(error.type)} diagnostic has fields beyond operation metadata: ${extra.join(', ')}`);
+        // Fields beyond type, message and retryability are the SDK's own (its class, a stack trace,
+        // the operations a nondeterminism names): allowed (coordinator's decisions, "Step failures
+        // replay exactly" and "SDK logs"), but no value may be in them, which the checks below read.
         const said = canonical(error);
         let quoted = false;
         for (const secret of secrets.get(task) ?? []) {

@@ -34,7 +34,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1@1","args":{"name":"slow","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"good"},"result":"stored"},
         {"call":"spawn","lease":"t1@1","args":{"name":"fast","options":{},"payload":null,"seq":1,"task":"bad"},"result":"stored"},
         {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/slow","t1/fast"],"mode":"first","name":"first","options":{},"seq":2},"result":"waiting"},
@@ -64,7 +63,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1/fast@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t1/fast@1","args":{"error":{"message":"declined","type":"card_declined"},"retryable":false},"result":"failed"}
       ]
     },
