@@ -36,6 +36,12 @@
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
 //                (The owner's default privileges are the deployment's: the install doesn't
 //                change them unless asked to, so they aren't checked.)
+//   writer       Only the functions on the checkpoint writers' list in scripts/check-sql.allow
+//                ("writer <schema.function> <why>") insert into ripresa.checkpoints, by INSERT or
+//                MERGE at any depth; no install statement does. patched's guard (E11, versioning.md
+//                section 2.1) rests on every writer of a checkpoint at a seq of 0 or more taking the
+//                task row lock before it inserts and keeping it to its transaction's end, so a new
+//                writer is reviewed against that rule before it's listed.
 //
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
 //   --url      check that database's engine; without it, install the --sql-dir files into a
@@ -65,7 +71,7 @@ const TRUSTED = new Set(['pg_catalog', 'ripresa', 'ripresa_v1']);
  * scripts/check-sql.allow by main(): one "function <name> <why>" or "operator <name> <why>" a line.
  */
 const ALLOW_FILE = join(root, 'scripts', 'check-sql.allow');
-const LIST = { functions: new Map(), operators: new Map() };
+const LIST = { functions: new Map(), operators: new Map(), writers: new Map() };
 
 /**
  * Functions allowed to run dynamic SQL, by signature: why it's safe, and the only commands they
@@ -213,9 +219,11 @@ function bare(tree) {
 
 /** Reads one piece of SQL or PL/pgSQL and reports what breaks the rules, as "<rule> <where>: <what>". */
 class Inspector {
-  constructor(where, allow) {
+  /** fn: the function whose body this reads (schema.name), for the writer rule; none for install statements. */
+  constructor(where, allow, fn) {
     this.where = where;
     this.allow = allow;
+    this.fn = fn;
     this.found = [];
   }
 
@@ -253,7 +261,7 @@ class Inspector {
       this.sql(stmt.parameters ?? [], context);
       const fn = writtenFunction(stmt);
       const language = sval((stmt.options ?? []).find((o) => o.DefElem?.defname === 'language')?.DefElem?.arg);
-      const body = new Inspector(this.where, ALLOW[fn.signature]);
+      const body = new Inspector(this.where, ALLOW[fn.signature], name.join('.'));
       inspectBody(body, stmt, language ?? (stmt.sql_body !== undefined ? 'sql' : undefined), fn, `${context}, the body of ${name.join('.')}`);
       this.found.push(...body.found);
       return;
@@ -295,6 +303,7 @@ class Inspector {
       this.report('uninspected', `${context}: ${what}`);
       return;
     }
+    if (kind === 'InsertStmt' || kind === 'MergeStmt') this.write(body, context);
     if (kind === 'FuncCall') this.call(body, context);
     else if (kind === 'A_Expr') this.operation(body, context);
     else if (kind === 'SubLink' && body?.operName !== undefined) this.operator(body.operName, context);
@@ -381,6 +390,18 @@ class Inspector {
       const name = [r.catalogname, r.schemaname, r.relname].filter((n) => n !== undefined).join('.');
       this.report('dynamic-sql', `${context}: relation ${name}, outside pg_catalog and Ripresa's schemas`);
     }
+  }
+
+  /** An INSERT or MERGE into ripresa.checkpoints (named with its schema or not): only by a listed writer. */
+  write(stmt, context) {
+    const r = stmt?.relation;
+    if (r?.relname !== 'checkpoints' || (r.schemaname !== undefined && r.schemaname !== 'ripresa')) return;
+    if (this.fn !== undefined && LIST.writers.has(this.fn)) return;
+    this.report(
+      'writer',
+      `${context}: writes ripresa.checkpoints, and ${this.fn ?? 'an install statement'} isn't on the checkpoint writers' list (scripts/check-sql.allow): ` +
+        'a writer takes the task row lock before it inserts (versioning.md section 2.1)',
+    );
   }
 
   /** A trigger runs its function on the rows it fires for: checked as a call, and named with its schema. */
@@ -576,17 +597,19 @@ function variables(fn) {
 }
 
 /**
- * Reads the allow-list into LIST, or throws: a line that isn't "function <name> <why>" or
- * "operator <name> <why>" (or blank, or a # comment), a name listed twice, or an evaluator.
+ * Reads the allow-list into LIST, or throws: a line that isn't "function <name> <why>",
+ * "operator <name> <why>" or "writer <schema.function> <why>" (or blank, or a # comment), a name
+ * listed twice, or an evaluator.
  */
 function readAllowList(file) {
   readFileSync(file, 'utf8').split('\n').forEach((line, i) => {
     if (/^\s*(#.*)?$/.test(line)) return;
     const where = `${file} line ${i + 1}`;
-    const m = /^(function|operator)\s+(\S+)\s+(\S.*)$/.exec(line);
-    if (m === null) throw new Error(`${where}: expected "function <name> <why>" or "operator <name> <why>"`);
+    const m = /^(function|operator|writer)\s+(\S+)\s+(\S.*)$/.exec(line);
+    if (m === null) throw new Error(`${where}: expected "function <name> <why>", "operator <name> <why>" or "writer <schema.function> <why>"`);
     const [, kind, name, why] = m;
-    const list = kind === 'function' ? LIST.functions : LIST.operators;
+    const list = { function: LIST.functions, operator: LIST.operators, writer: LIST.writers }[kind];
+    if (kind === 'writer' && !/^ripresa(_v1)?\.[a-z_][a-z0-9_]*$/.test(name)) throw new Error(`${where}: a writer is a function named with its schema, ripresa or ripresa_v1`);
     if (list.has(name)) throw new Error(`${where}: ${kind} ${name} is listed twice`);
     if (kind === 'function' && NEVER.test(name)) throw new Error(`${where}: ${name} runs SQL or reads what a value names, so it can't be allowed`);
     list.set(name, why);
@@ -703,7 +726,7 @@ function inspectBody(ins, create, language, fn, context) {
 
 /** Checks one installed function: its body, and its parameters' defaults. */
 function inspectFunction(fn) {
-  const ins = new Inspector(fn.signature, ALLOW[fn.signature]);
+  const ins = new Inspector(fn.signature, ALLOW[fn.signature], fn.signature.slice(0, fn.signature.indexOf('(')));
   if (fn.kind === 'a' || typeof fn.def !== 'string') {
     ins.report('uninspected', `an aggregate or a function without a definition`);
     return ins.found;
