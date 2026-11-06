@@ -1244,11 +1244,34 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   parent waits, a task with children or one with a cascade pending stays in `ripresa.tasks` beside
   its copy in `finished(b)`, which a Read then returns twice and a later Resume collides with
   (review F4; on today's engine, [`protocols.py`](../../research/e17/protocols.py) case G: 0 rows
-  deleted, the child in both places). Every other delete is asked about as today, and only the
-  owner's functions delete these rows, so the marker only names the row the engine is moving. In L2
-  the guard's work moves to where removals happen: the same trigger on the finished tables and the
-  overflow table (the row-delete fallback, `purge`), which every move out of a partition (a
+  deleted, the child in both places). Every other delete is asked about as today. In L2 the guard's
+  work moves to where removals happen: the same trigger on the finished tables and the overflow
+  table (the row-delete cursor and fallback, `purge`), which every move out of a partition (a
   keep-move, Resume) passes with the marker too.
+- **The marker can't be spoofed** (S2, round 3; Astra's `caller_marker`). Any role may set a custom
+  parameter, `set_config('ripresa.moving', ..., true)` included, so round 2's "only the owner's
+  functions delete these rows" didn't make the marker the engine's. So:
+  - every public entry (each function with a row in `ripresa.role_functions`, `tick`'s and the
+    maintainer's included) carries `SET ripresa.moving TO ''` in its definition: PostgreSQL sets
+    it on entry and restores the caller's value on exit, so inside any engine call the marker
+    starts empty whatever the caller set, and nothing the engine sets leaks back out;
+  - only the internal move functions set it, which no role may execute (the lock-down revokes
+    `PUBLIC`'s `EXECUTE`, and the role map grants them to none): set to T's id before the move's
+    first INSERT (into `finished(b)`, or into `ripresa.tasks` for Resume), cleared after its DELETE;
+  - no deferred trigger reads it: a deferred trigger fires at commit, outside every engine call,
+    where the caller's own value is back (`tasks_final_moved` reads states only, and E18's counts
+    read states, P1's handoff).
+  On 17.11 (`/tmp/e17d3/e17d3_probe.py`, `caller_marker`), an unprivileged role that set the
+  marker to its task's id saw `''` inside a public entry, its `purge` deleted nothing (the guard
+  kept the task), the internal move function refused it (`42501`), a Finish and a Resume in the
+  same transaction counted one final transition and one resume, and its own value was back after
+  the calls. The cost is a parameter saved and restored at each public call (no I/O), and a SQL
+  function with a `SET` clause is no longer inlined, which none of the public entries relies on.
+  Tests for the layout's build: a caller that sets the marker to a kept task's id and then calls
+  `purge`, `tick` (retention, the cursor), `resume` and a final transition changes nothing those
+  calls wouldn't change without it, and E18's counts match the same calls without the marker; and a
+  catalog test that every function in `ripresa.role_functions` has the `SET` clause
+  (`pg_proc.proconfig`), so a new entry can't forget it.
 - **No foreign keys to `ripresa.tasks`.** The six keys `references ripresa.tasks (id)` (leases,
   attempts, checkpoints, waits, messages, wait results) go. The first round's ground declared them
   `on delete cascade`, and Finish's delete would then cascade to the history rows P3 left pending,
