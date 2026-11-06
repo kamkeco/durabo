@@ -193,22 +193,42 @@ begin
   end if;
 end $$;
 
--- Admits up to p_n tasks held by limit p_key_id (T21): ready again, at the fence time, oldest in
--- claim order first, but no more than its free tokens outnumber the tasks it admitted that no claim
--- has taken yet. Takes held tasks without waiting. Returns how many it admitted.
-create function ripresa.flow_admit(p_key_id bigint, p_n int) returns int
+-- The room limit p_key_id has for admitting tasks, at most p_n: its free tokens minus what it owes
+-- (a token beside a debt pays it at the next claim, which then parks the task again: review 3's
+-- V1) minus the tasks it admitted that no claim has taken yet. Owed rows other transactions hold
+-- count too: a payment under way takes a token with each, and a free paying one adds no token. A
+-- limit owing 1,000 or more has none until the payments bring that down. Three bounded probes.
+create function ripresa.flow_room(p_key_id bigint, p_n int) returns int
 language plpgsql
 as $$
 declare
   v_admitted int;
+  v_owed int;
   v_free int;
-  v_k int;
 begin
+  select count(*) into v_owed from (
+    select 1 from ripresa.flow_owed as o where o.key_id = p_key_id limit 1000) as o;
+  if v_owed >= 1000 then
+    return 0;
+  end if;
   select count(*) into v_admitted from (
     select 1 from ripresa.tasks as t where t.state = 'ready' and t.held_by = p_key_id limit 1000) as a;
   select count(*) into v_free from (
-    select 1 from ripresa.flow_free as f where f.key_id = p_key_id limit v_admitted + p_n) as f;
-  if v_free - v_admitted <= 0 then
+    select 1 from ripresa.flow_free as f where f.key_id = p_key_id limit v_admitted + v_owed + p_n) as f;
+  return greatest(least(p_n, v_free - v_owed - v_admitted), 0);
+end $$;
+
+-- Admits up to p_n tasks held by limit p_key_id (T21): ready again, at the fence time, oldest in
+-- claim order first, but no more than its room (flow_room). Takes held tasks without waiting.
+-- Returns how many it admitted.
+create function ripresa.flow_admit(p_key_id bigint, p_n int) returns int
+language plpgsql
+as $$
+declare
+  v_room int := ripresa.flow_room(p_key_id, p_n);
+  v_k int;
+begin
+  if v_room <= 0 then
     return 0;
   end if;
   update ripresa.tasks as t set state = 'ready', run_at = ripresa.fence_now()
@@ -216,7 +236,7 @@ begin
     select h.id from ripresa.tasks as h
     where h.state = 'held' and h.held_by = p_key_id
     order by h.claim_rank, h.run_at, h.id
-    limit least(p_n, v_free - v_admitted)
+    limit v_room
     for no key update skip locked));
   get diagnostics v_k = row_count;
   return v_k;

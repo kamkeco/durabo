@@ -5,10 +5,10 @@
 -- one (T21), but a claim that parked a task while a slot was freeing commits after the freer looked
 -- (FlowSlots!NeverStranded), and so does a claim that found no token because another claim had it
 -- locked and then rolled back. So the job visits the limits that hold tasks, at most 100 a call,
--- from where it stopped, and admits as many as each has free tokens beyond the tasks it admitted
--- that no claim has taken yet; the tasks of a limit that no longer exists are all admitted. A visit
--- costs two index probes for a limit without room, and limits without room cost a call no more
--- however many there are: a round of the visit takes a call per 100 of them. Before the visit it
+-- from where it stopped, and admits as many as each has room for (flow_room: free tokens minus
+-- owed rows minus the tasks it admitted that no claim has taken yet); the tasks of a limit that no
+-- longer exists are all admitted. A visit costs three index probes for a limit without room, and
+-- limits without room cost a call no more however many there are: a round of the visit takes a call per 100 of them. Before the visit it
 -- pays the debts claims left (flow_pay_debts); after it, it sweeps the rows of removed limits
 -- (flow_sweep_removed), takes a step of each establishing pass of an admission count
 -- (765_flow_count.sql), and folds each queue's outstanding-count rows into one.
@@ -209,7 +209,6 @@ declare
   v_after bigint;
   v_key bigint;
   v_room int;
-  v_admitted int;
   v_clear boolean := ripresa.tick_deferred_next(40) is null;
   v_pass int := 0;
   v_done boolean := false;
@@ -250,11 +249,10 @@ begin
           exit;
         end if;
         if exists (select 1 from ripresa.flow_keys as k where k.id = v_key) then
-          select count(*) into v_admitted from (
-            select 1 from ripresa.tasks as t where t.state = 'ready' and t.held_by = v_key limit 1000) as a;
-          select count(*) - v_admitted into v_room from (
-            select 1 from ripresa.flow_free as f where f.key_id = v_key limit v_admitted + 500) as f;
-        else
+          -- Tokens minus owed rows minus admitted tasks: a limit past the payment's bound keeps
+            -- its tokens beside its debts, which its next claims pay (review 3's V1).
+          v_room := ripresa.flow_room(v_key, 500);
+          else
           v_room := 500;
         end if;
         v_room := least(v_room, 500 - cardinality(v_items));
