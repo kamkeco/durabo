@@ -68,7 +68,14 @@ _process = Pre.process_nested_block
 
 def _process_block(self: Pre, ws: str, content: str, start: int, end: int) -> None:
     before = len(self.stack)
-    record = {"start": start, "end": end, "lang": self.lang or "", "lines": list(self.code), "cut": self.ws_virtual_len, "prefix": self.ws}
+    record = {
+        "start": start,
+        "end": end,
+        "lang": self.lang or "",
+        "lines": list(self.code),
+        "cut": self.ws_virtual_len,
+        "prefix": self.ws,
+    }
     _process(self, ws, content, start, end)
     if len(self.stack) > before:  # SuperFences stored it: the page shows it as code
         _blocks.append(record)
@@ -106,14 +113,16 @@ def scan(md: markdown.Markdown, page: str, text: str) -> dict[str, Any]:
         marks = len(fence) - len(fence.lstrip(fence[0]))
         # Each content line as the file has it, less only the container's prefix (as SuperFences
         # cuts it; a whitespace-only line is empty after Markdown's own normalization).
-        code = [line[block["cut"]:] for line in block["lines"]]
-        samples.append({
-            "line": offset + start + 1,
-            "info": fence[marks:].strip(),
-            "lang": block["lang"],
-            "prefix": block["prefix"],
-            "code": "\n".join(code) + ("\n" if code else ""),
-        })
+        code = [line[block["cut"] :] for line in block["lines"]]
+        samples.append(
+            {
+                "line": offset + start + 1,
+                "info": fence[marks:].strip(),
+                "lang": block["lang"],
+                "prefix": block["prefix"],
+                "code": "\n".join(code) + ("\n" if code else ""),
+            }
+        )
     rendered = {b["start"] for b in _blocks}
     problems = [
         f"{page}:{offset + o['index'] + 1}: the site renders this fence as text, not code"
