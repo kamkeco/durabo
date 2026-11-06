@@ -843,6 +843,29 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
   owner's maintainer detaches ("Where the drop runs").
 - Jobs that today find final tasks through partial indexes on `ripresa.tasks` (E06's cascade of a
   final parent) get a small side table written by the final transition, so no job scans partitions.
+- **History tables are a list, not a fixed set** (round 3). Attempts, checkpoints, messages and
+  wait results are its first members; the list is a table, `ripresa.history_tables` (the live
+  table, its finished twin partitioned by `bucket_at`, its ordering key, its stored-size column),
+  which the move (P1), job 72 and keep-moves (P3, P2), `tick`'s bucket job (a partition of each
+  twin per bucket), the maintainer's detach (each twin after the task table), the row-delete
+  cursor and `purge`, and the readers' both-places reads all iterate, so a new member is one
+  migration step (the twin, its partitions for the buckets that exist, its row), with no change
+  to the protocols. A member must have: a `task_id`, written only by writers that lock T's active
+  row first (no foreign key, P1); an ordering key, so moves go oldest first and resume where a
+  batch stopped; each row's stored size recorded when it is written, and no row larger than a
+  batch; and, for every read path that names it, its indexes counted in the cap's footprint
+  ("Partitions and reads"), whose build test then covers it. **E22's two tables are the next
+  members** (docs/design/agents.md on `ws/e22-design`, 2.2's "E17's layout" and 2.3's
+  retention): `ripresa.log_entries` (with its per-log row in `ripresa.logs`) and
+  `ripresa.stream_chunks`. Each moves at the final transition within the transition's shared
+  bound (1 MiB and 500 rows over all members, oldest first), then in job 72's 8 MiB batches
+  (an append is at most 8 MiB, a chunk 64 KiB, so a batch always moves at least one); reads under
+  the lease (the agent's own log reads and stream appends) stay on the live tables, and
+  observers read both places, live first, at one snapshot, `history_from` included; the stream's
+  ring deletes only on appends, under the lease, so a finished stream is frozen and moves like
+  the log. E22's budget holds aren't history: its trigger charges and deletes them when the row
+  leaves `running`, on the final `UPDATE`, before the move (which is one more reason B2 keeps the
+  triggers on that `UPDATE`).
 
 Why not L3, although it measured cheaper at the final transition and on reads (decided, with the
 review's reasons): its stragglers are E06's and E22's long-lived tasks, the ones with the largest
@@ -1341,7 +1364,7 @@ a task finished again after a resume, a retirement, a kept task's move through t
 
 ### P2. Retiring a partition while tasks in it may still be needed
 
-A bucket `b` (one partition per table: tasks, attempts, checkpoints, wait results, messages, and a
+A bucket `b` (one partition per table: tasks and every member of `ripresa.history_tables`, attempts, checkpoints, wait results, messages and, with E22, logs and streams; and a
 row of `ripresa.history_buckets` with an id of its own, never reused: a range needed again after a
 clock jump gets a new bucket) goes `open` → `closing` → `sealed` → `retiring` → detached →
 dropped. Its two waits are `ripresa.xact_barrier` (docs/design/versioning.md, section 2.6; built
