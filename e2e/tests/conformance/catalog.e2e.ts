@@ -13,6 +13,7 @@ import { expect, test, type TestDb } from '../../fixtures/index.ts';
 import { INVARIANTS } from '../../support/invariant-catalog.ts';
 import {
   checkInvariants,
+  HARD_END_MARGIN_MS,
   type Invariant,
   InvariantChecks,
   InvariantViolation,
@@ -21,7 +22,7 @@ import {
   teardownCheckOptions,
 } from '../../support/invariants.ts';
 import { E2E_DIR } from '../../support/paths.ts';
-import { rejection, within } from '../../support/wait.ts';
+import { rejection, waitUntil, within } from '../../support/wait.ts';
 
 const PROBE_ENV = 'RIPRESA_E2E_CATALOG_PROBE';
 /** The e2e CLI, run on this Node (scripts/e2e.sh picked a version the framework supports). */
@@ -153,6 +154,53 @@ if (process.env[PROBE_ENV] === '1') {
     } finally {
       client.release();
     }
+  });
+
+  test('the teardown check stops from the client a query the server runs past its hard end, naming it and what it never checked', async ({ db }) => {
+    // Review 5's N1 probe, rv_stubborn made stubborner: a query that ignores every cancel, its
+    // statement timeout at the hard end included, stands in for server work that ends late. Only a
+    // terminate ends it.
+    await db.query(`create function stubborn(s float8) returns int language plpgsql as $$
+      declare until timestamptz := clock_timestamp() + make_interval(secs => s);
+      begin
+        while clock_timestamp() < until loop
+          begin
+            perform pg_sleep(least(0.2, extract(epoch from until - clock_timestamp())));
+          exception when query_canceled then null;
+          end;
+        end loop;
+        return null;
+      end $$`);
+    const probes: Invariant[] = [
+      { id: 'S1', title: 'a query that ignores every cancel for 20 s', violations: 'select 1 as x from (select stubborn(20) as v) s where s.v = 1' },
+      { id: 'B2', title: 'a quick query', violations: 'select 1 as x where false' },
+    ];
+    const budgetMs = 3_000;
+    const client = await db.pool.connect();
+    let report: Awaited<ReturnType<typeof checkInvariants>> | undefined;
+    try {
+      const started = Date.now();
+      report = await checkInvariants(client, probes, teardownCheckOptions(TEARDOWN_BUDGET_MS - budgetMs, db.directUrl));
+      const ms = Date.now() - started;
+      // The hard end, the client's margin, a cancel ignored for half a second and a terminate: not
+      // the 20 s the query would run (at teardown, 25 s + 1 s + at most 3 s, inside the framework's 30 s).
+      expect(ms).toBeLessThan(budgetMs + HARD_END_MARGIN_MS + 3_000);
+      expect(report.results.map((r) => `${r.id}:${r.status}`)).toEqual(['S1:error', 'B2:error']);
+      expect(report.results[0]?.reason).toBe(`did not finish ${HARD_END_MARGIN_MS} ms past the check's hard end (its ${budgetMs} ms budget), so it was cancelled, then its backend terminated, from a control connection`);
+      expect(report.results[1]?.reason).toBe(`not checked: the check was stopped ${HARD_END_MARGIN_MS} ms past its ${budgetMs} ms budget`);
+      expect(report.stopped).toBe('cancelled, then its backend terminated, from a control connection');
+      const message = new InvariantViolation([report], 'at teardown').message;
+      expect(message).toContain('S1 could not be checked: a query that ignores every cancel for 20 s');
+      expect(message).toContain('B2 could not be checked: a quick query');
+    } finally {
+      client.release(report?.stopped === undefined ? undefined : new Error('stopped'));
+    }
+    // The backend is gone, not left running the query.
+    await waitUntil(
+      async () => ((await db.one<{ n: string }>("select count(*)::text as n from pg_stat_activity where datname = current_database() and query ~ 'stubborn\\(20\\)' and pid <> pg_backend_pid()")).n === '0' ? true : undefined),
+      'the stopped backend to go',
+      { timeoutMs: 5_000 },
+    );
   });
 
   test("at teardown an invariant whose relation is missing fails the check, as one it couldn't check; during a test it is skipped", async ({ db }) => {

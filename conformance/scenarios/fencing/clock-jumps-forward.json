@@ -3,6 +3,7 @@
   "format": 1,
   "id": "fencing/clock-jumps-forward",
   "title": "the database clock jumps past the lease while the holder waits: its checkpoint is refused, the task is retried",
+  "description": "Renewals are held from before the jump until the attempt has ended, so the checkpoint is what meets the lost lease: a renewal on another connection answered lost first would race it (an SDK renewing from its own thread learns of it there, and its handler's write may already be on its way).",
   "guarantees": [
     "T1",
     "T3",
@@ -65,6 +66,13 @@
       "op": 0
     },
     {
+      "do": "hold_call",
+      "runner": "A",
+      "call": "renew",
+      "every": true,
+      "wait": false
+    },
+    {
       "do": "advance_clock",
       "ms": 3600000
     },
@@ -81,6 +89,10 @@
       "task": "t1",
       "attempt": 1,
       "outcome": "lease_lost"
+    },
+    {
+      "do": "release_call",
+      "runner": "A"
     },
     {
       "do": "advance_clock",

@@ -28,7 +28,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1@1","args":{"name":"child","options":{},"payload":null,"seq":0,"task":"middle"},"result":"stored"},
         {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/child"],"mode":"all","name":"all","options":{},"seq":1},"result":"waiting"}
       ]
@@ -57,7 +56,6 @@
       "producer_calls": [],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1/child@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1/child@1","args":{"name":"grandchild","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"leaf"},"result":"stored"},
         {"call":"wait_tasks","lease":"t1/child@1","args":{"children":["t1/child/grandchild"],"mode":"all","name":"all","options":{},"seq":1},"result":"waiting"}
       ]

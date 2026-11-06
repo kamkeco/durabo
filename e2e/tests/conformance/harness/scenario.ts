@@ -7,6 +7,7 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkPlainNumbers, expandRepeats, isObject, type Json, type JsonObject, Num, parseJson, toPlain } from './json.ts';
+import type { KnownEntry } from './known.ts';
 
 export const ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 export const CONFORMANCE = join(ROOT, 'conformance');
@@ -24,6 +25,10 @@ export const CATALOG_OPT_OUTS: Readonly<Record<string, { readonly ids: readonly 
   },
   'fencing/clock-back-after-takeover': { ids: ['I2'], why: CLOCK_BACK },
   'fencing/clock-jumps-back': { ids: ['I2'], why: CLOCK_BACK },
+  'waits/replay-result-row-missing': {
+    ids: ['I3'],
+    why: "the scenario deletes one of a resolved child wait's recorded rows behind the engine, to see each runner refuse the rows its record doesn't fit (I3's check 5 flags them)",
+  },
 };
 
 export interface Worker {
@@ -43,6 +48,8 @@ export interface Scenario {
   errorTypes: string[];
   pending?: { waits_for: string; reason?: string };
   requires: string[];
+  /** The unit of the SDK duration API the scenario is for (a fraction of a millisecond), when it matters: see plays(). */
+  durationUnit?: DurationUnit;
   clock: string;
   queues: Record<string, JsonObject>;
   worker: Worker;
@@ -58,9 +65,34 @@ export interface RunnerSpec {
   description: string;
   /** Run from the repository root; "node" means the suite's own Node. */
   command: string[];
+  /** Environment variables the process gets beyond the suite's own (an SDK mutation's switch). */
+  env?: Record<string, string>;
   reference: boolean;
   /** A path that must exist for the runner to be available (its SDK), relative to the root. */
   requires?: string;
+  /** The SDK's package file (package.json, pyproject.toml), relative to the root: its version. */
+  sdk?: string;
+  /**
+   * Discrepancies reported against the SDK (harness/known.ts): each forgives exactly the differences
+   * it lists in one task's history, never a safety finding, and fails once they are gone, so the
+   * entry goes when the SDK is fixed.
+   */
+  known?: KnownEntry[];
+  /** Scenarios the SDK can't run yet, each with the reason (an API it doesn't have): not run. */
+  pending?: Record<string, string>;
+  /** The unit the SDK's duration API takes: `ms` (refuses a fraction) or `s` (rounds it up to whole milliseconds). */
+  duration_unit?: DurationUnit;
+}
+
+export type DurationUnit = 'ms' | 's';
+
+/**
+ * Whether a runner plays a scenario at all: a scenario written for one duration unit is played by
+ * the runners whose SDK API takes it, and by the reference runner, which emulates both (it is told
+ * the unit in its start command). Not pending for the others: it doesn't apply to their API.
+ */
+export function plays(runner: RunnerSpec, scenario: Scenario): boolean {
+  return scenario.durationUnit === undefined || runner.reference || (runner.duration_unit ?? 'ms') === scenario.durationUnit;
 }
 
 const schema = parseJson(readFileSync(join(CONFORMANCE, 'schema', 'scenario.schema.json'), 'utf8')) as JsonObject;
@@ -198,6 +230,7 @@ export function loadScenario(file: string): Scenario {
     errorTypes,
     ...(pending === undefined ? {} : { pending: { waits_for: str(pending.waits_for, ''), ...(typeof pending.reason === 'string' ? { reason: pending.reason } : {}) } }),
     requires: (raw.requires ?? []) as string[],
+    ...(raw.duration_unit === 'ms' || raw.duration_unit === 's' ? { durationUnit: raw.duration_unit } : {}),
     clock: str(raw.clock, '2030-01-01T00:00:00.000Z'),
     queues: (raw.queues ?? {}) as Record<string, JsonObject>,
     worker: {
@@ -223,6 +256,16 @@ export function loadScenarios(): Scenario[] {
 }
 
 export function loadRunners(): RunnerSpec[] {
-  const raw = JSON.parse(readFileSync(join(CONFORMANCE, 'runners.json'), 'utf8')) as { runners: RunnerSpec[] };
-  return raw.runners;
+  const file = join(CONFORMANCE, 'runners.json');
+  const raw = parseJson(readFileSync(file, 'utf8'), file) as JsonObject;
+  return (raw.runners as JsonObject[]).map((r) => {
+    const spec = toPlain(Object.fromEntries(Object.entries(r).filter(([k]) => k !== 'known')) as JsonObject) as RunnerSpec;
+    if (!Array.isArray(r.known)) return spec;
+    // A known difference's values stay exact (Num), as the history they are compared with is.
+    spec.known = r.known.filter(isObject).map((k) => ({
+      ...(toPlain(Object.fromEntries(Object.entries(k).filter(([key]) => key !== 'differences')) as JsonObject) as Omit<KnownEntry, 'differences'>),
+      differences: (Array.isArray(k.differences) ? k.differences.filter(isObject) : []).map((d) => ({ path: String(d.path), expected: d.expected, actual: d.actual })),
+    }));
+    return spec;
+  });
 }

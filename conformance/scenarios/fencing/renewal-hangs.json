@@ -3,7 +3,7 @@
   "format": 1,
   "id": "fencing/renewal-hangs",
   "title": "a renewal that never returns doesn't keep a handler running: it stops at its local lease deadline",
-  "description": "The recording proxy holds the holder's renewal and never answers it. Two thirds of a lease after its last successful renewal, measured on its own clock, the worker must stop the handler (contract section 6, item 7), whatever the hanging call would have said, and make no further call for that attempt. Once the lease has run out in the database, tick reaps it and the next attempt finishes.",
+  "description": "The recording proxy holds the holder's renewal and never answers it, and holds it again on any new connection the worker sends it on (an SDK may give up on a hung connection). Two thirds of a lease after its last successful renewal, measured on its own clock, the worker must stop the handler (contract section 6, item 7), whatever the hanging call would have said, and make no further call for that attempt. Once the lease has run out in the database, tick reaps it and the next attempt finishes.",
   "guarantees": ["T1"],
   "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
   "worker": { "lease_ms": 6000 },
@@ -19,7 +19,7 @@
   "script": [
     { "do": "start", "runner": "A" },
     { "do": "enqueue", "task": "t1" },
-    { "do": "hold_call", "runner": "A", "call": "renew" },
+    { "do": "hold_call", "runner": "A", "call": "renew", "every": true },
     { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "lease_lost" },
     { "do": "advance_clock", "ms": 6001 },
     { "do": "tick" },

@@ -7,7 +7,16 @@ import { randomUUID } from 'node:crypto';
 import type pg from 'pg';
 
 import type { HandlerOutcome, Instruction } from './protocol.ts';
-import { type Lease, type Running, SqlRunner } from './sql/runner.ts';
+import { type Lease, type Running, SqlRunner, type WaitCheck } from './sql/runner.ts';
+
+/** The SQL runner without one of a replayed wait's checks (E06's SDK rules 3 and 7; review 5 S2). */
+function skipping(check: WaitCheck): new () => SqlRunner {
+  return class extends SqlRunner {
+    override checks(c: WaitCheck): boolean {
+      return c !== check && super.checks(c);
+    }
+  };
+}
 
 const defects: Record<string, new () => SqlRunner> = {
   /** Writes step checkpoints with a lease token no claim returned. */
@@ -65,6 +74,30 @@ const defects: Record<string, new () => SqlRunner> = {
       return out;
     }
   },
+  /**
+   * Not a defect: sends the option members the engine would default anyway, as TypeScript's SDK
+   * does (review 5 S1): a child wait's cancel_on_timeout true, handler version 1 on enqueue and
+   * spawn, and a spawn's queue when it is the caller's. Normalization drops them (rule 6).
+   */
+  'sends-defaults': class extends SqlRunner {
+    readonly #queues = new Map<string, string>();
+    override launch(...args: Parameters<SqlRunner['launch']>): void {
+      this.#queues.set(args[0].task_id, args[0].queue);
+      super.launch(...args);
+    }
+    override enqueue(command: Parameters<SqlRunner['enqueue']>[0]): Promise<void> {
+      return super.enqueue({ ...command, options: { handler_version: 1, ...((command.options ?? {}) as Record<string, unknown>) } });
+    }
+    override call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
+      // The option object's position: after the lease, seq, name, task and payload (spawn), or
+      // after the lease, seq, name, children, mode and timeout (wait_tasks).
+      const add = (at: number, defaults: Record<string, unknown>): unknown[] =>
+        args.map((a, k) => (k === at ? JSON.stringify({ ...defaults, ...(JSON.parse(String(a)) as Record<string, unknown>) }) : a));
+      if (sql.includes('ripresa_v1.wait_tasks(')) return super.call<R>(sql, add(8, { cancel_on_timeout: true }));
+      if (sql.includes('ripresa_v1.spawn(')) return super.call<R>(sql, add(7, { handler_version: 1, queue: this.#queues.get(String(args[0])) }));
+      return super.call<R>(sql, args);
+    }
+  },
   /** Not a defect: reads only a sleep's status, not its wake_at (the review's status-only-sleep, F4). */
   'status-only-sleep': class extends SqlRunner {
     override call<R extends pg.QueryResultRow>(sql: string, args: unknown[]): Promise<R[]> {
@@ -116,12 +149,26 @@ const defects: Record<string, new () => SqlRunner> = {
       };
     }
   },
-  /** Writes one more checkpoint after it was told lease_lost (review F6). */
+  /**
+   * Writes one more checkpoint 1.2 s after it was told its lease was lost (review F6; Astra's
+   * late-write mutant): past TS-4's 1 s grace, so the fence refusing it doesn't excuse it.
+   */
   'stale-checkpoint': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
       if (outcome === 'lease_lost') {
+        await new Promise((r) => setTimeout(r, 1_200));
         await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
           [lease.taskId, lease.epoch, lease.token, 'step', 'illegal-after-loss', '{"ok": 1}']).catch(() => []);
+      }
+      return super.stopped(lease, outcome);
+    }
+  },
+  /** (Control) writes one more checkpoint as soon as it was told its lease was lost: refused by the fence within TS-4's grace. */
+  'racing-checkpoint': class extends SqlRunner {
+    override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
+      if (outcome === 'lease_lost') {
+        await this.call('select status from ripresa_v1.put_checkpoint($1, $2, $3, 99, $4, $5, $6::jsonb)',
+          [lease.taskId, lease.epoch, lease.token, 'step', 'racing-the-loss', '{"ok": 1}']).catch(() => []);
       }
       return super.stopped(lease, outcome);
     }
@@ -248,8 +295,8 @@ const defects: Record<string, new () => SqlRunner> = {
   },
   /** The review's decode-unsafe-number exactly as it wrote it: each claimed payload goes through JSON.parse and JSON.stringify. */
   'decode-unsafe-payload': class extends SqlRunner {
-    override launch(row: Parameters<SqlRunner['launch']>[0], giveBack?: boolean): void {
-      super.launch({ ...row, payload: JSON.stringify(JSON.parse(row.payload)) }, giveBack);
+    override launch(row: Parameters<SqlRunner['launch']>[0], why?: 'late' | 'stopping'): void {
+      super.launch({ ...row, payload: JSON.stringify(JSON.parse(row.payload)) }, why);
     }
   },
   /** Makes a caller's producer call on a connection of its own, outside the caller's transaction (review F12). */
@@ -405,10 +452,46 @@ const defects: Record<string, new () => SqlRunner> = {
       return Promise.resolve();
     }
   },
+  /** Replays a recorded timeout for a receive or child wait that has none (rule 3). */
+  'no-wait-timeout-check': skipping('timeout'),
+  /** Replays a child wait recorded for another mode (rule 3). */
+  'no-wait-mode-check': skipping('mode'),
+  /** Replays an all-wait recorded for another number of children (rule 3). */
+  'no-wait-count-check': skipping('count'),
+  /** Replays a first-wait whose winner is beyond the children passed (rule 3). */
+  'no-wait-index-check': skipping('index'),
+  /** Replays a child wait whose rows name other children at their positions (rule 3). */
+  'no-wait-child-check': skipping('child'),
+  /** Presents whatever rows wait_results returns (rule 7). */
+  'no-wait-rows-check': skipping('rows'),
   /** Leaves running tasks claimed on shutdown instead of releasing them. */
   'no-release': class extends SqlRunner {
     override async stopped(lease: Lease, outcome: HandlerOutcome): Promise<HandlerOutcome> {
       return outcome === 'released' ? 'released' : super.stopped(lease, outcome);
+    }
+  },
+  // Round 10, item 4: one per new scenario.
+  /** Gives a claim whose reply came late back (release), as the reference runner did until round 10, instead of letting its lease run out (item 5). */
+  'release-late-claim': class extends SqlRunner {
+    override launch(row: Parameters<SqlRunner['launch']>[0], why?: 'late' | 'stopping'): void {
+      super.launch(row, why === 'late' ? 'stopping' : why);
+    }
+  },
+  /** Never ends its process for a step body that ignores its abort past the lease deadline (item 8). */
+  'no-stuck-exit': class extends SqlRunner {
+    override exitStuck(): void {}
+  },
+  /** Aborts the steps its handler didn't await once the handler settles, but completes without waiting for them (items 8 and 9). */
+  'complete-beside-escaped': class extends SqlRunner {
+    override async settleEscaped(lease: Lease, stop: boolean): Promise<void> {
+      const escaped = this.running.get(lease.taskId)?.escaped;
+      if (stop && escaped !== undefined && !escaped.abort.signal.aborted) escaped.abort.abort(new Error('the handler settled'));
+    }
+  },
+  /** Goes on numbering durable calls after its handler cancelled one (item 19(c)). */
+  'seq-after-handler-cancel': class extends SqlRunner {
+    override handlerCancelled(): undefined {
+      return undefined;
     }
   },
 };

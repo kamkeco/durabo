@@ -8,11 +8,13 @@ import { type CommandSpec, checkArgs, commandDoc, commandHelp, helpDoc, overview
 import { doctor } from './commands/doctor.ts';
 import { migrateCommand } from './commands/migrate.ts';
 import { queues, status, version, workers } from './commands/overview.ts';
+import { queuesPause, queuesResume, queuesSet } from './commands/queues.ts';
 import { schedulesList, schedulesListAlias, schedulesPause, schedulesPreview, schedulesResume, schedulesShow } from './commands/schedules.ts';
-import { tasksCancel, tasksList, tasksResume, tasksShow } from './commands/tasks.ts';
+import { tasksCancel, tasksFind, tasksList, tasksRerun, tasksResume, tasksShow } from './commands/tasks.ts';
 import { Ctx } from './context.ts';
 import { redact } from './db.ts';
-import { type CliError, EXIT, toCliError, usage } from './errors.ts';
+import { CliError, EXIT, toCliError, usage } from './errors.ts';
+import { CONFIRM_MS, stopMessage } from './stop.ts';
 import { captureProcessWarnings, takeWarnings } from './warnings.ts';
 
 captureProcessWarnings();
@@ -27,7 +29,7 @@ const help: CommandSpec<Ctx> = {
 };
 
 export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
-  doctor, status, queues, workers, tasksList, tasksShow, tasksCancel, tasksResume,
+  doctor, status, queues, queuesPause, queuesResume, queuesSet, workers, tasksList, tasksShow, tasksFind, tasksCancel, tasksResume, tasksRerun,
   schedulesList, schedulesListAlias, schedulesShow, schedulesPause, schedulesResume, schedulesPreview,
   migrateCommand, version, help,
 ];
@@ -35,10 +37,15 @@ export const COMMANDS: ReadonlyArray<CommandSpec<Ctx>> = [
 const EXITS = [
   'exit status: 0 ok · 1 doctor found a problem · 2 usage · 3 connection · 4 no or incompatible engine ·',
   '             5 permission denied · 6 not found (migrate: the migration lock is held) ·',
-  '             7 refused in the current state (migrate: a step failed) · 70 internal error',
+  '             7 refused in the current state (migrate: a step failed) · 70 internal error ·',
+  '             130 SIGINT · 143 SIGTERM (the command\'s sessions stopped first; the message says what was confirmed)',
 ].join('\n');
 
 let json = process.argv.includes('--json');
+/** The command running, whose sessions a signal closes. */
+let running: Ctx | undefined;
+/** A signal came: the handler below reports and exits, nothing else does. */
+let stopping = false;
 
 /** The warnings not yet printed: a `ripresa: warning:` line each, or the "warnings" of stderr's JSON object. */
 function pendingWarnings(): { lines: string; list: string[] } {
@@ -98,6 +105,7 @@ async function main(argv: readonly string[]): Promise<number> {
   if (invocation.help) return showCommand(command);
   checkArgs(command, args);
   const ctx = new Ctx(invocation, args);
+  running = ctx;
   try {
     return (await command.run(ctx)) ?? EXIT.ok;
   } finally {
@@ -106,6 +114,7 @@ async function main(argv: readonly string[]): Promise<number> {
 }
 
 function fail(err: unknown, done?: () => void): void {
+  if (stopping) return;
   const e = toCliError(err);
   process.exitCode = e.exit;
   report(e, done);
@@ -118,10 +127,35 @@ const failNow = (err: unknown): void => {
 };
 process.on('uncaughtException', failNow);
 process.on('unhandledRejection', failNow);
-process.on('SIGINT', () => {
-  process.exitCode = EXIT.interrupted;
-  process.exit();
-});
+/**
+ * SIGINT and SIGTERM: every session the command opened is stopped and its end confirmed first
+ * (stop.ts: a statement in flight canceled, its session ended if it hasn't stopped within 1 s,
+ * ROLLBACK, migrate_unlock() on a migration's, the close, and each pid gone from pg_stat_activity
+ * within 5 s), then the CLI says what it confirmed and exits 130 or 143, so a migration's lock is
+ * free when it exits (contract, "The loop"; STATUS, "A migration client exits only once its
+ * server session has ended"). A second signal exits at once.
+ */
+function interrupt(signal: 'SIGINT' | 'SIGTERM'): void {
+  const started = performance.now();
+  const exit = signal === 'SIGINT' ? EXIT.interrupted : EXIT.terminated;
+  const kind = signal === 'SIGINT' ? 'interrupted' : 'terminated';
+  if (stopping) process.exit(exit);
+  stopping = true;
+  process.exitCode = exit;
+  // A backstop past the stop's own bound: says so, and exits.
+  setTimeout(() => {
+    setTimeout(() => process.exit(exit), 500).unref();
+    report(new CliError(kind, `${signal === 'SIGINT' ? 'interrupted' : 'stopped'} by ${signal}: the command's sessions couldn't be stopped and their end confirmed in time`,
+      'check pg_stat_activity for the command\'s sessions (application ripresa-cli or ripresa-migrate) before running it again'), () => process.exit(exit));
+  }, CONFIRM_MS + 2_000).unref();
+  const stopped = running === undefined ? Promise.resolve({ sessions: [] }) : running.stop(started);
+  void stopped.then((done) => {
+    const { message, fix } = stopMessage(signal, done);
+    report(new CliError(kind, message, fix), () => process.exit(exit));
+  });
+}
+process.on('SIGINT', () => interrupt('SIGINT'));
+process.on('SIGTERM', () => interrupt('SIGTERM'));
 // `ripresa tasks list | head` closes stdout early: stop quietly.
 process.stdout.on('error', (err: NodeJS.ErrnoException) => {
   if (err.code === 'EPIPE') process.exit(process.exitCode ?? 0);
@@ -130,6 +164,7 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
 
 main(process.argv.slice(2)).then(
   (code) => {
+    if (stopping) return;
     reportWarnings();
     process.exitCode = code;
     // Every connection is closed by now; this only bounds a stuck socket's teardown.

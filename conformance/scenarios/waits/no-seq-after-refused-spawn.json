@@ -1,0 +1,36 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "waits/no-seq-after-refused-spawn",
+  "title": "after the engine refuses a spawn at its bound, the attempt takes no further seq: a later step fails at once without running, and the handler still returns",
+  "description": "Section 6 item 19 (b) and E06's SDK rule 9: the refused spawn took seq 1 and left no record there, so every later durable call of the attempt fails at once with the SDK's error and runs nothing. The handler catches the step's failure and returns; finished, the parent has its open child cancelled (T10).",
+  "guarantees": ["T10"],
+  "queues": { "q": { "max_task_children": 1 } },
+  "handlers": {
+    "parent": [
+      { "op": "spawn", "name": "c1", "task": "leaf", "payload": null, "options": { "delay_ms": 3600000 } },
+      { "op": "spawn", "name": "c2", "task": "leaf", "payload": null, "options": { "delay_ms": 3600000 }, "rejected": "task_bound", "bound": "children" },
+      { "op": "step", "name": "after", "returns": "unreached", "caught": true },
+      { "op": "complete", "result": "returned after the refusal" }
+    ],
+    "leaf": [{ "op": "complete", "result": "unreached" }]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "parent", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1/c1", "state": "cancelled" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "result": "returned after the refusal",
+      "effects": { "after": 0 },
+      "checkpoints": [{ "seq": 0, "kind": "spawn", "name": "c1", "value": { "task_id": "t1/c1", "created": true } }]
+    },
+    "t1/c1": { "state": "cancelled" }
+  }
+}
