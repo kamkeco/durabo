@@ -619,10 +619,11 @@ import pytest
 from ripresa import testing
 from myproject.tasks import app, place_order
 
+
 @pytest.mark.asyncio
 async def test_an_order_ships_a_day_later(ripresa_app, ripresa_worker):
     ref = await place_order.enqueue({"id": "A1"})
-    await ripresa_worker.drain(auto_advance=True)       # a day of ctx.sleep in milliseconds
+    await ripresa_worker.drain(auto_advance=True)  # a day of ctx.sleep in milliseconds
     await ripresa_worker.until(ref, "succeeded")
     await testing.assert_once(ripresa_app, ref, "charge")
 ```
