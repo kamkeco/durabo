@@ -166,18 +166,25 @@ end $$;
 
 -- Folds the outstanding-count rows of queues with several into one, taking only rows it can lock
 -- at once: up to 100 queues a call, from where the last call stopped, and up to 1,000 rows a queue
--- (a producer under REPEATABLE READ or SERIALIZABLE adds a row a call: flow_count_add). Returns the
--- rows removed.
-create function ripresa.flow_fold_counts() returns int
+-- (a producer under REPEATABLE READ or SERIALIZABLE adds a row a call: flow_count_add). A queue
+-- whose batch was full may have more (review S1 of slice 4: producers can add rows faster than one
+-- batch a tick): the next call starts at the first such queue, and o_more makes tick due again now
+-- (rule e), so the fold keeps up with the producers and the rows admission sums stay about one
+-- batch a queue. Returns the rows removed.
+create function ripresa.flow_fold_counts(out o_folded int, out o_more boolean)
 language plpgsql
 as $$
 declare
   v_queue text := (select s.fold_after from ripresa.flow_sweep as s where s.one);
+  v_prev text;
+  v_resume text;
   v_rows tid[];
   v_sum bigint;
-  v_folded int := 0;
 begin
+  o_folded := 0;
+  o_more := false;
   for i in 1 .. 100 loop
+    v_prev := v_queue;
     select c.queue into v_queue from ripresa.flow_counts as c where c.queue > v_queue
     order by c.queue limit 1;
     if not found then
@@ -191,13 +198,17 @@ begin
       if cardinality(v_rows) > 1 then
         update ripresa.flow_counts as c set n = v_sum where c.ctid = v_rows[1];
         delete from ripresa.flow_counts as c where c.ctid = any (v_rows[2:]);
-        v_folded := v_folded + cardinality(v_rows) - 1;
+        o_folded := o_folded + cardinality(v_rows) - 1;
+      end if;
+      if cardinality(v_rows) >= 1000 and not o_more then
+        o_more := true;
+        v_resume := v_prev;
       end if;
     end if;
   end loop;
+  v_queue := coalesce(v_resume, v_queue);
   -- Written only when it moved, so an idle tick writes nothing here.
   update ripresa.flow_sweep as s set fold_after = v_queue where s.one and s.fold_after <> v_queue;
-  return v_folded;
 end $$;
 
 -- Every statement probes by id or an index head, on generic plans (contract section 8, rule g).
@@ -218,6 +229,7 @@ declare
   v_done boolean := false;
   v_swept int;
   v_count record;
+  v_fold record;
   v_visits int := 0;
   v_paid int;
   v_active boolean;
@@ -319,9 +331,11 @@ begin
   update ripresa.flow_sweep as s set after_key = v_after where s.one and s.after_key <> v_after;
   v_swept := ripresa.flow_sweep_removed(500);
   select * into v_count from ripresa.flow_establish_run();
-  -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks.
-  v_run.more := v_run.more or v_count.o_more;
+  select * into v_fold from ripresa.flow_fold_counts();
+  -- A pass left makes tick due again now, so the count reaches the backlog over the next ticks; a
+  -- queue with count rows beyond a batch too, so the fold catches up with its producers.
+  v_run.more := v_run.more or v_count.o_more or v_fold.o_more;
   return ripresa.tick_report(v_run, ripresa.tick_deferred_next(40),
     jsonb_build_object('paid', v_paid, 'swept', v_swept, 'counted', v_count.o_counted,
-                       'established', v_count.o_established, 'counts_folded', ripresa.flow_fold_counts()));
+                       'established', v_count.o_established, 'counts_folded', v_fold.o_folded));
 end $$;
