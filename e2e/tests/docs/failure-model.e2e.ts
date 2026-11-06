@@ -8,6 +8,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 
 import { REPO_ROOT } from '../../fixtures/db.ts';
 import { expect, test } from '../../fixtures/index.ts';
+import { Engine } from '../engine/helpers.ts';
 import { PAGES_DIR, sitePages } from './support.ts';
 
 const TESTS = join(REPO_ROOT, 'e2e', 'tests');
@@ -106,5 +107,46 @@ test.describe('docs: the failure model', () => {
       'site/docs/failure-model.md:2: e2e/tests/engine/fencing.e2e.ts has no test titled "a title nobody wrote"',
       "site/docs/failure-model.md:3: e2e/tests/engine/no-such-file.e2e.ts doesn't exist",
     ]);
+  });
+
+  // Review B4: the page promised that the first maintenance pass after a lease expires reaps the task.
+  // The specification promises it to the first pass that can lock the task's row (failure-model.md,
+  // "Lost leases"): a pass skips a locked row, so a long, finite transaction delays the recovery.
+  test('G3 promises recovery on the first pass that can lock the task, under the progress conditions', () => {
+    const page = readFileSync(join(PAGES_DIR, 'failure-model.md'), 'utf8');
+    const flat = (s: string): string => s.replace(/\s+/g, ' ');
+    const g3 = flat(page.split(/^### /m).find((s) => s.startsWith('G3 ')) ?? '');
+    expect(g3).toContain('the first maintenance pass after its lease expires that can lock the task');
+    expect(g3).toContain('A pass that finds the task\'s row locked skips it');
+    expect(g3).not.toMatch(/first maintenance pass after its lease expires, and/);
+    expect(g3).toContain('[an expired lease on a locked task is skipped by every pass while the lock is held, and reaped by the first pass that can lock it](../../e2e/tests/docs/failure-model.e2e.ts)');
+    // A6, the specification's progress conditions, are among the page's assumptions.
+    const assumptions = flat(page.slice(page.indexOf('## What Ripresa assumes'), page.indexOf('## The guarantees')));
+    expect(assumptions).toContain('a transaction that holds a task\'s row lock ends eventually');
+    expect(assumptions).toContain('after finitely many sleeps, waits, releases and renewals, unless it\'s cancelled');
+  });
+
+  test('an expired lease on a locked task is skipped by every pass while the lock is held, and reaped by the first pass that can lock it', async ({ db }) => {
+    const e = await Engine.open(db);
+    const id = await e.enqueue('q', 'job', {}, { retry: { kind: 'fixed', delay_ms: 0 } });
+    await e.claimOne('q', { leaseMs: 1000 });
+    const holder = await db.session();
+    await holder.query('begin');
+    await holder.query('select id from ripresa.tasks where id = $1 for update', [id]);
+    try {
+      // The lease is long expired, and pass after pass skips the task: the lock delays the recovery
+      // for as long as it's held, though every assumption holds.
+      await e.advance(1001);
+      for (let pass = 0; pass < 5; pass += 1) {
+        await e.tick();
+        expect((await e.task(id)).state, `pass ${pass + 1} with the row locked`).toBe('running');
+        await e.advance(60_000);
+      }
+    } finally {
+      await holder.query('rollback');
+    }
+    // The first pass that can lock the row reaps it.
+    await e.tick();
+    expect((await e.task(id)).state).toBe('ready');
   });
 });

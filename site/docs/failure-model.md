@@ -22,12 +22,20 @@ The guarantees hold while these do; the sections below say what breaks when one 
 
 - **PostgreSQL is durable:** `fsync = on` and `synchronous_commit = on`, with synchronous standbys
   if you fail over. An acknowledged commit survives a crash.
+- **PostgreSQL behaves as documented:** transactions are atomic and row locks exclusive, at READ
+  COMMITTED.
 - **The database server's clock moves forward at roughly real rate.** Every time Ripresa uses is the
   database's: run times, sleeps, leases. Workers' clocks don't matter.
-- **Workers follow the SDK's rules:** they renew leases every third of the lease and abort a handler
-  whose lease hasn't been renewed for two thirds of it. The SDKs do this for you.
-- **Some worker keeps running** (it claims work and runs the engine's maintenance, `tick`), and a
-  handler given enough time returns.
+- **Workers follow the SDK's rules:** they renew leases every third of the lease, abort a handler
+  whose lease hasn't been renewed for two thirds of it, and keep their database timeouts below a
+  third of it. The SDKs do this for you.
+- **Some worker keeps running** (it claims work and runs the engine's maintenance, `tick`).
+- **Things that hold a task end:** a transaction that holds a task's row lock ends eventually (a
+  dead session's is rolled back), so maintenance, which skips a locked row rather than wait for it,
+  eventually finds the row free; a handler given a live lease long enough returns, after finitely
+  many sleeps, waits, releases and renewals, unless it's cancelled; and failures are bounded by the
+  task's budget. A handler that sleeps or renews for ever keeps its task alive for ever, and only
+  cancelling the task ends it.
 
 ## The guarantees
 
@@ -54,18 +62,22 @@ that rolls back never becomes a task, and leaves its idempotency key free.
 
 ### G3 · Progress: every task finishes, or parks where you can see it
 
-A task a dead worker held is reaped by the first maintenance pass after its lease expires, and
-retried. A task finishes, or ends up where an operator sees it: quarantined with its reason, or in
-a wait with no deadline that nothing resolves. One bad row never blocks another: maintenance
-quarantines it and carries on.
+A task a dead worker held is reaped by the first maintenance pass after its lease expires that can
+lock the task, and retried. A pass that finds the task's row locked skips it and comes back later,
+so a transaction that holds the row (a call stuck behind a lock, a long transaction of your own)
+delays the recovery for as long as it holds it. While the assumptions above hold, a task finishes,
+or ends up where an operator sees it: quarantined with its reason, or in a wait with no deadline
+that nothing resolves. One bad row never blocks another: maintenance quarantines it and carries on.
 
 - [with a ticker calling tick every second, each expired lease is reaped by the first tick after it expires](../../e2e/tests/maintenance/recovery.e2e.ts)
+- [an expired lease on a locked task is skipped by every pass while the lock is held, and reaped by the first pass that can lock it](../../e2e/tests/docs/failure-model.e2e.ts)
 - [a row that makes promotion fail is quarantined while every other due row is promoted](../../e2e/tests/engine/tick.e2e.ts)
 - [a lease holder that renews but never acknowledges a cancellation is cancelled one lease after the request](../../e2e/tests/maintenance/recovery.e2e.ts)
 - [followed literally, a SIGKILLed worker's workflow finishes on another worker with each effect once](../../e2e/tests/docs/quickstart.e2e.ts)
 
-Measured: a worker killed with `SIGKILL` in the middle of a step has its task resumed by another
-worker from the last checkpoint within the lease plus 1.5 seconds.
+Measured, with nothing else holding the task's row: a worker killed with `SIGKILL` in the middle of
+a step has its task resumed by another worker from the last checkpoint within the lease plus 1.5
+seconds.
 
 ### G4 · Timing: nothing runs before its time, by the database's clock
 
@@ -81,7 +93,8 @@ time, even when the task is resumed early. Leases expire on the same clock.
 A wait (for a message, for children, with a timeout) is resolved at most once, and its outcome
 (`value`, `timeout` or `cancelled`) is recorded in the transaction that resolves it. A message is
 received by one wait only. A wait is resolved only once something resolves it: its deadline passes
-and maintenance runs, a matching message is sent, its children finish, or its task is cancelled.
+and a maintenance pass that can lock the task runs, a matching message is sent, its children
+finish, or its task is cancelled. A wait with no deadline that nothing satisfies stays open.
 
 - [1,000 waiters, sends from 8 sessions, many before the wait registers: each gets its own message](../../e2e/tests/waits/races.e2e.ts)
 - [messages queue in send order per task and topic, and each receive takes the oldest](../../e2e/tests/waits/mailbox.e2e.ts)
@@ -100,7 +113,8 @@ released (a graceful shutdown) cost nothing.
 ### G7 · Limits: concurrency slots are never over-allocated or leaked
 
 A flow-control limit never has more tasks running than it allows, and a slot comes back however
-its attempt ends, a crash included.
+its attempt ends: at once when the attempt ends by a call, and for a crash, when maintenance reaps
+the lost lease (G3).
 
 - [a key runs at most its limit of tasks at once; the rest are held, and each freed slot admits one](../../e2e/tests/flow/limits.e2e.ts)
 - [a slot is freed however the attempt ends: complete, fail, release, cancellation, sleep, a lost lease](../../e2e/tests/flow/limits.e2e.ts)
@@ -110,7 +124,8 @@ its attempt ends, a crash included.
 
 A committed task is handed to handlers, and retried, until it finishes or its budget runs out.
 Recorded results are written once; side effects are at least once. That isn't a promise that each
-attempt runs your handler: a claim whose reply is lost uses an attempt without running anything.
+attempt runs your handler: a claim whose reply is lost uses an attempt without running anything, so
+a budget can run out before any handler ran.
 
 - [seeded: whatever the engine accepts, claims, transitions and tick process](../../e2e/tests/engine/generative.e2e.ts)
 - [each call that ends an attempt answers a repeat with its original response, and changes nothing](../../e2e/tests/engine/replies.e2e.ts)
