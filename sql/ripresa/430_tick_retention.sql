@@ -5,7 +5,8 @@
 -- the profile saturates, never passes: such a task stays. Their idempotency key stays reserved for
 -- one more retention period, the one fixed into the task (expire_at - finished_at), from its
 -- deletion, stored when the task goes, so a later change of the queue's retention doesn't move it
--- either. Then reservations that have run out are dropped. 405_tick_promote.sql is the template;
+-- either. Then reservations that have run out are dropped, and so are worker registrations not
+-- seen for retention_worker_ms() (a week). 405_tick_promote.sql is the template;
 -- retention differs in three ways:
 -- - The sweep reads tasks_expire (400_tick.sql) in expiry order, every queue at once, from a cursor
 --   past what it deleted or set aside, and resumes where the previous tick's budget stopped it. One
@@ -35,6 +36,22 @@ as $$ select false $$;
 create function ripresa.retention_recheck_ms() returns int
 language sql immutable
 as $$ select 60000 $$;
+
+-- How long a worker registration (ripresa.workers) stays after its worker was last seen: a week.
+-- Workers heartbeat every 5 s, so only an exited process's registration gets that old; a worker
+-- that comes back registers again (heartbeat_worker registers an unknown worker).
+create function ripresa.retention_worker_ms() returns int
+language sql immutable
+as $$ select 604800000 $$;
+
+-- When the oldest registration falls due for deletion: one probe of workers_seen
+-- (935_reads_fleet.sql), whose first entry is the oldest last_seen_at.
+create function ripresa.retention_workers_next() returns timestamptz
+language sql stable
+as $$
+  select ripresa.add_ms_saturating(w.last_seen_at, ripresa.retention_worker_ms())
+  from ripresa.workers as w order by w.last_seen_at, w.id limit 1
+$$;
 
 -- Whether retention has begun deleting the task's history and left the task row for a later batch
 -- (contract section 8, "Retention"): written once, by retention_rows in the transaction that
@@ -282,8 +299,8 @@ begin
 end $$;
 
 -- When retention's next item falls due, for a skipped job: the first expiry past the cursor (from
--- the start once the cursor is due to restart) and the cursor's restart, the deferred rows, and the
--- oldest reservation.
+-- the start once the cursor is due to restart) and the cursor's restart, the deferred rows, the
+-- oldest reservation and the oldest worker registration.
 create function ripresa.retention_next_due(p_now timestamptz) returns timestamptz
 language plpgsql stable
 as $$
@@ -305,7 +322,8 @@ begin
     v_first,
     ripresa.tick_deferred_next(4),
     (select k.expires_at from ripresa.idempotency_keys as k
-     where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1));
+     where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1),
+    ripresa.retention_workers_next());
 end $$;
 
 create function ripresa.tick_retention(p_now timestamptz, p_budget_end timestamptz, p_subxacts int)
@@ -331,6 +349,7 @@ declare
   v_moved boolean := false;
   v_next timestamptz;
   v_keys int := 0;
+  v_workers int := 0;
 begin
   if not ripresa.tick_lock(4) then
     return ripresa.tick_skipped(ripresa.retention_next_due(p_now));
@@ -453,12 +472,30 @@ begin
     v_run.more := true;
   end if;
 
+  -- Worker registrations not seen for retention_worker_ms(), at most one batch a call (rule f), the
+  -- oldest first by workers_seen and taken without waiting, then deleted by key (rule g) only while
+  -- the row, as its lock returns it, is still that old: a heartbeat that committed since the read
+  -- moved last_seen_at, and one that waits on the lock finds the row gone and registers again.
+  delete from ripresa.workers as w
+  where w.id = any (array(
+      select w2.id from ripresa.workers as w2
+      where w2.last_seen_at < ripresa.add_ms_saturating(p_now, -ripresa.retention_worker_ms())
+      order by w2.last_seen_at, w2.id
+      limit 500
+      for update skip locked))
+    and w.last_seen_at < ripresa.add_ms_saturating(p_now, -ripresa.retention_worker_ms());
+  get diagnostics v_workers = row_count;
+  if v_workers = 500 then
+    v_run.more := true;
+  end if;
+
   -- The deferred rows are always folded: retention defers rows no counter records (history left,
   -- kept tasks), so the counters can't tell whether there are any (R1).
   return ripresa.tick_report(v_run,
     least(v_next, ripresa.tick_deferred_next(4),
       (select k.expires_at from ripresa.idempotency_keys as k
-       where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1)),
-    jsonb_build_object('keys_expired', v_keys,
+       where k.expires_at is not null order by k.expires_at, k.queue, k.key limit 1),
+      ripresa.retention_workers_next()),
+    jsonb_build_object('keys_expired', v_keys, 'workers_deleted', v_workers,
       'reservation_locked', coalesce((v_run.extra ->> 'reservation_locked')::int, 0)));
 end $$;
