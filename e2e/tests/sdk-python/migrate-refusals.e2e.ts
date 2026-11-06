@@ -55,8 +55,8 @@ test.describe("python sdk: migrate()'s advice for the engine's refusals (E17)", 
     await withRoles(db, ['granted', 'grantee'], async ({ granted, grantee }) => {
       const out = await refused(db, python, [tx(`grant ${quoteIdent(granted!)} to ${quoteIdent(grantee!)}`)]);
       expect(out).toMatchObject({ sqlstate: '42501', version: 2, step: 1 });
-      // Main's text names memberships; E17's machinery round 7 widens it to the cluster's roles and the rest.
-      expect(out.message).toMatch(/^migration 2 step 1 \(tx, run\): 42501: migration: a migration step changed (role memberships|the cluster's roles)/);
+      // E17's machinery round 7's text: a report's check over the cluster-wide catalogs.
+      expect(out.message).toMatch(/^migration 2 step 1 \(tx, run\): 42501: migration: a migration step changed the cluster's roles, role settings, tablespaces, parameter privileges or databases, which belong to the operator, so nothing of the step commits/);
       expect(out.message).toContain('; role memberships, like the cluster\'s roles, role settings, tablespaces, parameter privileges and databases, belong to the operator, and a release never changes them: take the GRANT or REVOKE of a role');
       expect(await db.one('select pg_has_role($1, $2, $3) as member', [grantee, granted, 'MEMBER'])).toEqual({ member: false });
       expect(await firstStepDone(db)).toBe(false);
@@ -103,32 +103,10 @@ test.describe("python sdk: migrate()'s advice for the engine's refusals (E17)", 
     expect(await db.query('select version from ripresa.migrations order by version')).toEqual([{ version: 1 }]);
   });
 
-  // E17's machinery round 7 refuses every migrate_* call at REPEATABLE READ and SERIALIZABLE with
-  // 25000. Until it is in main, migrate_next gets that refusal here in front of it, with its text.
+  // E17's machinery round 7 (fb06773, ripresa.migration_level_check) refuses every migrate_* call at
+  // REPEATABLE READ and SERIALIZABLE with 25000: here the engine's own refusal, once a step has set
+  // the session's default level.
   test('a migrate_* call at REPEATABLE READ (25000, after a step set the session\'s level) says the loop must run at READ COMMITTED', { timeout: 120_000 }, async ({ db, python }) => {
-    const probe = await db.session();
-    let engineRefuses = false;
-    try {
-      await probe.query('begin isolation level repeatable read');
-      await probe.query('select * from ripresa.migrate_next()').catch((e: unknown) => {
-        engineRefuses = (e as { code?: string }).code === '25000';
-      });
-    } finally {
-      await probe.query('rollback').catch(() => {});
-      await probe.end();
-    }
-    if (!engineRefuses) {
-      await db.query('alter function ripresa.migrate_next() rename to migrate_next_before_r7');
-      await db.query(`create function ripresa.migrate_next()
-        returns table (version int, step int, kind text, phase text, statement text, lock_timeout_ms int, statement_timeout_ms int)
-        language plpgsql volatile set search_path = pg_catalog, pg_temp as $$
-        begin
-          if current_setting('transaction_isolation') in ('repeatable read', 'serializable') then
-            raise exception using errcode = '25000', message = format('migrations: migrate_next: Ripresa''s migration loop runs at READ COMMITTED, not %s', upper(current_setting('transaction_isolation')));
-          end if;
-          return query select * from ripresa.migrate_next_before_r7();
-        end $$`);
-    }
     const out = await refused(db, python, [tx("set default_transaction_isolation = 'repeatable read'")]);
     expect(out).toMatchObject({ sqlstate: '25000', call: 'migrate_next' });
     expect(out.message).toContain("migrate_next: 25000: migrations: migrate_next: Ripresa's migration loop runs at READ COMMITTED, not REPEATABLE READ");
