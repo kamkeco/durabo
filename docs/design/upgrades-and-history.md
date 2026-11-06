@@ -681,6 +681,65 @@ There is no default partition: it would forbid `DETACH ... CONCURRENTLY`. A plai
 attached partition inside `tick` stays rejected: ACCESS EXCLUSIVE on the parent until the caller
 commits, a convoy for every generic plan.
 
+### Retention per queue inside a bucket: the row-delete cursor
+
+Round 3 (Astra's B3). Partition drops stay the path for every bucket that has wholly expired. A
+bucket also holds tasks of queues whose retention is much shorter than the longest one, which
+would wait for the bucket's end; those are deleted row by row, by a bounded cursor, once due.
+
+- **Which tasks.** The final transition fixes `row_delete` on the finished row: true when its
+  bucket's end lies more than the queue's own width after its `expire_at` (C, "Exact to the queue's
+  own width"). The queue's own width comes from its `retention_ms` and the cap, both known at the
+  transition; nothing else is stored. A keep-move sets it true (the newest bucket ends far past an
+  expired task's `expire_at`) and records the task in the deferrals (below). Only these rows are in
+  the cursor's index, `finished_due (expire_at, id) where row_delete`, a partial index on every
+  partition, so tasks that go with their bucket cost the cursor nothing, not even an index entry.
+- **Two timestamps.** `expire_at` stays the contract's logical expiry. The tables are partitioned
+  by `bucket_at`, which equals `expire_at` unless the transition was routed past a closed bucket
+  (P1, step 3) or a keep-move moved the task, when it is the start of the bucket the task is in.
+  Retention, `purge`, the reservation's countdown and `history_status()` read `expire_at`; only
+  routing reads `bucket_at`.
+- **The pass** (`tick`'s retention job, `430_tick_retention.sql`, READ COMMITTED, rule (g)): read
+  the cursor `(expire_at, id)` from `ripresa.retention_cursor`; probe `finished_due` for the first
+  row past it with `expire_at` at or before the pass's horizon (below); take up to a batch of such
+  rows by key from `unnest()`, each `FOR UPDATE SKIP LOCKED`; for each, ask E06's keep rule (P2's,
+  over both places), then delete its history in both places (the finished history tables and, if
+  `history_pending`, the live ones; job 72 takes the same row lock, so nothing is split) and the
+  row, through the retention guard, within the batch's bound (500 rows and 8 MiB, P3's); set the
+  task's reservation to run out one retention period after the deletion, as 0.1's contract has it;
+  advance the cursor past what it deleted or set aside. A task kept, locked, or whose history
+  doesn't fit goes into `ripresa.retention_deferred (task_id, recheck_at)` with its recheck time
+  (kept: a minute, doubling to an hour, as 0.1's job; locked: a second; history left: now), and the
+  pass first takes due deferrals, oldest first, within the same bound.
+- **The horizon.** A final transition fixes `expire_at` from its transaction's start (`now()`, or
+  `tick`'s `v_now`), and can commit later. So the cursor never passes the start of the oldest
+  open transaction of the database (`pg_stat_activity.xact_start`, every backend but the job's)
+  nor, while a prepared transaction of the database exists, moves at all: a transition still
+  uncommitted then has its `expire_at` at or after the cursor and is found by a later pass.
+  Conservative, as the barriers are (P2): a long transaction holds back early deletion, never
+  correctness. The horizon is read only when the probe found something due, so a pass with
+  nothing to do never reads `pg_stat_activity`. 0.1's sweep instead restarts from the start every
+  minute, which walks every dead entry behind the cursor until vacuum; this cursor never restarts.
+- **Idle cost, measured** (`/tmp/e17d3/e17d3_cursor.py`: 10,000,000 finished tasks in 7
+  partitions of 23 days, 10% of them `row_delete`, PostgreSQL 17.11 on :55440, load average 18
+  to 25): the cursor's row and the seek past it read 22 buffers (one descent of each partition's
+  partial index and the cursor's row) and the deferrals' probe 1, both before and after 100,000
+  rows were deleted behind the cursor with no VACUUM; the whole pass, as one PL/pgSQL call, took
+  0.044 ms of server time. The same seek without the cursor, from the oldest due row, read 6,074
+  buffers (33.5 ms) over the dead entries. So nothing a pass deleted is read again.
+- **What it costs.** Each row-deleted task costs what L1's retention costs per task: a heap and
+  index delete for the task row and every history row (the finished tables' id, `parent_id` and due
+  indexes, the history tables' keys), their WAL (about 14 KB a task in the layouts' model, with
+  one attempt and two checkpoints, full-page images of cold pages dominating), and vacuum of the
+  partitions it deleted from; the prototype's 100,000 narrow rows took 4.4 s. In proportion to
+  the short-retention tasks alone: an install whose queues share one retention deletes nothing
+  row by row, and a 1-day queue of 1M tasks a day beside a 90-day queue deletes about 96% of that
+  queue's tasks this way (the share of a 23-day bucket more than a day past their expiry), about
+  13 GB of WAL a day at the model's 14 KB. A larger cap narrows the global width and the share.
+  The open question below asks whether a queue may opt out.
+- **Without a maintainer** the same cursor serves the fallback: a retiring bucket's rows are
+  emptied as before (emptied marks, B), and the overflow table is read from the same cursor.
+
 ### The Done-when target: nothing to delete under 1 ms with 10M finished tasks
 
 Today's engine ([`engine_retention.py`](../../research/e17/engine_retention.py),
@@ -697,10 +756,13 @@ fresh vacuum.
 
 L2's check reads one row of `ripresa.history_buckets` (the oldest bucket neither emptied nor
 detached: 1 buffer), and once a bucket is sealed, one index probe each for pending moves and keep
-candidates in it. Without a maintainer the fallback's emptied marks and cursor keep it there: a
+candidates in it. The row-delete cursor (above) adds its row, one descent of each partition's
+partial index and one probe of the deferrals: 23 buffers and 0.044 ms of server time measured at
+10M finished tasks, before and after deleting behind the cursor without VACUUM (round 3). Without a maintainer the fallback's emptied marks and cursor keep it there: a
 bucket it emptied is never read again, so no pass walks what it deleted.
-Nothing in it depends on the history's size or the number of queues, so it costs the same at 10M as
-at 2M: microseconds of server time (the 0.35 ms measured is the round trip on a loaded machine).
+Nothing in it depends on the history's size or the number of queues (the cursor's seek grows with
+the partition count, which the cap bounds), so it costs the same at 10M as at 2M: microseconds of
+server time (the 0.35 ms measured is the round trip on a loaded machine).
 What a retention job costs besides is the runner's fixed overhead shared by every job (its
 advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 
@@ -714,7 +776,7 @@ advisory lock and report: a whole idle `tick` reads 41 buffers on `main` today).
 | idempotency reservations | expiry set when the task is deleted | the reservation records its task's bucket at the final transition, moves with it at a keep-move, and lives until that bucket is dropped plus the key's retention | the same mechanism; the drop time is less predictable (the bucket goes when its slowest task allows) |
 | schedule occurrences | ordinary tasks | ordinary tasks; their own retention is a different `expire_at` | ordinary tasks; no retention of their own without classes |
 | flow control's counted tasks | decremented by the final transition | the same, in the transaction that moves the task; resume counts it again | the same |
-| per-queue retention | exact | exact: `expire_at` per task | the longest retention in the bucket: 1M tasks a day kept 1 day beside 1,000 a day kept 90 days keeps 90M rows |
+| per-queue retention | exact | `expire_at` per task; a task goes with its bucket, or, when its bucket ends more than its own queue's width after `expire_at`, by the row-delete cursor (round 3, B3: below), so to within its queue's own width, whatever other queues keep; round 2 called this exact while the global width delayed a 1-day queue's tasks up to 23 days beside a 90-day queue (Astra's B3) | the longest retention in the bucket: 1M tasks a day kept 1 day beside 1,000 a day kept 90 days keeps 90M rows |
 | long-running tasks | nothing | nothing: they live in the active table | moved out of their bucket, once |
 | `tick_bisections` (hot path) | ids the next tick halves | ids that moved since are skipped by the job's locking select | the same |
 
@@ -760,11 +822,12 @@ try, and the lock held until the caller commits).
 ## C. Retention policies per queue
 
 Every policy is a queue option (`put_queue`), fixed into the task when it finishes, and applied by
-dropping partitions (B), never by a scan:
+dropping partitions (B), and for tasks whose bucket would go materially later than their queue's
+own width, by the row-delete cursor (B, "Retention per queue inside a bucket"), never by a scan:
 
 | Option | Default | What it keeps |
 |---|---|---|
-| `retention_ms` (exists) | 7 days | a finished task and its history (attempts, checkpoints, wait results, unreceived messages) at least this long after `finished_at`; they go within one bucket width after |
+| `retention_ms` (exists) | 7 days | a finished task and its history (attempts, checkpoints, wait results, unreceived messages) at least this long after `finished_at`; they go within the queue's own bucket width after (a day, or wider for a retention past four days at the default cap: B), whatever other queues keep |
 | `occurrence_retention_ms` | `retention_ms` | the same, for tasks a schedule enqueued (E10), so a schedule firing every minute doesn't dominate the history |
 | `idempotency_retention_ms` | `retention_ms` | how long a key stays reserved after its task is gone, so a producer retrying late still gets the original task id or nothing new |
 | `unreceived_messages` | `keep` | `keep`: messages never received go with the task; `drop`: deleted at the final transition |
@@ -799,10 +862,19 @@ back what is gone. `put_queue` says so in its audit row. When an operator must r
 history sooner (a privacy request), `purge` (built, `435_purge.sql`) deletes it row by row through
 the guard, from the partitions under L2, the one path that does: it's rare and explicit.
 
-**Exact to one bucket width.** A task goes when its bucket does, so up to one bucket width after
-its `expire_at`, and the width is global: the longest retention and the server's partition cap set
-it (B). A 1-day queue beside a 90-day queue is deleted up to 23 days late on 15 to 17 and 4 days on
-18; L3's per-class widths would be tighter (the review, decision 2).
+**Exact to the queue's own width** (round 3; Astra's B3). The bucket width is global: the longest
+retention and the partition cap set it (B). Round 2 let a task go only with its bucket, so a 1-day
+queue beside a 90-day queue was deleted up to 23 days late at the default cap: a policy delay, not
+maintenance lag. Now a task whose bucket ends more than its queue's own width after its
+`expire_at` is deleted row by row by the cursor once `expire_at` passes (B, "Retention per queue
+inside a bucket"), and every other task goes with its bucket, within its queue's own width. A
+queue's own width is the width the cap would give an install whose longest retention were the
+queue's: a day for a retention up to four days at the default cap, two for 7 days, 23 for 90. So
+the 1-day queue's tasks go within a day of their expiry, while the queue's long-retention
+neighbours still go by partition. Late only when the engine can't keep up: a maintainer missing
+or late (B), a kept task (until its keep ends, then within the deferral's hour), a long
+transaction holding the cursor back (B), and a history larger than a batch, which continues
+batch by batch.
 
 Rejected: retention computed when the pass runs, as today, from the queue's current setting. It's
 what makes today's pass visit rows, and what forces a partition to be read before it is dropped.
@@ -1079,9 +1151,11 @@ Variables: per task, its row's place (`active`, `finished(b)`, gone) and its his
   2. under REPEATABLE READ or SERIALIZABLE, read the bucket signal (P2, step 2): `40001` when a
      closing or a retiring committed after the transaction's snapshot;
   3. look T's bucket up in `ripresa.history_buckets`: the bucket holding `expire_at` while it is
-     `open`, else the first open bucket after it, with `expire_at` raised to its start, else the
-     overflow table (only when the clock jumped past every bucket `tick` created ahead); never by
-     the insert's error, and with no exception block;
+     `open`, else the first open bucket after it, with the partition key `bucket_at` raised to its
+     start and the logical `expire_at` kept (B3, round 3), else the overflow table (only when the
+     clock jumped past every bucket `tick` created ahead, or the cap stopped `tick` creating
+     buckets: B); never by the insert's error, and with no exception block; and fix `row_delete`
+     (B, "Retention per queue inside a bucket");
   4. set the transaction-local marker `ripresa.moving` to T's id (S2, round 3: before the move's
      first INSERT, not only its DELETE), insert T into `finished(b)`, and set its reservation's
      bucket to `b` (C);
@@ -1438,8 +1512,11 @@ checked only by a report that changed privileges, and memberships not at all (ro
 - **Decision 3, revised:** `tick` creates partitions ahead and drops detached ones; the owner's
   maintainer only detaches; without it, buckets are emptied row by row with emptied marks and a
   cursor; `history_status()` reports a missing maintainer (F8; B, "Where the drop runs").
-- **Retention fixed when a task finishes** (`expire_at`), built in 0.1's layout; deletion up to one
-  bucket width late under L2; the reservation follows its task's bucket; `purge` for early removal.
+- **Retention fixed when a task finishes** (`expire_at`), built in 0.1's layout; the reservation
+  follows its task's bucket; `purge` for early removal. Under L2, round 2 had deletion up to one
+  global bucket width late; round 3 (Astra's B3, its fix as decided in the brief) keeps partition
+  drops for wholly expired buckets and adds the row-delete cursor for tasks whose bucket would go
+  more than their queue's own width late, so each queue's retention holds to its own width (B, C).
 - **The upgrade CI job** of E, from the beta's first run.
 - **TLA+:** P1 to P3 before the layout merges (now modelled: `specs/TaskMove.tla`,
   `specs/BucketRetire.tla`), P4 with the machinery (built).

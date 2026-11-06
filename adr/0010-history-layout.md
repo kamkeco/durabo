@@ -53,9 +53,13 @@ that goes with its task.
   rows), and moving a history doubles its WAL; a finished task read by id probes every live
   partition, so reads of finished tasks cost about twice L1's CPU, and on 15 to 17 the cap keeps
   their locks in the fast path.
-- Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards,
-  and a task goes up to one bucket width after its expiry; the width is global, so a short
-  retention beside a long one is deleted late (up to 23 days beside a 90-day queue on 15 to 17).
+- Retention policies are fixed when a task finishes: a change applies to tasks finishing afterwards.
+  The bucket width is global, set by the longest retention and the cap, so a task goes with its
+  bucket only when that is within its own queue's width of its expiry; a task whose bucket ends
+  later (a 1-day queue beside a 90-day one) is deleted row by row by a bounded cursor over a
+  partial index once its expiry passes (round 3). Each queue's retention holds to its own width,
+  and those deletes cost WAL, index deletes and vacuum in proportion to such tasks; a pass with
+  nothing due reads 23 buffers at 10M finished tasks and no dead row.
 - Detaching needs owner credentials in a process of the deployment's (the CLI, or a worker given
   them); without it partitions are still created and retention still works, row by row, and the
   status function says so.
