@@ -24,6 +24,7 @@ Table and column names follow the engine core's schema on `main` (`sql/ripresa/0
 | I7 | flow-control slots are never over-allocated, never granted at the limit in force, belong to an attempt, and are freed by the first reaper pass that can lock a dead holder's row, with nothing waiting for `put_queue` (E09) | state + history + liveness | yes (checks 1 to 3) | `FlowSlots!SlotsNeverOverAllocated`, `FlowSlots!NoGrantAtLimit`, `FlowSlots!SlotsOwnedByAttempts`, `FlowSlots!EligibleSlotFreedInPass`, `FlowSlots!ExpiredSlotEventuallyFreed`, `FlowSlots!NoWorkerWaitsOnPutQueue`, `FlowSlots!RemovedLimitCleared` |
 | I8 | every accepted value can be processed by every conforming SDK | state | yes (E06's messages and child records: `I8w`) | none: tested by E14 |
 | I9 | a final task has `expire_at` = `finished_at` + some retention ≥ 0, fixed at its final transition; a task that isn't final has none (E17) | state | yes | none: tested by E17's e2e tests |
+| M1 | every live gauge summed from the metric deltas equals the count of its tasks, per queue, routing key and state (E18) | state | yes (E18 tables) | none: tested by E18's e2e tests and `MetricRounds` (round 1b) |
 | S1–S6 | state predicates of [state-machine §3](state-machine.md#3-states) | state | yes | `LeaseFencing!StatePredicates` |
 
 ## I1 · One live lease, and only the current epoch writes
@@ -607,6 +608,14 @@ SELECT t.id AS task_id, t.state, t.finished_at, x.expire_at
 ```
 
 The retention r itself isn't stored: the check can't tell a wrong one from a queue's earlier setting, only that it isn't negative. E17's e2e tests (`e2e/tests/maintenance/expiry.e2e.ts`) check that every final transition stores its queue's retention at that moment.
+
+## M1 · The live gauges equal the table (E18)
+
+**Statement.** For every queue, routing key (task name and handler version) and live state (`scheduled`, `ready`, `held`, `running`, `waiting`, `quarantined`), the gauge summed from `ripresa.metric_deltas` (what entered the state less what left it, over kinds `move`, `out`, `in` and `repair`) equals the number of tasks of that key in that state, in every snapshot. It holds because every transition writes its delta from a row trigger on `ripresa.tasks`, in the transition's own transaction and subtransaction, from `OLD` and `NEW` alone (contract, "Observability (E18)"); only a write that bypasses the trigger (`session_replication_role = replica`, a disabled trigger, writes by hand to the metric tables) breaks it, which `recount_metrics` repairs (round 1b). Round 1b changes the check to read the published cut plus the unfolded deltas.
+
+**Kind.** State.
+
+**SQL check** (catalog id `M1`; skipped on an engine without the E18 tables): the gauges grouped per key and state, full-joined with the tasks' counts, the rows where they differ. A test that fabricates rows bypassing the trigger opts out of `M1`, saying why.
 
 ## S1–S6 · State predicates
 

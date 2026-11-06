@@ -36,6 +36,11 @@
 //   public       PUBLIC holds no privilege on the schemas or anything in them, types included.
 //                (The owner's default privileges are the deployment's: the install doesn't
 //                change them unless asked to, so they aren't checked.)
+//   provenance   An UPDATE of ripresa.tasks that sets state, at any depth (a CTE's included), also
+//                sets entered_by and entered_at, so the metric trigger reads the whole transition
+//                from OLD and NEW (E18, contract "Observability (E18)"); and only ENDERS end an
+//                attempt (an UPDATE of ripresa.attempts that sets outcome): end_running, and tick's
+//                running job, which takes the outcome and entered_by from one column of its CTE.
 //
 // Usage: node scripts/check-sql.mjs [--url <database url>] [--sql-dir <dir>]
 //   --url      check that database's engine; without it, install the --sql-dir files into a
@@ -59,6 +64,11 @@ const SCHEMAS = ['ripresa', 'ripresa_v1'];
 const SEARCH_PATH = 'search_path=pg_catalog, ripresa, pg_temp';
 /** Schemas whose types and relations engine code may name. */
 const TRUSTED = new Set(['pg_catalog', 'ripresa', 'ripresa_v1']);
+/**
+ * The only functions that end an attempt (the provenance rule): end_running, and tick's running job
+ * (running_rows), which ends attempts set-based with the outcome and entered_by from one CTE column.
+ */
+const ENDERS = new Set(['ripresa.end_running', 'ripresa.running_rows']);
 
 /**
  * The pg_catalog functions and operators engine code may use, each with its reason, read from
@@ -213,9 +223,11 @@ function bare(tree) {
 
 /** Reads one piece of SQL or PL/pgSQL and reports what breaks the rules, as "<rule> <where>: <what>". */
 class Inspector {
-  constructor(where, allow) {
+  /** fn: the function whose body this reads (schema.name), for the writer rule; none for install statements. */
+  constructor(where, allow, fn) {
     this.where = where;
     this.allow = allow;
+    this.fn = fn;
     this.found = [];
   }
 
@@ -253,7 +265,7 @@ class Inspector {
       this.sql(stmt.parameters ?? [], context);
       const fn = writtenFunction(stmt);
       const language = sval((stmt.options ?? []).find((o) => o.DefElem?.defname === 'language')?.DefElem?.arg);
-      const body = new Inspector(this.where, ALLOW[fn.signature]);
+      const body = new Inspector(this.where, ALLOW[fn.signature], name.join('.'));
       inspectBody(body, stmt, language ?? (stmt.sql_body !== undefined ? 'sql' : undefined), fn, `${context}, the body of ${name.join('.')}`);
       this.found.push(...body.found);
       return;
@@ -295,6 +307,7 @@ class Inspector {
       this.report('uninspected', `${context}: ${what}`);
       return;
     }
+    if (kind === 'UpdateStmt') this.transition(body, context);
     if (kind === 'FuncCall') this.call(body, context);
     else if (kind === 'A_Expr') this.operation(body, context);
     else if (kind === 'SubLink' && body?.operName !== undefined) this.operator(body.operName, context);
@@ -380,6 +393,25 @@ class Inspector {
     if (r?.catalogname !== undefined || (r?.schemaname !== undefined && !TRUSTED.has(r.schemaname))) {
       const name = [r.catalogname, r.schemaname, r.relname].filter((n) => n !== undefined).join('.');
       this.report('dynamic-sql', `${context}: relation ${name}, outside pg_catalog and Ripresa's schemas`);
+    }
+  }
+
+  /**
+   * The provenance rule (E18): an UPDATE of ripresa.tasks (named with its schema or not) that sets
+   * state sets entered_by and entered_at too; an UPDATE of ripresa.attempts that sets outcome is in
+   * one of ENDERS.
+   */
+  transition(stmt, context) {
+    const r = stmt?.relation;
+    if (r === undefined || (r.schemaname !== undefined && r.schemaname !== 'ripresa')) return;
+    const set = new Set((stmt.targetList ?? []).map((t) => t?.ResTarget?.name));
+    if (r.relname === 'tasks' && set.has('state')) {
+      const missing = ['entered_by', 'entered_at'].filter((c) => !set.has(c));
+      if (missing.length > 0) {
+        this.report('provenance', `${context}: an UPDATE of ripresa.tasks sets state without ${missing.join(' and ')}: every writer records what made the transition and when, in the same statement (contract, "Observability (E18)")`);
+      }
+    } else if (r.relname === 'attempts' && set.has('outcome') && !ENDERS.has(this.fn)) {
+      this.report('provenance', `${context}: ends an attempt outside ${[...ENDERS].join(' and ')}: an attempt ends only through ripresa.end_running, so its outcome and the task's entered_by can't disagree`);
     }
   }
 
@@ -703,7 +735,7 @@ function inspectBody(ins, create, language, fn, context) {
 
 /** Checks one installed function: its body, and its parameters' defaults. */
 function inspectFunction(fn) {
-  const ins = new Inspector(fn.signature, ALLOW[fn.signature]);
+  const ins = new Inspector(fn.signature, ALLOW[fn.signature], fn.signature.slice(0, fn.signature.indexOf('(')));
   if (fn.kind === 'a' || typeof fn.def !== 'string') {
     ins.report('uninspected', `an aggregate or a function without a definition`);
     return ins.found;

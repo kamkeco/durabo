@@ -472,6 +472,34 @@ export const INVARIANTS: readonly Invariant[] = [
     source: `${spec}#i9--retention-is-fixed-when-a-task-finishes-e17`,
   },
   {
+    // E18 round 1a: the deltas alone (round 1b reads the published cut plus the unfolded deltas).
+    // Skipped on an engine without ripresa.metric_deltas.
+    id: 'M1',
+    title: 'every live gauge summed from the metric deltas equals the count of its tasks, per queue, routing key and state',
+    violations: `
+      WITH d AS (
+        SELECT queue, task, version, to_state AS state, n FROM ripresa.metric_deltas
+         WHERE kind IN ('m', 'i', 'r') AND to_state <> '-'
+        UNION ALL
+        SELECT queue, task, version, from_state, -n FROM ripresa.metric_deltas
+         WHERE kind IN ('m', 'o') AND from_state <> '-'),
+      g AS (
+        SELECT queue, task, version, state, sum(n) AS n FROM d
+         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined')
+         GROUP BY 1, 2, 3, 4),
+      t AS (
+        SELECT queue, task, handler_version AS version, state, count(*) AS n FROM ripresa.tasks
+         WHERE state IN ('scheduled', 'ready', 'held', 'running', 'waiting', 'quarantined')
+         GROUP BY 1, 2, 3, 4)
+      SELECT coalesce(g.queue, t.queue) AS queue, coalesce(g.task, t.task) AS task,
+             coalesce(g.version, t.version) AS version, coalesce(g.state, t.state) AS state,
+             coalesce(g.n, 0) AS gauge, coalesce(t.n, 0) AS tasks
+        FROM g FULL JOIN t ON (g.queue, g.task, g.version, g.state) = (t.queue, t.task, t.version, t.state)
+       WHERE coalesce(g.n, 0) <> coalesce(t.n, 0)`,
+    requires: ['ripresa.metric_deltas', 'ripresa.tasks'],
+    source: `${spec}#m1--the-live-gauges-equal-the-table-e18`,
+  },
+  {
     id: 'S',
     title: 'each task state has its predicate: finish time, lease columns, pending cancellation, error',
     violations: `
