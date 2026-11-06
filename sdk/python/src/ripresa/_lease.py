@@ -86,6 +86,10 @@ _REDELIVER_S = 0.1
 wlog = log.getChild("worker")
 
 
+VIRTUAL_STUCK_GRACE_S = 1.0
+"""On a virtual clock, the real time user code past a limit has to end before it counts as stuck."""
+
+
 def deadline_margin(lease_s: float) -> float:
     """How long before the end of a lease its local deadline falls: 5 % of it, 0.1 s to 1 s."""
     return min(1.0, max(0.1, lease_s / 20))
@@ -201,6 +205,7 @@ class Lease:
         self.suspended_at: float | None = None  # when the attempt suspended (monotonic)
         self.abort_queued = False  # an abort waits for the event loop
         self.stuck_logged = False
+        self.overdue_real: float | None = None  # on a virtual clock: when (real) it was first found overdue
         self._abort_sent = False
         self._redeliver_at = 0.0
         self._lock = threading.Lock()
@@ -607,7 +612,7 @@ class Keeper:
                     self._on_abort(lease)
                 if lease.running > 0 and not lease.final:
                     grace, given_up = _limits(lease)
-                    late = _overdue(lease, now, grace, given_up)
+                    late = self._virtual_grace(lease, _overdue(lease, now, grace, given_up))
                     if late is not None:
                         self._stuck(lease, late)
                     else:
@@ -668,6 +673,18 @@ class Keeper:
                     out = backstop if out is None else min(out, backstop)
         return out
 
+    def _virtual_grace(self, lease: Lease, late: str | None) -> str | None:
+        """``late`` as is with the real clock. On a virtual one a test's jump can pass the abort
+        and the local lease deadline at once, leaving the aborted code no time to end: it is stuck
+        only once still past its limit ``VIRTUAL_STUCK_GRACE_S`` of real time later."""
+        if late is None or not self._clock.virtual:
+            return late
+        first = lease.overdue_real
+        if first is None:
+            lease.overdue_real = time.monotonic()
+            return None
+        return late if time.monotonic() - first >= VIRTUAL_STUCK_GRACE_S else None
+
     def _changed(self, lease: Lease) -> None:
         """``lease.changed()``: what can move the backstop changed. A lease no longer watched is
         watched again when user code of its attempt starts anew (a callback of an attempt that has
@@ -678,7 +695,7 @@ class Keeper:
         if lease.running > 0 and not lease.final:
             with self._lock:
                 self._leases.setdefault((lease.task_id, lease.epoch), lease)
-            late = _overdue(lease, self._clock.now(), *_limits(lease))
+            late = self._virtual_grace(lease, _overdue(lease, self._clock.now(), *_limits(lease)))
             if late is not None:
                 self._stuck(lease, late)  # ends the process, unless stuck_handler='warn'
         self._rearm()
