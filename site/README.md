@@ -72,8 +72,9 @@ attributes render from):
   `data-output="<id>"`, the sample is what sample `<id>` prints, and the test compares them.
 - `data-illustrative="<reason>: <why>"`: not run. The reason is checked, so runnable code can't be
   marked illustrative: `needs-docker` (the commands use Docker or Podman), `placeholder` (the code
-  holds a `<placeholder>` the reader replaces), `excerpt` (every line is in a tested sample of the
-  same page), `fragment` (Python that doesn't compile on its own).
+  holds a `<placeholder>` the reader replaces), `excerpt` (its lines are consecutive lines of a
+  tested sample of the same page, byte for byte, blank lines and trailing spaces included: only the
+  containers' indentation is removed from either), `fragment` (Python that doesn't compile on its own).
 
 `tests/docs/samples.e2e.ts` fails on a sample that's neither, on an id no test runs, and on an
 illustrative reason that doesn't hold.

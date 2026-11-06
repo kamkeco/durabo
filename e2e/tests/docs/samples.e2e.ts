@@ -80,7 +80,7 @@ test.describe('docs: samples', () => {
     expect(problems.join('\n')).toMatch(/probe\.md:13: "needs-docker", but the sample uses neither/);
     expect(problems.join('\n')).toMatch(/probe\.md:16: "placeholder", but the sample holds no <placeholder>/);
     expect(problems.join('\n')).toMatch(/probe\.md:19: "fragment", but the Python compiles/);
-    expect(problems.join('\n')).toMatch(/probe\.md:22: "excerpt", but its lines aren't all in a tested sample/);
+    expect(problems.join('\n')).toMatch(/probe\.md:22: "excerpt", but its lines aren't a run of a tested sample's lines/);
     expect(problems.join('\n')).toMatch(/probe\.md:25: an illustrative sample says why/);
     expect(problems.join('\n')).toMatch(/probe\.md:25: unknown reason "because"/);
     expect(problems.join('\n')).toMatch(/probe\.md:28: data-output="nothing" names no tested sample/);
@@ -118,5 +118,45 @@ test.describe('docs: samples', () => {
       'text.md:1: the site renders this fence as text, not code (SuperFences rejects its info string)',
       'text.md:3: the site renders this fence as text, not code (it never closes)',
     ]);
+  });
+
+  // Review B3: excerpts were compared with trailing whitespace trimmed and blank lines dropped, which
+  // matter inside a Python multiline string: 'hello  \nworld' isn't 'hello\nworld'.
+  test('an excerpt matches its tested sample byte for byte, after only its container\'s indentation', () => {
+    const tested = [`${fence}{.python data-test="tested"}`, 'value = """hello  ', '', 'world"""', 'print(repr(value))', fence, ''];
+    const excerpt = (name: string, lines: string[], prefix = ''): string[] => [
+      `${prefix}${fence}{.python data-illustrative="excerpt: ${name}"}`,
+      ...lines.map((l) => (l === '' ? prefix.trimEnd() : prefix + l)),
+      `${prefix}${fence}`,
+      '',
+    ];
+    const page = [
+      ...tested,
+      ...excerpt('trailing spaces dropped', ['value = """hello', '', 'world"""']),
+      ...excerpt('blank line dropped', ['value = """hello  ', 'world"""']),
+      ...excerpt('a line skipped', ['value = """hello  ', '', 'print(repr(value))']),
+      ...excerpt('spaces added', ['value = """hello  ', '', 'world""" ']),
+      // These hold: the same bytes, at the top level, in an admonition and in a blockquote.
+      ...excerpt('exact', ['value = """hello  ', '', 'world"""']),
+      '!!! note',
+      '',
+      ...excerpt('exact, indented', ['value = """hello  ', '', 'world"""', 'print(repr(value))'], '    '),
+      ...excerpt('exact, quoted', ['', 'world"""'], '> '),
+    ].join('\n');
+    const samples = parseSamples(page, 'excerpt.md');
+    expect(samples.map((s) => s.attrs['data-illustrative'] ?? s.attrs['data-test'])).toEqual([
+      'tested',
+      'excerpt: trailing spaces dropped',
+      'excerpt: blank line dropped',
+      'excerpt: a line skipped',
+      'excerpt: spaces added',
+      'excerpt: exact',
+      'excerpt: exact, indented',
+      'excerpt: exact, quoted',
+    ]);
+    const bad = new Set(samples.slice(1, 5).map((s) => s.line));
+    const problems = sampleProblems(samples, new Set(['tested']));
+    expect(problems.map((p) => Number(/^excerpt\.md:(\d+):/.exec(p)?.[1]))).toEqual([...bad]);
+    for (const p of problems) expect(p).toMatch(/"excerpt", but its lines aren't a run of a tested sample's lines of the page, byte for byte/);
   });
 });

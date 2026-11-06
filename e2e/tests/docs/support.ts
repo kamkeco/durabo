@@ -16,7 +16,8 @@
 // Reasons for an illustrative sample, each checked, so runnable code can't hide behind one:
 //   needs-docker   the commands use Docker or Podman, which a test doesn't (it has its own server)
 //   placeholder    the code holds a <placeholder> the reader replaces
-//   excerpt        every line of it appears, in order, in a tested sample of the same page
+//   excerpt        its lines are a run of consecutive lines of a tested sample of the same page,
+//                  byte for byte: blank lines and trailing spaces included
 //   fragment       Python that doesn't compile on its own
 
 import { execFile, execFileSync } from 'node:child_process';
@@ -175,17 +176,20 @@ export function pythonCompiles(code: string): boolean {
   }
 }
 
+/**
+ * Is `code` a run of consecutive lines of one of the samples, byte for byte? Both are as the site
+ * renders them (less only their containers' prefixes): nothing trimmed, no blank line dropped and
+ * none skipped, since any of these can change what Python means (inside a multiline string, say).
+ */
 function isExcerpt(code: string, of: readonly Sample[]): boolean {
-  const wanted = code.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim() !== '');
+  if (code.trim() === '') return false;
+  const wanted = code.replace(/\n$/, '').split('\n');
   return of.some((s) => {
-    const lines = s.code.split('\n').map((l) => l.trimEnd());
-    let at = 0;
-    for (const line of wanted) {
-      while (at < lines.length && lines[at] !== line) at += 1;
-      if (at === lines.length) return false;
-      at += 1;
+    const lines = s.code.replace(/\n$/, '').split('\n');
+    for (let at = 0; at + wanted.length <= lines.length; at += 1) {
+      if (wanted.every((line, i) => lines[at + i] === line)) return true;
     }
-    return wanted.length > 0;
+    return false;
   });
 }
 
@@ -230,7 +234,7 @@ export function sampleProblems(samples: readonly Sample[], claimed: ReadonlySet<
         if (!/<[^<>\s]+>/.test(s.code)) problems.push(`${where}: "placeholder", but the sample holds no <placeholder>: a test can run it`);
         break;
       case 'excerpt':
-        if (!isExcerpt(s.code, tested)) problems.push(`${where}: "excerpt", but its lines aren't all in a tested sample of the page`);
+        if (!isExcerpt(s.code, tested)) problems.push(`${where}: "excerpt", but its lines aren't a run of a tested sample's lines of the page, byte for byte`);
         break;
       case 'fragment':
         if (!python) problems.push(`${where}: "fragment" is for Python that doesn't compile; this sample is ${s.lang || 'untyped'}`);
