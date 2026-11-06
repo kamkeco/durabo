@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "lifecycle/unawaited-step-aborted",
+  "title": "a step the handler starts without awaiting it is aborted when the handler returns, and nothing ends the attempt until it has settled",
+  "description": "Round 10, item 4 (contract section 6, items 8 and 9): the handler starts `background` without awaiting it (escaped work), goes on once its body has started, runs `main` and returns. The worker must then abort the escaped body, and make no call that ends the attempt while it still runs: once aborted, the body reports after_effect, where the script holds it, and half a second later the task must still be running. Continued, the body settles without recording anything, and the task completes with main's checkpoint alone.",
+  "guarantees": ["T1"],
+  "queues": { "q": { "default_retry": { "kind": "none" } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "background", "returns": "unreached", "hangs": true, "awaited": false },
+      { "op": "step", "name": "main", "returns": 4200 },
+      { "op": "complete", "result": { "booked": true } }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "order": 42 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_kill_point", "runner": "A", "task": "t1", "point": "after_effect", "op": 0 },
+    { "do": "wait_real_time", "ms": 500 },
+    { "do": "await_state", "task": "t1", "state": "running", "timeout_ms": 1000 },
+    { "do": "continue", "runner": "A" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "result": { "booked": true },
+      "attempts": ["succeeded"],
+      "checkpoints": [
+        { "seq": 1, "kind": "step", "name": "main", "value": { "ok": 4200 } }
+      ],
+      "effects": { "background": 1, "main": 1 }
+    }
+  }
+}

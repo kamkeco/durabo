@@ -27,7 +27,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
         {"call":"complete","lease":"t1@1","args":{"result":{"order":1}},"result":"ok"}
       ]
@@ -58,7 +57,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t2@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
         {"call":"complete","lease":"t2@1","args":{"result":{"order":2}},"result":"ok"}
       ]
@@ -89,7 +87,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t3@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t3@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
         {"call":"complete","lease":"t3@1","args":{"result":{"order":3}},"result":"ok"}
       ]

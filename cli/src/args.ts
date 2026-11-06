@@ -18,6 +18,8 @@ export interface ArgSpec {
   readonly name: string;
   readonly help: string;
   readonly optional?: boolean;
+  /** The last argument only: given once or more (`<setting>=<value>...`). */
+  readonly repeats?: boolean;
 }
 
 export type FlagValue = string | number | boolean;
@@ -153,11 +155,11 @@ export function checkArgs<C>(command: CommandSpec<C>, args: readonly string[]): 
   if (args.length < required) {
     throw usage(`\`${name}\` needs ${specs.slice(args.length, required).map((a) => `<${a.name}>`).join(' ')}`, `usage: ${synopsis(command)}`);
   }
-  if (args.length > specs.length) throw usage(`unexpected argument ${JSON.stringify(args[specs.length])} for \`${name}\``, `usage: ${synopsis(command)}`);
+  if (args.length > specs.length && specs[specs.length - 1]?.repeats !== true) throw usage(`unexpected argument ${JSON.stringify(args[specs.length])} for \`${name}\``, `usage: ${synopsis(command)}`);
 }
 
 export function synopsis<C>(command: CommandSpec<C>): string {
-  const args = (command.args ?? []).map((a) => (a.optional ? `[<${a.name}>]` : `<${a.name}>`));
+  const args = (command.args ?? []).map((a) => `${a.optional ? `[<${a.name}>]` : `<${a.name}>`}${a.repeats ? '...' : ''}`);
   const flags = (command.flags ?? []).map((f) => `[--${f.name}${f.type === 'bool' ? '' : ` ${f.value ?? '<value>'}`}]`);
   return ['ripresa', ...command.path, ...args, ...flags].join(' ');
 }
@@ -190,7 +192,7 @@ export function commandDoc<C>(command: CommandSpec<C>): Record<string, unknown> 
     command: command.path.join(' '),
     usage: synopsis(command),
     summary: command.summary,
-    args: (command.args ?? []).map((a) => ({ name: a.name, help: a.help, optional: a.optional === true })),
+    args: (command.args ?? []).map((a) => ({ name: a.name, help: a.help, optional: a.optional === true, repeats: a.repeats === true })),
     flags: (command.flags ?? []).map(flagDoc),
     details: command.details ?? null,
   };

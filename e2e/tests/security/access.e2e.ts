@@ -45,6 +45,8 @@ const MATRIX: Record<string, Role[]> = {
   'wake_release(text[],text[])': ['worker'],
   'wake_handover(text[])': ['worker'],
   'resume(uuid,jsonb)': ['administrator'],
+  // A finished task run again as a new one (CLI slice 6, item 10).
+  'rerun(uuid,jsonb)': ['administrator'],
   'purge(uuid[],text)': ['administrator'],
   'put_queue(text,jsonb)': ['administrator'],
   'configure_notifications(text,jsonb)': ['administrator'],
@@ -76,13 +78,18 @@ const MATRIX: Record<string, Role[]> = {
   // E19 (the CLI and the web UI): pages, bounded counts and doctor's reads are for the operators
   // who watch and act; doctor's own privilege check is for every role that connects.
   'task_counts(text,integer)': ['observer', 'administrator'],
-  'list_tasks(text,text,text,jsonb,integer)': ['observer', 'administrator'],
+  'list_tasks(text,text,text,jsonb,integer,jsonb)': ['observer', 'administrator'],
   'task_detail(uuid)': ['observer', 'administrator'],
+  // A guessed key's task is the application's to learn, as its enqueue already lets it (CLI Astra review 3, B5).
+  'find_tasks_by_key(text,text,text)': ['producer'],
   'list_queues(text,integer,integer)': ['observer', 'administrator'],
+  'queue(text)': ['observer', 'administrator'],
   'list_workers(boolean,integer,jsonb,integer)': ['observer', 'administrator'],
   'list_schedules(text,integer)': ['observer', 'administrator'],
   'ready_versions(integer,integer,jsonb)': ['observer', 'administrator'],
   'maintenance_lag()': ['observer', 'administrator'],
+  'schema_migrations(integer,integer)': ['observer', 'administrator'],
+  'worker_health(integer,integer,integer)': ['observer', 'administrator'],
   'role_map()': ALL,
   // E08 (transactional steps). The checkpoint is lease-owned; which database a connection reaches
   // is every connecting role's, so an SDK can refuse a transactional step on another database.

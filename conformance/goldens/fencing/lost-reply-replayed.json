@@ -29,7 +29,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"charge","seq":1,"value":{"ok":4200}},"result":"stored"},
         {"call":"complete","lease":"t1@1","args":{"result":{"booked":true}},"result":"ok"},
@@ -67,7 +66,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t2@1"},
-        {"call":"checkpoints"},
         {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":"suspended"},
         {"call":"sleep","lease":"t2@1","args":{"delay_ms":60000,"name":"cool-off","seq":0},"result":"suspended"},
         {"call":"claim","args":{"queue":"q"},"result":"t2@2"},
@@ -102,7 +100,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t3@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t3@1","args":{"error":{"message":"insufficient funds","type":"card_declined"},"retryable":true},"result":"retry_scheduled"},
         {"call":"fail","lease":"t3@1","args":{"error":{"message":"insufficient funds","type":"card_declined"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t3@2"},

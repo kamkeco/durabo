@@ -13,6 +13,7 @@
 import type pg from 'pg';
 
 import { expect, test } from '../../fixtures/index.ts';
+import { planProblems, statementPlans } from '../claims/helpers.ts';
 import { WORKER_ID } from './helpers.ts';
 
 const BUDGET = 10_000;
@@ -23,12 +24,23 @@ const NAMES = Array.from({ length: QUEUES }, (_, i) => `b${i + 1}`).sort();
 const CALLS = [
   'select ripresa_v1.list_queues(null, 100, 1000)',
   'select ripresa_v1.list_queues(null, 100, 10000)',
+  "select * from ripresa_v1.queue('b1')",
   'select ripresa_v1.ready_versions(3600000, 1000)',
   'select * from ripresa_v1.task_counts(null, 10000)',
   "select * from ripresa_v1.task_counts('b1', 10000)",
   'select ripresa_v1.list_workers(false, 3600000, null, 1000)',
   'select * from ripresa_v1.maintenance_lag()',
+  'select ripresa_v1.schema_migrations(0, 1000)',
+  "select ripresa_v1.find_tasks_by_key('nothing', null, null)",
+  'select ripresa_v1.worker_health(3600000, 3600000, 100)',
   "select ripresa_v1.list_tasks(null, null, 'nothing', null, 1000)",
+  // Item 11's filters (CLI slice 6): row checks within the budget, the running set capped.
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"error_type": "nothing"}')`,
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"worker": "00000000-0000-4000-8000-000000000999"}')`,
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"version": 9}')`,
+  `select ripresa_v1.list_tasks(null, null, null, null, 1000, '{"parent": "00000000-0000-4000-8000-000000000999"}')`,
+  `select ripresa_v1.list_tasks('b1', 'succeeded', null, null, 1000, '{"enqueued_after": "2000-01-01T00:00:00Z"}')`,
+  `select ripresa_v1.list_tasks(null, 'ready', null, null, 1000, '{"enqueued_before": "2000-01-01T00:00:00Z"}')`,
   'select ripresa_v1.list_schedules(null, 1000)',
 ];
 
@@ -165,4 +177,84 @@ test('every read function reads at most its budget of index entries a call, at t
     expect({ capped: workers?.running_capped, running: (workers?.workers[0]?.running ?? 0) <= BUDGET }).toEqual({ capped: busy > BUDGET, running: true });
   }
   console.log(`index entries read a call, at 260 and 520 ready tasks a queue: ${JSON.stringify(reads)}`);
+});
+
+test('find_tasks_by_key charges every lookup to the budget, the task\'s too: 5,001 queues that each reserve the key for a live task take two pages within the budget, with stale and then fresh statistics, and list every task once (CLI Astra review 3, S10)', { timeout: 240_000 }, async ({ db }) => {
+  const s = await db.session();
+  const n = 5_001;
+  const key = 'invoice-2026-shared';
+  // Statistics taken while the tables were empty: stale once the queues and tasks exist.
+  await s.query('analyze ripresa.queues, ripresa.idempotency_keys, ripresa.tasks');
+  for (let done = 0; done < n; done += 1000) {
+    const items = Array.from({ length: Math.min(1000, n - done) }, (_, i) => ({ queue: `k${String(done + i).padStart(5, '0')}`, task: 'job', payload: {}, options: { idempotency_key: key } }));
+    await s.query('select count(*) from ripresa_v1.enqueue_many($1::jsonb)', [JSON.stringify(items)]);
+  }
+  const queues = Array.from({ length: n }, (_, i) => `k${String(i).padStart(5, '0')}`);
+  for (const stats of ['stale', 'fresh'] as const) {
+    if (stats === 'fresh') await s.query('vacuum analyze ripresa.queues, ripresa.idempotency_keys, ripresa.tasks');
+    const walk = await pages<{ tasks: Array<{ queue: string; task: { state: string } | null }>; probed: number }>(
+      s, `select ripresa_v1.find_tasks_by_key('${key}', null, $1)`, (next) => next);
+    // 3,333 queues, reservations and tasks and the entry that tells more remain, then 1,668 of each.
+    // At e1099db one page read 15,001 entries: 5,001 queues, 5,000 reservations and 5,000 tasks.
+    const read = walk.map((p) => p.read);
+    expect({ stats, pages: walk.length, probed: walk.map((p) => p.page.probed), over: read.filter((r) => r > BUDGET + 1) }, JSON.stringify(read)).toEqual({
+      stats, pages: 2, probed: [3_333, n - 3_333], over: [],
+    });
+    expect(walk.flatMap((p) => p.page.tasks.map((t) => t.queue))).toEqual(queues);
+    expect(walk.every((p) => p.page.tasks.every((t) => t.task?.state === 'ready'))).toBe(true);
+    console.log(`find_tasks_by_key, ${stats} statistics: index entries read a page ${JSON.stringify(read)}`);
+  }
+});
+
+// CLI Astra review 3, S12. schema_migrations calls ripresa.schema_version(), whose backward scan of
+// migrations_pkey passed every migration registered but not applied: with 12,000 of them one call
+// read 13,002 index entries, its nested plan removing 12,000 rows by filter, stale or fresh.
+// Decided: E17's machinery round 7 keeps the version in one exact record (1c25e61,
+// ripresa.migration_applied). The test skipped until round 7 reached main (fb06773); now the record
+// must be there, so its absence fails the test instead of skipping it.
+test('schema_migrations reads its page and one record however many migrations are registered: 12,000 registered but not applied above applied version 1, three pages each reading its page by index and a few entries more, with stale and then fresh statistics (CLI Astra review 3, S12)', { timeout: 120_000 }, async ({ db }) => {
+  const s = await db.session();
+  expect((await s.query<{ ok: boolean }>("select to_regclass('ripresa.migration_applied') is not null as ok")).rows).toEqual([{ ok: true }]);
+  const PAGE = 1_000;
+  // Statistics from when version 1 alone was there, kept stale: autovacuum off for the table.
+  await s.query('alter table ripresa.migrations set (autovacuum_enabled = false)');
+  await s.query('analyze ripresa.migrations');
+  await s.query(`insert into ripresa.migrations (version, name, checksum, steps, recorded_by, registered_at)
+                 select v, 'registered ' || v, encode(sha256(v::text::bytea), 'hex'), 1, 'load', '2030-01-01T00:00:00Z' from generate_series(2, 12001) as v`);
+  // Index entries and rows read by sequential scans, from Ripresa's indexes and tables, across one call.
+  const counts = `select coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)) filter (where c.relkind = 'i'), 0)::int as entries,
+                         coalesce(sum(pg_stat_get_xact_tuples_returned(c.oid)) filter (where c.relkind = 'r'), 0)::int as scanned
+                    from pg_class as c where c.relnamespace = 'ripresa'::regnamespace and c.relkind in ('i', 'r')`;
+  const cost = async (sql: string): Promise<{ entries: number; scanned: number }> => {
+    await s.query('begin');
+    try {
+      const before = (await s.query<{ entries: number; scanned: number }>(counts)).rows[0];
+      await s.query(sql);
+      const after = (await s.query<{ entries: number; scanned: number }>(counts)).rows[0];
+      return { entries: (after?.entries ?? 0) - (before?.entries ?? 0), scanned: (after?.scanned ?? 0) - (before?.scanned ?? 0) };
+    } finally {
+      await s.query('rollback');
+    }
+  };
+  const seen: unknown[] = [];
+  for (const stats of ['stale', 'fresh'] as const) {
+    if (stats === 'fresh') await s.query('vacuum analyze ripresa.migrations');
+    for (const after of [0, 6_000, 11_500]) {
+      const sql = `select ripresa_v1.schema_migrations(${after}, ${PAGE})`;
+      const read = await cost(sql);
+      const page = (await s.query<{ page: { schema_version: number; migrations: Array<{ version: number }>; next: number | null } }>(`${sql} as page`)).rows[0]?.page;
+      seen.push({
+        stats, after, version: page?.schema_version, first: page?.migrations[0]?.version, rows: page?.migrations.length, next: page?.next,
+        // Its page and the entry that tells more remain, and the version's record.
+        read: read.entries <= PAGE + 1 + 3 && read.scanned <= 3 ? 'its page and a few' : read,
+        problems: planProblems(await statementPlans(s, sql), PAGE + 1),
+      });
+    }
+  }
+  const want = (stats: string) => [
+    { stats, after: 0, version: 1, first: 1, rows: PAGE, next: 1_000, read: 'its page and a few', problems: [] },
+    { stats, after: 6_000, version: 1, first: 6_001, rows: PAGE, next: 7_000, read: 'its page and a few', problems: [] },
+    { stats, after: 11_500, version: 1, first: 11_501, rows: 501, next: null, read: 'its page and a few', problems: [] },
+  ];
+  expect(seen).toEqual([...want('stale'), ...want('fresh')]);
 });

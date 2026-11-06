@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "replay/caught-error-unrebuildable",
+  "title": "a caught step failure of a class the SDK can't rebuild reaches the handler as StepError with the original's type and message, on the first run and on the replay alike",
+  "description": "Review B4 and STATUS, \"Step failures replay exactly\": a failure of a class the SDK can't rebuild (Python: one it can't import; TypeScript: one not registered) reaches the handler as the SDK's StepError, carrying the original type name and message, on the first run too, so both runs take the same branch; a non-retryable original stays non-retryable. The record is the StepError's, whose type the trace compares. Attempt 2 replays both without running their steps.",
+  "guarantees": ["retries", "T2"],
+  "error_types": ["LegacyError", "Declined", "Flaky"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "lookup", "raises": { "error": { "type": "LegacyError", "message": "no such customer" }, "retryable": true, "rebuildable": false }, "caught": { "type": "StepError", "original_type": "LegacyError", "message": "no such customer", "retryable": true } },
+      { "op": "step", "name": "charge", "raises": { "error": { "type": "Declined", "message": "card declined" }, "retryable": false, "rebuildable": false }, "caught": { "type": "StepError", "original_type": "Declined", "message": "card declined", "retryable": false } },
+      { "op": "step", "name": "note", "returns": "noted" },
+      { "op": "fail", "error": { "type": "Flaky", "message": "try again" }, "on_attempts": [1] },
+      { "op": "complete", "echo": "steps" }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": null } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "failed" },
+    { "do": "advance_clock", "ms": 1000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded", "epoch": 2, "result": { "note": "noted" }, "attempts": ["failed", "succeeded"],
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "lookup", "value": { "error": { "type": "StepError" } }, "attempt": 1 },
+        { "seq": 1, "kind": "step", "name": "charge", "value": { "error": { "type": "StepError" } }, "attempt": 1 },
+        { "seq": 2, "kind": "step", "name": "note", "value": { "ok": "noted" }, "attempt": 1 }
+      ],
+      "effects": { "lookup": 1, "charge": 1, "note": 1 }
+    }
+  }
+}

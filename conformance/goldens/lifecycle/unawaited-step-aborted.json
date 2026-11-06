@@ -1,0 +1,36 @@
+{
+  "scenario": "lifecycle/unawaited-step-aborted",
+  "tasks": {
+    "t1": {
+      "state": "succeeded",
+      "epoch": 1,
+      "failures": 0,
+      "payload": {"order":42},
+      "result": {"booked":true},
+      "error": null,
+      "transitions": [
+        "enqueued ready",
+        "ready → running (attempt 1)",
+        "running → succeeded"
+      ],
+      "attempts": [
+        {"attempt":1,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":1,"kind":"step","name":"main","value":{"ok":4200},"attempt":1}
+      ],
+      "effects": [
+        {"step":"background","op":0,"attempt":1},
+        {"step":"main","op":1,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":{"order":42},"queue":"q","task":"job"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
+        {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"main","seq":1,"value":{"ok":4200}},"result":"stored"},
+        {"call":"complete","lease":"t1@1","args":{"result":{"booked":true}},"result":"ok"}
+      ]
+    }
+  }
+}

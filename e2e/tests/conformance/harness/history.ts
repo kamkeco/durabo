@@ -18,6 +18,14 @@ type Sql = pg.Client | pg.Pool;
 export async function installTransitionLog(sql: Sql): Promise<void> {
   await sql.query(`
     create schema if not exists conformance;
+    -- E08: the rows a scenario's transactional steps write, the step's own SQL (scenario-format.md, transaction).
+    create table if not exists conformance.ledger (
+      n bigint generated always as identity primary key,
+      task_id uuid not null,
+      name text not null,
+      epoch bigint not null,
+      value jsonb
+    );
     create table if not exists conformance.transitions (
       n bigint generated always as identity primary key,
       task_id uuid not null,
@@ -142,6 +150,8 @@ export async function readHistory(
     .catch(() => ({ rows: [] }));
   const mailbox = await sql.query<{ topic: string; payload: string }>(
     'select topic, payload::text from ripresa.messages where task_id = $1 order by position', [id]).catch(() => ({ rows: [] }));
+  const ledger = await sql.query<{ name: string; epoch: string; value: string | null }>(
+    'select name, epoch::text, value::text from conformance.ledger where task_id = $1 order by n', [id]).catch(() => ({ rows: [] }));
 
   const entries: Array<[string, Json | undefined]> = [];
   const row = task.rows[0] === undefined ? undefined : parseJson(task.rows[0].row);
@@ -190,6 +200,10 @@ export async function readHistory(
     ]))]);
   }
   if (mailbox.rows.length > 0) entries.push(['mailbox', mailbox.rows.map((m) => obj([['topic', m.topic], ['payload', parseJson(m.payload)]]))]);
+  // E08: what the task's transactional steps committed of their own SQL, in commit order.
+  if (ledger.rows.length > 0) {
+    entries.push(['ledger', ledger.rows.map((l) => obj([['name', l.name], ['attempt', new Num(l.epoch)], ['value', l.value === null ? null : parseJson(l.value)]]))]);
+  }
   entries.push(['effects', effects
     .filter((e) => e.alias === alias)
     .map((e) => obj([['step', e.name], ['op', new Num(String(e.op))], ['attempt', new Num(String(e.attempt))]]))]);
