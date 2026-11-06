@@ -1,0 +1,96 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "transactions/lost-commit-answer",
+  "title": "a transactional step whose COMMIT answer is lost is settled by the probe: it committed, so the stored value is the step's and nothing runs again",
+  "description": "E08, rule 5: the step's COMMIT runs and commits, but its answer never reaches the runner (lose_reply COMMIT). Whether it committed is unknown, so the SDK settles it under the task's row lock on another connection: BEGIN at READ COMMITTED, the same transaction_checkpoint with that transaction's id, answered exists, then a rollback. The step's value is the stored one and the task completes; the ledger holds one row.",
+  "guarantees": [
+    "T2",
+    "recovery"
+  ],
+  "queues": {
+    "q": {}
+  },
+  "handlers": {
+    "job": [
+      {
+        "op": "transaction",
+        "name": "debit",
+        "writes": {
+          "amount": 10
+        },
+        "returns": {
+          "balance": 90
+        }
+      },
+      {
+        "op": "complete",
+        "echo": "steps"
+      }
+    ]
+  },
+  "tasks": {
+    "t1": {
+      "queue": "q",
+      "task": "job",
+      "payload": null
+    }
+  },
+  "script": [
+    {
+      "do": "start",
+      "runner": "A"
+    },
+    {
+      "do": "lose_reply",
+      "runner": "A",
+      "call": "COMMIT"
+    },
+    {
+      "do": "enqueue",
+      "task": "t1"
+    },
+    {
+      "do": "await_state",
+      "task": "t1",
+      "state": "succeeded"
+    }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded",
+      "attempts": [
+        "succeeded"
+      ],
+      "result": {
+        "debit": {
+          "balance": 90
+        }
+      },
+      "checkpoints": [
+        {
+          "seq": 0,
+          "kind": "transaction",
+          "name": "debit",
+          "value": {
+            "ok": {
+              "balance": 90
+            }
+          }
+        }
+      ],
+      "ledger": [
+        {
+          "name": "debit",
+          "attempt": 1,
+          "value": {
+            "amount": 10
+          }
+        }
+      ],
+      "effects": {
+        "debit": 1
+      }
+    }
+  }
+}

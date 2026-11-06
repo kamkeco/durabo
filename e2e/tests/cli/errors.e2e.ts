@@ -27,7 +27,9 @@ test('usage errors: exit 2, saying what was expected', async ({ db, procs }) => 
   const id = randomUUID();
   const cases: Array<[string[], RegExp]> = [
     [['frobnicate'], /unknown command `frobnicate`/],
-    [['tasks'], /`ripresa tasks` needs a subcommand: tasks list, tasks show, tasks cancel, tasks resume/],
+    [['tasks'], /`ripresa tasks` needs a subcommand: tasks list, tasks show, tasks find, tasks cancel, tasks resume, tasks rerun/],
+    [['tasks', 'rerun'], /`ripresa tasks rerun` needs <task-id>/],
+    [['tasks', 'rerun', 'not-a-uuid'], /task id "not-a-uuid" is not a UUID/],
     [['tasks', 'list', '--bogus'], /unknown flag --bogus for `ripresa tasks list`/],
     [['tasks', 'list', '-q'], /unknown option -q/],
     [['tasks', 'list', '--limit', 'ten'], /--limit must be an integer, not "ten"/],
@@ -35,6 +37,13 @@ test('usage errors: exit 2, saying what was expected', async ({ db, procs }) => 
     [['tasks', 'list', '--state', 'stuck'], /--state "stuck" is not a task state/],
     [['tasks', 'list', '--after', 'not a cursor!'], /--after "not a cursor!" is not a cursor from `ripresa tasks list`/],
     [['tasks', 'list', '--queue', 'bad queue'], /queue: must match/],
+    // Item 11's filters (CLI slice 6).
+    [['tasks', 'list', '--parent', 'nope'], /--parent "nope" is not a task id \(a UUID\)/],
+    [['tasks', 'list', '--worker', 'nope'], /--worker "nope" is not a worker id \(a UUID\)/],
+    [['tasks', 'list', '--worker', id, '--state', 'failed'], /--worker lists running tasks only, and --state is failed/],
+    [['tasks', 'list', '--version', '0'], /--version must be an integer from 1 to 2147483647/],
+    [['tasks', 'list', '--error-type', ''], /--error-type must be 1 to 255 bytes/],
+    [['tasks', 'list', '--enqueued-before', '2026-11-01'], /--enqueued-before "2026-11-01" is not an ISO 8601 time with Z or an offset/],
     [['tasks', 'show'], /`ripresa tasks show` needs <task-id>/],
     [['tasks', 'show', 'not-a-uuid'], /task id "not-a-uuid" is not a UUID/],
     [['tasks', 'show', id, 'extra'], /unexpected argument "extra"/],
@@ -178,16 +187,18 @@ test('warnings and the password file\'s problems go through the CLI\'s output: w
     rmSync(dir, { recursive: true, force: true });
   }
 
-  // node-postgres's warning for sslmode=require, seven lines from Node before: one warning now. The
-  // test server may or may not have TLS.
+  // sslmode has libpq's meaning now (CLI Astra review 1, S1), read by the CLI, so node-postgres's
+  // warning that it treats require as verify-full is gone. The test server may or may not have TLS:
+  // require encrypts, or fails saying the server has none.
   const tls = new URL(db.directUrl);
   tls.searchParams.set('sslmode', 'require');
   const ssl = await cli(procs, null, ['status', '--json'], { url: tls.toString() });
   expect([0, 3]).toContain(ssl.code);
-  expect(JSON.parse(ssl.stderr).warnings).toEqual([expect.stringMatching(/^SECURITY WARNING: The SSL modes 'prefer', 'require', and 'verify-ca' are treated as aliases for 'verify-full'\. .*verify-full/)]);
+  if (ssl.code === 0) expect(ssl.stderr).toBe('');
+  else expect(JSON.parse(ssl.stderr)).toEqual({ error: expect.objectContaining({ kind: 'connection', message: expect.stringContaining("doesn't support TLS, and sslmode=require (sslmode in --url) needs it") }) });
   const sslText = await cli(procs, null, ['status'], { url: tls.toString() });
-  expect(warningLines(sslText.stderr)).toEqual([expect.stringContaining('SECURITY WARNING')]);
-  expect(sslText.stderr).not.toMatch(/\(node:\d+\)|^\s*- If you want/m);
+  expect(warningLines(sslText.stderr)).toEqual([]);
+  expect(sslText.stderr).not.toMatch(/\(node:\d+\)|SECURITY WARNING/);
 });
 
 test('with --json, a missing command is a usage error on stderr, and help is JSON', async ({ procs }) => {
@@ -203,11 +214,11 @@ test('with --json, a missing command is a usage error on stderr, and help is JSO
   for (const argv of [['help', 'tasks', 'list', '--json'], ['tasks', 'list', '--help', '--json']]) {
     const one = await cli(procs, null, argv, { url: null });
     expect({ code: one.code, doc: JSON.parse(one.stdout) }, argv.join(' ')).toMatchObject({
-      code: 0, doc: { command: { command: 'tasks list', usage: expect.stringMatching(/^ripresa tasks list /), flags: [{ name: 'queue' }, { name: 'state' }, { name: 'task' }, { name: 'limit' }, { name: 'after' }] } },
+      code: 0, doc: { command: { command: 'tasks list', usage: expect.stringMatching(/^ripresa tasks list /), flags: ['queue', 'state', 'task', 'parent', 'worker', 'error-type', 'version', 'enqueued-after', 'enqueued-before', 'limit', 'after'].map((name) => ({ name })) } },
     });
   }
   const group = JSON.parse((await cli(procs, null, ['tasks', '--help', '--json'], { url: null })).stdout) as { commands: Array<{ command: string }> };
-  expect(group.commands.map((c) => c.command)).toEqual(['tasks list', 'tasks show', 'tasks cancel', 'tasks resume']);
+  expect(group.commands.map((c) => c.command)).toEqual(['tasks list', 'tasks show', 'tasks find', 'tasks cancel', 'tasks resume', 'tasks rerun']);
 });
 
 test('a --url or RIPRESA_URL that isn\'t a postgres:// URL is refused before node-postgres reads it, and isn\'t shown: exit 2', async ({ db, procs }) => {
@@ -227,9 +238,9 @@ test('a setting in the URL\'s options that PostgreSQL refuses at connect is a us
     ['-c ripresanosuchsetting=1', /unrecognized configuration parameter "ripresanosuchsetting"/],
   ];
   for (const [option, message] of cases) {
-    const url = new URL(db.directUrl);
-    url.searchParams.set('options', option);
-    const stderr = await fails(procs, null, ['status'], 2, message, { url: url.toString() });
+    // %20 for the space: URLSearchParams would write '+', which libpq (and the CLI, B1) reads as a '+'.
+    const url = `${db.directUrl}${db.directUrl.includes('?') ? '&' : '?'}options=${encodeURIComponent(option)}`;
+    const stderr = await fails(procs, null, ['status'], 2, message, { url });
     expect(stderr).toMatch(/^ripresa: PostgreSQL refused a setting at \S+, database \S+, user \S+ \(settings from --url\): /);
     expect(stderr).toContain('fix: check the options parameter of the URL (options=-c name=value) and PGOPTIONS');
   }

@@ -31,7 +31,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"fail","lease":"t1@1","args":{"error":{"message":"card declined","type":"PaymentDeclined"},"retryable":true},"result":"retry_scheduled"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
         {"call":"checkpoints"},

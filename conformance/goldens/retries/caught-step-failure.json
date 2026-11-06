@@ -27,12 +27,15 @@
         {"step":"lookup","op":0,"attempt":1},
         {"step":"create","op":1,"attempt":1}
       ],
+      "caught": [
+        {"attempt":1,"op":0,"name":"lookup","error":{"message":"no such customer","retryable":true,"type":"NotFound"}},
+        {"attempt":2,"op":0,"name":"lookup","error":{"message":"no such customer","retryable":true,"type":"NotFound"}}
+      ],
       "producer_calls": [
         {"call":"enqueue","args":{"options":{"retry":{"delay_ms":0,"kind":"fixed"}},"payload":null,"queue":"q","task":"job"},"result":"created"}
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"lookup","seq":0,"value":{"error":{"message":"no such customer","type":"NotFound"}}},"result":"stored"},
         {"call":"put_checkpoint","lease":"t1@1","args":{"kind":"step","name":"create","seq":1,"value":{"ok":{"customer":7}}},"result":"stored"},
         {"call":"fail","lease":"t1@1","args":{"error":{"message":"try again","type":"Flaky"},"retryable":true},"result":"retry_scheduled"},

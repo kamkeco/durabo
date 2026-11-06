@@ -1,0 +1,49 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "timeouts/fractional-milliseconds-rounded-up",
+  "title": "a seconds API rounds a fraction of a millisecond up to whole milliseconds on the wire, as an enqueue delay, as a deadline and as a sleep",
+  "description": "The coordinator's decision (round 9): an SDK whose duration API takes seconds (duration_unit s, the Python SDK) rounds a fraction of a millisecond up to whole milliseconds on the wire, where a millisecond API refuses it (timeouts/fractional-milliseconds). A run deadline of 0.5 ms is sent as 1 ms, an enqueue delay of 1.5 ms as 2 ms, a sleep of 1.5 ms as 2 ms, which takes its sequence number: the task is still scheduled 1 ms on and runs at 2 ms.",
+  "guarantees": ["timeouts"],
+  "duration_unit": "s",
+  "queues": { "q": {} },
+  "handlers": {
+    "job": [
+      { "op": "sleep", "name": "fraction", "delay_ms": 1.5 },
+      { "op": "sleep", "name": "zero", "delay_ms": 0 },
+      { "op": "complete", "result": "awake" }
+    ],
+    "plain": [{ "op": "complete", "result": "ran" }]
+  },
+  "tasks": {
+    "t-sleep": { "queue": "q", "task": "job" },
+    "t-fraction": { "queue": "q", "task": "plain", "options": { "delay_ms": 1.5 } },
+    "t-run-fraction": { "queue": "q", "task": "plain", "options": { "deadlines": { "run_ms": 0.5 } } }
+  },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t-run-fraction" },
+    { "do": "await_state", "task": "t-run-fraction", "state": "succeeded" },
+    { "do": "enqueue", "task": "t-fraction" },
+    { "do": "enqueue", "task": "t-sleep" },
+    { "do": "await_handler", "runner": "A", "task": "t-sleep", "attempt": 1, "outcome": "suspended" },
+    { "do": "advance_clock", "ms": 1 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-fraction", "state": "scheduled" },
+    { "do": "await_state", "task": "t-sleep", "state": "scheduled" },
+    { "do": "advance_clock", "ms": 1 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t-fraction", "state": "succeeded" },
+    { "do": "await_state", "task": "t-sleep", "state": "succeeded" }
+  ],
+  "expect": {
+    "t-run-fraction": { "state": "succeeded", "result": "ran" },
+    "t-fraction": { "state": "succeeded", "result": "ran" },
+    "t-sleep": {
+      "state": "succeeded",
+      "result": "awake",
+      "attempts": ["suspended", "suspended", "succeeded"],
+      "checkpoints": [{ "seq": 0, "kind": "sleep", "name": "fraction" }, { "seq": 1, "kind": "sleep", "name": "zero" }]
+    }
+  }
+}

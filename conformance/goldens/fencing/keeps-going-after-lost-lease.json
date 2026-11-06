@@ -1,0 +1,59 @@
+{
+  "scenario": "fencing/keeps-going-after-lost-lease",
+  "tasks": {
+    "t-return": {
+      "state": "succeeded",
+      "epoch": 2,
+      "payload": null,
+      "result": "done",
+      "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},
+      "attempts": [
+        {"attempt":1,"outcome":"lost","error":{"message":"the lease expired before the attempt finished","type":"lease_expired"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"12A"}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"returns"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-return@1"},
+        {"call":"put_checkpoint","lease":"t-return@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"12A"}}},"result":"stored"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-return@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-return@2","args":{"result":"done"},"result":"ok"}
+      ]
+    },
+    "t-raise": {
+      "state": "succeeded",
+      "epoch": 2,
+      "payload": null,
+      "result": "done",
+      "error": {"message":"the lease expired before the attempt finished","type":"lease_expired"},
+      "attempts": [
+        {"attempt":1,"outcome":"lost","error":{"message":"the lease expired before the attempt finished","type":"lease_expired"}},
+        {"attempt":2,"outcome":"succeeded"}
+      ],
+      "checkpoints": [
+        {"seq":0,"kind":"step","name":"reserve","value":{"ok":{"seat":"14C"}},"attempt":1}
+      ],
+      "effects": [
+        {"step":"reserve","op":0,"attempt":1}
+      ],
+      "producer_calls": [
+        {"call":"enqueue","args":{"options":{},"payload":null,"queue":"q","task":"raises"},"result":"created"}
+      ],
+      "worker_calls": [
+        {"call":"claim","args":{"queue":"q"},"result":"t-raise@1"},
+        {"call":"put_checkpoint","lease":"t-raise@1","args":{"kind":"step","name":"reserve","seq":0,"value":{"ok":{"seat":"14C"}}},"result":"stored"},
+        {"call":"claim","args":{"queue":"q"},"result":"t-raise@2"},
+        {"call":"checkpoints"},
+        {"call":"complete","lease":"t-raise@2","args":{"result":"done"},"result":"ok"}
+      ]
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/scenario.schema.json",
+  "format": 1,
+  "id": "codec/values-stay-out-of-logs",
+  "title": "the SDK's logs carry none of the values it handles: the payload, step values, a caught failure's checkpoint, the result",
+  "description": "Review B1. Every value is a sentinel, a string holding the leak marker or a number holding its digits (round 8's B1: the payload's amount), and every error message carries the error seed (scenario-format.md, \"The leak marker\"): an SDK log may carry a handler error's type, bounded message and stack trace, never a payload, a checkpoint value or a result (contract section 6, item 18). The first attempt runs a step, catches a failing one, runs a third (which checkpoints the caught failure first) and fails; the retry replays all three, the failure raised again and caught, and completes. The log audit scans every record the SDK logged, its message and every structured field.",
+  "guarantees": ["codec"],
+  "error_types": ["Declined", "Flaky"],
+  "queues": { "q": { "default_retry": { "kind": "fixed", "delay_ms": 1000 } } },
+  "handlers": {
+    "job": [
+      { "op": "step", "name": "reserve", "returns": { "seat": "s3cr3t-seat-12A" } },
+      { "op": "step", "name": "charge", "raises": { "error": { "type": "Declined", "message": "card declined: err0r-s33d" }, "retryable": false }, "caught": { "type": "Declined", "message": "card declined: err0r-s33d", "retryable": false } },
+      { "op": "step", "name": "notify", "returns": "s3cr3t-receipt" },
+      { "op": "fail", "error": { "type": "Flaky", "message": "try again: err0r-s33d" }, "on_attempts": [1] },
+      { "op": "complete", "result": { "booked": "s3cr3t-result" } }
+    ]
+  },
+  "tasks": { "t1": { "queue": "q", "task": "job", "payload": { "card": "s3cr3t-4242-4242", "amount": 4242424242 } } },
+  "script": [
+    { "do": "start", "runner": "A" },
+    { "do": "enqueue", "task": "t1" },
+    { "do": "await_handler", "runner": "A", "task": "t1", "attempt": 1, "outcome": "failed" },
+    { "do": "advance_clock", "ms": 1000 },
+    { "do": "tick" },
+    { "do": "await_state", "task": "t1", "state": "succeeded" }
+  ],
+  "expect": {
+    "t1": {
+      "state": "succeeded", "epoch": 2, "result": { "booked": "s3cr3t-result" }, "attempts": ["failed", "succeeded"],
+      "checkpoints": [
+        { "seq": 0, "kind": "step", "name": "reserve", "value": { "ok": { "seat": "s3cr3t-seat-12A" } }, "attempt": 1 },
+        { "seq": 1, "kind": "step", "name": "charge", "value": { "error": { "type": "Declined", "message": "card declined: err0r-s33d" } }, "attempt": 1 },
+        { "seq": 2, "kind": "step", "name": "notify", "value": { "ok": "s3cr3t-receipt" }, "attempt": 1 }
+      ],
+      "effects": { "reserve": 1, "charge": 1, "notify": 1 }
+    }
+  }
+}

@@ -30,7 +30,6 @@
       ],
       "worker_calls": [
         {"call":"claim","args":{"queue":"q"},"result":"t1@1"},
-        {"call":"checkpoints"},
         {"call":"spawn","lease":"t1@1","args":{"name":"late","options":{"delay_ms":3600000},"payload":null,"seq":0,"task":"good"},"result":"stored"},
         {"call":"wait_tasks","lease":"t1@1","args":{"children":["t1/late"],"mode":"all","name":"all","options":{},"seq":1,"timeout_ms":60000},"result":"waiting"},
         {"call":"claim","args":{"queue":"q"},"result":"t1@2"},
