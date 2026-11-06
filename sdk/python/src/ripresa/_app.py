@@ -12,10 +12,13 @@ found so before a call is sent on it, without a round trip, and the call goes to
 from __future__ import annotations
 
 import asyncio
+import atexit
+import contextlib
 import os
 import select
 import time
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -356,6 +359,7 @@ class SyncApp:
             )
             pool.open(wait=True, timeout=30)
             self._pool = pool
+            _open_sync.add(self)  # closed at exit unless closed before (_close_at_exit)
         return self._pool
 
     def _rows(
@@ -452,6 +456,7 @@ class SyncApp:
             pause = min(pause * 1.5, 1.0)
 
     def close(self) -> None:
+        _open_sync.discard(self)
         pool, self._pool = self._pool, None
         if pool is not None:
             pool.close()
@@ -461,6 +466,23 @@ class SyncApp:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+# The synchronous facades whose pools are open, closed at interpreter exit (Python round 16, item 4).
+# A script that enqueues through ``task.sync.enqueue`` and exits without closing ``app.sync`` left
+# its pool to psycopg_pool's ``__del__`` at shutdown, which joins each of the pool's threads for 5 s
+# once they can no longer run: 20 s and four "couldn't stop thread" warnings. ``atexit`` runs while
+# the pool's (daemon) threads still run, so the close takes milliseconds.
+_open_sync: weakref.WeakSet[SyncApp] = weakref.WeakSet()
+
+
+def _close_at_exit() -> None:
+    for facade in list(_open_sync):
+        with contextlib.suppress(Exception):
+            facade.close()
+
+
+atexit.register(_close_at_exit)
 
 
 # Why an App takes only its own handles, items and references (PY13-B1): what it stores is sealed

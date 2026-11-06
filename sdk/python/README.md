@@ -33,16 +33,27 @@ async def charge(ctx: ripresa.Context, order: Order) -> int:
 
 
 async def main() -> None:
-    await app.migrate()  # installs the engine, or migrates it to this SDK's bundle
-    ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
-    print(await ref.result(timeout=120))
+    async with app:  # closes the app's pool on the way out
+        await app.migrate()  # installs the engine, or migrates it to this SDK's bundle
+        ref = await charge.enqueue(Order("o-1", 1250))  # checked against the handler's types
+        print(await ref.result(timeout=120))
 
 
 # In a worker process:  asyncio.run(app.worker(concurrency=16).run())
 ```
 
 Synchronous handlers take a `ripresa.SyncContext` and run in the worker's thread pool; the
-producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`.
+producer API has a synchronous facade: `charge.sync.enqueue(...)`, `app.sync.result(...)`, on a
+pool of its own, which `with app.sync:` closes on the way out:
+
+```python
+with app.sync:
+    ref = charge.sync.enqueue(Order("o-2", 990))
+    print(ref.result(timeout=120))
+```
+
+A script that never closes it still exits at once: the SDK closes open synchronous pools at
+interpreter exit.
 
 ## Migrations
 
