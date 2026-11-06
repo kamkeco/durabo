@@ -23,9 +23,10 @@ layout, L2, on `ws/e17-design` at ab7406f).
   identity and whose request hash is checked on replay: a different request at the same `seq` is
   nondeterminism, never a silent cache miss. Usage is recorded in the step's checkpoint and in
   telemetry under OpenTelemetry's GenAI names.
-- **Streams** are rows appended under the task's row lock, so positions are dense and committed in
-  order: a reader's cursor never skips or repeats a chunk, at every isolation level
-  (`specs/StreamCursor.tla`, with the broken variant a sequence would be). Notifications are opt-in
+- **Streams** are rows appended under the task's row lock, their positions taken from a per-task
+  head row that no trim removes, so positions are dense and committed in order: a reader's cursor
+  never skips or repeats a chunk, at every isolation level (`specs/StreamCursor.tla`, with the
+  broken variants round 1's retained-rows rule and a sequence would be). Notifications are opt-in
   per stream watch, like E07's result notifications.
 - **Budgets** are rows reserved with `FOR NO KEY UPDATE` in id order and settled under the lease;
   an attempt that ends with a reservation unsettled is charged the whole reservation, so a crash,
@@ -340,56 +341,107 @@ adapter); positions from a sequence (commit order isn't position order, so reade
 ### 2.3 Streams
 
 **Decision: one stream per task, `ripresa.stream_chunks`, appended by the lease holder under the
-task's row lock with the log's position rule, read from a cursor, kept as a ring of the newest
-chunks, and announced by NOTIFY only while a reader watches it.**
+task's row lock, its positions allocated from a per-task head row that no trim removes, read from
+a cursor, kept as a ring of the newest chunks, and announced by NOTIFY only while a reader watches
+it.** (Round 2: round 1 took the next position from the retained rows, which a ring trim breaks;
+B1 of Astra's review.)
 
 | Column | |
 |---|---|
 | `task_id uuid`, `position bigint` | the key; positions 0, 1, 2, ... with no gap, continuing across runs |
-| `epoch bigint`, `seq int` | the attempt and the durable call (a model call's step) the chunk belongs to |
+| `epoch bigint`, `run int`, `seq int`, `try int` | the attempt, the run, the durable call (a model call's step) and the try of that call the chunk belongs to (below: "A retried call") |
 | `value jsonb` | the chunk, a JSON value of at most 64 KiB (`{"type": "text_delta", "text": ...}`, `{"type": "progress", ...}`: the SDK's shapes) |
 | `created_at timestamptz` | the append's fence time |
 
-- **Appending.** `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_chunks jsonb)` →
-  `(status, first_position, last_position)`: `stored` or `lease_lost`. Lease-owned and fenced like
-  every such call, but not a numbered durable operation: it takes no `seq` of its own (`p_seq` is
-  the call it belongs to), writes no checkpoint and isn't replayed, so it may be called from inside
-  a step's function, where the model's output arrives. Positions as the log's: the greatest plus
-  one, in a statement after `lock_lease`, inserted `ON CONFLICT DO NOTHING`, committed under the
-  row lock. Several calls of one attempt may stream at once (a `gather` of model calls, each on
-  its own connection): their appends take the row lock one at a time.
+- **The head.** `ripresa.stream_heads (task_id uuid primary key, next_position bigint)`, a table of
+  its own with `fillfactor = 50`: one row per task that ever streamed, created by its first append
+  and never trimmed, holding the next position. Not a column of `ripresa.tasks`: every append
+  would then write a new version of the task row, the hottest row of the engine (claims, renewals,
+  E07's and E09's triggers all read it), and at REPEATABLE READ a renewal would make every
+  concurrent append retry. Its own row is small, its `next_position` in no index, so the update is
+  HOT. It is history: it moves and is purged with the stream (2.2's E17 paragraph, 6 below).
+- **Appending.** `stream_append(p_task_id, p_epoch, p_lease_token, p_seq int, p_try int,
+  p_chunks jsonb)` → `(status, first_position, last_position)`: `stored` or `lease_lost`.
+  Lease-owned and fenced like every such call, but not a numbered durable operation: it takes no
+  `seq` of its own (`p_seq` is the call it belongs to), writes no checkpoint and isn't replayed, so
+  it may be called from inside a step's function, where the model's output arrives. In one
+  transaction: `lock_lease`; then, in a later statement, `INSERT INTO stream_heads ... ON CONFLICT
+  (task_id) DO UPDATE SET next_position = next_position + n RETURNING next_position - n`, the
+  first of its positions; the chunks inserted at those positions with a plain `INSERT` (no `ON
+  CONFLICT`: the head never goes back, so a conflict is a bug and fails loudly); the ring's
+  trim; the watch probe; commit. **Why the head:** at READ COMMITTED the update acts on the head's
+  latest version, so positions are dense and commit in position order (the task row lock already
+  orders the appends). At REPEATABLE READ and SERIALIZABLE an appender whose snapshot predates
+  another append finds the head updated since and raises `40001` (contract section 3: a row that
+  exists, updated), **whether or not the ring has deleted that append's chunks**; round 1 relied
+  on the conflicting chunk's primary key, which the trim removes, and Astra's probe showed a
+  stale appender storing position 1 again after positions 1 to 4 had committed and 1 had been
+  trimmed (`stored, 1, 1`; the chunk never read). The same probe against the head
+  (`/tmp/e22r2/probe_r2.py`, saved in `.empryo/artifacts/e22/`): READ COMMITTED appends position
+  5; REPEATABLE READ and SERIALIZABLE raise `40001`, and the retry appends 5; a reader after
+  cursor 4 gets 5 at every level. **Cost** (`EXPLAIN (ANALYZE, BUFFERS, WAL)`, third run, one
+  200-byte chunk, :55440): 22 buffers, 6 WAL records, 648 bytes against round 1's 17, 5, 571
+  with the ring not full; 31, 7, 702 against 27, 6, 625 with it full (keep 500): one more WAL
+  record, about 77 bytes and 4 or 5 buffers an append. A transaction of its own, short: the SDK
+  never holds it open around the provider call (it would hold the task row lock, which renewals
+  and cancellation need). Several calls of one attempt may stream at once (a `gather` of model
+  calls, each on its own connection): their appends take the row lock one at a time.
 - **The cursor.** `stream_read(p_task_id, p_after bigint default -1, p_limit int default 100)` →
   `setof (position, epoch, seq, value, created_at, first_position)`, `p_limit` 1 to 1,000, in
-  position order, read without a lease. **A reader never skips a chunk whose transaction commits
-  after a later one, nor sees one twice**, because there is no such chunk: an append computes its
-  position after taking the task row lock, which the previous append held until it had committed
-  and become visible (PostgreSQL releases a transaction's locks after its commit is visible), so
-  position order is commit order, and every snapshot, at any isolation level, holds a prefix
-  `0..k` of the positions still stored. A reader that keeps its last position and asks for
-  `position > cursor` after any reconnect gets `k+1` next. A REPEATABLE READ or SERIALIZABLE
-  appender whose snapshot predates an append conflicts on the position and raises `40001`, retried
-  as any (contract section 3). The ring makes the one exception explicit: `first_position` is the
-  oldest chunk still stored, and a reader whose cursor fell behind it reports the gap
-  `cursor+1 .. first_position−1` instead of skipping it silently. `specs/StreamCursor.tla` checks
-  `NoSkip`, `NoDuplicate`, `GapsOnlyTrimmed` and `NoLoss` with three appenders of two appends each,
-  a ring of 2 and pages of 2, at READ COMMITTED (469,609 states) and REPEATABLE READ (386,065);
-  `Sequence` (positions from a sequence) breaks `NoSkip`, and `SameStatement` (the position read in
-  the lock's own statement) breaks `NoLoss`. The prototype shows the sequence's skip on
+  position order, read without a lease, the page and `first_position` from one statement's
+  snapshot. **A reader never skips a chunk whose transaction commits after a later one, nor sees
+  one twice**, because there is no such chunk: an append takes its positions from the head after
+  taking the task row lock, which the previous append held until it had committed and become
+  visible (PostgreSQL releases a transaction's locks after its commit is visible), so position
+  order is commit order, and every snapshot, at any isolation level, holds a prefix `0..k` of the
+  positions still stored. A reader that keeps its last position and asks for `position > cursor`
+  after any reconnect gets `k+1` next. A REPEATABLE READ or SERIALIZABLE appender whose snapshot
+  predates an append raises `40001` on the head and is retried as any (contract section 3). The
+  ring makes the one exception explicit: `first_position` is the oldest chunk still stored, and a
+  reader whose cursor fell behind it reports the gap `cursor+1 .. first_position−1` instead of
+  skipping it silently. `specs/StreamCursor.tla` models what the SQL keeps, the head and the
+  retained rows (one chunk per position), not every position ever written, and states its
+  invariants over chunks, so a position reused for a second chunk is caught: `NoSkip`,
+  `NoDuplicate`, `GapsOnlyTrimmed`, `NoLoss`, `HeadAhead` and `RingDense`, with three appenders of
+  two appends each, a ring of 2 and pages of 2, at READ COMMITTED (658,513 states) and REPEATABLE
+  READ (398,758), reaching a retry whose snapshot's rows the ring had trimmed
+  (`NeverRetriedAfterWrap`). `Retained` (round 1: the greatest retained position plus one) breaks
+  `NoSkip` at REPEATABLE READ with the ring-wrap trace, `Sequence` (positions from a sequence)
+  breaks `NoSkip`, and `SameStatement` (the head read in the lock's own statement) breaks
+  `NoLoss`. **Regression tests** (`tests/agents/streams.e2e.ts`): Astra's sequence at each of
+  READ COMMITTED, REPEATABLE READ and SERIALIZABLE (keep 2; position 0; a second session begins
+  and reads; positions 1 to 4 commit, trimming 0 and 1; the stale session appends): READ COMMITTED
+  stores 5, the others raise `40001` and their retry stores 5, and `stream_read(task, 4, 100)`
+  returns position 5 every time; the head after `continue_as_new`, `resume` and a full ring
+  (positions continue, never restart). The prototype shows the sequence's skip on
   PostgreSQL itself: a reader that read positions 0 and 2 while 1's transaction was open never
   sees 1 (Part 3.2), and four appenders against two readers, one reconnecting about every 20
   pages and one reading three pages per REPEATABLE READ transaction, delivered 8,000 of 8,000 chunks
   in order to each.
-- **A retried attempt** streams the same call again. Chunks carry `epoch`, so the SDK's reader
-  (`app.stream(task_id, after=cursor)`, an async iterator) yields a `restart` event when a call's
-  chunks come from a later epoch than those it yielded before, and a UI drops the partial output it
-  showed for that call. A replayed step streams nothing: nothing was called.
+- **A retried call** streams again. `epoch` alone tells attempts apart, not two tries of one
+  step in one attempt (a step's own retries), and `seq` restarts in every run, so `(epoch, seq)`
+  repeats after `continue_as_new` (Astra). A chunk therefore carries its **stream identity**
+  `(run, seq, epoch, try)`: the call is `(run, seq)`, and `(epoch, try)` orders its tries (a later
+  epoch, or the same epoch and a greater `try`, is a later try; the SDK numbers a step's tries
+  from 1 within an attempt). The SDK's reader (`app.stream(task_id, after=cursor)`, an async
+  iterator) yields a `restart` event when a call's chunks come from a later try than those it
+  yielded before, and a UI drops the partial output it showed for that call; chunks of an earlier
+  try that arrive after a later one's (they can't: positions are commit order) would be dropped.
+  The reconnect cursor is the reader's own (a position), kept apart from what a renderer drew.
+  A replayed step streams nothing: nothing was called. Tests: a step whose first try streams and
+  fails, its second streams and succeeds (one `restart`, the second try's text only); a crash in
+  mid-stream and the next attempt's (one `restart`); a `continue_as_new` whose next run's call has
+  the same `seq` (no `restart`: another call).
 - **Notifications** follow E07's rules: hints with an empty payload on `ripresa_stream_<task as 32
   hex digits>` (`stream_channel(p_task_id)` names it), opt-in because NOTIFY serializes notifying
   commits in the cluster (`core-contract.md:488`). `watch_stream(p_task_id, p_ms int)` (1,000 to
   600,000) records a watch in `ripresa.stream_watches (task_id, until)` after locking the task row
   `FOR SHARE`, which waits for an append in flight: an append that committed before the watch is in
   the reader's next read, and any later append, whose lock waits for the watch's commit, reads the
-  watch in its later statement and notifies. So a reader subscribes (`LISTEN`), watches, reads,
+  watch in its later statement and notifies, at READ COMMITTED, the level the SDK appends at. An
+  appender at REPEATABLE READ whose snapshot predates the watch doesn't see it (the task row lock
+  refreshes no snapshot), so no notification is promised from statement order there: the reader's
+  poll is what bounds its delay, as for every hint (Astra). So a reader subscribes (`LISTEN`), watches, reads,
   then waits for a notification or its poll, as for results (`core-contract.md:468-475`), and renews
   the watch every `p_ms / 2`. An append notifies while `until` is ahead of its fence time: one
   index probe when nobody watches, which is the common case. The SDK batches a stream's chunks for

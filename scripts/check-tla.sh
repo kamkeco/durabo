@@ -281,6 +281,8 @@ checks=(
   "StreamCursor            StreamCursor reach:NeverReadBehindLock"
   "StreamCursorRR          StreamCursor pass"
   "StreamCursorRR          StreamCursor reach:NeverRetried"
+  "StreamCursorRR          StreamCursor reach:NeverRetriedAfterWrap"
+  "StreamCursorRetained    StreamCursor NoSkip"
   "StreamCursorSequence    StreamCursor NoSkip"
   "StreamCursorSameStatement StreamCursor NoLoss"
 )
