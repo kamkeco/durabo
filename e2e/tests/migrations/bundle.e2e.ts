@@ -310,3 +310,49 @@ test('the comparison sees what an object outside the two schemas is, not only wh
     expect(changedObjects(before, await outsideObjects(admin))).toEqual(['database setting every role']);
   });
 });
+
+test('the comparison sees the dependencies that change what a drop does: a sequence\'s owning column (OWNED BY, set and removed, and an identity column\'s sequence), an extension\'s members (ALTER EXTENSION ... ADD and DROP) and ALTER FUNCTION ... DEPENDS ON EXTENSION each change the listing (round 8, Astra\'s S1-R7)', async ({ db }) => {
+  await withScratch(async (scratch) => {
+    await scratch.install();
+    const admin = await scratch.session();
+    const owner = await scratch.session(true);
+    await owner.query(`
+      create table public.rv_owned (x int, y int not null);
+      create sequence public.rv_seq;
+      create function public.rv_existing() returns int language sql as 'select 1';
+      create function public.rv_member() returns int language sql as 'select 1'`);
+    // A trusted extension the owner creates, and so owns: contrib may be missing from a server.
+    const extension = (await admin.query("select 1 from pg_available_extensions where name = 'fuzzystrmatch'")).rowCount === 1;
+    if (extension) await owner.query('create extension fuzzystrmatch schema public');
+    const owned = ['dependency sequence public.rv_seq on column x of table public.rv_owned', 'relation S public.rv_seq'];
+    const controls: readonly (readonly [string, string, readonly string[]])[] = [
+      ["a sequence owned by a column (Astra's probe)", 'alter sequence public.rv_seq owned by public.rv_owned.x', owned],
+      ['the same sequence owned by none again', 'alter sequence public.rv_seq owned by none', owned],
+      [
+        'an identity column, whose sequence it owns',
+        'alter table public.rv_owned alter column y add generated always as identity',
+        ['dependency sequence public.rv_owned_y_seq on column y of table public.rv_owned', 'relation S public.rv_owned_y_seq', 'relation r public.rv_owned'],
+      ],
+      ...(extension
+        ? ([
+            ['a function made a member of an extension', 'alter extension fuzzystrmatch add function public.rv_member()', ['dependency function public.rv_member() on extension fuzzystrmatch']],
+            ['the member dropped from it again', 'alter extension fuzzystrmatch drop function public.rv_member()', ['dependency function public.rv_member() on extension fuzzystrmatch']],
+            ['a function that depends on an extension', 'alter function public.rv_existing() depends on extension fuzzystrmatch', ['dependency function public.rv_existing() on extension fuzzystrmatch']],
+            // Ripresa's side of a dependency on an outside object: dropping the extension would drop it.
+            ['a Ripresa function that depends on an outside extension', 'alter function ripresa.migration_owner() depends on extension fuzzystrmatch', ['dependency function ripresa.migration_owner() on extension fuzzystrmatch']],
+          ] as const)
+        : []),
+    ];
+    const migrations: { name: string; steps: Step[] }[] = [];
+    let before = await outsideObjects(admin);
+    const seen: unknown[] = [];
+    for (const [name, statement] of controls) {
+      migrations.push({ name, steps: [outsideStep(statement), FINISH] });
+      const run = await migrate({ url: scratch.directUrl, role: scratch.owner, bundle: JSON.stringify(await bundleWith(db, migrations)) });
+      const after = await outsideObjects(admin);
+      seen.push([name, run.schemaVersion, changedObjects(before, after)]);
+      before = after;
+    }
+    expect(seen).toEqual(controls.map(([name, , changed], i) => [name, 2 + i, [...changed]]));
+  });
+});
